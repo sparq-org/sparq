@@ -47,7 +47,8 @@ complete credential graph view and merge behavior on their signed shared fact. A
 checks issuer membership, holder scope and status together on the same authenticated inputs. The named
 combined case retains the whole-dataset merge and every condition together; it needs a larger
 machine. Default triples are
-set members; named copies remain in each credential graph. The graph builder uses a sorting
+set members. Named copies remain in each credential graph, and all verified-issuer
+assertions occupy the single `vcq:verifiedIssuers` graph. The graph builder uses a sorting
 network and a merge with indexed writes. Its compiled sorting depth is determined by the quad
 bucket; it is checked against the candidate-row capacity and is not a public input. Graph names use the public request
 digest and credential index. Different request scopes change them; a private scope is absent

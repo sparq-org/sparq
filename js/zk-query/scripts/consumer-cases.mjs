@@ -3,7 +3,9 @@ const prefixes = `PREFIX vcq: <https://w3id.org/sparq/vcq#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 `;
 export const degreeQuery = `${prefixes}SELECT DISTINCT ?value WHERE {
-  ?g vcq:verifiedIssuer <urn:fictional:degree-recognition:university> .
+  GRAPH vcq:verifiedIssuers {
+    ?g vcq:verifiedIssuer <urn:fictional:degree-recognition:university> .
+  }
   GRAPH ?g { ?subject <urn:claim:degree.level> ?value . FILTER(?value IN ("BSc", "MSc")) }
 }`;
 const envelope = { holder: true, status: true, validity: true, freshness: true, openingProfile: 'long-objects' };
@@ -11,8 +13,10 @@ export const consumerCases = [
   {
     name: 'consumer-insurance-count',
     query: `${prefixes}SELECT DISTINCT ?result WHERE {
-  ?lic vcq:verifiedIssuer <urn:fictional:insurance-quote:licensing> .
-  ?reg vcq:verifiedIssuer <urn:fictional:insurance-quote:claims-register> .
+  GRAPH vcq:verifiedIssuers {
+    ?lic vcq:verifiedIssuer <urn:fictional:insurance-quote:licensing> .
+    ?reg vcq:verifiedIssuer <urn:fictional:insurance-quote:claims-register> .
+  }
   GRAPH ?lic { ?subject <urn:claim:licence.years> ?v0 . } BIND((?v0 >= 5) AS ?test0)
   GRAPH ?lic { ?subject <urn:claim:licence.points> ?v1 . } BIND((?v1 <= 3) AS ?test1)
   GRAPH ?reg { ?subject <urn:claim:claims.five-year-count> ?v2 . } BIND((?v2 = 0) AS ?test2)
@@ -24,8 +28,10 @@ export const consumerCases = [
   {
     name: 'consumer-insurance-absence',
     query: `${prefixes}SELECT DISTINCT ?result WHERE {
-  ?lic vcq:verifiedIssuer <urn:fictional:insurance-quote:licensing> .
-  ?reg vcq:verifiedIssuer <urn:fictional:insurance-quote:claims-register> .
+  GRAPH vcq:verifiedIssuers {
+    ?lic vcq:verifiedIssuer <urn:fictional:insurance-quote:licensing> .
+    ?reg vcq:verifiedIssuer <urn:fictional:insurance-quote:claims-register> .
+  }
   GRAPH ?lic { ?subject <urn:claim:licence.years> ?v0 . ?subject <urn:claim:licence.points> ?v1 . }
   BIND((?v0 >= 5 && ?v1 <= 3 &&
         NOT EXISTS { GRAPH ?reg { ?subject <urn:claim:claims.claim> ?c . ?c <urn:claim:claims.date> ?d .
@@ -37,7 +43,9 @@ export const consumerCases = [
   {
     name: 'consumer-trial',
     query: `${prefixes}SELECT DISTINCT ?result WHERE {
-  ?prac vcq:verifiedIssuer <urn:fictional:trial-eligibility:practice> .
+  GRAPH vcq:verifiedIssuers {
+    ?prac vcq:verifiedIssuer <urn:fictional:trial-eligibility:practice> .
+  }
   GRAPH ?prac { ?subject <urn:claim:trial.age> ?v0 . } BIND((?v0 >= 18) AS ?test0)
   GRAPH ?prac { ?subject <urn:claim:trial.age> ?v1 . } BIND((?v1 <= 65) AS ?test1)
   GRAPH ?prac { ?subject <urn:claim:trial.diagnosis> ?v2 . } BIND((?v2 = "condition-a") AS ?test2)

@@ -29,7 +29,10 @@ Value consumers admit integer, decimal, date, dateTime, boolean and string datat
 Identity operations use the authenticated kind, lexical form, datatype and language.
 Unsupported value datatypes, excess bytes and value ranges receive named refusals.
 
-Each credential gets a request-scoped named graph and a default `vcq:verifiedIssuer` assertion.
+The default graph contains only the merged credential claims. Each credential also gets a
+request-scoped named graph. The reserved named graph
+`<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
+assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
 GRAPH reads authenticated named facts; default and correlated scans read the complete merge.
 Target execution and proof evidence remain separate from lowering and source generation.
 
@@ -88,7 +91,7 @@ The existing `new_authenticated_with_policy` accepts verifier-stored policy word
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
 Both reconstruct public policy from the stored request. Each credential opens once;
-its named graph and default verified-issuer assertion share one fixed slot index.
+its named graph and the subject of its verified-issuer assertion share one fixed slot index.
 
 Host planning, lowering, interpretation, generation, layout, requests and presentations build for WebAssembly.
 `method::Prepared`, `method::Presentation`, `Request::plan` and `Answer::release` are portable; Compiler is native.

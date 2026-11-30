@@ -337,13 +337,19 @@ fn credentials_cannot_supply_the_method_issuer_assertion() {
         credential.cells(0).unwrap_err(),
         Error::Excluded("credential verifiedIssuer assertion".into())
     );
+    let reserved = sparq_zk_query::credential::VERIFIED_ISSUERS;
+    let credential = authenticated::sign(&format!("<urn:s> <urn:p> <urn:o> <{reserved}> ."), 0);
+    assert_eq!(
+        credential.cells(0).unwrap_err(),
+        Error::Unsupported("credential named graph".into())
+    );
 }
 
 #[test]
 fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_key() {
     use oxrdf::{NamedNode, Term};
     use sparq_zk_query::{
-        credential::{assemble_issuer_dataset, Credential, VERIFIED_ISSUER},
+        credential::{assemble_issuer_dataset, Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
         envelope_policy::TrustMember,
         interp::EncodeTerm,
     };
@@ -416,6 +422,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
     let predicate = SuiteEncoder
         .encode(&Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUER)))
         .unwrap();
+    let issuer_graph = SuiteEncoder.encode(&NamedNode::new_unchecked(VERIFIED_ISSUERS).into()).unwrap();
     for (i, member) in trust.iter().enumerate() {
         let graph = sparq_zk_query::credential::credential_graph([7; 32], i as u32).unwrap();
         let issuer = SuiteEncoder
@@ -423,7 +430,7 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
             .unwrap();
         assert!(dataset
             .quads()
-            .contains(&[graph, predicate, issuer, Default::default()]));
+            .contains(&[graph, predicate, issuer, issuer_graph]));
         assert_eq!(dataset.quads().iter().filter(|q| q[3] == graph).count(), 3);
     }
     let mut reordered = trust.clone();
@@ -506,8 +513,8 @@ fn presentation_graph_names_use_the_shared_suite_constructor() {
 #[test]
 fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
     use sparq_zk_query::{
-        credential::{assemble_dataset, SuiteEncoder, VERIFIED_ISSUER},
-        interp::{evaluate_dataset, EncodeTerm, ResultValue},
+        credential::{assemble_dataset, SuiteEncoder, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        interp::{evaluate_dataset, Cell, EncodeTerm, ResultValue},
     };
     let cell = fixture_support::quad(
         &fixture_support::iri("urn:s"),
@@ -526,23 +533,20 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
     let dataset = assemble_dataset(&credentials, &issuers, [7; 32]).unwrap();
     assert_eq!(dataset.credential_counts(), [1, 1]);
     assert_eq!(dataset.quads().len(), 4);
-    let named = dataset
+    let issuer_graph = SuiteEncoder
+        .encode(&fixture_support::iri(VERIFIED_ISSUERS))
+        .unwrap();
+    let (assertions, named) = dataset
         .quads()
         .iter()
-        .filter(|q| q[3].bound)
-        .collect::<Vec<_>>();
+        .partition::<Vec<&[Cell; 4]>, _>(|q| q[3].same_term(issuer_graph));
+    assert_eq!(assertions.len(), 2);
     assert_eq!(named.len(), 2);
     assert_ne!(named[0][3].enc, named[1][3].enc);
-    let defaults = dataset
-        .quads()
-        .iter()
-        .filter(|q| !q[3].bound)
-        .collect::<Vec<_>>();
-    assert_eq!(defaults.len(), 2);
     let predicate = SuiteEncoder
         .encode(&fixture_support::iri(VERIFIED_ISSUER))
         .unwrap();
-    for (i, q) in defaults.iter().enumerate() {
+    for (i, q) in assertions.iter().enumerate() {
         assert_eq!(q[0], named[i][3]);
         assert_eq!(q[1], predicate);
         assert_eq!(q[2], issuers[i]);
@@ -552,7 +556,7 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
         quads_per_credential: 4,
         rows_per_table: 4,
     };
-    let plan = lower("SELECT ?x WHERE {?s <urn:p> ?x}", bounds).unwrap();
+    let plan = lower("SELECT ?s ?p ?o WHERE {?s ?p ?o}", bounds).unwrap();
     let ResultValue::Select { rows, .. } = evaluate_dataset(&plan, &dataset, &SuiteEncoder)
         .unwrap()
         .result
@@ -563,9 +567,9 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
     let mut released = cell[2];
     released.key_class = 0;
     released.key = [0; 32];
-    assert_eq!(rows[0][0], released);
+    assert_eq!(rows[0], vec![cell[0], cell[1], released]);
     let plan = lower(
-        &format!("SELECT ?issuer WHERE {{?g <{VERIFIED_ISSUER}> ?issuer}}"),
+        &format!("SELECT ?issuer WHERE {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}}"),
         bounds,
     )
     .unwrap();
@@ -583,14 +587,37 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
     assert_eq!(actual, issuers.iter().map(|c| c.enc).collect());
     for (query, expected) in [
         ("ASK { GRAPH ?g {?s <urn:p> ?x} }".to_owned(), true),
+        (format!("ASK {{ GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer}} }}"), true),
         (format!("ASK {{ GRAPH ?g {{?g <{VERIFIED_ISSUER}> ?issuer}} }}"), false),
-        (format!("ASK {{ VALUES ?issuer {{<urn:issuer:a>}} FILTER EXISTS {{?g <{VERIFIED_ISSUER}> ?issuer}} }}"), true),
-        (format!("ASK {{ VALUES ?issuer {{<urn:issuer:absent>}} FILTER EXISTS {{?g <{VERIFIED_ISSUER}> ?issuer}} }}"), false),
+        (format!("ASK {{?g <{VERIFIED_ISSUER}> ?issuer}}"), false),
+        (format!("ASK {{ VALUES ?issuer {{<urn:issuer:a>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}} }}"), true),
+        (format!("ASK {{ VALUES ?issuer {{<urn:issuer:absent>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}} }}"), false),
     ] {
         let plan = lower(&query, bounds).unwrap();
         assert_eq!(evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap().result,
             ResultValue::Ask(expected), "{query}");
     }
+    let narrow = lower(
+        "SELECT * { GRAPH ?scope { ?s ?p ?o } }",
+        Bounds {
+            rows_per_table: 2,
+            ..bounds
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate_dataset(&narrow, &dataset, &SuiteEncoder).unwrap_err(),
+        Error::Capacity("operator output".into())
+    );
+    let empty = assemble_dataset(&[], &[], [7; 32]).unwrap();
+    let plan = lower("SELECT ?g { GRAPH ?g {} }", bounds).unwrap();
+    let ResultValue::Select { rows, .. } = evaluate_dataset(&plan, &empty, &SuiteEncoder)
+        .unwrap()
+        .result
+    else {
+        panic!()
+    };
+    assert_eq!(rows, vec![vec![issuer_graph]]);
     let other = assemble_dataset(&credentials, &issuers, [8; 32]).unwrap();
     assert_ne!(dataset.quads()[0][3].enc, other.quads()[0][3].enc);
     assert_eq!(other.credential_counts(), dataset.credential_counts());
@@ -598,6 +625,12 @@ fn method_dataset_keeps_named_copies_and_a_deduplicated_default_merge() {
     let mut invalid = issuers;
     invalid[0] = sparq_zk_query::interp::Cell::default();
     assert!(assemble_dataset(&credentials, &invalid, [7; 32]).is_err());
+    let mut collision = credentials.clone();
+    collision[0].quads[0][3] = issuer_graph;
+    assert_eq!(
+        assemble_dataset(&collision, &issuers, [7; 32]).unwrap_err(),
+        Error::Unsupported("credential named graph".into())
+    );
 }
 
 #[test]

@@ -468,16 +468,8 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&prepared.plan, &dataset, &FixtureEncoder)
                 .unwrap();
-        // The oracle observes the complete default merge, including signed metadata
-        // and the one authenticated issuer assertion per presentation graph.
-        let mut source = String::new();
-        for (i, credential) in data.iter().enumerate() {
-            source.push_str(&credential.credential.document);
-            source.push_str(&format!(
-                "_:graph{i} <{}> <urn:issuer> .\n",
-                sparq_zk_query::credential::VERIFIED_ISSUER
-            ));
-        }
+        // The default graph is the merge of the signed credential documents.
+        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,
@@ -1366,14 +1358,7 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
         .unwrap();
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &FixtureEncoder).unwrap();
-        let mut source = String::new();
-        for (i, credential) in data.iter().enumerate() {
-            source.push_str(&credential.credential.document);
-            source.push_str(&format!(
-                "_:graph{i} <{}> <urn:issuer> .\n",
-                sparq_zk_query::credential::VERIFIED_ISSUER
-            ));
-        }
+        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,

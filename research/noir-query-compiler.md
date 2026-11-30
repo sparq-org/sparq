@@ -98,14 +98,14 @@ freshness relations. A raw private-evidence adapter builds their sealed observat
 inside constrained code. Each credential opens once; its converted view, issuer
 assertion and holder coverage come from that same slot. Holder signatures are checked
 once after coverage is accumulated. The native method derives public policy from the
-stored request and evaluates the same named credential graphs and default issuer
-assertions. The structural request constructor cannot satisfy the authenticated
-proof path without a stored issuer root.
+stored request and evaluates the credential claim merge, the named credential graphs,
+and the reserved `vcq:verifiedIssuers` graph. The structural request constructor cannot
+satisfy the authenticated proof path without a stored issuer root.
 
-The canonical generator passes a facts-only named view to the closed GRAPH
-dispatcher. It preserves the complete dataset for default scans and correlated
-substitution, so the authenticated issuer assertions have one origin and remain
-outside named graphs. Exact target host interpretation, source generation,
+The canonical generator passes the credential claim range to default and
+correlated default scans. The closed GRAPH dispatcher also receives the
+reserved issuer graph, so `GRAPH ?g` can enumerate it alongside the credential
+graphs. Exact target host interpretation, source generation,
 canonical witness preparation, circuit execution and proof verification are
 separate evidence stages.
 
