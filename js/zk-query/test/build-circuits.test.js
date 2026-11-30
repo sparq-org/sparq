@@ -437,6 +437,25 @@ test('repair rebuilds a legacy cache entry containing a partial key', t => {
   assert.deepEqual(f.snapshot(), previous);
 });
 
+test('pin updates refuse a completed cache entry holding an empty key', t => {
+  const f = fixture(t);
+  const previous = f.snapshot();
+  const [entry] = f.table().entries;
+  const work = join(f.directory, 'cache', `complete-${entry.buildInputSha256}`);
+  mkdirSync(join(work, 'target'), { recursive: true });
+  writeFileSync(join(work, 'target', `${entry.packageName}.json`), f.readAsset(entry.acir));
+  writeFileSync(join(work, 'vk'), Buffer.alloc(0));
+  f.removeAsset(entry.acir);
+  f.removeAsset(entry.vk);
+
+  const refused = f.build({ update: true });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /cached catalogue key is empty/);
+  rmSync(work, { recursive: true, force: true });
+  assertPass(f.build({ update: true }));
+  assert.deepEqual(f.snapshot(), previous);
+});
+
 test('standalone source regeneration preserves the published bundle on a pin mismatch', t => {
   const f = fixture(t);
   const previous = f.snapshot();

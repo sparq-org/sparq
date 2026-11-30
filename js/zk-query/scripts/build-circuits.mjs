@@ -98,7 +98,10 @@ async function build({ plan, example }, staging, nargo, bb) {
   }
   const bytes = readProgram(artifactPath(work));
   const key = readFileSync(join(work, 'vk'));
+  if (!key.length) throw new Error('cached catalogue key is empty; remove the cache entry and rebuild');
   const acirSha256 = sha256(bytes), vkSha256 = sha256(key);
+  // Identical build inputs produce identical outputs, so a differing digest means a damaged cache entry.
+  if (entry?.buildInputSha256 === buildInputSha256 && (acirSha256 !== entry.acirSha256 || vkSha256 !== entry.vkSha256)) throw new Error('cached catalogue build differs from the pin for identical build inputs');
   const candidate = { planHash: plan.planHash, packageName: plan.packageName, acir, vk, acirSha256, vkSha256, buildInputSha256, wasmProving: Boolean(entry?.wasmProving && entry.acirSha256 === acirSha256 && entry.vkSha256 === vkSha256), example: exampleRecord(example) };
   if (!update && (!entry || candidate.acirSha256 !== entry.acirSha256 || candidate.vkSha256 !== entry.vkSha256)) throw new Error('native catalogue rebuild differs from pinned program or key');
   writeFileSync(join(staging, acir), bytes);
