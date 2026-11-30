@@ -22,6 +22,7 @@ mod closed_group;
 mod closed_graph;
 mod closed_join;
 mod closed_arith;
+mod paths;
 
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
@@ -51,6 +52,7 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     };
     n0::check_exclusions(&pattern)?;
     let mut builder = Builder {
+        path_middles: Default::default(),
         plan: Plan {
             bounds,
             capacity,
@@ -70,6 +72,7 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
 
 struct Builder {
     plan: Plan,
+    path_middles: std::collections::BTreeMap<String, Var>,
 }
 impl Builder {
     fn variable(&mut self, name: &str) -> Var {
@@ -116,6 +119,11 @@ impl Builder {
         use GraphPattern as G;
         match pattern {
             _ if closed::handles(pattern, outer) => self.closed_pattern(pattern, None),
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, None),
             G::Bgp { patterns } => {
                 let mut input = None;
                 for pattern in patterns {
@@ -214,7 +222,6 @@ impl Builder {
             G::Service { .. } => Err(Error::Excluded("SERVICE".into())),
             other => Err(Error::Unsupported(
                 match other {
-                    G::Path { .. } => "property path",
                     G::LeftJoin { .. } => "OPTIONAL",
                     G::Union { .. } => "UNION",
                     G::Graph { .. } => "GRAPH",

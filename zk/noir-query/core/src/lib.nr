@@ -71,3 +71,6 @@ pub mod envelope;
 
 pub mod ops_core_envelope;
 mod suite_mixed_tests;
+
+pub mod ops_path;
+mod ops_path_tests;

@@ -113,7 +113,7 @@ pub enum Parameter {
 }
 
 /// Every operator produces lexicographically ordered term encodings in schema order.
-/// Equal rows retain multiplicity unless the operator is explicitly DISTINCT.
+/// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,

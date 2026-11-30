@@ -176,12 +176,11 @@ pub struct Workspace(pub std::path::PathBuf);
 #[allow(dead_code)]
 impl Workspace {
     pub fn new(package: &sparq_zk_query::codegen::Package) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "sparq_query_execution_{}_{}",
-            std::process::id(),
-            package.name
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("sparq_query_execution_")
+            .tempdir()
+            .unwrap()
+            .keep();
         for (name, source) in &package.files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();

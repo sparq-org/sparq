@@ -73,6 +73,10 @@ remains native. The [closed graph fixture adapter](references/query-method-contr
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+The Noir query compiler admits bounded property paths, including bag-valued
+sequences and alternatives and set-valued repetition. See the
+[property path profile](references/query-method-contracts.md#property-paths)
+for graph scope, capacity refusals and composition limits.
 
 The detached exact-evaluator host crate's optional `vcq` feature (off by default) adds
 the first `QueryMethod` adapter, `sparq_proved_evaluator::vcq::Risc0ExactV3`, over the V3 relation:

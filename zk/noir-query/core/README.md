@@ -184,6 +184,14 @@ is bound at that occurrence. Complete pair coverage and complete output use
 preserve bag multiplicity; an undersized output refuses. All occurrence choices
 are computed inside the gadget.
 
+The property path gadget checks all single-step and zero-length seeds against
+the canonical endpoint table. Repetition also checks that every one-step
+extension is present. It propagates reachability from the seeds through that
+checked table, which rules out unsupported pairs even when they form a cycle.
+An undersized table fails the seed or extension check. Endpoint identity uses
+the authenticated term encoding and credential scope, and each cell's payload
+comes from the explicit seed or the first matching active graph node.
+
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
 

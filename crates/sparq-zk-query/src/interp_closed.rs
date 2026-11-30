@@ -9,7 +9,7 @@ pub(super) fn evaluate(
     node: &Node,
     plan: &Plan,
     tables: &[Table],
-    _dataset: &[[Cell; 4]],
+    dataset: &[[Cell; 4]],
     input_dataset: &Dataset,
     params: &[Option<Cell>],
 ) -> Result<Vec<Row>, Error> {
@@ -20,6 +20,8 @@ pub(super) fn evaluate(
                 | C::GraphSeed { .. }
                 | C::Graph { .. }
                 | C::Scan { credential: Some(_), .. }
+                | C::PathReach { scope: Some(_), .. }
+                | C::PathNegated { scope: Some(_), .. }
         );
     if needs_graphs
         && !input_dataset.counts.is_empty()
@@ -45,6 +47,19 @@ pub(super) fn evaluate(
     let rows = |id: NodeId| &tables[id as usize].rows;
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &node.output.variables;
+    let path_source = |scope: Option<(NodeId, u32)>| {
+        if scope.is_some() || crate::credential_graphs::is_profile(plan) {
+            crate::credential_graphs::scan_source(
+                scope.map(|(_, credential)| credential),
+                true,
+                credentials,
+                &names,
+                true,
+            )
+        } else {
+            Ok(dataset.iter().map(|q| [q[0], q[1], q[2]]).collect())
+        }
+    };
     let context_row = |context: Option<NodeId>, base_vars: &[Var], base: &[Cell]| {
         let mut all = base_vars.to_vec();
         if let Some(c) = context {
@@ -136,6 +151,37 @@ pub(super) fn evaluate(
             params,
             &names,
         )?,
+        C::PathReach {
+            edges,
+            seed,
+            quantifier,
+            scope,
+        } => {
+            if scope.is_some_and(|(id, _)| rows(id).is_empty()) {
+                vec![]
+            } else {
+                let source = path_source(*scope)?;
+                super::path::reach(
+                    rows(*edges),
+                    source.iter().flat_map(|q| [q[0], q[2]]),
+                    seed.map(|p| params[p as usize].expect("path seed")),
+                    *quantifier,
+                    plan.bounds.rows_per_table.min(node.output.capacity) as usize,
+                )?
+            }
+        }
+        C::PathMatch { input, ends } => super::path::bind(rows(*input), ends, vars, params),
+        C::PathNegated {
+            ends,
+            excluded,
+            scope,
+        } => {
+            if scope.is_some_and(|(id, _)| rows(id).is_empty()) {
+                vec![]
+            } else {
+                super::path::negated(&path_source(*scope)?, ends, excluded, vars, params)
+            }
+        }
         C::Group {
             input,
             keys,
