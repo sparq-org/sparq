@@ -323,16 +323,7 @@ pub fn prover_toml_suite_fixture_revealed(
 fn revealed_inputs(
     credentials: &[crate::credential::Credential],
 ) -> Result<crate::statement::RevealedInputs, Error> {
-    let signatures = credentials
-        .iter()
-        .map(|c| {
-            Ok(crate::statement::RevealedSignature {
-                key: c.issuer,
-                message: sparq_zk::field::field_to_be_bytes_32(&c.signed_message()?),
-                signature: c.credential.signature,
-            })
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let signatures = crate::statement::RevealedSignature::collect(credentials)?;
     crate::statement::RevealedInputs::verify(&signatures)
 }
 
@@ -372,12 +363,8 @@ fn prover_toml_authenticated_mode(
         signature_mode: u8::from(revealed.is_none()),
         result: trace.result.clone(),
     };
-    let layout = crate::statement::Layout::new(plan);
-    let words = if let Some(revealed) = revealed {
-        layout.reconstruct_revealed(plan, &statement, envelope, revealed)?
-    } else {
-        layout.reconstruct_authenticated_with_envelope(plan, &statement, envelope)?
-    };
+    let words = crate::statement::Layout::new(plan)
+        .reconstruct_authenticated_mode(plan, &statement, envelope, revealed)?;
     let base = prover_toml(
         plan,
         &cells,

@@ -19,6 +19,32 @@ test('failed proof or expiry during proof verification cannot consume', () => {
   assert.equal(JSON.parse(host.verifyWith(input, () => true, store, () => ++clocks === 1 ? 1 : Number.MAX_SAFE_INTEGER)).verified, false);
   assert.equal(consumed, 0);
 });
+test('an explicit empty disclosure counts toward the presentation byte limit', () => {
+  const { query, policy, nonce, verificationKey } = fixture.request;
+  const maxPresentationBytes = Buffer.byteLength(JSON.stringify(fixture.presentation));
+  const request = JSON.parse(host.hostCall('request', JSON.stringify({
+    query, policy: { ...policy, maxPresentationBytes }, nonce, verificationKey, clock: 1,
+  })));
+  const presentation = { ...fixture.presentation, requestDigest: request.digest };
+  let proofs = 0;
+  const seen = new Set();
+  const verify = presentation => JSON.parse(host.verifyWith(
+    JSON.stringify({ request, presentation }),
+    () => { proofs++; return true; },
+    nonce => { seen.add(nonce); return 'fresh'; },
+    () => 1,
+  ));
+  const refused = verify({ ...presentation, revealedSignatures: [] });
+  assert.equal(refused.verified, false);
+  assert.equal(refused.reason, 'presentation bytes capacity');
+  assert.equal(proofs, 0);
+  assert.equal(seen.size, 0);
+
+  assert.equal(Buffer.byteLength(JSON.stringify(presentation)), maxPresentationBytes);
+  assert.equal(verify(presentation).verified, true);
+  assert.equal(proofs, 1);
+  assert.deepEqual([...seen], [nonce]);
+});
 test('wrong stored request cannot reach the proof callback', () => {
   const r = fixture.request;
   const stored = JSON.parse(host.hostCall('request', JSON.stringify({ query: r.query, policy: r.policy, nonce: '08'.repeat(32), verificationKey: r.verificationKey, clock: 1 })));

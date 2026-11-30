@@ -172,16 +172,15 @@ pub fn assert_engine_with_encoder(
 }
 
 #[allow(dead_code)]
-pub struct Workspace(pub std::path::PathBuf);
+pub struct Workspace(pub std::path::PathBuf, tempfile::TempDir);
 #[allow(dead_code)]
 impl Workspace {
     pub fn new(package: &sparq_zk_query::codegen::Package) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "sparq_query_execution_{}_{}",
-            std::process::id(),
-            package.name
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("sparq_query_execution_")
+            .tempdir()
+            .unwrap();
+        let root = directory.path().to_owned();
         for (name, source) in &package.files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -192,12 +191,7 @@ impl Workspace {
             .canonicalize()
             .unwrap();
         std::os::unix::fs::symlink(core, root.join("zk")).unwrap();
-        Self(root)
-    }
-}
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(root, directory)
     }
 }
 

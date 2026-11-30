@@ -1267,6 +1267,7 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
         credential::{assemble_issuer_dataset, Credential},
         envelope_policy::{self, AcceptedSnapshots, HolderBinding, PolicyInput, TrustMember},
         interp::evaluate_dataset,
+        statement::EnvelopeInputs,
         witness::{
             prover_toml_enveloped, CredentialEvidence, EnvelopeInput, EnvelopeWitness,
             HolderWitness, StatusWitness,
@@ -1407,9 +1408,97 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     driver
         .execute(&revealed_input, "canonical_revealed")
         .unwrap();
-    let quads=oxttl::NQuadsParser::new().for_slice(data[0].credential.document.as_bytes()).map(Result::unwrap).collect::<Vec<_>>();
-    let unrelated_list=quads.iter().position(|q|q.predicate.as_str()=="urn:wrong-list").unwrap();
-    let unrelated_purpose=quads.iter().position(|q|q.predicate.as_str()=="urn:wrong-purpose").unwrap();
+    let honest = parse(&revealed_input);
+    let statement = Statement {
+        request_digest: digest,
+        input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
+        signature_mode: 0,
+        result: trace.result.clone(),
+    };
+    let envelope = envelope_policy::derive(&policy).unwrap().into();
+    let reject = |tag,
+                  mut changed: serde_json::Map<String, Value>,
+                  statement: &Statement,
+                  envelope: &EnvelopeInputs,
+                  diagnostic| {
+        let words = Layout::new(&plan)
+            .reconstruct_revealed(&plan, statement, envelope, &revealed)
+            .unwrap();
+        changed["statement_binding"] =
+            json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
+        let error = driver.execute(&render(&changed), tag).expect_err(tag);
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Assertion failed: {diagnostic}")),
+            "{tag}: {error}"
+        );
+    };
+    let mut changed = honest.clone();
+    change_field(&mut changed["t0"]["rows"][0][0]["enc"]);
+    reject(
+        "revealed_table",
+        changed,
+        &statement,
+        &envelope,
+        "scan completeness or capacity",
+    );
+
+    let mut changed = honest.clone();
+    changed["result"] = json!(false);
+    let wrong_result = Statement {
+        result: sparq_zk_query::interp::ResultValue::Ask(false),
+        ..statement.clone()
+    };
+    reject(
+        "revealed_result",
+        changed,
+        &wrong_result,
+        &envelope,
+        "ASK result",
+    );
+
+    let mut changed = honest.clone();
+    let mut wrong_request = statement.clone();
+    wrong_request.request_digest[0] = 8;
+    changed["request_digest"] = json!(wrong_request.request_digest);
+    reject(
+        "revealed_request",
+        changed,
+        &wrong_request,
+        &envelope,
+        "challenge reduction not bound to its preimage",
+    );
+
+    // Change only the public policy root and its binding. The signed opening and
+    // genuine disclosure still agree, so this isolates the circuit's membership check.
+    let mut excluding_policy = policy.clone();
+    excluding_policy.trust_members[0].key = sig::SecretKey::from_seed(20).public_key();
+    let excluding_envelope: EnvelopeInputs =
+        envelope_policy::derive(&excluding_policy).unwrap().into();
+    let mut changed = honest;
+    changed["issuer_root"] = json!(sparq_zk_query::statement::hex(
+        excluding_envelope.issuer_root
+    ));
+    reject(
+        "revealed_issuer_root",
+        changed,
+        &statement,
+        &excluding_envelope,
+        "issuer authorization set",
+    );
+    let quads = oxttl::NQuadsParser::new()
+        .for_slice(data[0].credential.document.as_bytes())
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    let unrelated_list = quads
+        .iter()
+        .position(|q| q.predicate.as_str() == "urn:wrong-list")
+        .unwrap();
+    let unrelated_purpose = quads
+        .iter()
+        .position(|q| q.predicate.as_str() == "urn:wrong-purpose")
+        .unwrap();
     let parsed = parse(&input);
     let mut controls = vec![
         ("holder signature", {

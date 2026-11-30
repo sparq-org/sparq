@@ -42,6 +42,21 @@ and end an hour later. `maxResultSize` defaults to the table bound and
 an agreed salted dataset commitment. Bounds and policy values come from the stored
 request and never from presentation structure.
 
+Set `policy.signatureMode` to `'revealed'` when creating the verifier's request.
+The default is `'hidden'`. The issuer signature and per-slot signer key are
+private witnesses, and the circuit computes the signed digest and verifies
+the signature. Revealed mode changes the request digest and uses the same
+catalogue plan and key. The verifier reconstructs the mode from its stored request.
+In revealed mode the presentation carries `signatureMode: 0` and one
+`revealedSignatures` entry per credential in slot order. Each entry contains a
+32-byte signed digest word (`message`), the signer's compressed `publicKey` and
+the issuer Schnorr `signatureHex`, all in hex. These disclosures link repeated
+presentations of the same credential. The verifier checks the signatures and
+trusted keys before proof verification. The circuit binds the disclosed digest
+and key encodings to the credential openings and the verifier's issuer root.
+Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
+salts and query traces are private in both modes.
+
 Nonce and test seeds are full hexadecimal byte strings. Returned nonce strings
 are canonical lowercase hexadecimal. Production `secretKeyHex` is opaque random
 secret material for the suite's key derivation. `issuerKeygen()` takes no seed.
@@ -104,8 +119,9 @@ slots the proof used, so do not read the two fields the same way),
 holder binding), `fresh` with the consumed
 challenge, `complete` relative to the presented roots, and the bound `issuerRoot`
 and canonical `trustMembers` authorization set.
-Membership keeps the individual signer hidden; the trust list does not claim that
-every listed key signed a presented credential. `status`, `validityTime`,
+The report lists the authorized roster in both modes. Hidden mode keeps the
+individual signer private. In revealed mode `presentation.revealedSignatures`
+identifies the signer for each credential slot. `status`, `validityTime`,
 `earliestCreated` and `tableRowBounds` appear only when the request enforces them;
 no per-predicate issuer guarantees are reported.
 

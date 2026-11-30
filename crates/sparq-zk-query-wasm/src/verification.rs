@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use sparq_query_protocol::{consume_challenge, ChallengeStore};
 use sparq_zk_query::{
     credential::SuiteEncoder,
+    request::Request,
     statement::{Layout, Statement},
 };
 
@@ -18,38 +19,39 @@ pub(crate) struct Input {
     pub presentation: PresentationWire,
 }
 
-pub(crate) fn statement(wire: &RequestWire, presentation: &PresentationWire) -> Result<Value> {
-    let request = request::restore(wire)?;
-    let p = presentation.native()?;
+pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> Result<Value> {
+    let limits = request.stored().requirements().resources();
+    if serde_json::to_vec(presentation).map_err(err)?.len() > limits.presentation_bytes() as usize {
+        return Err("presentation bytes capacity".into());
+    }
+    let p = presentation.native(request)?;
     if p.request_digest != request.digest() {
         return Err("request digest".into());
     }
-    request::agreement(&request, p.input_commitment)?;
-    let limits = request.stored().requirements().resources();
+    request::agreement(request, p.input_commitment)?;
     if let sparq_zk_query::answer::Answer::Select { rows, .. } = &p.result {
         if rows.len() > limits.released_rows() as usize {
             return Err("released result capacity".into());
         }
     }
-    if p.encoded().map_err(err)?.len() > limits.presentation_bytes() as usize
-        || serde_json::to_vec(presentation).map_err(err)?.len()
-            > limits.presentation_bytes() as usize
-    {
+    if p.encoded().map_err(err)?.len() > limits.presentation_bytes() as usize {
         return Err("presentation bytes capacity".into());
     }
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
+    let revealed = request.revealed_inputs(&p).map_err(err)?;
     let statement = Statement {
         request_digest: request.digest(),
         input_commitment: p.input_commitment,
-        signature_mode: p.signature_mode,
+        signature_mode: request.signature_mode().word(),
         result: p.result.encode(&SuiteEncoder).map_err(err)?,
     };
     let public = Layout::new(&plan)
-        .reconstruct_authenticated_with_envelope(
+        .reconstruct_authenticated_mode(
             &plan,
             &statement,
             &request.envelope_inputs().map_err(err)?,
+            revealed.as_ref(),
         )
         .map_err(err)?;
     Ok(
@@ -65,7 +67,7 @@ pub(crate) fn verify(
 ) -> Result<Value> {
     let request = request::restore(&input.request)?;
     request::freshness(&request, clock()?)?;
-    let statement = statement(&input.request, &input.presentation)?;
+    let statement = statement(&request, &input.presentation)?;
     if input.presentation.proof.is_empty() {
         return Err("missing proof".into());
     }
