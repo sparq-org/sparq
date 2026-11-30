@@ -2,7 +2,7 @@
 //! The bank record model of the Noir harness's `issuer-scoped` suite, expressed
 //! for V5: the guest checks that each document's `cred:issuer` equals the pinned
 //! issuer of its verification method, so `cred:issuer` scopes records here, and
-//! statement nodes are distinct per record in the merged default graph.
+//! record nodes are distinct per record in the merged default graph.
 
 use super::*;
 
@@ -19,155 +19,195 @@ const SUMMER: [&str; 3] = ["2026-06-15", "2026-07-15", "2026-08-14"];
 struct Record {
     bank_key: bool,
     claimed: &'static str,
-    holder: &'static str,
+    account: &'static str,
+    complete: bool,
     start: &'static str,
     end: &'static str,
     payments: Vec<String>,
     returned: Option<&'static str>,
 }
 
-fn rec(
+#[derive(Clone, Copy)]
+struct Rec {
     bank_key: bool,
     claimed: &'static str,
-    holder: &'static str,
-    period: (&'static str, &'static str),
-    payments: &[&str],
-    returned: Option<&'static str>,
-) -> Record {
-    Record {
-        bank_key,
-        claimed,
-        holder,
-        start: period.0,
-        end: period.1,
-        payments: payments.iter().map(|d| (*d).to_owned()).collect(),
-        returned,
+    account: &'static str,
+    complete: bool,
+}
+
+const BANK_REC: Rec = Rec {
+    bank_key: true,
+    claimed: PAYMENT_ISSUER,
+    account: HOLDER,
+    complete: true,
+};
+
+impl Rec {
+    fn record(
+        self,
+        (start, end): (&'static str, &'static str),
+        payments: &[&str],
+        returned: Option<&'static str>,
+    ) -> Record {
+        Record {
+            bank_key: self.bank_key,
+            claimed: self.claimed,
+            account: self.account,
+            complete: self.complete,
+            start,
+            end,
+            payments: payments.iter().map(|d| (*d).to_owned()).collect(),
+            returned,
+        }
     }
 }
 
-/// Control name, records and expected (record ASK, period ASK, SELECT rows).
-#[allow(clippy::type_complexity)]
-fn controls() -> Vec<(
-    &'static str,
-    Vec<Record>,
-    (bool, bool, Vec<(&'static str, &'static str, bool)>),
-)> {
-    let bank = |period, payments: &[&str], returned| {
-        rec(true, PAYMENT_ISSUER, HOLDER, period, payments, returned)
-    };
+const WIDE: (&str, &str) = ("2026-05-01", "2026-09-30");
+const WIDE_DATES: [&str; 3] = ["2026-06-15", "2026-08-14", "2026-09-15"];
+
+type Expected = (bool, Vec<(&'static str, &'static str, bool)>);
+
+/// The control cases of the Noir harness's `issuer-scoped` suite, with the same
+/// names, records and expected answers (Q1 answer, SELECT rows).
+fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
     let summer = (START, END);
+    let other_bank = Rec {
+        bank_key: false,
+        claimed: OTHER_ISSUER,
+        ..BANK_REC
+    };
     vec![
         (
             "covering-clean",
-            vec![bank(summer, &SUMMER, None)],
-            (true, true, vec![(START, END, false)]),
+            vec![BANK_REC.record(summer, &SUMMER, None)],
+            (true, vec![(START, END, false)]),
         ),
         (
             "covering-returned",
-            vec![bank(summer, &SUMMER, Some("2026-08-14"))],
-            (false, false, vec![(START, END, true)]),
+            vec![BANK_REC.record(summer, &SUMMER, Some("2026-08-14"))],
+            (false, vec![(START, END, true)]),
         ),
         (
             "return-outside-period",
-            vec![bank(
-                ("2026-05-01", "2026-09-30"),
+            vec![BANK_REC.record(
+                WIDE,
                 &["2026-05-15", "2026-07-15", "2026-08-14"],
                 Some("2026-05-15"),
             )],
-            (true, true, vec![("2026-05-01", "2026-09-30", false)]),
+            (true, vec![("2026-05-01", "2026-09-30", false)]),
         ),
         (
-            "record-omitted",
-            vec![bank(
+            "no-bank-record",
+            vec![Rec {
+                account: "did:example:customer1",
+                ..other_bank
+            }
+            .record(summer, &SUMMER, None)],
+            (false, vec![]),
+        ),
+        (
+            "stale-record",
+            vec![BANK_REC.record(
                 ("2026-03-01", "2026-05-31"),
                 &["2026-03-13", "2026-04-15", "2026-05-15"],
                 None,
             )],
-            (false, false, vec![]),
+            (false, vec![]),
         ),
         (
             "wrong-period",
-            vec![bank(
+            vec![BANK_REC.record(
                 ("2026-07-01", "2026-09-30"),
                 &["2026-07-15", "2026-08-14", "2026-09-15"],
                 None,
             )],
-            (false, false, vec![]),
+            (false, vec![]),
         ),
         (
-            "wrong-subject",
-            vec![rec(
-                true,
-                PAYMENT_ISSUER,
-                "did:example:customer1",
-                summer,
-                &SUMMER,
-                None,
-            )],
-            (false, false, vec![]),
+            "wrong-account",
+            vec![Rec {
+                account: "did:example:customer1",
+                ..BANK_REC
+            }
+            .record(summer, &SUMMER, None)],
+            (false, vec![]),
+        ),
+        (
+            "no-completeness-statement",
+            vec![Rec {
+                complete: false,
+                ..BANK_REC
+            }
+            .record(summer, &SUMMER, None)],
+            (false, vec![]),
         ),
         (
             "wrong-issuer",
-            vec![rec(false, OTHER_ISSUER, HOLDER, summer, &SUMMER, None)],
-            (false, false, vec![]),
+            vec![other_bank.record(summer, &SUMMER, None)],
+            (false, vec![]),
         ),
         (
             "forged-issuer-claim",
-            vec![rec(false, PAYMENT_ISSUER, HOLDER, summer, &SUMMER, None)],
-            (false, false, vec![]),
+            vec![Rec {
+                claimed: PAYMENT_ISSUER,
+                ..other_bank
+            }
+            .record(summer, &SUMMER, None)],
+            (false, vec![]),
         ),
         (
             "overlap-both",
             vec![
-                bank(summer, &SUMMER, None),
-                bank(
-                    ("2026-05-01", "2026-09-30"),
-                    &["2026-06-15", "2026-08-14", "2026-09-15"],
-                    Some("2026-08-14"),
-                ),
+                BANK_REC.record(summer, &SUMMER, None),
+                BANK_REC.record(WIDE, &WIDE_DATES, Some("2026-08-14")),
             ],
             (
                 true,
-                false,
                 vec![(START, END, false), ("2026-05-01", "2026-09-30", true)],
             ),
         ),
         (
             "overlap-returned-only",
-            vec![bank(
-                ("2026-05-01", "2026-09-30"),
-                &["2026-06-15", "2026-08-14", "2026-09-15"],
-                Some("2026-08-14"),
-            )],
-            (false, false, vec![("2026-05-01", "2026-09-30", true)]),
+            vec![BANK_REC.record(WIDE, &WIDE_DATES, Some("2026-08-14"))],
+            (false, vec![("2026-05-01", "2026-09-30", true)]),
         ),
     ]
 }
 
-pub(super) fn queries() -> [(&'static str, String); 3] {
+/// Q1 and its SELECT variant in the zkVM's form: `cred:issuer` (checked by the
+/// guest against the pinned issuer) names the bank, and the record's claims are
+/// reached through its credential subject in the merged default graph.
+pub(super) fn queries() -> [(&'static str, String); 2] {
     let p = format!("PREFIX bank: <{BANK}>\nPREFIX cred: <{CRED}>\nPREFIX xsd: <{XSD}>\n");
-    let covering = format!(
-        "  ?vc cred:issuer <{PAYMENT_ISSUER}> ; cred:credentialSubject ?s .\n  ?s bank:accountHolder <{HOLDER}> ; bank:periodStart ?start ; bank:periodEnd ?end .\n  FILTER(?start <= \"{START}\"^^xsd:date && ?end >= \"{END}\"^^xsd:date)\n"
+    let record = format!(
+        "  ?vc cred:issuer <{PAYMENT_ISSUER}> ; cred:credentialSubject ?s .\n  ?s bank:account <{HOLDER}> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end .\n  FILTER(?start <= \"{START}\"^^xsd:date && ?end >= \"{END}\"^^xsd:date)\n"
     );
-    let in_period = format!("FILTER(?d >= \"{START}\"^^xsd:date && ?d <= \"{END}\"^^xsd:date)");
+    let returned = format!(
+        "?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . FILTER(?d >= \"{START}\"^^xsd:date && ?d <= \"{END}\"^^xsd:date)"
+    );
     [
-        ("e2-ask-record", format!("{p}ASK {{\n{covering}  FILTER NOT EXISTS {{ ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . {in_period} }}\n}}\n")),
-        ("e2-ask-period", format!("{p}ASK {{\n{covering}  FILTER NOT EXISTS {{ ?vc2 cred:issuer <{PAYMENT_ISSUER}> ; cred:credentialSubject ?t . ?t bank:accountHolder <{HOLDER}> ; bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . {in_period} }}\n}}\n")),
-        ("e2-select", format!("{p}SELECT ?start ?end ?returned WHERE {{\n{covering}  BIND(EXISTS {{ ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . {in_period} }} AS ?returned)\n}}\n")),
+        ("e2-q1-credential-issuer", format!("{p}ASK {{\n{record}  FILTER NOT EXISTS {{ {returned} }}\n}}\n")),
+        (
+            "e2-q1-select-credential-issuer",
+            format!("{p}SELECT ?start ?end ?returned WHERE {{\n{record}  BIND(EXISTS {{ {returned} }} AS ?returned)\n}}\n"),
+        ),
     ]
 }
 
 fn document(index: usize, r: &Record) -> String {
     let vc = format!("urn:uuid:5b0e6c1a-2f3d-4e8b-9c7a-{index:012}");
-    let st = format!("https://bank.example/statements/{index}");
+    let st = format!("https://bank.example/records/{index}");
     let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
     let mut d = format!(
         "<{vc}> <{ty}> <{CRED}VerifiableCredential> .\n<{vc}> <{CRED}issuer> <{}> .\n",
         r.claimed
     );
-    d += &format!("<{vc}> <{ty}> <{BANK}PaymentHistoryCredential> .\n<{vc}> <{CRED}credentialSubject> <{st}> .\n");
+    d += &format!("<{vc}> <{ty}> <{BANK}PaymentRecordCredential> .\n<{vc}> <{CRED}credentialSubject> <{st}> .\n");
     d += &format!("<{vc}> <{CRED}validFrom> \"2026-09-01T00:00:00Z\"^^<{XSD}dateTime> .\n");
-    d += &format!("<{st}> <{BANK}accountHolder> <{}> .\n", r.holder);
+    d += &format!("<{st}> <{BANK}account> <{}> .\n", r.account);
+    if r.complete {
+        d += &format!("<{st}> <{BANK}completeness> <{BANK}AllPayments> .\n");
+    }
     d += &format!("<{st}> <{BANK}periodStart> \"{}\"^^<{XSD}date> .\n<{st}> <{BANK}periodEnd> \"{}\"^^<{XSD}date> .\n", r.start, r.end);
     for (n, date) in r.payments.iter().enumerate() {
         let p = format!("https://bank.example/payments/{index}/{n}");
@@ -182,13 +222,11 @@ fn document(index: usize, r: &Record) -> String {
     d
 }
 
-fn expected_json(query_id: &str, expected: &(bool, bool, Vec<(&str, &str, bool)>)) -> Value {
-    match query_id {
-        "e2-ask-record" => json!({"boolean": expected.0}),
-        "e2-ask-period" => json!({"boolean": expected.1}),
-        _ => {
-            json!({"rows": expected.2.iter().map(|(s, e, r)| json!([s, e, r])).collect::<Vec<_>>()})
-        }
+fn expected_json(query_id: &str, expected: &Expected) -> Value {
+    if query_id.starts_with("e2-q1-select") {
+        json!({"rows": expected.1.iter().map(|(s, e, r)| json!([s, e, r])).collect::<Vec<_>>()})
+    } else {
+        json!({"boolean": expected.0})
     }
 }
 
@@ -239,7 +277,7 @@ fn run_one(
     query: &str,
     control: &str,
     records: &[Record],
-    expected: &(bool, bool, Vec<(&str, &str, bool)>),
+    expected: &Expected,
     suite: Cryptosuite,
     mode: SignatureMode,
     bank: &SigningKey,
