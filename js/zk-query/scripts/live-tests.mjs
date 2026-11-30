@@ -14,6 +14,7 @@ import { agreement } from './compiler-agreement.mjs';
 import { proofContract } from './proof-contract.mjs';
 import { liveRuntimeHash } from './live-runtime.mjs';
 import './targets-live.mjs';
+import './consumer-live.mjs';
 import '../test/binary.live.js';
 import '../test/scan.live.js';
 import '../test/layout.live.js';

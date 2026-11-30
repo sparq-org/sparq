@@ -83,7 +83,8 @@ async function build({ plan, example }, staging, nargo, bb) {
     try {
       for (const [name, text] of Object.entries({ ...sources, ...plan.files })) stageSource(scratch, name, text);
       const nativeArtifact = artifactPath(scratch);
-      await run(nargo, ['compile'], { cwd: scratch, env: { ...process.env, RAYON_NUM_THREADS: '1' } });
+      const nargoHome = join(scratch, 'nargo-home'); mkdirSync(nargoHome, { recursive: true, mode: 0o700 });
+      await run(nargo, ['compile'], { cwd: scratch, env: { ...process.env, HOME: nargoHome, RAYON_NUM_THREADS: '1' } });
       readProgram(nativeArtifact);
       await run(bb, ['write_vk', '-b', nativeArtifact, '-o', scratch, '-t', 'noir-recursive', '--crs_path', join(assets, 'crs')], { cwd: scratch, env: { ...process.env, HARDWARE_CONCURRENCY: '1' } });
       if (!statSync(join(scratch, 'vk')).size) throw new Error('native catalogue build produced an empty key');
