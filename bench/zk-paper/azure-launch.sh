@@ -25,6 +25,10 @@ identity=sparq-read-only-vm
 image_alias=Canonical:ubuntu-24_04-lts:server:latest
 # V5 guest image id observed in the development build of the freeze commit; recorded, not enforced.
 expected_image=4747197fb2ef49370ba110d69ce0db6ec0d72e70e414b5ff7a059c53f386c2b9
+# Reserved graph IRI of the verified-issuer triples (paper decision D65); empty reads them
+# from the default graph, as the method did before that change.
+issuer_graph=''
+[[ $issuer_graph =~ ^[A-Za-z0-9:/#._~-]*$ ]] || { echo 'issuer_graph is not a plain IRI' >&2; exit 2; }
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sparq-zk-paper-bench-azure"
 # Mac-compatible lifecycle helpers. Tokens travel only through a pipe.
 arm_status() {
@@ -387,7 +391,7 @@ publish_main
 apt-get install -y xz-utils
 # The whole measurement campaign lives at the freeze commit; one phase at a time.
 SPARQ_BENCH_MACHINE_NOTE='Azure Standard_D8s_v5 uksouth, dedicated VM, campaign alone on the box' \
-SPARQ_BENCH_TOOLS=/root/sparq-zk-paper-tools \
+SPARQ_BENCH_TOOLS=/root/sparq-zk-paper-tools SPARQ_BENCH_ISSUER_GRAPH='@ISSUER_GRAPH@' \
   bash bench/zk-paper/run-campaign.sh --out "$out/bench" --deadline "$deadline" --install-toolchains \
   --checkpoint 'bash /root/publish-paper.sh' --expected-image-id @EXPECTED_IMAGE_ID@
 printf '{"status":"finished","environment":"canonical","commit":"%s","launch_id":"@LAUNCH_ID@"}\n' "$freeze" > "$out/plan.json"
@@ -574,11 +578,11 @@ image="Canonical:ubuntu-24_04-lts:server:$image_version"
 client_id=$(python3 -c 'import json,pathlib,sys;print(json.loads(pathlib.Path(sys.argv[1]).read_text())["clientId"])' "$state_dir/identity.json")
 identity_id="$group_id/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$identity"
 cloud_init > "$state_dir/cloud-init.template.sh"
-python3 - "$state_dir" "$freeze" "$group_id" "$client_id" "$launch_id" "$deadline" "$image" "$region" "$vm" "$expected_image" <<'RENDER_CLOUD'
+python3 - "$state_dir" "$freeze" "$group_id" "$client_id" "$launch_id" "$deadline" "$image" "$region" "$vm" "$expected_image" "$issuer_graph" <<'RENDER_CLOUD'
 import datetime,json,pathlib,sys
-root=pathlib.Path(sys.argv[1]);freeze,group,client,launch,deadline,image,region,vm,expected_image=sys.argv[2:]
+root=pathlib.Path(sys.argv[1]);freeze,group,client,launch,deadline,image,region,vm,expected_image,issuer_graph=sys.argv[2:]
 source=(root/'cloud-init.template.sh').read_text()
-for key,value in dict(FREEZE_COMMIT=freeze,GROUP_ID=group,CLIENT_ID=client,LAUNCH_ID=launch,DEADLINE=deadline,IMAGE=image,EXPECTED_IMAGE_ID=expected_image).items():source=source.replace('@'+key+'@',value)
+for key,value in dict(FREEZE_COMMIT=freeze,GROUP_ID=group,CLIENT_ID=client,LAUNCH_ID=launch,DEADLINE=deadline,IMAGE=image,EXPECTED_IMAGE_ID=expected_image,ISSUER_GRAPH=issuer_graph).items():source=source.replace('@'+key+'@',value)
 assert len(source.encode())<65536
 (root/'cloud-init.sh').write_text(source)
 r=json.loads((root/'launch.json').read_text());r['image']=image;(root/'launch.json').write_text(json.dumps(r,indent=2)+'\n')
