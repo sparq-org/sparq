@@ -329,7 +329,7 @@ impl Plan {
     /// the classes of public list members or pattern constants, which the generator never
     /// reads.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        let mut w = Encoding(b"sparq.noir-query.plan\0\x05".to_vec(), &self.parameters);
+        let mut w = Encoding(b"sparq.noir-query.plan\0\x06".to_vec(), &self.parameters);
         w.u8(mode as u8);
         for n in [
             self.capacity.credentials,

@@ -111,10 +111,19 @@ pub fn assert_engine_with_encoder(
     actual: &sparq_zk_query::interp::ResultValue,
     encoder: &impl EncodeTerm,
 ) {
-    use sparq_zk_query::interp::ResultValue;
     let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    assert_engine_on_graph(query, &graph, actual, encoder);
+}
+
+pub fn assert_engine_on_graph(
+    query: &str,
+    graph: &sparq_core::Graph,
+    actual: &sparq_zk_query::interp::ResultValue,
+    encoder: &impl EncodeTerm,
+) {
+    use sparq_zk_query::interp::ResultValue;
     let expected: serde_json::Value =
-        serde_json::from_str(&sparq_engine::query_json(&graph, query).unwrap()).unwrap();
+        serde_json::from_str(&sparq_engine::query_json(graph, query).unwrap()).unwrap();
     match actual {
         ResultValue::Ask(value) => {
             assert_eq!(Some(*value), expected["boolean"].as_bool(), "{query}")
@@ -176,12 +185,11 @@ pub struct Workspace(pub std::path::PathBuf);
 #[allow(dead_code)]
 impl Workspace {
     pub fn new(package: &sparq_zk_query::codegen::Package) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "sparq_query_execution_{}_{}",
-            std::process::id(),
-            package.name
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("sparq_query_execution_")
+            .tempdir()
+            .unwrap();
+        let root = directory.path();
         for (name, source) in &package.files {
             let p = root.join(name);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -192,7 +200,7 @@ impl Workspace {
             .canonicalize()
             .unwrap();
         std::os::unix::fs::symlink(core, root.join("zk")).unwrap();
-        Self(root)
+        Self(directory.keep())
     }
 }
 impl Drop for Workspace {

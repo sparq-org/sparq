@@ -10,8 +10,14 @@ use crate::ops_core_profile::{ResourceOpening, ObjectOpening, QuadOpening};
 
 pub global VERIFIED_ISSUER_ENCODING: Field = 0x123638c7d0d692091a7783e94d513e977d9c478fd3fe9a6a6f735080310f0bcf;
 fn check_input_predicate(enc:Field) { assert(enc != VERIFIED_ISSUER_ENCODING, "credential verifiedIssuer assertion"); }
-fn issuer_predicate() -> TermCell {
+pub(crate) fn issuer_predicate() -> TermCell {
     TermCell {bound:true,kind:1,enc:VERIFIED_ISSUER_ENCODING,key_class:0,key:0,dt:0,lang:0,scope:0}
+}
+
+pub global VERIFIED_ISSUERS_ENCODING: Field = 0x024f3a411cc86bc8e818b5e53ffeee1c9a1a4e0b1c177c3a101c9bbdb52a3120;
+
+pub fn verified_issuers_graph() -> TermCell {
+    TermCell {bound:true,kind:1,enc:VERIFIED_ISSUERS_ENCODING,key_class:0,key:0,dt:0,lang:0,scope:0}
 }
 
 pub struct CredentialProof<let N: u32> {
@@ -201,7 +207,7 @@ pub fn append_verified_issuer<let D:u32, let N:u32>(mut dataset:Dataset<D>, open
     let row = if active { [opened.graph,issuer_predicate(),table_cell(issuer)] } else { [unbound();3] };
     dataset.rows[offset]=row;
     dataset.active[offset]=active;
-    dataset.graphs[offset]=unbound();
+    dataset.graphs[offset]=if active { verified_issuers_graph() } else { unbound() };
     dataset
 }
 
@@ -526,12 +532,13 @@ fn named_view_keeps_a_graph_per_active_row() {
     assert(crate::table::equal_cell(dataset.graphs[1],unbound()));
 }
 #[test]
-fn verified_issuer_assertion_is_in_the_default_view() {
+fn verified_issuer_assertion_is_in_the_reserved_graph() {
     let graph=TermCell {bound:true,kind:2,enc:7,key_class:0,key:0,dt:0,lang:0,scope:1};
     let opened=OpenedCredential {constructed:[],rows:[[unbound();3]],active:[false],message:0,graph};
     let issuer=crate::term::iri_vc_type();
     let dataset=append_verified_issuer(empty_dataset::<1>(),opened,issuer,true,0);
-    assert(dataset.active[0]);assert(!dataset.graphs[0].bound);
+    assert(dataset.active[0]);
+    assert(crate::table::equal_cell(dataset.graphs[0],verified_issuers_graph()));
     assert(crate::table::equal_cell(dataset.rows[0][0],graph));
     assert(dataset.rows[0][1].enc == VERIFIED_ISSUER_ENCODING);
     assert(dataset.rows[0][2].enc == issuer.identity());

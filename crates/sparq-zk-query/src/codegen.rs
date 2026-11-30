@@ -160,7 +160,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let dataset_name = if plan
         .nodes
         .iter()
-        .any(|n| matches!(n.operator, Operator::Scan(_)))
+        .any(|n| matches!(n.operator, Operator::Scan(_) | Operator::Closed(
+            crate::plan_closed::ClosedOperator::DatasetScan { .. }
+                | crate::plan_closed::ClosedOperator::Scan { credential: None, .. }
+        )))
     {
         "dataset"
     } else {
@@ -218,18 +221,21 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
             offset += n;
         }
-        writeln!(
-            source,
-            "    let {dataset_name} = dataset_{};",
-            capacities.len() - 1
-        )
-        .unwrap();
+        let assembled = format!("dataset_{}", capacities.len() - 1);
+        if canonical_envelope && dataset_name == "dataset" {
+            writeln!(source, "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});").unwrap();
+        } else {
+            writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
+        }
         if canonical_envelope {
             writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
             if plan.nodes.iter().any(|n| {
                 matches!(
                     n.operator,
-                    Operator::Closed(crate::plan_closed::ClosedOperator::GraphScan { .. })
+                    Operator::Closed(
+                        crate::plan_closed::ClosedOperator::GraphScan { .. }
+                            | crate::plan_closed::ClosedOperator::GraphSeed { .. }
+                    )
                 )
             }) {
                 writeln!(

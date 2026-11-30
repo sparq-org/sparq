@@ -69,6 +69,10 @@ impl Answer {
     ) -> Result<Self, Error> {
         let mut catalog = vocabulary.to_vec();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
+        catalog.extend(
+            [crate::credential::VERIFIED_ISSUER, crate::credential::VERIFIED_ISSUERS]
+                .map(|iri| oxrdf::NamedNode::new_unchecked(iri).into()),
+        );
         catalog.extend(plan.parameters().iter().filter_map(|p| {
             if let crate::plan::Parameter::Term(t) = p {
                 Some(t.clone())

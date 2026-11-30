@@ -68,7 +68,9 @@ hash or other cryptography, ships no production challenge store, proves no crypt
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
-private holder/status evidence and native proof lifecycle. Its subprocess driver
+private holder/status evidence and native proof lifecycle. Default patterns read the
+credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
+to match the issuer for a credential graph. Its subprocess driver
 remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
@@ -97,7 +99,8 @@ The V5 host also exposes `AnswerPresentation`, `verify_answer_with_artifact` and
 `verify_answer_with_artifact_timed`. The timed entry point partitions the existing
 verifier work once, with an absent signature interval in hidden mode; see the
 [authenticated RDF guest reference](references/authenticated-rdf-guest.md) and its
-linked host measurement boundaries. Size records distinguish serde_json number-array
+linked host measurement boundaries. Authenticated evaluator requests are limited to
+the default graph and receive a named host refusal for `GRAPH`. Size records distinguish serde_json number-array
 carriers from complete bincode companion encodings. These local diagnostics add no cryptographic
 assurance; external audit remains pending.
 

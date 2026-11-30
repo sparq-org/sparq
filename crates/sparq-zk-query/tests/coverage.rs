@@ -91,6 +91,17 @@ const B: Bounds = Bounds {
 };
 
 #[test]
+fn workspaces_for_the_same_plan_can_coexist() {
+    let plan = lower("ASK {}", B).unwrap();
+    let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+    let first = Workspace::new(&package);
+    let second = Workspace::new(&package);
+    assert_ne!(first.0, second.0);
+    drop(first);
+    assert!(second.0.join("Nargo.toml").is_file());
+}
+
+#[test]
 fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
     let m = merged_manifest();
     let c = corpus();

@@ -76,8 +76,6 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
         &input.status_lists,
     )?;
     let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).map_err(err)?;
-    vocabulary
-        .push(oxrdf::NamedNode::new_unchecked(sparq_zk_query::credential::VERIFIED_ISSUER).into());
     let result = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).map_err(err)?;
     let salt = if let Some(salt) = input.presentation_salt_hex {
         crate::codec::word(&salt)?

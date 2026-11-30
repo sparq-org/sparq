@@ -824,13 +824,15 @@ pub fn credential_dataset<let N: u32, let O: u32, let G: u32>(
         candidates[2 * i + 1] =
             choose_row(view.active()[i], [q[0], q[1], q[2], graph], [unbound(); 4]);
     }
-    candidates[2 * N] =
-        [graph, from_suite_cell(verified_issuer_predicate()), from_suite_cell(issuer), unbound()];
+    candidates[2 * N] = [
+        graph, from_suite_cell(verified_issuer_predicate()), from_suite_cell(issuer),
+        crate::ops_core_suite::verified_issuers_graph(),
+    ];
     sort_dataset::<2 * N + 1, O, G>(candidates, 2 * c.count() + 1)
 }
 
 /// Complete RDF set merge: collapse shared default triples while preserving
-/// each credential's named graph and its one verified-issuer assertion.
+/// each credential's named graph and the reserved issuer graph.
 pub fn merge_datasets<let C: u32, let I: u32, let O: u32>(
     datasets: [Table<I, 4>; C],
 ) -> Table<O, 4> {

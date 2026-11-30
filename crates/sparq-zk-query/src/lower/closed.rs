@@ -345,7 +345,8 @@ impl Builder {
                     }
                 };
                 let mut output = None;
-                for credential in 0..self.plan.capacity.credentials {
+                // The final slot represents the reserved issuer graph.
+                for credential in 0..=self.plan.capacity.credentials {
                     let name = credential;
                     let seed = self.closed_push(
                         C::GraphSeed {

@@ -34,8 +34,10 @@ query proving, it must include a credential root typed as VerifiableCredential
 and its issuer IRI. The proof configuration must name its verification-method
 IRI. Both must match an authorized trust member; arbitrary signed graphs without
 these properties receive a named refusal.
-Canonical evaluation also includes the method's verified issuer assertions,
-constructed in Rust from the authenticated trust members.
+The default graph is the merge of credential claims. The method derives
+`vcq:verifiedIssuer` assertions from the authenticated trust members and places them
+in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
+credential graphs and that reserved graph.
 `notBefore` and `notAfter` are Unix seconds; defaults start at request creation
 and end an hour later. `maxResultSize` defaults to the table bound and
 `maxPresentationBytes` to sixteen mebibytes. `inputCommitment` optionally binds
