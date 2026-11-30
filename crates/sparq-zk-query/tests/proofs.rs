@@ -130,35 +130,51 @@ fn stored_signature_mode_checks_disclosures_before_proof_verification() {
         .with_signature_mode(SignatureMode::Revealed)
         .unwrap();
     assert_ne!(request.digest(), hidden.digest());
+    let hidden_word = SignatureMode::Hidden.word();
+    let revealed_word = SignatureMode::Revealed.word();
+    assert_eq!(hidden.check_signature_disclosure(hidden_word, 0), Ok(()));
+    assert_eq!(
+        hidden.check_signature_disclosure(revealed_word, 0),
+        Err(Error::Unsupported("hidden suite signature mode".into()))
+    );
+    assert_eq!(
+        hidden.check_signature_disclosure(hidden_word, 1),
+        Err(Error::Invalid("hidden mode has revealed signatures".into()))
+    );
+    assert_eq!(
+        request.check_signature_disclosure(hidden_word, 0),
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received hidden (1)".into()
+        ))
+    );
+    assert_eq!(
+        request.check_signature_disclosure(2, 0),
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received unknown (2)".into()
+        ))
+    );
+    let slots = request.bounds().credentials as usize;
+    assert_eq!(request.check_signature_disclosure(revealed_word, 0), Ok(()));
+    assert_eq!(
+        request.check_signature_disclosure(revealed_word, slots),
+        Ok(())
+    );
+    assert_eq!(
+        request.check_signature_disclosure(revealed_word, slots + 1),
+        Err(Error::Capacity("revealed credential count".into()))
+    );
+
     let data = fixture();
     let mut presentation = Presentation {
         request_digest: request.digest(),
         input_commitment: [3; 32],
-        signature_mode: 0,
+        signature_mode: revealed_word,
         revealed_signatures: request.disclosed_signatures(&data).unwrap(),
         result: Answer::Ask(true),
         proof: Vec::new(),
     };
     assert!(request.revealed_inputs(&presentation).unwrap().is_some());
     assert!(hidden.disclosed_signatures(&data).unwrap().is_empty());
-    presentation.signature_mode = 1;
-    assert_eq!(
-        request.revealed_inputs(&presentation).unwrap_err(),
-        Error::Unsupported("revealed suite signature mode".into())
-    );
-    assert_eq!(
-        hidden.revealed_inputs(&presentation).unwrap_err(),
-        Error::Invalid("hidden mode has revealed signatures".into())
-    );
-    presentation.signature_mode = 0;
-
-    let original = presentation.revealed_signatures[0].clone();
-    presentation.revealed_signatures.push(original.clone());
-    assert_eq!(
-        request.revealed_inputs(&presentation).unwrap_err(),
-        Error::Capacity("revealed credential count".into())
-    );
-    presentation.revealed_signatures.pop();
     let other = sig::SecretKey::from_seed(20);
     let other_signature = sig::sign_deterministic(&other, &data[0].signed_message().unwrap());
     presentation.revealed_signatures[0].signature = other_signature;
@@ -285,7 +301,9 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
     bad.signature_mode = 1;
     assert_eq!(
         verify(&request, &bad),
-        Err(Error::Unsupported("revealed suite signature mode".into()))
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received hidden (1)".into()
+        ))
     );
     bad.request_digest = hidden.digest();
     bad.revealed_signatures.clear();

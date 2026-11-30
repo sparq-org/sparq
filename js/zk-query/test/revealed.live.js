@@ -33,6 +33,12 @@ test('revealed signature mode proves and verifies through the Node API', async (
   assert.equal(refused.verified, false);
   assert.match(refused.reason, /revealed credential signature/);
   assert.equal(seenNonces.size, 0);
+  const wrongMode = await verify({
+    request: stored, presentation: { ...presentation, signatureMode: 1 }, seenNonces,
+  });
+  assert.equal(wrongMode.verified, false);
+  assert.match(wrongMode.reason, /signature mode mismatch: expected revealed \(0\), received hidden \(1\)/);
+  assert.equal(seenNonces.size, 0);
   const accepted = await verify({ request: stored, presentation, seenNonces });
   assert.equal(accepted.verified, true, accepted.reason);
   assert.deepEqual(accepted.released, { boolean: true });

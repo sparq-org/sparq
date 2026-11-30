@@ -95,22 +95,34 @@ pub(crate) struct PresentationWire {
     pub request_digest: String,
     pub input_commitment: String,
     pub signature_mode: u8,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    revealed_signatures: Vec<RevealedSignatureWire>,
+    // Preserve explicit empty arrays for the compact JSON byte limit.
+    #[serde(
+        default,
+        deserialize_with = "present_signatures",
+        skip_serializing_if = "Option::is_none"
+    )]
+    revealed_signatures: Option<Vec<RevealedSignatureWire>>,
     pub result: AnswerWire,
     pub proof: String,
 }
+
+fn present_signatures<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<RevealedSignatureWire>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
 impl PresentationWire {
     pub fn native(&self, request: &Request) -> Result<Presentation> {
+        let signatures = self.revealed_signatures.as_deref().unwrap_or_default();
         request
-            .check_signature_disclosure(self.signature_mode, self.revealed_signatures.len())
+            .check_signature_disclosure(self.signature_mode, signatures.len())
             .map_err(err)?;
         Ok(Presentation {
             request_digest: word(&self.request_digest)?,
             input_commitment: word(&self.input_commitment)?,
             signature_mode: self.signature_mode,
-            revealed_signatures: self
-                .revealed_signatures
+            revealed_signatures: signatures
                 .iter()
                 .map(RevealedSignatureWire::native)
                 .collect::<Result<_>>()?,
@@ -123,11 +135,12 @@ impl PresentationWire {
             request_digest: hex(&p.request_digest),
             input_commitment: hex(&p.input_commitment),
             signature_mode: p.signature_mode,
-            revealed_signatures: p
-                .revealed_signatures
-                .iter()
-                .map(RevealedSignatureWire::from_native)
-                .collect(),
+            revealed_signatures: (!p.revealed_signatures.is_empty()).then(|| {
+                p.revealed_signatures
+                    .iter()
+                    .map(RevealedSignatureWire::from_native)
+                    .collect()
+            }),
             result: AnswerWire::from_answer(&p.result),
             proof: hex(&p.proof),
         }

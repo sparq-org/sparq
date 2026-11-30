@@ -54,7 +54,7 @@ test('signature mode is bound to the stored request and shares the catalogue pla
     request: revealed, presentation: { ...presentation, signatureMode, revealedSignatures },
   }));
   assert.throws(() => statement(0, [malformed, malformed]), /revealed credential count/);
-  assert.throws(() => statement(1, [malformed]), /revealed suite signature mode/);
+  assert.throws(() => statement(1, [malformed]), /signature mode mismatch: expected revealed \(0\), received hidden \(1\)/);
 });
 test('holder refuses a key mismatch before decoding credentials', async () => {
   const r = clone(fixture.request); r.verificationKey = '00';

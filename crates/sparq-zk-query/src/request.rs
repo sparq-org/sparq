@@ -416,13 +416,19 @@ impl Request {
     /// Check presentation mode and slot limits before decoding signature evidence.
     pub fn check_signature_disclosure(&self, mode: u8, count: usize) -> Result<(), Error> {
         if mode != self.signature_mode.word() {
-            return Err(Error::Unsupported(
-                match self.signature_mode {
-                    SignatureMode::Hidden => "hidden suite signature mode",
-                    SignatureMode::Revealed => "revealed suite signature mode",
+            return Err(match self.signature_mode {
+                SignatureMode::Hidden => Error::Unsupported("hidden suite signature mode".into()),
+                SignatureMode::Revealed => {
+                    let received = if mode == SignatureMode::Hidden.word() {
+                        "hidden"
+                    } else {
+                        "unknown"
+                    };
+                    Error::Invalid(format!(
+                        "signature mode mismatch: expected revealed (0), received {received} ({mode})"
+                    ))
                 }
-                .into(),
-            ));
+            });
         }
         if self.signature_mode == SignatureMode::Hidden && count != 0 {
             return Err(Error::Invalid("hidden mode has revealed signatures".into()));

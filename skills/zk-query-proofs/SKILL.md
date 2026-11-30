@@ -51,8 +51,7 @@ passing the proof tests does not satisfy these dependency gates.
 The [VC query protocol draft](../../research/vc-query-protocol.md) and its
 [method registry](../../research/vc-query-methods.json) propose separating credential suites
 from pluggable query proof methods, and map the selected-result, exact-evaluator and native
-paths from source. They are design records: no JSON signature mode or cross-method linking
-exists, a registry label shows no support, and none is externally audited. Only
+paths from source. They are externally unaudited design records. In the registry, only
 `method:risc0-exact` version 3 has `adapter_available: true`, for exactly the six tuples of the
 exact V3 adapter below; every other entry and version stays `false`.
 
@@ -208,9 +207,11 @@ The query compiler exposes the same explicit path setting. Its draft
 `method::Compiler::{prepare, prove, verify}` primitive lives in `driver.rs`;
 `request::Request` owns the stored protocol request, bounds and expected key.
 The generated proof path opens complete Poseidon Merkle-suite credentials and
-uses shared hidden signatures and canonical trust-member membership. Construct its
-request with `Request::new_authenticated_with_envelope` for typed policy, or provide
-the authoritative canonical root through `Request::new_authenticated`. `Compiler::prove` takes `credential::Credential` inputs; the fixed
+checks canonical trust-member membership in both signature modes. The circuit
+verifies issuer signatures in hidden mode, and the verifier checks them natively
+in revealed mode. Use `Request::new_authenticated_with_envelope` for typed policy
+or `Request::new_authenticated` to supply the authoritative issuer root.
+`Compiler::prove` takes `credential::Credential` inputs. The fixed
 `credential::SuiteEncoder` drives request constants and RDF result reconstruction.
 For distinct public quad limits per credential slot, use
 `prepare_with_credential_quad_bounds` and
