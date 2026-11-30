@@ -311,6 +311,20 @@ pub(super) fn environment(root: &Path, tools: &Tools) -> Value {
         "machine_note": env::var("SPARQ_BENCH_MACHINE_NOTE").ok(),
         "rayon_num_threads": env::var("RAYON_NUM_THREADS").ok(),
         "hardware_concurrency": env::var("HARDWARE_CONCURRENCY").ok(),
+        // Fixed by sparq-zk-compose's ProgramProver and this harness; recorded so
+        // each record states its exact proving configuration.
+        "proving_configuration": {
+            "proof_system": "UltraHonk (Barretenberg)",
+            "bb_prove": "bb prove -b <acir> -w <witness> -o <dir> --write_vk -t noir-recursive",
+            "bb_write_vk": "bb write_vk -b <acir> -o <dir> -t noir-recursive",
+            "bb_verify": "bb verify -p <proof> -i <public_inputs> -k <vk> -t noir-recursive",
+            "verifier_target": "noir-recursive (Poseidon2 transcript, zero-knowledge variant)",
+            "zero_knowledge": true,
+            "crs": "BN254 CRS points fetched and checked against js/zk-query/assets/crs.pins.json",
+            "dataset_commitment": "SHA-256(\"NQ/SUITE/V1\" domain || 32-byte presentation salt || ordered signed suite messages) (credential::dataset_commitment)",
+            "presentation_salt": "fixed 32-byte value [3; 32] in this harness; a holder samples it per presentation",
+            "credential_suite": "schnorr-poseidon2-merkle-2026",
+        },
     })
 }
 

@@ -57,6 +57,7 @@ struct Options {
     resume: bool,
     smoke: bool,
     host_only: bool,
+    issuer_graph: Option<String>,
     prove_log2: Option<u32>,
     creds: Vec<u32>,
     quads: Vec<u32>,
@@ -78,6 +79,9 @@ impl Options {
             resume: false,
             smoke: false,
             host_only: false,
+            issuer_graph: std::env::var("SPARQ_BENCH_ISSUER_GRAPH")
+                .ok()
+                .filter(|g| !g.is_empty()),
             prove_log2: None,
             creds: vec![1, 2, 4],
             quads: vec![16, 64],
@@ -102,6 +106,7 @@ impl Options {
                 "--resume" => options.resume = true,
                 "--smoke" => options.smoke = true,
                 "--host-only" => options.host_only = true,
+                "--issuer-graph" => options.issuer_graph = Some(value()?),
                 "--prove-scaling" => options.prove_log2 = options.prove_log2.or(Some(22)),
                 "--prove-upto-log2" => options.prove_log2 = Some(value()?.parse()?),
                 "--creds" => options.creds = axis(&value()?)?,
@@ -144,7 +149,7 @@ fn main() -> AnyResult<()> {
         Some("__extend-crs") => return measure::extend_crs(&root),
         Some("summarize") => return report::summarize(&root, &args[1..]),
         None | Some("--help" | "-h") => {
-            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K\npaper_bench summarize FILE [--out FILE] [--md FILE]");
+            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling|issuer-scoped|issuer-scoped-capacity] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--issuer-graph IRI] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K\npaper_bench summarize FILE [--out FILE] [--md FILE]");
             return Ok(());
         }
         _ => {}
@@ -156,6 +161,8 @@ fn main() -> AnyResult<()> {
             cases::catalogue(&root, suite)?
         }
         "scaling" => cases::scaling(&options.creds, &options.quads, &options.rows),
+        "issuer-scoped" => cases::scoped(false, options.issuer_graph.as_deref()),
+        "issuer-scoped-capacity" => cases::scoped(true, options.issuer_graph.as_deref()),
         _ => return Err(format!("unknown Rust suite {}", options.suite).into()),
     };
     // A comma-separated list of exact case IDs or `<case>` prefixes of `<case>-n<k>`.
@@ -186,8 +193,13 @@ fn main() -> AnyResult<()> {
         crs_ready: false,
     };
     let mut failed = false;
+    // With --compile-once a prepared program is reused across repetitions and
+    // across consecutive cases whose admitted plan hash is equal.
+    let mut cached = None;
     for case in cases {
-        let mut cached = None;
+        if !run.options.compile_once {
+            cached = None;
+        }
         for rep in 0..run.options.reps {
             if output.contains(&run.options.suite, &case.id, rep) {
                 continue;
@@ -288,6 +300,12 @@ impl Run {
         record["expected_answer"] = fixture.expected.as_ref().map_or(Value::Null, answer_json);
         let (plan, interpreted) = match case.admit(&fixture, record) {
             Ok(result) => result,
+            // A record signed by one trusted issuer that claims another issuer is
+            // rejected at admission; that rejection is the control's outcome.
+            Err(error @ Error::Invalid(_)) if case.id.contains("-forged-issuer-claim-") => {
+                record["refusal"] = json!(error.to_string());
+                return Ok("refused");
+            }
             Err(error @ (Error::Excluded(_) | Error::Unsupported(_) | Error::Capacity(_))) => {
                 let expected = match case.query_id.as_str() {
                     "q3" => Some("CONSTRUCT"),
@@ -308,10 +326,28 @@ impl Run {
             return Err("expected lowering refusal but the query was admitted".into());
         }
         cases::check_catalogue(case, &plan)?;
+        if cached
+            .as_ref()
+            .is_some_and(|run| run.prepared.plan.hash() != plan.hash())
+        {
+            *cached = None;
+        }
+        record["compile_cache"] = json!(if cached.is_some() { "reused" } else { "cold" });
         record["plan_hash"] = json!(hex(&plan.hash()));
         record["rows_per_table"] = json!(plan.bounds().rows_per_table);
         record["credential_quad_bounds"] = json!(plan.credential_quad_bounds());
         record["answer_source"] = json!("host-interpreted");
+        record["occupied_quads"] = json!(fixture
+            .credentials
+            .iter()
+            .map(|credential| u64::from(credential.credential.count))
+            .sum::<u64>());
+        record["table_capacities"] = json!(plan
+            .nodes()
+            .iter()
+            .map(|node| node.output.capacity)
+            .collect::<Vec<_>>());
+        record["intermediate_rows"] = json!(fixture.intermediate_rows(&plan)?);
         check_answer(case, &fixture, &interpreted, record)?;
         if self.options.host_only {
             record["skip_reason"] = json!("host-only fixture validation");
@@ -418,6 +454,7 @@ impl Run {
             )
         })?;
         record["proof_bytes"] = json!(presentation.proof.len());
+        record["presentation_bytes"] = json!(presentation.encoded()?.len());
         let statement = Statement {
             request_digest: presentation.request_digest,
             input_commitment: presentation.input_commitment,

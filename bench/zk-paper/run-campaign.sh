@@ -14,9 +14,9 @@
 #       [--machine-note TEXT] [--expected-image-id HEX]
 #
 # Phases (default: all, in this order):
-#   env noir-build running-example solid-targets catalogue-native
-#   catalogue-wasm scaling running-example-1thread zkvm-build zkvm-executor zkvm-prove-rdfc
-#   zkvm-prove-merkle summary
+#   env noir-build issuer-scoped running-example solid-targets catalogue-native
+#   catalogue-consumer catalogue-wasm scaling running-example-1thread zkvm-build
+#   zkvm-executor zkvm-prove-rdfc zkvm-prove-merkle summary
 # A phase whose budget does not fit before --deadline (minus a reserve) is
 # skipped and recorded as such in progress.jsonl.
 set -euo pipefail
@@ -24,7 +24,7 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 out=''
 deadline=0
-phases='env noir-build running-example solid-targets catalogue-native catalogue-wasm scaling running-example-1thread zkvm-build zkvm-executor zkvm-prove-rdfc zkvm-prove-merkle summary'
+phases='env noir-build issuer-scoped running-example solid-targets catalogue-native catalogue-consumer catalogue-wasm scaling running-example-1thread zkvm-build zkvm-executor zkvm-prove-rdfc zkvm-prove-merkle summary'
 reps=5
 wasm_reps=3
 install=no
@@ -186,6 +186,18 @@ noir_suite() { # suite run-name [extra args]
   "$bench_bin" summarize "$out/noir/$name.jsonl" --out "$out/noir/$name.summary.json" --md "$out/noir/$name.summary.md"
 }
 phase_running_example() { noir_suite running-example running-example; }
+# Q1 issuer-scoped and its control cases: one program per query, reused across
+# its controls (the first record is the cold setup). The capacity probes that find
+# the first refused input are admission-only. SPARQ_BENCH_ISSUER_GRAPH selects the
+# reserved verified-issuer graph form of the queries.
+phase_issuer_scoped() {
+  noir_suite issuer-scoped issuer-scoped --compile-once
+  "$bench_bin" --suite issuer-scoped-capacity --reps 1 --host-only --run-id issuer-scoped-capacity \
+    --out "$out/noir/issuer-scoped-capacity.jsonl" --resume
+  "$bench_bin" summarize "$out/noir/issuer-scoped-capacity.jsonl" --out "$out/noir/issuer-scoped-capacity.summary.json" \
+    --md "$out/noir/issuer-scoped-capacity.summary.md"
+}
+phase_catalogue_consumer() { noir_suite catalogue-consumer catalogue-consumer; }
 phase_solid_targets() { noir_suite solid-targets solid-targets; }
 # Single-threaded native reference for the running example (Node's thread setting).
 phase_running_example_1thread() {
@@ -222,6 +234,8 @@ PIN
 }
 phase_zkvm_executor() {
   "$sweep_bin" --set main --execute --phases > "$out/zkvm/executor-main.jsonl"
+  # The issuer-scoped controls in the zkVM's own form (cred:issuer over the merged graph).
+  "$sweep_bin" --set scoped --execute --phases > "$out/zkvm/executor-scoped.jsonl"
 }
 zkvm_prove() { # suite
   local suite=$1
@@ -236,6 +250,7 @@ phase_summary() {
 
 export out repo note tools crs bench_bin sweep_bin reps wasm_reps threads expected_image
 export -f phase_env phase_noir_build noir_suite phase_running_example phase_solid_targets \
+  phase_issuer_scoped phase_catalogue_consumer \
   phase_running_example_1thread phase_catalogue_native phase_catalogue_wasm phase_scaling \
   phase_zkvm_build phase_zkvm_executor zkvm_prove phase_summary
 for phase in $phases; do
@@ -243,6 +258,8 @@ for phase in $phases; do
     env) run_phase env 600 bash -c phase_env ;;
     noir-build) run_phase noir-build 14400 bash -c phase_noir_build ;;
     running-example) run_phase running-example 21600 bash -c phase_running_example ;;
+    issuer-scoped) run_phase issuer-scoped 21600 bash -c phase_issuer_scoped ;;
+    catalogue-consumer) run_phase catalogue-consumer 14400 bash -c phase_catalogue_consumer ;;
     solid-targets) run_phase solid-targets 14400 bash -c phase_solid_targets ;;
     running-example-1thread) run_phase running-example-1thread 7200 bash -c phase_running_example_1thread ;;
     catalogue-native) run_phase catalogue-native 14400 bash -c phase_catalogue_native ;;

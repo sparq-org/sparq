@@ -11,15 +11,31 @@ cargo run --release -p sparq-zk-query --example paper_bench -- --suite solid-tar
 cargo run --release -p sparq-zk-query --example paper_bench -- summarize /tmp/sparq-paper-solid.jsonl --out /tmp/sparq-paper-summary.json --md /tmp/sparq-paper-summary.md
 ```
 
-Use `--suite` to select `running-example`, `solid-targets`, `catalogue-n0`
+Use `--suite` to select `running-example`, `issuer-scoped`,
+`issuer-scoped-capacity`, `solid-targets`, `catalogue-n0`,
 `catalogue-consumer` or `scaling`. Use `--case` (a comma-separated list) to narrow the selection and `--reps` to set the
 repetition count. `--resume` skips successful repetitions. A fresh working
 directory isolates the compiled program and key for each repetition.
-`--compile-once` reuses the prepared program within a case. After restarting
+`--compile-once` reuses the prepared program across repetitions and across
+consecutive cases with the same plan hash; `compile_cache` marks each record
+`cold` or `reused`. After restarting
 a partial run the first pending repetition creates a new prepared program.
 `--crs` selects the native CRS cache. The harness fetches its pinned prefix
 and any additional points required by the circuit over HTTPS. `--zk` selects
 the local Noir library tree.
+
+`issuer-scoped` runs the issuer-scoped lender query (an `ASK`) and a `SELECT`
+variant over bank record credentials in control cases: a covering record with
+and without a returned payment, a return outside the period, no bank record, a
+stale record, a wrong period, account or issuer, a record without the
+completeness statement, a record signed by another trusted issuer that claims
+the bank, and overlapping records. All controls share one set of public bounds,
+so each query has one program. `issuer-scoped-capacity` probes those bounds
+with more records, payments and rows to find the first refused input; run it
+with `--host-only`. The verified-issuer pattern reads the default graph unless
+`--issuer-graph IRI` (or `SPARQ_BENCH_ISSUER_GRAPH`) names the reserved graph.
+Records add the occupied quads, each table's capacity and the host-interpreted
+row count of each intermediate table.
 
 Scaling emits one record per configuration with compilation and gates
 measurements. `--creds`, `--quads` and `--rows` select the axes.
@@ -40,6 +56,10 @@ check and any cache extension. The prove stage includes the driver's
 `bb prove --write_vk` call. Subtract the calls tagged `prepare`,
 `prove` or `verify` from the corresponding host total to study host overhead.
 The summary groups successful records and lists other outcomes with reasons.
+Proof records add the encoded presentation size beside the raw proof size, and
+`environment.proving_configuration` states the Barretenberg flags, the
+verifier target and zero-knowledge setting, the CRS source and the dataset
+commitment and salt handling.
 
 To enable `--node-verify`, install the locked Node dependencies and run
 `node js/zk-query/scripts/build.mjs` to generate the bindings, runtime and

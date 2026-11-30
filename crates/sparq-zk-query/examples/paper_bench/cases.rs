@@ -51,7 +51,13 @@ enum Kind {
     Solid(&'static str),
     Consumer(&'static str),
     Degree,
-    Scaling { closed: bool },
+    Scaling {
+        closed: bool,
+    },
+    Scoped {
+        control: usize,
+        issuer_graph: Option<String>,
+    },
 }
 
 pub(super) struct Fixture {
@@ -90,6 +96,17 @@ impl Fixture {
                 .collect(),
             credentials: self.status.clone(),
         }
+    }
+
+    /// Row counts of every intermediate table of the host interpretation.
+    pub fn intermediate_rows(&self, plan: &Plan) -> Result<Vec<usize>, Error> {
+        let dataset = credential::assemble_issuer_dataset(
+            &self.credentials,
+            &self.policy.trust_members,
+            [7; 32],
+        )?;
+        let trace = interp::evaluate_dataset(plan, &dataset, &SuiteEncoder)?;
+        Ok(trace.tables.iter().map(|table| table.rows.len()).collect())
     }
 
     pub fn evaluate(&self, plan: &Plan) -> Result<Answer, Error> {
@@ -141,6 +158,7 @@ impl Case {
             Kind::Consumer(target) => solid_fixture(target, true),
             Kind::Degree => degree_fixture(&self.id),
             Kind::Scaling { closed } => scaling_fixture(self, *closed),
+            Kind::Scoped { control, .. } => scoped_fixture(self, *control),
         }
     }
 
@@ -211,6 +229,22 @@ impl Case {
             (self.bounds, self.profile)
         };
         record["opening_profile"] = json!(profile.name());
+        if matches!(self.kind, Kind::Scoped { .. }) {
+            // Record why each smaller opening profile cannot carry these records.
+            let mut refused = vec![];
+            for smaller in [OpeningProfile::Solid, OpeningProfile::LongObjects] {
+                if let Err(error) = fixture
+                    .credentials
+                    .iter()
+                    .enumerate()
+                    .try_for_each(|(i, c)| c.cells_with_profile(i as u32, smaller).map(|_| ()))
+                {
+                    refused
+                        .push(json!({"opening_profile":smaller.name(),"reason":error.to_string()}));
+                }
+            }
+            record["opening_profile_refusals"] = json!(refused);
+        }
         if !matches!(self.kind, Kind::Payment) {
             let plan = self.plan(bounds, profile)?;
             fixture.check_bounds(&plan)?;
@@ -966,6 +1000,15 @@ impl Fixture {
             Kind::Payment | Kind::Scaling { .. } if self.expected.is_some() => {
                 self.engine_answer = Some(engine_answer(&case.query, &self.credentials)?);
             }
+            Kind::Scoped {
+                ref issuer_graph, ..
+            } => {
+                self.engine_answer = Some(engine_answer_named(
+                    &case.query,
+                    &self.credentials,
+                    issuer_graph.as_deref(),
+                )?);
+            }
             _ => {}
         }
         Ok(())
@@ -979,4 +1022,411 @@ pub(super) fn check_catalogue(case: &Case, plan: &Plan) -> AnyResult<()> {
         }
     }
     Ok(())
+}
+
+// Issuer-scoped running example Q1 and its control cases. A named bank issuer,
+// one account and a fixed period. Each credential is one record whose subject
+// node carries the account, the covered period, the bank's completeness
+// statement and the record's payments.
+const OTHER_ISSUER: &str = "https://otherbank.example/issuers/1";
+const OTHER_METHOD: &str = "https://otherbank.example/issuers/1#key-1";
+const HOLDER: &str = "did:example:abcdefgh";
+const PERIOD_START: &str = "2026-06-01";
+const PERIOD_END: &str = "2026-08-31";
+
+/// Public bounds shared by every control, so all controls of one query use one key.
+pub(super) const SCOPED_BOUNDS: Bounds = Bounds {
+    credentials: 2,
+    quads_per_credential: 32,
+    rows_per_table: 8,
+};
+
+/// Q1 and its SELECT variant. `issuer_graph` names the reserved graph that holds
+/// the verified-issuer triples; `None` reads them from the default graph, as the
+/// method does at the measured commit.
+pub(super) fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, String); 2] {
+    let p = format!(
+        "PREFIX bank: <{BANK}>\nPREFIX vcq: <https://w3id.org/sparq/vcq#>\nPREFIX xsd: <{XSD}>\n"
+    );
+    let verified = format!("?g vcq:verifiedIssuer <{BANK_ISSUER}> .");
+    let verified = match issuer_graph {
+        Some(graph) => format!("GRAPH <{graph}> {{ {verified} }}"),
+        None => verified,
+    };
+    let record = format!(
+        "  {verified}\n  GRAPH ?g {{ ?s bank:account <{HOLDER}> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end . }}\n  FILTER(?start <= \"{PERIOD_START}\"^^xsd:date && ?end >= \"{PERIOD_END}\"^^xsd:date)\n"
+    );
+    let returned = format!(
+        "GRAPH ?g {{ ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . }} FILTER(?d >= \"{PERIOD_START}\"^^xsd:date && ?d <= \"{PERIOD_END}\"^^xsd:date)"
+    );
+    [
+        // The favourable answer is true: a record of the account from the bank,
+        // complete for a period covering the request, with no returned payment
+        // in the period inside that same record.
+        (
+            "e2-q1",
+            format!("{p}ASK {{\n{record}  FILTER NOT EXISTS {{ {returned} }}\n}}\n"),
+        ),
+        // One solution per qualifying record with whether it shows a return, so
+        // "no qualifying record" (no rows) differs from "a returned payment".
+        (
+            "e2-q1-select",
+            format!(
+                "{p}SELECT ?start ?end ?returned WHERE {{\n{record}  BIND(EXISTS {{ {returned} }} AS ?returned)\n}}\n"
+            ),
+        ),
+    ]
+}
+
+struct ScopedRecord {
+    signer_is_bank: bool,
+    claimed_issuer: &'static str,
+    account: &'static str,
+    complete: bool,
+    start: &'static str,
+    end: &'static str,
+    /// Payment dates; the one equal to `returned` has status Returned.
+    payments: Vec<String>,
+    returned: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+struct Rec {
+    signer_is_bank: bool,
+    claimed_issuer: &'static str,
+    account: &'static str,
+    complete: bool,
+}
+
+const BANK_REC: Rec = Rec {
+    signer_is_bank: true,
+    claimed_issuer: BANK_ISSUER,
+    account: HOLDER,
+    complete: true,
+};
+
+impl Rec {
+    fn record(
+        self,
+        (start, end): (&'static str, &'static str),
+        payments: &[&str],
+        returned: Option<&'static str>,
+    ) -> ScopedRecord {
+        ScopedRecord {
+            signer_is_bank: self.signer_is_bank,
+            claimed_issuer: self.claimed_issuer,
+            account: self.account,
+            complete: self.complete,
+            start,
+            end,
+            payments: payments.iter().map(|d| (*d).to_owned()).collect(),
+            returned,
+        }
+    }
+}
+
+const SUMMER: (&str, &str) = (PERIOD_START, PERIOD_END);
+const WIDE: (&str, &str) = ("2026-05-01", "2026-09-30");
+const SUMMER_DATES: [&str; 3] = ["2026-06-15", "2026-07-15", "2026-08-14"];
+const WIDE_DATES: [&str; 3] = ["2026-06-15", "2026-08-14", "2026-09-15"];
+
+type Expected = (bool, Vec<(&'static str, &'static str, bool)>);
+
+/// Controls: name, records, expected (Q1 answer, SELECT rows). The expectations
+/// are the SPARQL answers over the input dataset; the harness also checks them
+/// against sparq-engine and records the observed answer.
+fn scoped_controls() -> Vec<(String, Vec<ScopedRecord>, Expected)> {
+    let other_bank = Rec {
+        signer_is_bank: false,
+        claimed_issuer: OTHER_ISSUER,
+        ..BANK_REC
+    };
+    let mut controls = vec![
+        (
+            "covering-clean",
+            vec![BANK_REC.record(SUMMER, &SUMMER_DATES, None)],
+            (true, vec![(PERIOD_START, PERIOD_END, false)]),
+        ),
+        (
+            "covering-returned",
+            vec![BANK_REC.record(SUMMER, &SUMMER_DATES, Some("2026-08-14"))],
+            (false, vec![(PERIOD_START, PERIOD_END, true)]),
+        ),
+        (
+            "return-outside-period",
+            vec![BANK_REC.record(
+                WIDE,
+                &["2026-05-15", "2026-07-15", "2026-08-14"],
+                Some("2026-05-15"),
+            )],
+            (true, vec![("2026-05-01", "2026-09-30", false)]),
+        ),
+        // No record of the bank: the only credential is another bank's record of
+        // another account.
+        (
+            "no-bank-record",
+            vec![Rec {
+                account: "did:example:customer1",
+                ..other_bank
+            }
+            .record(SUMMER, &SUMMER_DATES, None)],
+            (false, vec![]),
+        ),
+        // The covering record is withheld; an earlier clean record is supplied.
+        (
+            "stale-record",
+            vec![BANK_REC.record(
+                ("2026-03-01", "2026-05-31"),
+                &["2026-03-13", "2026-04-15", "2026-05-15"],
+                None,
+            )],
+            (false, vec![]),
+        ),
+        (
+            "wrong-period",
+            vec![BANK_REC.record(
+                ("2026-07-01", "2026-09-30"),
+                &["2026-07-15", "2026-08-14", "2026-09-15"],
+                None,
+            )],
+            (false, vec![]),
+        ),
+        (
+            "wrong-account",
+            vec![Rec {
+                account: "did:example:customer1",
+                ..BANK_REC
+            }
+            .record(SUMMER, &SUMMER_DATES, None)],
+            (false, vec![]),
+        ),
+        (
+            "no-completeness-statement",
+            vec![Rec {
+                complete: false,
+                ..BANK_REC
+            }
+            .record(SUMMER, &SUMMER_DATES, None)],
+            (false, vec![]),
+        ),
+        (
+            "wrong-issuer",
+            vec![other_bank.record(SUMMER, &SUMMER_DATES, None)],
+            (false, vec![]),
+        ),
+        // Another trusted issuer signs a record that claims the bank as issuer.
+        (
+            "forged-issuer-claim",
+            vec![Rec {
+                claimed_issuer: BANK_ISSUER,
+                ..other_bank
+            }
+            .record(SUMMER, &SUMMER_DATES, None)],
+            (false, vec![]),
+        ),
+        (
+            "overlap-both",
+            vec![
+                BANK_REC.record(SUMMER, &SUMMER_DATES, None),
+                BANK_REC.record(WIDE, &WIDE_DATES, Some("2026-08-14")),
+            ],
+            (
+                true,
+                vec![
+                    (PERIOD_START, PERIOD_END, false),
+                    ("2026-05-01", "2026-09-30", true),
+                ],
+            ),
+        ),
+        (
+            "overlap-returned-only",
+            vec![BANK_REC.record(WIDE, &WIDE_DATES, Some("2026-08-14"))],
+            (false, vec![("2026-05-01", "2026-09-30", true)]),
+        ),
+    ]
+    .into_iter()
+    .map(|(name, records, expected)| (name.to_owned(), records, expected))
+    .collect::<Vec<_>>();
+    // Capacity probes: the first refused input at the shared public bounds.
+    controls.push((
+        "probe-records-3".to_owned(),
+        (0..3)
+            .map(|_| BANK_REC.record(SUMMER, &SUMMER_DATES, None))
+            .collect(),
+        (true, vec![(PERIOD_START, PERIOD_END, false); 3]),
+    ));
+    let dates = |k: usize| -> Vec<String> {
+        (0..k)
+            .map(|i| format!("2026-{:02}-{:02}", 6 + i % 3, 1 + i))
+            .collect()
+    };
+    // Two records of k payments each fill the payment-scan table: 2k rows.
+    for k in [4, 5] {
+        let dates = dates(k);
+        let refs: Vec<&str> = dates.iter().map(String::as_str).collect();
+        controls.push((
+            format!("probe-rows-2x{k}"),
+            vec![
+                BANK_REC.record(SUMMER, &refs, None),
+                BANK_REC.record(SUMMER, &refs, None),
+            ],
+            (true, vec![(PERIOD_START, PERIOD_END, false); 2]),
+        ));
+    }
+    for k in 4..=7 {
+        let dates = dates(k);
+        let refs: Vec<&str> = dates.iter().map(String::as_str).collect();
+        controls.push((
+            format!("probe-payments-{k}"),
+            vec![BANK_REC.record(SUMMER, &refs, None)],
+            (true, vec![(PERIOD_START, PERIOD_END, false)]),
+        ));
+    }
+    controls
+}
+
+pub(super) fn scoped(probes: bool, issuer_graph: Option<&str>) -> Vec<Case> {
+    let names: Vec<String> = scoped_controls()
+        .into_iter()
+        .map(|(name, ..)| name)
+        .collect();
+    let mut cases = vec![];
+    for (query_id, query) in scoped_queries(issuer_graph) {
+        for (index, name) in names.iter().enumerate() {
+            if name.starts_with("probe-") != probes {
+                continue;
+            }
+            cases.push(Case {
+                id: format!("{query_id}-{name}-n{}", SCOPED_BOUNDS.credentials),
+                query_id: query_id.into(),
+                query: query.clone(),
+                variant: if issuer_graph.is_some() {
+                    "issuer-scoped-reserved-graph"
+                } else {
+                    "issuer-scoped-default-graph"
+                },
+                bounds: SCOPED_BOUNDS,
+                slots: None,
+                table_rows: None,
+                profile: OpeningProfile::Extended,
+                features: EnvelopeFeatures::default(),
+                catalogue_hash: None,
+                kind: Kind::Scoped {
+                    control: index,
+                    issuer_graph: issuer_graph.map(str::to_owned),
+                },
+            });
+        }
+    }
+    cases
+}
+
+fn scoped_document(index: usize, rec: &ScopedRecord) -> String {
+    let vc = format!("urn:uuid:5b0e6c1a-2f3d-4e8b-9c7a-{index:012}");
+    let statement = format!("https://bank.example/records/{index}");
+    let mut document = root_quads(&vc, rec.claimed_issuer);
+    document += &format!(
+        "<{vc}> <{TYPE}> <{BANK}PaymentRecordCredential> .\n<{vc}> <{CRED}credentialSubject> <{statement}> .\n"
+    );
+    document += &typed(&vc, &format!("{CRED}validFrom"), BANK_CREATED, "dateTime");
+    document += &format!("<{statement}> <{BANK}account> <{}> .\n", rec.account);
+    if rec.complete {
+        document += &format!("<{statement}> <{BANK}completeness> <{BANK}AllPayments> .\n");
+    }
+    document += &typed(&statement, &format!("{BANK}periodStart"), rec.start, "date");
+    document += &typed(&statement, &format!("{BANK}periodEnd"), rec.end, "date");
+    for (n, date) in rec.payments.iter().enumerate() {
+        let payment = format!("https://bank.example/payments/{index}/{n}");
+        let status = if rec.returned == Some(date.as_str()) {
+            "Returned"
+        } else {
+            "Settled"
+        };
+        document += &format!(
+            "<{statement}> <{BANK}payment> <{payment}> .\n<{payment}> <{TYPE}> <{BANK}Payment> .\n<{payment}> <{BANK}paymentStatus> <{BANK}{status}> .\n"
+        );
+        document += &typed(&payment, &format!("{BANK}paymentDate"), date, "date");
+    }
+    document
+}
+
+fn scoped_fixture(case: &Case, control: usize) -> AnyResult<Fixture> {
+    let (_, records, (ask, rows)) = scoped_controls()
+        .into_iter()
+        .nth(control)
+        .ok_or("unknown issuer-scoped control")?;
+    let bank = sig::SecretKey::from_seed(19);
+    let other = sig::SecretKey::from_seed(29);
+    let mut fixture = Fixture::empty();
+    fixture
+        .policy
+        .trust_members
+        .push(trust(BANK_ISSUER, BANK_METHOD, &bank));
+    fixture
+        .policy
+        .trust_members
+        .push(trust(OTHER_ISSUER, OTHER_METHOD, &other));
+    for (index, rec) in records.iter().enumerate() {
+        let (key, method) = if rec.signer_is_bank {
+            (&bank, BANK_METHOD)
+        } else {
+            (&other, OTHER_METHOD)
+        };
+        let credential = poseidon::issue(
+            &scoped_document(index, rec),
+            &proof_config(method, Some(BANK_CREATED)),
+            key,
+            Fr::from(301 + index as u64),
+        )?;
+        fixture.credentials.push(issued(credential, key));
+    }
+    fixture.expected = Some(match case.query_id.as_str() {
+        "e2-q1" => Answer::Ask(ask),
+        _ => select(
+            &["start", "end", "returned"],
+            rows.into_iter().map(|(start, end, returned)| {
+                vec![
+                    literal(start, "date"),
+                    literal(end, "date"),
+                    Literal::from(returned).into(),
+                ]
+            }),
+        ),
+    });
+    Ok(fixture)
+}
+
+/// `engine_answer` over the method's input dataset: the merged claims as the
+/// default graph, each credential also in its own named graph, and the
+/// verified-issuer triples in the default graph or in `issuer_graph`.
+fn engine_answer_named(
+    query: &str,
+    credentials: &[Credential],
+    issuer_graph: Option<&str>,
+) -> AnyResult<Answer> {
+    let mut document = String::new();
+    for (slot, credential) in credentials.iter().enumerate() {
+        let graph = format!("<urn:spq:oracle:credential:{slot}>");
+        for line in credential.credential.document.lines() {
+            let Some(triple) = line.trim_end().strip_suffix(" .") else {
+                continue;
+            };
+            document.push_str(&format!("{triple} .\n{triple} {graph} .\n"));
+        }
+        let issuer = credential.trust_member()?.issuer;
+        let target = issuer_graph.map_or_else(String::new, |g| format!(" <{g}>"));
+        document.push_str(&format!(
+            "{graph} <{}> {issuer}{target} .\n",
+            credential::VERIFIED_ISSUER
+        ));
+    }
+    let graph = sparq_core::Graph::load_dataset(&document, "nquads")?;
+    if query.contains("\nASK") || query.trim_start().starts_with("ASK") {
+        return Ok(Answer::Ask(sparq_engine::ask(&graph, query)?));
+    }
+    let result = sparq_engine::query(&graph, query)?;
+    Ok(Answer::Select {
+        variables: result.vars.iter().map(|v| v.as_str().into()).collect(),
+        rows: result.rows,
+    })
 }
