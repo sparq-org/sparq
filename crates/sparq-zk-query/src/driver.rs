@@ -224,6 +224,7 @@ impl Compiler {
         let plan = request.plan()?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
+        let revealed_signatures = request.disclosed_signatures(credentials)?;
         let authorized;
         let credentials = if let Some(policy) = request.envelope_policy() {
             authorized = witness::authorize(credentials, policy, &envelope)?;
@@ -253,16 +254,27 @@ impl Compiler {
         let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
         let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;
+        let mut presentation = Presentation {
+            request_digest: request.digest(),
+            input_commitment,
+            signature_mode: request.signature_mode().word(),
+            revealed_signatures,
+            result,
+            proof: Vec::new(),
+        };
+        let revealed = request.revealed_inputs(&presentation)?;
         let statement = Statement {
             request_digest: request.digest(),
             input_commitment,
-            signature_mode: 1,
-            result: result.encode(encoder)?,
+            signature_mode: request.signature_mode().word(),
+            result: presentation.result.encode(encoder)?,
         };
-        let public = public_input_bytes(
-            &Layout::new(&plan)
-                .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)?,
-        );
+        let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
+            &plan,
+            &statement,
+            &envelope,
+            revealed.as_ref(),
+        )?);
         let input = witness::render_canonical(
             &plan,
             credentials,
@@ -272,7 +284,7 @@ impl Compiler {
             witness::CanonicalInput {
                 public: &envelope,
                 evidence,
-                revealed: None,
+                revealed: revealed.as_ref(),
             },
         )?;
         let work = tempfile::Builder::new()
@@ -289,13 +301,7 @@ impl Compiler {
         if artifacts.public_inputs != public {
             return Err(Error::Invalid("prover public-input mismatch".into()));
         }
-        let presentation = Presentation {
-            request_digest: statement.request_digest,
-            input_commitment,
-            signature_mode: 1,
-            result,
-            proof: artifacts.proof,
-        };
+        presentation.proof = artifacts.proof;
         resource_bounds(request, &presentation)?;
         freshness(request, now())?;
         Ok(presentation)
@@ -322,19 +328,26 @@ impl Compiler {
             return Err(Error::Invalid("request digest".into()));
         }
         agreement(request, presentation.input_commitment)?;
+        request.check_signature_disclosure(
+            presentation.signature_mode,
+            presentation.revealed_signatures.len(),
+        )?;
         resource_bounds(request, presentation)?;
+        let revealed = request.revealed_inputs(presentation)?;
         let plan = request.plan()?;
         let compiled = self.checked_key(request, &plan)?;
         let statement = Statement {
             request_digest: request.digest(),
             input_commitment: presentation.input_commitment,
-            signature_mode: presentation.signature_mode,
+            signature_mode: request.signature_mode().word(),
             result: presentation.result.encode(encoder)?,
         };
-        let public = public_input_bytes(
-            &Layout::new(&plan)
-                .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)?,
-        );
+        let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
+            &plan,
+            &statement,
+            &envelope,
+            revealed.as_ref(),
+        )?);
         let work = tempfile::Builder::new()
             .prefix("verify_")
             .tempdir_in(&self.root)

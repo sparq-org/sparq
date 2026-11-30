@@ -1,7 +1,10 @@
 use crate::codec::{bytes, err, hex, word, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sparq_zk_query::{answer::Answer, method::Presentation};
+use sparq_zk::sig;
+use sparq_zk_query::{
+    answer::Answer, method::Presentation, request::Request, statement::RevealedSignature,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,19 +60,60 @@ impl AnswerWire {
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RevealedSignatureWire {
+    message: String,
+    public_key: String,
+    signature_hex: String,
+}
+impl RevealedSignatureWire {
+    fn native(&self) -> Result<RevealedSignature> {
+        let message = word(&self.message)?;
+        if self.public_key.len() != 64 || self.signature_hex.len() != 128 {
+            return Err("revealed credential signature encoding".into());
+        }
+        let key =
+            sig::public_key_from_hex(&self.public_key).ok_or("revealed issuer key encoding")?;
+        let signature = sig::signature_from_hex(&self.signature_hex)
+            .ok_or("revealed credential signature encoding")?;
+        Ok(RevealedSignature {
+            key,
+            message,
+            signature,
+        })
+    }
+    fn from_native(s: &RevealedSignature) -> Self {
+        Self {
+            message: hex(&s.message),
+            public_key: sig::public_key_to_hex(&s.key),
+            signature_hex: sig::signature_to_hex(&s.signature),
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct PresentationWire {
     pub request_digest: String,
     pub input_commitment: String,
     pub signature_mode: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    revealed_signatures: Vec<RevealedSignatureWire>,
     pub result: AnswerWire,
     pub proof: String,
 }
 impl PresentationWire {
-    pub fn native(&self) -> Result<Presentation> {
+    pub fn native(&self, request: &Request) -> Result<Presentation> {
+        request
+            .check_signature_disclosure(self.signature_mode, self.revealed_signatures.len())
+            .map_err(err)?;
         Ok(Presentation {
             request_digest: word(&self.request_digest)?,
             input_commitment: word(&self.input_commitment)?,
             signature_mode: self.signature_mode,
+            revealed_signatures: self
+                .revealed_signatures
+                .iter()
+                .map(RevealedSignatureWire::native)
+                .collect::<Result<_>>()?,
             result: self.result.answer()?,
             proof: bytes(&self.proof)?,
         })
@@ -79,6 +123,11 @@ impl PresentationWire {
             request_digest: hex(&p.request_digest),
             input_commitment: hex(&p.input_commitment),
             signature_mode: p.signature_mode,
+            revealed_signatures: p
+                .revealed_signatures
+                .iter()
+                .map(RevealedSignatureWire::from_native)
+                .collect(),
             result: AnswerWire::from_answer(&p.result),
             proof: hex(&p.proof),
         }

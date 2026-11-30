@@ -23,6 +23,17 @@ issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
 
+Set `policy.signatureMode` to `'revealed'` when creating the stored request to
+disclose each credential's issuer Schnorr signature, signed digest word and
+signer public key. These appear in credential-slot order in
+`presentation.revealedSignatures` and link presentations of the same
+credential. The verifier checks the signatures against trusted keys and the
+proof checks the openings and issuer membership. The default `'hidden'`
+keeps the issuer signature and per-slot signer key as private witnesses.
+The circuit computes the signed digest and checks the signature. Both modes
+keep credential openings, presentation salts and query traces private. The stored request
+binds the mode to its digest and both modes use the same catalogue key.
+
 The native prover runs on the holder's machine as child processes, offline.
 Set `SPARQ_NARGO` and `SPARQ_BB`, or pass
 `backend: { type: 'native', nargoPath, bbPath }`; environment defaults are absent.

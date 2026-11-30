@@ -74,6 +74,19 @@ documents canonical fixture ordering, per-table bounds and the current integrati
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 
+For an authenticated Noir query, use
+`request.with_signature_mode(SignatureMode::Revealed)?` to bind revealed mode
+into the verifier's request digest. `Compiler::prove` and
+`Compiler::prove_with_envelope` then disclose the issuer Schnorr signature,
+signed digest word and signer public key for each credential, in slot order.
+These values link repeated presentations of the credential. `Compiler::verify`
+uses the stored request and checks those signatures outside the circuit. The
+proof binds the signed words and signer keys to the credential openings and the
+stored issuer root. Hidden is the default. It keeps signatures and per-slot
+signer keys as private witnesses, with signed digests computed inside the same
+circuit for signature verification. Both modes keep credential openings,
+presentation salts and query traces private.
+
 The detached exact-evaluator host crate's optional `vcq` feature (off by default) adds
 the first `QueryMethod` adapter, `sparq_proved_evaluator::vcq::Risc0ExactV3`, over the V3 relation:
 bag SELECT, boolean ASK and CONSTRUCT graphs under holder-declared or verifier-agreed authority,

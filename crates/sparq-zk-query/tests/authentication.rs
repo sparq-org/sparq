@@ -1407,9 +1407,47 @@ fn canonical_envelope_executes_complete_private_evidence_and_policy_controls() {
     driver
         .execute(&revealed_input, "canonical_revealed")
         .unwrap();
-    let quads=oxttl::NQuadsParser::new().for_slice(data[0].credential.document.as_bytes()).map(Result::unwrap).collect::<Vec<_>>();
-    let unrelated_list=quads.iter().position(|q|q.predicate.as_str()=="urn:wrong-list").unwrap();
-    let unrelated_purpose=quads.iter().position(|q|q.predicate.as_str()=="urn:wrong-purpose").unwrap();
+    let honest = parse(&revealed_input);
+    let mut changed = honest.clone();
+    change_field(&mut changed["t0"]["rows"][0][0]["enc"]);
+    assert!(driver.execute(&render(&changed), "revealed_table").is_err());
+    let mut changed = honest.clone();
+    changed["result"] = json!(false);
+    let statement = Statement {
+        request_digest: digest,
+        input_commitment: sparq_zk_query::credential::dataset_commitment(&data, [3; 32]).unwrap(),
+        signature_mode: 0,
+        result: sparq_zk_query::interp::ResultValue::Ask(false),
+    };
+    let words = Layout::new(&plan)
+        .reconstruct_revealed(
+            &plan,
+            &statement,
+            &envelope_policy::derive(&policy).unwrap().into(),
+            &revealed,
+        )
+        .unwrap();
+    changed["statement_binding"] = json!(sparq_zk_query::statement::hex(*words.last().unwrap()));
+    assert!(driver
+        .execute(&render(&changed), "revealed_result")
+        .is_err());
+    let mut changed = honest;
+    changed["request_digest"][0] = json!(8);
+    assert!(driver
+        .execute(&render(&changed), "revealed_request")
+        .is_err());
+    let quads = oxttl::NQuadsParser::new()
+        .for_slice(data[0].credential.document.as_bytes())
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    let unrelated_list = quads
+        .iter()
+        .position(|q| q.predicate.as_str() == "urn:wrong-list")
+        .unwrap();
+    let unrelated_purpose = quads
+        .iter()
+        .position(|q| q.predicate.as_str() == "urn:wrong-purpose")
+        .unwrap();
     let parsed = parse(&input);
     let mut controls = vec![
         ("holder signature", {

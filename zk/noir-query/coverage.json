@@ -169,6 +169,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#neg-exists",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "exists-correlated-filter",
         "exists-filter-only-outer-variable"
       ],
       "rejection_cases": [],
@@ -257,6 +258,7 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "not-exists-correlated",
+        "not-exists-correlated-filter",
         "not-exists-fixed-pattern-removes-all"
       ],
       "rejection_cases": [],
@@ -1206,7 +1208,7 @@
     },
     {
       "id": "exists-correlated-filter",
-      "status": "not_attempted"
+      "status": "passing"
     },
     {
       "id": "aggregate-group-having",
@@ -1548,7 +1550,7 @@
     },
     {
       "id": "not-exists-correlated-filter",
-      "status": "not_attempted"
+      "status": "passing"
     },
     {
       "id": "exists-filter-only-outer-variable",

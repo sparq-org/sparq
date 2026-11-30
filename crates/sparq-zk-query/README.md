@@ -51,15 +51,15 @@ Keys are cached by plan and trusted source; request-key comparison precedes read
 shared protocol request and public bounds. `prepare_with_credential_quad_bounds`
 and `Request::new_authenticated_with_quad_bounds` select distinct ordered slot
 limits. `Compiler::prove` accepts complete `credential::Credential` inputs with
-private lexical, signature and membership material. Its encoder argument remains
+lexical, signature and membership material. Its encoder argument remains
 for compatibility; proof and verification use `credential::SuiteEncoder`.
 `Request::new_operator_fixture` constructs an unauthenticated fixture request. Proof routes require authentication.
 Use `prepare_with_opening_profile` and
 `Request::new_authenticated_with_opening_profile` with the same profile for larger openings; `new_authenticated_with_envelope_and_profile` retains typed envelope
 properties as well. `prepare_with_envelope_features` selects the optional consumers required by the stored policy; ordinary preparation selects issuer authorization alone. Oversized lexical forms receive a capacity refusal.
 
-The current suite profile opens complete credentials, checks hidden signatures
-and canonical trust-member membership. Source identities are key-independent; value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
+The current suite profile opens complete credentials and checks canonical
+trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
 The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer,
 and consumes the shared challenge after proof verification and a final validity check.
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
@@ -73,11 +73,21 @@ status flags and snapshot root/depth, validity flag/time, and freshness flag/ear
 `statement::Layout` generates declarations, reconstructs canonical big endian field
 words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,
 key class, key, datatype, language and credential scope. SELECT tables flatten
-padded rows before length. Hidden-mode signature witnesses and all openings,
-presentation salts and traces are private. Revealed-mode messages and signer key
-encodings are public; `RevealedInputs::verify` verifies their external signatures
-before `Layout::reconstruct_revealed` builds the words. `prover_toml_revealed` renders
-that circuit mode; the native `Compiler` driver currently accepts hidden mode.
+padded rows before length. Use `Request::with_signature_mode(SignatureMode::Revealed)`
+on an authenticated request to opt in. Hidden is the default, represented by
+omission in canonical request parameters. Revealed adds `signatureMode: "revealed"`
+to those parameters and changes the request digest. Both modes share the same
+plan and verification key. The verifier takes the mode from its stored request.
+
+In hidden mode the issuer signature and per-slot signer key are private
+witnesses. The circuit computes the signed digest and verifies the signature.
+Revealed mode discloses the issuer Schnorr signature, signed credential digest
+word and signer public key for each credential, in credential-slot order. The verifier
+checks each signature outside the circuit. The circuit binds its signed digest
+and signer key encoding to the opening and checks membership against the
+verifier's issuer root. These disclosures link presentations that reuse a
+credential. Credential openings, presentation salts and query traces are private
+in both modes.
 The dataset commitment binds ordered authenticated suite messages under a method
 domain and presentation salt, separately from the detached evaluator's profile.
 
