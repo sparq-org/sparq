@@ -396,10 +396,45 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
+    execute_corpus_cases(|fixture| !is_property_path_case(fixture));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn property_path_corpus_executes_with_altered_witness_controls() {
+    let Some(gate) = support::gate(
+        "property_path_corpus_executes_with_altered_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_corpus_cases(is_property_path_case);
+    support::complete(gate);
+}
+
+fn is_property_path_case(fixture: &Value) -> bool {
+    fixture["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| {
+            let name = feature.as_str().unwrap();
+            name.starts_with("paths_") || name == "nullable_path_composition"
+        })
+}
+
+fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     let corpus = corpus();
     let manifest = merged_manifest();
     let mut workspaces = std::collections::BTreeMap::new();
-    for fixture in corpus["cases"].as_array().unwrap() {
+    let mut executed = 0;
+    for fixture in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| in_scope(f))
+    {
         let entry = manifest["cases"]
             .as_array()
             .unwrap()
@@ -477,9 +512,12 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
         }
         assert!(controls > 0);
         let changed = input.replace("request_digest = [7,", "request_digest = [8,");
+        assert_ne!(input, changed);
         assert!(driver.execute(&changed, "altered_public").is_err());
+        executed += 1;
+        eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
     }
-    support::complete(gate);
+    assert!(executed > 0, "no admitted corpus cases executed");
 }
 
 #[test]

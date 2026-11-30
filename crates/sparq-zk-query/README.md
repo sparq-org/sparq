@@ -14,8 +14,8 @@ Constants are public parameters. Plan encodings include parameter kinds, wiring,
 capacities, the generation mode and each expression constant's datatype class, but no values or
 variable names, so equal plan hashes generate identical programs. Constant membership lists use a
 fixed parameter block and public active length; values and list lengths preserve the shape.
-Rows are ordered lexicographically by term encoding in schema order; duplicates
-remain unless DISTINCT is requested. Scans check canonical bindings directly,
+Rows are ordered lexicographically by term encoding in schema order. Bag
+operators preserve duplicates. Scans check canonical bindings directly,
 including completeness, uniqueness and the first matching source payload.
 Joins consume one output occurrence per compatible source pair.
 FILTER checks its complete stable subsequence with computed destination ranks.
@@ -32,6 +32,12 @@ Unsupported value datatypes, excess bytes and value ranges receive named refusal
 Each credential gets a request-scoped named graph and a default `vcq:verifiedIssuer` assertion.
 GRAPH reads authenticated named facts; default and correlated scans read the complete merge.
 Target execution and proof evidence remain separate from lowering and source generation.
+
+Property path sequences and alternatives preserve route multiplicity.
+`+`, `*` and `?` return distinct endpoint pairs within each active graph.
+Zero-length matches use subjects and objects of that graph or an explicit endpoint term.
+The reachability table uses the request's table bounds, including when the released answer is smaller.
+A table overflow yields the named `property path reachability table` capacity refusal.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
 path length before bounded padding. The public accepted-snapshot set depth is separate.

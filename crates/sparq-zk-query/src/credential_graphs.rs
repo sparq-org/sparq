@@ -162,35 +162,7 @@ pub(crate) fn scan(
     if !ctxvars.is_empty() && context.is_none() {
         return Ok(vec![]);
     }
-    let mut source = vec![];
-    if let Some(c) = credential {
-        if let Some(c) = credentials.get(c as usize) {
-            source.extend(c.quads.iter().map(|q| [q[0], q[1], q[2]]));
-        }
-    } else {
-        let issuer = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(ISSUER).into())?;
-        let predicate =
-            SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
-        for (i, c) in credentials.iter().enumerate() {
-            let mut named = None;
-            for q in &c.quads {
-                source.push([q[0], q[1], q[2]]);
-                if include_issuers && q[1].same_term(issuer) {
-                    if q[2].kind != 1 || named.is_some_and(|v: Cell| !v.same_term(q[2])) {
-                        return Err(Error::Invalid("credential issuer field".into()));
-                    }
-                    named = Some(q[2]);
-                }
-            }
-            if let Some(issuer) = named {
-                source.push([
-                    names.get(i).copied().unwrap_or(name(i as u32)?),
-                    predicate,
-                    issuer,
-                ]);
-            }
-        }
-    }
+    let source = scan_source(credential, include_issuers, credentials, names, false)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = vec![];
     for q in source {
@@ -223,6 +195,53 @@ pub(crate) fn scan(
         }
     }
     Ok(rows)
+}
+
+pub(crate) fn scan_source(
+    credential: Option<u32>,
+    include_issuers: bool,
+    credentials: &[CredentialCells],
+    names: &[Cell],
+    // The compiled path dataset lays out synthetic issuer rows after all quads.
+    append_issuers: bool,
+) -> Result<Vec<[Cell; 3]>, Error> {
+    let mut source = vec![];
+    let mut issuer_rows = vec![];
+    if let Some(c) = credential {
+        if let Some(c) = credentials.get(c as usize) {
+            source.extend(c.quads.iter().map(|q| [q[0], q[1], q[2]]));
+        }
+    } else {
+        let issuer = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(ISSUER).into())?;
+        let predicate =
+            SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
+        for (i, c) in credentials.iter().enumerate() {
+            let mut named = None;
+            for q in &c.quads {
+                source.push([q[0], q[1], q[2]]);
+                if include_issuers && q[1].same_term(issuer) {
+                    if q[2].kind != 1 || named.is_some_and(|v: Cell| !v.same_term(q[2])) {
+                        return Err(Error::Invalid("credential issuer field".into()));
+                    }
+                    named = Some(q[2]);
+                }
+            }
+            if let Some(issuer) = named {
+                let row = [
+                    names.get(i).copied().unwrap_or(name(i as u32)?),
+                    predicate,
+                    issuer,
+                ];
+                if append_issuers {
+                    issuer_rows.push(row);
+                } else {
+                    source.push(row);
+                }
+            }
+        }
+    }
+    source.extend(issuer_rows);
+    Ok(source)
 }
 
 /// Complete suite cells for the credential-scoped graph profile.

@@ -1,5 +1,6 @@
 # Native query tests use the shared toolchain gate and runtime ledger.
 live tests/coverage.rs::corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
+live tests/coverage.rs::property_path_corpus_executes_with_altered_witness_controls
 live tests/execution.rs::generated_n0_shapes_execute_with_exact_table_controls
 live tests/execution.rs::generated_program_executes_trace_and_refuses_changed_rows_and_results
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
@@ -58,3 +59,5 @@ live tests/solid_paths.rs::required_closed_value_reads_fail_at_actual_query_site
 live tests/solid_paths.rs::canonical_renderer_executes_all_six_solid_targets
 live tests/solid_paths.rs::canonical_membership_matches_only_the_same_term
 live tests/solid_paths.rs::membership_controls_with_a_typed_column
+live tests/property_paths.rs::generated_paths_execute_with_bag_set_and_graph_scope_controls
+live tests/property_paths.rs::authenticated_path_endpoints_feed_the_checked_value_read
