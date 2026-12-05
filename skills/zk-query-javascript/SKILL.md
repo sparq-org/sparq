@@ -73,7 +73,9 @@ SELECT ?s WHERE {
 ```
 
 `GRAPH ?g` ranges over each credential graph and `vcq:verifiedIssuers`. The Node
-package accepts catalogued plan shapes.
+package accepts catalogued plan shapes. For EXISTS and NOT EXISTS, the compiler
+refuses a subquery that uses an outer variable and omits it from its projection,
+or an OPTIONAL right operand that uses an outer variable.
 Optional
 `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour

@@ -32,6 +32,21 @@ pub fn evaluate_indexed<let R:u32,let V:u32,let P:u32,let I:u32,let E:u32>(
     input:Table<R,V>,parameters:[TermCell;P],indices:[u32;I],steps:[Step;E],
 )->[Boolean;R] {
     crate::table::check_table(input);
+    evaluate_rows(input, parameters, indices, steps)
+}
+
+// The overlay validates both source tables and preserves their input row indices.
+pub fn evaluate_overlaid<let R:u32,let V:u32,let C:u32,let VC:u32,let W:u32,let P:u32,let I:u32,let E:u32>(
+    input:Table<R,V>,context:Table<C,VC>,columns:[u32;W],context_cols:[u32;W],
+    parameters:[TermCell;P],indices:[u32;I],steps:[Step;E],
+)->[Boolean;R] {
+    let rows=crate::ops_closed_common::overlay(input,context,columns,context_cols);
+    evaluate_rows(rows, parameters, indices, steps)
+}
+
+fn evaluate_rows<let R:u32,let V:u32,let P:u32,let I:u32,let E:u32>(
+    input:Table<R,V>,parameters:[TermCell;P],indices:[u32;I],steps:[Step;E],
+)->[Boolean;R] {
     let mut columns=[false;V];let mut used=[false;P];
     for step in steps {
         for v in 0..V {columns[v]=columns[v] | ((step.op==0)&(step.parameter==v));}
@@ -59,6 +74,48 @@ fn program()->[Step;3]{[
     Step{op:1,a:0,b:0,parameter:0,comparison:0},
     Step{op:2,a:0,b:1,parameter:0,comparison:2},
 ]}
+
+fn overlay_input()->Table<2,2> {
+    let a=date("2021-11-13".as_bytes(),18944);
+    let b=date("2026-11-13".as_bytes(),20770);
+    let (low,high)=if a.enc.lt(b.enc) {(a,b)} else {(b,a)};
+    Table{rows:[[low,high],[high,low]],len:2}
+}
+
+#[test]
+fn captured_expression_preserves_input_row_positions() {
+    let input=overlay_input();
+    let context=Table{rows:[[input.rows[0][1]]],len:1};
+    let mut steps=program();
+    steps[1]=Step{op:0,a:0,b:0,parameter:2,comparison:0};
+    steps[2].comparison=0;
+    let result=evaluate_overlaid(input,context,[1,0,2],[1,1,0],[input.rows[0][0]],[0],steps);
+    assert(result[0].value & !result[0].is_error);
+    assert(!result[1].value & !result[1].is_error);
+}
+
+#[test(should_fail_with="table order")]
+fn captured_expression_rejects_unordered_input() {
+    let input=overlay_input();
+    let unordered=Table{rows:[input.rows[1],input.rows[0]],len:2};
+    let context=Table{rows:[[input.rows[0][1]]],len:1};
+    let _=evaluate_overlaid(unordered,context,[1,0],[1,1],[input.rows[0][0]],[0],program());
+}
+
+#[test(should_fail_with="table order")]
+fn captured_expression_rejects_unordered_context() {
+    let input=overlay_input();
+    let context=Table{rows:[[input.rows[0][1]],[input.rows[0][0]]],len:2};
+    let _=evaluate_overlaid(input,context,[1,0],[1,1],[input.rows[0][0]],[0],program());
+}
+
+#[test(should_fail_with="capture cardinality")]
+fn captured_expression_rejects_multiple_context_rows() {
+    let input=overlay_input();
+    let context=Table{rows:[[input.rows[0][0]],[input.rows[0][1]]],len:2};
+    let _=evaluate_overlaid(input,context,[1,0],[1,1],[input.rows[0][0]],[0],program());
+}
+
 #[test]
 fn checked_dates_compare_through_the_expression_lane(){
     let a=date("2021-11-13".as_bytes(),18944);let b=date("2026-11-13".as_bytes(),20770);

@@ -288,7 +288,7 @@ impl ClosedOperator {
                 w.id(*input);
                 w.id(*variable);
                 w.optional(*context);
-                w.predicate(predicate);
+                w.predicate(predicate, context.is_some());
             }
             Self::Substitute { input, context } => {
                 w.byte(10);
@@ -303,7 +303,7 @@ impl ClosedOperator {
                 w.byte(4);
                 w.id(*input);
                 w.optional(*context);
-                w.predicate(predicate);
+                w.predicate(predicate, context.is_some());
             }
             Self::Capture { input, row, parent } => {
                 w.byte(5);
@@ -446,14 +446,15 @@ impl Writer<'_> {
             }
         }
     }
-    fn predicate(&mut self, p: &Predicate) {
+    fn predicate(&mut self, p: &Predicate, with_context: bool) {
         match p {
             Predicate::Arithmetic(e) => {
-                self.byte(5);
+                self.byte(if with_context { 8 } else { 5 });
                 self.0.extend(e.canonical_bytes());
             }
             Predicate::Expression(e) => {
-                self.byte(0);
+                // Contextual predicates evaluate a row-aligned overlay of checked tables.
+                self.byte(if with_context { 9 } else { 0 });
                 self.expr(e);
             }
             Predicate::Exists(ids) => {
@@ -480,7 +481,7 @@ impl Writer<'_> {
             }
             Predicate::Not(a) => {
                 self.byte(2);
-                self.predicate(a);
+                self.predicate(a, with_context);
             }
             Predicate::And(a, b) | Predicate::Or(a, b) => {
                 self.byte(if matches!(p, Predicate::And(..)) {
@@ -488,8 +489,8 @@ impl Writer<'_> {
                 } else {
                     4
                 });
-                self.predicate(a);
-                self.predicate(b);
+                self.predicate(a, with_context);
+                self.predicate(b, with_context);
             }
         }
     }

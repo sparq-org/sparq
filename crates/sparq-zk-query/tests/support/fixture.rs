@@ -1,6 +1,6 @@
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_zk_query::{
-    interp::{Cell, CredentialCells, EncodeTerm},
+    interp::{Cell, CredentialCells, EncodeTerm, Word},
     Error,
 };
 
@@ -165,19 +165,97 @@ pub fn assert_engine_on_graph(
                         }
                         other => panic!("binding type {other:?}"),
                     };
-                    cells.push(term.as_ref().map(|t| encoder.encode(t).unwrap().enc));
+                    cells.push(
+                        term.as_ref()
+                            .map_or_else(Cell::default, |t| encoder.encode(t).unwrap())
+                            .into(),
+                    );
                 }
                 expected_rows.push(cells);
             }
             let mut actual_rows: Vec<Vec<_>> = rows
                 .iter()
-                .map(|r| r.iter().map(|c| c.bound.then_some(c.enc)).collect())
+                .map(|r| r.iter().copied().map(Binding::from).collect())
                 .collect();
             actual_rows.sort();
             expected_rows.sort();
-            assert_eq!(actual_rows, expected_rows, "{query}");
+            assert!(
+                actual_rows == expected_rows
+                    || (actual_rows.len() == expected_rows.len()
+                        && expected_rows
+                            .iter()
+                            .flatten()
+                            .any(|cell| matches!(cell, Binding::Blank(_)))
+                        && match_rows(&expected_rows, &mut actual_rows, &mut vec![])),
+                "{query}\nengine: {expected_rows:?}\ninterpreter: {actual_rows:?}"
+            );
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Binding {
+    Unbound,
+    Ground(u8, Word),
+    Blank(Word),
+}
+
+impl From<Cell> for Binding {
+    fn from(cell: Cell) -> Self {
+        match (cell.bound, cell.kind) {
+            (false, _) => Self::Unbound,
+            (true, 2) => Self::Blank(cell.enc),
+            (true, kind) => Self::Ground(kind, cell.enc),
+        }
+    }
+}
+
+// Pair each solution occurrence once, carrying the same bijection through the bag.
+fn match_rows(
+    expected: &[Vec<Binding>],
+    actual: &mut [Vec<Binding>],
+    labels: &mut Vec<(Word, Word)>,
+) -> bool {
+    let Some((row, rest)) = expected.split_first() else {
+        return actual.is_empty();
+    };
+    for index in 0..actual.len() {
+        let saved = labels.len();
+        let candidate = &actual[index];
+        if row.len() == candidate.len()
+            && row.iter().zip(candidate).all(|(&e, &a)| match (e, a) {
+                (Binding::Blank(e), Binding::Blank(a)) => {
+                    if let Some(&pair) = labels.iter().find(|&&(l, r)| l == e || r == a) {
+                        pair == (e, a)
+                    } else {
+                        labels.push((e, a));
+                        true
+                    }
+                }
+                _ => e == a,
+            })
+        {
+            actual.swap(0, index);
+            if match_rows(rest, &mut actual[1..], labels) {
+                return true;
+            }
+            actual.swap(0, index);
+        }
+        labels.truncate(saved);
+    }
+    false
+}
+
+#[test]
+fn result_bags_keep_blank_node_identity_across_rows_and_columns() {
+    let [a, b, x, y] = [1, 2, 3, 4].map(|n| Binding::Blank([n; 32]));
+    let expected = [vec![a, b], vec![b, a], vec![a, a], vec![a, a]];
+    let mut actual = [vec![y, x], vec![x, y], vec![x, x], vec![x, x]];
+    assert!(match_rows(&expected, &mut actual, &mut vec![]));
+    let mut split_label = [vec![x, y], vec![y, x], vec![x, x], vec![y, y]];
+    assert!(!match_rows(&expected, &mut split_label, &mut vec![]));
+    let mut merged_labels = [vec![x, x], vec![x, x], vec![x, x], vec![x, x]];
+    assert!(!match_rows(&expected, &mut merged_labels, &mut vec![]));
 }
 
 #[allow(dead_code)]

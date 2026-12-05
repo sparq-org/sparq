@@ -487,6 +487,10 @@ arithmetic keeps its capacity channel and refuses overflow.
 
 The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
 MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
+For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
+refuses a subquery that uses an outer variable without projecting it. `EXISTS
+capture in OPTIONAL right operand` refuses outer variable references in the
+right operand, including a filter the parser lifts into the join condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

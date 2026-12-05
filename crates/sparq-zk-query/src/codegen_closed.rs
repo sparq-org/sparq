@@ -317,6 +317,24 @@ fn predicate_source(
 ) -> String {
     let name = format!("closed_predicate_{node}_{}", *next);
     *next += 1;
+    let expression_input = || {
+        let input_vars = &plan.nodes[input as usize].output.variables;
+        let mut vars = input_vars.clone();
+        let source = if let Some(c) = context {
+            let context_vars = &plan.nodes[c as usize].output.variables;
+            vars.extend(context_vars);
+            vars.sort_unstable();
+            vars.dedup();
+            format!(
+                "t{input}, t{c}, {}, {}",
+                columns(input_vars, &vars),
+                columns(context_vars, &vars)
+            )
+        } else {
+            format!("t{input}")
+        };
+        (source, vars)
+    };
     match p {
         Predicate::Exists(rights) => writeln!(
             out,
@@ -356,37 +374,25 @@ fn predicate_source(
         )
         .unwrap(),
         Predicate::Arithmetic(e) => {
-            let input_vars = &plan.nodes[input as usize].output.variables;
-            let mut vars = input_vars.clone();
-            let source = if let Some(c) = context {
-                let cv = &plan.nodes[c as usize].output.variables;
-                vars.extend(cv);
-                vars.sort_unstable();
-                vars.dedup();
-                writeln!(out,"    let overlay_{name} = core::ops_closed_common::overlay(t{input}, t{c}, {}, {});",columns(input_vars,&vars),columns(cv,&vars)).unwrap();
-                format!("overlay_{name}")
+            let (source, vars) = expression_input();
+            let function = if context.is_some() {
+                "evaluate_overlaid"
             } else {
-                format!("t{input}")
+                "evaluate"
             };
             let (program, left, right) = arithmetic_steps(e, &vars, ids);
-            writeln!(out,"    let {name} = core::ops_closed_arith::evaluate({source}, parameters, {program}, {}, {left}, {right});",e.op as u8).unwrap();
+            writeln!(out,"    let {name} = core::ops_closed_arith::{function}({source}, parameters, {program}, {}, {left}, {right});",e.op as u8).unwrap();
         }
         Predicate::Expression(e) => {
-            let input_vars = &plan.nodes[input as usize].output.variables;
-            let mut vars = input_vars.clone();
-            let source = if let Some(c) = context {
-                let cv = &plan.nodes[c as usize].output.variables;
-                vars.extend(cv);
-                vars.sort_unstable();
-                vars.dedup();
-                writeln!(out,"    let overlay_{name} = core::ops_closed_common::overlay(t{input}, t{c}, {}, {});",columns(input_vars,&vars),columns(cv,&vars)).unwrap();
-                format!("overlay_{name}")
+            let (source, vars) = expression_input();
+            let function = if context.is_some() {
+                "evaluate_overlaid"
             } else {
-                format!("t{input}")
+                "evaluate_indexed"
             };
             writeln!(
                 out,
-                "    let {name} = core::ops_closed_expr::evaluate_indexed({source}, parameters, indices, {});",
+                "    let {name} = core::ops_closed_expr::{function}({source}, parameters, indices, {});",
                 steps(e, &vars, ids, plan)
             )
             .unwrap();

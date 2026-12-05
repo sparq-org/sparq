@@ -1210,6 +1210,46 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
 }
 
 #[test]
+fn correlated_issuer_exists_refuses_hidden_projection_and_optional_capture() {
+    use sparq_zk_query::{
+        credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        Error,
+    };
+    let issuer_scan = |variable| {
+        format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?{variable}}}")
+    };
+    let scan = issuer_scan("i");
+    let independent_scan = issuer_scan("issuer");
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    let hidden = "EXISTS capture hidden by subquery projection";
+    let optional = "EXISTS capture in OPTIONAL right operand";
+    for exists in ["EXISTS", "NOT EXISTS"] {
+        for (body, reason) in [
+            (format!("{{SELECT ?g WHERE {{{scan}}}}}"), hidden),
+            (
+                format!("GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?i}}}}"),
+                optional,
+            ),
+            (format!("OPTIONAL {{{{SELECT ?g ?i WHERE {{{scan}}}}}}}"), optional),
+            ("OPTIONAL {{SELECT ?i WHERE {}}}".into(), optional),
+            (
+                format!("{{SELECT ?g WHERE {{{independent_scan} FILTER(?issuer = ?i)}}}}"),
+                hidden,
+            ),
+            (format!("OPTIONAL {{{independent_scan} FILTER(?issuer = ?i)}}"), optional),
+        ] {
+            let query = format!("ASK {{VALUES ?i {{<urn:other>}} FILTER {exists} {{{body}}}}}");
+            let error = lower(&query, bounds).unwrap_err();
+            assert!(matches!(&error, Error::Unsupported(name) if name == reason), "{query}: {error}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() {
     let Some(gate) = support::gate(
@@ -1250,6 +1290,10 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     let select_all_query = "SELECT * { ?s ?p ?o }";
     let count_query = "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }";
     let issuer_query = format!("SELECT ?issuer {{{issuer_scan}}}");
+    let overlay_queries = ["?b ?a ?issuer", "?a ?b ?issuer"].map(|projection| {
+        format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{ {{SELECT {projection} WHERE {{{issuer_scan} VALUES (?a ?b) {{(<urn:x> <urn:y>) (<urn:y> <urn:x>)}}}}}} FILTER(?issuer = <urn:issuer>)}}}}")
+    });
+    let arithmetic_overlay = format!("ASK {{VALUES ?n {{1}} FILTER EXISTS {{ {{SELECT ?b ?a ?n WHERE {{{issuer_scan} VALUES (?a ?b ?n) {{(<urn:x> <urn:y> 1) (<urn:y> <urn:x> 1)}}}}}} FILTER(?n + 1 = 2)}}}}");
     for (query, count, ask) in [
         (select_all_query.to_owned(), 4, None),
         (count_query.to_owned(), 1, None),
@@ -1264,6 +1308,14 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         (format!("ASK {{GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer}} FILTER EXISTS {{GRAPH ?scope {{?other <{VERIFIED_ISSUER}> ?signer FILTER(?scope = <{VERIFIED_ISSUERS}>)}}}}}}"), 0, Some(true)),
         (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer FILTER(?issuer = <urn:issuer>)}}}}}}"), 0, Some(true)),
         (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer FILTER(?issuer IN (<urn:other>))}}}}}}"), 0, Some(false)),
+        (overlay_queries[0].clone(), 0, Some(true)),
+        (overlay_queries[1].clone(), 0, Some(true)),
+        (arithmetic_overlay.clone(), 0, Some(true)),
+        (format!("ASK {{VALUES ?issuer {{<urn:other>}} FILTER EXISTS {{ {{SELECT ?g ?issuer WHERE {{{issuer_scan}}}}} }}}}"), 0, Some(false)),
+        (format!("ASK {{VALUES ?i {{<urn:other>}} FILTER EXISTS {{ {{SELECT ?g WHERE {{{issuer_scan}}}}} }}}}"), 0, Some(true)),
+        (format!("ASK {{VALUES ?i {{<urn:other>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?issuer}}}}}}}}"), 0, Some(true)),
+        ("SELECT ?g {GRAPH ?g {}}".into(), 2, None),
+        (format!("SELECT ?g (?g AS ?again) {{GRAPH ?g {{?s <urn:p> ?o}} {issuer_scan}}}"), 1, None),
         (format!("SELECT ?g {{GRAPH ?g {{}} VALUES ?g {{<{VERIFIED_ISSUERS}>}}}}"), 1, None),
         (format!("SELECT ?issuer {{GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?issuer}}}}}}"), 1, None),
     ] {
@@ -1333,7 +1385,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         };
         reject(&render_trace(&altered, digest), "altered_graph_result", reason);
 
-        if query == issuer_query {
+        if query == issuer_query || overlay_queries.contains(&query) || query == arithmetic_overlay {
             let parameter_is_iri = |id: u32, iri: &str| {
                 matches!(&plan.parameters()[id as usize],
                     Parameter::Term(oxrdf::Term::NamedNode(n)) if n.as_str() == iri)
