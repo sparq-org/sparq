@@ -48,6 +48,11 @@ const MATCHED: [MatchedCase; 3] = [
 ];
 
 fn record(kind: &str) -> Value {
+    let build_dirty = match option_env!("SPARQ_BENCH_BUILD_DIRTY") {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    };
     let image_id: String = embedded_authrdf_pin()
         .image_id
         .into_iter()
@@ -59,6 +64,7 @@ fn record(kind: &str) -> Value {
         "schema_revision": 2,
         "record_type": kind,
         "build_commit": option_env!("SPARQ_BENCH_BUILD_COMMIT"),
+        "build_dirty": build_dirty,
         "image_id": image_id,
         "dev_mode": false,
     })
@@ -488,6 +494,7 @@ fn matched_configuration(
                 for key in [
                     "schema_revision",
                     "build_commit",
+                    "build_dirty",
                     "image_id",
                     "dev_mode",
                     "matched_configuration",

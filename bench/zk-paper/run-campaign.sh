@@ -1,46 +1,61 @@
 #!/usr/bin/env bash
 # Research-grade measurement campaign for the zero-knowledge SPARQL paper.
 #
-# Runs, one phase at a time and alone on the machine, the Noir query-method
-# measurements (crates/sparq-zk-query/examples/paper_bench.rs and
-# js/zk-query/scripts/paper-bench.mjs), the RISC Zero executor cycle grid and
-# zkVM calibration proofs (zk/sparql-evaluator/host/examples/paper_sweep.rs).
-# Every phase appends JSONL records under --out; nothing is written into the
-# repository. Numbers never belong in the repository: keep --out outside it.
+# Runs the circuit and zkVM evidence harnesses serially on a dedicated Linux VM.
+# Keep --out outside the checkout. Guest binaries and proof artifacts go in
+# the sibling DIR.artifacts so the Azure console only ships measurement records.
 #
 # Usage:
-#   bench/zk-paper/run-campaign.sh --out DIR [--deadline EPOCH] [--phases LIST]
-#       [--reps N] [--wasm-reps N] [--install-toolchains] [--checkpoint CMD]
-#       [--machine-note TEXT] [--expected-image-id HEX]
+#   bench/zk-paper/run-campaign.sh --out DIR [--deadline EPOCH] [--reserve SECONDS]
+#       [--phases LIST] [--plan-only] [--reps N] [--install-toolchains]
+#       [--provider NAME] [--vm-size NAME] [--machine-note TEXT]
+#       [--zkvm-reps-n1 N] [--zkvm-reps-n24 N] [--zkvm-unit-budget SECONDS]
+#       [--checkpoint CMD] [--expected-image-id HEX]
 #
 # Phases (default: all, in this order):
-#   env noir-build issuer-scoped running-example solid-targets catalogue-native
-#   catalogue-consumer catalogue-wasm scaling running-example-1thread zkvm-build
-#   zkvm-executor zkvm-prove-rdfc zkvm-prove-merkle summary
-# A phase whose budget does not fit before --deadline (minus a reserve) is
-# skipped and recorded as such in progress.jsonl.
+#   env noir-build e7-controls e8-circuit e9-negative zkvm-build e8-zkvm-n1
+#   e14-roles e12-catalogue e13-scaling e8-zkvm-n2n4 e12-receipts e12-coverage
+#   e15-universal zkvm-executor summary
+# --phases takes a comma- or space-separated selection, in campaign order.
+# --plan-only writes and prints campaign-plan.json without running the phases.
+# Override standalone budgets with SPARQ_BENCH_BUDGET_<STEP> in seconds (upper
+# case, hyphens become underscores, see the step names in campaign-plan.json).
+# Proof units use --zkvm-unit-budget (default 5400) plus 60 seconds to finish
+# writing evidence. A step whose budget does not fit before --deadline minus
+# --reserve (default 1800 seconds) is skipped and recorded in progress.jsonl.
 set -euo pipefail
 
-repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
 out=''
 deadline=0
-phases='env noir-build issuer-scoped running-example solid-targets catalogue-native catalogue-consumer catalogue-wasm scaling running-example-1thread zkvm-build zkvm-executor zkvm-prove-rdfc zkvm-prove-merkle summary'
+phases=''
+plan_only=no
 reps=5
-wasm_reps=3
+zkvm_reps_n1=3
+zkvm_reps_n24=1
+zkvm_unit_budget=5400
 install=no
 checkpoint=''
 note="${SPARQ_BENCH_MACHINE_NOTE:-unspecified machine}"
+provider=unspecified
+vm_size=unspecified
 expected_image=''
 reserve=1800
+kill_grace=15
 while (($#)); do
   case $1 in
     --out) out=$2; shift 2 ;;
     --deadline) deadline=$2; shift 2 ;;
-    --phases) phases=${2//,/ }; shift 2 ;;
+    --phases) phases=${2//[[:space:],]/ }; shift 2 ;;
+    --plan-only) plan_only=yes; shift ;;
     --reps) reps=$2; shift 2 ;;
-    --wasm-reps) wasm_reps=$2; shift 2 ;;
+    --zkvm-reps-n1) zkvm_reps_n1=$2; shift 2 ;;
+    --zkvm-reps-n24) zkvm_reps_n24=$2; shift 2 ;;
+    --zkvm-unit-budget) zkvm_unit_budget=$2; shift 2 ;;
     --install-toolchains) install=yes; shift ;;
     --checkpoint) checkpoint=$2; shift 2 ;;
+    --provider) provider=$2; shift 2 ;;
+    --vm-size) vm_size=$2; shift 2 ;;
     --machine-note) note=$2; shift 2 ;;
     --expected-image-id) expected_image=$2; shift 2 ;;
     --reserve) reserve=$2; shift 2 ;;
@@ -48,10 +63,21 @@ while (($#)); do
   esac
 done
 [[ -n $out ]] || { echo 'usage: run-campaign.sh --out DIR [...]' >&2; exit 2; }
-case $out in "$repo"/*) echo 'refusing an output directory inside the repository' >&2; exit 2 ;; esac
+for number in "$deadline" "$reserve"; do
+  [[ $number =~ ^(0|[1-9][0-9]{0,11})$ ]] || { echo "invalid deadline or reserve: $number" >&2; exit 2; }
+done
+for number in "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" "$zkvm_unit_budget"; do
+  [[ $number =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid repetition count or unit budget: $number" >&2; exit 2; }
+done
+zkvm_outer_budget=$((zkvm_unit_budget + 60))
+out=$(realpath -m -- "$out")
+artifacts=$(realpath -m -- "${out}.artifacts")
+case $out in "$repo"|"$repo"/*) echo 'refusing an output directory inside the repository' >&2; exit 2 ;; esac
+case $artifacts in "$repo"|"$repo"/*|"$out"|"$out"/*) echo 'artifact directory must be outside the output and repository' >&2; exit 2 ;; esac
 mkdir -p "$out"/{env,noir,zkvm,logs}
-out=$(cd "$out" && pwd)
-export SPARQ_BENCH_MACHINE_NOTE=$note
+printf '%s\n' "${SPARQ_BENCH_ISSUER_GRAPH:-}" > "$out/env/issuer-graph.txt"
+export SPARQ_BENCH_MACHINE_NOTE=$note SPARQ_BENCH_MACHINE_PROVIDER=$provider SPARQ_BENCH_MACHINE_SIZE=$vm_size
+export SPARQ_BENCH_PROVIDER=$provider SPARQ_BENCH_VM_SIZE=$vm_size
 export CARGO_INCREMENTAL=0
 tools="${SPARQ_BENCH_TOOLS:-$HOME/.local/share/sparq-zk-paper}"
 crs="$tools/crs"
@@ -62,27 +88,34 @@ utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 log_progress() { # phase status [extra-json-fields]
   printf '{"phase":"%s","status":"%s","utc":"%s","epoch":%s%s}\n' "$1" "$2" "$(utc)" "$(now)" "${3:+,$3}" >> "$progress"
 }
-save_checkpoint() { if [[ -n $checkpoint ]]; then bash -c "$checkpoint" || true; fi; }
-remaining() { if ((deadline == 0)); then echo 999999999; else echo $((deadline - reserve - $(now))); fi; }
+save_checkpoint() {
+  [[ -n $checkpoint ]] || return 0
+  local budget=60 left
+  if ((deadline)); then
+    left=$((deadline - $(now) - 6))
+    ((left > 0)) || return 0
+    ((budget > left)) && budget=$left
+  fi
+  timeout --kill-after=5s "${budget}s" bash -c "$checkpoint" || true
+}
 
-# run_phase NAME BUDGET_SECONDS COMMAND...: bounded, logged, never aborts the campaign.
+# A failed command still publishes its output and exit status before advancing.
 run_phase() {
-  local name=$1 budget=$2 left status start
-  shift 2
-  left=$(remaining)
-  if ((left < 60)); then log_progress "$name" skipped_no_time; save_checkpoint; return 0; fi
-  ((budget > left)) && budget=$left
-  log_progress "$name" started "\"budget_s\":$budget"
-  save_checkpoint
+  local phase=$1 unit=$2 budget=$3 status=0 start
+  shift 3
+  local fields="\"unit\":\"$unit\",\"budget_s\":$budget"
   start=$(now)
-  set +e
-  timeout --signal=TERM --kill-after=120s "${budget}s" "$@" > "$out/logs/$name.log" 2>&1
-  status=$?
-  set -e
-  tail -c 4096 "$out/logs/$name.log" > "$out/logs/$name.tail.txt" || true
-  log_progress "$name" finished "\"exit_status\":$status,\"elapsed_s\":$(($(now) - start))"
+  if ((deadline && start + budget + kill_grace >= deadline - reserve)); then
+    log_progress "$phase" skipped_no_time "$fields"
+    save_checkpoint
+    return 0
+  fi
+  log_progress "$phase" started "$fields"
+  timeout --signal=TERM --kill-after="${kill_grace}s" "${budget}s" \
+    bash -euo pipefail -c '"$@"' bash "$@" > "$out/logs/$unit.log" 2>&1 || status=$?
+  tail -c 4096 "$out/logs/$unit.log" > "$out/logs/$unit.tail.txt" || true
+  log_progress "$phase" finished "$fields,\"exit_status\":$status,\"elapsed_s\":$(($(now) - start))"
   save_checkpoint
-  return 0
 }
 
 install_toolchains() {
@@ -130,148 +163,310 @@ install_toolchains() {
   fi
 }
 
-if [[ $install == yes ]]; then install_toolchains; fi
-# Prefer campaign-installed tools; fall back to whatever is already on PATH.
-for d in "$tools/node/bin" "$tools/nargo/bin" "$tools/bb" "$tools/risc0/bin"; do
-  [[ -d $d ]] && PATH="$d:$PATH"
-done
-export PATH
-if [[ -z ${RISC0_SERVER_PATH:-} && -x $tools/risc0/bin/r0vm ]]; then
-  export RISC0_HOME="$tools/risc0/home" RISC0_SERVER_PATH="$tools/risc0/bin/r0vm"
+# Include the campaign paths before installation so later phases see the tools
+# installed by the bounded build subprocess.
+export PATH="$tools/node/bin:$tools/nargo/bin:$tools/bb:$tools/risc0/bin:$PATH"
+if [[ -z ${RISC0_SERVER_PATH:-} ]]; then
+  if [[ $install == yes || -x $tools/risc0/bin/r0vm ]]; then
+    export RISC0_HOME="$tools/risc0/home" RISC0_SERVER_PATH="$tools/risc0/bin/r0vm"
+  else
+    RISC0_SERVER_PATH=$(command -v r0vm || true)
+    export RISC0_SERVER_PATH
+  fi
 fi
 unset RISC0_DEV_MODE
 export RISC0_BUILD_LOCKED=1
-export SPARQ_NARGO=${SPARQ_NARGO:-$(command -v nargo)} SPARQ_BB=${SPARQ_BB:-$(command -v bb)}
+
+toolchain_versions() {
+  printf 'nargo %s\n' "$("${SPARQ_NARGO:-nargo}" --version 2>/dev/null || echo absent)"
+  printf 'bb %s\n' "$("${SPARQ_BB:-bb}" --version 2>/dev/null || echo absent)"
+  printf 'node %s\n' "$(node --version 2>/dev/null || echo absent)"
+  printf 'rustc %s\n' "$(RUSTUP_AUTO_INSTALL=0 rustc -V 2>/dev/null || echo absent)"
+  printf 'r0vm %s\n' "$("${RISC0_SERVER_PATH:-r0vm}" --version 2>/dev/null || echo absent)"
+}
 
 phase_env() {
   local e=$out/env
-  lscpu > "$e/lscpu.txt"; lscpu --json > "$e/lscpu.json" || true
-  cat /proc/meminfo > "$e/meminfo.txt"; uname -a > "$e/uname.txt"
+  lscpu > "$e/lscpu.txt"
+  lscpu --json > "$e/lscpu.json" || true
+  cat /proc/meminfo > "$e/meminfo.txt"
+  uname -a > "$e/uname.txt"
   cat /etc/os-release > "$e/os-release.txt" 2>/dev/null || true
   nproc > "$e/nproc.txt"
   { cat /sys/fs/cgroup/memory.max; cat /sys/fs/cgroup/cpu.max; } > "$e/cgroup.txt" 2>/dev/null || true
   {
     echo "commit $(git -C "$repo" rev-parse HEAD)"
     echo "dirty $(git -C "$repo" status --porcelain | wc -l)"
-    echo "nargo $(nargo --version | tr '\n' ' ')"
-    echo "bb $(bb --version)"
-    echo "node $(node --version)"
-    echo "rustc $(cd "$repo" && rustc -V)"
-    echo "r0vm $(r0vm --version 2>/dev/null || echo absent)"
-    echo "note $note"
+    printf 'provider %s\nvm_size %s\nnote %s\n' "$SPARQ_BENCH_PROVIDER" "$SPARQ_BENCH_VM_SIZE" "$note"
+    toolchain_versions
   } > "$e/toolchains.txt" 2>&1
   uptime > "$e/uptime-start.txt"
-  ps -eo pid,pcpu,pmem,rss,etime,comm --sort=-pcpu | head -25 > "$e/processes-start.txt"
+  ps -eo pid,pcpu,pmem,rss,etime,comm --sort=-pcpu | sed -n '1,25p' > "$e/processes-start.txt"
+}
+
+stamp_build() {
+  local dirty
+  SPARQ_BENCH_BUILD_COMMIT=$(git rev-parse HEAD)
+  dirty=$(git status --porcelain)
+  SPARQ_BENCH_BUILD_DIRTY=false
+  if [[ -n $dirty ]]; then SPARQ_BENCH_BUILD_DIRTY=true; fi
+  export SPARQ_BENCH_BUILD_COMMIT SPARQ_BENCH_BUILD_DIRTY
 }
 
 bench_bin="$repo/target/release/examples/paper_bench"
 phase_noir_build() {
   cd "$repo"
+  if [[ $install == yes ]]; then install_toolchains; fi
+  mkdir -p "$crs"
+  export CARGO_TARGET_DIR="$repo/target"
+  stamp_build
   cargo build --locked --release -p sparq-zk-query --example paper_bench
+  toolchain_versions > "$out/env/noir-toolchains.txt"
+  sha256sum "$bench_bin" > "$out/noir/binaries.sha256.txt"
   npm ci --ignore-scripts --prefix js/zk-query
   node js/zk-query/scripts/build.mjs
-  # Compiles all catalogue programs once and checks them against their pins.
+  # Prepares and checks the pinned catalogue programs.
   node js/zk-query/scripts/build-circuits.mjs --cache "$tools/catalogue-cache"
 }
 
-# The native Rust harness runs bb and nargo with every core (a holder's native
-# prover); the published Node native backend pins one thread, so the Node
-# phases below measure that configuration. Override with SPARQ_BENCH_THREADS.
+# Rust proof runs use all available cores by default. The Node catalogue
+# harness supplies its own one-thread defaults.
 threads=${SPARQ_BENCH_THREADS:-$(nproc)}
-noir_suite() { # suite run-name [extra args]
-  local suite=$1 name=$2
-  shift 2
-  HARDWARE_CONCURRENCY=$threads RAYON_NUM_THREADS=$threads "$bench_bin" --suite "$suite" --reps "$reps" --crs "$crs" --run-id "$name" \
-    --out "$out/noir/$name.jsonl" --node-verify --resume "$@"
-  "$bench_bin" summarize "$out/noir/$name.jsonl" --out "$out/noir/$name.summary.json" --md "$out/noir/$name.summary.md"
-}
-phase_running_example() { noir_suite running-example running-example; }
-# Q1 issuer-scoped and its control cases: one program per query, reused across
-# its controls (the first record is the cold setup). The capacity probes that find
-# the first refused input are admission-only. SPARQ_BENCH_ISSUER_GRAPH selects the
-# reserved verified-issuer graph form of the queries.
-phase_issuer_scoped() {
-  noir_suite issuer-scoped issuer-scoped --compile-once
-  "$bench_bin" --suite issuer-scoped-capacity --reps 1 --host-only --run-id issuer-scoped-capacity \
-    --out "$out/noir/issuer-scoped-capacity.jsonl" --resume
-  "$bench_bin" summarize "$out/noir/issuer-scoped-capacity.jsonl" --out "$out/noir/issuer-scoped-capacity.summary.json" \
-    --md "$out/noir/issuer-scoped-capacity.summary.md"
-}
-phase_catalogue_consumer() { noir_suite catalogue-consumer catalogue-consumer; }
-phase_solid_targets() { noir_suite solid-targets solid-targets; }
-# Single-threaded native reference for the running example (Node's thread setting).
-phase_running_example_1thread() {
-  threads=1 noir_suite running-example running-example-1thread --case q1-false,q1-true,q2
-}
-phase_scaling() {
-  HARDWARE_CONCURRENCY=$threads RAYON_NUM_THREADS=$threads "$bench_bin" --suite scaling --reps 1 --crs "$crs" --run-id scaling --out "$out/noir/scaling.jsonl" \
-    --prove-upto-log2 "${SPARQ_BENCH_PROVE_UPTO_LOG2:-22}" --resume
-  "$bench_bin" summarize "$out/noir/scaling.jsonl" --out "$out/noir/scaling.summary.json" --md "$out/noir/scaling.summary.md"
-}
-phase_catalogue_native() {
-  HARDWARE_CONCURRENCY=$threads RAYON_NUM_THREADS=$threads "$bench_bin" --suite catalogue-n0 --reps "$reps" --crs "$crs" --run-id catalogue-n0 --out "$out/noir/catalogue-n0.jsonl" --node-verify --resume
-  "$bench_bin" summarize "$out/noir/catalogue-n0.jsonl" --out "$out/noir/catalogue-n0.summary.json" --md "$out/noir/catalogue-n0.summary.md"
-  node "$repo/js/zk-query/scripts/paper-bench.mjs" --backend native --reps "$reps" --out "$out/noir/node-native.jsonl" --resume
-}
-phase_catalogue_wasm() {
-  node "$repo/js/zk-query/scripts/paper-bench.mjs" --backend wasm --reps "$wasm_reps" --out "$out/noir/node-wasm.jsonl" --resume
+summarize_noir() {
+  local name=$1
+  if [[ -f $out/noir/$name.jsonl ]]; then
+    "$bench_bin" summarize "$out/noir/$name.jsonl" --out "$out/noir/$name.summary.json" \
+      --md "$out/noir/$name.summary.md"
+  fi
 }
 
-sweep_bin="$repo/zk/sparql-evaluator/target/release/examples/paper_sweep"
+noir_suite() { # suite reps [extra args]
+  local suite=$1 count=$2 status=0
+  shift 2
+  HARDWARE_CONCURRENCY=$threads RAYON_NUM_THREADS=$threads "$bench_bin" --suite "$suite" \
+    --reps "$count" --run-id "$suite" --out "$out/noir/$suite.jsonl" --resume "$@" || status=$?
+  summarize_noir "$suite" || { if ((status == 0)); then status=1; fi; }
+  return "$status"
+}
+
+phase_controls() {
+  local suite status=0
+  for suite in issuer-scoped issuer-scoped-capacity; do
+    "$bench_bin" manifest --suite "$suite" --out "$out/noir/$suite.manifest.json" || status=$?
+  done
+  noir_suite issuer-scoped "$reps" --crs "$crs" --compile-once --node-verify || status=$?
+  noir_suite issuer-scoped-capacity 1 --host-only || status=$?
+  return "$status"
+}
+
+phase_catalogue_node() {
+  local status=0
+  node "$repo/js/zk-query/scripts/paper-bench.mjs" --backend native --reps "$reps" \
+    --out "$out/noir/node-native.jsonl" --resume || status=$?
+  summarize_noir node-native || { if ((status == 0)); then status=1; fi; }
+  return "$status"
+}
+
+zkvm_target="$repo/zk/sparql-evaluator/target"
+sweep_bin="$zkvm_target/release/examples/paper_sweep"
+authrdf_dir="$artifacts/guest-v5"
+exact_dir="$artifacts/guest-exact"
+retained_q1u="$artifacts/retained-q1u-n1"
+driver_path="$artifacts/vcq-authenticated-genuine-path.txt"
+
 phase_zkvm_build() {
   cd "$repo"
-  cargo build --locked --release --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features phase-cycles --example paper_sweep
-  cargo run --locked --release --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example export_authrdf_guest -- "$out/zkvm/guest"
-  cp "$out/zkvm/guest/pin.json" "$out/zkvm/guest-pin.json"
-  rm -rf "$out/zkvm/guest"
+  export CARGO_TARGET_DIR="$zkvm_target"
+  stamp_build
+  local -a cargo_args=(--locked --release --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator)
+  cargo build "${cargo_args[@]}" --features phase-cycles \
+    --example paper_sweep --example export_authrdf_guest --example export_guest
+  local driver
+  driver=$(cargo test "${cargo_args[@]}" --features phase-cycles,vcq-authenticated \
+    --test vcq_authenticated_genuine --no-run --message-format=json | python3 -c '
+import json, sys
+
+paths = []
+for line in sys.stdin:
+    item = json.loads(line)
+    if (item["reason"] == "compiler-artifact" and
+            item["target"]["name"] == "vcq_authenticated_genuine" and item.get("executable")):
+        paths.append(item["executable"])
+if len(paths) != 1:
+    sys.exit("expected a single vcq_authenticated_genuine executable from cargo")
+print(paths[0])
+')
+  mkdir -p "$artifacts"
+  printf '%s\n' "$driver" > "$driver_path"
+  "$zkvm_target/release/examples/export_authrdf_guest" "$authrdf_dir"
+  "$zkvm_target/release/examples/export_guest" "$exact_dir"
+  cp "$authrdf_dir/pin.json" "$out/zkvm/guest-pin.json"
+  cp "$exact_dir/pin.json" "$out/zkvm/guest-exact-pin.json"
   python3 - "$out/zkvm/guest-pin.json" "$expected_image" > "$out/zkvm/guest-image.json" <<'PIN'
-import json,struct,sys
-pin=json.load(open(sys.argv[1]));observed=struct.pack('<8I',*pin['image_id']).hex()
-expected=sys.argv[2] or None
-print(json.dumps(dict(image_id_hex=observed,expected_image_id_hex=expected,matches_expected=None if expected is None else observed==expected)))
+import json, struct, sys
+with open(sys.argv[1]) as pin:
+    observed = struct.pack('<8I', *json.load(pin)['image_id']).hex()
+expected = sys.argv[2] or None
+print(json.dumps(dict(image_id_hex=observed, expected_image_id_hex=expected,
+                      matches_expected=None if expected is None else observed == expected)))
 PIN
-  sha256sum "$sweep_bin" "$RISC0_SERVER_PATH" > "$out/zkvm/binaries.sha256"
+  sha256sum "$sweep_bin" "$zkvm_target/release/examples/export_authrdf_guest" \
+    "$zkvm_target/release/examples/export_guest" "$driver" "${RISC0_SERVER_PATH:-r0vm}" \
+    > "$out/zkvm/binaries.sha256.txt"
 }
-phase_zkvm_executor() {
-  "$sweep_bin" --set main --execute --phases > "$out/zkvm/executor-main.jsonl"
-  # The issuer-scoped controls in the zkVM's own form (cred:issuer over the merged graph).
-  "$sweep_bin" --set scoped --execute --phases > "$out/zkvm/executor-scoped.jsonl"
+
+phase_matched() {
+  local unit=$1 count=$2
+  local -a retain=()
+  mkdir -p "$out/zkvm/matched"
+  if [[ $unit == q1u-n1 && ! -e $retained_q1u ]]; then
+    mkdir -p "$artifacts"
+    retain=(--retain "$retained_q1u")
+  fi
+  "$sweep_bin" --set matched --only "$unit" --suite eddsa --mode hidden \
+    --prove "$count" --timeout-seconds "$zkvm_unit_budget" "${retain[@]}" > "$out/zkvm/matched/$unit.jsonl"
 }
-zkvm_prove() { # suite
-  local suite=$1
-  /usr/bin/time -v -o "$out/zkvm/prove-$suite-hidden-n1-q1.time-v.txt" \
-    "$sweep_bin" --set main --execute --prove 1 --suite "$suite" --mode hidden --n 1 --only q1-ask-payment-returned \
-    > "$out/zkvm/prove-$suite-hidden-n1-q1.jsonl"
+
+phase_role_issuers() {
+  local status=0
+  noir_suite issuer-signing 5 || status=$?
+  "$sweep_bin" --set roles --reps 5 > "$out/zkvm/roles-issuer.jsonl" || status=$?
+  return "$status"
 }
+
+phase_role_verifier() {
+  local mode=$1
+  local -a proof=(--prove 1 --n 1 --timeout-seconds "$zkvm_unit_budget")
+  if [[ $mode == hidden && -s $retained_q1u/answer.json && -s $retained_q1u/request.json &&
+    -s $retained_q1u/credential-count.json ]]; then
+    proof=(--proof-dir "$retained_q1u")
+  fi
+  "$sweep_bin" --set roles --mode "$mode" --reps 5 "${proof[@]}" > "$out/zkvm/roles-$mode.jsonl"
+}
+
+phase_receipt() {
+  local case_id=$1 record_dir="$out/zkvm/receipts/$1" attempt driver status=0
+  read -r driver < "$driver_path"
+  mkdir -p "$artifacts/receipts" "$record_dir"
+  attempt=$(mktemp -d "$artifacts/receipts/$case_id.XXXXXX")
+  python3 "$repo/zk/sparql-evaluator/scripts/paper_receipt_evidence.py" \
+    --only "$case_id" --sweep "$sweep_bin" --driver "$driver" \
+    --authrdf-artifacts "$authrdf_dir" --exact-artifacts "$exact_dir" --out "$attempt/$case_id" \
+    --timeout-seconds "$zkvm_unit_budget" > "$record_dir/evidence.jsonl" || status=$?
+  if [[ -f $attempt/$case_id/driver.log ]]; then
+    tail -c 4096 "$attempt/$case_id/driver.log" > "$record_dir/driver.tail.txt"
+  fi
+  return "$status"
+}
+
+phase_sweep() {
+  local name=$1
+  shift
+  "$sweep_bin" "$@" > "$out/zkvm/$name.jsonl"
+}
+
 phase_summary() {
   uptime > "$out/env/uptime-end.txt"
   du -sh "$out" > "$out/env/output-size.txt"
 }
 
-export out repo note tools crs bench_bin sweep_bin reps wasm_reps threads expected_image
-export -f phase_env phase_noir_build noir_suite phase_running_example phase_solid_targets \
-  phase_issuer_scoped phase_catalogue_consumer \
-  phase_running_example_1thread phase_catalogue_native phase_catalogue_wasm phase_scaling \
-  phase_zkvm_build phase_zkvm_executor zkvm_prove phase_summary
-for phase in $phases; do
-  case $phase in
-    env) run_phase env 600 bash -c phase_env ;;
-    noir-build) run_phase noir-build 14400 bash -c phase_noir_build ;;
-    running-example) run_phase running-example 21600 bash -c phase_running_example ;;
-    issuer-scoped) run_phase issuer-scoped 21600 bash -c phase_issuer_scoped ;;
-    catalogue-consumer) run_phase catalogue-consumer 14400 bash -c phase_catalogue_consumer ;;
-    solid-targets) run_phase solid-targets 14400 bash -c phase_solid_targets ;;
-    running-example-1thread) run_phase running-example-1thread 7200 bash -c phase_running_example_1thread ;;
-    catalogue-native) run_phase catalogue-native 14400 bash -c phase_catalogue_native ;;
-    catalogue-wasm) run_phase catalogue-wasm 7200 bash -c phase_catalogue_wasm ;;
-    scaling) run_phase scaling 21600 bash -c phase_scaling ;;
-    zkvm-build) run_phase zkvm-build 7200 bash -c phase_zkvm_build ;;
-    zkvm-executor) run_phase zkvm-executor 10800 bash -c phase_zkvm_executor ;;
-    zkvm-prove-rdfc) run_phase zkvm-prove-rdfc 14400 bash -c 'zkvm_prove eddsa' ;;
-    zkvm-prove-merkle) run_phase zkvm-prove-merkle 14400 bash -c 'zkvm_prove merkle' ;;
-    summary) run_phase summary 300 bash -c phase_summary ;;
-    *) echo "unknown phase: $phase" >&2; exit 2 ;;
-  esac
-done
+# One schedule drives both the resolved plan and execution. Repeated phases
+# have independent timeouts and checkpoints for each unit.
+campaign() {
+  local step=$1 unit noir_ids=E7,E8,E9,E12,E13,E14,E15
+  "$step" env "$noir_ids" env 120 phase_env
+  "$step" noir-build "$noir_ids" noir-build 7200 phase_noir_build
+  "$step" e7-controls E7 e7-controls 7200 phase_controls
+  "$step" e8-circuit E8 e8-circuit 10800 noir_suite running-example "$reps" --crs "$crs" --node-verify
+  "$step" e9-negative E9 e9-negative 3600 noir_suite issuer-scoped-negative 1 --crs "$crs"
+  "$step" zkvm-build E8,E12,E14 zkvm-build 7200 phase_zkvm_build
+  for unit in q1u-n1 q2-n1 q4-n1; do
+    "$step" e8-zkvm-n1 E8 "matched-$unit" unit phase_matched "$unit" "$zkvm_reps_n1"
+  done
+  "$step" e14-roles E14 e14-roles-issuers 300 phase_role_issuers
+  "$step" e14-roles E14 e14-roles-hidden unit phase_role_verifier hidden
+  "$step" e14-roles E14 e14-roles-revealed unit phase_role_verifier revealed
+  "$step" e12-catalogue E12 e12-catalogue-node 5400 phase_catalogue_node
+  "$step" e12-catalogue E12 e12-catalogue-corpus 3600 "$bench_bin" corpus \
+    --case-timeout 120 --resume --out "$out/noir/corpus.json"
+  "$step" e13-scaling E13 e13-scaling 7200 noir_suite scaling 1 --crs "$crs" \
+    --prove-upto-log2 "${SPARQ_BENCH_PROVE_UPTO_LOG2:-22}" --pinned-crs-only
+  for unit in q1u-n2 q2-n2 q4-n2 q1u-n4 q2-n4 q4-n4; do
+    "$step" e8-zkvm-n2n4 E8 "matched-$unit" unit phase_matched "$unit" "$zkvm_reps_n24"
+  done
+  for unit in ask-false-holder-declared ask-true-verifier-agreed construct-holder-declared \
+    construct-verifier-agreed select-bag-holder-declared select-bag-row-bound \
+    ask-false-payment-verifier-agreed ask-false-payment-holder-declared; do
+    "$step" e12-receipts E12 "receipt-$unit" unit phase_receipt "$unit"
+  done
+  "$step" e12-coverage E12 e12-coverage 1800 phase_sweep coverage --set coverage --execute
+  "$step" e15-universal E15 e15-universal 1800 noir_suite issuer-scoped-universal 1 --crs "$crs" --compile-once --node-verify
+  "$step" zkvm-executor '' zkvm-executor-main 7200 phase_sweep executor-main --set main --execute --phases
+  "$step" zkvm-executor '' zkvm-executor-scoped 3600 phase_sweep executor-scoped --set scoped --execute --phases
+  "$step" summary '' summary 300 phase_summary
+}
+
+step_budget() {
+  if [[ $2 == unit ]]; then
+    echo "$zkvm_outer_budget"
+  else
+    local key=${1^^}
+    key=SPARQ_BENCH_BUDGET_${key//-/_}
+    local budget=${!key:-$2}
+    [[ $budget =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid $key: $budget" >&2; return 2; }
+    echo "$budget"
+  fi
+}
+
+plan_step() {
+  local budget
+  budget=$(step_budget "$3" "$4")
+  printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$budget"
+}
+
+run_step() {
+  local phase=$1 unit=$3 budget
+  budget=$(step_budget "$unit" "$4")
+  shift 4
+  if [[ -z ${phases// /} || " $phases " == *" $phase "* ]]; then
+    run_phase "$phase" "$unit" "$budget" "$@"
+  fi
+}
+
+# Validate the selection and budgets together before starting any command.
+campaign plan_step | python3 -c '
+import json, sys
+
+selection, deadline, reserve, unit_budget, reps, n1, n24, provider, vm_size = sys.argv[1:]
+selected = set(selection.split())
+phases = {}
+for line in sys.stdin:
+    phase, evidence, unit, budget = line.rstrip("\n").split("\t")
+    entry = phases.setdefault(phase, dict(phase=phase, evidence_ids=evidence.split(",") if evidence else [],
+                                          budget_s=0, units=[]))
+    entry["budget_s"] += int(budget)
+    entry["units"].append(dict(unit=unit, budget_s=int(budget)))
+if unknown := selected - phases.keys():
+    sys.exit("unknown phase: " + ", ".join(sorted(unknown)))
+plan = dict(deadline_epoch=int(deadline) or None, reserve_s=int(reserve), provider=provider, vm_size=vm_size,
+            zkvm_unit_budget_s=int(unit_budget), reps=int(reps), zkvm_reps_n1=int(n1), zkvm_reps_n24=int(n24),
+            phases=[entry for phase, entry in phases.items() if not selected or phase in selected])
+json.dump(plan, sys.stdout, indent=2)
+print()
+' "$phases" "$deadline" "$reserve" "$zkvm_unit_budget" "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" \
+  "$provider" "$vm_size" > "$out/campaign-plan.json"
+if [[ $plan_only == yes ]]; then
+  cat "$out/campaign-plan.json"
+  exit 0
+fi
+
+export out repo note tools crs install bench_bin sweep_bin zkvm_target expected_image reps threads
+export artifacts authrdf_dir exact_dir retained_q1u driver_path zkvm_unit_budget
+export -f install_toolchains toolchain_versions phase_env stamp_build phase_noir_build summarize_noir noir_suite \
+  phase_controls phase_catalogue_node phase_zkvm_build phase_matched phase_role_issuers phase_role_verifier \
+  phase_receipt phase_sweep phase_summary
+cd "$repo"
+save_checkpoint
+campaign run_step
 log_progress campaign complete
 save_checkpoint

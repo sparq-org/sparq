@@ -96,9 +96,10 @@ The legacy sets use the campaign's `/usr/bin/time -v` boundary for peak memory.
 ## Campaign evidence
 
 The additional sets emit `sparq.zk-paper-evidence.v2` JSONL with
-`schema_revision`, `build_commit`, `image_id` and `dev_mode`. Set
-`SPARQ_BENCH_BUILD_COMMIT` when compiling at the frozen checkout. An unset
-build stamp appears as JSON null. The image ID is the digest in the same
+`schema_revision`, `build_commit`, `build_dirty`, `image_id` and `dev_mode`.
+Set `SPARQ_BENCH_BUILD_COMMIT` and a `true` or `false` value for
+`SPARQ_BENCH_BUILD_DIRTY` when compiling. Unset build stamps appear as JSON
+null. The image ID is the digest in the same
 little-endian hex representation as the campaign guest pin. Use the
 campaign's RISC Zero environment, keep `RISC0_DEV_MODE` unset and set
 `SPARQ_BENCH_PROVIDER` and `SPARQ_BENCH_VM_SIZE` to identify the VM.
@@ -107,6 +108,8 @@ campaign's RISC Zero environment, keep `RISC0_DEV_MODE` unset and set
 source /root/bench-env.sh
 unset RISC0_DEV_MODE
 export SPARQ_BENCH_BUILD_COMMIT="$(git rev-parse HEAD)"
+export SPARQ_BENCH_BUILD_DIRTY=false
+if [ -n "$(git status --porcelain)" ]; then export SPARQ_BENCH_BUILD_DIRTY=true; fi
 export SPARQ_BENCH_PROVIDER=Azure SPARQ_BENCH_VM_SIZE=Standard_D8s_v5
 campaign_target="$PWD/zk/sparql-evaluator/target"
 cargo_bench() {

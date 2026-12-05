@@ -393,6 +393,7 @@ apt-get install -y xz-utils
 SPARQ_BENCH_MACHINE_NOTE='Azure Standard_D8s_v5 uksouth, dedicated VM, campaign alone on the box' \
 SPARQ_BENCH_TOOLS=/root/sparq-zk-paper-tools SPARQ_BENCH_ISSUER_GRAPH='@ISSUER_GRAPH@' \
   bash bench/zk-paper/run-campaign.sh --out "$out/bench" --deadline "$deadline" --install-toolchains \
+  --provider Azure --vm-size Standard_D8s_v5 \
   --checkpoint 'bash /root/publish-paper.sh' --expected-image-id @EXPECTED_IMAGE_ID@
 printf '{"status":"finished","environment":"canonical","commit":"%s","launch_id":"@LAUNCH_ID@"}\n' "$freeze" > "$out/plan.json"
 
