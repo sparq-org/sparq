@@ -117,7 +117,11 @@ impl Builder {
         use Expression as E;
         if let Some((variable, constants)) = membership(e) {
             if let Some(v) = self.plan.variable_names.iter().position(|n| n == variable) {
-                if self.schema(input).contains(&(v as Var))
+                let v = v as Var;
+                // Captured variables can be unbound in the local table.
+                // The expression predicate reads the capture overlay.
+                if self.schema(input).contains(&v)
+                    && context.is_none_or(|c| !self.schema(c).contains(&v))
                     && constants.len() <= crate::plan::IN_CAPACITY
                 {
                     let start = self.plan.parameters.len() as ParameterId;
@@ -128,7 +132,7 @@ impl Builder {
                     }
                     let count = self.parameter(Parameter::Index(constants.len() as u32));
                     return Ok(Predicate::Membership {
-                        variable: v as Var,
+                        variable: v,
                         start,
                         count,
                     });
@@ -324,7 +328,7 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), vars)
             }
-            G::Graph { name, inner } if super::closed_graph::supported(inner) => {
+            G::Graph { name, inner } if super::closed_graph::supported(inner, name) => {
                 let selector = self.named_slot(name);
                 self.closed_graph_body(inner, context, &selector)
             }
@@ -488,22 +492,28 @@ fn uncorrelated_shape(p: &GraphPattern, bound: &mut Vec<String>) -> bool {
             uncorrelated_shape(left, bound) && uncorrelated_shape(right, bound)
         }
         G::Graph { name, inner } => {
+            if !uncorrelated_shape(inner, bound) {
+                return false;
+            }
             if let N::Variable(v) = name {
                 bound.push(v.as_str().into());
             }
-            uncorrelated_shape(inner, bound)
+            true
         }
         G::Filter { expr, inner } => {
+            let mut local = vec![];
             let mut used = vec![];
-            uncorrelated_shape(inner, bound)
+            let independent = uncorrelated_shape(inner, &mut local)
                 && expression_variables(expr, &mut used)
-                && used.iter().all(|v| bound.contains(v))
+                && used.iter().all(|v| local.contains(v));
+            bound.extend(local);
+            independent
         }
         _ => false,
     }
 }
 /// Collect the variables an expression reads; false for forms that see outside it.
-fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
+pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
     use Expression as E;
     match e {
         E::Variable(v) => {

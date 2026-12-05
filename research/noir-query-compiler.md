@@ -174,12 +174,12 @@ the generator emits the indexed expression gadget call. Native controls rebind
 the statement while retaining a trace that would match inactive padding, and
 require the operator relation to refuse it.
 
-Dataset assembly retains complete named copies and original signed counts. Its
-default view merges those facts and the method's issuer assertions; ordinary scans
-deduplicate the merged triples. The Noir representation keeps a parallel graph
-array beside rows and active flags. Issuer terms enter only after the envelope
-layer's trust check. The production method awaits that consumer and graph dispatch;
-the assembly helpers alone do not establish a target-query proof.
+Dataset assembly keeps the original signed counts and assigns each credential's
+claims a request-scoped named graph. Default scans deduplicate the merged claims.
+After the envelope checks issuer trust, the method places its issuer assertions
+in the reserved `vcq:verifiedIssuers` named graph. The Noir representation keeps
+graph names alongside rows and active flags. `GRAPH ?g` ranges over the
+credential graphs and the reserved graph.
 
 The production adapter contains raw witness structs and resource normalization.
 It constructs zero resource metadata and default graph openings, then calls the

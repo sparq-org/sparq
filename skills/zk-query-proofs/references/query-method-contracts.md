@@ -268,7 +268,8 @@ triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
 
-`Answer::release` includes both issuer vocabulary IRIs and canonical boolean terms for computed results, even if
+`Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
+the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
 

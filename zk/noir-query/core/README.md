@@ -118,7 +118,7 @@ Suite conversion obtains presentation-local graph names from the shared term
 constructor. The envelope integration can call `ops_core_suite::authenticate`,
 check its returned opaque suite object, and pass it to `from_authenticated`.
 `append_verified_issuer` consumes the envelope-authenticated issuer cell and adds
-a default-only assertion. Constant-list evaluation uses `evaluate_indexed` with
+an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list evaluation uses `evaluate_indexed` with
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 

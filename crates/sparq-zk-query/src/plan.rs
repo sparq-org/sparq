@@ -547,3 +547,29 @@ impl Encoding<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower::lower, Error};
+
+    #[test]
+    fn check_credential_counts_enforces_each_slots_public_bound() {
+        let plan = lower(
+            "ASK {}",
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap()
+        .with_credential_quad_bounds(&[2, 4])
+        .unwrap();
+        assert!(plan.check_credential_counts(&[2, 4]).is_ok());
+        assert!(matches!(
+            plan.check_credential_counts(&[3, 4]),
+            Err(Error::Capacity(reason)) if reason == "per-credential quad count"
+        ));
+    }
+}

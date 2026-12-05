@@ -1220,8 +1220,10 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     };
     use sparq_zk_query::{
         answer::Answer,
-        credential::{assemble_issuer_dataset, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        credential::{assemble_issuer_dataset, credential_graph, VERIFIED_ISSUER, VERIFIED_ISSUERS},
         interp::{evaluate_dataset, ResultValue},
+        plan::{Operator, Parameter, Slot},
+        plan_closed::ClosedOperator,
         witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
     let policy = authenticated::canonical_policy();
@@ -1243,59 +1245,143 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
         "_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n"
     ));
     let graph = sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap();
-    let (_, mut vocabulary) = fixture_support::dataset(document);
-    vocabulary.push(oxrdf::Literal::from(4).into());
+    let (_, vocabulary) = fixture_support::dataset(document);
+    let issuer_scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}");
+    let select_all_query = "SELECT * { ?s ?p ?o }";
+    let count_query = "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }";
+    let issuer_query = format!("SELECT ?issuer {{{issuer_scan}}}");
     for (query, count, ask) in [
-        ("SELECT * { ?s ?p ?o }".to_owned(), 4, None),
-        ("SELECT (COUNT(*) AS ?n) { ?s ?p ?o }".to_owned(), 1, None),
+        (select_all_query.to_owned(), 4, None),
+        (count_query.to_owned(), 1, None),
         (format!("ASK {{?g <{VERIFIED_ISSUER}> ?issuer}}"), 0, Some(false)),
         (format!("SELECT ?scope ?issuer {{GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer}}}}"), 1, None),
-        (format!("SELECT ?issuer {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}}"), 1, None),
+        (issuer_query.clone(), 1, None),
         (format!("ASK {{GRAPH ?g {{?s <urn:p> ?o}} GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> <urn:issuer>}}}}"), 0, Some(true)),
-        (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}}}}"), 0, Some(true)),
-        (format!("ASK {{VALUES ?issuer {{<urn:other>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}}}}}"), 0, Some(false)),
+        (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{{issuer_scan}}}}}"), 0, Some(true)),
+        (format!("ASK {{VALUES ?issuer {{<urn:other>}} FILTER EXISTS {{{issuer_scan}}}}}"), 0, Some(false)),
+        (format!("ASK {{GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer FILTER(?scope = <{VERIFIED_ISSUERS}>)}}}}"), 0, Some(false)),
+        (format!("ASK {{GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer}} FILTER(?scope = <{VERIFIED_ISSUERS}>)}}"), 0, Some(true)),
+        (format!("ASK {{GRAPH ?scope {{?g <{VERIFIED_ISSUER}> ?issuer}} FILTER EXISTS {{GRAPH ?scope {{?other <{VERIFIED_ISSUER}> ?signer FILTER(?scope = <{VERIFIED_ISSUERS}>)}}}}}}"), 0, Some(true)),
+        (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer FILTER(?issuer = <urn:issuer>)}}}}}}"), 0, Some(true)),
+        (format!("ASK {{VALUES ?issuer {{<urn:issuer>}} FILTER EXISTS {{GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer FILTER(?issuer IN (<urn:other>))}}}}}}"), 0, Some(false)),
         (format!("SELECT ?g {{GRAPH ?g {{}} VALUES ?g {{<{VERIFIED_ISSUERS}>}}}}"), 1, None),
         (format!("SELECT ?issuer {{GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?issuer}}}}}}"), 1, None),
     ] {
-        let plan = lower(&query, Bounds {credentials:1,quads_per_credential:4,rows_per_table:4}).unwrap();
-        let trace = evaluate_dataset(&plan,&dataset,&SuiteEncoder).unwrap();
+        let rows_per_table = if query == select_all_query || query == count_query {
+            4
+        } else {
+            2
+        };
+        let plan = lower(
+            &query,
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table,
+            },
+        )
+        .unwrap();
+        let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
-        match Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).unwrap() {
+        let answer = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).unwrap();
+        assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result, "{query}");
+        match answer {
             Answer::Ask(value) => assert_eq!(Some(value), ask, "{query}"),
-            Answer::Select { rows, .. } => assert_eq!(rows.len(), count, "{query}"),
+            Answer::Select { rows, .. } => {
+                assert_eq!(rows.len(), count, "{query}");
+                if query == count_query {
+                    assert_eq!(rows, vec![vec![Some(oxrdf::Literal::from(4).into())]]);
+                }
+            }
         }
-        let input = prover_toml_enveloped(&plan,&data,&trace,digest,[3;32],EnvelopeInput {
-            policy:&policy,evidence:&EnvelopeWitness::default(),revealed:None,
-        }).unwrap();
+        let render_trace = |trace, digest| {
+            prover_toml_enveloped(
+                &plan,
+                &data,
+                trace,
+                digest,
+                [3; 32],
+                EnvelopeInput {
+                    policy: &policy,
+                    evidence: &EnvelopeWitness::default(),
+                    revealed: None,
+                },
+            )
+            .unwrap()
+        };
+        let input = render_trace(&trace, digest);
         let package = sparq_zk_query::codegen::generate(&plan).unwrap();
         let workspace = fixture_support::Workspace::new(&package);
-        let driver = ProgramProver::new(&workspace.0,&package.name).unwrap();
-        driver.execute(&input,"canonical_graph").unwrap_or_else(|error| panic!("{query}: {error}"));
-        let parsed = parse(&input);
-        let mut altered = parsed.clone();
-        match trace.result {
-            ResultValue::Ask(value) => altered["result"] = json!(!value),
-            ResultValue::Select { .. } => change_field(&mut altered["result"]["rows"][0][0]["enc"]),
-        }
-        assert!(driver.execute(&render(&altered),"altered_graph_result").is_err(), "{query}");
-        let mut altered = parsed.clone();
-        let (scan, _) = trace.tables.iter().enumerate().find(|(_, table)| {
-            table.rows.first().is_some_and(|row| row.iter().any(|cell| cell.bound))
-        }).unwrap_or((0, &trace.tables[0]));
-        let table = &mut altered[&format!("t{scan}")];
-        if table["len"].as_u64() == Some(0) {
-            table["len"] = json!(1);
-        } else {
-            let last = table["len"].as_u64().unwrap() as usize - 1;
-            for cell in table["rows"][last].as_array_mut().unwrap() {
-                *cell = json!({"bound":false,"kind":0,"enc":"0","key_class":0,"key":"0","dt":"0","lang":"0","scope":0});
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver
+            .execute(&input, "canonical_graph")
+            .unwrap_or_else(|error| panic!("{query}: {error}"));
+        let reject = |input: &str, tag, reason| {
+            let error = driver.execute(input, tag).unwrap_err().to_string();
+            assert!(error.contains(reason), "{query}, {tag}: {error}");
+        };
+        let mut altered = trace.clone();
+        let reason = match &mut altered.result {
+            ResultValue::Ask(value) => {
+                *value = !*value;
+                "ASK result"
             }
-            table["len"] = json!(last);
+            ResultValue::Select { rows, .. } => {
+                rows.pop().unwrap();
+                "operator length"
+            }
+        };
+        reject(&render_trace(&altered, digest), "altered_graph_result", reason);
+
+        if query == issuer_query {
+            let parameter_is_iri = |id: u32, iri: &str| {
+                matches!(&plan.parameters()[id as usize],
+                    Parameter::Term(oxrdf::Term::NamedNode(n)) if n.as_str() == iri)
+            };
+            let scan = plan
+                .nodes()
+                .iter()
+                .position(|n| {
+                    matches!(
+                        &n.operator,
+                        Operator::Closed(ClosedOperator::GraphScan {
+                            selector: Slot::Parameter(graph),
+                            pattern: [_, Slot::Parameter(predicate), _],
+                            ..
+                        }) if parameter_is_iri(*graph, VERIFIED_ISSUERS)
+                            && parameter_is_iri(*predicate, VERIFIED_ISSUER)
+                    )
+                })
+                .unwrap();
+            let variable = plan.nodes()[scan]
+                .output
+                .variables
+                .iter()
+                .position(|&v| plan.variable_names()[v as usize] == "g")
+                .unwrap();
+            let different_digest = [8; 32];
+            let mut altered = trace.clone();
+            let cell = &mut altered.tables[scan].rows[0][variable];
+            assert_eq!(*cell, credential_graph(digest, 0).unwrap());
+            *cell = credential_graph(different_digest, 0).unwrap();
+            // The result projects only ?issuer, so downstream relations still
+            // accept the table with a different private ?g binding.
+            reject(
+                &render_trace(&altered, digest),
+                "altered_issuer_scan",
+                "operator rows",
+            );
+            let altered_request = render_trace(&trace, different_digest);
+            reject(&altered_request, "rebound_graph_request", "operator rows");
+
+            let mut stale = parse(&input);
+            stale["statement_binding"] = parse(&altered_request)["statement_binding"].clone();
+            reject(
+                &render(&stale),
+                "stale_graph_request_binding",
+                "authenticated statement binding",
+            );
         }
-        assert!(driver.execute(&render(&altered),"altered_graph_table").is_err(), "{query}");
-        let mut altered = parsed;
-        change_field(&mut altered["request_digest"][0]);
-        assert!(driver.execute(&render(&altered),"altered_graph_request").is_err(), "{query}");
         eprintln!("Issuer dataset controls passed for {query}");
     }
     support::complete(gate);
