@@ -5,7 +5,7 @@ mod measure;
 #[path = "paper_bench/report.rs"]
 mod report;
 
-use cases::{answer_json, same_answer, Case, Fixture};
+use cases::{answer_json, AnswerCheck, Case, Fixture};
 use measure::Tools;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -269,7 +269,8 @@ impl Run {
             },
             "plan_hash": null, "rep": rep, "compile_cache": if reused { "reused" } else { "cold" },
             "status": null, "refusal": null, "error": null, "expected_answer": null,
-            "answer": null, "answer_matches": null, "node_status": null, "node_reason": null,
+            "answer": null, "answer_check": null, "answer_matches": null,
+            "node_status": null, "node_reason": null,
             "node_verify_scope": null, "node_verified": null,
             "tool_calls": [], "environment": environment,
         });
@@ -348,7 +349,8 @@ impl Run {
             .map(|node| node.output.capacity)
             .collect::<Vec<_>>());
         record["intermediate_rows"] = json!(fixture.intermediate_rows(&plan)?);
-        check_answer(case, &fixture, &interpreted, record)?;
+        let answer_check = case.answer_check(&fixture)?;
+        check_answer(&answer_check, &fixture, &interpreted, record)?;
         if self.options.host_only {
             record["skip_reason"] = json!("host-only fixture validation");
             return Ok("skipped");
@@ -400,7 +402,7 @@ impl Run {
             fs::write(&artifact, serde_json::to_vec(&prepared.artifact)?)?;
             self.tools.gates(record, &artifact)?;
         }
-        self.prove(case, &fixture, prepared_run, record, rep)?;
+        self.prove(case, &fixture, prepared_run, record, rep, &answer_check)?;
         Ok("ok")
     }
 
@@ -438,6 +440,7 @@ impl Run {
         run: &PreparedRun,
         record: &mut Value,
         rep: usize,
+        answer_check: &AnswerCheck,
     ) -> AnyResult<()> {
         let prepared = &run.prepared;
         let request = make_request(case, fixture, prepared, rep)?;
@@ -482,7 +485,7 @@ impl Run {
             )
         })?;
         record["answer_source"] = json!("native-verified");
-        check_answer(case, fixture, &answer, record)?;
+        check_answer(answer_check, fixture, &answer, record)?;
         if self.options.node_verify {
             let workspace = scratch()?;
             if let Err(error) = measure::verify_node(
@@ -506,19 +509,19 @@ impl Run {
 }
 
 fn check_answer(
-    case: &Case,
+    check: &AnswerCheck,
     fixture: &Fixture,
     answer: &sparq_zk_query::answer::Answer,
     record: &mut Value,
 ) -> AnyResult<()> {
-    let ordered = case.query.to_ascii_uppercase().contains("ORDER BY");
     let expected = fixture.expected.as_ref().ok_or("expected answer missing")?;
     record["answer"] = answer_json(answer);
-    let expected_matches = same_answer(answer, expected, ordered);
+    record["answer_check"] = json!(check.name());
+    let expected_matches = check.matches(answer, expected);
     record["answer_matches"] = json!(expected_matches);
     if let Some(engine) = &fixture.engine_answer {
         record["engine_answer"] = answer_json(engine);
-        let matches = same_answer(answer, engine, ordered);
+        let matches = check.matches(answer, engine);
         record["engine_answer_matches"] = json!(matches);
         if !matches {
             return Err("answer differs from sparq-engine".into());
@@ -648,4 +651,70 @@ fn stage_libraries(zk: &Path, workspace: &Path) -> std::io::Result<()> {
         copy(&zk.join(dir), &workspace.join("zk").join(dir))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxrdf::NamedNode;
+    use sparq_zk_query::answer::Answer;
+
+    #[test]
+    fn unordered_slice_checks_both_oracles() -> AnyResult<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut case = cases::catalogue(&root, "catalogue-n0")?
+            .into_iter()
+            .find(|case| case.id == "slice")
+            .expect("catalogue slice case");
+        let mut fixture = case.issue()?;
+        fixture.check_engine(&case)?;
+        let expected = fixture.expected.clone().expect("sliced engine answer");
+        fixture.engine_answer = Some(expected.clone());
+        let check = case.answer_check(&fixture)?;
+
+        let select = |variable: &str, iris: &[&str]| Answer::Select {
+            variables: vec![variable.into()],
+            rows: iris
+                .iter()
+                .map(|iri| vec![Some(NamedNode::new_unchecked(*iri).into())])
+                .collect(),
+        };
+        let a = select("s", &["urn:a"]);
+        let b = select("s", &["urn:b"]);
+        assert!(expected == a || expected == b);
+        let alternative = if expected == a { b } else { a };
+
+        for (answer, matches) in [
+            (expected, true),
+            (alternative, true),
+            (select("s", &["urn:unknown"]), false),
+            (select("s", &[]), false),
+            (select("x", &["urn:a"]), false),
+        ] {
+            let mut record = json!({});
+            assert_eq!(
+                check_answer(&check, &fixture, &answer, &mut record).is_ok(),
+                matches
+            );
+            assert_eq!(record["answer_check"], "unordered-slice-subset");
+            assert_eq!(record["answer_matches"], matches);
+            assert_eq!(record["engine_answer_matches"], matches);
+        }
+
+        case.query = "SELECT ?s WHERE {?s <urn:p> ?x} LIMIT 2".into();
+        fixture.check_engine(&case)?;
+        let check = case.answer_check(&fixture)?;
+        let expected = fixture.expected.as_ref().expect("two-row engine answer");
+        assert!(check.matches(expected, expected));
+        assert!(!check.matches(&select("s", &["urn:a", "urn:a"]), expected));
+
+        case.query = "SELECT DISTINCT ?s WHERE {?s <urn:p> ?x} ORDER\nBY ?s LIMIT 2".into();
+        fixture.check_engine(&case)?;
+        let check = case.answer_check(&fixture)?;
+        let expected = fixture.expected.as_ref().expect("ordered engine answer");
+        assert_eq!(check.name(), "exact");
+        assert!(check.matches(&select("s", &["urn:a", "urn:b"]), expected));
+        assert!(!check.matches(&select("s", &["urn:b", "urn:a"]), expected));
+        Ok(())
+    }
 }

@@ -1,6 +1,9 @@
 use crate::{hex, AnyResult};
 use oxrdf::{Literal, NamedNode, Term};
 use serde_json::{json, Value};
+use spargebra::{algebra::GraphPattern, Query, SparqlParser};
+use sparq_core::Graph;
+use sparq_engine::PreparedQuery;
 use sparq_merkle_suite::{poseidon, Fr};
 use sparq_zk::{field::field_to_be_bytes_32, sig};
 use sparq_zk_query::{
@@ -14,7 +17,7 @@ use sparq_zk_query::{
     witness::{CredentialEvidence, EnvelopeWitness, HolderWitness, StatusWitness},
     Error,
 };
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path};
 
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -160,6 +163,43 @@ impl Case {
             Kind::Scaling { closed } => scaling_fixture(self, *closed),
             Kind::Scoped { control, .. } => scoped_fixture(self, *control),
         }
+    }
+
+    pub fn answer_check(&self, fixture: &Fixture) -> AnyResult<AnswerCheck> {
+        let Query::Select {
+            dataset,
+            pattern,
+            base_iri,
+        } = SparqlParser::new().parse_query(&self.query)?
+        else {
+            return Ok(AnswerCheck::Exact);
+        };
+
+        // Inspect only the outer SELECT modifiers, leaving subqueries intact.
+        let mut modifiers = &pattern;
+        if let GraphPattern::Slice { inner, .. } = modifiers {
+            modifiers = inner;
+        }
+        if let GraphPattern::Distinct { inner } | GraphPattern::Reduced { inner } = modifiers {
+            modifiers = inner;
+        }
+        if let GraphPattern::Project { inner, .. } = modifiers {
+            modifiers = inner;
+        }
+        if matches!(modifiers, GraphPattern::OrderBy { .. }) {
+            return Ok(AnswerCheck::Exact);
+        }
+
+        let GraphPattern::Slice { inner, .. } = pattern else {
+            return Ok(AnswerCheck::Unordered);
+        };
+        let unsliced = PreparedQuery::from(Query::Select {
+            dataset,
+            pattern: *inner,
+            base_iri,
+        });
+        let result = sparq_engine::query_prepared(&fixture.engine_graph(self)?, &unsliced)?;
+        Ok(AnswerCheck::UnorderedSliceSubset(result.rows))
     }
 
     fn plan(&self, bounds: Bounds, profile: OpeningProfile) -> Result<Plan, Error> {
@@ -507,7 +547,31 @@ pub(super) fn answer_json(answer: &Answer) -> Value {
     }
 }
 
-pub(super) fn same_answer(actual: &Answer, expected: &Answer, ordered: bool) -> bool {
+pub(super) enum AnswerCheck {
+    Exact,
+    Unordered,
+    UnorderedSliceSubset(Vec<Vec<Option<Term>>>),
+}
+
+impl AnswerCheck {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Unordered => "unordered",
+            Self::UnorderedSliceSubset(_) => "unordered-slice-subset",
+        }
+    }
+
+    pub fn matches(&self, actual: &Answer, expected: &Answer) -> bool {
+        match self {
+            Self::Exact => actual == expected,
+            Self::Unordered => same_unordered_answer(actual, expected),
+            Self::UnorderedSliceSubset(unsliced) => slice_subset(actual, expected, unsliced),
+        }
+    }
+}
+
+fn same_unordered_answer(actual: &Answer, expected: &Answer) -> bool {
     if let (
         Answer::Select {
             variables: left,
@@ -521,25 +585,48 @@ pub(super) fn same_answer(actual: &Answer, expected: &Answer, ordered: bool) -> 
     {
         let mut a = a.clone();
         let mut b = b.clone();
-        if !ordered {
-            a.sort_by_cached_key(|row| {
-                row.iter()
-                    .map(|term| term.as_ref().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-            });
-            b.sort_by_cached_key(|row| {
-                row.iter()
-                    .map(|term| term.as_ref().map(ToString::to_string))
-                    .collect::<Vec<_>>()
-            });
-        }
+        let row_key = |row: &Vec<Option<Term>>| {
+            row.iter()
+                .map(|term| term.as_ref().map(ToString::to_string))
+                .collect::<Vec<_>>()
+        };
+        a.sort_by_cached_key(row_key);
+        b.sort_by_cached_key(row_key);
         left == right && a == b
     } else {
         actual == expected
     }
 }
 
-fn engine_answer(query: &str, credentials: &[Credential]) -> AnyResult<Answer> {
+fn slice_subset(actual: &Answer, expected: &Answer, unsliced: &[Vec<Option<Term>>]) -> bool {
+    let (
+        Answer::Select { variables, rows },
+        Answer::Select {
+            variables: expected_variables,
+            rows: expected_rows,
+        },
+    ) = (actual, expected)
+    else {
+        return false;
+    };
+    if variables != expected_variables || rows.len() != expected_rows.len() {
+        return false;
+    }
+
+    let mut remaining = HashMap::new();
+    for row in unsliced {
+        *remaining.entry(row).or_insert(0) += 1;
+    }
+    rows.iter().all(|row| match remaining.get_mut(row) {
+        Some(count) if *count > 0 => {
+            *count -= 1;
+            true
+        }
+        _ => false,
+    })
+}
+
+fn engine_graph(credentials: &[Credential]) -> AnyResult<Graph> {
     let mut document = String::new();
     for (slot, credential) in credentials.iter().enumerate() {
         document.push_str(&credential.credential.document);
@@ -549,11 +636,14 @@ fn engine_answer(query: &str, credentials: &[Credential]) -> AnyResult<Answer> {
             credential::VERIFIED_ISSUER
         ));
     }
-    let graph = sparq_core::Graph::load_dataset(&document, "nquads")?;
+    Ok(Graph::load_dataset(&document, "nquads")?)
+}
+
+fn engine_answer(query: &str, graph: &Graph) -> AnyResult<Answer> {
     if query.trim_start().starts_with("ASK") || query.contains("\nASK") {
-        return Ok(Answer::Ask(sparq_engine::ask(&graph, query)?));
+        return Ok(Answer::Ask(sparq_engine::ask(graph, query)?));
     }
-    let result = sparq_engine::query(&graph, query)?;
+    let result = sparq_engine::query(graph, query)?;
     Ok(Answer::Select {
         variables: result.vars.iter().map(|v| v.as_str().into()).collect(),
         rows: result.rows,
@@ -996,22 +1086,27 @@ impl Fixture {
 
     pub fn check_engine(&mut self, case: &Case) -> AnyResult<()> {
         match case.kind {
-            Kind::N0(..) => self.expected = Some(engine_answer(&case.query, &self.credentials)?),
-            Kind::Payment | Kind::Scaling { .. } if self.expected.is_some() => {
-                self.engine_answer = Some(engine_answer(&case.query, &self.credentials)?);
+            Kind::N0(..) => {
+                self.expected = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
             }
-            Kind::Scoped {
-                ref issuer_graph, ..
-            } => {
-                self.engine_answer = Some(engine_answer_named(
-                    &case.query,
-                    &self.credentials,
-                    issuer_graph.as_deref(),
-                )?);
+            Kind::Payment | Kind::Scaling { .. } if self.expected.is_some() => {
+                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
+            }
+            Kind::Scoped { .. } => {
+                self.engine_answer = Some(engine_answer(&case.query, &self.engine_graph(case)?)?);
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn engine_graph(&self, case: &Case) -> AnyResult<Graph> {
+        match &case.kind {
+            Kind::Scoped { issuer_graph, .. } => {
+                engine_graph_named(&self.credentials, issuer_graph.as_deref())
+            }
+            _ => engine_graph(&self.credentials),
+        }
     }
 }
 
@@ -1396,14 +1491,10 @@ fn scoped_fixture(case: &Case, control: usize) -> AnyResult<Fixture> {
     Ok(fixture)
 }
 
-/// `engine_answer` over the method's input dataset: the merged claims as the
+/// The method's input dataset has the merged claims as the
 /// default graph, each credential also in its own named graph, and the
 /// verified-issuer triples in the default graph or in `issuer_graph`.
-fn engine_answer_named(
-    query: &str,
-    credentials: &[Credential],
-    issuer_graph: Option<&str>,
-) -> AnyResult<Answer> {
+fn engine_graph_named(credentials: &[Credential], issuer_graph: Option<&str>) -> AnyResult<Graph> {
     let mut document = String::new();
     for (slot, credential) in credentials.iter().enumerate() {
         let graph = format!("<urn:spq:oracle:credential:{slot}>");
@@ -1420,13 +1511,5 @@ fn engine_answer_named(
             credential::VERIFIED_ISSUER
         ));
     }
-    let graph = sparq_core::Graph::load_dataset(&document, "nquads")?;
-    if query.contains("\nASK") || query.trim_start().starts_with("ASK") {
-        return Ok(Answer::Ask(sparq_engine::ask(&graph, query)?));
-    }
-    let result = sparq_engine::query(&graph, query)?;
-    Ok(Answer::Select {
-        variables: result.vars.iter().map(|v| v.as_str().into()).collect(),
-        rows: result.rows,
-    })
+    Ok(Graph::load_dataset(&document, "nquads")?)
 }

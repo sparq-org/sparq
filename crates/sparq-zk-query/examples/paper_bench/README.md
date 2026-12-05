@@ -46,8 +46,13 @@ configurations use a fresh compiler for the proof lane after the gates pass.
 as skipped.
 
 The `sparq.noir-paper-bench.v1` schema records the query, request bounds and
-envelope, answer checks, outcome and machine context per repetition. Each
-`tool_calls` entry names its enclosing host phase. Tool durations sum within
+envelope, answer checks, outcome and machine context per repetition.
+The `answer_check` field records `exact` for boolean or ordered answers,
+`unordered` for row multiset equality, or `unordered-slice-subset` for
+unordered `LIMIT` or `OFFSET` queries, where a match requires the expected
+variables and row count and a sub-multiset of the unsliced engine rows.
+
+Each `tool_calls` entry names its enclosing host phase. Tool durations sum within
 a stage and its peak RSS is the maximum across its calls. The compile stage of
 a cold record includes the driver's repeated calls to Nargo. Reused records
 put those calls in `cached_compile`. The gates pass during cold preparation
