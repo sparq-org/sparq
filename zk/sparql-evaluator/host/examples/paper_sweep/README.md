@@ -91,7 +91,117 @@ companion size; earlier sibling v1 records contain only JSON sizes.
 single-use nonce store is local to one invocation, not persistent verifier state.
 The ordinary sweep still emits one record per configuration.
 
-Peak memory belongs to the campaign's per-configuration `/usr/bin/time -v` process
-boundary. The host records no RSS samples. The guest and accepted image are
-unchanged by these host measurements. This remains experimental and externally
-unaudited.
+The legacy sets use the campaign's `/usr/bin/time -v` boundary for peak memory.
+
+## Campaign evidence
+
+The additional sets emit `sparq.zk-paper-evidence.v2` JSONL with
+`schema_revision`, `build_commit`, `image_id` and `dev_mode`. Set
+`SPARQ_BENCH_BUILD_COMMIT` when compiling at the frozen checkout. An unset
+build stamp appears as JSON null. The image ID is the digest in the same
+little-endian hex representation as the campaign guest pin. Use the
+campaign's RISC Zero environment, keep `RISC0_DEV_MODE` unset and set
+`SPARQ_BENCH_PROVIDER` and `SPARQ_BENCH_VM_SIZE` to identify the VM.
+
+```sh
+source /root/bench-env.sh
+unset RISC0_DEV_MODE
+export SPARQ_BENCH_BUILD_COMMIT="$(git rev-parse HEAD)"
+export SPARQ_BENCH_PROVIDER=Azure SPARQ_BENCH_VM_SIZE=Standard_D8s_v5
+campaign_target="$PWD/zk/sparql-evaluator/target"
+cargo_bench() {
+  nice -n 19 env CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$campaign_target" RISC0_BUILD_LOCKED=1 \
+    cargo "$@" --manifest-path zk/sparql-evaluator/Cargo.toml
+}
+cargo_bench build --locked --release -p sparq-proved-evaluator --features phase-cycles \
+  --example paper_sweep --example export_authrdf_guest --example export_guest
+sweep_bin="$campaign_target/release/examples/paper_sweep"
+```
+
+### Matched costs
+
+```sh
+"$sweep_bin" --set matched --only "$query" --n "$count" --suite eddsa --mode hidden \
+  --prove "$reps" --timeout-seconds "$unit_budget"
+```
+
+Run one unit for each combination of `q1u`, `q2`, `q4` and credential count
+`1`, `2`, `4`. The full `<query>-n<count>` ID also works with `--only`.
+Q1u is the settled variant of the unscoped ASK, called `q1-false` in the
+original circuit source. The record includes the exact query, per-credential
+RDF claims, answer, and the differences in credential proof configuration
+and authentication. Unordered SELECT rows are compared as bags. The same
+signed inputs feed the disclosed verifier's `native_evaluate_runs`.
+The disclosed baseline supports the two EdDSA suites. The record identifies
+the lack of a disclosed baseline for `schnorr-poseidon2-merkle-2026`.
+
+Each successful sample measures the holder's witness assembly, host admission
+and SDK input encoding together. Fixture issuance is outside that boundary.
+Proving starts with the SDK client bootstrap, includes the fresh external
+prover process and ends when the SDK returns the receipt and session stats.
+Verification runs in-process after the answer is decoded. Each receipt and
+presentation byte field measures its complete identified JSON encoding.
+`peak_rss_kib` is the Linux `wait4` peak of `r0vm`, including its threads.
+Python is required for the SDK launcher, and the temporary directory must
+permit execution. Timing summaries use linearly interpolated quartiles over
+all completed samples. Sample order preserves the first verifier call.
+
+`--timeout-seconds` shares a budget across the configuration's proof attempts.
+Use it inside the campaign's outer time budget to allow the process to emit
+its final record. A failed proof retains the baseline and any earlier verified
+samples, emits `attempted_not_proved` and returns a nonzero status. A SIGKILL
+without supporting OOM evidence is reported as a signal. The outer campaign
+log covers hard termination of the host itself. Omit `--prove` for a native-only
+fixture check. Add `--retain DIR` to a one-configuration proof command to
+save its first verified answer and independent request in a new directory.
+
+### Genuine receipts and feature coverage
+
+```sh
+driver=$(cargo_bench test --locked --release -p sparq-proved-evaluator --features phase-cycles,vcq-authenticated \
+  --test vcq_authenticated_genuine --no-run --message-format=json \
+  | jq -er 'select(.reason == "compiler-artifact" and .target.name == "vcq_authenticated_genuine") | .executable')
+authrdf_dir="$out/zkvm/guest-v5"
+exact_dir="$out/zkvm/guest-exact"
+"$campaign_target/release/examples/export_authrdf_guest" "$authrdf_dir"
+"$campaign_target/release/examples/export_guest" "$exact_dir"
+python3 zk/sparql-evaluator/scripts/paper_receipt_evidence.py \
+  --only "$case" --sweep "$sweep_bin" --driver "$driver" \
+  --authrdf-artifacts "$authrdf_dir" --exact-artifacts "$exact_dir" \
+  --out "$out/zkvm/receipts/$case" --timeout-seconds "$unit_budget"
+"$sweep_bin" --set coverage --execute
+```
+
+Use the `vcq_authenticated_genuine` ignored test executable and the guest
+exports from the same frozen checkout as `paper_sweep`. The receipt command
+runs the generator from `.github/workflows/zk-authrdf-genuine.yml` for one
+case, retains its proof, request and log, and emits one record. The supported
+case IDs are listed in `--help`. The row-bound case records a verified
+receipt and a refused presentation with the protocol's reason. A failed
+regeneration preserves its exit status and identifies the image and date
+of the earlier audit.
+
+Coverage uses the signed `sweep.json` queries with both blank-node fixture
+variants. The single record lists cases and counts by fixture, for the
+evaluator and for the host prove/verify profile combined with the evaluator
+outcome. The entry-point data comes from the actual host profile check.
+`--execute` runs the pinned image and checks its journal or refusal against
+the native relation. Omit it for a separately labeled native-only record.
+
+### Issuer and verifier roles
+
+```sh
+"$sweep_bin" --set roles --reps "$reps"
+"$sweep_bin" --set roles --mode hidden --proof-dir "$retained_q1u" --reps "$reps"
+"$sweep_bin" --set roles --mode revealed --prove 1 --n 1 \
+  --reps "$reps" --timeout-seconds "$unit_budget"
+```
+
+Issuance emits one record per suite and size, with inclusive issuance,
+primitive signing, and applicable Merkle-tree samples. The verifier emits
+one record for the selected mode. Each sample checks the same genuine
+presentation against its independent request with a fresh nonce store.
+The revealed verifier runs strict checks for all detached signatures.
+Either verifier mode accepts a retained answer or can generate its own
+payment proof with `--prove 1`. The issuer sweep and retained-proof
+verification run natively. Generating the presentation runs the prover.
