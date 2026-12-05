@@ -14,11 +14,10 @@ Constants are public parameters. Plan encodings include parameter kinds, wiring,
 capacities, the generation mode and each expression constant's datatype class, but no values or
 variable names, so equal plan hashes generate identical programs. Constant membership lists use a
 fixed parameter block and public active length; values and list lengths preserve the shape.
-Rows use lexicographic term encoding order in schema order. Scans check completeness,
-uniqueness and the first matching source payload. Joins consume one occurrence per
-compatible pair. FILTER checks its complete stable subsequence via destination ranks.
-Leading projections preserve row order. Other projections and SELECT check stable
-permutations. DISTINCT collapses adjacent identical rows.
+Rows use lexicographic term encoding order in schema order. Core SCAN uses private `target[D]` and `source[R]`
+indices to check completeness, uniqueness and the first matching source payload. Closed graph scans use a separate relation.
+Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence via destination ranks.
+Leading projections preserve order. Other projections and SELECT check stable permutations. DISTINCT collapses adjacent identical rows.
 
 The expression dispatcher uses the shared comparison, boolean and membership
 gadgets. Its value, SPARQL error and capacity channels remain separate. Capacity is
