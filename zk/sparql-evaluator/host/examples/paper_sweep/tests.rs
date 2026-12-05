@@ -7,18 +7,7 @@ fn native_records_include_complete_credential_sizes_without_receipt_work() {
         &embedded_authrdf_pin(),
     )
     .unwrap();
-    let args = Args {
-        set: "main".into(),
-        execute: false,
-        phases: false,
-        prove: 0,
-        only: None,
-        suite: None,
-        mode: None,
-        n: None,
-        size: None,
-        blank_free: false,
-    };
+    let args = Args::default();
     for suite in [
         Cryptosuite::EddsaRdfc2022,
         Cryptosuite::EddsaSha256Merkle2026,
@@ -88,18 +77,7 @@ fn run_fails_loudly_on_issuer_drift_before_native_admission() {
         &embedded_authrdf_pin(),
     )
     .unwrap();
-    let args = Args {
-        set: "main".into(),
-        execute: false,
-        phases: false,
-        prove: 0,
-        only: None,
-        suite: None,
-        mode: None,
-        n: None,
-        size: None,
-        blank_free: false,
-    };
+    let args = Args::default();
     run(
         &args,
         "main",
