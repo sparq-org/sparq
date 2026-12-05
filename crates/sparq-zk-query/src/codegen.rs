@@ -181,12 +181,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     if authenticated {
         let capacities = plan.credential_quad_capacities();
         let total: u32 = capacities.iter().sum();
-        let dataset_capacity = total
-            + if canonical_envelope {
-                cap.credentials
-            } else {
-                0
-            };
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
             writeln!(source,"    let policy=core::ops_core_envelope::select_policy::<{holder},{status},{validity},{freshness}>(policy_inputs);").unwrap();
@@ -201,7 +195,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         let mut offset = 0;
         writeln!(
             source,
-            "    let dataset_start = core::ops_core_suite::empty_dataset::<{dataset_capacity}>();"
+            "    let dataset_start = core::ops_core_suite::empty_dataset::<{scan_capacity}>();"
         )
         .unwrap();
         for (c, n) in capacities.iter().enumerate() {

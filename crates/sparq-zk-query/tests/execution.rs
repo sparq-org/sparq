@@ -27,7 +27,7 @@ fn indexed_scan_hints_execute_in_each_witness_layout() {
     };
     use sparq_zk_query::{
         codegen::{generate as canonical, generate_suite_fixture},
-        credential::{assemble_issuer_dataset, SuiteEncoder, VERIFIED_ISSUER},
+        credential::{assemble_issuer_dataset, SuiteEncoder},
         interp::evaluate_dataset,
         witness::{
             prover_toml_enveloped, prover_toml_suite_fixture, EnvelopeInput, EnvelopeWitness,
@@ -62,24 +62,22 @@ fn indexed_scan_hints_execute_in_each_witness_layout() {
         authenticated::issuer_root(),
     )
     .unwrap();
-    let issuer_plan = lower(
-        &format!("ASK {{?g <{VERIFIED_ISSUER}> <urn:issuer>}}"),
-        bounds,
-    )
-    .unwrap()
-    .with_credential_quad_bounds(&[4, 8])
-    .unwrap();
+    let wildcard_plan = lower("SELECT * WHERE {?s ?p ?o}", bounds)
+        .unwrap()
+        .with_credential_quad_bounds(&[4, 8])
+        .unwrap();
     let policy = authenticated::canonical_policy();
-    let canonical_data = [authenticated::canonical_sign(
-        "<urn:a> <urn:p> <urn:o> .",
-        0,
-    )];
+    let canonical_data = [
+        authenticated::canonical_sign("", 0),
+        authenticated::canonical_sign("<urn:a> <urn:p> <urn:o> .", 1),
+    ];
     let dataset = assemble_issuer_dataset(&canonical_data, &policy.trust_members, [7; 32]).unwrap();
-    let issuer_trace = evaluate_dataset(&issuer_plan, &dataset, &SuiteEncoder).unwrap();
+    let wildcard_trace = evaluate_dataset(&wildcard_plan, &dataset, &SuiteEncoder).unwrap();
+    assert_eq!(wildcard_trace.tables[0].rows.len(), 4);
     let envelope = prover_toml_enveloped(
-        &issuer_plan,
+        &wildcard_plan,
         &canonical_data,
-        &issuer_trace,
+        &wildcard_trace,
         [7; 32],
         [3; 32],
         EnvelopeInput {
@@ -92,7 +90,7 @@ fn indexed_scan_hints_execute_in_each_witness_layout() {
     for (package, input) in [
         (generate(&plan).unwrap(), operator),
         (generate_suite_fixture(&plan).unwrap(), suite),
-        (canonical(&issuer_plan).unwrap(), envelope),
+        (canonical(&wildcard_plan).unwrap(), envelope),
     ] {
         let workspace = Workspace::new(&package);
         let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();

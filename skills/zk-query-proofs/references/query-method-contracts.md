@@ -155,14 +155,15 @@ verifier's stored request. Credential-slot, quad and table limits select compile
 capacities; overflow refuses independently of final result limits.
 
 Generated core SCAN calls take private `target[D]` and `source[R]` arrays after
-the output table. The witness renderers supply both arrays using physical source
-positions, including padding and method-generated issuer assertions. The circuit
+the output table. The witness renderers index the physical credential slots,
+including padding. Canonical-envelope SCAN preserves the reserved issuer slots
+as inactive positions. Named scans use the separate graph relation. The circuit
 checks matching source rows against their indexed output rows and checks each live
 output against its indexed source, including the payload. Output order and
 distinctness remain checked, and `source[target[i]] <= i` retains the first matching
-payload. Zero-capacity library output tables accept only scans without matches;
-generated programs continue to use positive capacity buckets. Closed graph-profile
-scans use their existing separate relation.
+payload. Zero-capacity library output tables accept only scans without matches.
+Generated programs continue to use positive capacity buckets. The plan encoding
+distinguishes the indexed SCAN from the previous scan layout.
 
 The host compiler modules and presentation values build for WebAssembly; the
 native `method::Compiler` alone owns subprocesses and temporary proof files.

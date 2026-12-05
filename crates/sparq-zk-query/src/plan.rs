@@ -276,6 +276,17 @@ impl Plan {
             self.credential_quad_bounds.clone()
         }
     }
+    pub(crate) fn check_credential_counts(&self, counts: &[usize]) -> Result<(), crate::Error> {
+        self.bounds.check_credentials(counts)?;
+        if counts
+            .iter()
+            .zip(self.credential_quad_bounds())
+            .any(|(&count, bound)| count > bound as usize)
+        {
+            return Err(crate::Error::Capacity("per-credential quad count".into()));
+        }
+        Ok(())
+    }
     pub fn credential_quad_capacities(&self) -> Vec<u32> {
         let mut capacities: Vec<_> = self
             .credential_quad_bounds()
@@ -389,7 +400,8 @@ impl Plan {
                 }
                 Operator::Unit => w.u8(0),
                 Operator::Scan(slots) => {
-                    w.u8(1);
+                    // Tag 1 encoded the scan without private target and source indices.
+                    w.u8(9);
                     for s in slots {
                         w.slot(s);
                     }

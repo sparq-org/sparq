@@ -260,7 +260,6 @@ impl Compiler {
         let input = witness::render_authorized(
             &plan,
             credentials,
-            &issuers,
             &trace,
             request.digest(),
             salt,

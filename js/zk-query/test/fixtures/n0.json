@@ -6,8 +6,8 @@
       "rowsPerTable": 4
     },
     "name": "bgp",
-    "packageName": "query_d70e9538e357a9781653985857ae70785758b892e30a7ec661109fc069429c47",
-    "planHash": "d70e9538e357a9781653985857ae70785758b892e30a7ec661109fc069429c47",
+    "packageName": "query_fea2d6e1faa8ad64be96da05b9f584791fc1c822612b5a6d7c293620c6edd794",
+    "planHash": "fea2d6e1faa8ad64be96da05b9f584791fc1c822612b5a6d7c293620c6edd794",
     "query": "SELECT ?s ?x WHERE {?s <urn:p> ?x}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -20,8 +20,8 @@
       "rowsPerTable": 4
     },
     "name": "join-one-credential",
-    "packageName": "query_9d370b9cae0b19c5f392231b88c5ba9621f99819156891f7fe6b089794d92392",
-    "planHash": "9d370b9cae0b19c5f392231b88c5ba9621f99819156891f7fe6b089794d92392",
+    "packageName": "query_0d4faaaace867308f6fa01dad972828d35b395b4fdf09cb95cfb1f3b2fe9db13",
+    "planHash": "0d4faaaace867308f6fa01dad972828d35b395b4fdf09cb95cfb1f3b2fe9db13",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:q> <urn:g> .\n<urn:b> <urn:q> <urn:h> .\n"
@@ -34,8 +34,8 @@
       "rowsPerTable": 4
     },
     "name": "join-two-credentials",
-    "packageName": "query_627cd8b3431b7329a9f478113ff7d94f397fb1840d07655ac790c2dab4d39f51",
-    "planHash": "627cd8b3431b7329a9f478113ff7d94f397fb1840d07655ac790c2dab4d39f51",
+    "packageName": "query_2e98bce8fbaac7f40248996bcde4879957f8a4806cfb10f4daf9f2818a540155",
+    "planHash": "2e98bce8fbaac7f40248996bcde4879957f8a4806cfb10f4daf9f2818a540155",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
@@ -49,8 +49,8 @@
       "rowsPerTable": 4
     },
     "name": "integer-range",
-    "packageName": "query_1d337212e46e551683179fac376a6fe72189a9ad17b19ac22cce3a7711c0ad32",
-    "planHash": "1d337212e46e551683179fac376a6fe72189a9ad17b19ac22cce3a7711c0ad32",
+    "packageName": "query_4b884c0285b534b5fdcc4346659287526b00b47873bda39c63f58f6a73df92c5",
+    "planHash": "4b884c0285b534b5fdcc4346659287526b00b47873bda39c63f58f6a73df92c5",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x FILTER(?x >= 1 && ?x < 2)}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -63,8 +63,8 @@
       "rowsPerTable": 4
     },
     "name": "decimal-range",
-    "packageName": "query_1d337212e46e551683179fac376a6fe72189a9ad17b19ac22cce3a7711c0ad32",
-    "planHash": "1d337212e46e551683179fac376a6fe72189a9ad17b19ac22cce3a7711c0ad32",
+    "packageName": "query_4b884c0285b534b5fdcc4346659287526b00b47873bda39c63f58f6a73df92c5",
+    "planHash": "4b884c0285b534b5fdcc4346659287526b00b47873bda39c63f58f6a73df92c5",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x FILTER(?x >= 1.25 && ?x < 2.5)}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1.25\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n<urn:b> <urn:p> \"2.5\"^^<http://www.w3.org/2001/XMLSchema#decimal> .\n"
@@ -77,8 +77,8 @@
       "rowsPerTable": 4
     },
     "name": "date-range",
-    "packageName": "query_a5730e628de82fcaf7706987ced332977a120d29c0cb2540af89d13fd1923f8e",
-    "planHash": "a5730e628de82fcaf7706987ced332977a120d29c0cb2540af89d13fd1923f8e",
+    "packageName": "query_a58d4ef68f06e5daa5b89abf5fa4fb8ff80ed26fb06f1261b1a74de803501478",
+    "planHash": "a58d4ef68f06e5daa5b89abf5fa4fb8ff80ed26fb06f1261b1a74de803501478",
     "query": "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> SELECT ?s WHERE {?s <urn:p> ?x FILTER(?x >= \"2024-01-01\"^^xsd:date && ?x < \"2024-02-01\"^^xsd:date)}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"2024-01-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n<urn:b> <urn:p> \"2024-02-01\"^^<http://www.w3.org/2001/XMLSchema#date> .\n"
@@ -91,8 +91,8 @@
       "rowsPerTable": 4
     },
     "name": "membership",
-    "packageName": "query_89aa41bf81dc7ec46d64a2a4f6dfb3f6ab796efc97ab237cf092a0f7b039b55a",
-    "planHash": "89aa41bf81dc7ec46d64a2a4f6dfb3f6ab796efc97ab237cf092a0f7b039b55a",
+    "packageName": "query_314c4028bbcd48968f70cc50766f84cc23ac348b232ac44a153607a67f1ef253",
+    "planHash": "314c4028bbcd48968f70cc50766f84cc23ac348b232ac44a153607a67f1ef253",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x FILTER(?x IN (1,3))}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -105,8 +105,8 @@
       "rowsPerTable": 4
     },
     "name": "values",
-    "packageName": "query_e8c0b3e9cb1f04f09fe816ce76b370464dffb2116b8de32d91881319566c5d17",
-    "planHash": "e8c0b3e9cb1f04f09fe816ce76b370464dffb2116b8de32d91881319566c5d17",
+    "packageName": "query_d57808cdc2aa517e2764f19002ff1eaa9decaea068f3e5ee2be5e3a449c32094",
+    "planHash": "d57808cdc2aa517e2764f19002ff1eaa9decaea068f3e5ee2be5e3a449c32094",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x VALUES ?x {1 UNDEF}}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -119,8 +119,8 @@
       "rowsPerTable": 8
     },
     "name": "projection-bag",
-    "packageName": "query_ae0fb9428dd0e5c8df67664b67c02a53f1a53e9bbe7ac9334717f95cff33e532",
-    "planHash": "ae0fb9428dd0e5c8df67664b67c02a53f1a53e9bbe7ac9334717f95cff33e532",
+    "packageName": "query_d970e60d72eecfa3a72ce31cb1cf301085db269a62fa230aafbc25989bc4e1b9",
+    "planHash": "d970e60d72eecfa3a72ce31cb1cf301085db269a62fa230aafbc25989bc4e1b9",
     "query": "SELECT ?p WHERE {?s ?p ?o}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -133,8 +133,8 @@
       "rowsPerTable": 8
     },
     "name": "distinct",
-    "packageName": "query_10ed5a29f768c1c1edb5f91fc4e7f2590c7ae708fedd2d53e3a51a188873d339",
-    "planHash": "10ed5a29f768c1c1edb5f91fc4e7f2590c7ae708fedd2d53e3a51a188873d339",
+    "packageName": "query_f185267b1a6e6661d7fd6d04d3b6af703210944161f844d2d47662286d5c81d9",
+    "planHash": "f185267b1a6e6661d7fd6d04d3b6af703210944161f844d2d47662286d5c81d9",
     "query": "SELECT DISTINCT ?p WHERE {?s ?p ?o}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -147,8 +147,8 @@
       "rowsPerTable": 4
     },
     "name": "slice",
-    "packageName": "query_e64734e91d52431eb9254dc699308f1701862ff793ee4d6253488523de0ba633",
-    "planHash": "e64734e91d52431eb9254dc699308f1701862ff793ee4d6253488523de0ba633",
+    "packageName": "query_9d58b0ec3018d91aadac7210a5f70124435a6398038ce0922226ab7846c68c7b",
+    "planHash": "9d58b0ec3018d91aadac7210a5f70124435a6398038ce0922226ab7846c68c7b",
     "query": "SELECT ?s WHERE {?s <urn:p> ?x} LIMIT 1 OFFSET 1",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -161,8 +161,8 @@
       "rowsPerTable": 4
     },
     "name": "ask-true",
-    "packageName": "query_1f2dc04f8edce5a858642303873bfbce0d61fce754b998974acfbccad3c29015",
-    "planHash": "1f2dc04f8edce5a858642303873bfbce0d61fce754b998974acfbccad3c29015",
+    "packageName": "query_6df8bff912b931cf353c535818ab91025971a61d2fb59c954d42cc288850ff8b",
+    "planHash": "6df8bff912b931cf353c535818ab91025971a61d2fb59c954d42cc288850ff8b",
     "query": "ASK {?s <urn:p> ?x}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"
@@ -175,8 +175,8 @@
       "rowsPerTable": 4
     },
     "name": "ask-false",
-    "packageName": "query_be31ad09d2837955fca97fd55e9e2a4c27ad1d0b8c2ca4063fe9d238295954e2",
-    "planHash": "be31ad09d2837955fca97fd55e9e2a4c27ad1d0b8c2ca4063fe9d238295954e2",
+    "packageName": "query_f4208e36020d573760fff521d7ec3c6de1dfb5be46f79b960ecef87af749b8a4",
+    "planHash": "f4208e36020d573760fff521d7ec3c6de1dfb5be46f79b960ecef87af749b8a4",
     "query": "ASK {?s <urn:p> ?x FILTER(?x > 8)}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"

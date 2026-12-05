@@ -122,20 +122,8 @@ pub fn evaluate(
     credentials: &[CredentialCells],
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
-    plan.bounds.check_credentials(
-        &credentials
-            .iter()
-            .map(|c| c.quads.len())
-            .collect::<Vec<_>>(),
-    )?;
-    if credentials
-        .iter()
-        .zip(plan.credential_quad_bounds())
-        .any(|(c, b)| c.quads.len() > b as usize)
-    {
-        return Err(Error::Capacity("per-credential quad count".into()));
-    }
-    let counts = credentials.iter().map(|c| c.quads.len()).collect();
+    let counts = credentials.iter().map(|c| c.quads.len()).collect::<Vec<_>>();
+    plan.check_credential_counts(&counts)?;
     let mut dataset = vec![];
     for (credential_index, credential) in credentials.iter().enumerate() {
         for quad in &credential.quads {
@@ -174,15 +162,7 @@ pub fn evaluate_dataset(
     input_dataset: &Dataset,
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
-    plan.bounds.check_credentials(&input_dataset.counts)?;
-    if input_dataset
-        .counts
-        .iter()
-        .zip(plan.credential_quad_bounds())
-        .any(|(n, b)| *n > b as usize)
-    {
-        return Err(Error::Capacity("per-credential quad count".into()));
-    }
+    plan.check_credential_counts(&input_dataset.counts)?;
     let params: Vec<Option<Cell>> = plan
         .parameters
         .iter()

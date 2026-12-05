@@ -21,11 +21,11 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The indexed SCAN catalogue refresh changes verification keys for affected plans,
-even when their plan hashes stay the same. Finish outstanding requests with the
-package version that issued them, or issue fresh requests after upgrading. A
-holder using the refreshed catalogue refuses a request carrying an older key
-with `verification key mismatch`.
+The indexed SCAN catalogue refresh changes plan hashes and verification keys for
+affected plans. Finish outstanding requests with the package version that issued
+them, or issue fresh requests after upgrading. A holder using the refreshed
+catalogue refuses a request with an older plan hash with
+`stored request reconstruction differs`.
 
 `policy` requires `bounds`, `trustedIssuers` and `audience`. Bounds contain
 `credentials`, `quadsPerCredential` and `rowsPerTable`; trusted issuers are suite

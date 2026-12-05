@@ -22,7 +22,7 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
-The indexed SCAN refresh changes verification keys for affected plans.
+The indexed SCAN refresh changes plan hashes and verification keys for affected plans.
 Finish outstanding requests with the issuing package version or issue fresh
 requests after upgrading.
 
