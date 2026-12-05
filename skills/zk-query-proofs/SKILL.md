@@ -68,7 +68,7 @@ hash or other cryptography, ships no production challenge store, proves no crypt
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
-private holder/status evidence and native proof lifecycle. Default patterns read the
+private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Its subprocess driver
 remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)

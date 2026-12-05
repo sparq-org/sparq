@@ -569,7 +569,10 @@ fn signed_key_witness(
     let raw =
         parse(&prover_toml(plan, &bad_cells, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap());
     for (key, value) in raw {
+        // Re-signing reorders the leaves, so the SCAN index hints follow the altered rows.
         if key == "result"
+            || key.starts_with("target_")
+            || key.starts_with("source_")
             || key
                 .strip_prefix('t')
                 .is_some_and(|n| n.parse::<usize>().is_ok())
