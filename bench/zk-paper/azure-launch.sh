@@ -5,6 +5,7 @@
 # runs bench/zk-paper/run-campaign.sh at the freeze commit, alone on the box:
 # Noir query-method campaign, zkVM executor grid and zkVM calibration proofs.
 # First: [--dry-run] --prove-deletion; then: [--dry-run] <full-freeze-commit>.
+# Set SPARQ_BENCH_ISSUER_GRAPH to select the reserved graph for verified-issuer triples.
 set -euo pipefail
 preview=no
 if [[ ${1:-} == --dry-run ]]; then preview=yes; shift; fi
@@ -25,9 +26,8 @@ identity=sparq-read-only-vm
 image_alias=Canonical:ubuntu-24_04-lts:server:latest
 # V5 guest image id observed in the development build of the freeze commit; recorded, not enforced.
 expected_image=4747197fb2ef49370ba110d69ce0db6ec0d72e70e414b5ff7a059c53f386c2b9
-# Reserved graph IRI of the verified-issuer triples (paper decision D65); empty reads them
-# from the default graph, as the method did before that change.
-issuer_graph=''
+# An unset or empty issuer graph reads verified-issuer triples from the default graph (D65 fallback).
+issuer_graph=${SPARQ_BENCH_ISSUER_GRAPH:-}
 [[ $issuer_graph =~ ^[A-Za-z0-9:/#._~-]*$ ]] || { echo 'issuer_graph is not a plain IRI' >&2; exit 2; }
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sparq-zk-paper-bench-azure"
 # Mac-compatible lifecycle helpers. Tokens travel only through a pipe.
@@ -404,6 +404,7 @@ if [[ $preview == yes ]]; then
   cat <<PLAN
 DRY RUN ONLY. No Azure calls, files, keys or resources are created or deleted.
 Mode: $mode; group: $rg; region: $region.
+Verified-issuer graph: ${issuer_graph:-default graph (D65 fallback)}
 --prove-deletion is the explicit first live step after the maintainer's go.
 Main mode requires a successful deletion-proof.json bound to this script's SHA-256 and subscription.
 az account show --query id --output tsv
@@ -585,7 +586,10 @@ source=(root/'cloud-init.template.sh').read_text()
 for key,value in dict(FREEZE_COMMIT=freeze,GROUP_ID=group,CLIENT_ID=client,LAUNCH_ID=launch,DEADLINE=deadline,IMAGE=image,EXPECTED_IMAGE_ID=expected_image,ISSUER_GRAPH=issuer_graph).items():source=source.replace('@'+key+'@',value)
 assert len(source.encode())<65536
 (root/'cloud-init.sh').write_text(source)
-r=json.loads((root/'launch.json').read_text());r['image']=image;(root/'launch.json').write_text(json.dumps(r,indent=2)+'\n')
+r=json.loads((root/'launch.json').read_text())
+r['image']=image
+r['issuer_graph']=issuer_graph
+(root/'launch.json').write_text(json.dumps(r,indent=2)+'\n')
 when=datetime.datetime.fromtimestamp(int(deadline),datetime.timezone.utc)
 schedule=dict(location=region,properties=dict(status='Enabled',taskType='ComputeVmShutdownTask',timeZoneId='UTC',
     targetResourceId=group+'/providers/Microsoft.Compute/virtualMachines/'+vm,
