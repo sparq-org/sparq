@@ -170,7 +170,7 @@ function main() {
   const prior = readPrior(output);
   const completed = new Set();
   for (const record of prior.records) {
-    if (record.schema === schema && record.status === 'ok') {
+    if (record.schema === schema && record.schema_revision === 2 && record.status === 'ok') {
       if (record.record_type === 'gates' || config.resume) {
         completed.add(key(record.case_id, record.record_type, record.backend, record.rep));
       }
@@ -186,9 +186,13 @@ function main() {
         const id = key(example.name, record_type, backend, rep);
         if (completed.has(id)) return;
         const value = {
-          schema, run_id: config.runId, suite: `catalogue-node-${backend ?? 'gates'}`,
+          schema, schema_revision: 2, run_id: config.runId, suite: `catalogue-node-${backend ?? 'gates'}`,
           case_id: example.name, query_id: example.name, query: example.query,
           query_sha256: sha256(example.query), plan_hash: entry.planHash,
+          program_sha256: entry.acirSha256, vk_sha256: entry.vkSha256,
+          driver: backend === 'native' ? 'Node catalogue API with native nargo+bb'
+            : backend === 'wasm' ? 'Node catalogue API with bb.js' : 'native bb gates',
+          peak_rss_scope: 'GNU time maximum RSS for the measured child process, not summed',
           credentials: example.bounds.credentials, quads_per_credential: example.bounds.quadsPerCredential,
           rows_per_table: example.bounds.rowsPerTable, credential_quad_bounds: example.credentialQuadBounds ??
             Array(example.bounds.credentials).fill(example.bounds.quadsPerCredential),

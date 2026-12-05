@@ -107,6 +107,14 @@ async function measure(name, type, rep, record) {
     ...examplePolicy(entry.example, issuer, 'urn:sparq:paper-bench:verifier'),
     ...fixture.policy, notBefore: 0, notAfter: 32503680000,
   };
+  record.credential_count = fixture.credentials.length;
+  record.credential_quad_counts = fixture.credentials.map(credential => credential.count);
+  record.credential_details = fixture.credentials.map((credential, slot) => ({
+    issuer: policy.trustMembers.find(member => member.publicKey === credential.issuer)?.issuer ?? null,
+    quads_present: credential.count,
+    quad_bound: policy.credentialQuadBounds?.[slot] ?? policy.bounds.quadsPerCredential,
+  }));
+  record.verifiers = [{ name: 'Node catalogue API with bb.js', outcome: 'not-attempted' }];
   const nonce = (BigInt(rep) + 1n).toString(16).padStart(64, '0');
   let stored = request({ query: entry.example.query, policy, nonce });
   assert.equal(stored.planHash, entry.planHash);
@@ -122,7 +130,6 @@ async function measure(name, type, rep, record) {
       query: stored.query, policy: { ...stored.policy, inputCommitment: prepared.presentationSkeleton.inputCommitment }, nonce,
     });
   }
-  record.credential_count = fixture.credentials.length;
   record.request_digest = stored.digest;
   const start = performance.now();
   let proved;
@@ -141,11 +148,16 @@ async function measure(name, type, rep, record) {
   assert(type === 'native' || entry.wasmProving, 'non-catalogued wasm proof was accepted');
   const { presentation, result } = proved;
   record.proof_bytes = Buffer.from(presentation.proof, 'hex').length;
+  record.presentation_bytes = Buffer.byteLength(JSON.stringify(presentation));
   record.answer = result;
+  record.verify_scope = {
+    node_verify_ms: { backend: 'Node bb.js', scope: 'answer presentation including backend initialization', includes_process_start: false },
+  };
   const verifyStart = performance.now();
   const checked = await verify({ request: stored, presentation, seenNonces: new Set() });
   record.node_verify_ms = performance.now() - verifyStart;
   record.verified = checked.verified;
+  record.verifiers[0].outcome = checked.verified ? 'ok' : 'failed';
   assert.equal(checked.verified, true, checked.reason);
   assert.deepEqual(checked.released, result);
   record.answer_matches = false;
