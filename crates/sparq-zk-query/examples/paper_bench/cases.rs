@@ -34,6 +34,7 @@ const RECYCLED: [&str; 3] = [
     "urn:fictional:recycled-content:tier-3",
 ];
 
+#[derive(Clone)]
 pub(super) struct Case {
     pub id: String,
     pub query_id: String,
@@ -48,6 +49,7 @@ pub(super) struct Case {
     kind: Kind,
 }
 
+#[derive(Clone)]
 enum Kind {
     Payment,
     N0(Vec<String>, u8),
@@ -63,6 +65,7 @@ enum Kind {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct Fixture {
     pub credentials: Vec<Credential>,
     pub policy: PolicyInput,
@@ -70,6 +73,7 @@ pub(super) struct Fixture {
     pub engine_answer: Option<Answer>,
     holder: Option<sig::SecretKey>,
     status: Vec<CredentialEvidence>,
+    computed_terms: Vec<Term>,
 }
 
 impl Fixture {
@@ -81,6 +85,7 @@ impl Fixture {
             engine_answer: None,
             holder: None,
             status: vec![],
+            computed_terms: vec![],
         }
     }
 
@@ -99,6 +104,26 @@ impl Fixture {
                 .collect(),
             credentials: self.status.clone(),
         }
+    }
+
+    pub fn credential_details(&self, case: &Case, plan: Option<&Plan>) -> AnyResult<Vec<Value>> {
+        let bounds = plan
+            .map(Plan::credential_quad_bounds)
+            .or_else(|| case.slots.clone());
+        self.credentials.iter().enumerate().map(|(slot, credential)| {
+            let member = credential.trust_member()?;
+            let signer = self.policy.trust_members.iter().find(|trusted| {
+                trusted.key == member.key && trusted.verification_method == member.verification_method
+            });
+            Ok(json!({
+                "issuer": signer.map_or(member.issuer.as_str(), |trusted| trusted.issuer.as_str()),
+                "claimed_issuer": member.issuer.as_str(),
+                "quads_present": credential.credential.count,
+                "quad_bound": if slot < case.bounds.credentials as usize {
+                    bounds.as_ref().map_or(Some(case.bounds.quads_per_credential), |b| b.get(slot).copied())
+                } else { None },
+            }))
+        }).collect()
     }
 
     /// Row counts of every intermediate table of the host interpretation.
@@ -120,6 +145,7 @@ impl Fixture {
         )?;
         let trace = interp::evaluate_dataset(plan, &dataset, &SuiteEncoder)?;
         let mut vocabulary = vec![NamedNode::new_unchecked(credential::VERIFIED_ISSUER).into()];
+        vocabulary.extend(self.computed_terms());
         for credential in &self.credentials {
             for quad in
                 oxttl::NQuadsParser::new().for_slice(credential.credential.document.as_bytes())
@@ -129,6 +155,10 @@ impl Fixture {
             }
         }
         Answer::release(&trace.result, plan, &vocabulary, &SuiteEncoder)
+    }
+
+    pub fn computed_terms(&self) -> Vec<Term> {
+        self.computed_terms.clone()
     }
 
     fn check_bounds(&self, plan: &Plan) -> Result<(), Error> {
@@ -153,6 +183,62 @@ impl Fixture {
 }
 
 impl Case {
+    pub fn scoped_probe_resource(&self) -> Option<&'static str> {
+        if self.id.contains("-probe-records-") {
+            Some("credentials")
+        } else if self.id.contains("-probe-payments-") {
+            Some("quads")
+        } else if self.id.contains("-probe-rows-") {
+            Some("rows")
+        } else {
+            None
+        }
+    }
+
+    pub fn scoped_description(&self) -> AnyResult<&'static str> {
+        let Kind::Scoped { control, .. } = self.kind else {
+            return Err("expected an issuer-scoped case".into());
+        };
+        let (name, ..) = scoped_controls()
+            .into_iter()
+            .nth(control)
+            .ok_or("unknown control")?;
+        Ok(match name.as_str() {
+            "covering-clean" => {
+                "A covering bank record attests completeness and lists no returned payment."
+            }
+            "covering-returned" => {
+                "A covering bank record lists a returned payment in the requested period."
+            }
+            "return-outside-period" => {
+                "A covering bank record lists a return outside the requested period."
+            }
+            "no-bank-record" => "Only another bank's record of a different account is supplied.",
+            "stale-record" => "An earlier clean record is supplied in place of a covering record.",
+            "wrong-period" => "The bank record starts inside the requested period.",
+            "wrong-account" => "A covering record is for a different account.",
+            "no-completeness-statement" => "The bank record lacks the completeness statement.",
+            "wrong-issuer" => "The covering record is issued by a different trusted bank.",
+            "forged-issuer-claim" => {
+                "A different trusted signer issues a credential claiming the bank as issuer."
+            }
+            "overlap-both" => "Two covering records overlap, and only one lists a return.",
+            "overlap-returned-only" => {
+                "Only the overlapping record that lists a return is supplied."
+            }
+            _ => match self.scoped_probe_resource() {
+                Some("credentials") => "Supply one more credential than the request admits.",
+                Some("quads") => {
+                    "Increase payments in one credential to find the first quad-bound refusal."
+                }
+                Some("rows") => {
+                    "Increase payments across two credentials to find the first table-row refusal."
+                }
+                _ => return Err(format!("missing description for {name}").into()),
+            },
+        })
+    }
+
     pub fn issue(&self) -> AnyResult<Fixture> {
         match &self.kind {
             Kind::Payment => payment_fixture(self),
@@ -480,6 +566,11 @@ pub(super) fn scaling(creds: &[u32], quads: &[u32], rows: &[u32]) -> Vec<Case> {
             "not-exists",
             "ASK { ?s a <urn:ex:Item> FILTER NOT EXISTS { ?s <urn:ex:flag> ?f } }",
             true,
+        ),
+        (
+            "sum",
+            "SELECT (SUM(?v) AS ?total) WHERE { ?s <urn:ex:p> ?v }",
+            false,
         ),
     ] {
         for &credentials in creds {
@@ -838,6 +929,10 @@ fn scaling_fixture(case: &Case, closed: bool) -> AnyResult<Fixture> {
     }
     fixture.expected = Some(if closed {
         Answer::Ask(true)
+    } else if case.query_id == "sum" {
+        let total = literal(&(11 * matches.len()).to_string(), "integer");
+        fixture.computed_terms.push(total.clone());
+        select(&["total"], [vec![total]])
     } else {
         select(&["s", "v"], matches)
     });
@@ -1139,7 +1234,7 @@ pub(super) const SCOPED_BOUNDS: Bounds = Bounds {
 /// Q1 and its SELECT variant. `issuer_graph` names the reserved graph that holds
 /// the verified-issuer triples; `None` reads them from the default graph, as the
 /// method does at the measured commit.
-pub(super) fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, String); 2] {
+fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, String); 3] {
     let p = format!(
         "PREFIX bank: <{BANK}>\nPREFIX vcq: <https://w3id.org/sparq/vcq#>\nPREFIX xsd: <{XSD}>\n"
     );
@@ -1169,6 +1264,10 @@ pub(super) fn scoped_queries(issuer_graph: Option<&str>) -> [(&'static str, Stri
             format!(
                 "{p}SELECT ?start ?end ?returned WHERE {{\n{record}  BIND(EXISTS {{ {returned} }} AS ?returned)\n}}\n"
             ),
+        ),
+        (
+            "e2-q1-universal",
+            format!("{p}ASK {{\n  FILTER EXISTS {{\n{record}  }}\n  FILTER NOT EXISTS {{\n{record}    {returned}\n  }}\n}}\n"),
         ),
     ]
 }
@@ -1381,12 +1480,28 @@ fn scoped_controls() -> Vec<(String, Vec<ScopedRecord>, Expected)> {
 }
 
 pub(super) fn scoped(probes: bool, issuer_graph: Option<&str>) -> Vec<Case> {
+    let [ask, select, _] = scoped_queries(issuer_graph);
+    scoped_cases([ask, select], probes, issuer_graph)
+}
+
+pub(super) fn universal(issuer_graph: Option<&str>) -> Vec<Case> {
+    let [_, _, query] = scoped_queries(issuer_graph);
+    let mut cases = scoped_cases([query], false, issuer_graph);
+    cases.retain(|case| case.id.starts_with("e2-q1-universal-overlap-"));
+    cases
+}
+
+fn scoped_cases(
+    queries: impl IntoIterator<Item = (&'static str, String)>,
+    probes: bool,
+    issuer_graph: Option<&str>,
+) -> Vec<Case> {
     let names: Vec<String> = scoped_controls()
         .into_iter()
         .map(|(name, ..)| name)
         .collect();
     let mut cases = vec![];
-    for (query_id, query) in scoped_queries(issuer_graph) {
+    for (query_id, query) in queries {
         for (index, name) in names.iter().enumerate() {
             if name.starts_with("probe-") != probes {
                 continue;
@@ -1477,6 +1592,7 @@ fn scoped_fixture(case: &Case, control: usize) -> AnyResult<Fixture> {
     }
     fixture.expected = Some(match case.query_id.as_str() {
         "e2-q1" => Answer::Ask(ask),
+        "e2-q1-universal" => Answer::Ask(!rows.is_empty() && rows.iter().all(|row| !row.2)),
         _ => select(
             &["start", "end", "returned"],
             rows.into_iter().map(|(start, end, returned)| {

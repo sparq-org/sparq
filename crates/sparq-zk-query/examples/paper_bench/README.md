@@ -12,9 +12,12 @@ cargo run --release -p sparq-zk-query --example paper_bench -- summarize /tmp/sp
 ```
 
 Use `--suite` to select `running-example`, `issuer-scoped`,
-`issuer-scoped-capacity`, `solid-targets`, `catalogue-n0`,
-`catalogue-consumer` or `scaling`. Use `--case` (a comma-separated list) to narrow the selection and `--reps` to set the
-repetition count. `--resume` skips successful repetitions. A fresh working
+`issuer-scoped-capacity`, `issuer-scoped-negative`, `issuer-scoped-universal`,
+`issuer-signing`, `solid-targets`, `catalogue-n0`, `catalogue-consumer` or
+`scaling`. Use `--case` (a comma-separated list) to narrow the selection and
+`--reps` to set the repetition count. `--resume` skips successful repetitions
+and recorded negative-control and scaling-probe refusals of this schema revision.
+A fresh working
 directory isolates the compiled program and key for each repetition.
 `--compile-once` reuses the prepared program across repetitions and across
 consecutive cases with the same plan hash; `compile_cache` marks each record
@@ -35,18 +38,74 @@ with more records, payments and rows to find the first refused input; run it
 with `--host-only`. The verified-issuer pattern reads the default graph unless
 `--issuer-graph IRI` (or `SPARQ_BENCH_ISSUER_GRAPH`) names the reserved graph.
 Records add the occupied quads, each table's capacity and the host-interpreted
-row count of each intermediate table.
+row count of each intermediate table. The manifest supplies the intended input
+and purpose of each control. The capacity manifest runs host admission and
+marks the first refusal observed for each query and resource.
+
+```sh
+paper_bench manifest --suite issuer-scoped --out "$out/issuer-scoped.manifest.json"
+paper_bench manifest --suite issuer-scoped-capacity --out "$out/issuer-scoped-capacity.manifest.json"
+```
+
+`issuer-scoped-negative` alters the covering-returned ASK witness and submits
+each alteration directly to the native circuit tools. The request and dataset
+controls test the proof against the original public inputs after checking it
+against the altered inputs. An accepted alteration is recorded and makes the
+command exit unsuccessfully. Use `--reps 1`. `issuer-scoped-universal` runs
+the overlap controls with an ASK that requires a qualifying record and rules out
+returned payments in every qualifying record. It records the engine answer
+even when circuit admission refuses the query.
+
+In `running-example`, join the unscoped ASK, duplicate-preserving SELECT and
+numeric FILTER records to the zkVM sweep on `matched_configuration`, which
+uses the shared query filename stem and credential count. Use
+`matched_claims: true` to select the settled, non-envelope fixtures. Each
+record states whether a disclosed baseline was measured for these credentials.
 
 Scaling emits one record per configuration with compilation and gates
-measurements. `--creds`, `--quads` and `--rows` select the axes.
+measurements for FILTER, NOT EXISTS and SUM. `--creds`, `--quads` and `--rows`
+select the axes. Unfiltered sweeps also probe the first refused public bounds
+and the first oversized object IRI under the widest opening profile.
 `--prove-scaling` enables proofs up to the default dyadic size threshold.
 `--prove-upto-log2` enables proofs and sets that threshold. Eligible
 configurations use a fresh compiler for the proof lane after the gates pass.
+`--pinned-crs-only` is off by default. Enable it to refuse circuits whose
+dyadic domain exceeds the pinned G1 reference string and emit the first such
+domain as a separate capacity probe.
 `--host-only` checks fixture admission and answers and records the proof lane
 as skipped.
 
+`issuer-signing` uses the quad bounds in the Node catalogue as credential
+sizes. `signing_s` measures Schnorr signing of the canonical suite message.
+`issuance_s` includes canonicalization, commitment construction and signing.
+Run it without proof tools.
+
+`paper_bench corpus --out FILE --resume` checkpoints one JSON object per
+shared conformance case in a report with totals. It runs the generated
+circuit on supplied RDF cells and checks the interpreter against the engine
+and any fixture result. The circuit lane omits credentials and proof generation.
+`--limit` caps circuit attempts per invocation. `--case-timeout` bounds each
+Nargo compile or execute subprocess. `--host-only` runs the oracles and
+records the circuit lane as not attempted. Use the same frozen checkout and
+output path when resuming.
+
 The `sparq.noir-paper-bench.v1` schema records the query, request bounds and
 envelope, answer checks, outcome and machine context per repetition.
+Revision 2 adds the build commit and dirty flag from
+`SPARQ_BENCH_BUILD_COMMIT` and `SPARQ_BENCH_BUILD_DIRTY` supplied at build
+time. Use `true` or `false` for the flag. Unset values are JSON null.
+`environment.git_commit` is the invocation checkout's HEAD.
+`circuit_library` records the Git commit and source-tree dirty state at
+`--zk`. Its SHA-256 covers the local compiler dependencies in
+`noir-query/core`, `compose/compose_core` and `dual-leaf-v2` as staged by
+the query compiler. It hashes regular `Nargo.toml` and `.nr` files in
+relative-path order, with each UTF-8 path and file body prefixed by its
+big-endian length as a u64. Generated `target` directories are excluded.
+`program_sha256` hashes the exact ACIR JSON bytes read by Barretenberg.
+`vk_sha256` hashes the locally derived verification key bytes.
+`credential_details` includes the signed issuer claim and the signer IRI
+when the fixture policy identifies the signing key. Excess credentials
+have a null quad bound.
 The `answer_check` field records `exact` for boolean or ordered answers,
 `unordered` for row multiset equality, or `unordered-slice-subset` for
 unordered `LIMIT` or `OFFSET` queries, where a match requires the expected
@@ -60,11 +119,19 @@ sizes the CRS before key generation. The `crs_setup` stage measures the size
 check and any cache extension. The prove stage includes the driver's
 `bb prove --write_vk` call. Subtract the calls tagged `prepare`,
 `prove` or `verify` from the corresponding host total to study host overhead.
-The summary groups successful records and lists other outcomes with reasons.
+The summary groups successful records and lists other outcomes with stages and
+reasons. Its median and quartiles linearly interpolate between adjacent sorted
+samples at the percentile rank scaled to the sample count minus one. The
+scaling summary lists proved inputs for which no proved configuration meets
+or exceeds every bound and exceeds at least one.
 Proof records add the encoded presentation size beside the raw proof size, and
 `environment.proving_configuration` states the Barretenberg flags, the
 verifier target and zero-knowledge setting, the CRS source and the dataset
 commitment and salt handling.
+`host_verify_s` includes the full native answer-presentation check and process
+startup for the proof verifier. `native_verify_s` covers the native proof
+subprocess. `peak_rss_scope` describes the maximum GNU time RSS across measured
+tool subprocesses. Concurrent process RSS is never added together.
 
 To enable `--node-verify`, install the locked Node dependencies and run
 `node js/zk-query/scripts/build.mjs` to generate the bindings, runtime and
@@ -81,6 +148,9 @@ node js/zk-query/scripts/paper-bench.mjs --backend native --out /tmp/sparq-paper
 ```
 
 The `sparq.noir-paper-bench-node.v1` schema records one proof attempt per
-child process, with separate per-entry gates records. It includes both GNU
-time's peak RSS for the process tree and Node's own peak RSS. Use `--only`
-to select catalogue names and `--resume` to reuse successful records.
+child process, with separate per-entry gates records. `node_verify_ms` in
+this wrapper measures Node's full `verify` call on the answer presentation,
+including backend initialization. `presentation_bytes` measures the UTF-8 JSON
+presentation. The wrapper records both GNU time's maximum RSS and Node's own
+peak RSS. Use `--only` to select catalogue names and `--resume` to reuse
+successful records.

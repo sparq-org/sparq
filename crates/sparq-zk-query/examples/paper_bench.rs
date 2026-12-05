@@ -1,9 +1,17 @@
 #[path = "paper_bench/cases.rs"]
 mod cases;
+#[path = "paper_bench/corpus.rs"]
+mod corpus;
 #[path = "paper_bench/measure.rs"]
 mod measure;
+#[path = "paper_bench/negative.rs"]
+mod negative;
 #[path = "paper_bench/report.rs"]
 mod report;
+#[path = "paper_bench/roles.rs"]
+mod roles;
+#[path = "paper_bench/scaling.rs"]
+mod scaling;
 
 use cases::{answer_json, AnswerCheck, Case, Fixture};
 use measure::Tools;
@@ -31,9 +39,20 @@ use std::{
 
 type AnyResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+const SCHEMA_REVISION: u32 = 2;
 const SCHEMA: &str = "sparq.noir-paper-bench.v1";
 const NOW: u64 = 1_794_576_000;
 const AUDIENCE: &str = "urn:sparq:paper-bench:verifier";
+
+const BUILD_COMMIT: Option<&str> = option_env!("SPARQ_BENCH_BUILD_COMMIT");
+
+fn build_dirty() -> Option<bool> {
+    match option_env!("SPARQ_BENCH_BUILD_DIRTY") {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        _ => None,
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -59,6 +78,7 @@ struct Options {
     host_only: bool,
     issuer_graph: Option<String>,
     prove_log2: Option<u32>,
+    pinned_crs_only: bool,
     creds: Vec<u32>,
     quads: Vec<u32>,
     rows: Vec<u32>,
@@ -83,6 +103,7 @@ impl Options {
                 .ok()
                 .filter(|g| !g.is_empty()),
             prove_log2: None,
+            pinned_crs_only: false,
             creds: vec![1, 2, 4],
             quads: vec![16, 64],
             rows: vec![4, 16, 32],
@@ -109,6 +130,7 @@ impl Options {
                 "--issuer-graph" => options.issuer_graph = Some(value()?),
                 "--prove-scaling" => options.prove_log2 = options.prove_log2.or(Some(22)),
                 "--prove-upto-log2" => options.prove_log2 = Some(value()?.parse()?),
+                "--pinned-crs-only" => options.pinned_crs_only = true,
                 "--creds" => options.creds = axis(&value()?)?,
                 "--quads" => options.quads = axis(&value()?)?,
                 "--rows" => options.rows = axis(&value()?)?,
@@ -127,6 +149,9 @@ impl Options {
         }
         if options.smoke || options.suite == "scaling" {
             options.reps = 1;
+        }
+        if options.pinned_crs_only && options.suite != "scaling" {
+            return Err("--pinned-crs-only requires --suite scaling".into());
         }
         Ok(options)
     }
@@ -147,14 +172,19 @@ fn main() -> AnyResult<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("__extend-crs") => return measure::extend_crs(&root),
+        Some("corpus") => return corpus::run(&root, &args[1..]),
+        Some("manifest") => return manifest(&root, &args[1..]),
         Some("summarize") => return report::summarize(&root, &args[1..]),
         None | Some("--help" | "-h") => {
-            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling|issuer-scoped|issuer-scoped-capacity] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--issuer-graph IRI] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K\npaper_bench summarize FILE [--out FILE] [--md FILE]");
+            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling|issuer-scoped|issuer-scoped-capacity|issuer-scoped-negative|issuer-scoped-universal|issuer-signing] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--issuer-graph IRI] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K [--pinned-crs-only]\npaper_bench corpus --out FILE [--resume] [--limit N] [--case-timeout SECONDS] [--host-only] [--zk DIR]\npaper_bench manifest --suite issuer-scoped|issuer-scoped-capacity --out FILE [--issuer-graph IRI]\npaper_bench summarize FILE [--out FILE] [--md FILE]");
             return Ok(());
         }
         _ => {}
     }
     let options = Options::parse(&root, args)?;
+    if options.suite == "issuer-signing" {
+        return roles::signing(&root, &options);
+    }
     let mut cases = match options.suite.as_str() {
         "running-example" => cases::running(&root)?,
         suite @ ("solid-targets" | "catalogue-n0" | "catalogue-consumer") => {
@@ -163,6 +193,8 @@ fn main() -> AnyResult<()> {
         "scaling" => cases::scaling(&options.creds, &options.quads, &options.rows),
         "issuer-scoped" => cases::scoped(false, options.issuer_graph.as_deref()),
         "issuer-scoped-capacity" => cases::scoped(true, options.issuer_graph.as_deref()),
+        "issuer-scoped-negative" => negative::cases(options.issuer_graph.as_deref())?,
+        "issuer-scoped-universal" => cases::universal(options.issuer_graph.as_deref()),
         _ => return Err(format!("unknown Rust suite {}", options.suite).into()),
     };
     // A comma-separated list of exact case IDs or `<case>` prefixes of `<case>-n<k>`.
@@ -178,26 +210,36 @@ fn main() -> AnyResult<()> {
             })
         });
     }
+    let run_probes = options.suite == "scaling" && options.case.is_none();
     if cases.is_empty() {
         return Err("no cases match the selection".into());
     }
+    if options.suite == "issuer-scoped-negative" && options.host_only {
+        return Err("issuer-scoped-negative requires circuit execution".into());
+    }
     let mut output = report::Output::open(&options.out, options.resume)?;
-    let tools = Tools::install()?;
+    let tools = (!options.host_only).then(Tools::install).transpose()?;
     env::set_var("SPARQ_BENCH_CRS", &options.crs);
-    let environment = measure::environment(&root, &tools);
+    let environment = measure::environment(&root, tools.as_ref());
+    let circuit_library = measure::circuit_library(&options.zk)?;
     let mut run = Run {
         root,
         options,
         tools,
         environment,
+        circuit_library,
         crs_ready: false,
+        negative_driver: None,
     };
+    if run_probes {
+        scaling::probes(&run, &mut output)?;
+    }
     let mut failed = false;
     // With --compile-once a prepared program is reused across repetitions and
     // across consecutive cases whose admitted plan hash is equal.
     let mut cached = None;
     for case in cases {
-        if !run.options.compile_once {
+        if !run.options.compile_once && run.options.suite != "issuer-scoped-negative" {
             cached = None;
         }
         for rep in 0..run.options.reps {
@@ -207,7 +249,17 @@ fn main() -> AnyResult<()> {
             let mut record = run.record(&case, rep, cached.is_some());
             let outcome = run.repetition(&case, rep, &mut record, &mut cached);
             match outcome {
-                Ok(status) => record["status"] = json!(status),
+                Ok(status) => {
+                    record["status"] = json!(status);
+                    record["failure_stage"] = Value::Null;
+                    if status == "accepted" {
+                        failed = true;
+                        eprintln!(
+                            "UNEXPECTED ACCEPTANCE of {}: altered witness verified",
+                            case.id
+                        );
+                    }
+                }
                 Err(error) => {
                     record["status"] = json!("failed");
                     record["error"] = json!(error.to_string());
@@ -231,17 +283,86 @@ fn main() -> AnyResult<()> {
     Ok(())
 }
 
+fn manifest(root: &Path, args: &[String]) -> AnyResult<()> {
+    let options = Options::parse(root, args.to_vec())?;
+    let probes = match options.suite.as_str() {
+        "issuer-scoped" => false,
+        "issuer-scoped-capacity" => true,
+        _ => {
+            return Err("manifest requires --suite issuer-scoped or issuer-scoped-capacity".into())
+        }
+    };
+    let mut entries = Vec::new();
+    let mut failed = false;
+    for case in cases::scoped(probes, options.issuer_graph.as_deref()) {
+        let mut fixture = case.issue()?;
+        let mut entry = json!({
+            "schema": SCHEMA, "schema_revision": SCHEMA_REVISION,
+            "id": case.id, "query_id": case.query_id,
+            "description": case.scoped_description()?,
+            "credentials": fixture.credential_details(&case, None)?,
+        });
+        if probes {
+            fixture.check_engine(&case)?;
+            entry["capacity_resource"] = json!(case.scoped_probe_resource());
+            match case.admit(&fixture, &mut json!({})) {
+                Ok(_) => entry["status"] = json!("admitted"),
+                Err(error @ Error::Capacity(_)) => {
+                    entry["status"] = json!("refused");
+                    entry["refusal_stage"] = json!("admission");
+                    entry["refusal"] = json!(error.to_string());
+                }
+                Err(error) => {
+                    failed = true;
+                    entry["status"] = json!("failed");
+                    entry["failure_stage"] = json!("admission");
+                    entry["error"] = json!(error.to_string());
+                }
+            }
+        }
+        entries.push(entry);
+    }
+    if probes {
+        for query in ["e2-q1", "e2-q1-select"] {
+            for resource in ["credentials", "quads", "rows"] {
+                if let Some(entry) = entries.iter_mut().find(|entry| {
+                    entry["query_id"] == query
+                        && entry["capacity_resource"] == resource
+                        && entry["status"] == "refused"
+                }) {
+                    entry["first_refusal"] = json!(true);
+                }
+            }
+        }
+    }
+    report::write_json(
+        &options.out,
+        &json!({
+            "schema": SCHEMA, "schema_revision": SCHEMA_REVISION, "suite": options.suite,
+            "issuer_graph_switch": if options.issuer_graph.is_some() { "reserved" } else { "default" },
+            "issuer_graph_iri": options.issuer_graph, "cases": entries,
+        }),
+    )?;
+    if failed {
+        return Err("one or more capacity manifest cases failed; see the JSON output".into());
+    }
+    Ok(())
+}
+
 struct Run {
     root: PathBuf,
     options: Options,
-    tools: Tools,
+    tools: Option<Tools>,
     environment: Value,
+    circuit_library: Value,
     crs_ready: bool,
+    negative_driver: Option<negative::Driver>,
 }
 
 struct PreparedRun {
     compiler: Compiler,
     prepared: Prepared,
+    program_sha256: Value,
     _workspace: tempfile::TempDir,
 }
 
@@ -257,7 +378,8 @@ impl Run {
         } = case.bounds;
         let features = case.features;
         let mut record = json!({
-            "schema": SCHEMA, "run_id": self.options.run_id, "suite": self.options.suite,
+            "schema": SCHEMA, "schema_revision": SCHEMA_REVISION,
+            "run_id": self.options.run_id, "suite": self.options.suite,
             "case_id": case.id, "query_id": case.query_id, "query": case.query,
             "query_sha256": hex(&Sha256::digest(case.query.as_bytes())), "variant": case.variant,
             "credentials": credentials, "quads_per_credential": quads_per_credential,
@@ -274,6 +396,22 @@ impl Run {
             "node_verify_scope": null, "node_verified": null,
             "tool_calls": [], "environment": environment,
         });
+        record.as_object_mut().expect("benchmark record").append(
+            json!({
+            "build_commit": BUILD_COMMIT,
+            "build_dirty": build_dirty(),
+            "circuit_library": self.circuit_library,
+            "issuer_graph_switch": if self.options.issuer_graph.is_some() { "reserved" } else { "default" },
+            "issuer_graph_iri": self.options.issuer_graph,
+            "driver": if self.options.host_only { "native host admission and plan interpreter" } else { "native nargo+bb via sparq-zk-compose ProgramProver" },
+            "verifiers": measure::verifiers(self.options.node_verify),
+            "verify_scope": null,
+            "peak_rss_scope": measure::PEAK_RSS_SCOPE,
+            "program_sha256": null, "vk_sha256": null,
+            "credential_details": [],
+            "failure_stage": "admission", "refusal_stage": null,
+            }).as_object_mut().expect("provenance fields"),
+        );
         for field in measure::METRICS {
             record[*field] = Value::Null;
         }
@@ -287,27 +425,53 @@ impl Run {
         record: &mut Value,
         cached: &mut Option<PreparedRun>,
     ) -> AnyResult<&'static str> {
+        let alteration = negative::alteration(case);
+        if let Some(alteration) = alteration {
+            record["alteration"] = json!(alteration);
+        }
         let start = Instant::now();
         let fixture = case.issue();
         record["issuance_s"] = json!(start.elapsed().as_secs_f64());
         let mut fixture = fixture?;
-        record["credential_count"] = json!(fixture.credentials.len());
+        let count = fixture.credentials.len();
+        record["credential_count"] = json!(count);
+        if self.options.suite == "running-example" {
+            let query = match case.query_id.as_str() {
+                "q1" => "q1-ask-payment-returned",
+                "q2" => "q2-select-bag-amounts",
+                "q4" => "q4-numeric-filter",
+                other => other,
+            };
+            record["matched_configuration"] = json!(format!("{query}-n{count}"));
+            record["matched_claims"] = json!(case.variant == "settled" && !case.features.status);
+        }
+        record["disclosed_baseline"] = json!({
+            "available": false, "reason": "no disclosed baseline measured for this cryptosuite"
+        });
         record["credential_quad_counts"] = json!(fixture
             .credentials
             .iter()
             .map(|credential| credential.credential.count)
             .collect::<Vec<_>>());
+        record["credential_details"] = json!(fixture.credential_details(case, None)?);
         fixture.check_engine(case)?;
+        record["engine_answer"] = fixture
+            .engine_answer
+            .as_ref()
+            .map_or(Value::Null, answer_json);
         record["expected_answer"] = fixture.expected.as_ref().map_or(Value::Null, answer_json);
         let (plan, interpreted) = match case.admit(&fixture, record) {
             Ok(result) => result,
             // A record signed by one trusted issuer that claims another issuer is
             // rejected at admission; that rejection is the control's outcome.
             Err(error @ Error::Invalid(_)) if case.id.contains("-forged-issuer-claim-") => {
+                record["refusal_stage"] = json!("admission");
                 record["refusal"] = json!(error.to_string());
                 return Ok("refused");
             }
-            Err(error @ (Error::Excluded(_) | Error::Unsupported(_) | Error::Capacity(_))) => {
+            Err(error @ (Error::Excluded(_) | Error::Unsupported(_) | Error::Capacity(_)))
+                if alteration.is_none() =>
+            {
                 let expected = match case.query_id.as_str() {
                     "q3" => Some("CONSTRUCT"),
                     "q5" => Some("STRSTARTS"),
@@ -318,6 +482,7 @@ impl Run {
                         return Err(format!("expected refusal for {expected}: {error}").into());
                     }
                 }
+                record["refusal_stage"] = json!("admission");
                 record["refusal"] = json!(error.to_string());
                 return Ok("refused");
             }
@@ -337,6 +502,7 @@ impl Run {
         record["plan_hash"] = json!(hex(&plan.hash()));
         record["rows_per_table"] = json!(plan.bounds().rows_per_table);
         record["credential_quad_bounds"] = json!(plan.credential_quad_bounds());
+        record["credential_details"] = json!(fixture.credential_details(case, Some(&plan))?);
         record["answer_source"] = json!("host-interpreted");
         record["occupied_quads"] = json!(fixture
             .credentials
@@ -348,7 +514,9 @@ impl Run {
             .iter()
             .map(|node| node.output.capacity)
             .collect::<Vec<_>>());
-        record["intermediate_rows"] = json!(fixture.intermediate_rows(&plan)?);
+        let intermediate_rows = fixture.intermediate_rows(&plan)?;
+        record["peak_rows_per_table"] = json!(intermediate_rows.iter().max());
+        record["intermediate_rows"] = json!(intermediate_rows);
         let answer_check = case.answer_check(&fixture)?;
         check_answer(&answer_check, &fixture, &interpreted, record)?;
         if self.options.host_only {
@@ -356,6 +524,8 @@ impl Run {
             return Ok("skipped");
         }
 
+        record["failure_stage"] = json!("proof generation");
+        let tools = self.tools.as_ref().expect("proof lane needs tools");
         let scaling = self.options.suite == "scaling";
         if scaling {
             record["measurement_scope"] = json!("gates-only");
@@ -366,15 +536,26 @@ impl Run {
                 write_source(&workspace.path().join(name), source)?;
             }
             let driver = ProgramProver::new(workspace.path(), &package.name)?;
-            let artifact = self
-                .tools
-                .phase(record, "gates_compile", || driver.compile())?;
-            let dyadic = self.tools.gates(record, &artifact)?;
-            if !self.options.prove_log2.is_some_and(|k| dyadic <= 1u64 << k) {
-                if self.options.prove_log2.is_some() {
-                    record["proof_skip_reason"] =
-                        json!("dyadic circuit exceeds selected proof threshold");
+            let artifact = tools.phase(record, "gates_compile", || driver.compile())?;
+            record["program_sha256"] = json!(hex(&Sha256::digest(fs::read(&artifact)?)));
+            let dyadic = tools.gates(record, &artifact)?;
+            let required = measure::required_crs_g1_bytes(dyadic)?;
+            record["crs_required_g1_bytes"] = json!(required);
+            if self.options.pinned_crs_only {
+                let available = measure::pinned_crs_g1_bytes(&self.root)?;
+                record["crs_available_g1_bytes"] = json!(available);
+                if let Err(reason) = measure::check_pinned_crs_g1(available, required) {
+                    record["refusal_stage"] = json!("admission");
+                    record["refusal"] = json!(reason);
+                    return Ok("refused");
                 }
+            }
+            if !self.options.prove_log2.is_some_and(|k| dyadic <= 1u64 << k) {
+                record["proof_skip_reason"] = json!(if self.options.prove_log2.is_some() {
+                    "dyadic circuit exceeds selected proof threshold"
+                } else {
+                    "scaling configured to measure gates only"
+                });
                 return Ok("ok");
             }
         }
@@ -387,8 +568,8 @@ impl Run {
         let prepared_run = if let Some(existing) = cached {
             existing
         } else {
-            owned = self.prepare(case, &plan, record)?;
-            if self.options.compile_once {
+            owned = self.prepare(tools, case, &plan, record)?;
+            if self.options.compile_once || alteration.is_some() {
                 cached.insert(owned)
             } else {
                 &owned
@@ -396,21 +577,35 @@ impl Run {
         };
         let prepared = &prepared_run.prepared;
         record["vk_bytes"] = json!(prepared.verification_key.len());
+        record["vk_sha256"] = json!(hex(&Sha256::digest(&prepared.verification_key)));
+        record["program_sha256"] = prepared_run.program_sha256.clone();
         if !scaling && record["gates_circuit_size"].is_null() {
             let workspace = scratch()?;
             let artifact = workspace.path().join("acir.json");
             fs::write(&artifact, serde_json::to_vec(&prepared.artifact)?)?;
-            self.tools.gates(record, &artifact)?;
+            tools.gates(record, &artifact)?;
+        }
+        if let Some(alteration) = alteration {
+            return self.run_negative(case, &fixture, prepared_run, record, rep, alteration);
         }
         self.prove(case, &fixture, prepared_run, record, rep, &answer_check)?;
+        record["crs_cached_g1_bytes"] = json!(fs::metadata(self.options.crs.join("bn254_g1.dat"))
+            .ok()
+            .map(|m| m.len()));
         Ok("ok")
     }
 
-    fn prepare(&self, case: &Case, plan: &Plan, record: &mut Value) -> AnyResult<PreparedRun> {
+    fn prepare(
+        &self,
+        tools: &Tools,
+        case: &Case,
+        plan: &Plan,
+        record: &mut Value,
+    ) -> AnyResult<PreparedRun> {
         let workspace = scratch()?;
         let compiler =
             Compiler::new(workspace.path(), &self.options.zk)?.with_crs_path(&self.options.crs);
-        let prepared = self.tools.phase(record, "prepare", || {
+        let prepared = tools.phase(record, "prepare", || {
             compiler.prepare_with_table_rows(
                 &case.query,
                 plan.bounds(),
@@ -420,7 +615,7 @@ impl Run {
                 case.table_rows.as_deref(),
             )
         });
-        let gates = self.tools.prepare_gates(record);
+        let gates = tools.prepare_gates(record);
         let prepared = prepared?;
         gates?;
         if prepared.plan.hash() != plan.hash() {
@@ -429,6 +624,7 @@ impl Run {
         Ok(PreparedRun {
             compiler,
             prepared,
+            program_sha256: record["program_sha256"].clone(),
             _workspace: workspace,
         })
     }
@@ -443,21 +639,27 @@ impl Run {
         answer_check: &AnswerCheck,
     ) -> AnyResult<()> {
         let prepared = &run.prepared;
+        let tools = self.tools.as_ref().expect("proof lane needs tools");
+        record["failure_stage"] = json!("admission");
         let request = make_request(case, fixture, prepared, rep)?;
         record["request_digest"] = json!(hex(&request.digest()));
         let evidence = fixture.evidence(&request.digest());
-        let presentation = self.tools.phase(record, "prove", || {
+        record["failure_stage"] = json!("witness generation");
+        let presentation = tools.phase(record, "prove", || {
             run.compiler.prove_with_envelope(
                 &request,
                 &fixture.credentials,
-                &[],
+                &fixture.computed_terms(),
                 [3; 32],
                 &evidence,
                 || NOW,
             )
         })?;
+        record["failure_stage"] = json!("proof generation");
+        measure::check_program_digest(record, &run.program_sha256)?;
         record["proof_bytes"] = json!(presentation.proof.len());
         record["presentation_bytes"] = json!(presentation.encoded()?.len());
+        record["failure_stage"] = json!("verification");
         let statement = Statement {
             request_digest: presentation.request_digest,
             input_commitment: presentation.input_commitment,
@@ -474,7 +676,8 @@ impl Run {
         record["public_input_bytes"] = json!(inputs.len());
         let audience = Identifier::new(AUDIENCE)?;
         let store = Challenge::default();
-        let answer = self.tools.phase(record, "verify", || {
+        record["verify_scope"] = measure::verify_scope(self.options.node_verify);
+        let answer = tools.phase(record, "verify", || {
             run.compiler.verify(
                 &request,
                 &presentation,
@@ -483,7 +686,10 @@ impl Run {
                 &store,
                 || NOW,
             )
-        })?;
+        });
+        record["verifiers"][0]["outcome"] = json!(if answer.is_ok() { "ok" } else { "failed" });
+        let answer = answer?;
+        record["proved_answer"] = answer_json(&answer);
         record["answer_source"] = json!("native-verified");
         check_answer(answer_check, fixture, &answer, record)?;
         if self.options.node_verify {
@@ -498,11 +704,13 @@ impl Run {
             ) {
                 record["node_status"] = json!("failed");
                 record["node_reason"] = json!(error.to_string());
+                record["verifiers"][1]["outcome"] = json!("failed");
                 return Err(error);
             }
             if record["node_status"].is_null() {
                 record["node_status"] = json!("ok");
             }
+            record["verifiers"][1]["outcome"] = record["node_status"].clone();
         }
         Ok(())
     }
@@ -647,7 +855,7 @@ fn stage_libraries(zk: &Path, workspace: &Path) -> std::io::Result<()> {
         }
         Ok(())
     }
-    for dir in ["noir-query/core", "compose/compose_core", "dual-leaf-v2"] {
+    for dir in measure::LIBRARY_DIRS {
         copy(&zk.join(dir), &workspace.join("zk").join(dir))?;
     }
     Ok(())

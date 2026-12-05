@@ -1,12 +1,84 @@
 use crate::{hex, AnyResult};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::Read,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
+
+pub(super) const LIBRARY_DIRS: &[&str] =
+    &["noir-query/core", "compose/compose_core", "dual-leaf-v2"];
+pub(super) const PEAK_RSS_SCOPE: &str =
+    "maximum GNU time RSS across measured tool child processes, per process, not summed";
+
+pub(super) fn verifiers(node: bool) -> Value {
+    let mut result = vec![json!({"name": "native bb verify", "outcome": "not-attempted"})];
+    if node {
+        result.push(json!({"name": "Node bb.js", "outcome": "not-attempted"}));
+    }
+    json!(result)
+}
+
+pub(super) fn verify_scope(node: bool) -> Value {
+    let mut scope = json!({
+        "host_verify_s": {"backend": "native", "scope": "answer presentation", "includes_process_start": true},
+        "native_verify_s": {"backend": "native", "scope": "raw proof", "includes_process_start": true},
+    });
+    if node {
+        scope["node_verify_ms"] =
+            json!({"backend": "Node bb.js", "scope": "raw proof", "includes_process_start": false});
+        scope["node_wall_s"] = json!({"backend": "Node bb.js", "scope": "process including backend initialization and raw proof verification", "includes_process_start": true});
+    }
+    scope
+}
+
+pub(super) fn circuit_library(zk: &Path) -> AnyResult<Value> {
+    fn visit(root: &Path, dir: &Path, files: &mut BTreeMap<String, PathBuf>) -> AnyResult<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_dir() && entry.file_name() != "target" {
+                visit(root, &path, files)?;
+            } else if kind.is_file()
+                && (entry.file_name() == "Nargo.toml"
+                    || path.extension().is_some_and(|ext| ext == "nr"))
+            {
+                let relative = path
+                    .strip_prefix(root)?
+                    .to_str()
+                    .ok_or("non-UTF-8 circuit library path")?;
+                files.insert(relative.to_owned(), path);
+            }
+        }
+        Ok(())
+    }
+
+    let mut files = BTreeMap::new();
+    for dir in LIBRARY_DIRS {
+        visit(zk, &zk.join(dir), &mut files)?;
+    }
+    let mut hash = Sha256::new();
+    for (relative, path) in files {
+        let name = relative.as_bytes();
+        let bytes = fs::read(path)?;
+        hash.update((name.len() as u64).to_be_bytes());
+        hash.update(name);
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    args.extend(LIBRARY_DIRS);
+    Ok(json!({
+        "commit": command(zk, Path::new("git"), &["rev-parse", "HEAD"]),
+        "dirty": command(zk, Path::new("git"), &args).as_str().map(|s| !s.is_empty()),
+        "tree_sha256": hex(&hash.finalize()),
+    }))
+}
 
 pub(super) const METRICS: &[&str] = &[
     "compile_s",
@@ -65,6 +137,12 @@ pub(super) struct Tools {
     dir: tempfile::TempDir,
 }
 
+pub(super) struct RawVerification<'a> {
+    pub proof: &'a [u8],
+    pub inputs: &'a [u8],
+    pub vk: &'a [u8],
+}
+
 impl Tools {
     pub fn install() -> AnyResult<Self> {
         let nargo = resolve_tool("nargo", "SPARQ_NARGO")?;
@@ -90,11 +168,25 @@ measure() {
     action=$2
     shift 2
     sample=$(mktemp "${SPARQ_BENCH_TOOL_LOG}.XXXXXX") || return 1
+    case "$name:$action" in
+        nargo:compile|nargo:execute)
+            if [ -n "${SPARQ_BENCH_CORPUS_TIMEOUT:-}" ]; then
+                set -- timeout --kill-after=5s "${SPARQ_BENCH_CORPUS_TIMEOUT}s" "$@"
+            fi
+            ;;
+    esac
+    digest=null
+    case "$name:$action:${3-}" in
+        bb:prove:-b|bb:write_vk:-b)
+            digest=$(sha256sum < "$4") || exit 1
+            digest="\"${digest%% *}\""
+            ;;
+    esac
     LC_ALL=C /usr/bin/time -q -a -o "$sample" -f '{"elapsed_s":%e,"max_rss_kib":%M,"user_s":%U,"sys_s":%S,"time_exit_status":%x}' "$@"
     status=$?
     metrics=
     if IFS= read -r metrics < "$sample"; then
-        printf '%s,"tool":"%s","subcommand":"%s","exit_status":%s}\n' "${metrics%\}}" "$name" "$action" "$status" >> "$SPARQ_BENCH_TOOL_LOG"
+        printf '%s,"tool":"%s","subcommand":"%s","exit_status":%s,"program_sha256":%s}\n' "${metrics%\}}" "$name" "$action" "$status" "$digest" >> "$SPARQ_BENCH_TOOL_LOG"
     fi
     rm -f "$sample"
     # GNU time reports a zero %x for a signal and returns the shell signal code.
@@ -166,9 +258,6 @@ measure "$tool" "$subcommand" "$real" "$@"
             record[format!("host_{phase}_s")] = json!(start.elapsed().as_secs_f64());
         }
         let reused = record["compile_cache"] == "reused";
-        let calls = record["tool_calls"]
-            .as_array_mut()
-            .expect("tool calls array");
         for line in fs::read_to_string(&self.log)?.lines() {
             let mut call: Value = serde_json::from_str(line)?;
             call["phase"] = json!(phase);
@@ -181,11 +270,15 @@ measure "$tool" "$subcommand" "$real" "$@"
                     }
                 }
                 (Some("bb"), Some("write_vk")) => "keygen",
+                (Some("nargo"), Some("execute")) if phase == "baseline_witness" => {
+                    "baseline_witness"
+                }
                 (Some("nargo"), Some("execute")) => "witness",
                 (Some("bb"), Some("prove")) => {
                     call["writes_vk"] = json!(true);
                     "prove"
                 }
+                (Some("bb"), Some("verify")) if phase == "baseline_verify" => "baseline_verify",
                 (Some("bb"), Some("verify")) => "native_verify",
                 (Some("bb"), Some("gates")) => "gates",
                 (Some("harness"), Some("crs_setup")) => "crs_setup",
@@ -193,7 +286,19 @@ measure "$tool" "$subcommand" "$real" "$@"
                 _ => "other_tool",
             };
             call["stage"] = json!(stage);
-            calls.push(call);
+            if !call["program_sha256"].is_null() {
+                record["program_sha256"] = call["program_sha256"].clone();
+            }
+            if phase == "prove"
+                && (stage == "prove"
+                    || (matches!(stage, "compile" | "cached_compile") && call["exit_status"] != 0))
+            {
+                record["failure_stage"] = json!("proof generation");
+            }
+            record["tool_calls"]
+                .as_array_mut()
+                .expect("tool calls array")
+                .push(call);
         }
         result.map_err(Into::into)
     }
@@ -209,6 +314,34 @@ measure "$tool" "$subcommand" "$real" "$@"
         record_gates(record, &output)
     }
 
+    pub fn verify_raw(
+        &self,
+        record: &mut Value,
+        phase: &str,
+        work: &Path,
+        RawVerification { proof, inputs, vk }: RawVerification<'_>,
+        crs: &Path,
+    ) -> AnyResult<Output> {
+        let [proof_path, inputs_path, vk_path] =
+            ["proof", "public_inputs", "vk"].map(|p| work.join(p));
+        for (path, bytes) in [(&proof_path, proof), (&inputs_path, inputs), (&vk_path, vk)] {
+            fs::write(path, bytes)?;
+        }
+        self.phase(record, phase, || {
+            Command::new(self.dir.path().join("bb"))
+                .arg("verify")
+                .arg("-p")
+                .arg(proof_path)
+                .arg("-i")
+                .arg(inputs_path)
+                .arg("-k")
+                .arg(vk_path)
+                .args(["-t", "noir-recursive", "--crs_path"])
+                .arg(crs)
+                .output()
+        })
+    }
+
     pub fn prepare_gates(&self, record: &mut Value) -> AnyResult<()> {
         let path = self.dir.path().join("gates.json");
         if path.exists() && fs::metadata(&path)?.len() > 0 {
@@ -218,6 +351,19 @@ measure "$tool" "$subcommand" "$real" "$@"
         }
         Ok(())
     }
+}
+
+pub(super) fn check_program_digest(record: &Value, prepared_digest: &Value) -> AnyResult<()> {
+    let used_digest = record["tool_calls"]
+        .as_array()
+        .expect("tool calls array")
+        .iter()
+        .rfind(|call| call["tool"] == "bb" && call["subcommand"] == "prove")
+        .map(|call| &call["program_sha256"]);
+    if prepared_digest.is_null() || used_digest != Some(prepared_digest) {
+        return Err("bb prove ACIR digest is missing or differs from key generation".into());
+    }
+    Ok(())
 }
 
 fn record_gates(record: &mut Value, output: &[u8]) -> AnyResult<u64> {
@@ -260,6 +406,11 @@ pub(super) fn aggregate(record: &mut Value) {
             .max(call["max_rss_kib"].as_u64().expect("peak RSS"));
         summary.2 += 1;
     }
+    record["peak_rss_kib"] = json!(summaries
+        .values()
+        .map(|&(_, rss, _)| rss)
+        .chain(record["node_max_rss_kib"].as_u64())
+        .max());
     for (stage, (seconds, rss, count)) in summaries {
         record[format!("{stage}_s")] = json!(seconds);
         record[format!("{stage}_max_rss_kib")] = json!(rss);
@@ -292,18 +443,21 @@ fn command(root: &Path, exe: &Path, args: &[&str]) -> Value {
         })
 }
 
-pub(super) fn environment(root: &Path, tools: &Tools) -> Value {
+pub(super) fn environment(root: &Path, tools: Option<&Tools>) -> Value {
     let shell = |exe: &str, args: &[&str]| command(root, Path::new(exe), args);
     let cpu = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
     json!({
         "git_commit": shell("git", &["rev-parse", "HEAD"]),
         "git_dirty": shell("git", &["status", "--porcelain"]).as_str().map(|s| !s.is_empty()),
-        "nargo_version": command(root, &tools.nargo, &["--version"]),
-        "bb_version": command(root, &tools.bb, &["--version"]),
+        "nargo_version": tools.map(|tools| command(root, &tools.nargo, &["--version"])),
+        "bb_version": tools.map(|tools| command(root, &tools.bb, &["--version"])),
         "node_version": shell("node", &["--version"]),
         "rustc_version": shell("rustc", &["-V"]),
         "kernel": shell("uname", &["-r"]),
+        "os_release": fs::read_to_string("/etc/os-release").ok(),
+        "machine_provider": env::var("SPARQ_BENCH_MACHINE_PROVIDER").ok(),
+        "machine_size": env::var("SPARQ_BENCH_MACHINE_SIZE").ok(),
         "cpu_model": proc_values(&cpu, "model name").next(),
         "logical_cpu_count": proc_values(&cpu, "processor").count(),
         "mem_total_kib": proc_values(&mem, "MemTotal").next().and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<u64>().ok()),
@@ -424,16 +578,37 @@ pub(super) fn extend_crs(root: &Path) -> AnyResult<()> {
     let path = env::var_os("SPARQ_BENCH_GATE_JSON").ok_or("missing gates output path")?;
     let crs = env::var_os("SPARQ_BENCH_CRS").ok_or("missing CRS cache path")?;
     let dyadic = record_gates(&mut json!({}), &fs::read(path)?)?;
-    // UltraHonk uses a BN254 G1 point for each position and one extra point.
-    let bytes = dyadic
-        .checked_add(1)
-        .and_then(|n| n.checked_mul(64))
-        .ok_or("CRS size overflow")?;
+    let bytes = required_crs_g1_bytes(dyadic)?;
     let crs = Path::new(&crs);
     if fs::metadata(crs.join("bn254_g1.dat"))?.len() >= bytes {
         return Ok(());
     }
     install_crs(root, crs, bytes)
+}
+
+pub(super) fn required_crs_g1_bytes(dyadic: u64) -> AnyResult<u64> {
+    // UltraHonk uses a BN254 G1 point for each position and one extra point.
+    Ok(dyadic
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(64))
+        .ok_or("CRS size overflow")?)
+}
+
+pub(super) fn pinned_crs_g1_bytes(root: &Path) -> AnyResult<u64> {
+    let pins: Value =
+        serde_json::from_slice(&fs::read(root.join("js/zk-query/assets/crs.pins.json"))?)?;
+    Ok(pins["bn254_g1.dat"]["bytes"]
+        .as_u64()
+        .ok_or("missing G1 CRS pin size")?)
+}
+
+pub(super) fn check_pinned_crs_g1(available: u64, required: u64) -> Result<(), String> {
+    if required > available {
+        return Err(format!(
+            "dyadic domain requires {required} G1 bytes; fixed pinned prefix has {available}"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn ensure_crs(root: &Path, crs: &Path) -> AnyResult<()> {
