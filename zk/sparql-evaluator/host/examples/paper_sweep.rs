@@ -32,14 +32,14 @@ use sparq_proved_evaluator::authenticated_rdf::{
 use sparq_proved_evaluator::{
     AcceptedGuest, Error, Nonces, embedded_authrdf_artifact, embedded_authrdf_pin,
 };
-use sparq_proved_evaluator_model::DatasetAuthority;
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    self as auth, AuthorizedKey, Cryptosuite, Policy, PrivateCredentials, Request, SignatureMode, SignedCredential,
-    Witness,
+    self as auth, AuthorizedKey, Cryptosuite, Policy, PrivateCredentials, Request, SignatureMode,
+    SignedCredential, Witness,
 };
+use sparq_proved_evaluator_model::{DatasetAuthority, Rejected};
 #[path = "paper_sweep/issuance.rs"]
 mod issuance;
-use issuance::issue;
+use issuance::{issue, issue_with_message};
 #[path = "paper_sweep/encoding.rs"]
 mod encoding;
 #[path = "paper_sweep/evidence.rs"]
@@ -312,7 +312,7 @@ fn run(
     query: &str,
     config: &Config,
     guest: &AcceptedGuest,
-    issue: impl Fn(&str, &str, Cryptosuite, [u8; 32]) -> (SignedCredential, issuance::Timings),
+    issue: impl Fn(&str, &str, Cryptosuite, [u8; 32]) -> (SignedCredential, issuance::Timings, Vec<u8>),
 ) -> Value {
     let (issuer, vm) = if set == "main" {
         (PAYMENT_ISSUER, PAYMENT_VM)
@@ -321,6 +321,7 @@ fn run(
     };
     let config_text = proof_config(vm, config.suite);
     let mut credentials = Vec::new();
+    let mut signed_messages = Vec::new();
     let mut issue_ns = Vec::new();
     let mut signature_ns = Vec::new();
     let mut tree_ns = Vec::new();
@@ -330,7 +331,8 @@ fn run(
         } else {
             sweep_document(i, config.size, args.blank_free)
         };
-        let (credential, ns) = issue(&document, &config_text, config.suite, [0x40 + i as u8; 32]);
+        let (credential, ns, message) =
+            issue(&document, &config_text, config.suite, [0x40 + i as u8; 32]);
         // The reference implementation runs after the isolated/inclusive
         // timers have stopped. Drift is an assertion failure, never admission data.
         if config.suite == Cryptosuite::EddsaSha256Merkle2026 {
@@ -348,6 +350,12 @@ fn run(
             );
         }
         credentials.push(credential);
+        if config.mode == SignatureMode::Revealed {
+            signed_messages.push(auth::SignedMessage {
+                verification_method: vm.into(),
+                message,
+            });
+        }
         issue_ns.push(ns.inclusive_ns);
         signature_ns.push(ns.signature_ns);
         tree_ns.push(ns.tree_ns);
@@ -448,7 +456,7 @@ fn run(
     let start = Instant::now();
     let native = black_box(auth::evaluate(native_input));
     record["native_evaluate_ns"] = json!(start.elapsed().as_nanos());
-    record["native_evaluate_runs"] = native_baseline(&witness, |_| Ok(())).0;
+    record["native_evaluate_runs"] = native_baseline(&witness, &signed_messages, &presented).0;
     let journal = match native {
         Ok(journal) => journal,
         Err(rejected) => {
@@ -483,24 +491,8 @@ fn run(
     record["result_bytes"] = json!(serde_json::to_vec(&journal.result).unwrap().len());
     if config.mode == SignatureMode::Revealed {
         // The holder presents signatures in the journal's credential order.
-        let key = VerifyingKey::from_bytes(&public).unwrap();
-        presented = journal
-            .signed_messages
-            .iter()
-            .map(|entry| {
-                presented
-                    .iter()
-                    .find(|s| {
-                        key.verify(
-                            &entry.message,
-                            &ed25519_dalek::Signature::from_slice(s).unwrap(),
-                        )
-                        .is_ok()
-                    })
-                    .expect("one presented signature per signed message")
-                    .clone()
-            })
-            .collect();
+        presented = order_signatures(&journal, &signed_messages, &presented)
+            .expect("one presented signature per signed message");
         let inputs = black_box((&journal, &request, presented.as_slice()));
         let start = Instant::now();
         black_box(auth::check_revealed_signatures(
@@ -593,27 +585,24 @@ fn proving_configuration() -> Value {
 }
 
 /// Disclosed baseline: a verifier holding the same signed credentials in the
-/// clear authenticates them and evaluates the query natively. Five repetitions,
-/// each split at the relation's own phase boundaries.
+/// clear authenticates them and evaluates the query natively. Each repetition
+/// splits evaluation at the relation's phase boundaries and times detached
+/// signature verification separately when applicable.
 fn native_baseline(
     witness: &Witness,
-    check: impl Fn(&auth::Journal) -> Result<(), sparq_proved_evaluator_model::Rejected>,
-) -> (
-    Value,
-    Result<auth::Journal, sparq_proved_evaluator_model::Rejected>,
-) {
-    let (runs, last) = native_baseline_repeated(witness, 5, check);
+    signed_messages: &[auth::SignedMessage],
+    signatures: &[Vec<u8>],
+) -> (Value, Result<auth::Journal, Rejected>) {
+    let (runs, last) = native_baseline_repeated(witness, 5, signed_messages, signatures);
     (json!(runs), last)
 }
 
 fn native_baseline_repeated(
     witness: &Witness,
     reps: usize,
-    check: impl Fn(&auth::Journal) -> Result<(), sparq_proved_evaluator_model::Rejected>,
-) -> (
-    Vec<Value>,
-    Result<auth::Journal, sparq_proved_evaluator_model::Rejected>,
-) {
+    signed_messages: &[auth::SignedMessage],
+    signatures: &[Vec<u8>],
+) -> (Vec<Value>, Result<auth::Journal, Rejected>) {
     let mut runs = Vec::new();
     let mut last = None;
     for _ in 0..reps {
@@ -621,12 +610,22 @@ fn native_baseline_repeated(
         let start = Instant::now();
         let result = black_box(auth::evaluate_observed(black_box(witness), &mut |phase| {
             marks.push((format!("{phase:?}"), start.elapsed().as_nanos()));
-        }))
-        .and_then(|journal| {
-            check(&journal)?;
+        }));
+        let total = start.elapsed().as_nanos();
+        let mut detached_signature_ns = None;
+        let result = result.and_then(|journal| {
+            let request = &witness.request;
+            if request.policy.signature_mode == SignatureMode::Revealed {
+                let ordered = order_signatures(&journal, signed_messages, signatures)?;
+                let inputs = black_box((&journal, request, ordered.as_slice()));
+                let start = Instant::now();
+                let verified =
+                    black_box(auth::check_revealed_signatures(inputs.0, inputs.1, inputs.2));
+                detached_signature_ns = Some(start.elapsed().as_nanos());
+                verified?;
+            }
             Ok(journal)
         });
-        let total = start.elapsed().as_nanos();
         let mut split = serde_json::Map::new();
         let mut previous = 0;
         for (name, at) in marks {
@@ -634,10 +633,37 @@ fn native_baseline_repeated(
             *entry = json!(entry.as_u64().unwrap() as u128 + (at - previous));
             previous = at;
         }
-        runs.push(json!({"total_ns": total, "phase_ns": split}));
+        runs.push(json!({
+            "total_ns": total,
+            "phase_ns": split,
+            "detached_signature_ns": detached_signature_ns,
+        }));
         last = Some(result);
     }
     (runs, last.expect("at least one baseline run"))
+}
+
+/// Match each journal signing input to the corresponding issued credential.
+fn order_signatures(
+    journal: &auth::Journal,
+    signed_messages: &[auth::SignedMessage],
+    signatures: &[Vec<u8>],
+) -> Result<Vec<Vec<u8>>, Rejected> {
+    if journal.signed_messages.len() != signatures.len() {
+        return Err(Rejected("revealed signature count mismatch"));
+    }
+    journal
+        .signed_messages
+        .iter()
+        .map(|message| {
+            signed_messages
+                .iter()
+                .zip(signatures)
+                .find(|(issued, _)| *issued == message)
+                .map(|(_, signature)| signature.clone())
+                .ok_or(Rejected("unmatched revealed signature"))
+        })
+        .collect()
 }
 
 fn receipt_json_len(presentation: &sparq_proved_evaluator::Presentation) -> usize {
@@ -712,7 +738,15 @@ fn main() {
                         if args.size.is_some_and(|only| only != size) {
                             continue;
                         }
-                        let record = run(&args, &args.set, id, query, &Config { suite, mode, n, size }, &guest, issue);
+                        let record = run(
+                            &args,
+                            &args.set,
+                            id,
+                            query,
+                            &Config { suite, mode, n, size },
+                            &guest,
+                            issue_with_message,
+                        );
                         println!("{record}");
                     }
                 }

@@ -416,7 +416,7 @@ fn matched_configuration(
     let baseline_reps = args
         .reps
         .unwrap_or(if args.prove > 0 { args.prove } else { 5 });
-    let (baseline, native) = native_baseline_repeated(&baseline_witness, baseline_reps, |_| Ok(()));
+    let (baseline, native) = native_baseline_repeated(&baseline_witness, baseline_reps, &[], &[]);
     let mut record = record("matched_cost");
     record.as_object_mut().unwrap().extend(json!({
         "set": "matched",

@@ -15,6 +15,9 @@ All `*_ns` values are wall-clock nanoseconds and local samples, not canonical ev
 | `credential_bytes[]` | Existing document plus proof-configuration UTF-8 bytes; unchanged. |
 | `credential_encoded_bytes[]` | Minified `serde_json` number-array encoding of the complete `SignedCredential`, before revealed signatures are removed. Includes escaped document and proof configuration, raw proofValue bytes as a JSON byte array, Merkle salt where applicable, field names and framing. |
 | `credential_bincode_bytes[]` | Bincode encoding of the same complete `SignedCredential`, including proof bytes and salt, before signature removal. |
+| `native_evaluate_runs[].total_ns` | Observed native evaluation through journal construction or rejection. The main sweep and scoped queries use the same boundary. |
+| `native_evaluate_runs[].phase_ns` | Per-phase intervals within that evaluation, using the relation's phase marks. |
+| `native_evaluate_runs[].detached_signature_ns` | Strict verification of detached signatures against the native journal and request, timed after evaluation. Signature matching and ordering are outside both timers. Null when the check is skipped, including hidden mode and evaluation rejection. |
 | `proofs[].presentation_bincode_bytes` | Bincode encoding of the same complete `AnswerPresentation`, including receipt, metadata, journal, optional signatures, lengths and enum tags. |
 | `proofs[].presentation_bytes` | Existing receipt JSON bytes plus raw detached-signature bytes; unchanged. |
 | `proofs[].presentation_encoded_bytes` | Minified `serde_json` number-array encoding of `AnswerPresentation`: the complete nested `Presentation` (receipt, journal and receipt metadata) and detached signatures in journal order, or null in hidden mode. |
@@ -75,6 +78,11 @@ request timing includes its `consume` call.
 
 The existing top-level `verifier_signature_check_ns` is a separate native-journal
 sample retained for compatibility; it is not part of the new verifier split.
+Earlier scoped samples included detached verification in `total_ns`. The
+`detached_signature_ns` field identifies samples with the shared boundary.
+The executor audit reports how many detached-signature samples were recorded
+per configuration. Genuine receipt collection uses the sweep for build identity
+and reports zero native detached-signature samples.
 Existing paper keys in `zkexec` describe executor phases and keep their meanings;
 no host timer is substituted for them. `--phases` continues to measure journal
 construction, without isolating the guest's final commit.

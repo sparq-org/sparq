@@ -8,6 +8,7 @@ RECORDS_JSONL_GZ is the gzipped stdout of
 `host/examples/paper_sweep.rs --set main|sweep --execute --phases`. Executor
 cycle counts are deterministic for a given guest image and input; wall-clock
 fields in the records were taken on a shared container and are not summarised.
+For records with the detached-signature phase, the audit reports sample counts.
 No proofs were produced.
 
 Each natively rejected run is also executed in the guest. Its `rejection_cause`
@@ -51,6 +52,19 @@ def validate_record(record):
     require(integer(n) and n > 0, "invalid credential count")
     merkle = record["suite"] == "eddsa-sha256-merkle-2026"
     hidden = record["mode"] == "hidden"
+    baseline = record.get("native_evaluate_runs", [])
+    if any("detached_signature_ns" in run for run in baseline):
+        for run in baseline:
+            require(integer(run.get("total_ns")), "native evaluation total: invalid sample")
+            phases = run.get("phase_ns")
+            require(isinstance(phases, dict) and all(map(integer, phases.values())),
+                    "native evaluation phases: invalid sample")
+            require(sum(phases.values()) <= run["total_ns"], "native phases exceed evaluation timer")
+            signature = run.get("detached_signature_ns")
+            require("detached_signature_ns" in run and (
+                (signature is None and (hidden or not record["admitted"]))
+                or (not hidden and integer(signature))
+            ), "detached signature phase: invalid sample")
     require(record["credential_encoding"] == "serde-json-signed-credential-v1", "credential encoding")
     require(record["presentation_encoding"] == "serde-json-answer-presentation-v1", "presentation encoding")
     for field in ("issuer_sign_ns", "issuer_signature_primitive_ns", "issuer_merkle_tree_ns", "credential_bytes", "credential_encoded_bytes"):
@@ -146,6 +160,11 @@ def main():
             "executed": len(executed),
             "over_session_limit": sorted(over),
         }
+        baseline = [run for r in rows for run in r.get("native_evaluate_runs", [])]
+        if any("detached_signature_ns" in run for run in baseline):
+            entry["native_detached_signature_samples"] = sum(
+                run.get("detached_signature_ns") is not None for run in baseline
+            )
         rejected = [r for r in rows if not r["admitted"]]
         if rejected:
             entry["rejected_runs"] = [

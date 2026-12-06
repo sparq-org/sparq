@@ -7,6 +7,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent
+SWEEP = ROOT.parent / "fixtures/paper/sweep.json"
+ARCHIVE = ROOT.parents[2] / "research/zk-paper-evidence"
 CASE_IDS = {"form-describe", "probe-graph", "probe-from", "probe-from-named"}
 HISTORICAL = "c35f5e4b74169aa51b244b8feecb0c8e746296a6aa052be8c58f0190b1b10b11"
 CURRENT = "a" * 64
@@ -40,21 +42,72 @@ def records(digest, blank_nodes, version=None):
 
 
 class AuthenticatedRdfCoverageTests(unittest.TestCase):
+    def run_generator(self, *args):
+        return subprocess.run(
+            [sys.executable, ROOT / "authenticated_rdf_coverage.py", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     def generate(self, data, blank_free):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            cases = json.loads((ROOT.parent / "fixtures/paper/sweep.json").read_text())["cases"]
+            cases = json.loads(SWEEP.read_text())["cases"]
             sweep = directory / "cases.json"
             sweep.write_text(json.dumps({"cases": [c for c in cases if c["id"] in CASE_IDS]}))
             inputs = [directory / "claims.jsonl", directory / "blank-free.jsonl"]
             for path, rows in zip(inputs, [data, blank_free], strict=True):
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            return subprocess.run(
-                [sys.executable, ROOT / "authenticated_rdf_coverage.py", sweep, *inputs],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            return self.run_generator(sweep, *inputs)
+
+    def test_audited_archive_requires_the_complete_stream_hash_and_known_image(self):
+        audit_path = ARCHIVE / "paper-executor-sweep-audit.json"
+        stream = ARCHIVE / "paper-executor-sweep-records.jsonl.gz"
+        audit = json.loads(audit_path.read_text())
+        run = self.run_generator("--audit", audit_path, SWEEP, stream)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        manifest = json.loads(run.stdout)
+        self.assertEqual(manifest["evidence"]["guest_image_id"], audit["guest_image_id"])
+        self.assertEqual(manifest["evidence"]["records_sha256"], audit["records_sha256"])
+        self.assertEqual(manifest["evidence"]["relation_version"], 5)
+        self.assertNotIn("artifact_sha256", manifest["evidence"])
+        features = {feature["id"]: feature for feature in manifest["features"]}
+        self.assertEqual(len(features), 52)
+        self.assertIn("no named graphs", features["probe-graph"]["note"])
+        self.assertNotIn("blank_node_free_data", features["probe-graph"])
+
+        other_stream = ARCHIVE / "paper-executor-sweep-reruns.jsonl.gz"
+        run = self.run_generator("--audit", audit_path, SWEEP, other_stream)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("SHA-256 does not match", run.stderr)
+        self.assertEqual(run.stdout, "")
+
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "audit.json"
+            changed.write_text(json.dumps({
+                "schema": audit["schema"],
+                "records_sha256": audit["records_sha256"],
+                "guest_image_id": "0" * 64,
+            }))
+            run = self.run_generator("--audit", changed, SWEEP, stream)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("unrecognized historical sweep image", run.stderr)
+            self.assertEqual(run.stdout, "")
+
+    def test_current_records_require_artifact_hashes(self):
+        for execution, error in [
+            (False, "missing or invalid artifact SHA-256"),
+            (True, "execution artifact differs from record artifact"),
+        ]:
+            with self.subTest(execution=execution):
+                changed = list(records(CURRENT, True, 6))
+                admitted = next(row for row in changed if row["admitted"])
+                del (admitted["execution"] if execution else admitted)["artifact_sha256"]
+                run = self.generate(changed, records(CURRENT, False, 6))
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(error, run.stderr)
+                self.assertEqual(run.stdout, "")
 
     def test_historical_and_current_artifacts_describe_their_own_profiles(self):
         for digest, version in [(HISTORICAL, None), (CURRENT, 6)]:

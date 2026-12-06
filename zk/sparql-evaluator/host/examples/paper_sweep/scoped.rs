@@ -398,32 +398,7 @@ fn run_one(
     let profile = check_query_profile(&request);
     record["query_profile"] = json!(profile.as_ref().map_or_else(|e| e.0, |()| "accepted"));
     // Disclosed baseline (E5) on the same credentials.
-    let (runs, native) = native_baseline(&witness, |journal| {
-        if mode == SignatureMode::Revealed {
-            if journal.signed_messages.len() != presented.len() {
-                return Err(sparq_proved_evaluator_model::Rejected(
-                    "revealed signature count mismatch",
-                ));
-            }
-            // Find each credential by its signing input, then check the detached
-            // signatures in journal order under the request's authorized keys.
-            let signatures = journal
-                .signed_messages
-                .iter()
-                .map(|message| {
-                    signed_messages
-                        .iter()
-                        .position(|issued| issued == message)
-                        .map(|index| presented[index].clone())
-                        .ok_or(sparq_proved_evaluator_model::Rejected(
-                            "unmatched revealed signature",
-                        ))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            auth::check_revealed_signatures(journal, &request, &signatures)?;
-        }
-        Ok(())
-    });
+    let (runs, native) = native_baseline(&witness, &signed_messages, &presented);
     record["native_evaluate_runs"] = runs;
     let journal = match native {
         Ok(journal) => journal,
@@ -552,6 +527,23 @@ mod tests {
             Cryptosuite::EddsaRdfc2022,
             Cryptosuite::EddsaSha256Merkle2026,
         ] {
+            let main = run(
+                &args,
+                "main",
+                "native-fixture",
+                "ASK { ?s ?p ?o }",
+                &Config {
+                    suite,
+                    mode: SignatureMode::Revealed,
+                    n: 2,
+                    size: 16,
+                },
+                &guest,
+                issue_with_message,
+            );
+            assert_eq!(main["admitted"], true);
+            let main_runs = main["native_evaluate_runs"].as_array().unwrap();
+            assert!(!main_runs.is_empty());
             for (query_id, query) in queries() {
                 let record = |mode, reverse, swap| {
                     let mut issued = issue_records(&records, suite, &bank, &other);
@@ -576,10 +568,26 @@ mod tests {
                 };
                 let hidden = record(SignatureMode::Hidden, false, false);
                 assert_eq!(hidden["answer_matches"], true);
+                for run in hidden["native_evaluate_runs"].as_array().unwrap() {
+                    assert!(run.get("detached_signature_ns").is_some_and(Value::is_null));
+                }
                 for reverse in [false, true] {
                     let revealed = record(SignatureMode::Revealed, reverse, false);
                     assert_eq!(revealed["admitted"], true);
                     assert_eq!(revealed["result"], hidden["result"]);
+                    let scoped_runs = revealed["native_evaluate_runs"].as_array().unwrap();
+                    assert_eq!(scoped_runs.len(), main_runs.len());
+                    for (main, scoped) in main_runs.iter().zip(scoped_runs) {
+                        let main = main.as_object().unwrap();
+                        let scoped = scoped.as_object().unwrap();
+                        assert!(main.keys().eq(scoped.keys()));
+                        assert_eq!(scoped.len(), 3);
+                        for run in [main, scoped] {
+                            assert!(run["total_ns"].is_u64());
+                            assert!(run["phase_ns"].is_object());
+                            assert!(run["detached_signature_ns"].is_u64());
+                        }
+                    }
                 }
                 let swapped = record(SignatureMode::Revealed, false, true);
                 assert_eq!(swapped["admitted"], false);

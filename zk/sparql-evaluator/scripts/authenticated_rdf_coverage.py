@@ -3,6 +3,7 @@
 
 Usage:
   authenticated_rdf_coverage.py SWEEP_JSON COVERAGE_JSONL BLANK_FREE_JSONL > coverage-authenticated-rdf.json
+  authenticated_rdf_coverage.py --audit SWEEP_AUDIT_JSON SWEEP_JSON ARCHIVE_JSONL_GZ > coverage-authenticated-rdf.json
 
 COVERAGE_JSONL is `paper_sweep --set sweep --suite eddsa --mode hidden --n 1 --size 32
 --execute`; BLANK_FREE_JSONL is the same command with `--blank-free`, run for the
@@ -11,9 +12,16 @@ one execution of the recorded guest artifact in the RISC Zero executor: an admit
 case produced a journal, a rejected case aborted in the guest with the recorded
 admission error. Executor runs are not proofs; receipt evidence is recorded
 separately. Performance figures stay in the executor records, not in the manifest.
+For the historical sweep, pass the complete archived record stream (gzip or
+plain JSONL) with its audit. The stream is checked before selecting coverage
+rows. The resulting manifest covers only the archived blank-node configuration.
 """
 
+import argparse
+import gzip
+import hashlib
 import json
+from pathlib import Path
 import re
 import sys
 
@@ -55,6 +63,8 @@ COMMON_NOTES = {
 
 # Historical default-graph artifact documented in authenticated-rdf-guest.md.
 LEGACY_ARTIFACT = "c35f5e4b74169aa51b244b8feecb0c8e746296a6aa052be8c58f0190b1b10b11"
+# Image ID recorded by the historical executor sweep audit.
+LEGACY_IMAGE = "fbf681f7998bf23dabcc54ab0084360de3de8344e7e39a9ab02475ea0e53fd68"
 LEGACY_NOTES = {
     "form-describe": "The guest evaluates DESCRIBE, but the host rejects it in the request before proving and verification.",
     "probe-graph": "Admitted and evaluated as specified: the credentials form the default graph and the dataset has no named graphs, so GRAPH matches nothing.",
@@ -87,15 +97,19 @@ def spec(case):
     return SPEC.get(case["id"]) or SPEC.get(case["id"].split("-")[0]) or SPEC.get(case["class"])
 
 
-def load(path):
+def index_records(path, rows):
     records = {}
-    with open(path) as handle:
-        for record in map(json.loads, handle):
-            case = record["id"]
-            if case in records:
-                sys.exit(f"{path}: duplicate record for {case}")
-            records[case] = record
+    for record in rows:
+        case = record["id"]
+        if case in records:
+            sys.exit(f"{path}: duplicate record for {case}")
+        records[case] = record
     return records
+
+
+def load(path):
+    with path.open() as handle:
+        return index_records(path, map(json.loads, handle))
 
 
 def artifact_profile(records):
@@ -134,6 +148,25 @@ def artifact_profile(records):
 CONFIGURATION = {"set": "sweep", "suite": "eddsa-rdfc-2022", "mode": "hidden", "n": 1, "statements_per_credential": 32}
 
 
+def load_audited_archive(path, audit_path):
+    audit = json.loads(audit_path.read_text())
+    with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as handle:
+        raw = handle.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != audit.get("records_sha256"):
+        sys.exit(f"{path}: complete record stream SHA-256 does not match {audit_path}")
+    image = audit.get("guest_image_id")
+    if audit.get("schema") != "sparq.zk-paper-executor-audit.v1" or image != LEGACY_IMAGE:
+        sys.exit(f"{audit_path}: unrecognized historical sweep image or audit schema")
+    configuration = dict(CONFIGURATION, credential_blank_nodes=True)
+    rows = (json.loads(line) for line in raw.splitlines() if line.strip())
+    selected = (
+        row for row in rows
+        if all(row.get(key) == value for key, value in configuration.items())
+    )
+    return index_records(path, selected), {"guest_image_id": image, "records_sha256": digest}
+
+
 def status(record, blank_nodes):
     """Classify one record, refusing anything that is not guest-execution evidence."""
     expected = dict(CONFIGURATION, credential_blank_nodes=blank_nodes)
@@ -151,11 +184,26 @@ def status(record, blank_nodes):
 
 
 def main():
-    sweep_path, coverage_path, blank_free_path = sys.argv[1:4]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sweep", type=Path)
+    parser.add_argument("coverage", type=Path)
+    parser.add_argument("blank_free", type=Path, nargs="?")
+    parser.add_argument("--audit", type=Path, help="audit for a complete historical sweep archive")
+    args = parser.parse_args()
+    if args.audit and args.blank_free:
+        parser.error("--audit covers only the archived stream")
+    if not args.audit and not args.blank_free:
+        parser.error("blank_free is required for per-row artifact records")
+    sweep_path, coverage_path = args.sweep, args.coverage
     with open(sweep_path) as handle:
         cases = json.load(handle)["cases"]
-    data, blank_free = load(coverage_path), load(blank_free_path)
-    digest, version = artifact_profile([*data.values(), *blank_free.values()])
+    if args.audit:
+        data, provenance = load_audited_archive(coverage_path, args.audit)
+        blank_free, version = {}, 5
+    else:
+        data, blank_free = load(coverage_path), load(args.blank_free)
+        digest, version = artifact_profile([*data.values(), *blank_free.values()])
+        provenance = {"artifact_sha256": digest}
     notes = COMMON_NOTES | (LEGACY_NOTES if version == 5 else GRAPH_NOTES)
     features = []
     for case in cases:
@@ -192,7 +240,7 @@ def main():
         "dialect": "SparqSparql11GraphResultsV3",
         "evidence": {
             "layer": "guest_execution",
-            "artifact_sha256": digest,
+            **provenance,
             "relation_version": version,
             "runner": "zk/sparql-evaluator/host/examples/paper_sweep.rs",
             "cases": "zk/sparql-evaluator/fixtures/paper/sweep.json",

@@ -64,11 +64,21 @@ pub(super) fn issue(
     suite: Cryptosuite,
     salt: [u8; 32],
 ) -> (SignedCredential, Timings) {
+    let (credential, timings, _) = issue_with_message(document, config, suite, salt);
+    (credential, timings)
+}
+
+pub(super) fn issue_with_message(
+    document: &str,
+    config: &str,
+    suite: Cryptosuite,
+    salt: [u8; 32],
+) -> (SignedCredential, Timings, Vec<u8>) {
     let (document, config, suite, salt) = black_box((document, config, suite, salt));
     let start = Instant::now();
     let key = super::key();
     let mut timings = Timings::default();
-    let (credential, _) = black_box(issue_staged(
+    let (credential, message) = black_box(issue_staged(
         document,
         config,
         suite,
@@ -78,7 +88,7 @@ pub(super) fn issue(
         &(),
     ));
     timings.inclusive_ns = start.elapsed().as_nanos();
-    (credential, timings)
+    (credential, timings, message)
 }
 
 fn issue_staged(

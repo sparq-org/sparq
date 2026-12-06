@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run one October VCQ audit case with the existing genuine-receipt driver."""
+"""Run one October VCQ audit case with the existing genuine-receipt driver.
+
+The sweep supplies build identity. This driver collects no native baseline samples.
+"""
 import argparse
 import hashlib
 import json
@@ -183,6 +186,7 @@ def main():
         "case": args.case,
         "suite": "eddsa-rdfc-2022",
         "mode": "hidden",
+        "native_detached_signature_samples": 0,
         "authority": audit["authority"],
         "verifier_agreed": audit["authority"] == "VerifierAgreedAnchor",
         "n": 1,
