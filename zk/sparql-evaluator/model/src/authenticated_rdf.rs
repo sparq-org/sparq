@@ -4,10 +4,8 @@
 //!
 //! This is relation version 5. Source for a separately pinned optional guest
 //! (methods feature `authenticated-rdf`) runs this relation unchanged behind a
-//! low-level host API (host feature `authenticated-rdf`). At the current
-//! checkpoint that guest is unbuilt and unexecuted, and no receipt is recorded.
-//! It makes no conformance or performance claim. It is not a complete Data
-//! Integrity processor and is not externally audited.
+//! low-level host API (host feature `authenticated-rdf`). The relation covers a
+//! bounded Data Integrity profile and remains experimental and externally unaudited.
 //!
 //! # Relation
 //!
@@ -36,11 +34,13 @@
 //!    publish that signed message in the journal instead (see below).
 //!
 //! Verified credentials are sorted by document hash (for the Merkle suite, by the
-//! salted signed message), and duplicates reject. The
-//! exact hashed canonical document quads are unioned into one default graph,
-//! with blank nodes renamed `k{index}_{label}` so that credentials never share a
-//! blank node. Literal lexical forms are copied unchanged. V3 then evaluates that
-//! graph under an internal `HolderDeclared` authority; only its result is kept.
+//! salted signed message), and duplicates reject. The claims form a deduplicated
+//! default-graph union and one named graph per credential. Claim blank nodes are
+//! scoped by credential, and literal lexical forms are copied unchanged.
+//! Each credential graph has a synthetic blank name derived from the request
+//! digest and sorted position. The reserved `vcq:verifiedIssuers` graph contains
+//! one `vcq:verifiedIssuer` triple from each credential graph name to its
+//! authorized issuer IRI. Signed use of that predicate is refused.
 //!
 //! # Merkle suite
 //!
@@ -99,6 +99,7 @@ use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparq_canon::{CanonicalizationLimits, canonicalize_quads_bounded_with};
+use sparq_core::{Graph, dict::Dict};
 use std::fmt::{self, Write};
 
 /// Wire version, distinct from V1–V3 and from historical V4 work.
@@ -150,6 +151,8 @@ const RDFC_LIMITS: CanonicalizationLimits = CanonicalizationLimits {
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
 const VC_ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
+const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
+const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 const SEC_PROOF: &str = "https://w3id.org/security#proof";
 const SEC_PROOF_VALUE: &str = "https://w3id.org/security#proofValue";
 const SEC_DATA_INTEGRITY_PROOF: &str = "https://w3id.org/security#DataIntegrityProof";
@@ -195,7 +198,7 @@ impl SignatureMode {
 /// Fixed mapping from verified credentials to the private V3 dataset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mapping {
-    /// Default-graph union of hashed canonical documents, blank nodes scoped per credential.
+    /// Scoped default-graph union, per-credential graphs and verified issuer assertions.
     ScopedCanonicalUnion,
 }
 
@@ -376,6 +379,8 @@ impl Cryptosuite {
 
 impl Mapping {
     fn profile(self) -> &'static str {
+        // Keep the source commitment tag. The accepted guest image pins how
+        // the relation derives named graph views from those sources.
         match self {
             Self::ScopedCanonicalUnion => "hashed-canonical-default-graph-union:per-credential-blank-scope",
         }
@@ -481,6 +486,20 @@ pub fn validate_request(request: &Request) -> Result<(), Rejected> {
     checked_table(&request.policy.authorization).map(drop)
 }
 
+/// Classifies the parsed query form under V5's static algebra rules.
+///
+/// # Errors
+/// Returns a shape error for an oversized, malformed or unsupported query.
+#[cfg(not(target_os = "zkvm"))]
+pub fn query_shape(query: &str) -> Result<v3::QueryShape, v3::ShapeError> {
+    v3::request_shape::query_shape_for_profile(
+        query,
+        crate::evaluate::DatasetProfile::AuthenticatedRdf {
+            blank_claims: false,
+        },
+    )
+}
+
 /// Hashes every request and policy field under a framed version-5 domain.
 ///
 /// The inner V3 contract and dialect are fixed by this version and domain.
@@ -520,7 +539,7 @@ pub fn dataset_commitment(dataset: &PrivateCredentials, policy: &Policy) -> Resu
     authenticate(dataset, policy, &mut |_| {}).map(|authenticated| authenticated.commitment)
 }
 
-/// Authenticates the credentials and evaluates the V3 query on their mapped union.
+/// Authenticates the credentials and evaluates the query on the assembled dataset.
 ///
 /// # Errors
 /// Rejects invalid requests, any authentication failure, an unequal
@@ -543,11 +562,11 @@ pub enum Phase {
     Document,
     /// One in-proof Ed25519 verification (hidden mode only).
     Signature,
-    /// Sorting, the dataset commitment and the scoped union.
+    /// Sorting, the dataset commitment, request digest and scoped dataset assembly.
     Mapping,
     /// V3 evaluation of the query over the mapped dataset.
     Query,
-    /// The request digest and the journal.
+    /// The assembled journal.
     Journal,
 }
 
@@ -570,27 +589,23 @@ pub fn evaluate_observed(witness: &Witness, observe: &mut dyn FnMut(Phase)) -> R
         }
         DatasetAuthority::HolderDeclared => Provenance::HolderSelectedAuthenticated,
     };
-    // The inner V3 journal's request digest and source commitment are discarded;
-    // only this outer journal binds the request and authenticated commitment.
-    let inner = v3::evaluate(&v3::Witness {
-        request: inner_request(request),
-        dataset: v3::PrivateDataset {
-            nquads: authenticated.nquads,
-            named_graphs: Vec::new(),
-            salt: witness.dataset.salt,
-        },
-    })?;
-    if inner.version != v3::VERSION || inner.provenance != crate::Provenance::HolderDeclaredOnly {
-        return Err(Rejected("internal V3 provenance mismatch"));
-    }
+    let request_digest = request_digest(request)?;
+    let (graph, signed_messages) = assemble_dataset(
+        authenticated.credentials,
+        request,
+        request_digest,
+        witness.dataset.salt,
+    )?;
+    observe(Phase::Mapping);
+    let result = v3::evaluate::evaluate_authenticated(&graph, request)?;
     observe(Phase::Query);
     let journal = Journal {
         version: VERSION,
-        request_digest: request_digest(request)?,
+        request_digest,
         dataset_commitment: authenticated.commitment,
         provenance,
-        result: inner.result,
-        signed_messages: authenticated.signed_messages,
+        result,
+        signed_messages,
     };
     observe(Phase::Journal);
     Ok(journal)
@@ -672,8 +687,7 @@ fn lookup<'t>(table: &'t [Entry<'_>], method: &str) -> Result<&'t Entry<'t>, Rej
 
 struct Authenticated {
     commitment: [u8; 32],
-    nquads: String,
-    signed_messages: Vec<SignedMessage>,
+    credentials: Vec<Verified>,
 }
 
 struct Verified {
@@ -684,6 +698,7 @@ struct Verified {
     identity: [u8; 32],
     config_hash: [u8; 32],
     quads: Vec<Quad>,
+    issuer: NamedNode,
     method: String,
     message: Vec<u8>,
 }
@@ -722,26 +737,14 @@ fn authenticate(
     hash.update(policy_digest);
     hash.update(dataset.salt);
     hash.update((verified.len() as u32).to_le_bytes());
-    let mut nquads = String::new();
-    let mut signed_messages = Vec::new();
-    for (scope, credential) in verified.iter().enumerate() {
+    for credential in &verified {
         hash.update(credential.document_hash);
         hash.update(credential.config_hash);
-        map_scoped(&mut nquads, scope, &credential.quads)?;
-        if policy.signature_mode == SignatureMode::Revealed {
-            signed_messages.push(SignedMessage {
-                verification_method: credential.method.clone(),
-                message: credential.message.clone(),
-            });
-        }
     }
-    let authenticated = Authenticated {
+    Ok(Authenticated {
         commitment: hash.finalize().into(),
-        nquads,
-        signed_messages,
-    };
-    observe(Phase::Mapping);
-    Ok(authenticated)
+        credentials: verified,
+    })
 }
 
 // N-Quads admits at most one statement per EOL-separated line, so this counts
@@ -881,6 +884,7 @@ fn verify(
         identity,
         config_hash,
         quads,
+        issuer: NamedNode::new_unchecked(entry.issuer.clone()),
         method,
         message,
     })
@@ -949,6 +953,14 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
     {
         return Err(Rejected("embedded proofs are not admitted"));
     }
+    if quads
+        .iter()
+        .any(|quad| quad.predicate.as_str() == VERIFIED_ISSUER)
+    {
+        return Err(Rejected(
+            "credential verifiedIssuer assertion is not admitted",
+        ));
+    }
     let mut credentials = quads
         .iter()
         .filter(|quad| quad.predicate.as_str() == RDF_TYPE && is_iri(&quad.object, VC_TYPE))
@@ -968,22 +980,84 @@ fn check_document(quads: &[Quad], issuer: &str) -> Result<(), Rejected> {
     Ok(())
 }
 
-fn map_scoped(out: &mut String, scope: usize, quads: &[Quad]) -> Result<(), Rejected> {
-    // Canonical labels start with `c14n`, so each scope prefix yields disjoint labels.
-    let relabel = |node: &BlankNode| BlankNode::new_unchecked(format!("k{scope}_{}", node.as_str()));
-    for quad in quads {
-        let subject = match &quad.subject {
-            NamedOrBlankNode::BlankNode(node) => NamedOrBlankNode::from(relabel(node)),
-            subject => subject.clone(),
-        };
-        let object = match &quad.object {
-            Term::BlankNode(node) => Term::from(relabel(node)),
-            object => object.clone(),
-        };
-        writeln!(out, "{subject} {} {object} .", quad.predicate)
-            .map_err(|_| Rejected("authenticated mapping serialization"))?;
+fn assemble_dataset(
+    credentials: Vec<Verified>,
+    request: &Request,
+    request_digest: [u8; 32],
+    salt: [u8; 32],
+) -> Result<(Graph, Vec<SignedMessage>), Rejected> {
+    let mut request_hex = String::with_capacity(64);
+    for byte in request_digest {
+        write!(request_hex, "{byte:02x}").expect("writing to a string");
     }
-    Ok(())
+    let issuer_predicate = Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUER));
+    let mut issuer_dict = Dict::new();
+    let mut issuer_triples = Vec::with_capacity(credentials.len());
+    let mut nquads = String::new();
+    let mut named_graphs = Vec::with_capacity(credentials.len() + 1);
+    let mut signed_messages = Vec::new();
+    for (scope, credential) in credentials.into_iter().enumerate() {
+        // Claim blanks always start with `k{scope}_`. This separate namespace
+        // makes graph names distinct even from deliberately chosen issuer labels.
+        let name = Term::BlankNode(BlankNode::new_unchecked(format!("g{scope}_{request_hex}")));
+        let claims = map_scoped(&mut nquads, scope, credential.quads)?;
+        issuer_triples.push([
+            issuer_dict.intern(&name),
+            issuer_dict.intern(&issuer_predicate),
+            issuer_dict.intern(&Term::NamedNode(credential.issuer)),
+        ]);
+        named_graphs.push((name, claims));
+        if request.policy.signature_mode == SignatureMode::Revealed {
+            signed_messages.push(SignedMessage {
+                verification_method: credential.method,
+                message: credential.message,
+            });
+        }
+    }
+    named_graphs.push((
+        Term::NamedNode(NamedNode::new_unchecked(VERIFIED_ISSUERS)),
+        Graph::from_parts(issuer_dict, issuer_triples),
+    ));
+    // Apply the existing source byte and quad limits to the signed claims once.
+    // The extra graph views are internal, bounded by MAX_CREDENTIALS + 1.
+    let mut graph = crate::v2::evaluate::build_dataset(
+        &v3::PrivateDataset {
+            nquads,
+            named_graphs: Vec::new(),
+            salt,
+        },
+        &request.policy.evaluation.dataset,
+        true,
+    )?;
+    graph
+        .extend_named(named_graphs)
+        .map_err(|_| Rejected("authenticated named graph construction"))?;
+    Ok((graph, signed_messages))
+}
+
+fn map_scoped(out: &mut String, scope: usize, quads: Vec<Quad>) -> Result<Graph, Rejected> {
+    let relabel = |node: &BlankNode| BlankNode::new_unchecked(format!("k{scope}_{}", node.as_str()));
+    let mut dict = Dict::new();
+    let mut triples = Vec::with_capacity(quads.len());
+    for quad in quads {
+        let subject = match quad.subject {
+            NamedOrBlankNode::BlankNode(node) => Term::from(relabel(&node)),
+            subject => Term::from(subject),
+        };
+        let object = match quad.object {
+            Term::BlankNode(node) => Term::from(relabel(&node)),
+            object => object,
+        };
+        let predicate = Term::NamedNode(quad.predicate);
+        writeln!(out, "{subject} {predicate} {object} .")
+            .map_err(|_| Rejected("authenticated mapping serialization"))?;
+        triples.push([
+            dict.intern(&subject),
+            dict.intern(&predicate),
+            dict.intern(&object),
+        ]);
+    }
+    Ok(Graph::from_parts(dict, triples))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

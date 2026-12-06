@@ -29,8 +29,9 @@
 //! document's single issuer must equal that entry's pinned issuer. Strict
 //! Ed25519 is then verified over `SHA-256(canonical config) ||
 //! SHA-256(canonical document)`. The hashed canonical documents are unioned
-//! into one default graph with per-credential blank-node scopes, and the V3
-//! query is evaluated over that union. See
+//! into the default graph with per-credential blank-node scopes and are also
+//! available through request-scoped named graphs. The reserved
+//! `vcq:verifiedIssuers` graph links each credential graph to its pinned issuer. See
 //! [`sparq_proved_evaluator_model::authenticated_rdf`] for the exact relation.
 //!
 //! This is a bounded canonical RDF profile of W3C `eddsa-rdfc-2022`, not a
@@ -55,7 +56,7 @@
 //! also rejects an unequal agreed commitment. Status and holder binding are
 //! `Absent`. Requests for source evidence `None` or `ReAttested`, another
 //! suite, mapping or linking profile, required status or holder binding,
-//! credential named graphs or exact source catalogs, SELECT sequences, sets,
+//! exact source catalogs, SELECT sequences, sets,
 //! DESCRIBE or an explicit base IRI are rejected at admission or by the typed
 //! query-shape check, before any proof work or challenge use.
 //!
@@ -114,9 +115,7 @@
 //! to include, and under verifier-agreed authority completeness is relative to
 //! the agreed commitment only. Salt reuse makes commitments linkable.
 
-use crate::authenticated_rdf::{
-    GRAPH_REFUSAL, check_query_text_profile, prove_with_artifact, verify_checked,
-};
+use crate::authenticated_rdf::{prove_with_artifact, verify_checked};
 use crate::vcq::{
     OriginalChallenge, ReleasedResult, VcqPresentation, check_size, check_verifier_context,
     checked_admission, descriptor_digest, fail, image_id_bytes, invalid, released_result,
@@ -151,16 +150,13 @@ pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5
 /// Declared separately from the V3 adapter's pin. Both guests use the same SDK
 /// and receipt kind; the method id, version and artifact pin tell them apart.
 pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
-/// Query dialect; the V5 relation evaluates the unchanged V3 query language.
+/// Query dialect shared with V3.
 pub const QUERY_DIALECT: &str = crate::vcq::QUERY_DIALECT;
-/// Query fragment; queries the V3 static admission accepts.
-///
-/// Admission is necessary, not sufficient: evaluation over mapped credentials
-/// with blank nodes applies the V3 evaluator's stricter blank-node profile.
+/// Query fragment with the V5 rules for GRAPH and correlated EXISTS.
 pub const QUERY_FRAGMENT: &str = crate::vcq::QUERY_FRAGMENT;
 /// Authenticity suite: the bounded canonical RDF profile of `eddsa-rdfc-2022`.
 pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf";
-/// Mapping profile: hashed canonical documents in one default-graph union.
+/// Mapping profile: default-graph union and method-derived graph views.
 ///
 /// Blank nodes are scoped per credential; literal lexical forms are unchanged.
 pub const MAPPING_PROFILE: &str = "urn:sparq:vcq:map:v5-scoped-canonical-union";
@@ -428,19 +424,8 @@ pub fn statement_digest(
 /// Returns `invalid` at `phase` when `policy` is invalid
 /// (`vcq-authrdf-policy-invalid`) or does not produce `descriptor`'s parameter
 /// digest (`vcq-authrdf-policy-descriptor-mismatch`), when anchor authority
-/// lacks an anchor, or when the model rejects the resulting request. Returns
-/// `unsupported` (`vcq-authrdf-graph-unsupported`) for a query containing GRAPH.
+/// lacks an anchor, or when the model rejects the resulting request.
 pub fn expected_v5_request(
-    request: &StoredRequest,
-    descriptor: &MethodDescriptor,
-    policy: &Policy,
-    phase: Phase,
-) -> Result<auth::Request, ProtocolError> {
-    reject_graph_request(request.query(), phase)?;
-    build_v5_request(request, descriptor, policy, phase)
-}
-
-fn build_v5_request(
     request: &StoredRequest,
     descriptor: &MethodDescriptor,
     policy: &Policy,
@@ -470,25 +455,6 @@ fn build_v5_request(
     };
     auth::validate_request(&expected).map_err(|_| invalid(phase, "vcq-authrdf-request-invalid"))?;
     Ok(expected)
-}
-
-fn reject_graph_request(query: &str, phase: Phase) -> Result<(), ProtocolError> {
-    if query.len() <= MAX_QUERY_BYTES
-        && matches!(check_query_text_profile(query), Err(crate::Error(GRAPH_REFUSAL)))
-    {
-        return Err(fail(BackendFailure::Unsupported, phase, "vcq-authrdf-graph-unsupported"));
-    }
-    Ok(())
-}
-
-fn checked_v5_admission(
-    capabilities: &Capabilities,
-    request: &StoredRequest,
-    admission: &Admission,
-    phase: Phase,
-) -> Result<Admission, ProtocolError> {
-    reject_graph_request(request.query(), phase)?;
-    checked_admission(capabilities, request, admission, phase)
 }
 
 /// Typed output of a verified V5 claim; produced only by verification.
@@ -617,7 +583,13 @@ impl Risc0AuthenticatedRdfV5 {
         challenges: &dyn ChallengeStore,
     ) -> Result<VerifiedClaim<AuthenticatedOutput>, ProtocolError> {
         let phase = Phase::Verify;
-        let admission = checked_v5_admission(&self.capabilities, request, admission, phase)?;
+        let admission = checked_admission(
+            &self.capabilities,
+            request,
+            admission,
+            phase,
+            auth::query_shape,
+        )?;
         check_verifier_context(request, audience, now_unix, &admission, phase)?;
         if *presentation.descriptor_digest() != self.descriptor_digest {
             return Err(invalid(phase, "vcq-descriptor-digest-mismatch"));
@@ -625,7 +597,7 @@ impl Risc0AuthenticatedRdfV5 {
         check_size(presentation, admission.resources(), phase)?;
         let receipt: Presentation = serde_json::from_slice(presentation.receipt_bytes())
             .map_err(|_| invalid(phase, "vcq-receipt-decoding"))?;
-        let expected = build_v5_request(request, admission.descriptor(), &self.policy, phase)?;
+        let expected = expected_v5_request(request, admission.descriptor(), &self.policy, phase)?;
         let mut bridge = OriginalChallenge::new(expected.nonce, request, challenges);
         let journal_bytes = &receipt.receipt.journal.bytes;
         let outcome = verify_checked(
@@ -723,8 +695,14 @@ impl QueryMethod for Risc0AuthenticatedRdfV5 {
         private: PrivateCredentials,
     ) -> Result<PreparedWitness<AuthenticatedWitness>, ProtocolError> {
         let phase = Phase::Prepare;
-        let admission = checked_v5_admission(&self.capabilities, request, admission, phase)?;
-        let expected = build_v5_request(request, admission.descriptor(), &self.policy, phase)?;
+        let admission = checked_admission(
+            &self.capabilities,
+            request,
+            admission,
+            phase,
+            auth::query_shape,
+        )?;
+        let expected = expected_v5_request(request, admission.descriptor(), &self.policy, phase)?;
         let commitment = auth::dataset_commitment(&private, &self.policy)
             .map_err(|_| invalid(phase, "vcq-authrdf-credentials-rejected"))?;
         let opens_anchor = match &expected.authority {
@@ -882,11 +860,10 @@ mod tests {
     }
 
     #[test]
-    fn graph_requests_are_refused_before_authenticated_rdf_work() {
+    fn graph_requests_are_admitted_by_the_v5_profile() {
         for query in [
             "ASK { GRAPH <urn:g> {} }",
             "ASK { GRAPH ?g { ?s ?p ?o } }",
-            "ASK FROM NAMED <urn:g> { GRAPH ?g {} }",
             "ASK { FILTER NOT EXISTS { GRAPH ?g {} } }",
             "ASK { { SELECT (EXISTS { GRAPH ?g {} } AS ?found) WHERE {} } }",
         ] {
@@ -895,23 +872,24 @@ mod tests {
             );
             let capabilities = capabilities(admission.descriptor().clone()).unwrap();
             for phase in [Phase::Prepare, Phase::Verify] {
-                let expected = fail(BackendFailure::Unsupported, phase, "vcq-authrdf-graph-unsupported");
+                let expected =
+                    expected_v5_request(&request, admission.descriptor(), &policy(), phase)
+                        .unwrap();
+                assert_eq!(expected.query, query);
+                crate::authenticated_rdf::check_query_profile(&expected).unwrap();
                 assert_eq!(
-                    expected_v5_request(&request, admission.descriptor(), &policy(), phase).unwrap_err(),
-                    expected
-                );
-                assert_eq!(
-                    checked_v5_admission(&capabilities, &request, &admission, phase).unwrap_err(),
-                    expected
+                    checked_admission(
+                        &capabilities,
+                        &request,
+                        &admission,
+                        phase,
+                        auth::query_shape
+                    )
+                    .unwrap(),
+                    admission,
                 );
             }
-            let mut request = sentinel_request(&policy());
-            request.query = query.into();
-            assert!(matches!(crate::authenticated_rdf::check_query_profile(&request), Err(crate::Error(GRAPH_REFUSAL))));
         }
-        let mut request = sentinel_request(&policy());
-        request.query = "ASK { VALUES ?x { \"GRAPH\" <urn:GRAPH> } # GRAPH\n }".into();
-        crate::authenticated_rdf::check_query_profile(&request).unwrap();
     }
 
     fn bag(rows: usize) -> v3::CanonicalResult {

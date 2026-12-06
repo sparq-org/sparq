@@ -526,7 +526,7 @@ impl Risc0ExactV3 {
         admission: &Admission,
         phase: Phase,
     ) -> Result<Admission, ProtocolError> {
-        checked_admission(&self.capabilities, request, admission, phase)
+        checked_admission(&self.capabilities, request, admission, phase, query_shape)
     }
 
     /// Verifies with an explicitly supplied audience and Unix time.
@@ -579,13 +579,14 @@ impl Risc0ExactV3 {
 ///
 /// Shared with the V5 adapter. Checks run in this order: recomputed admission
 /// equals the supplied one; no explicit base IRI; the parsed, statically
-/// admitted V3 query has the declared form; the admitted contract takes that
+/// admitted query has the declared form; the admitted contract takes that
 /// shape (SELECT sequences and DESCRIBE are unsupported).
 pub(crate) fn checked_admission(
     capabilities: &Capabilities,
     request: &StoredRequest,
     admission: &Admission,
     phase: Phase,
+    query_shape: fn(&str) -> Result<QueryShape, ShapeError>,
 ) -> Result<Admission, ProtocolError> {
     let recomputed = admit(request.requirements(), admission.descriptor(), capabilities)?;
     if recomputed != *admission {

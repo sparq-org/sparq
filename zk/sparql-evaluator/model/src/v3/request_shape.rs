@@ -71,6 +71,13 @@ impl std::error::Error for ShapeError {}
 /// Returns [`ShapeError`] for an oversized, unparsable, VERSION-contradicting
 /// or statically unadmitted query.
 pub fn query_shape(query: &str) -> Result<QueryShape, ShapeError> {
+    query_shape_for_profile(query, DatasetProfile::GraphResultsBlankFree)
+}
+
+pub(crate) fn query_shape_for_profile(
+    query: &str,
+    profile: DatasetProfile,
+) -> Result<QueryShape, ShapeError> {
     if query.len() > MAX_QUERY_BYTES {
         return Err(ShapeError::QueryBytes { len: query.len() });
     }
@@ -78,8 +85,7 @@ pub fn query_shape(query: &str) -> Result<QueryShape, ShapeError> {
     prepared
         .resolve_ebv_semantics(Some(EbvSemantics::Rec2013))
         .map_err(|_| ShapeError::Version)?;
-    admit_query(prepared.query(), DatasetProfile::GraphResultsBlankFree)
-        .map_err(ShapeError::NotAdmitted)?;
+    admit_query(prepared.query(), profile).map_err(ShapeError::NotAdmitted)?;
     Ok(match prepared.query() {
         spargebra::Query::Select { pattern, .. } if ordered(pattern) => QueryShape::SelectSequence,
         spargebra::Query::Select { .. } => QueryShape::SelectBag,

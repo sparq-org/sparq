@@ -166,6 +166,47 @@ fn holder(query: &str, list: Vec<SignedCredential>) -> Result<Journal, Rejected>
     run(query, DatasetAuthority::HolderDeclared, Policy::new(table()), list)
 }
 
+#[test]
+fn verified_issuer_graph_links_only_to_the_authenticated_credential_scope() {
+    let credentials = vec![named(), aged()];
+    let check = |issuer, property, expected| {
+        let query = format!(
+            "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+             ASK {{ GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }}
+             GRAPH ?g {{ ?subject ex:{property} ?value }} }}"
+        );
+        assert_eq!(
+            holder(&query, credentials.clone()).unwrap().result,
+            v3::CanonicalResult::Ask(expected),
+            "{query}"
+        );
+    };
+    check(ISSUER_A, "name", true);
+    check(ISSUER_B, "age", true);
+    check(ISSUER_A, "age", false);
+    check(ISSUER_B, "name", false);
+    assert_eq!(
+        holder(
+            "ASK { GRAPH ?a { ?subject ex:name ?name } GRAPH ?b { ?subject ex:age ?age } }",
+            credentials.clone(),
+        )
+        .unwrap()
+        .result,
+        v3::CanonicalResult::Ask(false),
+        "equal issuer blank labels in different credentials remain disjoint"
+    );
+    assert_eq!(
+        holder(
+            "ASK { ?subject ex:name ?name GRAPH ?g { ?subject ex:name ?name } }",
+            credentials,
+        )
+        .unwrap()
+        .result,
+        v3::CanonicalResult::Ask(true),
+        "a claim keeps its scoped blank identity in both graph views"
+    );
+}
+
 fn authenticate(list: Vec<SignedCredential>) -> Result<[u8; 32], Rejected> {
     auth::dataset_commitment(&credentials(list), &Policy::new(table()))
 }

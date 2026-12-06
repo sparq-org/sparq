@@ -60,12 +60,25 @@ those exact canonical bytes:
 
 A valid signature alone is therefore insufficient.
 
-Verified credentials are sorted by document hash, and duplicate canonical
-documents reject. The model builds the V3 dataset internally as a default-graph
-union of the hashed canonical document quads. Each credential's blank nodes get
-their own scope, so they never join across credentials. Signed literal lexical
-forms are kept, for example `"018"^^xsd:integer`. V3 evaluates under an internal
-`HolderDeclared` authority, and only its result is kept.
+Verified credentials are sorted by document hash, or by salted signed message
+for the Merkle suite. Duplicate documents reject. The default graph deduplicates
+the merged claims. Each credential retains the same claims in a named graph
+with a synthetic blank name derived from the V5 request digest and the
+credential's sorted position. Claim blank nodes keep their own credential scope
+in both views. Signed literal lexical forms are kept, for example
+`"018"^^xsd:integer`.
+
+The reserved graph `<https://w3id.org/sparq/vcq#verifiedIssuers>` contains one
+`<https://w3id.org/sparq/vcq#verifiedIssuer>` triple per credential. The subject
+is the credential graph name and the object is the issuer authorized by the
+policy table. Signed document quads using that predicate or naming a source graph
+are refused. The reserved graph IRI can also occur as an ordinary RDF term.
+
+Source byte and quad limits apply once to the signed claim input. The derived
+catalogue is bounded by the credential limit plus the reserved graph. V5 reuses
+the V3 result encoding and query budget. The existing request digest binds the
+graph names, while the dataset commitment continues to bind the signed documents
+and policy. Journal and request encodings stay on V5.
 
 ## Commitment and journal
 

@@ -33,7 +33,7 @@ fn main() {
         risc0_zkvm::serde::to_vec(&witness).unwrap_or_else(|_| reject()),
     );
     // Parsing, canonicalization, table and signature checks, the agreed-anchor
-    // comparison and V3 evaluation all run here; no host verdict is an input.
+    // comparison, dataset assembly and query evaluation all run here.
     #[cfg(not(feature = "phase-cycles"))]
     let journal = auth::evaluate(&witness).unwrap_or_else(|_| reject());
     #[cfg(feature = "phase-cycles")]

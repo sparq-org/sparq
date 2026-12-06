@@ -131,8 +131,7 @@ fn prove_rejects_invalid_requests_and_credentials_before_any_executor() {
 
 #[test]
 fn describe_and_dataset_clauses_are_rejected_by_the_host_before_proving_and_verifying() {
-    // The relation evaluates these queries; the host rejects them on the
-    // request, before the executable, the receipt or the nonce store is used.
+    // The host rejects these queries before the executable, receipt or nonce store is used.
     let absent = Path::new("/nonexistent/sparq-authrdf-host-test/r0vm");
     let guest = auth_guest();
     let cases = [
@@ -148,15 +147,10 @@ fn describe_and_dataset_clauses_are_rejected_by_the_host_before_proving_and_veri
     ];
     for (query, error) in cases {
         let witness = fixture::witness(query, DatasetAuthority::HolderDeclared, NONCE);
-        let journal = auth::evaluate(&witness).expect("the relation itself evaluates the query");
+        assert!(auth::evaluate(&witness).is_err());
         assert_eq!(check_query_profile(&witness.request).unwrap_err(), Error(error));
         assert_eq!(prove_with_artifact(&witness, absent, &guest).unwrap_err(), Error(error));
-        let bytes: Vec<u8> = risc0_zkvm::serde::to_vec(&journal)
-            .unwrap()
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let fake = fixture::fake_receipt(guest.image_id(), bytes);
+        let fake = fixture::fake_receipt(guest.image_id(), vec![]);
         let mut nonces = CountingNonces::default();
         assert_eq!(
             verify_with_artifact(&fake, &witness.request, &mut nonces, &guest).unwrap_err(),

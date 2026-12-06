@@ -227,20 +227,19 @@ comparable. No warm-up or automatic first-sample removal is performed; initial
 samples may be cold. Timed inputs and outputs use `std::hint::black_box`.
 
 `zk/sparql-evaluator/coverage-authenticated-rdf.json` is generated from those
-records by `scripts/authenticated_rdf_coverage.py`. Each feature records whether
-the guest executed the case or aborted with an admission error, with credential
-data that contains a blank node and, where it differs, without one. Blank nodes
-in credential data are supported. `FILTER EXISTS` and `FILTER NOT EXISTS` are
-admitted only when no presented credential contains a blank node. The
-credentials form the default graph and there are no named graphs, so `GRAPH`
-matches nothing and `FROM` selects an empty default graph. `SERVICE`, `BNODE()`,
-`NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
-rejected. The manifest records executions, not proofs.
+records by `scripts/authenticated_rdf_coverage.py`. The retained manifest
+describes the guest image used for those executions. For named graphs, build and
+pin the updated V5 guest before using the query profile below.
 
-The host rejects `GRAPH`, `DESCRIBE`, `FROM`, and `FROM NAMED` through
-`authenticated_rdf::check_query_profile` before proving and in both verification
-paths. The host check covers nested graph patterns, including patterns inside
-expressions.
+`GRAPH ?g` ranges over the request-scoped credential graphs and the reserved
+issuer graph. A correlated `EXISTS` or `NOT EXISTS` body can use `GRAPH` with
+scoped term identity, including for synthetic graph names. V5 excludes
+`MINUS` inside `EXISTS` when the query uses `GRAPH`. For default-only queries,
+the existing `EXISTS` restriction still applies to documents with blank nodes.
+The guest rejects `FROM`, `FROM NAMED`, `DESCRIBE`, `SERVICE`, `BNODE()`,
+`NOW()`, `RAND()`, nested `EXISTS`, triple terms and unsupported custom functions.
+The low-level host also checks dataset clauses and `DESCRIBE` through
+`authenticated_rdf::check_query_profile` before proving or verifying.
 
 A receipt shows that the pinned evaluator produced the journal's result. Where
 SPARQL 1.1 leaves a choice open, the result is the evaluator's choice, and no

@@ -380,8 +380,13 @@ native relation version 5 in `authenticated_rdf`; V1–V3 are unchanged. The
 verifier-owned policy table authorizes each issuer, verification method and public
 key. Each credential needs strict Ed25519 over the hashes of its RDFC-1.0 canonical
 document and proof configuration and an issuer matching the method's table entry.
-The model internally builds the V3 default-graph union, scoping blank nodes per
-credential. `VerifierAgreed` and `HolderDeclared` authority bind distinct
+The model builds a deduplicated default-graph union, scoping blank nodes per
+credential. It also exposes each credential's claims through a named graph with
+a synthetic blank name derived from the request digest and sorted credential
+position. The reserved `vcq:verifiedIssuers` graph contains one
+`vcq:verifiedIssuer` assertion per credential linking its graph name to the
+authorized issuer. Signed source graph names and uses of the reserved predicate
+are refused. `VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
@@ -390,8 +395,11 @@ zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest. The host refuses `GRAPH` in authenticated RDF
-requests, including within subqueries and EXISTS. The API also exposes
+independently accepted V5 guest. The graph-enabled guest admits `GRAPH`,
+including inside supported `EXISTS` patterns. Requests with `FROM`, `FROM NAMED`,
+`SERVICE` or `DESCRIBE` are refused. Build and pin the graph-enabled image to use
+this profile. The V5 request, commitment and journal encodings are unchanged.
+The API also exposes
 `embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source
@@ -436,9 +444,10 @@ The six tuples are bag SELECT, boolean ASK and CONSTRUCT graphs, each under
 holder-declared or verifier-agreed authority. Source evidence is
 `IssuerAuthenticated` with the bounded canonical RDF `eddsa-rdfc-2022` suite
 profile, assembly is `UnionDefaultGraph`, status is `NotRequested`, and the
-holder is bearer only. The adapter rejects every other source evidence, suite,
-mapping, linking profile, stronger status or holder policy, named-graph or
-exact-source assembly, SELECT sequence, DESCRIBE and base IRI. It does so at
+holder is bearer only. The assembly selector identifies the merged default
+view, and `GRAPH` addresses the method-derived named graphs. The adapter rejects
+every other source evidence, suite, mapping, linking profile, stronger status or
+holder policy, other assembly selectors, SELECT sequence, DESCRIBE and base IRI. It does so at
 admission or by the typed query-shape check, before any proof or challenge use.
 The verifier rebuilds the V5 request from its stored request and its own policy.
 The nonce is derived from the `local-struct-v1` stored request and descriptor.

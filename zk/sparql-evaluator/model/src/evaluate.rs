@@ -30,11 +30,23 @@ pub(crate) enum DatasetProfile {
     NamedCatalog,
     GraphResults,
     GraphResultsBlankFree,
+    #[cfg(feature = "authenticated-rdf")]
+    AuthenticatedRdf {
+        blank_claims: bool,
+    },
 }
 
 impl DatasetProfile {
     fn graph_results(self) -> bool {
-        matches!(self, Self::GraphResults | Self::GraphResultsBlankFree)
+        matches!(self, Self::GraphResults | Self::GraphResultsBlankFree) || self.authenticated()
+    }
+
+    fn authenticated(self) -> bool {
+        #[cfg(feature = "authenticated-rdf")]
+        if matches!(self, Self::AuthenticatedRdf { .. }) {
+            return true;
+        }
+        false
     }
 }
 
@@ -43,7 +55,7 @@ pub(crate) fn admit_query(
     profile: DatasetProfile,
 ) -> Result<(), Rejected> {
     if let Some(dataset) = query.dataset() {
-        if profile == DatasetProfile::DefaultOnly {
+        if profile == DatasetProfile::DefaultOnly || profile.authenticated() {
             return Err(Rejected("dataset clauses are not admitted"));
         }
         if dataset.default.len() + dataset.named.as_ref().map_or(0, Vec::len) > 64 {
@@ -72,6 +84,9 @@ pub(crate) fn admit_query(
     let mut pending = vec![Visit::Pattern(pattern)];
     let mut fuel = 0;
     let mut exists_captures: Option<std::collections::BTreeSet<&oxrdf::Variable>> = None;
+    let mut has_graph = false;
+    let mut has_exists = false;
+    let mut minus_in_exists = false;
     while let Some(node) = pending.pop() {
         fuel += 1;
         if fuel > 1024 {
@@ -88,7 +103,8 @@ pub(crate) fn admit_query(
                             | GraphPattern::Union { .. }
                             | GraphPattern::Filter { .. }
                             | GraphPattern::Minus { .. }
-                    ) =>
+                    )
+                    && !(profile.authenticated() && matches!(p, GraphPattern::Graph { .. })) =>
             {
                 return Err(Rejected(
                     "EXISTS body is outside the supported substitution profile",
@@ -123,6 +139,8 @@ pub(crate) fn admit_query(
                 GraphPattern::Join { left, right }
                 | GraphPattern::Union { left, right }
                 | GraphPattern::Minus { left, right } => {
+                    minus_in_exists |=
+                        exists_captures.is_some() && matches!(p, GraphPattern::Minus { .. });
                     pending.extend([Visit::Pattern(left), Visit::Pattern(right)]);
                 }
                 GraphPattern::LeftJoin {
@@ -191,6 +209,7 @@ pub(crate) fn admit_query(
                     }
                 }
                 GraphPattern::Graph { inner, .. } if profile != DatasetProfile::DefaultOnly => {
+                    has_graph = true;
                     pending.push(Visit::Pattern(inner));
                 }
                 GraphPattern::Graph { .. }
@@ -232,6 +251,7 @@ pub(crate) fn admit_query(
                     pending.push(Visit::Expression(e, scope))
                 }
                 Expression::Exists(p) => {
+                    has_exists = true;
                     if profile == DatasetProfile::GraphResults {
                         return Err(Rejected("V3 EXISTS blank-node correlation is not admitted"));
                     }
@@ -325,6 +345,22 @@ pub(crate) fn admit_query(
                 }
             },
         }
+    }
+    let blank_claims = match profile {
+        #[cfg(feature = "authenticated-rdf")]
+        DatasetProfile::AuthenticatedRdf { blank_claims } => blank_claims,
+        _ => false,
+    };
+    // GRAPH correlation uses scoped term identity. The engine's domain-sensitive
+    // MINUS substitution does not cover graph switches or blank captures. Keep
+    // the old blank-claim rule for default-only queries.
+    if blank_claims && !has_graph && has_exists {
+        return Err(Rejected("V3 EXISTS blank-node correlation is not admitted"));
+    }
+    if profile.authenticated() && has_graph && minus_in_exists {
+        return Err(Rejected(
+            "V5 MINUS inside EXISTS with GRAPH is not admitted",
+        ));
     }
     Ok(())
 }

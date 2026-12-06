@@ -116,8 +116,13 @@ The V5 host also exposes `AnswerPresentation`, `verify_answer_with_artifact` and
 `verify_answer_with_artifact_timed`. The timed entry point partitions the existing
 verifier work once, with an absent signature interval in hidden mode; see the
 [authenticated RDF guest reference](references/authenticated-rdf-guest.md) and its
-linked host measurement boundaries. Authenticated evaluator requests are limited to
-the default graph and receive a named host refusal for `GRAPH`. Size records distinguish serde_json number-array
+linked host measurement boundaries. With a graph-enabled V5 guest pin, default
+patterns scan the deduplicated union of signed claims. `GRAPH ?g` also ranges
+over the request-scoped credential graphs and
+`<https://w3id.org/sparq/vcq#verifiedIssuers>`. Join a credential graph name to
+its authenticated issuer through `vcq:verifiedIssuer` in that reserved graph.
+The V5 query profile excludes `FROM`, `FROM NAMED`, `SERVICE` and `DESCRIBE`.
+Size records distinguish serde_json number-array
 carriers from complete bincode companion encodings. These local diagnostics add no cryptographic
 assurance; external audit remains pending.
 

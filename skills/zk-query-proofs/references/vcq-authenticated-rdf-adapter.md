@@ -90,8 +90,12 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
   entry's pinned issuer.
 - It verifies strict Ed25519 over `SHA-256(canonical config) || SHA-256(canonical document)`.
 
-It then unions the hashed canonical documents into one default graph with per-credential
-blank-node scopes and evaluates the V3 query over that union.
+It builds a deduplicated default-graph union with per-credential blank-node
+scopes, plus one request-scoped named graph per credential. The reserved
+`vcq:verifiedIssuers` graph links each credential graph to its authorized issuer
+with `vcq:verifiedIssuer`. Requests keep the `UnionDefaultGraph` assembly selector
+for the merged default view. Named graph patterns also see the method-derived
+catalogue with the updated guest pin.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no
 JSON-LD expansion or context handling, no `proofValue` multibase decoding and no DID or
@@ -135,10 +139,10 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - another dialect;
 - a V3 or other-policy descriptor.
 
-The authenticated request check refuses GRAPH as `vcq-authrdf-graph-unsupported`
-at preparation and verification. The typed query-shape check rejects a form
-mismatch, an ordered SELECT, DESCRIBE, an
-explicit base IRI, a parse failure, an unadmitted query and an oversized query.
+Preparation and verification classify queries with the V5 query profile,
+including `GRAPH` inside a supported `EXISTS` body. The typed query-shape check
+rejects form mismatches, ordered SELECT, DESCRIBE, explicit base IRIs, dataset
+clauses, SERVICE, parse failures, other unadmitted queries and oversized queries.
 
 ## Policy binding
 
