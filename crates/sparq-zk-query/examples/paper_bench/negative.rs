@@ -4,10 +4,10 @@ use sparq_zk::sig;
 use sparq_zk_compose::driver::DriverError;
 use sparq_zk_query::{
     credential,
-    interp::{self, ResultValue, Trace},
+    interp::{self, ResultValue, Trace, Word},
     plan::Operator,
     plan_closed::{ClosedOperator, Predicate},
-    statement::EnvelopeInputs,
+    statement::{number, EnvelopeInputs},
     witness::{prover_toml_enveloped, EnvelopeInput},
 };
 
@@ -19,15 +19,23 @@ const ALTERATIONS: &[&str] = &[
     "dataset-commitment-altered",
     "issuer-key-outside-root",
 ];
+const REQUEST_AT_VERIFICATION: &str = "request-digest-altered-at-verification";
+const COMMITMENT_AT_VERIFICATION: &str = "dataset-commitment-altered-at-verification";
 const SALT: [u8; 32] = [3; 32];
+
+fn alterations() -> impl Iterator<Item = &'static str> {
+    ALTERATIONS
+        .iter()
+        .copied()
+        .chain([REQUEST_AT_VERIFICATION, COMMITMENT_AT_VERIFICATION])
+}
 
 pub(super) fn cases(graph: Option<&str>) -> AnyResult<Vec<Case>> {
     let baseline = cases::scoped(false, graph)
         .into_iter()
         .find(|case| case.id.starts_with("e2-q1-covering-returned-"))
         .ok_or("missing covering-returned ASK control")?;
-    Ok(ALTERATIONS
-        .iter()
+    Ok(alterations()
         .map(|id| {
             let mut case = baseline.clone();
             case.id = format!("{}-{id}", baseline.id);
@@ -37,7 +45,7 @@ pub(super) fn cases(graph: Option<&str>) -> AnyResult<Vec<Case>> {
 }
 
 pub(super) fn alteration(case: &Case) -> Option<&'static str> {
-    ALTERATIONS.iter().copied().find(|id| case.id.ends_with(id))
+    alterations().find(|id| case.id.ends_with(id))
 }
 
 pub(super) struct Driver {
@@ -62,6 +70,19 @@ impl Run {
         record["verifiers"] = measure::verifiers(false);
         let request = make_request(case, fixture, prepared, rep)?;
         record["request_digest"] = json!(hex(&request.digest()));
+        if matches!(
+            alteration,
+            REQUEST_AT_VERIFICATION | COMMITMENT_AT_VERIFICATION
+        ) {
+            return self.run_verification_negative(
+                case,
+                fixture,
+                prepared_run,
+                record,
+                &request,
+                alteration,
+            );
+        }
         record["failure_stage"] = json!("witness generation");
         let Witnesses {
             honest,
@@ -170,6 +191,176 @@ impl Run {
             }
         }
     }
+
+    fn run_verification_negative(
+        &self,
+        case: &Case,
+        fixture: &Fixture,
+        run: &PreparedRun,
+        record: &mut Value,
+        request: &Request,
+        alteration: &str,
+    ) -> AnyResult<&'static str> {
+        let prepared = &run.prepared;
+        let tools = self.tools.as_ref().expect("negative lane needs tools");
+        record["driver"] = json!("native nargo+bb via Compiler and direct bb verify");
+        record["verifiers"] = json!([
+            {"name":"native bb verify", "stage":"verification", "outcome":"not-attempted"},
+            {"name":"host presentation verifier", "stage":"verification", "outcome":"not-attempted"},
+        ]);
+        record["verify_scope"] = measure::verify_scope(false);
+        record["verify_scope"]["native_verify_s"]["scope"] =
+            json!("raw proof and any bb subprocess of the host presentation verifier");
+        record["failure_stage"] = json!("witness generation");
+        let evidence = fixture.evidence(&request.digest());
+        let mut presentation = tools.phase(record, "prove", || {
+            run.compiler.prove_with_envelope(
+                request,
+                &fixture.credentials,
+                &fixture.computed_terms(),
+                SALT,
+                &evidence,
+                || NOW,
+            )
+        })?;
+        measure::check_program_digest(record, &run.program_sha256)?;
+        record["proof_bytes"] = json!(presentation.proof.len());
+        record["presentation_bytes"] = json!(presentation.encoded()?.len());
+        record["prover_public_inputs_match"] = json!(true);
+
+        record["failure_stage"] = json!("verification");
+        let words = Layout::new(&prepared.plan).reconstruct_authenticated_with_envelope(
+            &prepared.plan,
+            &Statement {
+                request_digest: request.digest(),
+                input_commitment: presentation.input_commitment,
+                signature_mode: presentation.signature_mode,
+                result: presentation.result.encode(&SuiteEncoder)?,
+            },
+            &request.envelope_inputs()?,
+        )?;
+        let honest_inputs = public_input_bytes(&words);
+        record["public_inputs"] = json!(words.len());
+        record["public_input_bytes"] = json!(honest_inputs.len());
+        let alternate_request;
+        let (host_request, offset, original, altered, host_refusal) = match alteration {
+            REQUEST_AT_VERIFICATION => {
+                let mut challenge = *request.stored().challenge().as_bytes();
+                challenge[0] ^= 1;
+                alternate_request =
+                    make_request_with_challenge(case, fixture, prepared, challenge)?;
+                let digest = alternate_request.digest();
+                record["alteration_detail"] = json!({"altered_request_digest":hex(&digest)});
+                (
+                    &alternate_request,
+                    0,
+                    request.digest(),
+                    digest,
+                    "request digest",
+                )
+            }
+            COMMITMENT_AT_VERIFICATION => {
+                let original = presentation.input_commitment;
+                presentation.input_commitment[0] ^= 1;
+                let altered = presentation.input_commitment;
+                record["alteration_detail"] = json!({"altered_input_commitment":hex(&altered)});
+                (
+                    request,
+                    request.digest().len(),
+                    original,
+                    altered,
+                    "query proof",
+                )
+            }
+            other => return Err(format!("unknown verification alteration {other}").into()),
+        };
+        let altered_inputs = replace_public_bytes(words, offset, original, altered)?;
+        let work = scratch()?;
+        let verify = |record: &mut Value, phase, inputs| {
+            tools.verify_raw(
+                record,
+                phase,
+                work.path(),
+                measure::RawVerification {
+                    proof: &presentation.proof,
+                    inputs,
+                    vk: &prepared.verification_key,
+                },
+                &self.options.crs,
+            )
+        };
+        measure::checked_output(
+            "bb verify against the honest statement",
+            verify(record, "baseline_verify", &honest_inputs)?,
+        )?;
+        let output = verify(record, "raw_verify", &altered_inputs)?;
+        let raw_rejected = is_proof_rejection(&output);
+        let raw_result = measure::checked_output("bb verify", output);
+        record["verifiers"][0]["outcome"] = json!(if raw_result.is_ok() { "ok" } else { "failed" });
+        record["verifiers"][0]["message"] = match &raw_result {
+            Ok(stdout) => json!(String::from_utf8_lossy(stdout).trim()),
+            Err(error) => json!(error.to_string()),
+        };
+
+        let audience = Identifier::new(AUDIENCE)?;
+        let store = Challenge::default();
+        let host_result = tools.phase(record, "verify", || {
+            run.compiler.verify(
+                host_request,
+                &presentation,
+                &SuiteEncoder,
+                &audience,
+                &store,
+                || NOW,
+            )
+        });
+        record["verifiers"][1]["outcome"] =
+            json!(if host_result.is_ok() { "ok" } else { "failed" });
+        let host_rejected = match host_result {
+            Ok(_) => false,
+            Err(error) => {
+                record["verifiers"][1]["message"] = json!(error.to_string());
+                if error.downcast_ref::<Error>() != Some(&Error::Invalid(host_refusal.into())) {
+                    return Err(error);
+                }
+                true
+            }
+        };
+        match raw_result {
+            Err(error) if !raw_rejected => Err(error),
+            Err(error) if host_rejected => Ok(refuse(record, &error.to_string())),
+            _ => {
+                record["error"] = json!("verifier accepted the altered statement");
+                Ok("accepted")
+            }
+        }
+    }
+}
+
+fn replace_public_bytes(
+    mut words: Vec<Word>,
+    offset: usize,
+    original: Word,
+    altered: Word,
+) -> AnyResult<Vec<u8>> {
+    let target = words
+        .get_mut(offset..offset + original.len())
+        .ok_or("missing public-input words for alteration")?;
+    if original == altered || target != original.map(|byte| number(u64::from(byte))) {
+        return Err("public-input alteration did not match the honest statement".into());
+    }
+    // Each digest byte occupies one field word. Keep the honest binding word.
+    target.copy_from_slice(&altered.map(|byte| number(u64::from(byte))));
+    Ok(public_input_bytes(&words))
+}
+
+fn is_proof_rejection(output: &std::process::Output) -> bool {
+    output.status.code() == Some(1)
+        && [&output.stdout, &output.stderr].iter().any(|stream| {
+            String::from_utf8_lossy(stream)
+                .lines()
+                .any(|line| line.trim() == "Proof verification failed")
+        })
 }
 
 fn refuse(record: &mut Value, message: &str) -> &'static str {
@@ -451,6 +642,10 @@ fn opening_slot(opening: &str, index: usize) -> AnyResult<std::ops::Range<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::process::ExitStatusExt,
+        process::{ExitStatus, Output},
+    };
 
     #[test]
     fn only_execute_assertions_are_witness_refusals() {
@@ -473,9 +668,80 @@ mod tests {
     }
 
     #[test]
+    fn verification_alterations_replace_only_the_target_public_words() -> AnyResult<()> {
+        let cases = cases(None)?;
+        let case = &cases[0];
+        let fixture = case.issue()?;
+        let (plan, _) = case.admit(&fixture, &mut json!({}))?;
+        let statement = Statement {
+            request_digest: [7; 32],
+            input_commitment: credential::dataset_commitment(&fixture.credentials, SALT)?,
+            signature_mode: 1,
+            result: ResultValue::Ask(false),
+        };
+        let words = Layout::new(&plan).reconstruct_authenticated_with_envelope(
+            &plan,
+            &statement,
+            &sparq_zk_query::envelope_policy::derive(&fixture.policy)?.into(),
+        )?;
+        let honest = public_input_bytes(&words);
+        for (id, offset, original) in [
+            (REQUEST_AT_VERIFICATION, 0, statement.request_digest),
+            (COMMITMENT_AT_VERIFICATION, 32, statement.input_commitment),
+        ] {
+            assert_eq!(
+                cases
+                    .iter()
+                    .filter(|case| alteration(case) == Some(id))
+                    .count(),
+                1
+            );
+            let mut altered = original;
+            altered[0] ^= 1;
+            let inputs = replace_public_bytes(words.clone(), offset, original, altered)?;
+            let mut expected = honest.clone();
+            expected[offset * 32 + 31] ^= 1;
+            assert_eq!(inputs, expected, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_bb_proof_rejections_count_as_verification_refusals() {
+        let output = |code, stdout: &str, stderr: &str| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        };
+        assert!(is_proof_rejection(&output(
+            1,
+            "Proof verification failed\n",
+            ""
+        )));
+        assert!(is_proof_rejection(&output(
+            1,
+            "",
+            "Proof verification failed\n"
+        )));
+        assert!(!is_proof_rejection(&output(
+            0,
+            "Proof verification failed\n",
+            ""
+        )));
+        assert!(!is_proof_rejection(&output(
+            1,
+            "",
+            "Proof verification failed: invalid proof size"
+        )));
+    }
+
+    #[test]
     fn all_alterations_reach_the_circuit_witness_boundary() -> AnyResult<()> {
         for case in cases(None)? {
             let alteration = alteration(&case).unwrap();
+            if !ALTERATIONS.contains(&alteration) {
+                continue;
+            }
             let fixture = case.issue()?;
             let (plan, _) = case.admit(&fixture, &mut json!({}))?;
             let Witnesses {

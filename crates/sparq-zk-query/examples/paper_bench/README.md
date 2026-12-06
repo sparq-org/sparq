@@ -47,14 +47,15 @@ paper_bench manifest --suite issuer-scoped --out "$out/issuer-scoped.manifest.js
 paper_bench manifest --suite issuer-scoped-capacity --out "$out/issuer-scoped-capacity.manifest.json"
 ```
 
-`issuer-scoped-negative` alters the covering-returned ASK witness and submits
-each alteration directly to the native circuit tools. The request and dataset
-controls test the proof against the original public inputs after checking it
-against the altered inputs. An accepted alteration is recorded and makes the
-command exit unsuccessfully. Use `--reps 1`. `issuer-scoped-universal` runs
-the overlap controls with an ASK that requires a qualifying record and rules out
-returned payments in every qualifying record. It records the engine answer
-even when circuit admission refuses the query.
+`issuer-scoped-negative` submits altered covering-returned ASK witnesses to
+the native circuit tools and checks honest proofs against public inputs with
+altered request digest or dataset commitment words. It records the rejection
+stage, the `bb verify` diagnostic, and the presentation verifier's outcome.
+An accepted alteration is recorded and makes the command exit unsuccessfully.
+Use `--reps 1`. `issuer-scoped-universal` runs the overlap controls with an ASK
+that requires a qualifying record and rules out returned payments in every
+qualifying record. It records the engine answer even when circuit admission
+refuses the query.
 
 In `running-example`, join the unscoped ASK, duplicate-preserving SELECT and
 numeric FILTER records to the zkVM sweep on `matched_configuration`, which

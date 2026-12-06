@@ -255,8 +255,9 @@ fn main() -> AnyResult<()> {
                     if status == "accepted" {
                         failed = true;
                         eprintln!(
-                            "UNEXPECTED ACCEPTANCE of {}: altered witness verified",
-                            case.id
+                            "UNEXPECTED ACCEPTANCE of {}: {}",
+                            case.id,
+                            record["error"].as_str().unwrap_or("alteration verified")
                         );
                     }
                 }
@@ -747,12 +748,21 @@ fn make_request(
     prepared: &Prepared,
     rep: usize,
 ) -> AnyResult<Request> {
+    let challenge =
+        Sha256::digest(format!("sparq-paper-bench:{}:{rep}", case.id).as_bytes()).into();
+    make_request_with_challenge(case, fixture, prepared, challenge)
+}
+
+fn make_request_with_challenge(
+    case: &Case,
+    fixture: &Fixture,
+    prepared: &Prepared,
+    challenge: [u8; 32],
+) -> AnyResult<Request> {
     let plan = &prepared.plan;
     let features = plan.envelope_features();
     let ask = plan.form() == ResultForm::Ask;
     let id = |s: &str| Identifier::new(s);
-    let challenge =
-        Sha256::digest(format!("sparq-paper-bench:{}:{rep}", case.id).as_bytes()).into();
     let stored = StoredRequest::new(StoredRequestSpec {
         requirements: QueryRequirements::new(RequirementsSpec {
             contract: if ask {
