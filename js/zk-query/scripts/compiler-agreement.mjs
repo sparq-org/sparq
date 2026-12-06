@@ -23,6 +23,7 @@ export async function agreement({ root, directory, nargo, bb }) {
     for (const row of fragment.cases || []) { assert(!replaced.has(row.id), 'conflicting coverage fragment'); replaced.add(row.id); const index = manifest.cases.findIndex(c => c.id === row.id); assert(index >= 0); manifest.cases[index] = row; }
   }
   const corpus = JSON.parse(readFileSync(join(root, 'zk/sparql-evaluator/fixtures/conformance/cases.json')));
+  corpus.cases.push(...JSON.parse(readFileSync(join(root, 'zk/noir-query', manifest.evidence.compiler_fixtures))));
   const sources = JSON.parse(readFileSync(new URL('../assets/sources.json', import.meta.url))).files;
   const results = [], programs = new Map();
   for (const claim of manifest.cases.filter(c => c.status === 'passing')) {

@@ -10,6 +10,7 @@
   "evidence": {
     "layer": "circuit_execution",
     "corpus": "../sparql-evaluator/fixtures/conformance/cases.json",
+    "compiler_fixtures": "fixtures/conformance.json",
     "runner": "../../crates/sparq-zk-query/tests/coverage.rs",
     "command": "cargo test -p sparq-zk-query --test coverage -- --include-ignored",
     "guest_proof_coverage": "not_asserted",
@@ -169,7 +170,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#neg-exists",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "exists-filter-only-outer-variable"
+        "exists-filter-only-outer-variable",
+        "exists-mixed-arithmetic-boolean"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1567,6 +1569,10 @@
     },
     {
       "id": "exists-filter-only-outer-variable",
+      "status": "passing"
+    },
+    {
+      "id": "exists-mixed-arithmetic-boolean",
       "status": "passing"
     },
     {

@@ -288,7 +288,7 @@ impl ClosedOperator {
                 w.id(*input);
                 w.id(*variable);
                 w.optional(*context);
-                w.predicate(predicate, context.is_some());
+                w.predicate(predicate, context.is_some(), false);
             }
             Self::Substitute { input, context } => {
                 w.byte(10);
@@ -303,7 +303,7 @@ impl ClosedOperator {
                 w.byte(4);
                 w.id(*input);
                 w.optional(*context);
-                w.predicate(predicate, context.is_some());
+                w.predicate(predicate, context.is_some(), false);
             }
             Self::Capture { input, row, parent } => {
                 w.byte(5);
@@ -446,10 +446,17 @@ impl Writer<'_> {
             }
         }
     }
-    fn predicate(&mut self, p: &Predicate, with_context: bool) {
+    fn predicate(&mut self, p: &Predicate, with_context: bool, combined: bool) {
         match p {
             Predicate::Arithmetic(e) => {
-                self.byte(if with_context { 8 } else { 5 });
+                // Arithmetic in a Boolean tree contributes a full column read profile.
+                // Standalone arithmetic already used that profile.
+                self.byte(match (with_context, combined) {
+                    (false, false) => 5,
+                    (true, false) => 8,
+                    (false, true) => 10,
+                    (true, true) => 11,
+                });
                 self.0.extend(e.canonical_bytes());
             }
             Predicate::Expression(e) => {
@@ -481,7 +488,7 @@ impl Writer<'_> {
             }
             Predicate::Not(a) => {
                 self.byte(2);
-                self.predicate(a, with_context);
+                self.predicate(a, with_context, combined);
             }
             Predicate::And(a, b) | Predicate::Or(a, b) => {
                 self.byte(if matches!(p, Predicate::And(..)) {
@@ -489,8 +496,8 @@ impl Writer<'_> {
                 } else {
                     4
                 });
-                self.predicate(a, with_context);
-                self.predicate(b, with_context);
+                self.predicate(a, with_context, true);
+                self.predicate(b, with_context, true);
             }
         }
     }

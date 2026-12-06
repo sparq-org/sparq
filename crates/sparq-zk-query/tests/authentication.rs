@@ -727,6 +727,88 @@ fn read_site_keys_bind_complete_consumer_inputs_and_lexical_openings() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
+    use sparq_zk_query::{
+        codegen::generate,
+        credential::assemble_issuer_dataset,
+        interp::{evaluate_dataset, ResultValue},
+        witness::{prover_toml_enveloped, EnvelopeInput},
+    };
+
+    let Some(gate) = support::gate(
+        "mixed_arithmetic_predicate_executes_with_authenticated_reads",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let fixtures: Vec<Value> =
+        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
+            .unwrap();
+    let fixture = fixtures
+        .iter()
+        .find(|fixture| fixture["id"] == "exists-mixed-arithmetic-boolean")
+        .unwrap();
+    let query = fixture["query"].as_str().unwrap();
+    let source = fixture["dataset"].as_str().unwrap();
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )
+    .unwrap();
+    let digest = [7; 32];
+    let data = [authenticated::canonical_sign(source, 0)];
+    let policy = authenticated::canonical_policy();
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
+    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine_with_encoder(query, source, &trace.result, &SuiteEncoder);
+
+    let input = prover_toml_enveloped(
+        &plan,
+        &data,
+        &trace,
+        digest,
+        [3; 32],
+        EnvelopeInput {
+            policy: &policy,
+            evidence: &Default::default(),
+            revealed: None,
+        },
+    )
+    .unwrap();
+    let package = generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&input, "mixed_arithmetic_honest").unwrap();
+
+    let honest = parse(&input);
+    let reject = |witness, tag, reason| {
+        let error = driver.execute(&render(witness), tag).unwrap_err().to_string();
+        assert!(error.contains(reason), "{tag}: {error}");
+    };
+    let mut altered = honest.clone();
+    let result_table = format!("t{}", plan.result_node());
+    altered[&result_table]["rows"][0][0]["enc"] = json!("0x01");
+    reject(&altered, "mixed_arithmetic_table", "canonical permutation");
+    let mut altered = honest.clone();
+    altered["result"] = json!(false);
+    reject(&altered, "mixed_arithmetic_result", "ASK result");
+    let mut altered = honest;
+    altered["request_digest"][0] = json!(8);
+    reject(
+        &altered,
+        "mixed_arithmetic_request",
+        "authenticated statement binding",
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn request_values_use_exact_verifier_encoded_keys_without_private_openings() {
     let Some(gate) = support::gate(
         "request_values_use_exact_verifier_encoded_keys_without_private_openings",
