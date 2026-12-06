@@ -251,8 +251,8 @@ digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 `interp::evaluate_dataset` evaluates the default merge while retaining named
 copies for the graph dispatcher. The default view contains only the claims.
 The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
-IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. The plan
-encoding version binds this dataset layout.
+IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
+encoding version 6 binds this dataset layout in both signature modes.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -261,9 +261,12 @@ method and signing key. Trust roots use `envelope_policy`'s canonical set
 construction. This host helper prepares the issuer dataset; the generated
 consumer remains required to enforce its relation within a proof.
 
-The Noir seam is `ops_core_suite::authenticate` followed by the envelope checks
-and `from_authenticated`; inactive slots use `inactive_credential`. This reuses
-the authenticated suite object and its metadata getters. `Dataset` retains
+The Noir seam is `ops_core_envelope::open_slot_selected`. Each active slot
+uses `ops_core_suite::authenticate_profile_bounded_mode` for a shared signed opening.
+That helper checks the issuer signature in hidden mode and binds the opened message
+and signer key to the public inputs in revealed mode. The same authenticated suite
+object supplies the envelope checks and `from_authenticated_bounded`. Inactive
+slots use `inactive_bounded`. `Dataset` retains
 triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
@@ -274,9 +277,7 @@ they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
 
 The circuit library's `ops_core_profile` contains raw witness structs and
-normalization only. Generated credential openings call
-`ops_core_suite::open_profile_one`, delegating the complete signed opening to
-`suite::open_digest_credential_hidden` once per credential. Subjects and
+normalization only. Subjects and
 predicates enter as `ResourceDigestOpening {kind, framed}`, the framed term
 digest the signed root binds, so no resource bytes are opened; objects keep their
 bytes because their datatype dispatches value reads. The default graph and
@@ -348,13 +349,18 @@ bounds and before the statement binding. Hidden mode requires zero words there.
 Revealed mode binds each active credential's message and suite Multikey encoding
 and requires inactive slots to be zero. `statement::RevealedInputs::verify` takes
 ordered `RevealedSignature {key, message, signature}` values and checks each shared
-suite signature before admitting it; its stored messages and keys are private.
+suite signature before admitting its message and key as public inputs.
 `Layout::reconstruct_revealed` accepts that admitted value and a mode-zero statement.
 `witness::prover_toml_revealed` renders a witness from complete credentials using the
-same verification. The native `Compiler` retains its hidden-only contract; the
-statement adapter must enforce its request's accepted mode before using these APIs.
-Both modes share one suite opening per active credential, with the shared Schnorr
-verifier called for hidden mode. No presentation-supplied layout is accepted.
+same verification. Set `Request::with_signature_mode(SignatureMode::Revealed)`
+to use this mode through `Compiler`. The request digest binds the selection and
+the verifier reconstructs the mode from the stored request. Both modes share
+the same plan, key and suite opening per active credential. Hidden mode checks
+Schnorr signatures inside the circuit. In revealed mode the verifier checks the
+signatures externally and uses the proof's membership check against the issuer
+root. The signature, signed digest word and signer public key are disclosed in
+slot order and link reuse of a credential. Openings, presentation salts and
+query traces stay private.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including
@@ -449,8 +455,7 @@ sealed suite cells never enter the ABI. `StatusWitness.depth` is the actual priv
 bit-tree depth and must match the supplied sibling count before bounded padding.
 The shared bounded consumer binds that depth to the snapshot and path; active
 paths constrain unused siblings to zero. The public accepted-snapshot set depth
-is separate. Public policy and roots come from the stored request. Native proving
-remains hidden-signature mode.
+is separate. Public policy, roots and signature mode come from the stored request.
 
 ### Closed graph fixtures
 

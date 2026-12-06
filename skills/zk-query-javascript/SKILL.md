@@ -22,9 +22,25 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
-The indexed SCAN refresh changes plan hashes and verification keys for affected plans.
-Finish outstanding requests with the issuing package version or issue fresh
-requests after upgrading.
+The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+Finish outstanding requests with the issuing package version or issue fresh requests
+after upgrading.
+
+Set `policy.signatureMode` to `'revealed'` when creating the stored request to
+disclose each credential's issuer Schnorr signature, signed digest word and
+signer public key. These appear in credential-slot order in
+`presentation.revealedSignatures` and link presentations of the same
+credential. The verifier checks the signatures against trusted keys and the
+proof checks the openings and issuer membership. The default `'hidden'`
+keeps the issuer signature and per-slot signer key as private witnesses.
+The circuit computes the signed digest and checks the signature. Both modes
+keep credential openings, presentation salts and query traces private. The stored request
+binds the mode to its digest and both modes use the same catalogue key.
+The verification report lists the authorized roster in both modes. The revealed
+presentation identifies the actual signer in each credential slot. The released
+answer or roster can identify the signer even when hidden mode omits the disclosures.
+A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
+capacity refusal before verification.
 
 The native prover runs on the holder's machine as child processes, offline.
 Set `SPARQ_NARGO` and `SPARQ_BB`, or pass

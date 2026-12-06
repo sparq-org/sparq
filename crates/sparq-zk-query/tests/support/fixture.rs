@@ -259,7 +259,7 @@ fn result_bags_keep_blank_node_identity_across_rows_and_columns() {
 }
 
 #[allow(dead_code)]
-pub struct Workspace(pub std::path::PathBuf);
+pub struct Workspace(pub std::path::PathBuf, tempfile::TempDir);
 #[allow(dead_code)]
 impl Workspace {
     pub fn new(package: &sparq_zk_query::codegen::Package) -> Self {
@@ -278,12 +278,7 @@ impl Workspace {
             .canonicalize()
             .unwrap();
         std::os::unix::fs::symlink(core, root.join("zk")).unwrap();
-        Self(directory.keep())
-    }
-}
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self(root.to_owned(), directory)
     }
 }
 
