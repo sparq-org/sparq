@@ -195,7 +195,10 @@ step; authenticated compilation follows the catalogue's compiler-agreement polic
 Operator compiler agreement is a live-toolchain ratchet: every passing operator
 program, including those that pull in the XPath library, must reach ABI and
 bytecode agreement. Key agreement is claimed only up to the WebAssembly prover
-bound below; a larger program is recorded separately with its native key. The maintainer source
+bound below; a larger program is recorded separately with its native key. Above
+that bound, a program on which the WebAssembly compiler traps for memory keeps its
+native key with no agreement claim, and a program beyond the bundled CRS is
+counted with no claim at all; the evidence summary counts both. The maintainer source
 snapshot carries the query core and tagged dependencies as local files, so native
 witness execution needs no network or warmed user dependency cache.
 
