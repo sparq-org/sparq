@@ -12,6 +12,7 @@ use sparq_zk_query::credential::SuiteEncoder as FixtureEncoder;
 use sparq_zk_query::{
     answer::Answer,
     capacity::Bounds,
+    envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
     request::{Request, SignatureMode, PROFILE},
     Error,
@@ -83,6 +84,14 @@ fn authenticated_request(
     bounds: Bounds,
     key: Vec<u8>,
 ) -> Result<Request, Error> {
+    authenticated_request_with_policy(stored, bounds, key, canonical_policy())
+}
+fn authenticated_request_with_policy(
+    stored: StoredRequest,
+    bounds: Bounds,
+    key: Vec<u8>,
+    policy: PolicyInput,
+) -> Result<Request, Error> {
     let mut spec = request_spec(&stored);
     let mut requirements = requirements_spec(&spec.requirements);
     requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
@@ -92,7 +101,7 @@ fn authenticated_request(
         StoredRequest::new(spec).unwrap(),
         bounds,
         key,
-        canonical_policy(),
+        policy,
         None,
     )
 }
@@ -200,7 +209,9 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
     };
     use sha2::{Digest, Sha256};
     use sparq_zk::{field::field_to_be_bytes_32, sig};
-    use sparq_zk_query::{capacity::OpeningProfile, plan::EnvelopeFeatures};
+    use sparq_zk_query::{
+        capacity::OpeningProfile, envelope_policy::TrustMember, plan::EnvelopeFeatures,
+    };
 
     let tmp = tempfile::tempdir().unwrap();
     let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
@@ -225,10 +236,19 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
             entry["example"]["name"] == "join-two-credentials"
                 && entry["vkSha256"] == format!("{:x}", Sha256::digest(&prepared.verification_key))
         }));
-    let hidden = authenticated_request(
+    let second_key = sig::SecretKey::from_seed(21);
+    let second_member = TrustMember {
+        issuer: oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
+        verification_method: oxrdf::NamedNode::new("urn:method:2").unwrap(),
+        key: second_key.public_key(),
+    };
+    let mut policy = canonical_policy();
+    policy.trust_members.push(second_member.clone());
+    let hidden = authenticated_request_with_policy(
         stored(&prepared, query, 7, audience.as_str(), None),
         bounds,
         prepared.verification_key,
+        policy,
     )
     .unwrap();
     let request = hidden
@@ -253,8 +273,15 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
 
     let data = [
         authenticated::canonical_sign("<urn:a> <urn:p> <urn:x> .", 0),
-        authenticated::canonical_sign("<urn:a> <urn:q> <urn:y> .", 1),
+        authenticated::canonical_sign_with_key(
+            "<urn:a> <urn:q> <urn:y> .",
+            1,
+            second_member.issuer.as_str(),
+            second_member.verification_method.as_str(),
+            &second_key,
+        ),
     ];
+    assert_ne!(data[0].issuer, data[1].issuer);
     let presentation = compiler
         .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
         .unwrap();
@@ -283,12 +310,17 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
             || NOW,
         )
     };
-    let mut bad = presentation.clone();
-    bad.revealed_signatures[0].signature = presentation.revealed_signatures[1].signature;
-    assert_eq!(
-        verify(&request, &bad),
-        Err(Error::Invalid("revealed credential signature".into()))
-    );
+    for (slot, other_slot) in [(0, 1), (1, 0)] {
+        let mut bad = presentation.clone();
+        bad.revealed_signatures[slot].signature =
+            presentation.revealed_signatures[other_slot].signature;
+        assert_eq!(
+            verify(&request, &bad),
+            Err(Error::Invalid("revealed credential signature".into())),
+            "signature at slot {slot}"
+        );
+        assert!(store.0.lock().unwrap().is_empty());
+    }
 
     let mut bad = presentation.clone();
     bad.revealed_signatures[0].message = presentation.revealed_signatures[1].message;

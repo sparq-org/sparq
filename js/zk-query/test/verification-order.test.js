@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { request, verify } from '../index.js';
 const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/authenticated.json', import.meta.url)));
 const input = JSON.stringify({ request: fixture.request, presentation: fixture.presentation });
@@ -44,6 +45,23 @@ test('an explicit empty disclosure counts toward the presentation byte limit', (
   assert.equal(verify(presentation).verified, true);
   assert.equal(proofs, 1);
   assert.deepEqual([...seen], [nonce]);
+});
+test('excess disclosures are refused before marshalling or checking presentation bytes', async () => {
+  const { query, policy, nonce } = fixture.request;
+  const stored = request({ query, policy: { ...policy, signatureMode: 'revealed', maxPresentationBytes: 1 }, nonce });
+  const record = { message: '', publicKey: '', signatureHex: '' };
+  const presentation = {
+    ...fixture.presentation, requestDigest: stored.digest, signatureMode: 0,
+    revealedSignatures: [record, { toJSON() { assert.fail('surplus disclosure marshalled'); } }],
+  };
+  const seenNonces = new Set();
+  assert.deepEqual(await verify({ request: stored, presentation, seenNonces }), {
+    verified: false, released: [], reason: 'capacity refusal: revealed credential count',
+  });
+  assert.equal(seenNonces.size, 0);
+
+  const raw = JSON.stringify({ request: stored, presentation: { ...presentation, revealedSignatures: [record, record] } });
+  assert.throws(() => host.hostCall('statement', raw), /capacity refusal: revealed credential count/);
 });
 test('wrong stored request cannot reach the proof callback', () => {
   const r = fixture.request;

@@ -261,9 +261,12 @@ method and signing key. Trust roots use `envelope_policy`'s canonical set
 construction. This host helper prepares the issuer dataset; the generated
 consumer remains required to enforce its relation within a proof.
 
-The Noir seam is `ops_core_suite::authenticate` followed by the envelope checks
-and `from_authenticated`; inactive slots use `inactive_credential`. This reuses
-the authenticated suite object and its metadata getters. `Dataset` retains
+The Noir seam is `ops_core_envelope::open_slot_selected`. Each active slot
+uses `ops_core_suite::authenticate_profile_bounded_mode` for a shared signed opening.
+That helper checks the issuer signature in hidden mode and binds the opened message
+and signer key to the public inputs in revealed mode. The same authenticated suite
+object supplies the envelope checks and `from_authenticated_bounded`. Inactive
+slots use `inactive_bounded`. `Dataset` retains
 triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
@@ -274,9 +277,7 @@ they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
 
 The circuit library's `ops_core_profile` contains raw witness structs and
-normalization only. Generated credential openings call
-`ops_core_suite::open_profile_one`, delegating the complete signed opening to
-`suite::open_digest_credential_hidden` once per credential. Subjects and
+normalization only. Subjects and
 predicates enter as `ResourceDigestOpening {kind, framed}`, the framed term
 digest the signed root binds, so no resource bytes are opened; objects keep their
 bytes because their datatype dispatches value reads. The default graph and

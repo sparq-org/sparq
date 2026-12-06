@@ -128,9 +128,11 @@ slots the proof used, so do not read the two fields the same way),
 holder binding), `fresh` with the consumed
 challenge, `complete` relative to the presented roots, and the bound `issuerRoot`
 and canonical `trustMembers` authorization set.
-The report lists the authorized roster in both modes. Hidden mode keeps the
-individual signer private. In revealed mode `presentation.revealedSignatures`
-identifies the signer for each credential slot. `status`, `validityTime`,
+The report lists the authorized roster in both modes. Hidden mode omits the issuer
+signature and per-slot public key from the disclosure list. The released answer or
+trust roster can still identify the signer. In revealed mode
+`presentation.revealedSignatures` identifies the signer for each credential slot.
+`status`, `validityTime`,
 `earliestCreated` and `tableRowBounds` appear only when the request enforces them;
 no per-predicate issuer guarantees are reported.
 

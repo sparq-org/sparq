@@ -89,7 +89,9 @@ proof binds the signed words and signer keys to the credential openings and the
 stored issuer root. Hidden is the default. It keeps signatures and per-slot
 signer keys as private witnesses, with signed digests computed inside the same
 circuit for signature verification. Both modes keep credential openings,
-presentation salts and query traces private.
+presentation salts and query traces in the witness. The released answer or trust
+roster can still identify the signer. `capacity::MAX_CREDENTIALS` is the protocol
+ceiling for credential slots, and the stored request may impose a smaller bound.
 
 The detached exact-evaluator host crate's optional `vcq` feature (off by default) adds
 the first `QueryMethod` adapter, `sparq_proved_evaluator::vcq::Risc0ExactV3`, over the V3 relation:

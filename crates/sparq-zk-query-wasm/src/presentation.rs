@@ -1,10 +1,15 @@
 use crate::codec::{bytes, err, hex, word, Result};
-use serde::{Deserialize, Serialize};
+use serde::{
+    de::{Error as _, SeqAccess, Visitor},
+    Deserialize, Serialize,
+};
 use serde_json::{json, Value};
 use sparq_zk::sig;
 use sparq_zk_query::{
-    answer::Answer, method::Presentation, request::Request, statement::RevealedSignature,
+    answer::Answer, capacity::MAX_CREDENTIALS, method::Presentation, request::Request,
+    statement::RevealedSignature,
 };
+use std::fmt;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +114,37 @@ pub(crate) struct PresentationWire {
 fn present_signatures<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Vec<RevealedSignatureWire>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
+    struct ExcessDisclosure;
+    impl<'de> Deserialize<'de> for ExcessDisclosure {
+        fn deserialize<D: serde::Deserializer<'de>>(_: D) -> std::result::Result<Self, D::Error> {
+            Err(D::Error::custom("capacity refusal: revealed credential count"))
+        }
+    }
+
+    struct Signatures;
+    impl<'de> Visitor<'de> for Signatures {
+        type Value = Vec<RevealedSignatureWire>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an array of revealed signatures")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut signatures = Vec::new();
+            for _ in 0..MAX_CREDENTIALS {
+                let Some(signature) = seq.next_element()? else {
+                    return Ok(signatures);
+                };
+                signatures.push(signature);
+            }
+            // Detect the next entry before reading any of its contents.
+            seq.next_element::<ExcessDisclosure>().map(|_| signatures)
+        }
+    }
+    deserializer.deserialize_seq(Signatures).map(Some)
 }
 
 impl PresentationWire {
@@ -118,6 +153,10 @@ impl PresentationWire {
         request
             .check_signature_disclosure(self.signature_mode, signatures.len())
             .map_err(err)?;
+        let limits = request.stored().requirements().resources();
+        if serde_json::to_vec(self).map_err(err)?.len() > limits.presentation_bytes() as usize {
+            return Err("presentation bytes capacity".into());
+        }
         Ok(Presentation {
             request_digest: word(&self.request_digest)?,
             input_commitment: word(&self.input_commitment)?,
@@ -148,4 +187,39 @@ impl PresentationWire {
 }
 pub(crate) fn refusal(reason: impl ToString) -> Value {
     json!({"verified":false,"released":[],"reason":reason.to_string()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disclosure_decoder_refuses_the_first_excess_record_even_if_malformed() {
+        let record = json!({"message":"", "publicKey":"", "signatureHex":""});
+        let mut wire = json!({
+            "requestDigest":"", "inputCommitment":"", "signatureMode":0,
+            "revealedSignatures":vec![record.clone(); MAX_CREDENTIALS as usize],
+            "result":{"boolean":true}, "proof":""
+        });
+        assert!(serde_json::from_str::<PresentationWire>(&wire.to_string()).is_ok());
+        let oversized = [record, json!({})].map(|excess| {
+            let mut oversized = wire.clone();
+            oversized["revealedSignatures"]
+                .as_array_mut()
+                .unwrap()
+                .push(excess);
+            oversized.to_string()
+        });
+        let full = wire["revealedSignatures"].to_string();
+        let prefix = full.strip_suffix(']').unwrap();
+        let unfinished = format!(r#"{{"revealedSignatures":{prefix},{{"#);
+        for input in oversized.into_iter().chain([unfinished]) {
+            let error = serde_json::from_str::<PresentationWire>(&input).err().unwrap();
+            assert!(error
+                .to_string()
+                .starts_with("capacity refusal: revealed credential count"));
+        }
+        wire["revealedSignatures"] = Value::Null;
+        assert!(serde_json::from_str::<PresentationWire>(&wire.to_string()).is_err());
+    }
 }

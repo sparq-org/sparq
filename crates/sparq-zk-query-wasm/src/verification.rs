@@ -21,9 +21,6 @@ pub(crate) struct Input {
 
 pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> Result<Value> {
     let limits = request.stored().requirements().resources();
-    if serde_json::to_vec(presentation).map_err(err)?.len() > limits.presentation_bytes() as usize {
-        return Err("presentation bytes capacity".into());
-    }
     let p = presentation.native(request)?;
     if p.request_digest != request.digest() {
         return Err("request digest".into());

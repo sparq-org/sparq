@@ -37,7 +37,10 @@ The circuit computes the signed digest and checks the signature. Both modes
 keep credential openings, presentation salts and query traces private. The stored request
 binds the mode to its digest and both modes use the same catalogue key.
 The verification report lists the authorized roster in both modes. The revealed
-presentation identifies the actual signer in each credential slot.
+presentation identifies the actual signer in each credential slot. The released
+answer or roster can identify the signer even when hidden mode omits the disclosures.
+A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
+capacity refusal before verification.
 
 The native prover runs on the holder's machine as child processes, offline.
 Set `SPARQ_NARGO` and `SPARQ_BB`, or pass

@@ -2,6 +2,7 @@
 //! The authenticated profile binds its verifier-stored issuer root and slot limits.
 
 use crate::{
+    capacity::MAX_CREDENTIALS,
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Word},
     plan::{Parameter, Plan, ResultForm},
     Error,
@@ -59,7 +60,7 @@ pub struct RevealedInputs {
 }
 impl RevealedInputs {
     pub fn verify(signatures: &[RevealedSignature]) -> Result<Self, Error> {
-        if signatures.len() > 4 {
+        if signatures.len() > MAX_CREDENTIALS as usize {
             return Err(Error::Capacity("revealed credential count".into()));
         }
         let mut messages = Vec::with_capacity(signatures.len());

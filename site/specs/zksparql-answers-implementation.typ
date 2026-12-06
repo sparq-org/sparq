@@ -163,13 +163,12 @@ Verifiers"); a later version of the data model should reuse it.
 
 = Draft: Noir query credential statement method <sec-impl-noir-draft>
 
-#strong[Draft — public policy integration. Not an available proof method.]
+#strong[Draft answers-data-model integration.]
 The proposed identifier is `urn:sparq:vcq:method:noir-query:v1`. The statement amendment is
 @sec-impl-envelope-draft. The envelope is registered in the real core package alongside the suite and compiler
-operators. Its native fixtures use deterministically issued, signed credentials and authenticated
-metadata openings; generated envelope enforcement awaits compiler integration. It does not
-produce an answers-data-model presentation. This method is research grade, not externally
-audited; its description states a proposed contract, not established assurance.
+operators. The local Rust and Node APIs use generated circuits with envelope policy checks.
+The answers-data-model presentation format and method admission remain draft work. This method
+is research grade and externally unaudited.
 
 == Evidence, query scope and trust
 
@@ -185,9 +184,8 @@ functions (NOW, RAND, UUID, STRUUID and argument-free BNODE), RDF triple terms, 
 REPLACE forms outside the admitted bounded expression profile. Property-path closure must fit
 its compiled depth. Numeric and lexical operations must fit the exact admitted value and byte
 capacities. An overflow, unsupported datatype, expression, cardinality or time precision is a
-refusal, never rounding, truncation or substitution. This is the target fragment; this step
-provides no executed query coverage or generated-program integration. Admission must follow the
-actual coverage manifest as subsequent lanes supply it.
+refusal, never rounding, truncation or substitution. The coverage manifest records which
+parts of this target fragment the local implementation has exercised.
 
 The verifier must trust its issuer-to-key authorization data, authenticated and
 freshness-curated status snapshots, clock and durable one-time challenge store; the suite's term
@@ -255,18 +253,16 @@ with evidence for policy B cannot verify under public policy A. Query constants,
 the result remain bound by the shared statement. A plan hash identifies the generated structure
 and encoding version.
 
-This partial stage supplies the policy helper and envelope gadgets. The existing compiler's
-key-only issuer membership and fixed depth must be changed together with its public
-declarations, reconstruction and statement binding by the compiler lane before the extension is
-admitted. This stage does not edit those call sites or claim that generated circuits already run
-the complete envelope. The method registry remains unchanged until admission.
+The local compiler binds the envelope policy in the generated declarations, public-input
+reconstruction and statement. The method registry remains pending answers-data-model admission.
 
 Hidden mode keeps credential messages, issuer selections, holder keys and signatures, status
 indices and paths, selected snapshots, individual bound-presence flags and all intermediate
 tables private. Each selected issuer must still satisfy the authorization-set relation. The
 query can disclose an issuer or a credential field, and a singleton trust set can identify an
-issuer without projecting it. Revealed mode would additionally disclose issuer keys, signatures,
-messages and the number of credentials; its integration belongs to step two.
+issuer without projecting it. Revealed mode in the local Rust and Node APIs also discloses
+issuer keys, signatures, signed message words and the number of credentials. Step two maps
+those disclosures into the draft answers-data-model wire format.
 
 The verification key and plan identify the compiled credential, quad, intermediate-row,
 lexical-byte, numeric and path-depth buckets. These are public upper bounds, chosen from request
@@ -298,8 +294,8 @@ names all the public buckets above. `toolchain` pins the compiler and backend ve
 are no implicit capacity or profile defaults. The accepted request carries the trust and
 snapshot digests and requirement values as defined in the amendment. The draft context defines
 the new request terms and the amendment fixes policy-root ordering, padding and minimal depth.
-Admission still requires the integrated plan and digest encodings. The partial generated
-wiring does not define an admitted method descriptor.
+Admission still requires integrating the draft wire format with the local plan and digest
+encodings and defining an admitted method descriptor.
 
 The draft `proofValue` encoding is a length-prefixed evidence frame: an unsigned big-endian
 length followed by the backend proof bytes, then an unsigned big-endian length followed by the
@@ -340,7 +336,7 @@ reserved graph. The envelope set-merge helper collapses duplicate default triple
 preserving all named graphs.
 Graph construction uses the operator table order, a sorting network and direct indexed output
 writes. Its sorting depth is fixed by the compiled quad bucket and adds no public input.
-Compiler query integration remains separate.
+The local query compiler uses the shared envelope checks described above.
 
 The envelope consumes lane A's `OpenedCredential` directly. Its hidden suite opener verifies
 all signed quads, salted root, message and proof metadata; no separate credential metadata

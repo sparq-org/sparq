@@ -80,8 +80,8 @@ The hidden circuit computes the signed digest and checks the issuer signature pr
 Revealed mode discloses each credential's issuer Schnorr signature, signed digest word and
 signer public key in slot order, linking presentations that reuse the credential. The verifier
 checks each signature natively. The circuit binds the digest and key encoding to the opening
-and checks membership against the verifier's issuer root. Credential openings, presentation salts
-and query traces are private in both modes. Hidden mode also keeps per-slot signer keys private.
+and checks membership against the verifier's issuer root. Openings, salts and traces stay in the
+witness. Hidden presentations omit per-slot keys and signatures. The answer or roster can identify the signer.
 The dataset commitment binds ordered authenticated suite messages under a method
 domain and presentation salt, separately from the detached evaluator's profile.
 
