@@ -30,11 +30,11 @@ pub mod v3;
 #[cfg(feature = "vcq")]
 pub mod vcq;
 
-/// Issuer-authenticated RDF (V5) proving and verification over a separate guest.
+/// Issuer-authenticated RDF (V6) proving and verification over a separate guest.
 #[cfg(feature = "authenticated-rdf")]
 pub mod authenticated_rdf;
 
-/// Optional `sparq-query-protocol` adapter over the V5 authenticated-RDF relation.
+/// Optional `sparq-query-protocol` adapter over the V6 authenticated-RDF relation.
 #[cfg(feature = "vcq-authenticated")]
 pub mod vcq_authenticated;
 
@@ -92,7 +92,7 @@ pub fn embedded_pin() -> ArtifactPin {
     }
 }
 
-/// The separately built V5 authenticated-RDF guest artifact, for export.
+/// The separately built V6 authenticated-RDF guest artifact, for export.
 ///
 /// This image is distinct from [`embedded_artifact`] and rejects V1–V3 input.
 /// Release operators must approve [`embedded_authrdf_pin`] before deployment.
@@ -101,7 +101,7 @@ pub fn embedded_authrdf_artifact() -> &'static [u8] {
     sparq_proved_evaluator_methods::SPARQ_AUTHRDF_GUEST_ELF
 }
 
-/// Exports a pin for the locally compiled V5 guest; operators must approve it.
+/// Exports a pin for the locally compiled V6 guest; operators must approve it.
 #[cfg(feature = "authenticated-rdf")]
 pub fn embedded_authrdf_pin() -> ArtifactPin {
     ArtifactPin {

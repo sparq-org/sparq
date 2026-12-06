@@ -1,5 +1,5 @@
 // SDK guest compilation with explicit source-path remapping.
-// zkp-14.5: the optional V5 guest reuses this child build. The exact
+// zkp-14.5: the optional V6 guest reuses this child build. The exact
 // guest keeps its flags, target subdirectory, manifest, lock and constants in
 // `methods.rs`, so the feature is intended not to change its bytes or image ID
 // (pending a byte comparison against the previous build; not yet measured).
@@ -28,7 +28,7 @@ const EXACT: Guest = Guest {
     features: "",
 };
 
-/// The separately pinned V5 guest; built only with the `authenticated-rdf` feature.
+/// The separately pinned V6 guest; built only with the `authenticated-rdf` feature.
 const AUTHRDF: Guest = Guest {
     dir: "guest-authrdf",
     package: "sparq-authrdf-guest",
@@ -37,7 +37,7 @@ const AUTHRDF: Guest = Guest {
     features: "",
 };
 
-/// The V5 guest with per-phase cycle reporting, for measurement only; built only
+/// The V6 guest with per-phase cycle reporting, for measurement only; built only
 /// with the `phase-cycles` feature. It is never an accepted production image.
 const AUTHRDF_PHASES: Guest = Guest {
     dir: "guest-authrdf",
@@ -77,9 +77,9 @@ const SOURCES: [&str; 12] = [
     "zk/sparql-evaluator/methods/guest",
 ];
 
-/// Additional source input of the V5 guest image: its own workspace and lock.
+/// Additional source input of the V6 guest image: its own workspace and lock.
 ///
-/// Every other V5 path dependency and patch is already in [`SOURCES`].
+/// Every other V6 path dependency and patch is already in [`SOURCES`].
 const AUTHRDF_SOURCES: [&str; 1] = ["zk/sparql-evaluator/methods/guest-authrdf"];
 
 /// Paths shared by every guest build.

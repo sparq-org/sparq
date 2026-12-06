@@ -1,8 +1,8 @@
-// Issuer-authenticated RDF relation V5; zkp-14.5 runs it in a separate guest.
+// Issuer-authenticated RDF relation V6 runs in a separate guest.
 //! Issuer-authenticated bounded RDF queries over W3C `eddsa-rdfc-2022` credentials
 //! and `eddsa-sha256-merkle-2026` credentials.
 //!
-//! This is relation version 5. Source for a separately pinned optional guest
+//! This is relation version 6. Source for a separately pinned optional guest
 //! (methods feature `authenticated-rdf`) runs this relation unchanged behind a
 //! low-level host API (host feature `authenticated-rdf`). The relation covers a
 //! bounded Data Integrity profile and remains experimental and externally unaudited.
@@ -68,7 +68,8 @@
 //! [`check_revealed_signatures`]. Revealed mode publishes each credential's
 //! document and configuration hashes and its verification method, so
 //! presentations become linkable and low-entropy documents can be guessed.
-//! Hidden-mode policy digests and commitments are unchanged by the mode field.
+//! The request digest and journal bind V6's named-graph mapping. The source
+//! commitment remains compatible with V5 for the same sources and policy.
 //!
 //! # Commitment
 //!
@@ -103,7 +104,7 @@ use sparq_core::{Graph, dict::Dict};
 use std::fmt::{self, Write};
 
 /// Wire version, distinct from V1–V3 and from historical V4 work.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// Maximum signed credentials per witness; at least one is required.
 pub const MAX_CREDENTIALS: usize = 4;
 /// Maximum verifier-authorized keys in one request.
@@ -122,14 +123,14 @@ pub const MAX_DOCUMENT_QUADS: usize = 128;
 pub const MAX_PROOF_CONFIG_QUADS: usize = 8;
 /// Maximum document statements across the witness; equals the V3 default ceiling.
 pub const MAX_TOTAL_QUADS: usize = 256;
-/// Raw byte ceiling of the V5 guest's serialized witness, checked before decoding.
+/// Raw byte ceiling of the guest's serialized witness, checked before decoding.
 ///
 /// The pinned SDK encoding packs each string into words behind a length word and
 /// spends one word per `u8` element of a key, signature, anchor, nonce or salt.
 /// The terms cover the V3 query, all credential source bytes, a full table (two
 /// IRIs and a 32-word key per entry) and four 96-word signature-and-salt values. The fixed margin
 /// covers lengths, enum tags, V3 policy scalars, anchor, nonce, salt and padding.
-/// No valid V5 witness reaches this bound. The V5 guest image embeds it, so
+/// No valid witness reaches this bound. The guest image embeds it, so
 /// changing it changes that image ID; the exact guest never compiles it.
 pub const MAX_WITNESS_BYTES: usize = crate::MAX_QUERY_BYTES
     + MAX_TOTAL_BYTES
@@ -379,8 +380,8 @@ impl Cryptosuite {
 
 impl Mapping {
     fn profile(self) -> &'static str {
-        // Keep the source commitment tag. The accepted guest image pins how
-        // the relation derives named graph views from those sources.
+        // The source commitment retains its V5 format. The V6 request domain
+        // binds the named graph views derived from those sources.
         match self {
             Self::ScopedCanonicalUnion => "hashed-canonical-default-graph-union:per-credential-blank-scope",
         }
@@ -486,7 +487,7 @@ pub fn validate_request(request: &Request) -> Result<(), Rejected> {
     checked_table(&request.policy.authorization).map(drop)
 }
 
-/// Classifies the parsed query form under V5's static algebra rules.
+/// Classifies the parsed query form under V6's static algebra rules.
 ///
 /// # Errors
 /// Returns a shape error for an oversized, malformed or unsupported query.
@@ -500,7 +501,7 @@ pub fn query_shape(query: &str) -> Result<v3::QueryShape, v3::ShapeError> {
     )
 }
 
-/// Hashes every request and policy field under a framed version-5 domain.
+/// Hashes every request and policy field under a framed version-6 domain.
 ///
 /// The inner V3 contract and dialect are fixed by this version and domain.
 ///
@@ -510,7 +511,7 @@ pub fn request_digest(request: &Request) -> Result<[u8; 32], Rejected> {
     validate_request(request)?;
     let table = checked_table(&request.policy.authorization)?;
     let mut hash = Sha256::new();
-    hash.update(b"sparq:proved-evaluator:authenticated-rdf:request:v5\0");
+    hash.update(b"sparq:proved-evaluator:authenticated-rdf:request:v6\0");
     hash.update(request.version.to_le_bytes());
     hash.update(policy_digest(&request.policy, &table)?);
     frame(&mut hash, request.query.as_bytes());
@@ -1147,7 +1148,80 @@ fn date_time_stamp(lexical: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Created, classify_created};
+    use super::{
+        AuthorizedKey, Created, DatasetAuthority, NamedNode, Policy, Request, Term,
+        VERIFIED_ISSUER, VERIFIED_ISSUERS, VERSION, Verified, assemble_dataset, classify_created,
+        parse, request_digest,
+    };
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn credential_graph_terms_are_scoped_to_the_request_nonce() {
+        let request = Request {
+            version: VERSION,
+            query: "ASK {}".into(),
+            authority: DatasetAuthority::HolderDeclared,
+            policy: Policy::new(vec![AuthorizedKey {
+                issuer: "urn:issuer:a".into(),
+                verification_method: "urn:key:a".into(),
+                public_key: SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes(),
+            }]),
+            nonce: [1; 32],
+        };
+        let names = |request: &Request| {
+            let credentials = ["a", "b"]
+                .into_iter()
+                .map(|label| Verified {
+                    document_hash: [0; 32],
+                    identity: [0; 32],
+                    config_hash: [0; 32],
+                    quads: parse(&format!("<urn:credential:{label}> <urn:p> <urn:o> ."), 1)
+                        .unwrap(),
+                    issuer: NamedNode::new(format!("urn:issuer:{label}")).unwrap(),
+                    method: format!("urn:key:{label}"),
+                    message: Vec::new(),
+                })
+                .collect();
+            let (graph, _) = assemble_dataset(
+                credentials,
+                request,
+                request_digest(request).unwrap(),
+                [3; 32],
+            )
+            .unwrap();
+            let iri = |value: &str| Term::from(NamedNode::new(value).unwrap());
+            let issuers = graph.named_graph(&iri(VERIFIED_ISSUERS)).unwrap();
+            assert_eq!(issuers.len(), 2);
+            ["a", "b"].map(|label| {
+                let subject = iri(&format!("urn:credential:{label}"));
+                let (name, _) = graph
+                    .named()
+                    .iter()
+                    .find(|(_, claims)| claims.id_of(&subject).is_some())
+                    .unwrap();
+                assert!(matches!(name, Term::BlankNode(_)));
+                let assertion = [
+                    name.clone(),
+                    iri(VERIFIED_ISSUER),
+                    iri(&format!("urn:issuer:{label}")),
+                ];
+                assert!(
+                    issuers
+                        .store()
+                        .contains(assertion.map(|term| issuers.id_of(&term).unwrap()))
+                );
+                name.clone()
+            })
+        };
+        let first = names(&request);
+        let second = names(&Request {
+            nonce: [2; 32],
+            ..request
+        });
+        assert_ne!(first[0], first[1]);
+        assert_ne!(second[0], second[1]);
+        assert!(first.iter().all(|name| !second.contains(name)));
+    }
 
     #[test]
     fn created_profile_separates_supported_unsupported_and_malformed() {

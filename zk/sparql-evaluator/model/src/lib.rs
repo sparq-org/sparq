@@ -263,7 +263,7 @@ pub fn bind_journal(journal: &Journal, expected: &Request) -> Result<(), Rejecte
 // Host-only replay preparation; excluded from the guest image build.
 #[cfg(all(feature = "graph-results", not(target_os = "zkvm")))]
 pub mod replay;
-// V5 model; its separate guest source is unbuilt, with no receipt yet.
+// V6 model; its separate guest source is unbuilt, with no receipt yet.
 #[cfg(feature = "authenticated-rdf")]
 pub mod authenticated_rdf;
 #[cfg(feature = "authenticated-rdf")]

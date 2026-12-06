@@ -1,7 +1,7 @@
-<!-- zkp-14.6: usage reference for the optional vcq adapter over the V5 authenticated-RDF relation. -->
-# vcq adapter for issuer-authenticated RDF (V5)
+<!-- zkp-14.6: usage reference for the optional vcq adapter over the V6 authenticated-RDF relation. -->
+# vcq adapter for issuer-authenticated RDF (V6)
 
-**One genuine case; five tuples and the row-bound case not run.** At frozen adapter source
+**Historical V5 evidence.** At frozen adapter source
 `7fe88955`, one independently audited genuine job proved one public synthetic case,
 `select-bag-verifier-agreed`, with the approved V5 guest `c35f5e4b`, and the protocol accepted it;
 see [recorded genuine validation](#recorded-genuine-validation). A separate independently verified
@@ -13,12 +13,9 @@ treat it as a validated, available method. <!-- privacy-claims-allow: one genuin
 
 `sparq_proved_evaluator::vcq_authenticated` (detached crate `zk/sparql-evaluator/host`, cargo
 feature `vcq-authenticated`, **off by default**) implements the `sparq-query-protocol`
-`QueryMethod` trait over the V5 relation. See the [native model reference](authenticated-rdf-model.md)
-and the [V5 guest reference](authenticated-rdf-guest.md) for the relation and guest. The feature is
-exactly `["vcq", "authenticated-rdf"]`; it adds no dependency or lock change. The V3 adapter
-([vcq exact adapter](vcq-exact-adapter.md)), the low-level V5 host API, the model and both guests
-are unchanged. The only other changes are crate-private: shared V3 adapter helpers and the V5
-`verify_checked` hook are now `pub(crate)`, with no behavior change.
+`QueryMethod` trait over the V6 relation. The feature combines `vcq` and
+`authenticated-rdf`. See the [native model reference](authenticated-rdf-model.md)
+and the [guest reference](authenticated-rdf-guest.md) for the versioned relation.
 
 ```sh
 # Native adapter gates, unit tests and the V3 adapter regression; no proof.
@@ -60,15 +57,15 @@ Six source capabilities are not six proven profiles. The adapter never reads the
 
 | Item | Purpose |
 |---|---|
-| `Risc0AuthenticatedRdfV5::new(&ArtifactPin, AcceptedGuest, Policy)` | Method from an approved V5 pin, the guest accepted under it, and the verifier's policy; rejects a guest that does not match the pin, an invalid policy and an all-zero pin |
+| `Risc0AuthenticatedRdfV6::new(&ArtifactPin, AcceptedGuest, Policy)` | Method from an approved V6 pin, the guest accepted under it, and the verifier's policy; rejects a guest that does not match the pin, an invalid policy and an all-zero pin |
 | `.policy()` | The immutable verifier policy, table sorted by verification method |
 | `.with_r0vm(PathBuf)`, `.with_verifier(Identifier, fn() -> u64)` | Local `r0vm` for `prove`; verifier audience and clock for the trait `verify` |
 | `verify_at(request, audience, now_unix, admission, presentation, store)` | Verification with an explicitly supplied audience and Unix time |
 | `descriptor(&ArtifactPin, &Policy)` | The exact `MethodDescriptor` a verifier lists in its request |
 | `policy_digest`, `parameter_digest`, `derive_nonce`, `statement_digest` | Documented digests below |
-| `expected_v5_request(request, descriptor, &Policy, phase)` | The V5 request both sides derive; refuses a policy that does not produce the descriptor |
+| `expected_v6_request(request, descriptor, &Policy, phase)` | The V6 request both sides derive; refuses a policy that does not produce the descriptor |
 | `vcq::VcqPresentation` | Reused unchanged: descriptor digest plus serialized receipt bytes |
-| `AuthenticatedOutput` | Claim output: `ReleasedResult`, journaled V5 `Provenance`, authenticated commitment, V5 request digest |
+| `AuthenticatedOutput` | Claim output: `ReleasedResult`, journaled V6 `Provenance`, authenticated commitment, V6 request digest |
 
 `QueryMethod` associated types: `Request = StoredRequest`,
 `PrivateInputs = authenticated_rdf::PrivateCredentials`, `Witness = AuthenticatedWitness`,
@@ -79,7 +76,7 @@ its `Debug` output is redacted.
 
 ## What the relation authenticates
 
-Per credential, inside the pinned V5 guest and within fixed bounds, the relation does this:
+Per credential, inside the pinned V6 guest and within fixed bounds, the relation does this:
 
 - It parses the document and proof configuration as N-Quads (default graph only) and
   canonicalizes each with bounded RDFC-1.0/SHA-256.
@@ -105,8 +102,8 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
 
 ## Descriptor and capabilities
 
-- Descriptor: `urn:sparq:vcq:method:risc0-authenticated-rdf` version 5, parameter set
-  `urn:sparq:vcq:params:risc0-authenticated-rdf:v5-verifier-policy` with `parameter_digest(policy)`,
+- Descriptor: `urn:sparq:vcq:method:risc0-authenticated-rdf` version 6, parameter set
+  `urn:sparq:vcq:params:risc0-authenticated-rdf:v6-verifier-policy` with `parameter_digest(policy)`,
   `ZkvmGuest { artifact_digest: pin.sha256, image_id }` (each image-id word little-endian), backend
   `urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct`. The backend string equals the V3 adapter's,
   because both guests use the same SDK and receipt kind. Method, version, parameter set, parameter
@@ -115,18 +112,18 @@ field: an entry's `issuer` is the only issuer-to-key authorization.
   `VerifierAgreedAnchor` and `HolderDeclared`. All are `ExactBounded`, with profile
   `urn:sparq:vcq:dialect:sparq-sparql11-graph-results:v3` / `urn:sparq:vcq:fragment:v3-static-admission`
   (the V3 language, unchanged). Assembly is `UnionDefaultGraph` and source evidence is
-  `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf`.
+  `IssuerAuthenticated`, with suite `urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v6-bounded-canonical-rdf`.
   Status is `NotRequested` and the holder `BearerAccepted`. Mapping is
-  `urn:sparq:vcq:map:v5-scoped-canonical-union` and linking is
+  `urn:sparq:vcq:map:v6-scoped-canonical-union` and linking is
   `urn:sparq:vcq:link:authenticated-dataset-evaluation`.
 - Enforcers: authenticity, mapping, linking and query are all declared as the relation
-  `urn:sparq:vcq:relation:risc0-authenticated-rdf-v5-guest`. The anchor is the public host check
+  `urn:sparq:vcq:relation:risc0-authenticated-rdf-v6-guest`. The anchor is the public host check
   `urn:sparq:vcq:host:authenticated-anchor-equality`, owed only under anchor authority; the guest
   also rejects an unequal agreed commitment. Status and holder binding are `Absent`, so a claim
   reports them `NotEstablished`.
 - Challenge: owner `Method`, `ConsumeOnSuccess`. Ceilings: 4,096 released rows, 16 MiB
-  presentation bytes. Disclosure: `urn:sparq:vcq:disclosure:risc0-authenticated-rdf-v5-journal`
-  (V5 request digest, authenticated commitment, provenance, result).
+  presentation bytes. Disclosure: `urn:sparq:vcq:disclosure:risc0-authenticated-rdf-v6-journal`
+  (V6 request digest, authenticated commitment, provenance, result).
 
 These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsupported`,
 `DescriptorUnavailable` or `capacity`), before any proof or challenge use:
@@ -139,15 +136,15 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - another dialect;
 - a V3 or other-policy descriptor.
 
-Preparation and verification classify queries with the V5 query profile,
+Preparation and verification classify queries with the V6 query profile,
 including `GRAPH` inside a supported `EXISTS` body. The typed query-shape check
 rejects form mismatches, ordered SELECT, DESCRIBE, explicit base IRIs, dataset
 clauses, SERVICE, parse failures, other unadmitted queries and oversized queries.
 
 ## Policy binding
 
-- `policy_digest`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:policy:v5\0` ‖ the V5 model's
-  own `authenticated_rdf::request_digest` of a fixed sentinel request. The sentinel has version 5,
+- `policy_digest`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:policy:v6\0` ‖ the V6 model's
+  own `authenticated_rdf::request_digest` of a fixed sentinel request. The sentinel has version 6,
   query `ASK {}`, `HolderDeclared` authority, nonce `sparq/vcq/authrdf/policy-binding` (32 ASCII
   bytes) and the policy. The sentinel is never evaluated.
 - Why not a second encoder: the model's policy encoder is private, and the model is out of scope.
@@ -168,7 +165,7 @@ clauses, SERVICE, parse failures, other unadmitted queries and oversized queries
   - a repeated verification method;
   - V3 evaluation capacities outside the program ceilings.
 - `parameter_digest`: SHA-256 over these fields, in order:
-  1. `sparq:vcq:risc0-authenticated-rdf:parameters:v5\0` and big-endian `u32` 5;
+  1. `sparq:vcq:risc0-authenticated-rdf:parameters:v6\0` and big-endian `u32` 6;
   2. `policy_digest`;
   3. the suite, mapping, linking and relation identifiers, each a big-endian `u64` length and
      its bytes;
@@ -178,22 +175,22 @@ clauses, SERVICE, parse failures, other unadmitted queries and oversized queries
      `MAX_TOTAL_QUADS` 256 and `MAX_WITNESS_BYTES` 64,512;
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
 
-`Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,
+`Risc0AuthenticatedRdfV6::new` stores the policy with its table sorted by verification method,
 and the policy cannot be changed afterwards. Build one adapter per verifier policy. A different
 policy is a different descriptor, and admission refuses a request that names it.
 
 ## Request binding and verification order
 
-- `derive_nonce`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:v5-nonce:local-struct-v1\0` ‖
+- `derive_nonce`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:v6-nonce:local-struct-v1\0` ‖
   SHA-256(stored-request bytes) ‖ SHA-256(descriptor bytes), under `local-struct-v1`. It differs
   from the V3 adapter's nonce for the same stored request.
-- `expected_v5_request` carries the exact query, the authority and anchor, the verifier's own
-  policy and that nonce. The anchor is an authenticated V5 commitment from
+- `expected_v6_request` carries the exact query, the authority and anchor, the verifier's own
+  policy and that nonce. The anchor is an authenticated V6 commitment from
   `authenticated_rdf::dataset_commitment`, not a V3 anchor. The guest journals the model request
   digest. That binds the original challenge, audience, window, accepted suites, row and byte
   bounds, method list, descriptor (and through it the policy), authority, anchor and query. The
   verifier never infers a policy from a presentation.
-- `statement_digest`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:statement:v5\0` ‖
+- `statement_digest`: SHA-256 over `sparq:vcq:risc0-authenticated-rdf:statement:v6\0` ‖
   stored-request digest ‖ descriptor digest ‖ SHA-256(exact verified journal bytes).
 
 `prepare` and `verify` both recompute admission and run the typed shape check. `prepare` then
@@ -209,8 +206,8 @@ authorization. `prepare` then requires the credentials to open an agreed anchor 
 2. the descriptor digest;
 3. the presentation-byte bound, before decoding;
 4. receipt decoding;
-5. the V5 request rebuilt from the stored request and the adapter's own policy;
-6. the Succinct receipt, with dev mode off, against the accepted V5 image;
+5. the V6 request rebuilt from the stored request and the adapter's own policy;
+6. the Succinct receipt, with dev mode off, against the accepted V6 image;
 7. journal decoding and `bind_journal`;
 8. anchor or provenance: `VerifierAgreedAuthenticated` plus an equal commitment, or
    `HolderSelectedAuthenticated`;
@@ -225,7 +222,7 @@ shared store. Replay and store failure are typed. Nothing before that point call
 A claim has scope `{authority, anchor (agreed only), IssuerAuthenticated, RelativeToScope}` and
 tuple suite `Some(...)`. Authenticity, mapping, linking and query are `Established(Relation)`.
 The anchor is `Established(HostPublic)` only under agreed authority. Status and holder binding
-are `NotEstablished`. `AuthenticatedOutput.provenance` is the journaled V5 value.
+are `NotEstablished`. `AuthenticatedOutput.provenance` is the journaled V6 value.
 
 Relative completeness means only this: complete over the agreed commitment, or over the holder's
 chosen authenticated credentials. It never means wallet or world completeness. Salt reuse makes
@@ -246,7 +243,7 @@ not run there. It ran separately for one declared case; see
   - the descriptor and six tuples, and separation from V3;
   - the hand-computed `policy_digest` and `parameter_digest` composition;
   - that each of 17 policy mutations changes the policy, parameter and descriptor digests, the
-    nonce and the V5 request digest, while table order does not;
+    nonce and the V6 request digest, while table order does not;
   - canonical stored policy order;
   - nine invalid policies;
   - nonce, statement and expected-request composition;
@@ -255,7 +252,7 @@ not run there. It ran separately for one declared case; see
   - admission mismatch;
   - native authentication and anchor opening, with redacted `Debug`;
   - verify gates before decoding;
-  - fake receipts claiming the V5 or exact image, and a V3-descriptor presentation;
+  - fake receipts claiming the V6 or exact image, and a V3-descriptor presentation;
   - a guest/pin mismatch;
   - native oracle results.
 
@@ -272,7 +269,7 @@ SPARQ_VCQ_AUTHRDF_PROOF_JOB=/abs/job.json RISC0_SERVER_PATH=/abs/r0vm \
 ```
 
 Job schema `sparq.vcq-authrdf-genuine-proof.test-job.v1` (unknown and missing fields reject):
-`schema`, V5 `guest` and `pin`, and exact `exact_guest` and `exact_pin` (cross-image control
+`schema`, V6 `guest` and `pin`, and exact `exact_guest` and `exact_pin` (cross-image control
 only; the pins must differ). `cases` lists 1–7 distinct known IDs, in run order, with no
 default. `challenge_seed32` is 64 hex characters, nonzero and public. Each original challenge
 is SHA-256 over `sparq:vcq-authrdf-genuine-test:original-challenge:v1\0` ‖ seed ‖ u64-be label
@@ -293,9 +290,9 @@ Expectations are hand-defined from the published document and compared with the 
 Each accepted case must do the following:
 
 - consume the original challenge exactly once;
-- match its expected result, provenance, commitment, V5 request digest, descriptor, statement
+- match its expected result, provenance, commitment, V6 request digest, descriptor, statement
   digest, scope, suite and obligations;
-- pass SDK-checked V5 verification with test nonces, as `Succinct` with `Halted(0)`;
+- pass SDK-checked V6 verification with test nonces, as `Succinct` with `Halted(0)`;
 - equal the native journal.
 
 Controls reuse the receipt and create no proof. Each must fail with its exact code and zero
@@ -316,7 +313,7 @@ store calls:
 Then a replay on the used store must be `ChallengeReplayed` after two calls, a broken store
 `infrastructure` after one call, and two concurrent verifications must give one accept and one
 replay. The row-bound case must reject as `capacity` `vcq-released-rows` (requested 2, ceiling 1)
-with zero store calls, and its receipt must still verify through the low-level V5 API with test
+with zero store calls, and its receipt must still verify through the low-level V6 API with test
 nonces.
 
 A subset job proves and reports only its declared cases. `summary.json` is written last. It
@@ -326,7 +323,7 @@ Evidence reuses `support/authenticated_rdf_evidence.rs`. Before any verification
 `metadata.json`, and per case `request.json`, `started.json` and `presentation.json`, plus
 `vcq-presentation.json`, the `local-struct-v1` stored-request and descriptor bytes and
 `expected-result.json`. It adds `record.json` after the receipt is re-verified against the
-approved V5 pin. Keep evidence outside the repository.
+approved V6 pin. Keep evidence outside the repository.
 
 ## Recorded native validation
 

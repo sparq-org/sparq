@@ -68,7 +68,7 @@ pub(super) fn issue(
     let start = Instant::now();
     let key = super::key();
     let mut timings = Timings::default();
-    let credential = black_box(issue_staged(
+    let (credential, _) = black_box(issue_staged(
         document,
         config,
         suite,
@@ -89,7 +89,7 @@ fn issue_staged(
     key: &impl Signer<ed25519_dalek::Signature>,
     stages: &mut impl Stages,
     tree: &impl TreeWork,
-) -> SignedCredential {
+) -> (SignedCredential, Vec<u8>) {
     let (canonical_document, canonical_config) = stages.run(Stage::Canonicalize, || {
         (
             sparq_canon::canonicalize_nquads(document).unwrap(),
@@ -140,7 +140,7 @@ fn issue_staged(
     // Only the primitive signs within this interval. Key setup, hashing,
     // message preparation, signature byte conversion and salt framing are outside.
     let signature = stages.run(Stage::Signature, || key.sign(&message));
-    stages.run(Stage::Encode, || {
+    let credential = stages.run(Stage::Encode, || {
         let mut signature = signature.to_bytes().to_vec();
         if suite == Cryptosuite::EddsaSha256Merkle2026 {
             signature.extend_from_slice(&salt);
@@ -150,7 +150,8 @@ fn issue_staged(
             proof_config: issued_config,
             signature,
         }
-    })
+    });
+    (credential, message)
 }
 
 #[cfg(test)]
@@ -225,7 +226,8 @@ mod tests {
                 leaves: Default::default(),
                 roots: Default::default(),
             };
-            let issued = issue_staged(&doc, &config, suite, salt, &observed, &mut trace, &tree);
+            let (issued, _) =
+                issue_staged(&doc, &config, suite, salt, &observed, &mut trace, &tree);
             assert_eq!(
                 tree.roots.get(),
                 usize::from(suite == Cryptosuite::EddsaSha256Merkle2026)
@@ -304,6 +306,6 @@ pub(super) fn issue_with_key(
     suite: Cryptosuite,
     salt: [u8; 32],
     key: &ed25519_dalek::SigningKey,
-) -> SignedCredential {
+) -> (SignedCredential, Vec<u8>) {
     issue_staged(document, config, suite, salt, key, &mut Timings::default(), &())
 }

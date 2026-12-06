@@ -1,13 +1,13 @@
-// zkp-14.5: low-level V5 host API over the separately pinned guest.
+// zkp-14.5: low-level V6 host API over the separately pinned guest.
 // Rust guideline compliant 2026-02-21
-//! Issuer-authenticated RDF (V5) receipts bound to independent verifier requests.
+//! Issuer-authenticated RDF (V6) receipts bound to independent verifier requests.
 //!
 //! Compiled only with the off-by-default `authenticated-rdf` feature. The relation
 //! is [`sparq_proved_evaluator_model::authenticated_rdf`], unchanged. It runs in
 //! its own guest image (see [`crate::embedded_authrdf_pin`]), separate from the
 //! exact V1–V3 guest. Neither guest accepts the other's input; direct execution
 //! at source `42d13fed` observed both rejections. Both functions
-//! take an [`AcceptedGuest`] loaded from an independently approved V5 artifact
+//! take an [`AcceptedGuest`] loaded from an independently approved V6 artifact
 //! pin. There is no embedded-default shortcut.
 //!
 //! The guest itself parses, canonicalizes and authenticates every credential.
@@ -23,7 +23,7 @@
 //! it.
 //!
 //! Proving shares the exact APIs' prover-local session ceiling. The valid
-//! synthetic V5 witnesses of the direct execution tests fit it; that does not
+//! synthetic V6 witnesses of the direct execution tests fit it; that does not
 //! show every valid witness fits, and exceeding it yields no presentation.
 //!
 //! The one low-level genuine-receipt job, at `42d13fed`, timed out without a
@@ -43,11 +43,11 @@
 use crate::v3::CheckedFailure;
 use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_serialized, verify_receipt};
 use serde::{Deserialize, Serialize};
-use spargebra::Query;
 use sparq_proved_evaluator_model::authenticated_rdf::{
-    Journal, Request, SignatureMode, Witness, bind_journal, check_revealed_signatures,
-    dataset_commitment, validate_request,
+    self as auth, Journal, Request, SignatureMode, Witness, bind_journal,
+    check_revealed_signatures, dataset_commitment, validate_request,
 };
+use sparq_proved_evaluator_model::v3::ShapeError;
 use std::{
     convert::Infallible,
     hint::black_box,
@@ -55,9 +55,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Proves V5 authentication and evaluation with an independently accepted guest.
+/// Proves V6 authentication and evaluation with an independently accepted guest.
 ///
-/// `guest` must be the approved V5 image; the exact V1–V3 image rejects V5
+/// `guest` must be the approved V6 image; the exact V1–V3 image rejects V6
 /// input. The returned receipt has already been verified and bound to
 /// `witness.request`, without consuming any nonce.
 ///
@@ -71,31 +71,30 @@ pub fn prove_with_artifact(
     guest: &AcceptedGuest,
 ) -> Result<Presentation, Error> {
     check_query_profile(&witness.request)?;
-    validate_request(&witness.request).map_err(|_| Error("invalid V5 proof request"))?;
+    validate_request(&witness.request).map_err(|_| Error("invalid V6 proof request"))?;
     dataset_commitment(&witness.dataset, &witness.request.policy)
-        .map_err(|_| Error("V5 private credentials rejected"))?;
+        .map_err(|_| Error("V6 private credentials rejected"))?;
     let presentation = prove_serialized(witness, r0vm, &guest.artifact)?;
     checked_journal(&presentation, &witness.request, guest.image_id)?;
     Ok(presentation)
 }
 
-/// Checks the authenticated evaluator's allowed query forms and dataset clauses.
+/// Checks the request revision and the authenticated evaluator's static query profile.
 ///
 /// # Errors
-/// Rejects an unparsable query, `DESCRIBE`, and any dataset clause.
+/// Rejects other revisions and queries outside the static V6 profile.
 pub fn check_query_profile(request: &Request) -> Result<(), Error> {
-    let query = spargebra::SparqlParser::new()
-        .parse_query(&request.query)
-        .map_err(|_| Error("V5 query parse rejected"))?;
-    if matches!(query, Query::Describe { .. }) {
-        return Err(Error("DESCRIBE is outside the V5 query profile"));
+    if request.version != auth::VERSION {
+        return Err(Error("unsupported authenticated RDF version"));
     }
-    if query.dataset().is_some() {
-        return Err(Error(
-            "FROM and FROM NAMED are outside the V5 query profile",
-        ));
-    }
-    Ok(())
+    auth::query_shape(&request.query)
+        .map(drop)
+        .map_err(|error| match error {
+            ShapeError::QueryBytes { .. } => Error("authenticated RDF query byte capacity"),
+            ShapeError::Parse => Error("authenticated RDF query parse rejected"),
+            ShapeError::Version => Error("query VERSION contradicts REC 2013 profile"),
+            ShapeError::NotAdmitted(rejected) => Error(rejected.0),
+        })
 }
 
 fn checked_journal(
@@ -113,7 +112,7 @@ fn checked_journal(
 // signature stages to preserve error precedence and nonce-store behavior.
 fn validate_expected(expected: &Request) -> Result<(), Error> {
     check_query_profile(expected)?;
-    validate_request(expected).map_err(|_| Error("invalid V5 expected request"))
+    validate_request(expected).map_err(|_| Error("invalid V6 expected request"))
 }
 
 fn receipt_journal(presentation: &Presentation, image_id: [u32; 8]) -> Result<Journal, Error> {
@@ -122,11 +121,11 @@ fn receipt_journal(presentation: &Presentation, image_id: [u32; 8]) -> Result<Jo
         .receipt
         .journal
         .decode()
-        .map_err(|_| Error("V5 journal decoding rejected"))
+        .map_err(|_| Error("V6 journal decoding rejected"))
 }
 
 fn bind_expected(journal: &Journal, expected: &Request) -> Result<(), Error> {
-    bind_journal(journal, expected).map_err(|_| Error("independent V5 request binding rejected"))
+    bind_journal(journal, expected).map_err(|_| Error("independent V6 request binding rejected"))
 }
 
 fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Error> {
@@ -136,7 +135,7 @@ fn consume_nonce(expected: &Request, nonces: &mut impl Nonces) -> Result<(), Err
     Ok(())
 }
 
-/// JSON transport envelope for the low-level V5 API, including detached signatures.
+/// JSON transport envelope for the low-level V6 API, including detached signatures.
 ///
 /// `signatures` is `None` (JSON null) for the hidden entry point and `Some`
 /// (journal order) for the revealed entry point. The verifier's independent
@@ -151,7 +150,7 @@ pub struct AnswerPresentation {
     pub signatures: Option<Vec<Vec<u8>>>,
 }
 
-/// Disjoint work intervals from one successful low-level V5 verification.
+/// Disjoint work intervals from one successful low-level V6 verification.
 ///
 /// Request time sums the mode guard, query/profile validation, request validation,
 /// journal binding and nonce consumption, in their original order. Receipt time
@@ -257,7 +256,7 @@ fn verify_answer(
     }
 }
 
-/// Verifies a V5 receipt, the independent request and a single-use nonce.
+/// Verifies a V6 receipt, the independent request and a single-use nonce.
 ///
 /// Obtain `expected`, including its authorization table and any agreed
 /// commitment, from verifier-owned configuration, never from the presentation.
@@ -296,7 +295,7 @@ fn verify_hidden(
     stages.run(Stage::Request, || {
         if expected.policy.signature_mode == SignatureMode::Revealed {
             return Err(Error(
-                "revealed-mode V5 requests use verify_revealed_with_artifact",
+                "revealed-mode V6 requests use verify_revealed_with_artifact",
             ));
         }
         Ok(())
@@ -317,7 +316,7 @@ fn verify_hidden(
     }
 }
 
-/// Verifies a revealed-mode V5 receipt and the presented issuer signatures.
+/// Verifies a revealed-mode V6 receipt and the presented issuer signatures.
 ///
 /// As [`verify_with_artifact`], and before the nonce is consumed, checks each
 /// presented `proofValue` (journal order, 64 bytes each) with strict Ed25519
@@ -355,7 +354,7 @@ fn verify_revealed(
 ) -> Result<Journal, Error> {
     stages.run(Stage::Request, || {
         if expected.policy.signature_mode != SignatureMode::Revealed {
-            return Err(Error("hidden-mode V5 requests use verify_with_artifact"));
+            return Err(Error("hidden-mode V6 requests use verify_with_artifact"));
         }
         Ok(())
     })?;

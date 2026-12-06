@@ -1,4 +1,4 @@
-# zkp-14.5: separately pinned V5 authenticated-RDF guest image.
+# Separately pinned V6 authenticated-RDF guest image.
 # Independent workspace and lock; the exact V1-V3 guest is never replaced by it.
 [package]
 name = "sparq-authrdf-guest"

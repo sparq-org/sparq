@@ -1,4 +1,4 @@
-// zkp-14.5: V5 credential authentication and evaluation are proved here.
+// zkp-14.5: V6 credential authentication and evaluation are proved here.
 // Rust guideline compliant 2026-02-21
 #![no_main]
 
@@ -22,7 +22,7 @@ fn main() {
     {
         reject();
     }
-    // V1-V3 belong to the exact guest image; this image accepts only V5.
+    // V1-V3 belong to the exact guest image; this image accepts only V6.
     let version = u32::from_le_bytes(bytes[..4].try_into().unwrap_or_else(|_| reject()));
     if version != auth::VERSION {
         reject();
@@ -47,8 +47,10 @@ fn main() {
 fn observed(witness: &auth::Witness) -> auth::Journal {
     use risc0_zkvm::guest::env;
     let mut marks: Vec<(Option<auth::Phase>, u64)> = vec![(None, env::cycle_count())];
-    let journal = auth::evaluate_observed(witness, &mut |phase| marks.push((Some(phase), env::cycle_count())))
-        .unwrap_or_else(|_| reject());
+    let journal = auth::evaluate_observed(witness, &mut |phase| {
+        marks.push((Some(phase), env::cycle_count()))
+    })
+    .unwrap_or_else(|_| reject());
     env::write(&marks);
     journal
 }

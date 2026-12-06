@@ -24,7 +24,7 @@ import json
 import statistics
 import sys
 
-# The prover-local session ceiling shared by the exact and V5 provers.
+# The prover-local session ceiling shared by the exact and authenticated-RDF provers.
 SESSION_LIMIT_CYCLES = 1 << 25
 
 
@@ -190,7 +190,7 @@ def main():
         } if reruns_raw is not None else {}),
         "session_limit_cycles": SESSION_LIMIT_CYCLES,
         "note": (
-            "RISC Zero executor runs of the accepted V5 image; user_cycles exclude padding, "
+            "RISC Zero executor runs of the recorded guest artifacts; user_cycles exclude padding, "
             "total_cycles are padded segment cycles. Phase cycles come from the separate "
             "phase measurement image and include its instrumentation. Wall-clock fields in "
             "the records are from a shared container and are not evidence."

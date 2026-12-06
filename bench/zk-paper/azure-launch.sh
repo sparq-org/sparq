@@ -24,10 +24,11 @@ if [[ $mode == probe ]]; then rg=sparq-zk-paper-delete-probe-dec2026; fi
 vm=paper-bench
 identity=sparq-read-only-vm
 image_alias=Canonical:ubuntu-24_04-lts:server:latest
-# V5 guest image id observed in the development build of the freeze commit; recorded, not enforced.
-expected_image=4747197fb2ef49370ba110d69ce0db6ec0d72e70e414b5ff7a059c53f386c2b9
-# An unset or empty issuer graph reads verified-issuer triples from the default graph (D65 fallback).
-issuer_graph=${SPARQ_BENCH_ISSUER_GRAPH:-}
+# The expected image is optional and specific to the chosen freeze commit.
+expected_image=${SPARQ_BENCH_EXPECTED_IMAGE_ID:-}
+[[ -z $expected_image || $expected_image =~ ^[0-9a-f]{64}$ ]] || { echo 'Expected image ID is not lowercase hex.' >&2; exit 2; }
+# An explicitly empty issuer graph selects the historical default-graph profile.
+issuer_graph=${SPARQ_BENCH_ISSUER_GRAPH-https://w3id.org/sparq/vcq#verifiedIssuers}
 [[ $issuer_graph =~ ^[A-Za-z0-9:/#._~-]*$ ]] || { echo 'issuer_graph is not a plain IRI' >&2; exit 2; }
 state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/sparq-zk-paper-bench-azure"
 # Mac-compatible lifecycle helpers. Tokens travel only through a pipe.
@@ -394,7 +395,7 @@ SPARQ_BENCH_MACHINE_NOTE='Azure Standard_D8s_v5 uksouth, dedicated VM, campaign 
 SPARQ_BENCH_TOOLS=/root/sparq-zk-paper-tools SPARQ_BENCH_ISSUER_GRAPH='@ISSUER_GRAPH@' \
   bash bench/zk-paper/run-campaign.sh --out "$out/bench" --deadline "$deadline" --install-toolchains \
   --provider Azure --vm-size Standard_D8s_v5 \
-  --checkpoint 'bash /root/publish-paper.sh' --expected-image-id @EXPECTED_IMAGE_ID@
+  --checkpoint 'bash /root/publish-paper.sh' --expected-image-id '@EXPECTED_IMAGE_ID@'
 printf '{"status":"finished","environment":"canonical","commit":"%s","launch_id":"@LAUNCH_ID@"}\n' "$freeze" > "$out/plan.json"
 
 SPARQ_RUN

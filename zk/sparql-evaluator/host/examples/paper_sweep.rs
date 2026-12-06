@@ -1,4 +1,4 @@
-// Measurement harness for the ZK SPARQL paper: V5 issuer, holder and verifier
+// Measurement harness for the ZK SPARQL paper: V6 issuer, holder and verifier
 // costs per cryptosuite, signature mode, credential count and size, and query.
 //! Runs the paper's query sets over synthetic credentials and writes one JSON
 //! object per configuration to stdout.
@@ -12,7 +12,7 @@
 //!
 //! - Native evaluation always runs and records admission, the result size, and
 //!   issuer and revealed-mode verifier timings.
-//! - `--execute` runs the production V5 image in the executor (`RISC0_SERVER_PATH`)
+//! - `--execute` runs the production V6 image in the executor (`RISC0_SERVER_PATH`)
 //!   and records user and padded cycles and segments. These are deterministic.
 //! - `--phases` (needs the `phase-cycles` feature) also runs the measurement image
 //!   and records the cycles of each [`auth::Phase`].
@@ -58,7 +58,7 @@ const PAYMENT_ISSUER: &str = "https://bank.example/issuers/1";
 const PAYMENT_VM: &str =
     "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw#z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw";
 const SESSION_LIMIT: u64 = 1 << 25;
-/// The V5 guest's abort text as the pinned SDK renders it.
+/// The V6 guest's abort text as the pinned SDK renders it.
 const GUEST_ABORT: &str = "Guest panicked: bounded authenticated-RDF relation rejected";
 const SEGMENT_LIMIT_PO2: u32 = 20;
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
@@ -261,7 +261,15 @@ fn execute(witness: &Witness, artifact: &[u8], stdout: Option<&mut Vec<u8>>) -> 
     let start = Instant::now();
     let session = executor().execute(env, artifact).map_err(|e| format!("{e:#}"))?;
     let elapsed = start.elapsed().as_nanos();
+    let journal: auth::Journal = session
+        .journal
+        .decode()
+        .map_err(|error| error.to_string())?;
+    if journal.version != witness.request.version {
+        return Err("authenticated RDF execution journal version differs from the request".into());
+    }
     Ok(json!({
+        "relation_version": journal.version,
         "user_cycles": session.cycles(),
         "padded_cycles": session.segments.iter().map(|s| 1u64 << s.po2).sum::<u64>(),
         "segments": session.segments.len(),
@@ -424,6 +432,7 @@ fn run(
         "verifier_split_status": "not_measured_no_receipt",
         "credential_bytes": credential_bytes,
         "signature_bytes": 64,
+        "relation_version": request.version,
         "proving_configuration": proving_configuration(),
     });
     if args.execute {
@@ -439,7 +448,7 @@ fn run(
     let start = Instant::now();
     let native = black_box(auth::evaluate(native_input));
     record["native_evaluate_ns"] = json!(start.elapsed().as_nanos());
-    record["native_evaluate_runs"] = native_baseline(&witness).0;
+    record["native_evaluate_runs"] = native_baseline(&witness, |_| Ok(())).0;
     let journal = match native {
         Ok(journal) => journal,
         Err(rejected) => {
@@ -577,7 +586,7 @@ fn proving_configuration() -> Value {
         "segment_limit_po2": SEGMENT_LIMIT_PO2,
         "session_limit_cycles": SESSION_LIMIT,
         "receipt_kind": "succinct (segment receipts lifted and joined by recursion)",
-        "dataset_commitment": "SHA-256(V5 domain tag || policy digest || 32-byte salt || u32 credential count || per sorted credential: signed canonical document and proof-configuration hashes) (authenticated_rdf::dataset_commitment)",
+        "dataset_commitment": "SHA-256(V5 source commitment domain tag || policy digest || 32-byte salt || u32 credential count || per sorted credential: signed canonical document and proof-configuration hashes) (authenticated_rdf::dataset_commitment)",
         "salt": "fixed 32-byte value 0x5a.. in this harness; a holder samples it per presentation",
         "authority": "HolderDeclared",
     })
@@ -586,12 +595,25 @@ fn proving_configuration() -> Value {
 /// Disclosed baseline: a verifier holding the same signed credentials in the
 /// clear authenticates them and evaluates the query natively. Five repetitions,
 /// each split at the relation's own phase boundaries.
-fn native_baseline(witness: &Witness) -> (Value, Result<auth::Journal, sparq_proved_evaluator_model::Rejected>) {
-    let (runs, last) = native_baseline_repeated(witness, 5);
+fn native_baseline(
+    witness: &Witness,
+    check: impl Fn(&auth::Journal) -> Result<(), sparq_proved_evaluator_model::Rejected>,
+) -> (
+    Value,
+    Result<auth::Journal, sparq_proved_evaluator_model::Rejected>,
+) {
+    let (runs, last) = native_baseline_repeated(witness, 5, check);
     (json!(runs), last)
 }
 
-fn native_baseline_repeated(witness: &Witness, reps: usize) -> (Vec<Value>, Result<auth::Journal, sparq_proved_evaluator_model::Rejected>) {
+fn native_baseline_repeated(
+    witness: &Witness,
+    reps: usize,
+    check: impl Fn(&auth::Journal) -> Result<(), sparq_proved_evaluator_model::Rejected>,
+) -> (
+    Vec<Value>,
+    Result<auth::Journal, sparq_proved_evaluator_model::Rejected>,
+) {
     let mut runs = Vec::new();
     let mut last = None;
     for _ in 0..reps {
@@ -599,7 +621,11 @@ fn native_baseline_repeated(witness: &Witness, reps: usize) -> (Vec<Value>, Resu
         let start = Instant::now();
         let result = black_box(auth::evaluate_observed(black_box(witness), &mut |phase| {
             marks.push((format!("{phase:?}"), start.elapsed().as_nanos()));
-        }));
+        }))
+        .and_then(|journal| {
+            check(&journal)?;
+            Ok(journal)
+        });
         let total = start.elapsed().as_nanos();
         let mut split = serde_json::Map::new();
         let mut previous = 0;
@@ -631,8 +657,11 @@ fn main() {
         }
         return;
     }
-    let guest = AcceptedGuest::from_artifact(embedded_authrdf_artifact().to_vec(), &embedded_authrdf_pin())
-        .expect("embedded V5 guest matches its pin");
+    let guest = AcceptedGuest::from_artifact(
+        embedded_authrdf_artifact().to_vec(),
+        &embedded_authrdf_pin(),
+    )
+    .expect("embedded V6 guest matches its pin");
     if args.set == "scoped" {
         scoped::run_all(&args, &guest);
         return;

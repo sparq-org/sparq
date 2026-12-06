@@ -146,7 +146,8 @@ def regenerate(args, record):
             or rejection["phase"] != "Verify"
             or "vcq-released-rows" not in rejection["code"]
             or rejection["original_challenge_store_calls"] != 0
-            or rejection["underlying_v5_verified_with_test_nonces"] is not True
+            or rejection.get("underlying_v6_verified_with_test_nonces",
+                             rejection.get("underlying_v5_verified_with_test_nonces")) is not True
         ):
             raise ValueError("the verified receipt did not reproduce the released-row refusal")
         record["presentation_rejection"] = rejection

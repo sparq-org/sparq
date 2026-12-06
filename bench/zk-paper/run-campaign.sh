@@ -96,7 +96,8 @@ artifacts=$(realpath -m -- "${out}.artifacts")
 case $out in "$repo"|"$repo"/*) echo 'refusing an output directory inside the repository' >&2; exit 2 ;; esac
 case $artifacts in "$repo"|"$repo"/*|"$out"|"$out"/*) echo 'artifact directory must be outside the output and repository' >&2; exit 2 ;; esac
 mkdir -p "$out"/{env,noir,zkvm,logs}
-printf '%s\n' "${SPARQ_BENCH_ISSUER_GRAPH:-}" > "$out/env/issuer-graph.txt"
+export SPARQ_BENCH_ISSUER_GRAPH="${SPARQ_BENCH_ISSUER_GRAPH-https://w3id.org/sparq/vcq#verifiedIssuers}"
+printf '%s\n' "$SPARQ_BENCH_ISSUER_GRAPH" > "$out/env/issuer-graph.txt"
 export SPARQ_BENCH_MACHINE_NOTE=$note SPARQ_BENCH_MACHINE_PROVIDER=$provider SPARQ_BENCH_MACHINE_SIZE=$vm_size
 export SPARQ_BENCH_PROVIDER=$provider SPARQ_BENCH_VM_SIZE=$vm_size
 export CARGO_INCREMENTAL=0
@@ -295,7 +296,7 @@ phase_catalogue_node() {
 
 zkvm_target="$repo/zk/sparql-evaluator/target"
 sweep_bin="$zkvm_target/release/examples/paper_sweep"
-authrdf_dir="$artifacts/guest-v5"
+authrdf_dir="$artifacts/guest-v6"
 exact_dir="$artifacts/guest-exact"
 retained_q1u="$artifacts/retained-q1u-n1"
 driver_path="$artifacts/vcq-authenticated-genuine-path.txt"

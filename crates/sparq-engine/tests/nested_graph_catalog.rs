@@ -39,6 +39,35 @@ fn iri(value: &str) -> Option<String> {
 }
 
 #[test]
+fn graph_variable_keeps_all_columns_after_an_empty_inner_join() {
+    let graph = Graph::load_dataset(
+        concat!(
+            "<http://ex/s1> <http://ex/p1> <http://ex/a> <http://ex/empty-join> .\n",
+            "<http://ex/s2> <http://ex/p2> <http://ex/b> <http://ex/empty-join> .\n",
+            "<http://ex/s3> <http://ex/p3> <http://ex/c> <http://ex/empty-join> .\n",
+            "<http://ex/s> <http://ex/p1> <http://ex/a> <http://ex/match> .\n",
+            "<http://ex/s> <http://ex/p2> <http://ex/b> <http://ex/match> .\n",
+            "<http://ex/s> <http://ex/p3> <http://ex/c> <http://ex/match> .\n",
+        ),
+        "nquads",
+    )
+    .unwrap();
+    assert_eq!(graph.named()[0].0.to_string(), "<http://ex/empty-join>");
+    let pattern = "GRAPH ?g { ?s ex:p1 ?a ; ex:p2 ?b ; ex:p3 ?c }";
+    assert_eq!(
+        select(&graph, &format!("SELECT ?g ?a ?b ?c {{ {pattern} }}")),
+        vec![vec![iri("match"), iri("a"), iri("b"), iri("c")]],
+    );
+    assert!(
+        select(
+            &graph,
+            &format!("SELECT ?a ?b ?c {{ {pattern} VALUES ?c {{ ex:other }} }}"),
+        )
+        .is_empty()
+    );
+}
+
+#[test]
 fn nested_constant_graph_keeps_root_catalog_on_select_ask_count_and_json() {
     let graph = graph();
     let select = "PREFIX ex: <http://ex/> SELECT ?s { GRAPH ex:g1 { GRAPH ex:g2 { ?s ex:p ?o } } }";

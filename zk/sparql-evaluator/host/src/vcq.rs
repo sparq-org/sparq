@@ -119,7 +119,7 @@ pub const NONCE_DOMAIN: &[u8] = b"sparq:vcq:risc0-exact:v3-nonce:local-struct-v1
 /// Domain separator of [`statement_digest`].
 pub const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:risc0-exact:statement:v3\0";
 
-// zkp-14.6: the helpers below are `pub(crate)` only so that the V5
+// zkp-14.6: the helpers below are `pub(crate)` only so that the V6
 // adapter (`crate::vcq_authenticated`) reuses them; V3 behavior is unchanged.
 pub(crate) fn fail(class: BackendFailure, phase: Phase, code: &'static str) -> ProtocolError {
     ProtocolError::backend(class, phase, code)
@@ -577,7 +577,7 @@ impl Risc0ExactV3 {
 
 /// Recomputes admission against `capabilities` and checks the actual query shape.
 ///
-/// Shared with the V5 adapter. Checks run in this order: recomputed admission
+/// Shared with the V6 adapter. Checks run in this order: recomputed admission
 /// equals the supplied one; no explicit base IRI; the parsed, statically
 /// admitted query has the declared form; the admitted contract takes that
 /// shape (SELECT sequences and DESCRIBE are unsupported).
@@ -619,7 +619,7 @@ pub(crate) fn checked_admission(
 
 /// Checks audience, validity window and the method-owned challenge policy.
 ///
-/// Shared with the V5 adapter; `audience` and `now_unix` come from the verifier.
+/// Shared with the V6 adapter; `audience` and `now_unix` come from the verifier.
 pub(crate) fn check_verifier_context(
     request: &StoredRequest,
     audience: &Identifier,
@@ -703,7 +703,7 @@ fn check_rows(rows: usize, bound: u32) -> Result<(), ProtocolError> {
 
 /// Checks the verified journal result against the admitted contract.
 ///
-/// Shared with the V5 adapter, whose journal carries the same V3 result type.
+/// Shared with the V6 adapter, whose journal carries the same V3 result type.
 pub(crate) fn released_result(
     contract: ResultContract,
     result: &v3::CanonicalResult,
@@ -808,7 +808,7 @@ enum BridgeState {
 /// Crate-private [`Nonces`] bridge to the shared store's ORIGINAL challenge.
 ///
 /// Accepts one call with the expected derived nonce, then consumes the stored
-/// request's original challenge once and records the typed outcome. The V5
+/// request's original challenge once and records the typed outcome. The V6
 /// adapter reuses it unchanged.
 pub(crate) struct OriginalChallenge<'a> {
     expected: [u8; 32],

@@ -1,17 +1,17 @@
-// zkp-14.6 optional vcq adapter over the V5 authenticated-RDF relation.
+// zkp-14.6 optional vcq adapter over the V6 authenticated-RDF relation.
 // Experimental source, not externally audited. At frozen source 7fe88955 one
 // audited genuine receipt covers only the select-bag-verifier-agreed case.
 // Rust guideline compliant 2026-02-21
-//! `sparq-query-protocol` adapter over the issuer-authenticated RDF (V5) relation.
+//! `sparq-query-protocol` adapter over the issuer-authenticated RDF (V6) relation.
 //!
-//! [`Risc0AuthenticatedRdfV5`] implements [`QueryMethod`] for one exact
-//! descriptor, `urn:sparq:vcq:method:risc0-authenticated-rdf` version 5. It is
+//! [`Risc0AuthenticatedRdfV6`] implements [`QueryMethod`] for one exact
+//! descriptor, `urn:sparq:vcq:method:risc0-authenticated-rdf` version 6. It is
 //! built from three verifier-owned inputs, none of which a presentation can
-//! select: an independently approved V5 [`ArtifactPin`], the [`AcceptedGuest`]
+//! select: an independently approved V6 [`ArtifactPin`], the [`AcceptedGuest`]
 //! loaded under that pin, and an immutable [`Policy`] (the authorization table
 //! plus the V3 evaluation capacities). Proving uses
 //! [`crate::authenticated_rdf::prove_with_artifact`]; verification uses the
-//! existing checked V5 path (Succinct receipt, dev mode disabled, journal
+//! existing checked V6 path (Succinct receipt, dev mode disabled, journal
 //! decoded only after the proof checks, then independent request binding).
 //! Compiled only with the off-by-default `vcq-authenticated` feature.
 //!
@@ -19,7 +19,7 @@
 //!
 //! Each private credential is a pair of N-Quads inputs (unsecured document and
 //! proof configuration without `proofValue`) plus 64 raw Ed25519 signature
-//! bytes. Inside the pinned V5 guest, per credential and within fixed bounds,
+//! bytes. Inside the pinned V6 guest, per credential and within fixed bounds,
 //! the relation parses both inputs (default graph only), canonicalizes each with
 //! bounded RDFC-1.0/SHA-256 and reads every check from those canonical bytes:
 //! one `DataIntegrityProof` node whose typed `cryptosuite` is `eddsa-rdfc-2022`,
@@ -74,7 +74,7 @@
 //! mapping, linking and relation identifiers and every fixed capacity.
 //! [`policy_digest`] reuses the model's own request digest rather than a second
 //! policy encoder: it hashes [`POLICY_DOMAIN`] and
-//! `authenticated_rdf::request_digest` of a fixed sentinel request (version 5,
+//! `authenticated_rdf::request_digest` of a fixed sentinel request (version 6,
 //! query [`POLICY_SENTINEL_QUERY`], holder-declared authority, nonce
 //! [`POLICY_SENTINEL_NONCE`]) carrying the policy. With every other field
 //! fixed, that digest depends only on the model's framed policy digest: the
@@ -88,10 +88,10 @@
 //!
 //! # Request binding
 //!
-//! The V5 nonce is [`derive_nonce`]: SHA-256 over [`NONCE_DOMAIN`], the
+//! The V6 nonce is [`derive_nonce`]: SHA-256 over [`NONCE_DOMAIN`], the
 //! SHA-256 of the `local-struct-v1` stored-request bytes and the SHA-256 of the
-//! `local-struct-v1` descriptor bytes. The V5 request both sides derive
-//! ([`expected_v5_request`]) carries the verifier's own policy, the exact query,
+//! `local-struct-v1` descriptor bytes. The V6 request both sides derive
+//! ([`expected_v6_request`]) carries the verifier's own policy, the exact query,
 //! the authority and anchor, and that nonce; its model request digest is
 //! journaled by the guest. The original challenge, audience, validity window,
 //! accepted suites, descriptor (and through it the policy) and query are thus
@@ -140,11 +140,11 @@ use std::path::PathBuf;
 
 /// Method id of the issuer-authenticated RDF RISC Zero evaluator.
 pub const METHOD_ID: &str = "urn:sparq:vcq:method:risc0-authenticated-rdf";
-/// Method version; equals the V5 relation's wire version.
-pub const METHOD_VERSION: u32 = 5;
+/// Method version; equals the V6 relation's wire version.
+pub const METHOD_VERSION: u32 = 6;
 const _: () = assert!(METHOD_VERSION == auth::VERSION);
-/// Parameter-set id: a verifier-owned V5 policy, pinned by [`parameter_digest`].
-pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5-verifier-policy";
+/// Parameter-set id: a verifier-owned V6 policy, pinned by [`parameter_digest`].
+pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v6-verifier-policy";
 /// Backend pin: the vendored RISC Zero SDK version and the Succinct receipt kind.
 ///
 /// Declared separately from the V3 adapter's pin. Both guests use the same SDK
@@ -152,34 +152,34 @@ pub const PARAMETER_SET: &str = "urn:sparq:vcq:params:risc0-authenticated-rdf:v5
 pub const BACKEND_PIN: &str = "urn:sparq:vcq:backend:risc0-zkvm:3.0.6:succinct";
 /// Query dialect shared with V3.
 pub const QUERY_DIALECT: &str = crate::vcq::QUERY_DIALECT;
-/// Query fragment with the V5 rules for GRAPH and correlated EXISTS.
+/// Query fragment with the V6 rules for GRAPH and correlated EXISTS.
 pub const QUERY_FRAGMENT: &str = crate::vcq::QUERY_FRAGMENT;
 /// Authenticity suite: the bounded canonical RDF profile of `eddsa-rdfc-2022`.
-pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf";
+pub const SUITE: &str = "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v6-bounded-canonical-rdf";
 /// Mapping profile: default-graph union and method-derived graph views.
 ///
 /// Blank nodes are scoped per credential; literal lexical forms are unchanged.
-pub const MAPPING_PROFILE: &str = "urn:sparq:vcq:map:v5-scoped-canonical-union";
+pub const MAPPING_PROFILE: &str = "urn:sparq:vcq:map:v6-scoped-canonical-union";
 /// Linking profile: one relation authenticates, maps and evaluates one witness.
 pub const LINKING_PROFILE: &str = "urn:sparq:vcq:link:authenticated-dataset-evaluation";
-/// Relation enforcer: the separately pinned V5 guest program.
-pub const RELATION: &str = "urn:sparq:vcq:relation:risc0-authenticated-rdf-v5-guest";
+/// Relation enforcer: the separately pinned V6 guest program.
+pub const RELATION: &str = "urn:sparq:vcq:relation:risc0-authenticated-rdf-v6-guest";
 /// Public host check comparing the journaled authenticated commitment with the anchor.
 pub const ANCHOR_CHECK: &str = "urn:sparq:vcq:host:authenticated-anchor-equality";
-/// Disclosure: the V5 journal (request digest, commitment, provenance, result).
-pub const DISCLOSURE: &str = "urn:sparq:vcq:disclosure:risc0-authenticated-rdf-v5-journal";
+/// Disclosure: the V6 journal (request digest, commitment, provenance, result).
+pub const DISCLOSURE: &str = "urn:sparq:vcq:disclosure:risc0-authenticated-rdf-v6-journal";
 
 /// Method ceiling on presentation bytes; the same 16 MiB as the V3 adapter.
 pub const MAX_PRESENTATION_BYTES: u32 = crate::vcq::MAX_PRESENTATION_BYTES;
 
 /// Domain separator of [`parameter_digest`].
-pub const PARAMETER_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:parameters:v5\0";
+pub const PARAMETER_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:parameters:v6\0";
 /// Domain separator of [`policy_digest`].
-pub const POLICY_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:policy:v5\0";
+pub const POLICY_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:policy:v6\0";
 /// Domain separator of [`derive_nonce`].
-pub const NONCE_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:v5-nonce:local-struct-v1\0";
+pub const NONCE_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:v6-nonce:local-struct-v1\0";
 /// Domain separator of [`statement_digest`].
-pub const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:statement:v5\0";
+pub const STATEMENT_DOMAIN: &[u8] = b"sparq:vcq:risc0-authenticated-rdf:statement:v6\0";
 
 /// Fixed query of the sentinel request hashed by [`policy_digest`].
 ///
@@ -191,7 +191,7 @@ pub const POLICY_SENTINEL_QUERY: &str = "ASK {}";
 /// A public constant, never a challenge. Changing it changes every descriptor.
 pub const POLICY_SENTINEL_NONCE: [u8; 32] = *b"sparq/vcq/authrdf/policy-binding";
 
-/// Error code for a policy the V5 model rejects.
+/// Error code for a policy the V6 model rejects.
 const POLICY_INVALID: &str = "vcq-authrdf-policy-invalid";
 
 // Exhaustive on purpose: a new model suite or mapping variant must fail to
@@ -237,12 +237,12 @@ fn policy_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], ProtocolE
 
 /// Validates `policy` and returns its order-independent binding digest.
 ///
-/// SHA-256 over [`POLICY_DOMAIN`] || the V5 model `request_digest` of the
+/// SHA-256 over [`POLICY_DOMAIN`] || the V6 model `request_digest` of the
 /// sentinel request described in the module docs.
 ///
 /// # Errors
 /// Returns `invalid` at [`Phase::Request`] (`vcq-authrdf-policy-invalid`) for
-/// any policy the V5 model rejects.
+/// any policy the V6 model rejects.
 pub fn policy_digest(policy: &Policy) -> Result<[u8; 32], ProtocolError> {
     policy_digest_at(policy, Phase::Request)
 }
@@ -284,7 +284,7 @@ fn parameter_digest_at(policy: &Policy, phase: Phase) -> Result<[u8; 32], Protoc
 /// SHA-256 over [`PARAMETER_DOMAIN`]; the method version as big-endian `u32`;
 /// [`policy_digest`]; the [`SUITE`], [`MAPPING_PROFILE`], [`LINKING_PROFILE`]
 /// and [`RELATION`] identifiers, each as a big-endian `u64` length and bytes;
-/// then as big-endian `u64` the query byte bound and the V5 model bounds
+/// then as big-endian `u64` the query byte bound and the V6 model bounds
 /// `MAX_CREDENTIALS`, `MAX_AUTHORIZED_KEYS`, `MAX_IRI_BYTES`,
 /// `MAX_DOCUMENT_BYTES`, `MAX_PROOF_CONFIG_BYTES`, `MAX_TOTAL_BYTES`,
 /// `MAX_DOCUMENT_QUADS`, `MAX_PROOF_CONFIG_QUADS`, `MAX_TOTAL_QUADS` and
@@ -377,7 +377,7 @@ fn capabilities(descriptor: MethodDescriptor) -> Result<Capabilities, ProtocolEr
     })
 }
 
-/// Derives the V5 nonce from the stored request and selected descriptor.
+/// Derives the V6 nonce from the stored request and selected descriptor.
 ///
 /// SHA-256 over [`NONCE_DOMAIN`] || [`stored_request_digest`] ||
 /// [`descriptor_digest`]. Both inner digests are fixed-width. The original
@@ -412,11 +412,11 @@ pub fn statement_digest(
     hash.finalize().into()
 }
 
-/// Builds the V5 request both sides derive from a stored request and `policy`.
+/// Builds the V6 request both sides derive from a stored request and `policy`.
 ///
 /// `policy` must be the verifier's own policy, the one `descriptor` was built
 /// from; it is never taken from a presentation. The request carries the exact
-/// query, the authority and anchor (an authenticated V5 commitment from
+/// query, the authority and anchor (an authenticated V6 commitment from
 /// `authenticated_rdf::dataset_commitment`, not a V3 anchor), `policy` and the
 /// [`derive_nonce`] value.
 ///
@@ -425,7 +425,7 @@ pub fn statement_digest(
 /// (`vcq-authrdf-policy-invalid`) or does not produce `descriptor`'s parameter
 /// digest (`vcq-authrdf-policy-descriptor-mismatch`), when anchor authority
 /// lacks an anchor, or when the model rejects the resulting request.
-pub fn expected_v5_request(
+pub fn expected_v6_request(
     request: &StoredRequest,
     descriptor: &MethodDescriptor,
     policy: &Policy,
@@ -457,22 +457,22 @@ pub fn expected_v5_request(
     Ok(expected)
 }
 
-/// Typed output of a verified V5 claim; produced only by verification.
+/// Typed output of a verified V6 claim; produced only by verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedOutput {
     /// The released result, checked against the admitted contract and row bound.
     pub result: ReleasedResult,
-    /// Journaled V5 provenance; agrees with the claim's scope authority.
+    /// Journaled V6 provenance; agrees with the claim's scope authority.
     ///
     /// Neither variant implies wallet or world completeness, status or holder binding.
     pub provenance: Provenance,
     /// Journaled authenticated commitment; publicly linkable when a salt is reused.
     pub dataset_commitment: [u8; 32],
-    /// Journaled V5 request digest, which binds the verifier's policy.
-    pub v5_request_digest: [u8; 32],
+    /// Journaled V6 request digest, which binds the verifier's policy.
+    pub v6_request_digest: [u8; 32],
 }
 
-/// Prepared V5 witness; never cloned, serialized or shown by `Debug`.
+/// Prepared V6 witness; never cloned, serialized or shown by `Debug`.
 ///
 /// The model's `PrivateCredentials` input is itself `Clone`; this wrapper is
 /// not, so a prepared witness can only be moved into [`QueryMethod::prove`].
@@ -487,9 +487,9 @@ impl fmt::Debug for AuthenticatedWitness {
     }
 }
 
-/// The issuer-authenticated RDF (V5) RISC Zero query method.
+/// The issuer-authenticated RDF (V6) RISC Zero query method.
 #[derive(Debug)]
-pub struct Risc0AuthenticatedRdfV5 {
+pub struct Risc0AuthenticatedRdfV6 {
     guest: AcceptedGuest,
     policy: Policy,
     capabilities: Capabilities,
@@ -499,8 +499,8 @@ pub struct Risc0AuthenticatedRdfV5 {
     clock: fn() -> u64,
 }
 
-impl Risc0AuthenticatedRdfV5 {
-    /// Builds the method from an approved V5 pin, accepted guest and verifier policy.
+impl Risc0AuthenticatedRdfV6 {
+    /// Builds the method from an approved V6 pin, accepted guest and verifier policy.
     ///
     /// `guest` must have been accepted under `pin`, and both, like `policy`,
     /// come from verifier or deployment configuration, never from a
@@ -563,7 +563,7 @@ impl Risc0AuthenticatedRdfV5 {
     /// in this order, all before the original challenge is consumed:
     /// recomputed admission and actual query form; audience; validity window;
     /// challenge policy; descriptor digest; presentation-byte bound (before any
-    /// receipt decoding); receipt decoding; the V5 request rebuilt from the
+    /// receipt decoding); receipt decoding; the V6 request rebuilt from the
     /// stored request and this method's own policy; Succinct proof and request
     /// binding; anchor, provenance, result contract and released-row bound on
     /// the verified journal; claim construction. Only then is the original
@@ -597,7 +597,7 @@ impl Risc0AuthenticatedRdfV5 {
         check_size(presentation, admission.resources(), phase)?;
         let receipt: Presentation = serde_json::from_slice(presentation.receipt_bytes())
             .map_err(|_| invalid(phase, "vcq-receipt-decoding"))?;
-        let expected = expected_v5_request(request, admission.descriptor(), &self.policy, phase)?;
+        let expected = expected_v6_request(request, admission.descriptor(), &self.policy, phase)?;
         let mut bridge = OriginalChallenge::new(expected.nonce, request, challenges);
         let journal_bytes = &receipt.receipt.journal.bytes;
         let outcome = verify_checked(
@@ -611,7 +611,7 @@ impl Risc0AuthenticatedRdfV5 {
     }
 }
 
-/// Builds the claim from a VERIFIED, request-bound V5 journal; runs before consumption.
+/// Builds the claim from a VERIFIED, request-bound V6 journal; runs before consumption.
 fn claim(
     request: &StoredRequest,
     admission: &Admission,
@@ -658,7 +658,7 @@ fn claim(
             result,
             provenance: journal.provenance,
             dataset_commitment: journal.dataset_commitment,
-            v5_request_digest: journal.request_digest,
+            v6_request_digest: journal.request_digest,
         },
         statement_digest: Digest32::new(statement)
             .map_err(|_| invalid(phase, "vcq-zero-statement-digest"))?,
@@ -667,7 +667,7 @@ fn claim(
     VerifiedClaim::new(admission, evidence)
 }
 
-impl QueryMethod for Risc0AuthenticatedRdfV5 {
+impl QueryMethod for Risc0AuthenticatedRdfV6 {
     type Request = StoredRequest;
     type PrivateInputs = PrivateCredentials;
     type Witness = AuthenticatedWitness;
@@ -702,7 +702,7 @@ impl QueryMethod for Risc0AuthenticatedRdfV5 {
             phase,
             auth::query_shape,
         )?;
-        let expected = expected_v5_request(request, admission.descriptor(), &self.policy, phase)?;
+        let expected = expected_v6_request(request, admission.descriptor(), &self.policy, phase)?;
         let commitment = auth::dataset_commitment(&private, &self.policy)
             .map_err(|_| invalid(phase, "vcq-authrdf-credentials-rejected"))?;
         let opens_anchor = match &expected.authority {
@@ -726,7 +726,7 @@ impl QueryMethod for Risc0AuthenticatedRdfV5 {
         Ok(PreparedWitness::new(&admission, inner))
     }
 
-    /// Proves the witness with the accepted V5 guest and the configured `r0vm`.
+    /// Proves the witness with the accepted V6 guest and the configured `r0vm`.
     ///
     /// # Errors
     /// `invalid` for a witness of another descriptor; `infrastructure` for a
@@ -751,11 +751,11 @@ impl QueryMethod for Risc0AuthenticatedRdfV5 {
         Ok(presentation)
     }
 
-    /// Verifies with the configured audience and clock; see [`Risc0AuthenticatedRdfV5::verify_at`].
+    /// Verifies with the configured audience and clock; see [`Risc0AuthenticatedRdfV6::verify_at`].
     ///
     /// # Errors
     /// `invalid` when no verifier audience is configured; otherwise as
-    /// [`Risc0AuthenticatedRdfV5::verify_at`].
+    /// [`Risc0AuthenticatedRdfV6::verify_at`].
     fn verify(
         &self,
         request: &StoredRequest,
@@ -860,7 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_requests_are_admitted_by_the_v5_profile() {
+    fn graph_requests_are_admitted_by_the_v6_profile() {
         for query in [
             "ASK { GRAPH <urn:g> {} }",
             "ASK { GRAPH ?g { ?s ?p ?o } }",
@@ -873,7 +873,7 @@ mod tests {
             let capabilities = capabilities(admission.descriptor().clone()).unwrap();
             for phase in [Phase::Prepare, Phase::Verify] {
                 let expected =
-                    expected_v5_request(&request, admission.descriptor(), &policy(), phase)
+                    expected_v6_request(&request, admission.descriptor(), &policy(), phase)
                         .unwrap();
                 assert_eq!(expected.query, query);
                 crate::authenticated_rdf::check_query_profile(&expected).unwrap();
@@ -941,7 +941,7 @@ mod tests {
         );
         assert_eq!(output.provenance, Provenance::VerifierAgreedAuthenticated);
         assert_eq!(output.dataset_commitment, ANCHOR);
-        assert_eq!(output.v5_request_digest, [7; 32]);
+        assert_eq!(output.v6_request_digest, [7; 32]);
         assert_eq!(
             claim.statement_digest().as_bytes(),
             &statement_digest(&request, admission.descriptor(), b"journal")
@@ -1061,18 +1061,28 @@ mod tests {
             1,
         );
         let descriptor = admission.descriptor();
-        let expected = expected_v5_request(&request, descriptor, &policy(), Phase::Verify).unwrap();
+        let expected = expected_v6_request(&request, descriptor, &policy(), Phase::Verify).unwrap();
         assert_eq!(expected.policy, policy());
         assert_eq!(expected.nonce, derive_nonce(&request, descriptor));
         let mut other = policy();
         other.authorization[0].issuer = "https://vc.example/issuers/9999".to_owned();
         assert_eq!(
-            code(expected_v5_request(&request, descriptor, &other, Phase::Verify)),
+            code(expected_v6_request(
+                &request,
+                descriptor,
+                &other,
+                Phase::Verify
+            )),
             ErrorCode::Backend("vcq-authrdf-policy-descriptor-mismatch")
         );
         let empty = Policy::new(Vec::new());
         assert_eq!(
-            code(expected_v5_request(&request, descriptor, &empty, Phase::Verify)),
+            code(expected_v6_request(
+                &request,
+                descriptor,
+                &empty,
+                Phase::Verify
+            )),
             ErrorCode::Backend(POLICY_INVALID)
         );
         // Revealed mode needs presented signatures this adapter never checks.
@@ -1081,7 +1091,16 @@ mod tests {
         let merkle = policy().with_cryptosuite(Cryptosuite::EddsaSha256Merkle2026);
         assert_eq!(code(policy_digest(&merkle)), ErrorCode::Backend(POLICY_INVALID));
         assert_eq!(
-            code(expected_v5_request(&request, descriptor, &revealed, Phase::Verify)),
+            code(policy_digest(&merkle)),
+            ErrorCode::Backend(POLICY_INVALID)
+        );
+        assert_eq!(
+            code(expected_v6_request(
+                &request,
+                descriptor,
+                &revealed,
+                Phase::Verify
+            )),
             ErrorCode::Backend(POLICY_INVALID)
         );
     }

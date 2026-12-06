@@ -1,4 +1,4 @@
-// zkp-14.5: native V5 host API gates over the published W3C vector.
+// zkp-14.5: native V6 host API gates over the published W3C vector.
 // Rust guideline compliant 2026-02-21
 //! Compiled only with `--features authenticated-rdf` and run by default with it.
 //!
@@ -8,7 +8,7 @@
 //! in `authenticated_rdf_genuine.rs`; both are ignored drivers. Every nonce store
 //! here is an in-memory test double, never a production store.
 //!
-//! They still link the embedded V5 artifact, so they need the feature's guest
+//! They still link the embedded V6 artifact, so they need the feature's guest
 //! build and its not-yet-generated lock; at the current checkpoint they are unrun.
 #![cfg(feature = "authenticated-rdf")]
 
@@ -30,8 +30,11 @@ use std::path::Path;
 const NONCE: [u8; 32] = [0x3c; 32];
 
 fn auth_guest() -> AcceptedGuest {
-    AcceptedGuest::from_artifact(embedded_authrdf_artifact().to_vec(), &embedded_authrdf_pin())
-        .expect("embedded V5 guest matches its own pin")
+    AcceptedGuest::from_artifact(
+        embedded_authrdf_artifact().to_vec(),
+        &embedded_authrdf_pin(),
+    )
+    .expect("embedded V6 guest matches its own pin")
 }
 
 fn agreed() -> DatasetAuthority {
@@ -116,10 +119,10 @@ fn prove_rejects_invalid_requests_and_credentials_before_any_executor() {
         fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
     unauthorized.request.policy.authorization[0].issuer = fixture::OTHER_ISSUER.into();
     let cases = [
-        (earlier, "invalid V5 proof request"),
-        (zero_nonce, "invalid V5 proof request"),
-        (forged, "V5 private credentials rejected"),
-        (unauthorized, "V5 private credentials rejected"),
+        (earlier, "unsupported authenticated RDF version"),
+        (zero_nonce, "invalid V6 proof request"),
+        (forged, "V6 private credentials rejected"),
+        (unauthorized, "V6 private credentials rejected"),
     ];
     for (witness, expected) in cases {
         assert_eq!(
@@ -135,14 +138,17 @@ fn describe_and_dataset_clauses_are_rejected_by_the_host_before_proving_and_veri
     let absent = Path::new("/nonexistent/sparq-authrdf-host-test/r0vm");
     let guest = auth_guest();
     let cases = [
-        ("DESCRIBE ?s WHERE { ?s ?p ?o }", "DESCRIBE is outside the V5 query profile"),
+        (
+            "DESCRIBE ?s WHERE { ?s ?p ?o }",
+            "DESCRIBE is outside the V6 query profile",
+        ),
         (
             "SELECT ?s FROM <urn:example:g> WHERE { ?s ?p ?o }",
-            "FROM and FROM NAMED are outside the V5 query profile",
+            "FROM and FROM NAMED are outside the V6 query profile",
         ),
         (
             "ASK FROM NAMED <urn:example:g> { ?s ?p ?o }",
-            "FROM and FROM NAMED are outside the V5 query profile",
+            "FROM and FROM NAMED are outside the V6 query profile",
         ),
     ];
     for (query, error) in cases {
@@ -177,9 +183,21 @@ fn verification_failures_never_consume_the_nonce() {
     let mut earlier = witness.request.clone();
     earlier.version = v3::VERSION;
     let cases = [
-        (&witness.request, CountingNonces::default(), "only succinct receipts are accepted"),
-        (&witness.request, CountingNonces::broken(), "only succinct receipts are accepted"),
-        (&earlier, CountingNonces::default(), "invalid V5 expected request"),
+        (
+            &witness.request,
+            CountingNonces::default(),
+            "only succinct receipts are accepted",
+        ),
+        (
+            &witness.request,
+            CountingNonces::broken(),
+            "only succinct receipts are accepted",
+        ),
+        (
+            &earlier,
+            CountingNonces::default(),
+            "unsupported authenticated RDF version",
+        ),
     ];
     for (expected, mut nonces, error) in cases {
         assert_eq!(
@@ -227,12 +245,12 @@ fn revealed_mode_reveals_the_published_signed_message_and_checks_it_outside_the_
     // Each entry point refuses the other mode, and a fake receipt fails first.
     assert_eq!(
         verify_with_artifact(&fake, &witness.request, &mut nonces, &guest).unwrap_err(),
-        Error("revealed-mode V5 requests use verify_revealed_with_artifact")
+        Error("revealed-mode V6 requests use verify_revealed_with_artifact")
     );
     assert_eq!(
         verify_revealed_with_artifact(&fake, &hidden, std::slice::from_ref(&signature), &mut nonces, &guest)
             .unwrap_err(),
-        Error("hidden-mode V5 requests use verify_with_artifact")
+        Error("hidden-mode V6 requests use verify_with_artifact")
     );
     assert_eq!(
         verify_revealed_with_artifact(&fake, &witness.request, &[signature], &mut nonces, &guest)

@@ -1,4 +1,4 @@
-// zkp-14.5: genuine V5 receipts over the published W3C vector.
+// zkp-14.5: genuine V6 receipts over the published W3C vector.
 // Rust guideline compliant 2026-02-21
 //! Compiled only with `--features authenticated-rdf`.
 //!
@@ -13,7 +13,7 @@
 //! creates no proof. Evidence goes to the job's new output directory, which is
 //! never removed; `summary.json` is written last. Every nonce store here is an
 //! in-memory test double, never a production store. Not yet run at the current
-//! checkpoint: no V5 receipt exists.
+//! checkpoint: no V6 receipt exists.
 //!
 //! The separate ignored revealed-stage test uses the same job's approved guest,
 //! executable and nonce seed. It proves the payment fixture under both suites,
@@ -52,13 +52,13 @@ const MAX_PIN_BYTES: usize = 4 << 10;
 const MAX_GUEST_BYTES: usize = 32 << 20;
 
 /// Exact host errors the controls must produce.
-const BINDING: &str = "independent V5 request binding rejected";
+const BINDING: &str = "independent V6 request binding rejected";
 const IDENTITY: &str = "proof or program identity rejected";
 const NOT_SUCCINCT: &str = "only succinct receipts are accepted";
 const REPLAYED: &str = "challenge already consumed";
-/// The two correct V3-API outcomes for a genuine V5 receipt under the V5 image.
+/// The two correct V3-API outcomes for a genuine V6 receipt under the V6 image.
 ///
-/// Which one occurs depends on whether the pinned SDK decodes the V5 journal
+/// Which one occurs depends on whether the pinned SDK decodes the V6 journal
 /// words as a V3 journal. Either way the V3 relation is not accepted.
 const V3_API_REJECTIONS: [&str; 2] = [
     "V3 journal decoding rejected",
@@ -70,7 +70,7 @@ const V3_API_REJECTIONS: [&str; 2] = [
 #[serde(deny_unknown_fields)]
 struct Job {
     schema: String,
-    /// Independently approved V5 guest artifact and its deployment-approved pin.
+    /// Independently approved V6 guest artifact and its deployment-approved pin.
     guest: PathBuf,
     pin: PathBuf,
     /// Independently approved exact V1–V3 guest and pin, for cross-image controls.
@@ -267,8 +267,14 @@ impl Setup {
         assert!(r0vm.is_file(), "r0vm must be an executable file");
         let (pin, pin_bytes) = load_pin(&job.pin);
         let (exact_pin, exact_pin_bytes) = load_pin(&job.exact_pin);
-        assert_ne!(pin.sha256, exact_pin.sha256, "V5 and exact artifacts must differ");
-        assert_ne!(pin.image_id, exact_pin.image_id, "V5 and exact image IDs must differ");
+        assert_ne!(
+            pin.sha256, exact_pin.sha256,
+            "V6 and exact artifacts must differ"
+        );
+        assert_ne!(
+            pin.image_id, exact_pin.image_id,
+            "V6 and exact image IDs must differ"
+        );
         let (guest, guest_bytes) = load_guest(&job.guest, &pin);
         let (exact_guest, exact_bytes) = load_guest(&job.exact_guest, &exact_pin);
         let inputs = json!({
@@ -353,7 +359,7 @@ fn altered_result(presentation: &Presentation, journal: &auth::Journal) -> Prese
     tampered
 }
 
-/// The same receipt through the V3 API under the V5 image; never accepted.
+/// The same receipt through the V3 API under the V6 image; never accepted.
 fn v3_api_control(s: &Setup, case: &Case, original: &Request, presentation: &Presentation) -> Value {
     let v3_request = v3::Request {
         version: v3::VERSION,
@@ -370,7 +376,7 @@ fn v3_api_control(s: &Setup, case: &Case, original: &Request, presentation: &Pre
     let mut nonces = CountingNonces::default();
     let outcome = host_v3::verify_with_artifact(presentation, &v3_request, &mut nonces, &s.guest);
     let Err(Error(error)) = outcome else {
-        panic!("{}: the V3 API accepted a V5 receipt", case.id);
+        panic!("{}: the V3 API accepted a V6 receipt", case.id);
     };
     assert!(V3_API_REJECTIONS.contains(&error), "{}: v3_api_same_image: {error}", case.id);
     assert_eq!(nonces.calls, 0, "{}: v3_api_same_image reached the store", case.id);

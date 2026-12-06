@@ -92,7 +92,7 @@ fn evaluate_inner<E: From<Rejected>>(
     })
 }
 
-/// Evaluate the method-derived V5 dataset with V3's result encoding and budget.
+/// Evaluate the method-derived authenticated dataset with V3's result encoding and budget.
 #[cfg(feature = "authenticated-rdf")]
 pub(crate) fn evaluate_authenticated(
     graph: &Graph,
@@ -100,9 +100,6 @@ pub(crate) fn evaluate_authenticated(
 ) -> Result<CanonicalResult, Rejected> {
     let prepared =
         PreparedQuery::parse(&request.query).map_err(|_| Rejected("SPARQL parse rejected"))?;
-    if matches!(prepared.query(), spargebra::Query::Describe { .. }) {
-        return Err(Rejected("DESCRIBE is outside the V5 query profile"));
-    }
     let blank_claims = graph
         .dict()
         .iter()

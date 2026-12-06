@@ -1,12 +1,9 @@
-// Issuer-scoped running example and its controls for the V5 zkVM relation.
-//! The bank record model of the Noir harness's `issuer-scoped` suite, expressed
-//! for V5: the guest checks that each document's `cred:issuer` equals the pinned
-//! issuer of its verification method, so `cred:issuer` scopes records here, and
-//! record nodes are distinct per record in the merged default graph.
+//! The circuit harness's issuer-scoped bank queries over authenticated RDF.
 
 use super::*;
 
 const BANK: &str = "https://bank.example/vocab#";
+const VCQ: &str = "https://w3id.org/sparq/vcq#";
 const OTHER_ISSUER: &str = "https://otherbank.example/issuers/1";
 const OTHER_VM: &str = "https://otherbank.example/issuers/1#key-1";
 /// RFC 8032 section 7.1 TEST 2 secret key: public test material only.
@@ -25,6 +22,7 @@ struct Record {
     end: &'static str,
     payments: Vec<String>,
     returned: Option<&'static str>,
+    record_index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +56,7 @@ impl Rec {
             end,
             payments: payments.iter().map(|d| (*d).to_owned()).collect(),
             returned,
+            record_index: None,
         }
     }
 }
@@ -67,8 +66,7 @@ const WIDE_DATES: [&str; 3] = ["2026-06-15", "2026-08-14", "2026-09-15"];
 
 type Expected = (bool, Vec<(&'static str, &'static str, bool)>);
 
-/// The control cases of the Noir harness's `issuer-scoped` suite, with the same
-/// names, records and expected answers (Q1 answer, SELECT rows).
+/// Circuit controls and a shared record IRI control (Q1 answer, SELECT rows).
 fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
     let summer = (START, END);
     let other_bank = Rec {
@@ -76,6 +74,8 @@ fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
         claimed: OTHER_ISSUER,
         ..BANK_REC
     };
+    let mut shared_return = other_bank.record(summer, &SUMMER, Some("2026-08-14"));
+    shared_return.record_index = Some(0);
     vec![
         (
             "covering-clean",
@@ -171,19 +171,22 @@ fn controls() -> Vec<(&'static str, Vec<Record>, Expected)> {
             vec![BANK_REC.record(WIDE, &WIDE_DATES, Some("2026-08-14"))],
             (false, vec![("2026-05-01", "2026-09-30", true)]),
         ),
+        (
+            "shared-record",
+            vec![BANK_REC.record(summer, &SUMMER, None), shared_return],
+            (true, vec![(START, END, false)]),
+        ),
     ]
 }
 
-/// Q1 and its SELECT variant in the zkVM's form: `cred:issuer` (checked by the
-/// guest against the pinned issuer) names the bank, and the record's claims are
-/// reached through its credential subject in the merged default graph.
+/// Q1 and its SELECT variant use a verified issuer and one active credential graph.
 pub(super) fn queries() -> [(&'static str, String); 2] {
-    let p = format!("PREFIX bank: <{BANK}>\nPREFIX cred: <{CRED}>\nPREFIX xsd: <{XSD}>\n");
+    let p = format!("PREFIX bank: <{BANK}>\nPREFIX vcq: <{VCQ}>\nPREFIX xsd: <{XSD}>\n");
     let record = format!(
-        "  ?vc cred:issuer <{PAYMENT_ISSUER}> ; cred:credentialSubject ?s .\n  ?s bank:account <{HOLDER}> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end .\n  FILTER(?start <= \"{START}\"^^xsd:date && ?end >= \"{END}\"^^xsd:date)\n"
+        "  GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{PAYMENT_ISSUER}> . }}\n  GRAPH ?g {{ ?s bank:account <{HOLDER}> ; bank:completeness bank:AllPayments ; bank:periodStart ?start ; bank:periodEnd ?end . }}\n  FILTER(?start <= \"{START}\"^^xsd:date && ?end >= \"{END}\"^^xsd:date)\n"
     );
     let returned = format!(
-        "?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . FILTER(?d >= \"{START}\"^^xsd:date && ?d <= \"{END}\"^^xsd:date)"
+        "GRAPH ?g {{ ?s bank:payment ?q . ?q bank:paymentStatus bank:Returned ; bank:paymentDate ?d . }} FILTER(?d >= \"{START}\"^^xsd:date && ?d <= \"{END}\"^^xsd:date)"
     );
     [
         ("e2-q1-credential-issuer", format!("{p}ASK {{\n{record}  FILTER NOT EXISTS {{ {returned} }}\n}}\n")),
@@ -196,7 +199,8 @@ pub(super) fn queries() -> [(&'static str, String); 2] {
 
 fn document(index: usize, r: &Record) -> String {
     let vc = format!("urn:uuid:5b0e6c1a-2f3d-4e8b-9c7a-{index:012}");
-    let st = format!("https://bank.example/records/{index}");
+    let record_index = r.record_index.unwrap_or(index);
+    let st = format!("https://bank.example/records/{record_index}");
     let ty = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
     let mut d = format!(
         "<{vc}> <{ty}> <{CRED}VerifiableCredential> .\n<{vc}> <{CRED}issuer> <{}> .\n",
@@ -259,13 +263,75 @@ pub(super) fn run_all(args: &Args, guest: &AcceptedGuest) {
                 println!(
                     "{}",
                     run_one(
-                        args, guest, &id, query_id, &query, control, &records, &expected, suite,
-                        mode, &bank, &other
+                        args,
+                        guest,
+                        &id,
+                        query_id,
+                        &query,
+                        control,
+                        &expected,
+                        policy(suite, mode, &bank, &other),
+                        issue_records(&records, suite, &bank, &other),
                     )
                 );
             }
         }
     }
+}
+
+fn issue_records(
+    records: &[Record],
+    suite: Cryptosuite,
+    bank: &SigningKey,
+    other: &SigningKey,
+) -> Vec<(SignedCredential, auth::SignedMessage)> {
+    records
+        .iter()
+        .enumerate()
+        .map(|(index, r)| {
+            let (key, vm) = if r.bank_key {
+                (bank, PAYMENT_VM)
+            } else {
+                (other, OTHER_VM)
+            };
+            let (credential, message) = issuance::issue_with_key(
+                &document(index, r),
+                &proof_config(vm, suite),
+                suite,
+                [0x60 + index as u8; 32],
+                key,
+            );
+            (
+                credential,
+                auth::SignedMessage {
+                    verification_method: vm.into(),
+                    message,
+                },
+            )
+        })
+        .collect()
+}
+
+fn policy(
+    suite: Cryptosuite,
+    mode: SignatureMode,
+    bank: &SigningKey,
+    other: &SigningKey,
+) -> Policy {
+    Policy::new(vec![
+        AuthorizedKey {
+            issuer: PAYMENT_ISSUER.into(),
+            verification_method: PAYMENT_VM.into(),
+            public_key: bank.verifying_key().to_bytes(),
+        },
+        AuthorizedKey {
+            issuer: OTHER_ISSUER.into(),
+            verification_method: OTHER_VM.into(),
+            public_key: other.verifying_key().to_bytes(),
+        },
+    ])
+    .with_cryptosuite(suite)
+    .with_signature_mode(mode)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,28 +342,13 @@ fn run_one(
     query_id: &str,
     query: &str,
     control: &str,
-    records: &[Record],
     expected: &Expected,
-    suite: Cryptosuite,
-    mode: SignatureMode,
-    bank: &SigningKey,
-    other: &SigningKey,
+    policy: Policy,
+    issued: Vec<(SignedCredential, auth::SignedMessage)>,
 ) -> Value {
-    let mut credentials = Vec::new();
-    for (index, r) in records.iter().enumerate() {
-        let (key, vm) = if r.bank_key {
-            (bank, PAYMENT_VM)
-        } else {
-            (other, OTHER_VM)
-        };
-        credentials.push(issuance::issue_with_key(
-            &document(index, r),
-            &proof_config(vm, suite),
-            suite,
-            [0x60 + index as u8; 32],
-            key,
-        ));
-    }
+    let suite = policy.cryptosuite;
+    let mode = policy.signature_mode;
+    let (mut credentials, signed_messages): (Vec<_>, Vec<_>) = issued.into_iter().unzip();
     let statements: Vec<usize> = credentials
         .iter()
         .map(|c| c.document.lines().filter(|l| !l.trim().is_empty()).count())
@@ -310,20 +361,6 @@ fn run_one(
             presented.push(credential.signature.drain(..64).collect::<Vec<u8>>());
         }
     }
-    let policy = Policy::new(vec![
-        AuthorizedKey {
-            issuer: PAYMENT_ISSUER.into(),
-            verification_method: PAYMENT_VM.into(),
-            public_key: VerifyingKey::from(bank).to_bytes(),
-        },
-        AuthorizedKey {
-            issuer: OTHER_ISSUER.into(),
-            verification_method: OTHER_VM.into(),
-            public_key: VerifyingKey::from(other).to_bytes(),
-        },
-    ])
-    .with_cryptosuite(suite)
-    .with_signature_mode(mode);
     let nonce: [u8; 32] =
         Sha256::digest(format!("scoped:{id}:{}:{:?}", suite_name(suite), mode)).into();
     let request = Request {
@@ -349,7 +386,8 @@ fn run_one(
         "query": query,
         "suite": suite_name(suite),
         "mode": mode.as_str(),
-        "n": records.len(),
+        "relation_version": request.version,
+        "n": statements.len(),
         "statements_per_credential": statements,
         "occupied_statements": statements.iter().sum::<usize>(),
         "credential_encoded_bytes": credential_encoded_bytes,
@@ -360,7 +398,32 @@ fn run_one(
     let profile = check_query_profile(&request);
     record["query_profile"] = json!(profile.as_ref().map_or_else(|e| e.0, |()| "accepted"));
     // Disclosed baseline (E5) on the same credentials.
-    let (runs, native) = native_baseline(&witness);
+    let (runs, native) = native_baseline(&witness, |journal| {
+        if mode == SignatureMode::Revealed {
+            if journal.signed_messages.len() != presented.len() {
+                return Err(sparq_proved_evaluator_model::Rejected(
+                    "revealed signature count mismatch",
+                ));
+            }
+            // Find each credential by its signing input, then check the detached
+            // signatures in journal order under the request's authorized keys.
+            let signatures = journal
+                .signed_messages
+                .iter()
+                .map(|message| {
+                    signed_messages
+                        .iter()
+                        .position(|issued| issued == message)
+                        .map(|index| presented[index].clone())
+                        .ok_or(sparq_proved_evaluator_model::Rejected(
+                            "unmatched revealed signature",
+                        ))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            auth::check_revealed_signatures(journal, &request, &signatures)?;
+        }
+        Ok(())
+    });
     record["native_evaluate_runs"] = runs;
     let journal = match native {
         Ok(journal) => journal,
@@ -433,7 +496,6 @@ fn run_one(
         }
         record["proofs"] = json!(runs);
     }
-    let _ = presented;
     record
 }
 
@@ -468,4 +530,65 @@ fn matches_expected(result: &Value, expected: &Value) -> bool {
     actual.sort();
     wanted.sort();
     actual == wanted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_record_control_and_detached_issuer_signatures() {
+        let bank = key();
+        let other = SigningKey::from_bytes(&hex(TEST2_SECRET));
+        let (control, records, expected) = controls()
+            .into_iter()
+            .find(|(control, _, _)| *control == "shared-record")
+            .unwrap();
+        let guest =
+            AcceptedGuest::from_artifact(guest_artifact().to_vec(), &embedded_authrdf_pin())
+                .unwrap();
+        let args = Args::default();
+        for suite in [
+            Cryptosuite::EddsaRdfc2022,
+            Cryptosuite::EddsaSha256Merkle2026,
+        ] {
+            for (query_id, query) in queries() {
+                let record = |mode, reverse, swap| {
+                    let mut issued = issue_records(&records, suite, &bank, &other);
+                    if reverse {
+                        issued.reverse();
+                    }
+                    if swap {
+                        let (first, rest) = issued.split_at_mut(1);
+                        first[0].0.signature[..64].swap_with_slice(&mut rest[0].0.signature[..64]);
+                    }
+                    run_one(
+                        &args,
+                        &guest,
+                        query_id,
+                        query_id,
+                        &query,
+                        control,
+                        &expected,
+                        policy(suite, mode, &bank, &other),
+                        issued,
+                    )
+                };
+                let hidden = record(SignatureMode::Hidden, false, false);
+                assert_eq!(hidden["answer_matches"], true);
+                for reverse in [false, true] {
+                    let revealed = record(SignatureMode::Revealed, reverse, false);
+                    assert_eq!(revealed["admitted"], true);
+                    assert_eq!(revealed["result"], hidden["result"]);
+                }
+                let swapped = record(SignatureMode::Revealed, false, true);
+                assert_eq!(swapped["admitted"], false);
+                assert_eq!(
+                    swapped["rejection"],
+                    "Ed25519 signature verification failed"
+                );
+                assert!(swapped.get("result").is_none());
+            }
+        }
+    }
 }

@@ -198,13 +198,27 @@ log covers hard termination of the host itself. Omit `--prove` for a native-only
 fixture check. Add `--retain DIR` to a one-configuration proof command to
 save its first verified answer and independent request in a new directory.
 
+### Issuer-scoped controls
+
+`--set scoped` joins the reserved verified-issuer graph to each credential graph.
+The returned-payment check uses the same graph as the positive record pattern.
+The `e2-q1-credential-issuer-shared-record` control uses two credentials that
+share a record IRI. In revealed mode the baseline verifies the detached
+signatures in journal order before emitting an answer.
+
+The paper campaign defaults `SPARQ_BENCH_ISSUER_GRAPH` to
+`https://w3id.org/sparq/vcq#verifiedIssuers` for the circuit queries. An empty
+value selects the historical default-graph fixture. On Azure,
+`SPARQ_BENCH_EXPECTED_IMAGE_ID` optionally records the expected image ID for
+the selected checkout.
+
 ### Genuine receipts and feature coverage
 
 ```sh
 driver=$(cargo_bench test --locked --release -p sparq-proved-evaluator --features phase-cycles,vcq-authenticated \
   --test vcq_authenticated_genuine --no-run --message-format=json \
   | jq -er 'select(.reason == "compiler-artifact" and .target.name == "vcq_authenticated_genuine") | .executable')
-authrdf_dir="$out/zkvm/guest-v5"
+authrdf_dir="$out/zkvm/guest-v6"
 exact_dir="$out/zkvm/guest-exact"
 "$campaign_target/release/examples/export_authrdf_guest" "$authrdf_dir"
 "$campaign_target/release/examples/export_guest" "$exact_dir"

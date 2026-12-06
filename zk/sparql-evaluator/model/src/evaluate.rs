@@ -54,8 +54,16 @@ pub(crate) fn admit_query(
     query: &spargebra::Query,
     profile: DatasetProfile,
 ) -> Result<(), Rejected> {
+    if profile.authenticated() && matches!(query, spargebra::Query::Describe { .. }) {
+        return Err(Rejected("DESCRIBE is outside the V6 query profile"));
+    }
     if let Some(dataset) = query.dataset() {
-        if profile == DatasetProfile::DefaultOnly || profile.authenticated() {
+        if profile.authenticated() {
+            return Err(Rejected(
+                "FROM and FROM NAMED are outside the V6 query profile",
+            ));
+        }
+        if profile == DatasetProfile::DefaultOnly {
             return Err(Rejected("dataset clauses are not admitted"));
         }
         if dataset.default.len() + dataset.named.as_ref().map_or(0, Vec::len) > 64 {
@@ -358,9 +366,7 @@ pub(crate) fn admit_query(
         return Err(Rejected("V3 EXISTS blank-node correlation is not admitted"));
     }
     if profile.authenticated() && has_graph && minus_in_exists {
-        return Err(Rejected(
-            "V5 MINUS inside EXISTS with GRAPH is not admitted",
-        ));
+        return Err(Rejected("MINUS inside EXISTS with GRAPH is not admitted"));
     }
     Ok(())
 }

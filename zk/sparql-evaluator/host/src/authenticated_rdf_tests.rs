@@ -42,10 +42,10 @@ fn legacy<T, E>(
 ) -> Result<(Journal, T), CheckedFailure<E>> {
     check_query_profile(expected).map_err(CheckedFailure::Verification)?;
     validate_request(expected)
-        .map_err(|_| CheckedFailure::Verification(Error("invalid V5 expected request")))?;
+        .map_err(|_| CheckedFailure::Verification(Error("invalid V6 expected request")))?;
     let journal = receipt(presentation, [0; 8]).map_err(CheckedFailure::Verification)?;
     bind_journal(&journal, expected).map_err(|_| {
-        CheckedFailure::Verification(Error("independent V5 request binding rejected"))
+        CheckedFailure::Verification(Error("independent V6 request binding rejected"))
     })?;
     let checked = check(&journal).map_err(CheckedFailure::Check)?;
     if !nonces
@@ -72,6 +72,68 @@ fn comparable<T>(
 }
 
 use sparq_proved_evaluator_model::{Rejected, authenticated_rdf as auth};
+
+#[test]
+fn named_graph_requests_and_journals_require_v6() {
+    let commitment = fixture::anchor(fixture::SALT);
+    let mut witness = fixture::witness(
+        "ASK { GRAPH <https://w3id.org/sparq/vcq#verifiedIssuers> {
+            ?g <https://w3id.org/sparq/vcq#verifiedIssuer> ?issuer
+        } }",
+        sparq_proved_evaluator_model::DatasetAuthority::VerifierAgreed { commitment },
+        [0x3c; 32],
+    );
+    witness.request.version = 5;
+    assert_eq!(
+        check_query_profile(&witness.request),
+        Err(Error("unsupported authenticated RDF version"))
+    );
+    assert!(auth::request_digest(&witness.request).is_err());
+    witness.request.version = 6;
+    assert_eq!(check_query_profile(&witness.request), Ok(()));
+    let journal = auth::evaluate(&witness).unwrap();
+    assert_eq!(journal.version, 6);
+    assert_eq!(
+        journal.result,
+        sparq_proved_evaluator_model::v3::CanonicalResult::Ask(true)
+    );
+
+    let guest = AcceptedGuest {
+        artifact: Vec::new(),
+        image_id: [0; 8],
+    };
+    let fake = fixture::fake_receipt(guest.image_id(), Vec::new());
+    let mut nonces = CountingNonces::default();
+    let old = Journal {
+        version: 5,
+        ..journal.clone()
+    };
+    // Supply a decoded prior-version journal at the receipt-stage test seam.
+    assert_eq!(
+        verify_hidden(
+            &fake,
+            &witness.request,
+            &mut nonces,
+            &guest,
+            &mut (),
+            |_, _| Ok(old)
+        ),
+        Err(Error("independent V6 request binding rejected")),
+    );
+    assert_eq!(nonces.calls, 0);
+    assert_eq!(
+        verify_hidden(
+            &fake,
+            &witness.request,
+            &mut nonces,
+            &guest,
+            &mut (),
+            |_, _| Ok(journal.clone())
+        ),
+        Ok(journal),
+    );
+    assert_eq!(nonces.calls, 1);
+}
 
 #[test]
 fn staged_verifier_matches_legacy_decisions_journal_bytes_and_nonce_effects() {
@@ -134,7 +196,7 @@ fn staged_verifier_matches_legacy_decisions_journal_bytes_and_nonce_effects() {
                     return receipt_journal(p, image);
                 }
                 if case == "decode" {
-                    return Err(Error("V5 journal decoding rejected"));
+                    return Err(Error("V6 journal decoding rejected"));
                 }
                 // Explicit test-only seam, never available through a public API.
                 Ok(journal.clone())

@@ -1,7 +1,6 @@
-# Issuer-authenticated RDF: native V5 model
+# Issuer-authenticated RDF: native V6 model
 
-**Native model.** A separately pinned optional guest and a low-level
-host API run it unchanged; at source `42d13fed` that guest was built and
+**Historical V5 evidence.** At source `42d13fed` the earlier guest was built and
 executed directly, without proving (see the
 [V5 guest reference](authenticated-rdf-guest.md)). A separate
 [vcq adapter](vcq-authenticated-rdf-adapter.md) has passed a scoped native gate
@@ -16,7 +15,7 @@ and not yet sound.
 <!-- privacy-claims-allow: native model, directly executed guest and one synthetic adapter receipt; explicitly not audited -->
 
 The detached model crate's `authenticated-rdf` feature (off by default) adds
-`sparq_proved_evaluator_model::authenticated_rdf`, relation version 5. It is
+`sparq_proved_evaluator_model::authenticated_rdf`, relation version 6. It is
 separate from V1–V3 and from historical V4 work, and it leaves their requests,
 encodings and APIs unchanged. It enables `graph-results` and an optional exact
 `ed25519-dalek = 2.2.0` dependency (`default-features = false`, `alloc`).
@@ -34,7 +33,7 @@ and keys must decompress and must not have small order.
 `Witness` holds only `PrivateCredentials`: 1–4 `SignedCredential { document,
 proof_config, signature }` values and a salt. It has no separately supplied query
 dataset. Byte and statement bounds (`MAX_*` constants) reject before parsing.
-`MAX_WITNESS_BYTES` is the separate V5 guest's raw input bound over the SDK
+`MAX_WITNESS_BYTES` is the separate V6 guest's raw input bound over the SDK
 encoding of a whole witness; the model's own checks never read it.
 
 For each credential, the model parses both N-Quads inputs. It admits only the
@@ -63,7 +62,7 @@ A valid signature alone is therefore insufficient.
 Verified credentials are sorted by document hash, or by salted signed message
 for the Merkle suite. Duplicate documents reject. The default graph deduplicates
 the merged claims. Each credential retains the same claims in a named graph
-with a synthetic blank name derived from the V5 request digest and the
+with a synthetic blank name derived from the V6 request digest and the
 credential's sorted position. Claim blank nodes keep their own credential scope
 in both views. Signed literal lexical forms are kept, for example
 `"018"^^xsd:integer`.
@@ -75,10 +74,14 @@ policy table. Signed document quads using that predicate or naming a source grap
 are refused. The reserved graph IRI can also occur as an ordinary RDF term.
 
 Source byte and quad limits apply once to the signed claim input. The derived
-catalogue is bounded by the credential limit plus the reserved graph. V5 reuses
-the V3 result encoding and query budget. The existing request digest binds the
-graph names, while the dataset commitment continues to bind the signed documents
-and policy. Journal and request encodings stay on V5.
+catalogue is bounded by the credential limit plus the reserved graph. V6 reuses
+the V3 result encoding and query budget. The V6 request version and digest
+domain bind the named-graph mapping, and the journal carries the same version.
+The V5 source commitment format still binds the signed documents and policy.
+
+`query_shape` admits supported SELECT, ASK and CONSTRUCT queries under the
+static V6 profile. It rejects DESCRIBE and dataset clauses. Evaluation also
+checks restrictions that depend on the input claims.
 
 ## Commitment and journal
 
@@ -101,8 +104,7 @@ publicly linkable.
 `evaluate(&Witness) -> Journal { version, request_digest, dataset_commitment,
 provenance, result }`. The journal does not publish a credential count or issuer
 list. `request_digest` frames every request and policy field. After receipt
-verification (see the [V5 guest reference](authenticated-rdf-guest.md); one
-adapter-driven genuine receipt is recorded, for one case),
+verification (see the [guest reference](authenticated-rdf-guest.md)),
 `bind_journal(&journal, &expected)` checks the version and request digest. For `VerifierAgreed`, it also requires the new
 authenticated commitment and `Provenance::VerifierAgreedAuthenticated`. For
 `HolderDeclared`, it requires `Provenance::HolderSelectedAuthenticated`. Calling
