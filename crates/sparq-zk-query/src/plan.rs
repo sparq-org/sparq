@@ -276,6 +276,17 @@ impl Plan {
             self.credential_quad_bounds.clone()
         }
     }
+    pub(crate) fn check_credential_counts(&self, counts: &[usize]) -> Result<(), crate::Error> {
+        self.bounds.check_credentials(counts)?;
+        if counts
+            .iter()
+            .zip(self.credential_quad_bounds())
+            .any(|(&count, bound)| count > bound as usize)
+        {
+            return Err(crate::Error::Capacity("per-credential quad count".into()));
+        }
+        Ok(())
+    }
     pub fn credential_quad_capacities(&self) -> Vec<u32> {
         let mut capacities: Vec<_> = self
             .credential_quad_bounds()
@@ -329,7 +340,7 @@ impl Plan {
     /// the classes of public list members or pattern constants, which the generator never
     /// reads.
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        let mut w = Encoding(b"sparq.noir-query.plan\0\x05".to_vec(), &self.parameters);
+        let mut w = Encoding(b"sparq.noir-query.plan\0\x06".to_vec(), &self.parameters);
         w.u8(mode as u8);
         for n in [
             self.capacity.credentials,
@@ -389,7 +400,8 @@ impl Plan {
                 }
                 Operator::Unit => w.u8(0),
                 Operator::Scan(slots) => {
-                    w.u8(1);
+                    // Tag 1 encoded the scan without private target and source indices.
+                    w.u8(9);
                     for s in slots {
                         w.slot(s);
                     }
@@ -533,5 +545,31 @@ impl Encoding<'_> {
                 self.u32(IN_CAPACITY as u32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower::lower, Error};
+
+    #[test]
+    fn check_credential_counts_enforces_each_slots_public_bound() {
+        let plan = lower(
+            "ASK {}",
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap()
+        .with_credential_quad_bounds(&[2, 4])
+        .unwrap();
+        assert!(plan.check_credential_counts(&[2, 4]).is_ok());
+        assert!(matches!(
+            plan.check_credential_counts(&[3, 4]),
+            Err(Error::Capacity(reason)) if reason == "per-credential quad count"
+        ));
     }
 }

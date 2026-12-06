@@ -9,7 +9,7 @@ use sparq_zk_query::{
     envelope_policy::{AcceptedSnapshots, HolderBinding, PolicyInput, TrustMember},
     lower::lower,
     plan::{EnvelopeFeatures, Plan, ResultForm},
-    request::{self, Request},
+    request::{self, Request, SignatureMode},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -52,6 +52,12 @@ impl Limits {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SignatureModeWire {
+    Hidden,
+    Revealed,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Policy {
@@ -60,6 +66,8 @@ pub(crate) struct Policy {
     #[serde(default)]
     pub trust_members: Vec<TrustMemberWire>,
     pub audience: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_mode: Option<SignatureModeWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -89,6 +97,9 @@ pub(crate) struct Policy {
 impl Policy {
     pub fn normalize(&self) -> Result<Self> {
         let mut p = self.clone();
+        if p.signature_mode == Some(SignatureModeWire::Hidden) {
+            p.signature_mode = None;
+        }
         if p.opening_profile.as_deref() == Some(OpeningProfile::default().name()) {
             p.opening_profile = None;
         }
@@ -336,6 +347,12 @@ fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
         p.profile()?,
         p.table_row_bounds.as_deref(),
     )
+    .and_then(|request| {
+        request.with_signature_mode(match p.signature_mode {
+            Some(SignatureModeWire::Revealed) => SignatureMode::Revealed,
+            Some(SignatureModeWire::Hidden) | None => SignatureMode::Hidden,
+        })
+    })
     .map_err(err)
 }
 pub(crate) fn checked_key(plan: &Plan, key: &[u8]) -> Result<()> {

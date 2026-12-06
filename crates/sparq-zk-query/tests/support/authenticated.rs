@@ -45,14 +45,29 @@ pub fn canonical_policy() -> sparq_zk_query::envelope_policy::PolicyInput {
 }
 #[allow(dead_code)]
 pub fn canonical_sign(source: &str, index: u64) -> Credential {
-    let key = sig::SecretKey::from_seed(19);
-    let document = format!("{source}\n<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
-    let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:method> .\n";
+    canonical_sign_with_key(
+        source,
+        index,
+        "urn:issuer",
+        "urn:method",
+        &sig::SecretKey::from_seed(19),
+    )
+}
+
+pub fn canonical_sign_with_key(
+    source: &str,
+    index: u64,
+    issuer: &str,
+    method: &str,
+    key: &sig::SecretKey,
+) -> Credential {
+    let document = format!("{source}\n<urn:credential> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:credential> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n<urn:credential> <https://www.w3.org/2018/credentials#credentialSubject> <urn:subject> .\n");
+    let config = format!("_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <{method}> .\n");
     Credential {
         credential: sparq_merkle_suite::poseidon::issue(
             &document,
-            config,
-            &key,
+            &config,
+            key,
             sparq_merkle_suite::Fr::from(index + 101),
         )
         .unwrap(),

@@ -173,3 +173,9 @@ fn fixed_vocabulary_identities_match_constrained_openings() {
     assert_fixed(crate::term::iri_confidence_method(), "https://www.w3.org/2018/credentials#confidenceMethod".as_bytes());
     assert_fixed(crate::term::iri_verified_issuer(), "https://w3id.org/sparq/vcq#verifiedIssuer".as_bytes());
 }
+
+#[test]
+fn verified_issuers_graph_identity_matches_constrained_iri() {
+    let issued = resource(1, "https://w3id.org/sparq/vcq#verifiedIssuers".as_bytes(), 0);
+    assert(issued.identity() == crate::ops_core_suite::verified_issuers_graph().enc);
+}

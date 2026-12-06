@@ -55,7 +55,8 @@ pub enum ClosedOperator {
         edges: NodeId,
         seed: Option<ParameterId>,
         quantifier: PathQuantifier,
-        /// Named graph seed table and credential slot. The default graph uses `None`.
+        /// Named graph seed table and graph slot, including the reserved issuer slot.
+        /// The default graph uses `None`.
         scope: Option<(NodeId, u32)>,
     },
     PathMatch {
@@ -357,7 +358,7 @@ impl ClosedOperator {
                 w.id(*input);
                 w.id(*variable);
                 w.optional(*context);
-                w.predicate(predicate);
+                w.predicate(predicate, context.is_some(), false);
             }
             Self::Substitute { input, context } => {
                 w.byte(10);
@@ -372,7 +373,7 @@ impl ClosedOperator {
                 w.byte(4);
                 w.id(*input);
                 w.optional(*context);
-                w.predicate(predicate);
+                w.predicate(predicate, context.is_some(), false);
             }
             Self::Capture { input, row, parent } => {
                 w.byte(5);
@@ -521,14 +522,22 @@ impl Writer<'_> {
             }
         }
     }
-    fn predicate(&mut self, p: &Predicate) {
+    fn predicate(&mut self, p: &Predicate, with_context: bool, combined: bool) {
         match p {
             Predicate::Arithmetic(e) => {
-                self.byte(5);
+                // Arithmetic in a Boolean tree contributes a full column read profile.
+                // Standalone arithmetic already used that profile.
+                self.byte(match (with_context, combined) {
+                    (false, false) => 5,
+                    (true, false) => 8,
+                    (false, true) => 10,
+                    (true, true) => 11,
+                });
                 self.0.extend(e.canonical_bytes());
             }
             Predicate::Expression(e) => {
-                self.byte(0);
+                // Contextual predicates evaluate a row-aligned overlay of checked tables.
+                self.byte(if with_context { 9 } else { 0 });
                 self.expr(e);
             }
             Predicate::Exists(ids) => {
@@ -555,7 +564,7 @@ impl Writer<'_> {
             }
             Predicate::Not(a) => {
                 self.byte(2);
-                self.predicate(a);
+                self.predicate(a, with_context, combined);
             }
             Predicate::And(a, b) | Predicate::Or(a, b) => {
                 self.byte(if matches!(p, Predicate::And(..)) {
@@ -563,8 +572,8 @@ impl Writer<'_> {
                 } else {
                     4
                 });
-                self.predicate(a);
-                self.predicate(b);
+                self.predicate(a, with_context, true);
+                self.predicate(b, with_context, true);
             }
         }
     }

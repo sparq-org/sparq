@@ -10,12 +10,14 @@ use fixtures::{assert_engine, dataset, iri, FixtureEncoder, Workspace};
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
-    codegen::generate_operator_fixture,
+    codegen::{generate_enveloped, generate_operator_fixture},
+    credential::{assemble_issuer_dataset, SuiteEncoder, VERIFIED_ISSUER, VERIFIED_ISSUERS},
     credential_graphs::evaluate_cells_for_request,
-    interp::{evaluate, CredentialCells, EncodeTerm, ResultValue, Trace},
+    interp::{evaluate, evaluate_dataset, CredentialCells, EncodeTerm, ResultValue, Trace},
     lower::lower,
-    plan::Plan,
-    witness::prover_toml,
+    plan::{Operator, Plan},
+    plan_closed::ClosedOperator,
+    witness::{prover_toml, prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     Error,
 };
 
@@ -229,16 +231,8 @@ fn authenticated_path_endpoints_feed_the_checked_value_read() {
     ) else {
         return;
     };
-    use sparq_zk_query::{
-        codegen::generate_enveloped,
-        credential::{assemble_issuer_dataset, SuiteEncoder},
-        interp::evaluate_dataset,
-        plan::Operator,
-        plan_closed::ClosedOperator,
-        witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
-    };
     let rdf = "<urn:a> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
-    let query = "ASK { <urn:a> <urn:p>+ ?o FILTER(?o > 1) }";
+    let query = "ASK { <urn:a> <urn:p>+ ?o FILTER(?o + 1 = 3 || ?o = true) }";
     let policy = authenticated::canonical_policy();
     let credentials = [authenticated::canonical_sign(rdf, 0)];
     let digest = [7; 32];
@@ -268,6 +262,21 @@ fn authenticated_path_endpoints_feed_the_checked_value_read() {
     let prover = ProgramProver::new(&ws.0, &package.name).unwrap();
     let input = render(&trace);
     prover.execute(&input, "authenticated_path").unwrap();
+    let read = input
+        .lines()
+        .find(|line| line.starts_with("closed_reads_"))
+        .expect("arithmetic endpoint has a lexical read");
+    let changed_read = read.replacen("lexical=[50,", "lexical=[51,", 1);
+    assert_ne!(read, changed_read);
+    let error = prover
+        .execute(&input.replace(read, &changed_read), "changed_path_read")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("key disagrees with lexical form"),
+        "{error}"
+    );
     let reach = plan
         .nodes()
         .iter()
@@ -288,5 +297,119 @@ fn authenticated_path_endpoints_feed_the_checked_value_read() {
     let changed = input.replace("request_digest = [7,", "request_digest = [8,");
     assert_ne!(input, changed);
     assert!(prover.execute(&changed, "changed_path_digest").is_err());
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope() {
+    let Some(gate) = support::gate(
+        "authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let credentials = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:b> .",
+        0,
+    )];
+    let policy = authenticated::canonical_policy();
+    let digest = [7; 32];
+    let dataset = assemble_issuer_dataset(&credentials, &policy.trust_members, digest).unwrap();
+    let document = &credentials[0].credential.document;
+    let nquads =
+        format!("{document}_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n");
+    let engine_dataset = sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap();
+    let evidence = EnvelopeWitness::default();
+    let queries = [
+        (
+            format!("ASK {{ ?s <{VERIFIED_ISSUER}>+ <urn:issuer> }}"),
+            false,
+        ),
+        (
+            "ASK { ?s !<https://www.w3.org/2018/credentials#issuer> <urn:issuer> }".into(),
+            false,
+        ),
+        (
+            format!(
+                "ASK {{
+                GRAPH <{VERIFIED_ISSUERS}> {{
+                    ?s <{VERIFIED_ISSUER}>+ <urn:issuer> .
+                    ?s !<urn:unrelated> <urn:issuer> .
+                    ?s <urn:missing>? ?s
+                }}
+                MINUS {{ ?s <urn:missing>? ?s }}
+            }}"
+            ),
+            true,
+        ),
+    ];
+    for (query, expected) in queries {
+        let plan = lower(
+            &query,
+            Bounds {
+                rows_per_table: 8,
+                ..B
+            },
+        )
+        .unwrap();
+        let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+        fixtures::assert_engine_on_graph(&query, &engine_dataset, &trace.result, &SuiteEncoder);
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+        let render = |trace: &Trace| {
+            prover_toml_enveloped(
+                &plan,
+                &credentials,
+                trace,
+                digest,
+                [3; 32],
+                EnvelopeInput {
+                    policy: &policy,
+                    evidence: &evidence,
+                    revealed: None,
+                },
+            )
+            .unwrap()
+        };
+        let package = generate_enveloped(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let prover = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let input = render(&trace);
+        prover.execute(&input, "issuer_scope").unwrap();
+
+        let (i, node) = plan
+            .nodes()
+            .iter()
+            .enumerate()
+            .find(|(i, node)| {
+                matches!(
+                    node.operator,
+                    Operator::Closed(
+                        ClosedOperator::PathReach { .. } | ClosedOperator::PathNegated { .. }
+                    )
+                ) && (trace.tables[*i].rows.is_empty() != expected)
+            })
+            .unwrap();
+        let table = &mut trace.tables[i].rows;
+        if table.pop().is_none() {
+            table.push(vec![Default::default(); node.output.variables.len()]);
+        }
+        assert!(prover
+            .execute(&render(&trace), "changed_issuer_path_table")
+            .is_err());
+        let changed = input.replace(
+            &format!("result = {expected}\n"),
+            &format!("result = {}\n", !expected),
+        );
+        assert_ne!(input, changed);
+        assert!(prover
+            .execute(&changed, "changed_issuer_path_answer")
+            .is_err());
+        let changed = input.replace("request_digest = [7,", "request_digest = [8,");
+        assert_ne!(input, changed);
+        assert!(prover
+            .execute(&changed, "changed_issuer_path_digest")
+            .is_err());
+    }
     support::complete(gate);
 }

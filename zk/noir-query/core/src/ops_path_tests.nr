@@ -77,3 +77,29 @@ fn path_rejects_changed_metadata_for_same_endpoint_identity() {
     out.rows[0][1].key = 3;
     reach(graph(evidence), unit_context(), edges, iri(1), false, true, out);
 }
+
+#[test(should_fail_with = "table order")]
+fn path_rejects_out_of_order_pairs() {
+    let evidence = [[1, 2], [1, 3]];
+    let edges: Table<2, 2> = pairs(evidence);
+    let out: Table<2, 2> = pairs([[1, 3], [1, 2]]);
+    reach(graph(evidence), unit_context(), edges, iri(1), false, true, out);
+}
+
+#[test(should_fail_with = "table padding")]
+fn path_rejects_unused_pair_payload() {
+    let evidence = [[1, 2]];
+    let edges: Table<2, 2> = pairs(evidence);
+    let mut out = edges;
+    out.rows[1] = [iri(1), iri(2)];
+    reach(graph(evidence), unit_context(), edges, iri(1), false, true, out);
+}
+
+#[test(should_fail_with = "table capacity")]
+fn path_rejects_out_of_bounds_length() {
+    let evidence = [[1, 2], [1, 3]];
+    let edges: Table<2, 2> = pairs(evidence);
+    let mut out = edges;
+    out.len = 3;
+    reach(graph(evidence), unit_context(), edges, iri(1), false, true, out);
+}

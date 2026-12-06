@@ -114,20 +114,17 @@ pub fn bind<let A: u32, let R: u32, let V: u32>(
 }
 
 pub fn negated<let D: u32, let C: u32, let VC: u32, let P: u32, let R: u32, let V: u32>(
-    dataset: Dataset<D>, context: Table<C, VC>, excluded: [TermCell; P], slots: [u32; 2],
+    mut dataset: Dataset<D>, context: Table<C, VC>, excluded: [TermCell; P], slots: [u32; 2],
     constants: [TermCell; 2], out: Table<R, V>,
 ) {
-    let mut enabled = dataset.active;
-    let mut triples = dataset.rows;
     for i in 0..D {
-        enabled[i] = enabled[i] & (context.len > 0);
         for j in 0..P {
-            enabled[i] = enabled[i] & !same_term(triples[i][1], excluded[j]);
+            dataset.active[i] = dataset.active[i] & !same_term(dataset.rows[i][1], excluded[j]);
         }
         // The surviving predicate is existential. Clearing this position lets
         // the scan check one binding per endpoint pair across all predicates.
-        triples[i][1] = unbound();
+        dataset.rows[i][1] = unbound();
     }
-    crate::ops_core::scan(triples, enabled, [slots[0], V, slots[1]],
+    crate::ops_closed_dataset::scan(dataset, context, [slots[0], V, slots[1]], [VC; 3],
         [constants[0], unbound(), constants[1]], out);
 }

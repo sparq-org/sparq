@@ -9,9 +9,9 @@
 //! replaces this stand-in with its policy and envelope integration. This profile is research code and is not externally audited.
 use crate::{
     capacity::Bounds,
-    credential::{Credential, SuiteEncoder},
-    interp::{Cell, CredentialCells, EncodeTerm, Row},
-    plan::{Operator, Plan, Slot, Var},
+    credential::{Credential, SuiteEncoder, VERIFIED_ISSUERS},
+    interp::{Cell, CredentialCells, Dataset, EncodeTerm},
+    plan::{Operator, Plan},
     plan_closed::ClosedOperator,
     Error,
 };
@@ -147,103 +147,6 @@ pub(crate) fn is_profile(plan: &Plan) -> bool {
         )
     })
 }
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn scan(
-    pattern: &[Slot; 3],
-    vars: &[Var],
-    context: Option<&[Cell]>,
-    ctxvars: &[Var],
-    selection: (Option<u32>, bool),
-    credentials: &[CredentialCells],
-    params: &[Option<Cell>],
-    names: &[Cell],
-) -> Result<Vec<Row>, Error> {
-    let (credential, include_issuers) = selection;
-    if !ctxvars.is_empty() && context.is_none() {
-        return Ok(vec![]);
-    }
-    let source = scan_source(credential, include_issuers, credentials, names, false)?;
-    let mut seen = std::collections::BTreeSet::new();
-    let mut rows = vec![];
-    for q in source {
-        if !seen.insert(crate::interp::row_key(&q)) {
-            continue;
-        }
-        let mut row = vec![Cell::default(); vars.len()];
-        let mut matches = true;
-        for (i, s) in pattern.iter().enumerate() {
-            match s {
-                Slot::Parameter(p) => matches &= q[i].same_term(params[*p as usize].expect("term")),
-                Slot::Variable(v) => {
-                    let outer = ctxvars
-                        .iter()
-                        .position(|a| a == v)
-                        .and_then(|c| context.map(|r| r[c]))
-                        .unwrap_or_default();
-                    if outer.bound {
-                        matches &= q[i].same_term(outer);
-                    } else {
-                        let col = vars.iter().position(|a| a == v).expect("scan column");
-                        matches &= !row[col].bound || row[col].same_term(q[i]);
-                        row[col] = q[i];
-                    }
-                }
-            }
-        }
-        if matches {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
-}
-
-pub(crate) fn scan_source(
-    credential: Option<u32>,
-    include_issuers: bool,
-    credentials: &[CredentialCells],
-    names: &[Cell],
-    // The compiled path dataset lays out synthetic issuer rows after all quads.
-    append_issuers: bool,
-) -> Result<Vec<[Cell; 3]>, Error> {
-    let mut source = vec![];
-    let mut issuer_rows = vec![];
-    if let Some(c) = credential {
-        if let Some(c) = credentials.get(c as usize) {
-            source.extend(c.quads.iter().map(|q| [q[0], q[1], q[2]]));
-        }
-    } else {
-        let issuer = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(ISSUER).into())?;
-        let predicate =
-            SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
-        for (i, c) in credentials.iter().enumerate() {
-            let mut named = None;
-            for q in &c.quads {
-                source.push([q[0], q[1], q[2]]);
-                if include_issuers && q[1].same_term(issuer) {
-                    if q[2].kind != 1 || named.is_some_and(|v: Cell| !v.same_term(q[2])) {
-                        return Err(Error::Invalid("credential issuer field".into()));
-                    }
-                    named = Some(q[2]);
-                }
-            }
-            if let Some(issuer) = named {
-                let row = [
-                    names.get(i).copied().unwrap_or(name(i as u32)?),
-                    predicate,
-                    issuer,
-                ];
-                if append_issuers {
-                    issuer_rows.push(row);
-                } else {
-                    source.push(row);
-                }
-            }
-        }
-    }
-    source.extend(issuer_rows);
-    Ok(source)
-}
-
 /// Complete suite cells for the credential-scoped graph profile.
 pub fn cells(credentials: &[Credential]) -> Result<Vec<CredentialCells>, Error> {
     credentials
@@ -458,9 +361,15 @@ pub fn evaluate_cells_for_request(
 ) -> Result<crate::interp::Trace, Error> {
     let mut quads = vec![];
     let mut counts = vec![];
+    let issuer_graph = is_profile(plan)
+        .then(|| SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into()))
+        .transpose()?;
+    let issuer_property = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(ISSUER).into())?;
+    let predicate = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
     for (i, c) in credentials.iter().enumerate() {
         counts.push(c.quads.len());
         let graph = crate::credential::credential_graph(digest, i as u32)?;
+        let mut issuer = None;
         for q in &c.quads {
             if q[3].bound {
                 return Err(Error::Unsupported("credential named graph".into()));
@@ -472,9 +381,19 @@ pub fn evaluate_cells_for_request(
                 return Err(Error::Invalid("credential blank-node scope".into()));
             }
             quads.push([q[0], q[1], q[2], graph]);
+            if issuer_graph.is_some() && q[1].same_term(issuer_property) {
+                if q[2].kind != 1 || issuer.is_some_and(|v: Cell| !v.same_term(q[2])) {
+                    return Err(Error::Invalid("credential issuer field".into()));
+                }
+                issuer = Some(q[2]);
+            }
+        }
+        if let (Some(issuer), Some(issuer_graph)) = (issuer, issuer_graph) {
+            quads.push([graph, predicate, issuer, issuer_graph]);
         }
     }
-    check_trace(plan, crate::interp::evaluate_dataset(plan, &crate::interp::Dataset { quads, counts }, encoder)?)
+    let dataset = Dataset { quads, counts, graph_request: Some(digest), issuer_graph };
+    check_trace(plan, crate::interp::evaluate_dataset(plan, &dataset, encoder)?)
 }
 /// Evaluate authenticated credentials under the verifier-owned graph policy.
 pub fn evaluate(plan: &Plan, credentials: &[Credential]) -> Result<crate::interp::Trace, Error> {
@@ -488,21 +407,7 @@ pub fn evaluate_for_request(
     digest: [u8; 32],
 ) -> Result<crate::interp::Trace, Error> {
     check_issuer_registry(plan, credentials)?;
-    let cells = cells(credentials)?;
-    let mut quads = vec![];
-    let mut counts = vec![];
-    for (i, c) in cells.iter().enumerate() {
-        let graph = crate::credential::credential_graph(digest, i as u32)?;
-        counts.push(c.quads.len());
-        for q in &c.quads {
-            quads.push([q[0], q[1], q[2], graph]);
-        }
-    }
-    check_trace(plan, crate::interp::evaluate_dataset(
-        plan,
-        &crate::interp::Dataset { quads, counts },
-        &SuiteEncoder,
-    )?)
+    evaluate_cells_for_request(plan, &cells(credentials)?, &SuiteEncoder, digest)
 }
 
 fn check_trace(plan: &Plan, trace: crate::interp::Trace) -> Result<crate::interp::Trace, Error> {

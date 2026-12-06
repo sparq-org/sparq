@@ -18,13 +18,18 @@ fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
 }
 fn corpus() -> Value {
-    serde_json::from_str(
+    let mut corpus: Value = serde_json::from_str(
         &std::fs::read_to_string(
             root().join("zk/sparql-evaluator/fixtures/conformance/cases.json"),
         )
         .unwrap(),
     )
-    .unwrap()
+    .unwrap();
+    let local: Vec<Value> =
+        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
+            .unwrap();
+    corpus["cases"].as_array_mut().unwrap().extend(local);
+    corpus
 }
 fn merged_manifest() -> Value {
     let mut m: Value = serde_json::from_str(
@@ -89,6 +94,17 @@ const B: Bounds = Bounds {
     quads_per_credential: 16,
     rows_per_table: 4,
 };
+
+#[test]
+fn workspaces_for_the_same_plan_can_coexist() {
+    let plan = lower("ASK {}", B).unwrap();
+    let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+    let first = Workspace::new(&package);
+    let second = Workspace::new(&package);
+    assert_ne!(first.0, second.0);
+    drop(first);
+    assert!(second.0.join("Nargo.toml").is_file());
+}
 
 #[test]
 fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {

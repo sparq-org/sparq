@@ -9,7 +9,7 @@ pub(super) fn evaluate(
     node: &Node,
     plan: &Plan,
     tables: &[Table],
-    dataset: &[[Cell; 4]],
+    default_graph: &[[Cell; 4]],
     input_dataset: &Dataset,
     params: &[Option<Cell>],
 ) -> Result<Vec<Row>, Error> {
@@ -25,40 +25,38 @@ pub(super) fn evaluate(
         );
     if needs_graphs
         && !input_dataset.counts.is_empty()
-        && !input_dataset.quads.iter().any(|q| q[3].bound)
+        && input_dataset.graph_request.is_none()
     {
         return Err(Error::Unsupported(
             "complete credential graph view; use evaluate_cells_for_request or evaluate_for_request"
                 .into(),
         ));
     }
-    let credentials = complete_credentials(input_dataset)?;
-    let credentials = credentials.as_slice();
-    let names = (0..credentials.len())
-        .map(|i| {
-            input_dataset
-                .quads
-                .iter()
-                .find(|q| q[3].bound && q[3].scope == i as u32 + 1)
-                .map(|q| Ok(q[3]))
-                .unwrap_or_else(|| crate::credential_graphs::name(i as u32))
-        })
-        .collect::<Result<Vec<_>, Error>>()?;
+    let graph_name = |index| {
+        if index == plan.capacity.credentials {
+            Ok(input_dataset.issuer_graph)
+        } else {
+            crate::credential::credential_graph(input_dataset.graph_request.unwrap_or_default(), index)
+                .map(Some)
+        }
+    };
     let rows = |id: NodeId| &tables[id as usize].rows;
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &node.output.variables;
+    let selected_graph = |index| {
+        let graph = graph_name(index)?;
+        Ok::<_, Error>(input_dataset
+            .quads
+            .iter()
+            .filter(move |q| graph.is_some_and(|g| q[3].same_term(g))))
+    };
     let path_source = |scope: Option<(NodeId, u32)>| {
-        if scope.is_some() || crate::credential_graphs::is_profile(plan) {
-            crate::credential_graphs::scan_source(
-                scope.map(|(_, credential)| credential),
-                true,
-                credentials,
-                &names,
-                true,
-            )
-        } else {
-            Ok(dataset.iter().map(|q| [q[0], q[1], q[2]]).collect())
-        }
+        let triple = |q: &[Cell; 4]| [q[0], q[1], q[2]];
+        let triples = match scope {
+            Some((_, index)) => selected_graph(index)?.map(triple).collect(),
+            None => default_graph.iter().map(triple).collect::<Vec<_>>(),
+        };
+        Ok::<_, Error>(triples)
     };
     let context_row = |context: Option<NodeId>, base_vars: &[Var], base: &[Cell]| {
         let mut all = base_vars.to_vec();
@@ -85,7 +83,7 @@ pub(super) fn evaluate(
     Ok(match op {
         C::Join {left,right} => crate::interp_closed_join::evaluate(&tables[*left as usize],schema(*left),&tables[*right as usize],schema(*right),vars,node.output.capacity as usize)?.into_iter().map(|(row,_)|row).collect(),
         C::CredentialProfile { literal_types, .. } => {
-            crate::credential_graphs::check_literal_types(*literal_types, credentials)?;
+            crate::credential_graphs::check_literal_types(*literal_types, &complete_credentials(input_dataset)?)?;
             vec![vec![]]
         }
         C::GraphScan {
@@ -93,64 +91,16 @@ pub(super) fn evaluate(
             selector,
             context,
         } => {
-            if context.is_some_and(|c| rows(c).is_empty()) {
-                vec![]
-            } else {
-                let mut output = vec![];
-                for (c, data) in credentials.iter().enumerate() {
-                    let name = names[c];
-                    let captured = context
-                        .and_then(|id| {
-                            rows(id).first().map(|r| match selector {
-                                Slot::Variable(v) => lookup(schema(id), r, *v),
-                                Slot::Parameter(p) => params[*p as usize].expect("graph selector"),
-                            })
-                        })
-                        .unwrap_or_else(|| match selector {
-                            Slot::Parameter(p) => params[*p as usize].expect("selector"),
-                            _ => Cell::default(),
-                        });
-                    if captured.bound && !captured.same_term(name) {
-                        continue;
-                    }
-                    let ctxvars = context.map(schema).unwrap_or(&[]);
-                    let ctxrow = context.and_then(|id| rows(id).first().map(Vec::as_slice));
-                    let mut found = crate::credential_graphs::scan(
-                        pattern,
-                        vars,
-                        ctxrow,
-                        ctxvars,
-                        (Some(c as u32), false),
-                        credentials,
-                        params,
-                        &names,
-                    )?;
-                    if let Slot::Variable(v) = selector {
-                        if !captured.bound {
-                            let col = vars.iter().position(|a| a == v).expect("graph column");
-                            found.retain_mut(|r| {
-                                let compatible = !r[col].bound || r[col].same_term(name);
-                                r[col] = name;
-                                compatible
-                            });
-                        }
-                    }
-                    let _ = data;
-                    output.extend(found);
-                }
-                output
-            }
+            let slots = [pattern[0].clone(), pattern[1].clone(), pattern[2].clone(), selector.clone()];
+            scan_rows(
+                &slots,
+                vars,
+                input_dataset.quads.iter().filter(|q| q[3].bound),
+                params,
+                context.map(|c| (schema(c), rows(c).first().map(Vec::as_slice))),
+            )
         }
-        C::DatasetScan { pattern } => crate::credential_graphs::scan(
-            pattern,
-            vars,
-            None,
-            &[],
-            (None, true),
-            credentials,
-            params,
-            &names,
-        )?,
+        C::DatasetScan { pattern } => scan_rows(pattern, vars, default_graph.iter(), params, None),
         C::PathReach {
             edges,
             seed,
@@ -340,10 +290,7 @@ pub(super) fn evaluate(
             name,
             selector,
         } => {
-            let graph = names
-                .get(*name as usize)
-                .copied()
-                .unwrap_or(crate::credential_graphs::name(*name)?);
+            let graph = graph_name(*name)?;
             let selected = match selector {
                 Slot::Parameter(p) => params[*p as usize].expect("graph selector"),
                 Slot::Variable(v) => rows(*context)
@@ -351,8 +298,9 @@ pub(super) fn evaluate(
                     .map(|r| lookup(schema(*context), r, *v))
                     .unwrap_or_default(),
             };
-            if (*credential as usize) < credentials.len()
-                && (!selected.bound || selected.same_term(graph))
+            let present = *credential == plan.capacity.credentials
+                || (*credential as usize) < input_dataset.counts.len();
+            if present && graph.is_some_and(|graph| !selected.bound || selected.same_term(graph))
             {
                 rows(*context).clone()
             } else {
@@ -365,10 +313,7 @@ pub(super) fn evaluate(
             name,
             selector,
         } => {
-            let graph = names
-                .get(*name as usize)
-                .copied()
-                .unwrap_or(crate::credential_graphs::name(*name)?);
+            let Some(graph) = graph_name(*name)? else { return Ok(vec![]) };
             let mut output = vec![];
             if let Some(c) = rows(*context).first() {
                 for row in rows(*input) {
@@ -400,19 +345,11 @@ pub(super) fn evaluate(
             context,
             credential,
         } => {
-            if rows(*context).is_empty() {
-                vec![]
+            let capture = Some((schema(*context), rows(*context).first().map(Vec::as_slice)));
+            if let Some(index) = credential {
+                scan_rows(pattern, vars, selected_graph(*index)?, params, capture)
             } else {
-                crate::credential_graphs::scan(
-                    pattern,
-                    vars,
-                    rows(*context).first().map(Vec::as_slice),
-                    schema(*context),
-                    (*credential, crate::credential_graphs::is_profile(plan)),
-                    credentials,
-                    params,
-                    &names,
-                )?
+                scan_rows(pattern, vars, default_graph.iter(), params, capture)
             }
         }
         C::BindBoolean {
@@ -532,6 +469,9 @@ fn complete_credentials(dataset: &Dataset) -> Result<Vec<CredentialCells>, Error
     let mut credentials = vec![CredentialCells { quads: vec![] }; dataset.counts.len()];
     let named = dataset.quads.iter().any(|q| q[3].bound);
     for q in &dataset.quads {
+        if dataset.issuer_graph.is_some_and(|graph| q[3].same_term(graph)) {
+            continue;
+        }
         if q[3].bound {
             if q[3].kind != 2 || q[3].scope == 0 || q[3].scope as usize > credentials.len() {
                 return Err(Error::Invalid("credential graph identity".into()));

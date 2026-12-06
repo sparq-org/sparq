@@ -20,6 +20,13 @@ if (!checked.verified) throw new Error(checked.reason);
 ```
 
 The verifier stores its own request and supplies that copy to `verify`.
+
+The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+The catalogue pins the keys for the resulting programs. Finish outstanding requests
+with the package version that issued them, or issue fresh requests after upgrading.
+A holder using the refreshed catalogue refuses a request with an older plan hash with
+`stored request reconstruction differs`.
+
 `policy` requires `bounds`, `trustedIssuers` and `audience`. Bounds contain
 `credentials`, `quadsPerCredential` and `rowsPerTable`; trusted issuers are suite
 public keys. `credentialQuadBounds` optionally refines ordered credential slots.
@@ -34,13 +41,30 @@ query proving, it must include a credential root typed as VerifiableCredential
 and its issuer IRI. The proof configuration must name its verification-method
 IRI. Both must match an authorized trust member; arbitrary signed graphs without
 these properties receive a named refusal.
-Canonical evaluation also includes the method's verified issuer assertions,
-constructed in Rust from the authenticated trust members.
+The default graph is the merge of credential claims. The method derives
+`vcq:verifiedIssuer` assertions from the authenticated trust members and places them
+in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
+credential graphs and that reserved graph.
 `notBefore` and `notAfter` are Unix seconds; defaults start at request creation
 and end an hour later. `maxResultSize` defaults to the table bound and
 `maxPresentationBytes` to sixteen mebibytes. `inputCommitment` optionally binds
 an agreed salted dataset commitment. Bounds and policy values come from the stored
 request and never from presentation structure.
+
+Set `policy.signatureMode` to `'revealed'` when creating the verifier's request.
+The default is `'hidden'`. The issuer signature and per-slot signer key are
+private witnesses, and the circuit computes the signed digest and verifies
+the signature. Revealed mode changes the request digest and uses the same
+catalogue plan and key. The verifier reconstructs the mode from its stored request.
+In revealed mode the presentation carries `signatureMode: 0` and one
+`revealedSignatures` entry per credential in slot order. Each entry contains a
+32-byte signed digest word (`message`), the signer's compressed `publicKey` and
+the issuer Schnorr `signatureHex`, all in hex. These disclosures link repeated
+presentations of the same credential. The verifier checks the signatures and
+trusted keys before proof verification. The circuit binds the disclosed digest
+and key encodings to the credential openings and the verifier's issuer root.
+Hidden presentations carry `signatureMode: 1`. Credential openings, presentation
+salts and query traces are private in both modes.
 
 Nonce and test seeds are full hexadecimal byte strings. Returned nonce strings
 are canonical lowercase hexadecimal. Production `secretKeyHex` is opaque random
@@ -104,8 +128,11 @@ slots the proof used, so do not read the two fields the same way),
 holder binding), `fresh` with the consumed
 challenge, `complete` relative to the presented roots, and the bound `issuerRoot`
 and canonical `trustMembers` authorization set.
-Membership keeps the individual signer hidden; the trust list does not claim that
-every listed key signed a presented credential. `status`, `validityTime`,
+The report lists the authorized roster in both modes. Hidden mode omits the issuer
+signature and per-slot public key from the disclosure list. The released answer or
+trust roster can still identify the signer. In revealed mode
+`presentation.revealedSignatures` identifies the signer for each credential slot.
+`status`, `validityTime`,
 `earliestCreated` and `tableRowBounds` appear only when the request enforces them;
 no per-predicate issuer guarantees are reported.
 
@@ -186,9 +213,17 @@ step; authenticated compilation follows the catalogue's compiler-agreement polic
 Operator compiler agreement is a live-toolchain ratchet: every passing operator
 program, including those that pull in the XPath library, must reach ABI and
 bytecode agreement. Key agreement is claimed only up to the WebAssembly prover
-bound below; a larger program is recorded separately with its native key. The maintainer source
-snapshot carries the query core and tagged dependencies as local files, so native
-witness execution needs no network or warmed user dependency cache.
+bound below. A larger program is recorded separately, and a live check retains
+its native key. Above that bound, a program on which the WebAssembly compiler
+traps for memory keeps its native key with no agreement claim, and a program
+beyond the bundled CRS is counted with no claim at all. The evidence summary
+counts both. CI reuses completed checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where
+entries bind the program contents, toolchain versions and native binary pins,
+bundled CRS pins, and agreement code.
+Cache hits publish only the result JSON, marked `cached`, in the program evidence
+directory. The maintainer source snapshot carries the query core and tagged
+dependencies as local files, so native witness execution needs no network or
+warmed user dependency cache.
 
 The maintainer prepack check refuses missing or mismatched assets and dependencies.
 Consumer tarballs include bindings, dependencies, sources, catalogue artifacts
@@ -210,10 +245,24 @@ The offline wrapper also works before a build, directly from a source checkout.
 `build-circuits.mjs` regenerates missing catalogue artifacts and checks their pins.
 Its `--cache` directory retains completed native compilations; `--cases` accepts
 query/bounds profiles and `--write-pins` explicitly updates maintainer pins.
+When the source bundle changes, a pin update must include every catalogue plan.
+With the same bundle, the builder regenerates omitted examples and requires
+their build-input digests to match the existing pins.
+The builder stages the bundle, rebuilt programs and keys, and new catalogue.
+It publishes under an OS file lock acquired through Python 3 after every selected
+build succeeds and the catalogue revision still matches. The next writer rolls
+back an interrupted publication using the staged backups. Unchanged catalogue
+contents require no rewrite. Retry if another publisher holds the lock or has
+updated the catalogue.
+`sources.mjs` uses the same lock and regenerates the bundle only when it matches
+the existing catalogue pin.
 `CARGO_BUILD_JOBS` also bounds concurrent catalogue builds, defaulting to serial
 when unset. Duplicate plan hashes share a build and must generate identical sources.
-Cached source paths through symbolic links are refused; staging replaces ordinary
-cached files without modifying another hard link's contents.
+The build-input pin covers the generated files, the library bundle and the
+toolchain pins. It also selects the cache directory for the program and key.
+The builder stages each native build in a temporary directory and renames it
+into the cache after both commands succeed and the key is nonempty. It
+regenerates cache entries from older versions on demand.
 Catalogue checks derive each example's plan again through Rust and reject stale
 key or program files left over from a rebuild. An example's optional `envelope`
 (`holder`, `status`, `validity`, `freshness`, `tableRowBounds`, `openingProfile`)
