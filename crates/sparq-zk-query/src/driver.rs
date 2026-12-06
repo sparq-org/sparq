@@ -272,7 +272,6 @@ impl Compiler {
         let input = witness::render_authorized(
             &plan,
             credentials,
-            &issuers,
             &trace,
             request.digest(),
             salt,
@@ -375,7 +374,6 @@ fn release_vocabulary(credentials: &[Credential], vocabulary: &[Term]) -> Result
             terms.extend([quad.subject.into(), quad.predicate.into(), quad.object]);
         }
     }
-    terms.push(oxrdf::NamedNode::new_unchecked(crate::credential::VERIFIED_ISSUER).into());
     Ok(terms)
 }
 
@@ -475,21 +473,22 @@ mod tests {
             }],
             ..Default::default()
         };
-        let plan = lower(
-            "SELECT ?p WHERE {?s ?p ?o}",
-            Bounds {
-                credentials: 1,
-                quads_per_credential: 4,
-                rows_per_table: 4,
-            },
-        )
-        .unwrap();
         let dataset =
             crate::credential::assemble_issuer_dataset(&data, &policy.trust_members, [7; 32])
                 .unwrap();
-        let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
         let terms = release_vocabulary(&data, &[]).unwrap();
-        let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
-        assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result);
+        for query in [
+            "SELECT ?p WHERE {?s ?p ?o}",
+            "SELECT ?graph ?p WHERE {GRAPH ?graph {?s ?p ?o}}",
+        ] {
+            let plan = lower(
+                query,
+                Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 4 },
+            )
+            .unwrap();
+            let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            let answer = Answer::release(&trace.result, &plan, &terms, &SuiteEncoder).unwrap();
+            assert_eq!(answer.encode(&SuiteEncoder).unwrap(), trace.result);
+        }
     }
 }

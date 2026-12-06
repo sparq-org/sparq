@@ -17,6 +17,7 @@
     "exists-correlated-filter",
     "exists-filter-only-outer-variable",
     "exists-minus-disjoint-domain-after-substitution",
+    "exists-mixed-arithmetic-boolean",
     "filter-error-removes-only-error-row",
     "in-match-survives-error",
     "join-shared-variable",

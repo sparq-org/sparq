@@ -654,22 +654,24 @@ mod literal_tests {
     use super::*;
 
     #[test]
-    fn noir_verified_issuer_predicate_is_a_literal_equal_to_the_suite() {
-        use crate::interp::EncodeTerm;
-        let term = oxrdf::NamedNode::new_unchecked(crate::credential::VERIFIED_ISSUER).into();
-        let expected = crate::credential::SuiteEncoder.encode(&term).unwrap().enc;
+    fn noir_issuer_vocabulary_matches_the_suite() {
+        use crate::{credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS}, interp::EncodeTerm};
         let source = include_str!("../../../zk/noir-query/core/src/ops_core_suite.nr");
-        let literal = source
-            .split("pub global VERIFIED_ISSUER_ENCODING: Field = ")
-            .nth(1)
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap();
-        assert_eq!(
-            field(expected).unwrap(),
-            field_from_hex_str_strict(literal).unwrap()
-        );
+        for (iri, constant) in [
+            (VERIFIED_ISSUER, "VERIFIED_ISSUER_ENCODING"),
+            (VERIFIED_ISSUERS, "VERIFIED_ISSUERS_ENCODING"),
+        ] {
+            let term = oxrdf::NamedNode::new_unchecked(iri).into();
+            let expected = crate::credential::SuiteEncoder.encode(&term).unwrap().enc;
+            let literal = source
+                .split_once(&format!("pub global {constant}: Field = "))
+                .unwrap()
+                .1
+                .split_once(';')
+                .unwrap()
+                .0;
+            assert_eq!(field(expected).unwrap(), field_from_hex_str_strict(literal).unwrap());
+        }
     }
 
     #[test]

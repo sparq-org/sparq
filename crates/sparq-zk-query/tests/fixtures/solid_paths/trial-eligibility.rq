@@ -2,7 +2,9 @@ PREFIX vcq: <https://w3id.org/sparq/vcq#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT DISTINCT ?result WHERE {
-  ?prac vcq:verifiedIssuer <urn:fictional:trial-eligibility:practice> .
+  GRAPH vcq:verifiedIssuers {
+    ?prac vcq:verifiedIssuer <urn:fictional:trial-eligibility:practice> .
+  }
   GRAPH ?prac { ?subject <urn:claim:trial.age> ?age ;
                          <urn:claim:trial.diagnosis> ?dx ;
                          <https://w3id.org/jeswr/awp#periodStart> ?from ;

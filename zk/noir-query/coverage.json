@@ -10,6 +10,7 @@
   "evidence": {
     "layer": "circuit_execution",
     "corpus": "../sparql-evaluator/fixtures/conformance/cases.json",
+    "compiler_fixtures": "fixtures/conformance.json",
     "runner": "../../crates/sparq-zk-query/tests/coverage.rs",
     "command": "cargo test -p sparq-zk-query --test coverage -- --include-ignored",
     "guest_proof_coverage": "not_asserted",
@@ -169,8 +170,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#neg-exists",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "exists-correlated-filter",
-        "exists-filter-only-outer-variable"
+        "exists-filter-only-outer-variable",
+        "exists-mixed-arithmetic-boolean"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -247,10 +248,22 @@
     {
       "id": "named_graphs",
       "spec": "https://www.w3.org/TR/sparql11-query/#queryDataset",
-      "status": "not_attempted",
-      "positive_cases": [],
-      "rejection_cases": [],
-      "guest_proof_evidence": "not_asserted"
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "noir:ops_core_suite::verified_issuer_assertion_is_in_the_reserved_graph"
+      ],
+      "rejection_cases": [
+        "noir:ops_closed_graph::graph_name_rejects_other_iris"
+      ],
+      "guest_proof_evidence": "not_asserted",
+      "evidence": {
+        "layer": "isolated_gadget_execution",
+        "corpus": "core/src/ops_core_suite.nr",
+        "runner": "nargo test --program-dir zk/noir-query/core",
+        "guest_proof_coverage": "not_asserted",
+        "full_w3c_conformance": false,
+        "negative_cases_are_feature_support": false
+      }
     },
     {
       "id": "not_exists",
@@ -258,7 +271,6 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "not-exists-correlated",
-        "not-exists-correlated-filter",
         "not-exists-fixed-pattern-removes-all"
       ],
       "rejection_cases": [],
@@ -516,8 +528,11 @@
     {
       "id": "exists_complex_bodies",
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "exists-correlated-filter",
+        "not-exists-correlated-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1554,6 +1569,10 @@
     },
     {
       "id": "exists-filter-only-outer-variable",
+      "status": "passing"
+    },
+    {
+      "id": "exists-mixed-arithmetic-boolean",
       "status": "passing"
     },
     {

@@ -14,10 +14,12 @@ Constants are public parameters. Plan encodings include parameter kinds, wiring,
 capacities, the generation mode and each expression constant's datatype class, but no values or
 variable names, so equal plan hashes generate identical programs. Constant membership lists use a
 fixed parameter block and public active length; values and list lengths preserve the shape.
-Rows use lexicographic term encoding order in schema order. Core SCAN uses private `target[D]` and `source[R]`
-indices to check completeness, uniqueness and the first matching source payload. Closed graph scans use a separate relation.
-Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence via destination ranks.
-Leading projections preserve order. Other projections and SELECT check stable permutations. DISTINCT collapses adjacent identical rows.
+Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
+`target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
+source payload. Default scans mask the reserved issuer slots. Closed graph scans match
+graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
+complete stable subsequence by destination rank. Leading projections preserve row order.
+Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
 
 The expression dispatcher uses the shared comparison, boolean and membership
 gadgets. Its value, SPARQL error and capacity channels remain separate. Capacity is
@@ -26,9 +28,11 @@ Value consumers admit integer, decimal, date, dateTime, boolean and string datat
 Identity operations use the authenticated kind, lexical form, datatype and language.
 Unsupported value datatypes, excess bytes and value ranges receive named refusals.
 
-Each credential gets a request-scoped named graph and a default `vcq:verifiedIssuer` assertion.
-GRAPH reads authenticated named facts; default and correlated scans read the complete merge.
-Target execution and proof evidence remain separate from lowering and source generation.
+The default graph contains only the merged credential claims. Each credential also gets a
+request-scoped named graph. The reserved named graph
+`<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
+assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
+Default and correlated default scans read the complete claim merge.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
 path length before bounded padding. The public accepted-snapshot set depth is separate.
@@ -88,15 +92,13 @@ The existing `new_authenticated_with_policy` accepts verifier-stored policy word
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
 Both reconstruct public policy from the stored request. Each credential opens once;
-its named graph and default verified-issuer assertion share one fixed slot index.
+its named graph and the subject of its verified-issuer assertion share one fixed slot index.
 
-Host planning, lowering, interpretation, generation, layout, requests and presentations build for WebAssembly.
-`method::Prepared`, `method::Presentation`, `Request::plan` and `Answer::release` are portable; Compiler is native.
-Authenticated Node delivery follows the native catalogue and prover-backend decision.
-The agreement ratchet compares native/WebAssembly bytecode and keys for each passing
-operator plan, XPath plans included; committed manifests load unchanged.
-Run native execution with `cargo test -p sparq-zk-query --test execution -- --ignored`, or use
-`cargo test -p sparq-zk-query -- --include-ignored` for the full live suite.
+Planning, interpretation, generation, layout, requests and presentations build for WebAssembly.
+Authenticated Node delivery uses the native catalogue. `method::Compiler` runs natively.
+The agreement ratchet compares native and WebAssembly bytecode and keys for every passing
+operator plan. Run `cargo test -p sparq-zk-query --test execution -- --ignored`
+for live execution or `cargo test -p sparq-zk-query -- --include-ignored` for the full live suite.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
 native proof sweep. Hosted CI runs small authenticated and operator controls.
 Workflow dispatch with `full_query_proofs` selects the complete core, corpus and
@@ -105,9 +107,8 @@ fixtures; authenticated altered-witness controls run separately.
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 
-A complete answer is relative to the opened dataset. Without a verifier-agreed
-commitment the holder chooses that dataset. Repeated questions can reveal more
-through their answers; the holder service supplies the policy hook.
+A complete answer is relative to the opened dataset, which the holder chooses unless
+the verifier supplies an agreed commitment. Holder policy governs repeated queries.
 
 ## 📚 Architecture
 

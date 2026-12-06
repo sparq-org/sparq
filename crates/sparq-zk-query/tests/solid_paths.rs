@@ -691,7 +691,10 @@ fn engine(target: &str, data: &[Credential]) -> Option<bool> {
                 q.subject, q.predicate, q.object, q.subject, q.predicate, q.object
             );
             if q.predicate.as_str() == graphs::ISSUER {
-                rdf += &format!("_:g{i} <{}> {} .\n", graphs::VERIFIED_ISSUER, q.object);
+                rdf += &format!(
+                    "_:g{i} <{}> {} <{}> .\n",
+                    graphs::VERIFIED_ISSUER, q.object, sparq_zk_query::credential::VERIFIED_ISSUERS
+                );
             }
         }
     }

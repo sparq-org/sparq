@@ -8,8 +8,7 @@ pub struct Dataset<let D: u32> {
     pub graphs: [TermCell; D],
 }
 
-/// The named view retains only facts carrying an authenticated graph name.
-/// Default-only method assertions remain available in the complete dataset.
+/// Retain active rows carrying a named graph, including verified-issuer assertions.
 pub fn named_view<let D: u32>(dataset: Dataset<D>) -> Dataset<D> {
     let mut result = dataset;
     for i in 0..D {

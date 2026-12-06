@@ -28,6 +28,8 @@ pub const CREATION_CAPACITY: usize = 32;
 pub const METHOD_CAPACITY: usize = 128;
 /// Reserved method-generated issuer assertion predicate.
 pub const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
+/// Named graph reserved for method-derived issuer assertions.
+pub const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
 pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 
 /// Fixed suite encoding for request parameters and released RDF terms.
@@ -337,7 +339,7 @@ pub fn credential_graph(request_digest: Word, index: u32) -> Result<Cell, Error>
     ))
 }
 
-/// Assemble credential graph views and default issuer assertions.
+/// Assemble credential graph views and the reserved issuer graph.
 /// The envelope supplies issuer cells authenticated against the stored trust set.
 pub fn assemble_dataset(
     credentials: &[CredentialCells],
@@ -349,6 +351,7 @@ pub fn assemble_dataset(
     }
     let predicate =
         SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUER).into())?;
+    let issuer_graph = SuiteEncoder.encode(&oxrdf::NamedNode::new_unchecked(VERIFIED_ISSUERS).into())?;
     let mut quads = vec![];
     let mut counts = vec![];
     for (i, (credential, issuer)) in credentials.iter().zip(issuers).enumerate() {
@@ -384,9 +387,14 @@ pub fn assemble_dataset(
             }
             quads.push([quad[0], quad[1], quad[2], graph]);
         }
-        quads.push([graph, predicate, *issuer, Cell::default()]);
+        quads.push([graph, predicate, *issuer, issuer_graph]);
     }
-    Ok(Dataset { quads, counts })
+    Ok(Dataset {
+        quads,
+        counts,
+        graph_request: Some(request_digest),
+        issuer_graph: Some(issuer_graph),
+    })
 }
 
 /// Assemble graph views from signed credentials and verifier-selected trust members.

@@ -204,8 +204,15 @@ The target public statement binds the complete request digest, dataset commitmen
 signature mode and canonical released result. The authenticated layout binds
 request digest bytes, input commitment bytes, signature-mode byte, credential/quad/row bounds,
 term parameters, index parameters, released result, the envelope policy group below, ordered
-credential quad bounds and statement binding, as defined in `statement::Layout` and
-`ops_core_statement`. Envelope enforcement still requires the generated checks.
+credential quad bounds, revealed credential count, signed-message words, signer key encodings
+and statement binding, as defined in `statement::Layout` and `ops_core_statement`.
+
+In the local implementation, the verifier stores the signature mode in the request. Revealed
+mode discloses the signature, signed message and signer public key for each credential in slot
+order. The verifier checks each disclosed signature before verifying the proof. The generated
+program binds the messages and keys to the same openings and trust set that supply the reserved
+issuer graph. Hidden mode checks signatures inside the circuit. The modes share the compiled
+program and verification key, and the request digest binds the selected mode.
 
 The envelope uses the following public group,
 after the result and before `credential_quad_bounds`, with exactly this declaration order:
@@ -304,8 +311,8 @@ public-input sequence against its reconstruction. No key, source program or priv
 is carried in that frame. The frame and statement byte vectors must be checked against the
 generated ABI in step two; there is no interoperable proof encoding in this step.
 
-Dataset commitment and revealed signature integration are reserved for step two. No cross-method
-equality with the zkVM commitment is claimed here. Equality requires identical signed-message
+Step two covers mapping the local dataset commitment and revealed signatures into this wire
+format. Equality with the zkVM commitment requires identical signed-message
 bytes, ordering, presentation salt and commitment algorithm on both methods; the revised suite
 and final adapter determine whether those premises hold. A verifier must not reuse an agreed
 commitment across methods before that comparison is fixed and tested. The shared `QueryMethod`
@@ -318,18 +325,19 @@ not register an executable or proposed adapter in `research/vc-query-methods.jso
 = Draft amendment: implementation boundary <sec-impl-envelope-draft>
 
 The answers-data-model amendment proposes credential named graphs, a method-asserted
-`vcq:verifiedIssuer` triple, `holderBinding` with an optional `issuer` collection,
+`vcq:verifiedIssuer` triple in `vcq:verifiedIssuers`, `holderBinding` with an optional `issuer` collection,
 `earliestCreated`, `statusPolicy` with accepted snapshot digests and an explicit missing-status
 option, and `validityTime`. Existing methods retain their declared semantics until they opt into
-this profile. The proposal vocabulary and context now include the draft `verifiedIssuer`,
+this profile. The proposal vocabulary and context include the draft `verifiedIssuer`, `verifiedIssuers`,
 `holderBinding` and `earliestCreated` terms. The transport adapter is unchanged.
 
 `zk/noir-query/core/src/envelope.nr` uses complete credential quad arrays with the design's term
 cells and padding. Property reads count every matching quad; a presence flag is computed, not
 supplied. All credential-root status entries must be covered. Unsupported shapes and multiple
 values where the profile requires a singleton are refused. The graph builder emits the complete
-named graph and default copies plus the verified-issuer assertion, and the envelope set-merge
-helper collapses duplicate default triples while preserving every credential named graph.
+credential named graph and default copies, and places each verified-issuer assertion in the
+reserved graph. The envelope set-merge helper collapses duplicate default triples while
+preserving all named graphs.
 Graph construction uses the operator table order, a sorting network and direct indexed output
 writes. Its sorting depth is fixed by the compiled quad bucket and adds no public input.
 Compiler query integration remains separate.
@@ -382,8 +390,8 @@ sets, pad with zero leaves to the least power of two and reduce adjacent pairs w
 two-input Poseidon2 hash. A singleton has depth zero. The Rust helper returns roots, minimal
 depths and sorted unique members; a separate Noir native test helper supplies fixed
 cross-language vectors. The native helper lives only in the test package, so envelope entry
-points cannot call it. Capacity does not extend the tree. The default-graph `verifiedIssuer`
-assertion names the same presentation-local graph blank node used by `GRAPH`; its issuer object
+points cannot call it. Capacity does not extend the tree. Each `verifiedIssuer` assertion in
+`vcq:verifiedIssuers` names the same presentation-local graph blank node used by `GRAPH`. Its issuer object
 is an IRI with exact trust-member and credential spelling. No IRI normalization is performed,
 and credentials containing the reserved predicate are refused.
 

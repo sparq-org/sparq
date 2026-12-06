@@ -2,7 +2,9 @@
 
 use crate::{
     interp::{Cell, EncodeTerm, ResultValue},
-    plan::Plan,
+    interp_closed_group::AggregateKind,
+    plan::{Operator, Plan},
+    plan_closed::ClosedOperator,
     statement::number,
     Error,
 };
@@ -61,6 +63,7 @@ impl Answer {
         })
     }
     /// Release a canonical RDF answer using the trusted plan and vocabulary.
+    /// COUNT results resolve within the public row bound.
     pub fn release(
         value: &ResultValue,
         plan: &Plan,
@@ -69,6 +72,10 @@ impl Answer {
     ) -> Result<Self, Error> {
         let mut catalog = vocabulary.to_vec();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
+        catalog.extend(
+            [crate::credential::VERIFIED_ISSUER, crate::credential::VERIFIED_ISSUERS]
+                .map(|iri| oxrdf::NamedNode::new_unchecked(iri).into()),
+        );
         catalog.extend(plan.parameters().iter().filter_map(|p| {
             if let crate::plan::Parameter::Term(t) = p {
                 Some(t.clone())
@@ -76,6 +83,17 @@ impl Answer {
                 None
             }
         }));
+        if plan.nodes().iter().any(|node| {
+            matches!(
+                &node.operator,
+                Operator::Closed(ClosedOperator::Group { aggregates, .. })
+                    if aggregates.iter().any(|a| matches!(a.kind, AggregateKind::Count | AggregateKind::CountAll))
+            )
+        }) {
+            catalog.extend(
+                (0..=plan.bounds().rows_per_table).map(|n| oxrdf::Literal::from(n).into()),
+            );
+        }
         let catalog: Vec<_> = catalog
             .into_iter()
             .map(|term| {
@@ -120,5 +138,32 @@ impl Answer {
                     .collect::<Result<_, Error>>()?,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capacity::Bounds, credential::SuiteEncoder, interp::evaluate, lower::lower};
+
+    #[test]
+    fn releases_empty_count_without_a_supplied_integer() {
+        let plan = lower(
+            "SELECT (COUNT(*) AS ?n) { ?s ?p ?o }",
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+        let trace = evaluate(&plan, &[], &SuiteEncoder).unwrap();
+        assert_eq!(
+            Answer::release(&trace.result, &plan, &[], &SuiteEncoder).unwrap(),
+            Answer::Select {
+                variables: vec!["n".into()],
+                rows: vec![vec![Some(oxrdf::Literal::from(0).into())]],
+            }
+        );
     }
 }

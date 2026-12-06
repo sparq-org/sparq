@@ -1,0 +1,13 @@
+[
+  {
+    "id": "exists-mixed-arithmetic-boolean",
+    "features": ["exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",
+    "dataset": "<urn:s> <urn:p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    "query": "ASK { <urn:s> <urn:p> ?n FILTER EXISTS { { SELECT ?b ?a WHERE { VALUES (?a ?b) { (<urn:x> <urn:y>) (<urn:y> <urn:x>) } } } FILTER (?n + 1 = 4 || ?n = true) } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  }
+]

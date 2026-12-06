@@ -21,11 +21,11 @@ if (!checked.verified) throw new Error(checked.reason);
 
 The verifier stores its own request and supplies that copy to `verify`.
 
-The indexed SCAN catalogue refresh changes verification keys for affected plans,
-even when their plan hashes stay the same. Finish outstanding requests with the
-package version that issued them, or issue fresh requests after upgrading. A
-holder using the refreshed catalogue refuses a request carrying an older key
-with `verification key mismatch`.
+The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+The catalogue pins the keys for the resulting programs. Finish outstanding requests
+with the package version that issued them, or issue fresh requests after upgrading.
+A holder using the refreshed catalogue refuses a request with an older plan hash with
+`stored request reconstruction differs`.
 
 `policy` requires `bounds`, `trustedIssuers` and `audience`. Bounds contain
 `credentials`, `quadsPerCredential` and `rowsPerTable`; trusted issuers are suite
@@ -41,8 +41,10 @@ query proving, it must include a credential root typed as VerifiableCredential
 and its issuer IRI. The proof configuration must name its verification-method
 IRI. Both must match an authorized trust member; arbitrary signed graphs without
 these properties receive a named refusal.
-Canonical evaluation also includes the method's verified issuer assertions,
-constructed in Rust from the authenticated trust members.
+The default graph is the merge of credential claims. The method derives
+`vcq:verifiedIssuer` assertions from the authenticated trust members and places them
+in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the
+credential graphs and that reserved graph.
 `notBefore` and `notAfter` are Unix seconds; defaults start at request creation
 and end an hour later. `maxResultSize` defaults to the table bound and
 `maxPresentationBytes` to sixteen mebibytes. `inputCommitment` optionally binds
@@ -209,7 +211,10 @@ step; authenticated compilation follows the catalogue's compiler-agreement polic
 Operator compiler agreement is a live-toolchain ratchet: every passing operator
 program, including those that pull in the XPath library, must reach ABI and
 bytecode agreement. Key agreement is claimed only up to the WebAssembly prover
-bound below; a larger program is recorded separately with its native key. The maintainer source
+bound below; a larger program is recorded separately with its native key. Above
+that bound, a program on which the WebAssembly compiler traps for memory keeps its
+native key with no agreement claim, and a program beyond the bundled CRS is
+counted with no claim at all; the evidence summary counts both. The maintainer source
 snapshot carries the query core and tagged dependencies as local files, so native
 witness execution needs no network or warmed user dependency cache.
 

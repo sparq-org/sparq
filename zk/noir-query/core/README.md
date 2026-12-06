@@ -118,7 +118,7 @@ Suite conversion obtains presentation-local graph names from the shared term
 constructor. The envelope integration can call `ops_core_suite::authenticate`,
 check its returned opaque suite object, and pass it to `from_authenticated`.
 `append_verified_issuer` consumes the envelope-authenticated issuer cell and adds
-a default-only assertion. Constant-list evaluation uses `evaluate_indexed` with
+an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list evaluation uses `evaluate_indexed` with
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 
@@ -199,8 +199,9 @@ Its private construction marker excludes it from entry-point witnesses and exter
 struct construction. Generated slots return that view after their envelope checks.
 
 `ops_core::named_view(dataset)` retains the rows and graph cells and masks activity
-to authenticated named facts. Generated GRAPH scans use that view; default and
-correlated scans use the complete dataset, including the method's issuer assertions.
+to named rows. Generated GRAPH scans use that view, including the issuer rows in
+`vcq:verifiedIssuers`. Default scans, including correlated default scans, use the
+range holding only authenticated credential claims.
 
 The raw status adapter carries each evidence row's actual private depth to
 `envelope::check_status_bounded`. It uses the shared bounded path and snapshot
