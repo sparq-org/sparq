@@ -41,21 +41,25 @@ export async function agreement({ root, directory, nargo, bb }) {
     step('native compile', () => execFileSync(nargo, ['compile'], { cwd: work, stdio: 'pipe', env: { ...process.env, RAYON_NUM_THREADS: '1' } }));
     const circuitSize = step('native gate count', () => { const out = execFileSync(bb, ['gates', '-b', artifactPath, '-s', 'ultra_honk', '-t', 'noir-recursive'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); return JSON.parse(out.slice(out.indexOf('{'))).functions[0].circuit_size; });
     const dyadicSize = 2 ** Math.ceil(Math.log2(circuitSize));
-    // A program larger than the bundled CRS cannot be keyed by this package (the
-    // prover refuses it), so it is claimed at ABI and bytecode agreement only.
-    const crsKeyed = dyadicSize <= crsPoints;
-    if (crsKeyed) step('native verification key', () => execFileSync(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { stdio: 'pipe', env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
+    // A program larger than the bundled CRS is beyond this package's capacity: the
+    // prover refuses it and the WebAssembly compiler cannot hold it, so no agreement
+    // is claimed for it and the summary counts it separately.
+    if (dyadicSize > crsPoints) {
+      const result = { status: 'exceeds-package-crs', sourceHash, circuitSize }; writeFileSync(resultPath, JSON.stringify(result)); programs.set(generated.name, result); results.push({ case: claim.id, ...result });
+      continue;
+    }
+    step('native verification key', () => execFileSync(bb, ['write_vk', '-b', artifactPath, '-o', work, '-t', 'noir-recursive', '--crs_path', crs], { stdio: 'pipe', env: { ...process.env, HARDWARE_CONCURRENCY: '1' } }));
     // Key agreement is claimed up to the WebAssembly prover bound; larger programs
     // (which that backend refuses) need ABI and bytecode agreement and a native key.
-    const keyed = crsKeyed && wasmProverFits(dyadicSize);
+    const keyed = wasmProverFits(dyadicSize);
     step(keyed ? 'WebAssembly compile and key' : 'WebAssembly compile', () => execFileSync(process.execPath, [new URL('./compiler-agreement-case.mjs', import.meta.url).pathname, work, generated.name, join(work, 'vk'), work, ...(keyed ? [] : ['compile-only'])], { stdio: 'pipe' }));
     step('bytecode and ABI agreement', () => equalArtifacts(JSON.parse(readFileSync(join(work, 'wasm-program.json'))), JSON.parse(readFileSync(artifactPath))));
     if (keyed) step('key agreement', () => equalKeys(readFileSync(join(work, 'wasm.vk')), readFileSync(join(work, 'vk'))));
-    const result = { status: keyed ? 'agreement' : crsKeyed ? 'bytecode-agreement-native-key' : 'bytecode-agreement-exceeds-crs', sourceHash, circuitSize }; writeFileSync(resultPath, JSON.stringify(result)); programs.set(generated.name, result); results.push({ case: claim.id, ...result });
+    const result = { status: keyed ? 'agreement' : 'bytecode-agreement-native-key', sourceHash, circuitSize }; writeFileSync(resultPath, JSON.stringify(result)); programs.set(generated.name, result); results.push({ case: claim.id, ...result });
   }
   assert.equal(results.length, manifest.cases.filter(c => c.status === 'passing').length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;
-  const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), bytecodeAgreementExceedsCrs: count('bytecode-agreement-exceeds-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', nativeKeyBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };
+  const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), exceedsPackageCrs: count('exceeds-package-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', agreementBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };
   writeFileSync(join(directory, 'compiler-agreement.json'), JSON.stringify({ authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
   return results;
 }
