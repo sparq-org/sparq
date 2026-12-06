@@ -65,7 +65,9 @@ record states whether a disclosed baseline was measured for these credentials.
 
 Scaling emits one record per configuration with compilation and gates
 measurements for FILTER, NOT EXISTS and SUM. `--creds`, `--quads` and `--rows`
-select the axes. Unfiltered sweeps also probe the first refused public bounds
+select the axes. The sweep interleaves templates as it grows the bounds, so a
+run cut short after the first set of bounds still covers every template.
+Unfiltered sweeps also probe the first refused public bounds
 and the first oversized object IRI under the widest opening profile.
 `--prove-scaling` enables proofs up to the default dyadic size threshold.
 `--prove-upto-log2` enables proofs and sets that threshold. Eligible

@@ -878,6 +878,28 @@ mod tests {
     use sparq_zk_query::answer::Answer;
 
     #[test]
+    fn scaling_interleaves_templates_in_ascending_bound_product() {
+        let cases = cases::scaling(&[4, 2], &[6, 3], &[10, 5]);
+        let ids: Vec<_> = cases.into_iter().map(|case| case.id).collect();
+        let expected: Vec<_> = [
+            "c2-q3-r5",
+            "c2-q3-r10",
+            "c2-q6-r5",
+            "c4-q3-r5",
+            "c2-q6-r10",
+            "c4-q3-r10",
+            "c4-q6-r5",
+            "c4-q6-r10",
+        ]
+        .into_iter()
+        .flat_map(|bounds| {
+            ["join-filter", "not-exists", "sum"].map(|template| format!("{template}-{bounds}"))
+        })
+        .collect();
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
     fn unordered_slice_checks_both_oracles() -> AnyResult<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let mut case = cases::catalogue(&root, "catalogue-n0")?

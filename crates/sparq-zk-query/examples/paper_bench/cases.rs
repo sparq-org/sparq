@@ -555,8 +555,20 @@ pub(super) fn catalogue(root: &Path, suite: &str) -> AnyResult<Vec<Case>> {
 }
 
 pub(super) fn scaling(creds: &[u32], quads: &[u32], rows: &[u32]) -> Vec<Case> {
-    let mut cases = vec![];
-    for (id, query, closed) in [
+    let mut bounds = vec![];
+    for &credentials in creds {
+        for &quads_per_credential in quads {
+            for &rows_per_table in rows {
+                bounds.push((credentials, quads_per_credential, rows_per_table));
+            }
+        }
+    }
+    bounds.sort_unstable_by_key(|&(credentials, quads, rows)| {
+        let product = u128::from(credentials) * u128::from(quads) * u128::from(rows);
+        (product, credentials, quads, rows)
+    });
+
+    let templates = [
         (
             "join-filter",
             "SELECT ?s ?v WHERE { ?s <urn:ex:p> ?v . ?s <urn:ex:q> ?w FILTER(?v > 10) }",
@@ -572,31 +584,27 @@ pub(super) fn scaling(creds: &[u32], quads: &[u32], rows: &[u32]) -> Vec<Case> {
             "SELECT (SUM(?v) AS ?total) WHERE { ?s <urn:ex:p> ?v }",
             false,
         ),
-    ] {
-        for &credentials in creds {
-            for &quads_per_credential in quads {
-                for &rows_per_table in rows {
-                    cases.push(Case {
-                        id: format!(
-                            "{id}-c{credentials}-q{quads_per_credential}-r{rows_per_table}"
-                        ),
-                        query_id: id.into(),
-                        query: query.into(),
-                        variant: "synthetic",
-                        bounds: Bounds {
-                            credentials,
-                            quads_per_credential,
-                            rows_per_table,
-                        },
-                        slots: None,
-                        table_rows: None,
-                        profile: OpeningProfile::Solid,
-                        features: EnvelopeFeatures::default(),
-                        catalogue_hash: None,
-                        kind: Kind::Scaling { closed },
-                    });
-                }
-            }
+    ];
+    let mut cases = vec![];
+    for (credentials, quads_per_credential, rows_per_table) in bounds {
+        for (id, query, closed) in templates {
+            cases.push(Case {
+                id: format!("{id}-c{credentials}-q{quads_per_credential}-r{rows_per_table}"),
+                query_id: id.into(),
+                query: query.into(),
+                variant: "synthetic",
+                bounds: Bounds {
+                    credentials,
+                    quads_per_credential,
+                    rows_per_table,
+                },
+                slots: None,
+                table_rows: None,
+                profile: OpeningProfile::Solid,
+                features: EnvelopeFeatures::default(),
+                catalogue_hash: None,
+                kind: Kind::Scaling { closed },
+            });
         }
     }
     cases
