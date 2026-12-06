@@ -46,7 +46,7 @@ pub(super) fn signing(root: &Path, options: &Options) -> AnyResult<()> {
     if sizes.is_empty() {
         return Err("no issuer signing sizes match the selection".into());
     }
-    let mut output = report::Output::open(&options.out, options.resume)?;
+    let mut output = report::Output::open(&options.out, options.resume, None)?;
     let key = sig::SecretKey::from_seed(19);
     let public_key = key.public_key();
     let environment = measure::environment(root, None);

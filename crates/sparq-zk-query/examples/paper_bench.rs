@@ -25,7 +25,7 @@ use sparq_zk_query::{
     credential::SuiteEncoder,
     method::{Compiler, Prepared},
     plan::{Plan, ResultForm},
-    request::{Request, DIALECT, PROFILE, SUITE},
+    request::{Request, SignatureMode, DIALECT, PROFILE, SUITE},
     statement::{public_input_bytes, Layout, Statement},
     Error,
 };
@@ -77,6 +77,7 @@ struct Options {
     smoke: bool,
     host_only: bool,
     issuer_graph: Option<String>,
+    signature_mode: Option<SignatureMode>,
     prove_log2: Option<u32>,
     pinned_crs_only: bool,
     creds: Vec<u32>,
@@ -102,6 +103,7 @@ impl Options {
             issuer_graph: std::env::var("SPARQ_BENCH_ISSUER_GRAPH")
                 .ok()
                 .filter(|g| !g.is_empty()),
+            signature_mode: None,
             prove_log2: None,
             pinned_crs_only: false,
             creds: vec![1, 2, 4],
@@ -128,6 +130,18 @@ impl Options {
                 "--smoke" => options.smoke = true,
                 "--host-only" => options.host_only = true,
                 "--issuer-graph" => options.issuer_graph = Some(value()?),
+                "--signature-mode" => {
+                    options.signature_mode = Some(match value()?.as_str() {
+                        "hidden" => SignatureMode::Hidden,
+                        "revealed" => SignatureMode::Revealed,
+                        mode => {
+                            return Err(format!(
+                                "invalid --signature-mode {mode}: expected hidden or revealed"
+                            )
+                            .into());
+                        }
+                    });
+                }
                 "--prove-scaling" => options.prove_log2 = options.prove_log2.or(Some(22)),
                 "--prove-upto-log2" => options.prove_log2 = Some(value()?.parse()?),
                 "--pinned-crs-only" => options.pinned_crs_only = true,
@@ -153,7 +167,26 @@ impl Options {
         if options.pinned_crs_only && options.suite != "scaling" {
             return Err("--pinned-crs-only requires --suite scaling".into());
         }
+        if options.signature_mode.is_some()
+            && (options.host_only || options.scoped_signature_mode_name().is_none())
+        {
+            return Err(
+                "--signature-mode requires the authenticated proof lane of issuer-scoped or issuer-scoped-universal"
+                    .into(),
+            );
+        }
         Ok(options)
+    }
+
+    fn scoped_signature_mode_name(&self) -> Option<&'static str> {
+        matches!(
+            self.suite.as_str(),
+            "issuer-scoped" | "issuer-scoped-universal"
+        )
+        .then_some(match self.signature_mode.unwrap_or_default() {
+            SignatureMode::Hidden => "hidden",
+            SignatureMode::Revealed => "revealed",
+        })
     }
 }
 
@@ -176,7 +209,7 @@ fn main() -> AnyResult<()> {
         Some("manifest") => return manifest(&root, &args[1..]),
         Some("summarize") => return report::summarize(&root, &args[1..]),
         None | Some("--help" | "-h") => {
-            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling|issuer-scoped|issuer-scoped-capacity|issuer-scoped-negative|issuer-scoped-universal|issuer-signing] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--issuer-graph IRI] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K [--pinned-crs-only]\npaper_bench corpus --out FILE [--resume] [--limit N] [--case-timeout SECONDS] [--host-only] [--zk DIR]\npaper_bench manifest --suite issuer-scoped|issuer-scoped-capacity --out FILE [--issuer-graph IRI]\npaper_bench summarize FILE [--out FILE] [--md FILE]");
+            println!("paper_bench --out FILE [--suite running-example|solid-targets|catalogue-n0|catalogue-consumer|scaling|issuer-scoped|issuer-scoped-capacity|issuer-scoped-negative|issuer-scoped-universal|issuer-signing] [--case ID] [--reps N] [--smoke] [--resume] [--compile-once] [--node-verify] [--host-only] [--issuer-graph IRI] [--signature-mode hidden|revealed] [--run-id ID] [--crs DIR] [--zk DIR]\nScaling options: --creds LIST --quads LIST --rows LIST --prove-scaling or --prove-upto-log2 K [--pinned-crs-only]\npaper_bench corpus --out FILE [--resume] [--limit N] [--case-timeout SECONDS] [--host-only] [--zk DIR]\npaper_bench manifest --suite issuer-scoped|issuer-scoped-capacity --out FILE [--issuer-graph IRI]\npaper_bench summarize FILE [--out FILE] [--md FILE]");
             return Ok(());
         }
         _ => {}
@@ -217,7 +250,11 @@ fn main() -> AnyResult<()> {
     if options.suite == "issuer-scoped-negative" && options.host_only {
         return Err("issuer-scoped-negative requires circuit execution".into());
     }
-    let mut output = report::Output::open(&options.out, options.resume)?;
+    let mut output = report::Output::open(
+        &options.out,
+        options.resume,
+        options.scoped_signature_mode_name(),
+    )?;
     let tools = (!options.host_only).then(Tools::install).transpose()?;
     env::set_var("SPARQ_BENCH_CRS", &options.crs);
     let environment = measure::environment(&root, tools.as_ref());
@@ -413,6 +450,12 @@ impl Run {
             "failure_stage": "admission", "refusal_stage": null,
             }).as_object_mut().expect("provenance fields"),
         );
+        if let Some(mode) = self.options.scoped_signature_mode_name() {
+            record["signature_mode"] = json!(mode);
+            if mode == "revealed" {
+                record["revealed_signatures"] = json!(0);
+            }
+        }
         for field in measure::METRICS {
             record[*field] = Value::Null;
         }
@@ -642,7 +685,8 @@ impl Run {
         let prepared = &run.prepared;
         let tools = self.tools.as_ref().expect("proof lane needs tools");
         record["failure_stage"] = json!("admission");
-        let request = make_request(case, fixture, prepared, rep)?;
+        let request = make_request(case, fixture, prepared, rep)?
+            .with_signature_mode(self.options.signature_mode.unwrap_or_default())?;
         record["request_digest"] = json!(hex(&request.digest()));
         let evidence = fixture.evidence(&request.digest());
         record["failure_stage"] = json!("witness generation");
@@ -656,6 +700,9 @@ impl Run {
                 || NOW,
             )
         })?;
+        if request.signature_mode() == SignatureMode::Revealed {
+            record["revealed_signatures"] = json!(presentation.revealed_signatures.len());
+        }
         record["failure_stage"] = json!("proof generation");
         measure::check_program_digest(record, &run.program_sha256)?;
         record["proof_bytes"] = json!(presentation.proof.len());
@@ -667,10 +714,12 @@ impl Run {
             signature_mode: presentation.signature_mode,
             result: presentation.result.encode(&SuiteEncoder)?,
         };
-        let words = Layout::new(&prepared.plan).reconstruct_authenticated_with_envelope(
+        let revealed = request.revealed_inputs(&presentation)?;
+        let words = Layout::new(&prepared.plan).reconstruct_authenticated_mode(
             &prepared.plan,
             &statement,
             &request.envelope_inputs()?,
+            revealed.as_ref(),
         )?;
         let inputs = public_input_bytes(&words);
         record["public_inputs"] = json!(words.len());
