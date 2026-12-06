@@ -17,6 +17,7 @@ export function equalKeys(wasm, native) { assert.deepEqual(Buffer.from(wasm), Bu
 export function agreementCache(directory, inputs, expectedStatus) {
   if (!directory) return;
   const keyFor = sourceHash => hash('sha256', JSON.stringify([sourceHash, ...inputs]));
+  const resultDigest = (key, result) => hash('sha256', JSON.stringify([key, result]));
   const valid = result => Number.isSafeInteger(result?.circuitSize) && result.circuitSize > 0
     && result.status === expectedStatus(result.circuitSize);
   return {
@@ -24,7 +25,8 @@ export function agreementCache(directory, inputs, expectedStatus) {
       const key = keyFor(sourceHash);
       try {
         const entry = JSON.parse(readFileSync(join(directory, key + '.json')));
-        if (entry?.key === key && entry.result?.sourceHash === sourceHash && valid(entry.result)) {
+        if (entry?.key === key && entry.result?.sourceHash === sourceHash && valid(entry.result)
+          && entry.resultDigest === resultDigest(key, entry.result)) {
           const { status, circuitSize } = entry.result;
           return { status, sourceHash, circuitSize, cached: true };
         }
@@ -38,7 +40,7 @@ export function agreementCache(directory, inputs, expectedStatus) {
       mkdirSync(directory, { recursive: true, mode: 0o700 });
       const temporary = join(directory, key + '.' + randomUUID() + '.tmp');
       try {
-        writeFileSync(temporary, JSON.stringify({ key, result }), { flag: 'wx', mode: 0o600 });
+        writeFileSync(temporary, JSON.stringify({ key, result, resultDigest: resultDigest(key, result) }), { flag: 'wx', mode: 0o600 });
         renameSync(temporary, join(directory, key + '.json'));
       } finally {
         rmSync(temporary, { force: true });
@@ -47,19 +49,25 @@ export function agreementCache(directory, inputs, expectedStatus) {
   };
 }
 
-function agreementCacheInputs(nargo, bb, crsPins) {
+export function agreementCacheInputs(nargo, bb, crsPins) {
   const versions = [nargo, bb].map(tool => execFileSync(tool, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim());
   assert(versions.every(Boolean), 'native tool version is missing');
-  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', '../package-lock.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
+  const files = ['./compiler-agreement.mjs', './compiler-agreement-case.mjs', '../package-lock.json', '../assets/toolchain.pins.json', '../internal/runtime.mjs', '../wasm-prover.mjs'];
   return [process.platform, process.arch, ...versions, hash('sha256', crsPins),
     ...files.map(name => hash('sha256', readFileSync(new URL(name, import.meta.url))))];
 }
 
-export function checkPrograms(claims, { prepare, check, record, cache }) {
+export function checkPrograms(claims, { directory, prepare, check, cache }) {
   const results = [], failures = [], programs = new Map();
   for (const claim of claims) {
     let generated;
-    const step = (name, fn) => { try { return fn(); } catch (error) { throw new Error(`compiler agreement ${claim.id} (${generated?.name ?? 'unknown program'}): ${name}: ${String(error.stderr || '').trim().split('\n').slice(-3).join(' | ') || error.message}`, { cause: error }); } };
+    const step = (name, fn) => {
+      try { return fn(); } catch (error) {
+        const tail = String(error?.stderr || '').trim().split('\n').slice(-3).join(' | ');
+        const message = tail || (error?.message ?? String(error));
+        throw new Error(`compiler agreement ${claim.id} (${generated?.name ?? 'unknown program'}): ${name}: ${message}`, { cause: error });
+      }
+    };
     try {
       const sourceHash = step('generate program', () => {
         generated = prepare(claim);
@@ -73,9 +81,15 @@ export function checkPrograms(claims, { prepare, check, record, cache }) {
       }
       const program = { sourceHash };
       programs.set(generated.name, program);
+      const work = step('prepare evidence directory', () => {
+        const work = join(directory, generated.name);
+        rmSync(work, { recursive: true, force: true });
+        mkdirSync(work, { recursive: true });
+        return work;
+      });
       const cached = step('read agreement cache', () => cache?.read(sourceHash));
-      const result = cached ?? check(generated, sourceHash, step);
-      step('write agreement evidence', () => record(generated.name, result));
+      const result = cached ?? check(work, generated, sourceHash, step);
+      step('write agreement evidence', () => writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result)));
       if (!cached) step('write agreement cache', () => cache?.write(result));
       program.result = result;
       results.push({ case: claim.id, ...result });
@@ -111,16 +125,13 @@ export async function agreement({ root, directory, nargo, bb }) {
   };
   const cacheDir = process.env.SPARQ_QUERY_AGREEMENT_CACHE;
   const cache = cacheDir ? agreementCache(cacheDir, agreementCacheInputs(nargo, bb, crsPins), expectedStatus) : undefined;
-  const check = (generated, sourceHash, step) => {
-    const work = step('stage sources', () => {
-      const work = join(directory, generated.name);
-      mkdirSync(work, { recursive: true });
+  const check = (work, generated, sourceHash, step) => {
+    step('stage sources', () => {
       for (const [name, text] of Object.entries(generated.files)) {
         const path = join(work, name);
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, text);
       }
-      return work;
     });
     const artifactPath = join(work, 'target', generated.name + '.json');
     const crs = new URL('../assets/crs/', import.meta.url).pathname;
@@ -151,17 +162,13 @@ export async function agreement({ root, directory, nargo, bb }) {
   };
   const claims = manifest.cases.filter(c => c.status === 'passing');
   const results = checkPrograms(claims, {
+    directory,
     prepare(claim) {
       const fixture = corpus.cases.find(c => c.id === claim.id); assert(fixture, 'manifest fixture absent');
       const generated = JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({ query: fixture.query, bounds: { credentials: 1, quadsPerCredential: 16, rowsPerTable: 16 }, generateOnly: true })));
       return { name: generated.name, files: { ...sources, ...generated.files } };
     },
     check,
-    record(name, result) {
-      const work = join(directory, name);
-      mkdirSync(work, { recursive: true });
-      writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result));
-    },
     cache,
   });
   assert.equal(results.length, claims.length);

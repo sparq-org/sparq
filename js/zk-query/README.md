@@ -195,15 +195,17 @@ step; authenticated compilation follows the catalogue's compiler-agreement polic
 Operator compiler agreement is a live-toolchain ratchet: every passing operator
 program, including those that pull in the XPath library, must reach ABI and
 bytecode agreement. Key agreement is claimed only up to the WebAssembly prover
-bound below; a larger program is recorded separately with its native key. Above
-that bound, a program on which the WebAssembly compiler traps for memory keeps its
-native key with no agreement claim, and a program beyond the bundled CRS is
-counted with no claim at all; the evidence summary counts both. CI reuses completed
-checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where entries bind the program contents,
-compiler and prover versions, bundled CRS pins, and agreement code. Reused results
-are marked `cached` in the evidence. The maintainer source snapshot carries the
-query core and tagged dependencies as local files, so native witness execution needs
-no network or warmed user dependency cache.
+bound below. A larger program is recorded separately, and a live check retains
+its native key. Above that bound, a program on which the WebAssembly compiler
+traps for memory keeps its native key with no agreement claim, and a program
+beyond the bundled CRS is counted with no claim at all. The evidence summary
+counts both. CI reuses completed checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where
+entries bind the program contents, toolchain versions and native binary pins,
+bundled CRS pins, and agreement code.
+Cache hits publish only the result JSON, marked `cached`, in the program evidence
+directory. The maintainer source snapshot carries the query core and tagged
+dependencies as local files, so native witness execution needs no network or
+warmed user dependency cache.
 
 The maintainer prepack check refuses missing or mismatched assets and dependencies.
 Consumer tarballs include bindings, dependencies, sources, catalogue artifacts

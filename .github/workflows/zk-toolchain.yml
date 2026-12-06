@@ -207,8 +207,9 @@ jobs:
         with:
           path: /tmp/sparq-query-catalogue
           key: query-catalogue-${{ runner.os }}-${{ hashFiles('js/zk-query/assets/catalogue.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}
-      - name: Cache query compiler agreement
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      - name: Restore query compiler agreement
+        id: query-agreement-restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/query-package-agreement
           key: query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -230,6 +231,19 @@ jobs:
           cargo build --locked -p sparq-zk-query-wasm --example issuance_reference
           export SPARQ_ISSUANCE_REFERENCE="$GITHUB_WORKSPACE/target/debug/examples/issuance_reference"
           python3 js/zk-query/scripts/offline.py cargo test --locked -p sparq-zk-query-wasm --test live -- --test-threads=1
+      - name: Find completed query compiler agreement entries
+        id: query-agreement-entries
+        if: ${{ !cancelled() }}
+        run: |
+          if compgen -G "$RUNNER_TEMP/query-package-agreement/*.json" > /dev/null; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save query compiler agreement
+        if: ${{ !cancelled() && steps.query-agreement-entries.outputs.present == 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/query-package-agreement
+          key: ${{ steps.query-agreement-restore.outputs.cache-primary-key }}
       - name: Verify query package ledger
         run: python3 scripts/check-zk-toolchain-gate.py --verify-ledger "${{ github.workspace }}/.zk-query-package-${{ github.run_id }}-${{ github.run_attempt }}.txt" --profile query-package
 
