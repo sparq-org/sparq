@@ -169,7 +169,10 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let dataset_name = if plan
         .nodes
         .iter()
-        .any(|n| matches!(n.operator, Operator::Scan(_)))
+        .any(|n| matches!(n.operator, Operator::Scan(_) | Operator::Closed(
+            crate::plan_closed::ClosedOperator::DatasetScan { .. }
+                | crate::plan_closed::ClosedOperator::Scan { credential: None, .. }
+        )))
     {
         "dataset"
     } else {
@@ -178,12 +181,6 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     if authenticated {
         let capacities = plan.credential_quad_capacities();
         let total: u32 = capacities.iter().sum();
-        let dataset_capacity = total
-            + if canonical_envelope {
-                cap.credentials
-            } else {
-                0
-            };
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
             writeln!(source,"    let policy=core::ops_core_envelope::select_policy::<{holder},{status},{validity},{freshness}>(policy_inputs);").unwrap();
@@ -198,7 +195,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         let mut offset = 0;
         writeln!(
             source,
-            "    let dataset_start = core::ops_core_suite::empty_dataset::<{dataset_capacity}>();"
+            "    let dataset_start = core::ops_core_suite::empty_dataset::<{scan_capacity}>();"
         )
         .unwrap();
         for (c, n) in capacities.iter().enumerate() {
@@ -227,18 +224,21 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
             offset += n;
         }
-        writeln!(
-            source,
-            "    let {dataset_name} = dataset_{};",
-            capacities.len() - 1
-        )
-        .unwrap();
+        let assembled = format!("dataset_{}", capacities.len() - 1);
+        if canonical_envelope && dataset_name == "dataset" {
+            writeln!(source, "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});").unwrap();
+        } else {
+            writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
+        }
         if canonical_envelope {
             writeln!(source,"    core::ops_core_envelope::check_selected_holders::<{holder},{}>(request_digest,holder_used_{},holder_evidence);",cap.credentials,capacities.len()-1).unwrap();
             if plan.nodes.iter().any(|n| {
                 matches!(
                     n.operator,
-                    Operator::Closed(crate::plan_closed::ClosedOperator::GraphScan { .. })
+                    Operator::Closed(
+                        crate::plan_closed::ClosedOperator::GraphScan { .. }
+                            | crate::plan_closed::ClosedOperator::GraphSeed { .. }
+                    )
                 )
             }) {
                 writeln!(

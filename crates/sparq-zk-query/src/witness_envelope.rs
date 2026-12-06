@@ -234,11 +234,10 @@ pub fn prover_toml_enveloped(
     } = input;
     let envelope: EnvelopeInputs = envelope_policy::derive(policy)?.into();
     envelope.validate()?;
-    let (credentials, issuers) = authorize(credentials, policy, &envelope)?;
+    let (credentials, _) = authorize(credentials, policy, &envelope)?;
     render_authorized(
         plan,
         &credentials,
-        &issuers,
         trace,
         digest,
         salt,
@@ -266,8 +265,8 @@ pub(crate) fn render_canonical(
     input: CanonicalInput<'_>,
 ) -> Result<String, Error> {
     plan.envelope_features().check(input.public)?;
-    let issuers = authenticated_issuers(credentials, input.public)?;
-    render_authorized(plan, credentials, &issuers, trace, digest, salt, input)
+    authenticated_issuers(credentials, input.public)?;
+    render_authorized(plan, credentials, trace, digest, salt, input)
 }
 
 pub(crate) fn authenticated_issuers(
@@ -289,7 +288,6 @@ pub(crate) fn authenticated_issuers(
 pub(crate) fn render_authorized(
     plan: &Plan,
     credentials: &[Credential],
-    issuers: &[Cell],
     trace: &Trace,
     digest: Word,
     salt: Word,
@@ -314,7 +312,7 @@ pub(crate) fn render_authorized(
         envelope,
         Authentication {
             revealed,
-            canonical_issuers: Some(issuers),
+            canonical_envelope: true,
         },
     )?;
     let empty = json!({"pk":{"x":"0","y":"0"},"sig":{"present":false,"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0"}});
@@ -426,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_scan_reuses_the_issuer_from_membership_verification() {
+    fn canonical_scan_checks_issuer_membership_once_per_credential() {
         let (data, policy) = canonical_fixture();
         let digest = [7; 32];
         let salt = [3; 32];
@@ -461,7 +459,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(TRUST_MEMBER_CHECKS.get() - before, data.len());
-        assert!(from_policy.lines().any(|line| line == "source_0 = [4, 0]"));
+        assert!(from_policy.lines().any(|line| line == "result = false"));
+        assert!(from_policy.lines().any(|line| line == "source_0 = [0, 0]"));
 
         let (with_paths, _) = authorize(&data, &policy, &envelope).unwrap();
         let before = TRUST_MEMBER_CHECKS.get();

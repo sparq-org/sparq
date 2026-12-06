@@ -2,8 +2,11 @@
 """Research grade and not externally audited. Package execution contracts."""
 from copy import deepcopy
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
 import re
 
@@ -78,6 +81,47 @@ class PackageExecution(unittest.TestCase):
         cache = next(s for s in steps if s.get("name") == "Cache native query catalogue compilations")
         self.assertEqual(cache["with"]["path"], "/tmp/sparq-query-catalogue")
         self.assertIn("js/zk-query/assets/catalogue.json", cache["with"]["key"])
+
+    def test_agreement_cache_saves_completed_entries_after_live_failure(self):
+        steps = self.doc["jobs"]["query-package"]["steps"]
+        cache = next(s for s in steps if s.get("name") == "Cache native query catalogue compilations")
+        pin = cache["uses"].split("@", 1)[1]
+        restore = next(s for s in steps if s.get("uses") == f"actions/cache/restore@{pin}")
+        live = next(s for s in steps if s.get("name") == "Build and exercise the split query prover package offline")
+        entries = next(s for s in steps if s.get("id") == "query-agreement-entries")
+        save = next(s for s in steps if s.get("uses") == f"actions/cache/save@{pin}")
+        self.assertEqual(steps[-5:], [restore, live, entries, save, steps[-1]])
+        self.assertEqual(steps[-1]["name"], "Verify query package ledger")
+        self.assertNotIn("continue-on-error", live)
+        self.assertEqual(entries.get("if"), "${{ !cancelled() }}")
+        self.assertEqual(save.get("if"), "${{ !cancelled() && steps.query-agreement-entries.outputs.present == 'true' }}")
+        self.assertEqual(restore["with"]["path"], "${{ runner.temp }}/query-package-agreement")
+        self.assertEqual(save["with"], {
+            "path": restore["with"]["path"],
+            "key": "${{ steps." + restore["id"] + ".outputs.cache-primary-key }}",
+        })
+        prefix = restore["with"]["restore-keys"].strip()
+        self.assertEqual(restore["with"]["key"], prefix + "${{ github.run_id }}-${{ github.run_attempt }}")
+        for name in ("scripts/compiler-agreement.mjs", "scripts/compiler-agreement-case.mjs", "package-lock.json"):
+            self.assertIn(f"'js/zk-query/{name}'", prefix)
+        self.assertIn('export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"', live["run"].splitlines())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "query-package-agreement"
+            output = Path(tmp) / "output"
+            env = {**os.environ, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+            for state in ("absent", "temporary file", "completed entry"):
+                with self.subTest(state=state):
+                    if state == "temporary file":
+                        directory.mkdir()
+                        (directory / "program.tmp").touch()
+                    if state == "completed entry":
+                        (directory / "program.json").write_text("{}")
+                    subprocess.run(["bash", "-e", "-c", entries["run"]], env=env, check=True)
+                    if state == "completed entry":
+                        self.assertEqual(output.read_text(), "present=true\n")
+                    else:
+                        self.assertFalse(output.exists())
 
 
 if __name__ == "__main__":

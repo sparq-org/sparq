@@ -135,7 +135,9 @@ These requests are rejected at admission (`TupleUnsupported`, `QueryProfileUnsup
 - another dialect;
 - a V3 or other-policy descriptor.
 
-The typed query-shape check then rejects a form mismatch, an ordered SELECT, DESCRIBE, an
+The authenticated request check refuses GRAPH as `vcq-authrdf-graph-unsupported`
+at preparation and verification. The typed query-shape check rejects a form
+mismatch, an ordered SELECT, DESCRIBE, an
 explicit base IRI, a parse failure, an unadmitted query and an oversized query.
 
 ## Policy binding
