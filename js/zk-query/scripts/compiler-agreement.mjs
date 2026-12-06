@@ -1,7 +1,7 @@
 // Research grade and not externally audited. Every manifest claim is visited.
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { readFileSync, writeFileSync, mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
@@ -81,18 +81,25 @@ export function checkPrograms(claims, { directory, prepare, check, cache }) {
       }
       const program = { sourceHash };
       programs.set(generated.name, program);
-      const work = step('prepare evidence directory', () => {
-        const work = join(directory, generated.name);
-        rmSync(work, { recursive: true, force: true });
-        mkdirSync(work, { recursive: true });
-        return work;
-      });
       const cached = step('read agreement cache', () => cache?.read(sourceHash));
-      const result = cached ?? check(work, generated, sourceHash, step);
-      step('write agreement evidence', () => writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result)));
-      if (!cached) step('write agreement cache', () => cache?.write(result));
-      program.result = result;
-      results.push({ case: claim.id, ...result });
+      const work = step('prepare evidence directory', () => {
+        mkdirSync(directory, { recursive: true });
+        return mkdtempSync(join(directory, '.compiler-agreement-'));
+      });
+      try {
+        const result = cached ?? check(work, generated, sourceHash, step);
+        step('write agreement evidence', () => {
+          writeFileSync(join(work, 'agreement-result.json'), JSON.stringify(result));
+          const evidence = join(directory, generated.name);
+          rmSync(evidence, { recursive: true, force: true });
+          renameSync(work, evidence);
+        });
+        if (!cached) step('write agreement cache', () => cache?.write(result));
+        program.result = result;
+        results.push({ case: claim.id, ...result });
+      } finally {
+        step('clean evidence directory', () => rmSync(work, { recursive: true, force: true }));
+      }
     } catch (error) {
       failures.push(error.message);
     }
@@ -102,6 +109,8 @@ export function checkPrograms(claims, { directory, prepare, check, cache }) {
 }
 
 export async function agreement({ root, directory, nargo, bb }) {
+  const summaryPath = join(directory, 'compiler-agreement.json');
+  rmSync(summaryPath, { force: true });
   const { compilerControl } = await import('./compiler-control.mjs');
   const { wasmProverFits } = await import('../wasm-prover.mjs');
   const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
@@ -174,6 +183,6 @@ export async function agreement({ root, directory, nargo, bb }) {
   assert.equal(results.length, claims.length);
   const count = status => new Set(results.filter(r => r.status === status).map(r => r.sourceHash)).size;
   const summary = { programs: { agreement: count('agreement'), bytecodeAgreementNativeKey: count('bytecode-agreement-native-key'), nativeKeyWasmCompilerTrap: count('native-key-wasm-compiler-trap'), exceedsPackageCrs: count('exceeds-package-crs') }, keyAgreementBound: 'dyadic circuit size at most the WebAssembly prover bound (2^21)', agreementBound: `dyadic circuit size at most the bundled CRS (${crsPoints} points)` };
-  writeFileSync(join(directory, 'compiler-agreement.json'), JSON.stringify({ authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
+  writeFileSync(summaryPath, JSON.stringify({ authenticated: table.compilerAgreement.authenticated, summary, cases: results }, null, 2));
   return results;
 }
