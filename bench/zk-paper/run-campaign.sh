@@ -10,19 +10,26 @@
 #       [--phases LIST] [--plan-only] [--reps N] [--install-toolchains]
 #       [--provider NAME] [--vm-size NAME] [--machine-note TEXT]
 #       [--zkvm-reps-n1 N] [--zkvm-reps-n24 N] [--zkvm-unit-budget SECONDS]
+#       [--zkvm-unit-budget-n1 SECONDS] [--zkvm-unit-budget-n2 SECONDS]
+#       [--zkvm-unit-budget-n4 SECONDS] [--zkvm-unit-budget-receipt SECONDS]
 #       [--checkpoint CMD] [--expected-image-id HEX]
 #
 # Phases (default: all, in this order):
 #   env noir-build e7-controls e8-circuit e9-negative zkvm-build e8-zkvm-n1
-#   e14-roles e12-catalogue e13-scaling e8-zkvm-n2n4 e12-receipts e12-coverage
-#   e15-universal zkvm-executor summary
+#   e14-roles e12-catalogue e13-scaling e8-zkvm-n2 e12-coverage e15-universal
+#   zkvm-executor e8-zkvm-n4 e12-receipts summary
 # --phases takes a comma- or space-separated selection, in campaign order.
 # --plan-only writes and prints campaign-plan.json without running the phases.
 # Override standalone budgets with SPARQ_BENCH_BUDGET_<STEP> in seconds (upper
 # case, hyphens become underscores, see the step names in campaign-plan.json).
-# Proof units use --zkvm-unit-budget (default 5400) plus 60 seconds to finish
-# writing evidence. A step whose budget does not fit before --deadline minus
-# --reserve (default 1800 seconds) is skipped and recorded in progress.jsonl.
+# e7-controls defaults to 14400s. e8-circuit uses --compile-once.
+# Matched units use 3 repetitions for n1 and 1 each for n2 and n4 by default.
+# Proof budgets default to 9000s for n1 (including hidden roles if proving),
+# 7200s for n2, 12600s for n4, and 5400s for receipts and revealed roles.
+# --zkvm-unit-budget overrides all proof budgets. The plan adds 60s to each
+# proof budget for writing evidence. If a unit's full timeout and shutdown
+# grace do not fit before --deadline minus --reserve (default 1800s), the
+# unit is recorded as skipped_no_time in progress.jsonl and the schedule continues.
 set -euo pipefail
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -33,7 +40,11 @@ plan_only=no
 reps=5
 zkvm_reps_n1=3
 zkvm_reps_n24=1
-zkvm_unit_budget=5400
+unset zkvm_unit_budget
+zkvm_unit_budget_n1=9000
+zkvm_unit_budget_n2=7200
+zkvm_unit_budget_n4=12600
+zkvm_unit_budget_receipt=5400
 install=no
 checkpoint=''
 note="${SPARQ_BENCH_MACHINE_NOTE:-unspecified machine}"
@@ -52,6 +63,10 @@ while (($#)); do
     --zkvm-reps-n1) zkvm_reps_n1=$2; shift 2 ;;
     --zkvm-reps-n24) zkvm_reps_n24=$2; shift 2 ;;
     --zkvm-unit-budget) zkvm_unit_budget=$2; shift 2 ;;
+    --zkvm-unit-budget-n1) zkvm_unit_budget_n1=$2; shift 2 ;;
+    --zkvm-unit-budget-n2) zkvm_unit_budget_n2=$2; shift 2 ;;
+    --zkvm-unit-budget-n4) zkvm_unit_budget_n4=$2; shift 2 ;;
+    --zkvm-unit-budget-receipt) zkvm_unit_budget_receipt=$2; shift 2 ;;
     --install-toolchains) install=yes; shift ;;
     --checkpoint) checkpoint=$2; shift 2 ;;
     --provider) provider=$2; shift 2 ;;
@@ -66,10 +81,15 @@ done
 for number in "$deadline" "$reserve"; do
   [[ $number =~ ^(0|[1-9][0-9]{0,11})$ ]] || { echo "invalid deadline or reserve: $number" >&2; exit 2; }
 done
-for number in "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" "$zkvm_unit_budget"; do
+for number in "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" ${zkvm_unit_budget+"$zkvm_unit_budget"} \
+    "$zkvm_unit_budget_n1" "$zkvm_unit_budget_n2" "$zkvm_unit_budget_n4" "$zkvm_unit_budget_receipt"; do
   [[ $number =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid repetition count or unit budget: $number" >&2; exit 2; }
 done
-zkvm_outer_budget=$((zkvm_unit_budget + 60))
+zkvm_unit_budget_n1=${zkvm_unit_budget:-$zkvm_unit_budget_n1}
+zkvm_unit_budget_n2=${zkvm_unit_budget:-$zkvm_unit_budget_n2}
+zkvm_unit_budget_n4=${zkvm_unit_budget:-$zkvm_unit_budget_n4}
+zkvm_unit_budget_receipt=${zkvm_unit_budget:-$zkvm_unit_budget_receipt}
+zkvm_unit_budget_revealed=${zkvm_unit_budget:-5400}
 out=$(realpath -m -- "$out")
 artifacts=$(realpath -m -- "${out}.artifacts")
 case $out in "$repo"|"$repo"/*) echo 'refusing an output directory inside the repository' >&2; exit 2 ;; esac
@@ -166,6 +186,11 @@ install_toolchains() {
 # Include the campaign paths before installation so later phases see the tools
 # installed by the bounded build subprocess.
 export PATH="$tools/node/bin:$tools/nargo/bin:$tools/bb:$tools/risc0/bin:$PATH"
+if [[ $install == yes ]]; then
+  export SPARQ_NARGO="${SPARQ_NARGO:-$tools/nargo/bin/nargo}" SPARQ_BB="${SPARQ_BB:-$tools/bb/bb}"
+else
+  export SPARQ_NARGO="${SPARQ_NARGO:-$(command -v nargo || true)}" SPARQ_BB="${SPARQ_BB:-$(command -v bb || true)}"
+fi
 if [[ -z ${RISC0_SERVER_PATH:-} ]]; then
   if [[ $install == yes || -x $tools/risc0/bin/r0vm ]]; then
     export RISC0_HOME="$tools/risc0/home" RISC0_SERVER_PATH="$tools/risc0/bin/r0vm"
@@ -316,7 +341,7 @@ PIN
 }
 
 phase_matched() {
-  local unit=$1 count=$2
+  local budget=$1 unit=$2 count=$3
   local -a retain=()
   mkdir -p "$out/zkvm/matched"
   if [[ $unit == q1u-n1 && ! -e $retained_q1u ]]; then
@@ -324,7 +349,7 @@ phase_matched() {
     retain=(--retain "$retained_q1u")
   fi
   "$sweep_bin" --set matched --only "$unit" --suite eddsa --mode hidden \
-    --prove "$count" --timeout-seconds "$zkvm_unit_budget" "${retain[@]}" > "$out/zkvm/matched/$unit.jsonl"
+    --prove "$count" --timeout-seconds "$budget" "${retain[@]}" > "$out/zkvm/matched/$unit.jsonl"
 }
 
 phase_role_issuers() {
@@ -335,8 +360,8 @@ phase_role_issuers() {
 }
 
 phase_role_verifier() {
-  local mode=$1
-  local -a proof=(--prove 1 --n 1 --timeout-seconds "$zkvm_unit_budget")
+  local budget=$1 mode=$2
+  local -a proof=(--prove 1 --n 1 --timeout-seconds "$budget")
   if [[ $mode == hidden && -s $retained_q1u/answer.json && -s $retained_q1u/request.json &&
     -s $retained_q1u/credential-count.json ]]; then
     proof=(--proof-dir "$retained_q1u")
@@ -345,14 +370,14 @@ phase_role_verifier() {
 }
 
 phase_receipt() {
-  local case_id=$1 record_dir="$out/zkvm/receipts/$1" attempt driver status=0
+  local budget=$1 case_id=$2 record_dir="$out/zkvm/receipts/$2" attempt driver status=0
   read -r driver < "$driver_path"
   mkdir -p "$artifacts/receipts" "$record_dir"
   attempt=$(mktemp -d "$artifacts/receipts/$case_id.XXXXXX")
   python3 "$repo/zk/sparql-evaluator/scripts/paper_receipt_evidence.py" \
     --only "$case_id" --sweep "$sweep_bin" --driver "$driver" \
     --authrdf-artifacts "$authrdf_dir" --exact-artifacts "$exact_dir" --out "$attempt/$case_id" \
-    --timeout-seconds "$zkvm_unit_budget" > "$record_dir/evidence.jsonl" || status=$?
+    --timeout-seconds "$budget" > "$record_dir/evidence.jsonl" || status=$?
   if [[ -f $attempt/$case_id/driver.log ]]; then
     tail -c 4096 "$attempt/$case_id/driver.log" > "$record_dir/driver.tail.txt"
   fi
@@ -372,43 +397,48 @@ phase_summary() {
 
 # One schedule drives both the resolved plan and execution. Repeated phases
 # have independent timeouts and checkpoints for each unit.
+# For a proof step, supply the inner timeout before the command and its arguments.
 campaign() {
   local step=$1 unit noir_ids=E7,E8,E9,E12,E13,E14,E15
   "$step" env "$noir_ids" env 120 phase_env
   "$step" noir-build "$noir_ids" noir-build 7200 phase_noir_build
-  "$step" e7-controls E7 e7-controls 7200 phase_controls
-  "$step" e8-circuit E8 e8-circuit 10800 noir_suite running-example "$reps" --crs "$crs" --node-verify
+  "$step" e7-controls E7 e7-controls 14400 phase_controls
+  "$step" e8-circuit E8 e8-circuit 10800 noir_suite running-example "$reps" --crs "$crs" --compile-once --node-verify
   "$step" e9-negative E9 e9-negative 3600 noir_suite issuer-scoped-negative 1 --crs "$crs"
   "$step" zkvm-build E8,E12,E14 zkvm-build 7200 phase_zkvm_build
   for unit in q1u-n1 q2-n1 q4-n1; do
-    "$step" e8-zkvm-n1 E8 "matched-$unit" unit phase_matched "$unit" "$zkvm_reps_n1"
+    "$step" e8-zkvm-n1 E8 "matched-$unit" proof "$zkvm_unit_budget_n1" phase_matched "$unit" "$zkvm_reps_n1"
   done
   "$step" e14-roles E14 e14-roles-issuers 300 phase_role_issuers
-  "$step" e14-roles E14 e14-roles-hidden unit phase_role_verifier hidden
-  "$step" e14-roles E14 e14-roles-revealed unit phase_role_verifier revealed
+  "$step" e14-roles E14 e14-roles-hidden proof "$zkvm_unit_budget_n1" phase_role_verifier hidden
+  "$step" e14-roles E14 e14-roles-revealed proof "$zkvm_unit_budget_revealed" phase_role_verifier revealed
   "$step" e12-catalogue E12 e12-catalogue-node 5400 phase_catalogue_node
   "$step" e12-catalogue E12 e12-catalogue-corpus 3600 "$bench_bin" corpus \
     --case-timeout 120 --resume --out "$out/noir/corpus.json"
   "$step" e13-scaling E13 e13-scaling 7200 noir_suite scaling 1 --crs "$crs" \
     --prove-upto-log2 "${SPARQ_BENCH_PROVE_UPTO_LOG2:-22}" --pinned-crs-only
-  for unit in q1u-n2 q2-n2 q4-n2 q1u-n4 q2-n4 q4-n4; do
-    "$step" e8-zkvm-n2n4 E8 "matched-$unit" unit phase_matched "$unit" "$zkvm_reps_n24"
-  done
-  for unit in ask-false-holder-declared ask-true-verifier-agreed construct-holder-declared \
-    construct-verifier-agreed select-bag-holder-declared select-bag-row-bound \
-    ask-false-payment-verifier-agreed ask-false-payment-holder-declared; do
-    "$step" e12-receipts E12 "receipt-$unit" unit phase_receipt "$unit"
+  for unit in q1u-n2 q2-n2 q4-n2; do
+    "$step" e8-zkvm-n2 E8 "matched-$unit" proof "$zkvm_unit_budget_n2" phase_matched "$unit" "$zkvm_reps_n24"
   done
   "$step" e12-coverage E12 e12-coverage 1800 phase_sweep coverage --set coverage --execute
   "$step" e15-universal E15 e15-universal 1800 noir_suite issuer-scoped-universal 1 --crs "$crs" --compile-once --node-verify
   "$step" zkvm-executor '' zkvm-executor-main 7200 phase_sweep executor-main --set main --execute --phases
   "$step" zkvm-executor '' zkvm-executor-scoped 3600 phase_sweep executor-scoped --set scoped --execute --phases
+  for unit in q1u-n4 q2-n4 q4-n4; do
+    "$step" e8-zkvm-n4 E8 "matched-$unit" proof "$zkvm_unit_budget_n4" phase_matched "$unit" "$zkvm_reps_n24"
+  done
+  for unit in ask-false-holder-declared ask-true-verifier-agreed construct-holder-declared \
+    construct-verifier-agreed select-bag-holder-declared select-bag-row-bound \
+    ask-false-payment-verifier-agreed ask-false-payment-holder-declared; do
+    "$step" e12-receipts E12 "receipt-$unit" proof "$zkvm_unit_budget_receipt" phase_receipt "$unit"
+  done
   "$step" summary '' summary 300 phase_summary
 }
 
 step_budget() {
-  if [[ $2 == unit ]]; then
-    echo "$zkvm_outer_budget"
+  if [[ $2 == proof ]]; then
+    local proof_budget=$3
+    echo "$((proof_budget + 60))"
   else
     local key=${1^^}
     key=SPARQ_BENCH_BUDGET_${key//-/_}
@@ -420,16 +450,19 @@ step_budget() {
 
 plan_step() {
   local budget
-  budget=$(step_budget "$3" "$4")
+  budget=$(step_budget "$3" "$4" "$5")
   printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$budget"
 }
 
 run_step() {
   local phase=$1 unit=$3 budget
-  budget=$(step_budget "$unit" "$4")
-  shift 4
   if [[ -z ${phases// /} || " $phases " == *" $phase "* ]]; then
-    run_phase "$phase" "$unit" "$budget" "$@"
+    budget=$(step_budget "$unit" "$4" "$5")
+    if [[ $4 == proof ]]; then
+      run_phase "$phase" "$unit" "$budget" "$6" "$5" "${@:7}"
+    else
+      run_phase "$phase" "$unit" "$budget" "${@:5}"
+    fi
   fi
 }
 
@@ -437,7 +470,7 @@ run_step() {
 campaign plan_step | python3 -c '
 import json, sys
 
-selection, deadline, reserve, unit_budget, reps, n1, n24, provider, vm_size = sys.argv[1:]
+selection, deadline, reserve, override, reps, n1, n24, provider, vm_size, *proof_budgets = sys.argv[1:]
 selected = set(selection.split())
 phases = {}
 for line in sys.stdin:
@@ -449,19 +482,22 @@ for line in sys.stdin:
 if unknown := selected - phases.keys():
     sys.exit("unknown phase: " + ", ".join(sorted(unknown)))
 plan = dict(deadline_epoch=int(deadline) or None, reserve_s=int(reserve), provider=provider, vm_size=vm_size,
-            zkvm_unit_budget_s=int(unit_budget), reps=int(reps), zkvm_reps_n1=int(n1), zkvm_reps_n24=int(n24),
+            zkvm_unit_budget_s=int(override) if override else None,
+            zkvm_unit_budgets_s=dict(zip(("n1", "n2", "n4", "receipt", "revealed"), map(int, proof_budgets))),
+            reps=int(reps), zkvm_reps_n1=int(n1), zkvm_reps_n24=int(n24),
             phases=[entry for phase, entry in phases.items() if not selected or phase in selected])
 json.dump(plan, sys.stdout, indent=2)
 print()
-' "$phases" "$deadline" "$reserve" "$zkvm_unit_budget" "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" \
-  "$provider" "$vm_size" > "$out/campaign-plan.json"
+' "$phases" "$deadline" "$reserve" "${zkvm_unit_budget:-}" "$reps" "$zkvm_reps_n1" "$zkvm_reps_n24" \
+  "$provider" "$vm_size" "$zkvm_unit_budget_n1" "$zkvm_unit_budget_n2" "$zkvm_unit_budget_n4" \
+  "$zkvm_unit_budget_receipt" "$zkvm_unit_budget_revealed" > "$out/campaign-plan.json"
 if [[ $plan_only == yes ]]; then
   cat "$out/campaign-plan.json"
   exit 0
 fi
 
 export out repo note tools crs install bench_bin sweep_bin zkvm_target expected_image reps threads
-export artifacts authrdf_dir exact_dir retained_q1u driver_path zkvm_unit_budget
+export artifacts authrdf_dir exact_dir retained_q1u driver_path
 export -f install_toolchains toolchain_versions phase_env stamp_build phase_noir_build summarize_noir noir_suite \
   phase_controls phase_catalogue_node phase_zkvm_build phase_matched phase_role_issuers phase_role_verifier \
   phase_receipt phase_sweep phase_summary

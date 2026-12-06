@@ -95,6 +95,46 @@ The legacy sets use the campaign's `/usr/bin/time -v` boundary for peak memory.
 
 ## Campaign evidence
 
+Run the full campaign with `bench/zk-paper/run-campaign.sh`. The Azure
+launcher uses its defaults on `Standard_D8s_v5` with a 24-hour cap. To
+inspect the resolved schedule, use the plan-only command from the frozen checkout.
+
+```sh
+bash bench/zk-paper/run-campaign.sh --out /tmp/campaign-plan-check --plan-only
+```
+
+The command writes and prints `campaign-plan.json`. `--phases` filters this
+order using a comma- or space-separated list.
+
+```text
+env noir-build e7-controls e8-circuit e9-negative zkvm-build e8-zkvm-n1
+e14-roles e12-catalogue e13-scaling e8-zkvm-n2 e12-coverage e15-universal
+zkvm-executor e8-zkvm-n4 e12-receipts summary
+```
+
+`e7-controls` has a 14400-second budget. `e8-circuit` runs `running-example`
+with `--compile-once`. For cases that compile a circuit, the first record
+measures cold setup, and later records reuse the compiled program and key
+with `compile_cache` set to `reused`.
+
+| Proof units | Repetitions per unit | Proof budget (s) | Budget option |
+| --- | ---: | ---: | --- |
+| `q1u-n1`, `q2-n1`, `q4-n1` | 3 (`--zkvm-reps-n1`) | 9000 | `--zkvm-unit-budget-n1` |
+| `q1u-n2`, `q2-n2`, `q4-n2` | 1 (`--zkvm-reps-n24`) | 7200 | `--zkvm-unit-budget-n2` |
+| `q1u-n4`, `q2-n4`, `q4-n4` | 1 (`--zkvm-reps-n24`) | 12600 | `--zkvm-unit-budget-n4` |
+| Hidden roles fallback proof | 1 | 9000 | `--zkvm-unit-budget-n1` |
+| Revealed roles proof | 1 | 5400 | `--zkvm-unit-budget` |
+| Each genuine receipt case | 1 | 5400 | `--zkvm-unit-budget-receipt` |
+
+`--zkvm-unit-budget` overrides every proof budget. Hidden roles normally
+reuse the retained `q1u-n1` proof. The plan allows 60 extra seconds per proof
+unit to write evidence. Before starting each unit, the driver checks that
+its full planned timeout and 15-second shutdown grace fit before `--deadline`
+minus `--reserve` (1800 seconds by default). A skipped unit is named in its
+`skipped_no_time` record in `progress.jsonl`, and later units still get checked.
+For standalone steps, use `SPARQ_BENCH_BUDGET_<STEP>` with the unit name
+uppercased and hyphens replaced by underscores.
+
 The additional sets emit `sparq.zk-paper-evidence.v2` JSONL with
 `schema_revision`, `build_commit`, `build_dirty`, `image_id` and `dev_mode`.
 Set `SPARQ_BENCH_BUILD_COMMIT` and a `true` or `false` value for
