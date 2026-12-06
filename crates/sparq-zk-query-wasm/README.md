@@ -36,7 +36,9 @@ openings against verifier-accepted snapshots); bearer requests need none.
 Verifier-supplied trust members bind issuer IRIs, verification methods and keys.
 Request construction, dataset assembly and authorization paths use the native
 typed policy APIs. Signed credentials must contain the matching canonical root
-and issuer properties and signed verification-method metadata.
+and issuer properties and signed verification-method metadata. The default graph
+uses the merged credential claims. The method exposes its verified-issuer
+assertions through the reserved `vcq:verifiedIssuers` named graph.
 
 ## 📚 Contract
 

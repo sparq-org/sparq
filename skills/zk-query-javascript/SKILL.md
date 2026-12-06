@@ -22,7 +22,7 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
-The indexed SCAN refresh changes verification keys for affected plans.
+The indexed SCAN refresh changes plan hashes and verification keys for affected plans.
 Finish outstanding requests with the issuing package version or issue fresh
 requests after upgrading.
 
@@ -61,7 +61,21 @@ must equal `trustedIssuers`. Rust derives its canonical authorization root and
 membership paths. Signed graphs must include a VerifiableCredential root and
 issuer IRI, and the proof configuration must name the authorized verification
 method. Issuance preserves the supplied graph; it adds no envelope properties.
-Canonical evaluation includes the method's authenticated issuer assertions.
+Default graph patterns read the merged credential claims. In issuer-scoped
+queries, join the credential graph label to an assertion in the reserved graph.
+
+```sparql
+PREFIX vcq: <https://w3id.org/sparq/vcq#>
+SELECT ?s WHERE {
+  GRAPH ?g { ?s <urn:claim> ?o }
+  GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }
+}
+```
+
+`GRAPH ?g` ranges over each credential graph and `vcq:verifiedIssuers`. The Node
+package accepts catalogued plan shapes. For EXISTS and NOT EXISTS, the compiler
+refuses a subquery that uses an outer variable and omits it from its projection,
+or an OPTIONAL right operand that uses an outer variable.
 Optional
 `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
@@ -133,9 +147,9 @@ sequential insurance count/completeness query, insurance NOT EXISTS without
 period checks, trial with its medication-complete flag, the original unscoped
 MIN comparison, and single-issuer degree IN with either the degree or only the
 subject projected. The degree policy has plans for strings, canonical integers
-and timezone-free dates. The first three preserve
-the consumer expressions while adding verifiedIssuer declarations and GRAPH
-scopes. Trial retains both age bindings and admits the full medication list.
+and timezone-free dates. The first three preserve the consumer expressions and
+use credential GRAPH scopes with issuer matches in `vcq:verifiedIssuers`.
+Trial retains both age bindings and admits the full medication list.
 Native tests prove true and false releases, including a recycled fraction of
 0.29. The original MIN query checks only figures presented: it does not establish
 supplier participation or a common lot. Use `target-recycled-min` for the scoped

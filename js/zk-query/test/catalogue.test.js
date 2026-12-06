@@ -38,11 +38,11 @@ test('the refreshed holder requires a fresh request for an indexed SCAN plan', a
   const clock = old.policy.notBefore;
   t.mock.method(Date, 'now', () => clock * 1000);
 
-  await assert.rejects(prove({ request: old, credentials: [] }), /verification key mismatch/);
+  await assert.rejects(prove({ request: old, credentials: [] }), /stored request reconstruction differs/);
   const fresh = request({ query: old.query, policy: old.policy, nonce: '0a'.repeat(32) });
-  assert.equal(fresh.planHash, old.planHash);
+  assert.notEqual(fresh.planHash, old.planHash);
   assert.notEqual(fresh.verificationKey, old.verificationKey);
-  assert.equal(JSON.parse(host.hostCall('holder', JSON.stringify({ request: fresh, clock }))).planHash, old.planHash);
+  assert.equal(JSON.parse(host.hostCall('holder', JSON.stringify({ request: fresh, clock }))).planHash, fresh.planHash);
 });
 test('default proof preparation supplies the canonical envelope private inputs', () => {
   const fixture = JSON.parse(readFileSync(new URL('./fixtures/authenticated.json', import.meta.url)));

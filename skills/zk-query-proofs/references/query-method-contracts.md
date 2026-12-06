@@ -155,14 +155,15 @@ verifier's stored request. Credential-slot, quad and table limits select compile
 capacities; overflow refuses independently of final result limits.
 
 Generated core SCAN calls take private `target[D]` and `source[R]` arrays after
-the output table. The witness renderers supply both arrays using physical source
-positions, including padding and method-generated issuer assertions. The circuit
+the output table. The witness renderers index the physical credential slots,
+including padding. Canonical-envelope SCAN preserves the reserved issuer slots
+as inactive positions. Named scans use the separate graph relation. The circuit
 checks matching source rows against their indexed output rows and checks each live
 output against its indexed source, including the payload. Output order and
 distinctness remain checked, and `source[target[i]] <= i` retains the first matching
-payload. Zero-capacity library output tables accept only scans without matches;
-generated programs continue to use positive capacity buckets. Closed graph-profile
-scans use their existing separate relation.
+payload. Zero-capacity library output tables accept only scans without matches.
+Generated programs continue to use positive capacity buckets. The plan encoding
+distinguishes the indexed SCAN from the previous scan layout.
 
 The host compiler modules and presentation values build for WebAssembly; the
 native `method::Compiler` alone owns subprocesses and temporary proof files.
@@ -205,7 +206,8 @@ propagate their errors. Witness generation carries creation and verification
 method as private openings and uses the authenticated opener's returned message.
 `credential::credential_graph(request_digest, index)` shares the suite's
 presentation-local graph-name construction. Credentials using the reserved
-`vcq:verifiedIssuer` predicate are refused before dataset assembly. In the
+`vcq:verifiedIssuer` predicate or containing named graphs are refused before
+dataset assembly. In the
 canonical envelope the holder chooses the slot order, so which credential
 receives which graph name is the holder's choice. Graph names are
 presentation-local blank-node-like labels: answers are equal up to their
@@ -247,9 +249,10 @@ For the closed-world integration, `credential::assemble_dataset` takes complete
 opened credential cells, envelope-authenticated issuer cells and the request
 digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 `interp::evaluate_dataset` evaluates the default merge while retaining named
-copies for the graph dispatcher. The method-generated issuer assertions occur
-only in the default view. These helpers await production wiring to the envelope
-consumer and graph dispatcher.
+copies for the graph dispatcher. The default view contains only the claims.
+The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
+IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. The plan
+encoding version binds this dataset layout.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -263,9 +266,10 @@ and `from_authenticated`; inactive slots use `inactive_credential`. This reuses
 the authenticated suite object and its metadata getters. `Dataset` retains
 triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
-and adds its default-only assertion. It does not supply that trust check itself.
+and adds its assertion to the reserved graph.
 
-`Answer::release` includes canonical boolean terms for computed results, even if
+`Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
+the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
 
@@ -483,6 +487,10 @@ arithmetic keeps its capacity channel and refuses overflow.
 
 The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
 MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
+For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
+refuses a subquery that uses an outer variable without projecting it. `EXISTS
+capture in OPTIONAL right operand` refuses outer variable references in the
+right operand, including a filter the parser lifts into the join condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

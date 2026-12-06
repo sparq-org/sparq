@@ -25,10 +25,10 @@ pub fn prover_toml(
         presentation_salt,
         || {
             let cap = plan.capacity();
-            Ok(padded_scan_dataset(
+            padded_scan_dataset(
                 credentials,
                 std::iter::repeat_n(cap.quads_per_credential, cap.credentials as usize),
-            ))
+            )
         },
     )
 }
@@ -40,7 +40,7 @@ fn prover_toml_with_scan_dataset(
     trace: &Trace,
     request_digest: [u8; 32],
     presentation_salt: [u8; 32],
-    scan_dataset: impl FnOnce() -> Result<Vec<Option<[Cell; 3]>>, Error>,
+    scan_dataset: impl FnOnce() -> Vec<Option<[Cell; 3]>>,
 ) -> Result<String, Error> {
     if trace.tables.len() != plan.nodes().len() {
         return Err(Error::Invalid("trace node count".into()));
@@ -171,7 +171,7 @@ fn prover_toml_with_scan_dataset(
         .iter()
         .any(|node| matches!(node.operator, Operator::Scan(_)))
     {
-        append_scan_hints(plan, encoder, trace, &scan_dataset()?, &mut out)?;
+        append_scan_hints(plan, encoder, trace, &scan_dataset(), &mut out)?;
     }
     Ok(out)
 }
@@ -423,7 +423,7 @@ pub fn prover_toml_suite_fixture_with_envelope(
         envelope,
         Authentication {
             revealed: None,
-            canonical_issuers: None,
+            canonical_envelope: false,
         },
     )
 }
@@ -447,7 +447,7 @@ pub fn prover_toml_suite_fixture_revealed(
         envelope,
         Authentication {
             revealed: Some(&revealed),
-            canonical_issuers: None,
+            canonical_envelope: false,
         },
     )
 }
@@ -470,7 +470,7 @@ fn revealed_inputs(
 
 struct Authentication<'a> {
     revealed: Option<&'a crate::statement::RevealedInputs>,
-    canonical_issuers: Option<&'a [Cell]>,
+    canonical_envelope: bool,
 }
 fn prover_toml_authenticated_mode(
     plan: &Plan,
@@ -483,7 +483,7 @@ fn prover_toml_authenticated_mode(
 ) -> Result<String, Error> {
     let Authentication {
         revealed,
-        canonical_issuers,
+        canonical_envelope,
     } = authentication;
     let issuer_root = envelope.issuer_root;
     use crate::credential::SuiteEncoder;
@@ -495,8 +495,7 @@ fn prover_toml_authenticated_mode(
         .enumerate()
         .map(|(i, c)| c.cells_with_profile(i as u32, plan.opening_profile()))
         .collect::<Result<Vec<_>, _>>()?;
-    plan.bounds()
-        .check_credentials(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
+    plan.check_credential_counts(&cells.iter().map(|c| c.quads.len()).collect::<Vec<_>>())?;
     let input_commitment = crate::credential::dataset_commitment(credentials, presentation_salt)?;
     let statement = crate::statement::Statement {
         request_digest,
@@ -521,23 +520,12 @@ fn prover_toml_authenticated_mode(
         presentation_salt,
         || {
             let mut scan_dataset = padded_scan_dataset(&cells, capacities.iter().copied());
-            if let Some(issuers) = canonical_issuers {
-                let predicate = SuiteEncoder.encode(
-                    &oxrdf::NamedNode::new_unchecked(crate::credential::VERIFIED_ISSUER).into(),
-                )?;
-                for c in 0..cap.credentials as usize {
-                    scan_dataset.push(if let Some(&issuer) = issuers.get(c) {
-                        Some([
-                            crate::credential::credential_graph(request_digest, c as u32)?,
-                            predicate,
-                            issuer,
-                        ])
-                    } else {
-                        None
-                    });
-                }
+            if canonical_envelope {
+                // The default-graph view masks the reserved issuer slots while
+                // preserving the full physical length of the target array.
+                scan_dataset.extend(std::iter::repeat_n(None, cap.credentials as usize));
             }
-            Ok(scan_dataset)
+            scan_dataset
         },
     )?;
     let opening = plan.opening_profile().limits();
@@ -546,7 +534,7 @@ fn prover_toml_authenticated_mode(
     for (c, &capacity) in capacities.iter().enumerate() {
         let mut quads = vec![];
         if let Some(credential) = credentials.get(c) {
-            if canonical_issuers.is_none() && credential.issuer_root()? != issuer_root {
+            if !canonical_envelope && credential.issuer_root()? != issuer_root {
                 return Err(Error::Invalid("issuer membership root".into()));
             }
             for q in credential.quads()? {

@@ -105,6 +105,8 @@ pub struct CredentialCells {
 pub struct Dataset {
     pub(crate) quads: Vec<[Cell; 4]>,
     pub(crate) counts: Vec<usize>,
+    pub(crate) graph_request: Option<Word>,
+    pub(crate) issuer_graph: Option<Cell>,
 }
 impl Dataset {
     pub fn quads(&self) -> &[[Cell; 4]] {
@@ -120,22 +122,9 @@ pub fn evaluate(
     credentials: &[CredentialCells],
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
-    plan.bounds.check_credentials(
-        &credentials
-            .iter()
-            .map(|c| c.quads.len())
-            .collect::<Vec<_>>(),
-    )?;
-    if credentials
-        .iter()
-        .zip(plan.credential_quad_bounds())
-        .any(|(c, b)| c.quads.len() > b as usize)
-    {
-        return Err(Error::Capacity("per-credential quad count".into()));
-    }
-    let counts = credentials.iter().map(|c| c.quads.len()).collect();
+    let counts = credentials.iter().map(|c| c.quads.len()).collect::<Vec<_>>();
+    plan.check_credential_counts(&counts)?;
     let mut dataset = vec![];
-    let mut seen = BTreeSet::new();
     for (credential_index, credential) in credentials.iter().enumerate() {
         for quad in &credential.quads {
             for cell in quad {
@@ -152,10 +141,7 @@ pub fn evaluate(
                     return Err(Error::Invalid("credential blank-node scope".into()));
                 }
             }
-            let key = std::array::from_fn::<_, 3, _>(|i| quad[i].identity());
-            if seen.insert(key) {
-                dataset.push(*quad);
-            }
+            dataset.push(*quad);
         }
     }
     evaluate_dataset(
@@ -163,6 +149,8 @@ pub fn evaluate(
         &Dataset {
             quads: dataset,
             counts,
+            graph_request: None,
+            issuer_graph: None,
         },
         encoder,
     )
@@ -174,15 +162,7 @@ pub fn evaluate_dataset(
     input_dataset: &Dataset,
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
-    plan.bounds.check_credentials(&input_dataset.counts)?;
-    if input_dataset
-        .counts
-        .iter()
-        .zip(plan.credential_quad_bounds())
-        .any(|(n, b)| *n > b as usize)
-    {
-        return Err(Error::Capacity("per-credential quad count".into()));
-    }
+    plan.check_credential_counts(&input_dataset.counts)?;
     let params: Vec<Option<Cell>> = plan
         .parameters
         .iter()
@@ -198,7 +178,6 @@ pub fn evaluate_dataset(
         })
         .collect::<Result<_, _>>()?;
     let mut dataset = vec![];
-    let mut seen = BTreeSet::new();
     for quad in &input_dataset.quads {
         for cell in quad {
             cell.validate()?;
@@ -206,33 +185,22 @@ pub fn evaluate_dataset(
         if quad[..3].iter().any(|c| !c.bound) || quad[0].kind == 3 || quad[1].kind != 1 {
             return Err(Error::Invalid("RDF triple positions".into()));
         }
-        let key = std::array::from_fn::<_, 3, _>(|i| quad[i].identity());
-        if seen.insert(key) {
-            dataset.push(*quad);
+        if input_dataset.issuer_graph.is_some_and(|name| quad[3].same_term(name)) {
+            continue;
         }
+        dataset.push(*quad);
     }
     let mut tables: Vec<Table> = vec![];
     for node in &plan.nodes {
         let input = |id: NodeId| &tables[id as usize].rows;
         let schema = |id: NodeId| &plan.nodes[id as usize].output.variables;
         let mut rows = match &node.operator {
-            Operator::Closed(crate::plan_closed::ClosedOperator::Scan {
-                pattern,
-                context,
-                credential: None,
-            }) if !crate::credential_graphs::is_profile(plan) => scan_rows(
-                pattern,
-                &node.output.variables,
-                &dataset,
-                &params,
-                Some((schema(*context), input(*context).first().map(Vec::as_slice))),
-            ),
             Operator::Closed(op) => {
                 closed::evaluate(op, node, plan, &tables, &dataset, input_dataset, &params)?
             }
             Operator::Unit => vec![vec![]],
             Operator::Scan(pattern) => {
-                scan_rows(pattern, &node.output.variables, &dataset, &params, None)
+                scan_rows(pattern, &node.output.variables, dataset.iter(), &params, None)
             }
             Operator::Join(a, b) => {
                 let mut rows = vec![];
@@ -337,10 +305,10 @@ pub fn evaluate_dataset(
     Ok(Trace { tables, result })
 }
 
-fn scan_rows(
-    pattern: &[Slot; 3],
+fn scan_rows<'a>(
+    pattern: &[Slot],
     variables: &[Var],
-    dataset: &[[Cell; 4]],
+    dataset: impl IntoIterator<Item = &'a [Cell; 4]>,
     parameters: &[Option<Cell>],
     context: Option<(&[Var], Option<&[Cell]>)>,
 ) -> Vec<Row> {
@@ -348,6 +316,7 @@ fn scan_rows(
         return vec![];
     }
     let mut rows = vec![];
+    let mut seen = BTreeSet::new();
     for quad in dataset {
         let mut row = vec![Cell::default(); variables.len()];
         let mut matches = true;
@@ -366,14 +335,14 @@ fn scan_rows(
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
                         if row[col].bound {
                             matches &= row[col].same_term(quad[i]);
-                        } else {
-                            row[col] = quad[i];
                         }
+                        row[col] = quad[i];
                     }
                 }
             }
         }
-        if matches {
+        // Captured and constant slots fix the RDF terms absent from the row.
+        if matches && seen.insert(row_key(&row)) {
             rows.push(row);
         }
     }

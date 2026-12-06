@@ -237,10 +237,10 @@ matches nothing and `FROM` selects an empty default graph. `SERVICE`, `BNODE()`,
 `NOW()`, `RAND()`, nested `EXISTS`, triple terms and custom functions are
 rejected. The manifest records executions, not proofs.
 
-The host rejects `DESCRIBE`, `FROM` and `FROM NAMED` in the request
-(`authenticated_rdf::check_query_profile`) before proving and before both
-verification paths. The accepted image still evaluates them, so the check is
-the host's, not the guest's.
+The host rejects `GRAPH`, `DESCRIBE`, `FROM`, and `FROM NAMED` through
+`authenticated_rdf::check_query_profile` before proving and in both verification
+paths. The host check covers nested graph patterns, including patterns inside
+expressions.
 
 A receipt shows that the pinned evaluator produced the journal's result. Where
 SPARQL 1.1 leaves a choice open, the result is the evaluator's choice, and no

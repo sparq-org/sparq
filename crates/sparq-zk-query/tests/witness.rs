@@ -125,43 +125,59 @@ fn scan_hints_cover_heterogeneous_authenticated_slots() {
 }
 
 #[test]
-fn scan_hints_include_canonical_default_issuer_assertions() {
+fn scan_hints_mask_canonical_named_issuer_slots() {
     use sparq_zk_query::{
-        credential::{assemble_issuer_dataset, SuiteEncoder},
+        credential::{assemble_issuer_dataset, SuiteEncoder, VERIFIED_ISSUER, VERIFIED_ISSUERS},
         interp::evaluate_dataset,
         witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
-    let plan = lower(
-        &format!(
-            "ASK {{?g <{}> <urn:issuer>}}",
-            sparq_zk_query::credential::VERIFIED_ISSUER
-        ),
-        Bounds {
-            credentials: 1,
-            quads_per_credential: 8,
-            rows_per_table: 2,
-        },
-    )
-    .unwrap();
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 2,
+    };
+    let pattern = format!("?g <{VERIFIED_ISSUER}> <urn:issuer>");
+    let plan = lower(&format!("ASK {{{pattern}}}"), bounds).unwrap();
     let data = authenticated::canonical_fixture();
     let policy = authenticated::canonical_policy();
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, [7; 32]).unwrap();
-    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
-    let input = prover_toml_enveloped(
-        &plan,
-        &data,
-        &trace,
-        [7; 32],
-        [3; 32],
-        EnvelopeInput {
-            policy: &policy,
-            evidence: &EnvelopeWitness::default(),
-            revealed: None,
-        },
+    let render = |plan, trace| {
+        prover_toml_enveloped(
+            plan,
+            &data,
+            trace,
+            [7; 32],
+            [3; 32],
+            EnvelopeInput {
+                policy: &policy,
+                evidence: &EnvelopeWitness::default(),
+                revealed: None,
+            },
+        )
+    };
+    let mut trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(false));
+    let named = lower(
+        &format!("ASK {{GRAPH <{VERIFIED_ISSUERS}> {{{pattern}}}}}"),
+        bounds,
     )
     .unwrap();
+    let named_trace = evaluate_dataset(&named, &dataset, &SuiteEncoder).unwrap();
+    assert_eq!(named_trace.result, ResultValue::Ask(true));
+    assert!(!render(&named, &named_trace).unwrap().contains("target_"));
+
+    // Even a supplied default trace containing the named binding gets no source hint.
+    trace.tables[0].rows.clone_from(&named_trace.tables[0].rows);
+    assert_eq!(trace.tables[0].rows.len(), 1);
+    let input = render(&plan, &trace).unwrap();
     assert_eq!(hint(&input, "target_0"), vec![0; 9]);
-    assert_eq!(hint(&input, "source_0"), vec![8, 0]);
+    assert_eq!(hint(&input, "source_0"), vec![0; 2]);
+
+    let narrow = plan.clone().with_credential_quad_bounds(&[4]).unwrap();
+    assert!(matches!(
+        render(&narrow, &trace),
+        Err(Error::Capacity(reason)) if reason == "per-credential quad count"
+    ));
 }
 
 #[test]

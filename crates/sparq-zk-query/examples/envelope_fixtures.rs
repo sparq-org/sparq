@@ -128,9 +128,10 @@ fn document(
         }
     }
     if name == "reserved" {
-        rows.push(
-            "<urn:subject> <https://w3id.org/sparq/vcq#verifiedIssuer> <urn:issuer:1>".into(),
-        );
+        rows.push(format!(
+            "<urn:subject> <{}> <urn:issuer:1>",
+            sparq_zk_query::credential::VERIFIED_ISSUER
+        ));
     }
     // The combined fixtures carry enough facts to exercise the actual Solid bucket.
     if name.starts_with("complete") || name == "last_status" || name == "last_until" {
