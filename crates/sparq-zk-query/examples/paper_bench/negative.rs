@@ -359,7 +359,16 @@ fn is_proof_rejection(output: &std::process::Output) -> bool {
         && [&output.stdout, &output.stderr].iter().any(|stream| {
             String::from_utf8_lossy(stream)
                 .lines()
-                .any(|line| line.trim() == "Proof verification failed")
+                .filter_map(|line| line.trim().strip_prefix("Proof verification failed"))
+                .any(|suffix| {
+                    suffix.is_empty()
+                        || suffix
+                            .strip_prefix(" (mem: ")
+                            .and_then(|annotation| annotation.strip_suffix(')'))
+                            .is_some_and(|memory| {
+                                !memory.trim().is_empty() && !memory.contains(['(', ')'])
+                            })
+                })
         })
 }
 
@@ -723,15 +732,25 @@ mod tests {
             "",
             "Proof verification failed\n"
         )));
+        assert!(is_proof_rejection(&output(
+            1,
+            "",
+            "Proof verification failed (mem: 8.50 MiB)\n"
+        )));
         assert!(!is_proof_rejection(&output(
             0,
-            "Proof verification failed\n",
+            "Proof verification failed (mem: 8.50 MiB)\n",
             ""
         )));
         assert!(!is_proof_rejection(&output(
             1,
             "",
             "Proof verification failed: invalid proof size"
+        )));
+        assert!(!is_proof_rejection(&output(
+            1,
+            "",
+            "Proof verification failed (mem: 8.50 MiB) (invalid proof size)"
         )));
     }
 
