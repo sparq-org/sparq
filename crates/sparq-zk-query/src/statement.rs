@@ -2,6 +2,7 @@
 //! The authenticated profile binds its verifier-stored issuer root and slot limits.
 
 use crate::{
+    capacity::MAX_CREDENTIALS,
     interp::{row_key, Cell, CredentialCells, EncodeTerm, ResultValue, Word},
     plan::{Parameter, Plan, ResultForm},
     Error,
@@ -28,11 +29,27 @@ pub struct Statement {
 }
 
 /// Revealed suite signature over an ordered credential message.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevealedSignature {
     pub key: sparq_zk::sig::PublicKey,
     pub message: Word,
     pub signature: sparq_zk::sig::Signature,
+}
+impl RevealedSignature {
+    pub(crate) fn collect(
+        credentials: &[crate::credential::Credential],
+    ) -> Result<Vec<Self>, Error> {
+        credentials
+            .iter()
+            .map(|c| {
+                Ok(Self {
+                    key: c.issuer,
+                    message: field_to_be_bytes_32(&c.signed_message()?),
+                    signature: c.credential.signature,
+                })
+            })
+            .collect()
+    }
 }
 
 /// Public message/key values admitted only after external signature verification.
@@ -43,7 +60,7 @@ pub struct RevealedInputs {
 }
 impl RevealedInputs {
     pub fn verify(signatures: &[RevealedSignature]) -> Result<Self, Error> {
-        if signatures.len() > 4 {
+        if signatures.len() > MAX_CREDENTIALS as usize {
             return Err(Error::Capacity("revealed credential count".into()));
         }
         let mut messages = Vec::with_capacity(signatures.len());
@@ -323,7 +340,8 @@ impl Layout {
     ) -> Result<Vec<Word>, Error> {
         self.reconstruct_authenticated_mode(plan, statement, envelope, Some(revealed))
     }
-    fn reconstruct_authenticated_mode(
+    /// Reconstruct authenticated words using the verified disclosures, if present.
+    pub fn reconstruct_authenticated_mode(
         &self,
         plan: &Plan,
         statement: &Statement,

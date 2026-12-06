@@ -58,6 +58,7 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
             issuer_siblings: vec![],
         });
     }
+    let revealed_signatures = request.disclosed_signatures(&data).map_err(err)?;
     let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
         &data,
         &policy.trust_members,
@@ -86,15 +87,24 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
     };
     let commitment = sparq_zk_query::credential::dataset_commitment(&data, salt).map_err(err)?;
     request::agreement(&request, commitment)?;
+    let presentation = Presentation {
+        request_digest: request.digest(),
+        input_commitment: commitment,
+        signature_mode: request.signature_mode().word(),
+        revealed_signatures,
+        result,
+        proof: vec![],
+    };
+    let revealed = request.revealed_inputs(&presentation).map_err(err)?;
     let statement = Statement {
         request_digest: request.digest(),
         input_commitment: commitment,
-        signature_mode: 1,
-        result: result.encode(&SuiteEncoder).map_err(err)?,
+        signature_mode: request.signature_mode().word(),
+        result: presentation.result.encode(&SuiteEncoder).map_err(err)?,
     };
     let envelope = request.envelope_inputs().map_err(err)?;
     let public = Layout::new(&plan)
-        .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)
+        .reconstruct_authenticated_mode(&plan, &statement, &envelope, revealed.as_ref())
         .map_err(err)?;
     let toml = witness::prover_toml_enveloped(
         &plan,
@@ -105,17 +115,11 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
         witness::EnvelopeInput {
             policy: &policy,
             evidence: &evidence,
-            revealed: None,
+            revealed: revealed.as_ref(),
         },
     )
     .map_err(err)?;
-    let presentation = PresentationWire::from_native(&Presentation {
-        request_digest: request.digest(),
-        input_commitment: commitment,
-        signature_mode: 1,
-        result,
-        proof: vec![],
-    });
+    let presentation = PresentationWire::from_native(&presentation);
     Ok(
         value!({"planHash":hex(&plan.hash()),"packageName":format!("query_{}",hex(&plan.hash())),
         "witnessInputs":{"json":noir_numbers(witness_json(&toml)?),"toml":toml},"presentationSkeleton":presentation,
@@ -134,7 +138,7 @@ pub(crate) fn bind(input: &str) -> Result<Value> {
     let input: Input = crate::codec::parse(input)?;
     let request = request::restore(&input.request)?;
     request::freshness(&request, input.clock)?;
-    let expected = crate::verification::statement(&input.request, &input.presentation)?;
+    let expected = crate::verification::statement(&request, &input.presentation)?;
     if expected["publicInputs"] != value!(input.public_inputs) {
         return Err("prover public-input mismatch".into());
     }

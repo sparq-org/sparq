@@ -16,11 +16,10 @@ variable names, so equal plan hashes generate identical programs. Constant membe
 fixed parameter block and public active length; values and list lengths preserve the shape.
 Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
 `target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
-source payload. The canonical envelope masks reserved issuer slots for default scans.
-Closed graph scans match graph terms. Joins consume one output occurrence per compatible
-source pair. FILTER checks its complete stable subsequence with computed destination ranks.
-Leading projections preserve row order. Other projections and SELECT check stable
-permutations. DISTINCT checks adjacent identities.
+source payload. Default scans mask the reserved issuer slots. Closed graph scans match
+graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
+complete stable subsequence by destination rank. Leading projections preserve row order.
+Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
 
 The expression dispatcher uses the shared comparison, boolean and membership
 gadgets. Its value, SPARQL error and capacity channels remain separate. Capacity is
@@ -49,19 +48,17 @@ run it with `cargo test -p sparq-zk-query --features ordered-json`.
 `with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
 Keys are cached by plan and trusted source; request-key comparison precedes reading private inputs.
 
-`Request::new_authenticated` stores the native key, authoritative issuer-set root,
-shared protocol request and public bounds. `prepare_with_credential_quad_bounds`
-and `Request::new_authenticated_with_quad_bounds` select distinct ordered slot
-limits. `Compiler::prove` accepts complete `credential::Credential` inputs with
-private lexical, signature and membership material. Its encoder argument remains
-for compatibility; proof and verification use `credential::SuiteEncoder`.
+`Request::new_authenticated` stores the key, issuer-set root, protocol request and bounds.
+`prepare_with_credential_quad_bounds` and `Request::new_authenticated_with_quad_bounds`
+select distinct ordered slot limits. `Compiler::prove` takes complete `credential::Credential`
+inputs with lexicals, signatures and membership. Proof and verification use `credential::SuiteEncoder`.
 `Request::new_operator_fixture` constructs an unauthenticated fixture request. Proof routes require authentication.
 Use `prepare_with_opening_profile` and
 `Request::new_authenticated_with_opening_profile` with the same profile for larger openings; `new_authenticated_with_envelope_and_profile` retains typed envelope
 properties as well. `prepare_with_envelope_features` selects the optional consumers required by the stored policy; ordinary preparation selects issuer authorization alone. Oversized lexical forms receive a capacity refusal.
 
-The current suite profile opens complete credentials, checks hidden signatures
-and canonical trust-member membership. Source identities are key-independent; value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
+The current suite profile opens complete credentials and checks canonical
+trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
 The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer,
 and consumes the shared challenge after proof verification and a final validity check.
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
@@ -75,11 +72,16 @@ status flags and snapshot root/depth, validity flag/time, and freshness flag/ear
 `statement::Layout` generates declarations, reconstructs canonical big endian field
 words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,
 key class, key, datatype, language and credential scope. SELECT tables flatten
-padded rows before length. Hidden-mode signature witnesses and all openings,
-presentation salts and traces are private. Revealed-mode messages and signer key
-encodings are public; `RevealedInputs::verify` verifies their external signatures
-before `Layout::reconstruct_revealed` builds the words. `prover_toml_revealed` renders
-that circuit mode; the native `Compiler` driver currently accepts hidden mode.
+padded rows before length. `Request::with_signature_mode(SignatureMode::Revealed)`
+adds `signatureMode: "revealed"` to canonical request parameters and changes the request digest.
+Omission selects hidden mode. Both modes share a plan and key, and the verifier uses its stored mode.
+
+The hidden circuit computes the signed digest and checks the issuer signature privately.
+Revealed mode discloses each credential's issuer Schnorr signature, signed digest word and
+signer public key in slot order, linking presentations that reuse the credential. The verifier
+checks each signature natively. The circuit binds the digest and key encoding to the opening
+and checks membership against the verifier's issuer root. Openings, salts and traces stay in the
+witness. Hidden presentations omit per-slot keys and signatures. The answer or roster can identify the signer.
 The dataset commitment binds ordered authenticated suite messages under a method
 domain and presentation salt, separately from the detached evaluator's profile.
 
@@ -92,11 +94,10 @@ adds private holder signatures and status paths; `prove` uses empty private evid
 Both reconstruct public policy from the stored request. Each credential opens once;
 its named graph and the subject of its verified-issuer assertion share one fixed slot index.
 
-Host planning, lowering, interpretation, generation, layout, requests and presentations build for WebAssembly.
-`method::Prepared`, `method::Presentation`, `Request::plan` and `Answer::release` are portable; Compiler is native.
-Authenticated Node delivery follows the native catalogue and prover-backend decision.
-The agreement ratchet compares native/WebAssembly bytecode and keys for each passing operator
-plan, including XPath. Run `cargo test -p sparq-zk-query --test execution -- --ignored`
+Planning, interpretation, generation, layout, requests and presentations build for WebAssembly.
+Authenticated Node delivery uses the native catalogue. `method::Compiler` runs natively.
+The agreement ratchet compares native and WebAssembly bytecode and keys for every passing
+operator plan. Run `cargo test -p sparq-zk-query --test execution -- --ignored`
 for live execution or `cargo test -p sparq-zk-query -- --include-ignored` for the full live suite.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
 native proof sweep. Hosted CI runs small authenticated and operator controls.
@@ -106,9 +107,8 @@ fixtures; authenticated altered-witness controls run separately.
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 
-A complete answer is relative to the opened dataset. Without a verifier-agreed
-commitment the holder chooses that dataset. Repeated questions can reveal more
-through their answers; the holder service supplies the policy hook.
+A complete answer is relative to the opened dataset, which the holder chooses unless
+the verifier supplies an agreed commitment. Holder policy governs repeated queries.
 
 ## 📚 Architecture
 

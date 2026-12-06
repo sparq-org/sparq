@@ -140,18 +140,18 @@ when assembled from ABI-safe raw witnesses inside constrained code. Empty
 datatype capacity excludes literals; the constructor still checks metadata and
 canonical backing padding. Term identifiers and the byte encoding remain pinned.
 
-The generated query wiring uses `ops_core_envelope::open_slot` and the shared
-public-policy consumer. It accumulates holder coverage before checking signatures,
-and uses the returned issuer with `append_verified_issuer`.
+The generated query wiring uses `ops_core_envelope::open_slot_selected` and the shared
+public-policy consumer. It accumulates holder coverage before checking holder
+signatures and passes the returned issuer to `append_verified_issuer`.
 `authenticate_profile_bounded_mode` returns the same opaque suite opening for
 later envelope checks. It calls the shared Schnorr verifier in hidden mode;
 revealed mode binds the opening's message and suite signer encoding to public
 inputs and requires the unused signature witness to be zero. Global mode flags
 bind the revealed count and inactive-slot padding. Legacy hidden-only wrappers
-retain their existing signatures. The public layout and external signature
-admission live in the query crate; the native Compiler currently accepts hidden
-mode. `ops_core_expr::temporal_payload` is the shared packed-time adapter for
-operator consumers, retaining the exact zero-tail constraint.
+retain their existing signatures. The native `Compiler` and Node API support both
+modes. The query crate rebuilds the public layout from the stored request and checks
+revealed signatures on the host. `ops_core_expr::temporal_payload` is the shared
+packed-time adapter for operator consumers and retains the exact zero-tail constraint.
 
 ## Canonical table outputs
 

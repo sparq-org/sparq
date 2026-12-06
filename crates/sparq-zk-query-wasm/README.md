@@ -12,6 +12,8 @@ The package build generates bindings from source; no WebAssembly binary is track
 synchronous proof, atomic challenge-store and clock callbacks. Rust checks the
 stored request, reconstructs the statement, checks the catalogue key, calls the
 proof verifier, checks validity again and consumes the original challenge last.
+For a stored revealed-mode request, Rust also checks the disclosed issuer
+Schnorr signatures before invoking the proof verifier.
 The callbacks carry proof-system and storage operations; they do not evaluate queries.
 
 The native reference bridge accepts JSON on standard input:
