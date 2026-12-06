@@ -296,3 +296,14 @@ mod tests {
         }
     }
 }
+
+/// [`issue`] under another signing key, for multi-issuer fixtures; untimed.
+pub(super) fn issue_with_key(
+    document: &str,
+    config: &str,
+    suite: Cryptosuite,
+    salt: [u8; 32],
+    key: &ed25519_dalek::SigningKey,
+) -> SignedCredential {
+    issue_staged(document, config, suite, salt, key, &mut Timings::default(), &())
+}

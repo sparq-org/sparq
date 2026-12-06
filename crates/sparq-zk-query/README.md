@@ -112,8 +112,8 @@ through their answers; the holder service supplies the policy hook.
 
 ## 📚 Architecture
 
-See the [query compiler record](../../research/noir-query-compiler.md) and
-[usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
+See the [query compiler record](../../research/noir-query-compiler.md) and [usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
+The [paper benchmark harness](examples/paper_bench/README.md) measures native and Node query proof runs.
 
 ## License
 

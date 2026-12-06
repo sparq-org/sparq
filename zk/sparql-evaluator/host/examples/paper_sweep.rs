@@ -4,9 +4,10 @@
 //! object per configuration to stdout.
 //!
 //! ```text
-//! paper_sweep [--set main|sweep|determinism] [--execute] [--phases] [--prove N]
+//! paper_sweep [--set main|sweep|determinism|scoped|matched|coverage|roles|identity]
+//!             [--execute] [--phases] [--prove N] [--reps N] [--timeout-seconds N]
 //!             [--only ID] [--suite eddsa|merkle] [--mode hidden|revealed]
-//!             [--n N] [--size Q]
+//!             [--n N] [--size Q] [--retain DIR] [--proof-dir DIR]
 //! ```
 //!
 //! - Native evaluation always runs and records admission, the result size, and
@@ -41,6 +42,12 @@ mod issuance;
 use issuance::issue;
 #[path = "paper_sweep/encoding.rs"]
 mod encoding;
+#[path = "paper_sweep/evidence.rs"]
+mod evidence;
+#[path = "paper_sweep/measured_prover.rs"]
+mod measured_prover;
+#[path = "paper_sweep/scoped.rs"]
+mod scoped;
 use std::path::{Path, PathBuf};
 use std::{hint::black_box, time::Instant};
 
@@ -68,21 +75,35 @@ struct Args {
     n: Option<usize>,
     size: Option<usize>,
     blank_free: bool,
+    reps: Option<usize>,
+    timeout_seconds: Option<u64>,
+    retain: Option<PathBuf>,
+    proof_dir: Option<PathBuf>,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            set: "main".into(),
+            execute: false,
+            phases: false,
+            prove: 0,
+            only: None,
+            suite: None,
+            mode: None,
+            n: None,
+            size: None,
+            blank_free: false,
+            reps: None,
+            timeout_seconds: None,
+            retain: None,
+            proof_dir: None,
+        }
+    }
 }
 
 fn args() -> Args {
-    let mut args = Args {
-        set: "main".into(),
-        execute: false,
-        phases: false,
-        prove: 0,
-        only: None,
-        suite: None,
-        mode: None,
-        n: None,
-        size: None,
-        blank_free: false,
-    };
+    let mut args = Args::default();
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -97,6 +118,10 @@ fn args() -> Args {
             "--n" => args.n = Some(value().parse().expect("--n N")),
             "--size" => args.size = Some(value().parse().expect("--size Q")),
             "--blank-free" => args.blank_free = true,
+            "--reps" => args.reps = Some(value().parse().expect("--reps N")),
+            "--timeout-seconds" => args.timeout_seconds = Some(value().parse().expect("--timeout-seconds N")),
+            "--retain" => args.retain = Some(value().into()),
+            "--proof-dir" => args.proof_dir = Some(value().into()),
             other => panic!("unknown argument {other}"),
         }
     }
@@ -399,6 +424,7 @@ fn run(
         "verifier_split_status": "not_measured_no_receipt",
         "credential_bytes": credential_bytes,
         "signature_bytes": 64,
+        "proving_configuration": proving_configuration(),
     });
     if args.execute {
         let bytes = input(&witness);
@@ -413,6 +439,7 @@ fn run(
     let start = Instant::now();
     let native = black_box(auth::evaluate(native_input));
     record["native_evaluate_ns"] = json!(start.elapsed().as_nanos());
+    record["native_evaluate_runs"] = native_baseline(&witness).0;
     let journal = match native {
         Ok(journal) => journal,
         Err(rejected) => {
@@ -543,6 +570,50 @@ fn run(
     record
 }
 
+/// The fixed proving configuration of this harness, recorded in every record.
+fn proving_configuration() -> Value {
+    json!({
+        "prover": "RISC Zero zkVM 3.0.6, r0vm external prover (CPU), dev mode off",
+        "segment_limit_po2": SEGMENT_LIMIT_PO2,
+        "session_limit_cycles": SESSION_LIMIT,
+        "receipt_kind": "succinct (segment receipts lifted and joined by recursion)",
+        "dataset_commitment": "SHA-256(V5 domain tag || policy digest || 32-byte salt || u32 credential count || per sorted credential: signed canonical document and proof-configuration hashes) (authenticated_rdf::dataset_commitment)",
+        "salt": "fixed 32-byte value 0x5a.. in this harness; a holder samples it per presentation",
+        "authority": "HolderDeclared",
+    })
+}
+
+/// Disclosed baseline: a verifier holding the same signed credentials in the
+/// clear authenticates them and evaluates the query natively. Five repetitions,
+/// each split at the relation's own phase boundaries.
+fn native_baseline(witness: &Witness) -> (Value, Result<auth::Journal, sparq_proved_evaluator_model::Rejected>) {
+    let (runs, last) = native_baseline_repeated(witness, 5);
+    (json!(runs), last)
+}
+
+fn native_baseline_repeated(witness: &Witness, reps: usize) -> (Vec<Value>, Result<auth::Journal, sparq_proved_evaluator_model::Rejected>) {
+    let mut runs = Vec::new();
+    let mut last = None;
+    for _ in 0..reps {
+        let mut marks: Vec<(String, u128)> = Vec::new();
+        let start = Instant::now();
+        let result = black_box(auth::evaluate_observed(black_box(witness), &mut |phase| {
+            marks.push((format!("{phase:?}"), start.elapsed().as_nanos()));
+        }));
+        let total = start.elapsed().as_nanos();
+        let mut split = serde_json::Map::new();
+        let mut previous = 0;
+        for (name, at) in marks {
+            let entry = split.entry(name).or_insert(json!(0));
+            *entry = json!(entry.as_u64().unwrap() as u128 + (at - previous));
+            previous = at;
+        }
+        runs.push(json!({"total_ns": total, "phase_ns": split}));
+        last = Some(result);
+    }
+    (runs, last.expect("at least one baseline run"))
+}
+
 fn receipt_json_len(presentation: &sparq_proved_evaluator::Presentation) -> usize {
     serde_json::to_vec(&presentation.receipt).map(|b| b.len()).unwrap_or(0)
 }
@@ -553,8 +624,19 @@ fn guest_artifact() -> &'static [u8] {
 
 fn main() {
     let args = args();
+    if matches!(args.set.as_str(), "matched" | "roles" | "coverage" | "identity") {
+        if let Err(error) = evidence::run(&args) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let guest = AcceptedGuest::from_artifact(embedded_authrdf_artifact().to_vec(), &embedded_authrdf_pin())
         .expect("embedded V5 guest matches its pin");
+    if args.set == "scoped" {
+        scoped::run_all(&args, &guest);
+        return;
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/paper");
     let cases: Vec<(String, String)> = if args.set == "main" {
         let mut names: Vec<_> = std::fs::read_dir(&root)
