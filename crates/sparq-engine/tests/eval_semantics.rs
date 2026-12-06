@@ -259,6 +259,24 @@ mod count_distinct {
         assert_eq!(all, Some(int_lit(2)), "COUNT(*) should be 2 (bag), got {all:?}");
         assert_eq!(dist, Some(int_lit(1)), "COUNT(DISTINCT *) should be 1, got {dist:?}");
     }
+
+    #[test]
+    fn count_star_distinct_projects_sequence_midpoints() {
+        let g = Graph::load_str(
+            "@prefix ex: <urn:> . ex:a ex:p ex:b, ex:c . ex:b ex:q ex:d . ex:c ex:q ex:d .",
+            "turtle",
+        ).unwrap();
+        for path in ["ex:p/ex:q", "(ex:p/ex:q|ex:missing)"] {
+            let r = query(&g, &format!(
+                "PREFIX ex: <urn:> SELECT (COUNT(*) AS ?all) (COUNT(DISTINCT *) AS ?distinct)
+                 WHERE {{ ex:a {path} ex:d }}"
+            )).unwrap();
+            let rows: Vec<Vec<_>> = r.rows.iter().map(|row| {
+                row.iter().map(|cell| cell.as_ref().map(ToString::to_string)).collect()
+            }).collect();
+            assert_eq!(rows, vec![vec![Some(int_lit(2)), Some(int_lit(1))]], "{path}");
+        }
+    }
 }
 
 // ─── filter_three_valued_logic ────────────────────────────────────────────────

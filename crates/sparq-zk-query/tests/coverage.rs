@@ -503,33 +503,11 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
                 fixture["id"]
             );
         }
-        let mut controls = 0;
-        let result_line = input.lines().find(|l| l.starts_with("result = ")).unwrap();
-        if matches!(trace.result, ResultValue::Ask(_)) {
-            let changed = input.replace(
-                result_line,
-                if result_line == "result = true" {
-                    "result = false"
-                } else {
-                    "result = true"
-                },
-            );
-            assert!(driver.execute(&changed, "altered_result").is_err());
-            controls += 1;
-        } else {
-            for (position, _) in result_line.match_indices("enc = \"0x") {
-                let mut changed = result_line.as_bytes().to_vec();
-                let p = position + "enc = \"0x".len() + 63;
-                changed[p] = if changed[p] == b'1' { b'2' } else { b'1' };
-                let changed = input.replace(result_line, &String::from_utf8(changed).unwrap());
-                assert!(driver.execute(&changed, "altered_result").is_err());
-                controls += 1;
-            }
-        }
-        assert!(controls > 0);
-        let changed = input.replace("request_digest = [7,", "request_digest = [8,");
-        assert_ne!(input, changed);
-        assert!(driver.execute(&changed, "altered_public").is_err());
+        fixture_support::assert_result_refused(&driver, &trace, |changed| {
+            prover_toml(&plan, &data, &FixtureEncoder, changed, [7; 32], [3; 32]).unwrap()
+        });
+        let alternate = prover_toml(&plan, &data, &FixtureEncoder, &trace, [8; 32], [3; 32]).unwrap();
+        fixture_support::assert_digest_refused(&driver, &input, &alternate);
         executed += 1;
         eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
     }

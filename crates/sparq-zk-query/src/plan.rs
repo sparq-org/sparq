@@ -229,6 +229,7 @@ impl EnvelopeFeatures {
 pub struct Plan {
     pub(crate) bounds: Bounds,
     pub(crate) capacity: Capacity,
+    pub(crate) independent_row_ceiling: bool,
     pub(crate) opening_profile: OpeningProfile,
     pub(crate) envelope_features: EnvelopeFeatures,
     pub(crate) credential_quad_bounds: Vec<u32>,
@@ -327,6 +328,14 @@ impl Plan {
     }
     pub fn result_schema(&self) -> &Schema {
         &self.nodes[self.result as usize].output
+    }
+
+    pub(crate) fn supports_bucket_bound_check(&self) -> bool {
+        let bucket = self.capacity.rows_per_table;
+        // Preserve the ceiling check used by the catalogue's smallest profile.
+        bucket > crate::capacity::MIN_ROW_BUCKET
+            && !crate::credential_graphs::is_profile(self)
+            && self.nodes.iter().all(|n| n.output.capacity == bucket)
     }
 
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.
@@ -451,6 +460,11 @@ impl Plan {
                     }
                 }
             }
+        }
+        // The node stream is length-delimited. An optional trailing tag keeps
+        // existing encodings for profiles whose bound gadget already matches.
+        if self.independent_row_ceiling {
+            w.u8(1);
         }
         w.0
     }

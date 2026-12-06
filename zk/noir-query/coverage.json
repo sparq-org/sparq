@@ -23,7 +23,9 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_aggCount",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "aggregate-count-distinct-unbound"
+        "aggregate-count-distinct-unbound",
+        "path-sequence-aggregate-bag",
+        "path-alternative-aggregate-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -319,7 +321,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "path-alternative-duplicates"
+        "path-alternative-duplicates",
+        "path-alternative-aggregate-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -352,7 +355,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "path-sequence"
+        "path-sequence",
+        "path-sequence-aggregate-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1309,6 +1313,14 @@
     },
     {
       "id": "path-alternative-duplicates",
+      "status": "passing"
+    },
+    {
+      "id": "path-sequence-aggregate-bag",
+      "status": "passing"
+    },
+    {
+      "id": "path-alternative-aggregate-bag",
       "status": "passing"
     },
     {

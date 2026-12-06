@@ -17,16 +17,6 @@ impl Builder {
             TermPattern::Literal(n) => {
                 Slot::Parameter(self.parameter(Parameter::Term(n.clone().into())))
             }
-            TermPattern::BlankNode(n) if super::paths::is_midpoint(term) => {
-                let v = if let Some(&v) = self.path_middles.get(n.as_str()) {
-                    v
-                } else {
-                    let v = self.hidden_path_variable();
-                    self.path_middles.insert(n.as_str().into(), v);
-                    v
-                };
-                Slot::Variable(v)
-            }
             TermPattern::BlankNode(_) => return Err(Error::Unsupported("query blank node".into())),
             TermPattern::Triple(_) => return Err(Error::Excluded("triple term".into())),
         })
@@ -315,13 +305,8 @@ fn check_pattern(g: &GraphPattern, in_exists: bool) -> Result<(), Error> {
         } => {
             check_pattern_term(subject)?;
             check_pattern_term(object)?;
-            if in_exists {
+            if in_exists && !super::paths::is_fixed_bgp(path) {
                 return Err(Error::Unsupported("residual property path in EXISTS".into()));
-            }
-            if (super::paths::is_midpoint(subject) || super::paths::is_midpoint(object))
-                && super::paths::contains_nullable(path)
-            {
-                return Err(super::paths::nullable_composition());
             }
         }
         G::Values { bindings, .. } => {

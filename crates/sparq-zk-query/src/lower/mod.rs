@@ -30,13 +30,16 @@ use spargebra::{algebra::GraphPattern, SparqlParser};
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
-    let parsed = SparqlParser::new().parse_query(query).map_err(|e| {
-        if SparqlParser::new().parse_update(query).is_ok() {
-            Error::Excluded("SPARQL Update".into())
-        } else {
-            Error::Parse(e.to_string())
-        }
-    })?;
+    let parsed = SparqlParser::new()
+        .with_preserved_path_sequences()
+        .parse_query(query)
+        .map_err(|e| {
+            if SparqlParser::new().parse_update(query).is_ok() {
+                Error::Excluded("SPARQL Update".into())
+            } else {
+                Error::Parse(e.to_string())
+            }
+        })?;
     if let Some(dataset) = parsed.dataset() {
         return Err(Error::Excluded(if dataset.default.is_empty() {
             "FROM NAMED".into()
@@ -52,10 +55,10 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     };
     n0::check_exclusions(&pattern)?;
     let mut builder = Builder {
-        path_middles: Default::default(),
         plan: Plan {
             bounds,
             capacity,
+            independent_row_ceiling: false,
             opening_profile: crate::capacity::OpeningProfile::default(),
             envelope_features: crate::plan::EnvelopeFeatures::default(),
             credential_quad_bounds: vec![],
@@ -72,7 +75,6 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
 
 struct Builder {
     plan: Plan,
-    path_middles: std::collections::BTreeMap<String, Var>,
 }
 impl Builder {
     fn variable(&mut self, name: &str) -> Var {

@@ -8,11 +8,17 @@ use crate::{
 };
 use spargebra::{algebra::PropertyPathExpression as P, term::TermPattern};
 
-pub(super) fn is_midpoint(term: &TermPattern) -> bool {
-    matches!(term, TermPattern::BlankNode(n) if n.as_str().starts_with("#sparq-path#"))
+// Preserve admission of the paths the parser normally expands into a BGP.
+pub(super) fn is_fixed_bgp(path: &P) -> bool {
+    match path {
+        P::NamedNode(_) => true,
+        P::Reverse(inner) => is_fixed_bgp(inner),
+        P::Sequence(a, b) => is_fixed_bgp(a) && is_fixed_bgp(b),
+        _ => false,
+    }
 }
 
-pub(super) fn contains_nullable(path: &P) -> bool {
+fn contains_nullable(path: &P) -> bool {
     match path {
         P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
         P::OneOrMore(a) | P::Reverse(a) => contains_nullable(a),
@@ -21,7 +27,7 @@ pub(super) fn contains_nullable(path: &P) -> bool {
     }
 }
 
-pub(super) fn nullable_composition() -> Error {
+fn nullable_composition() -> Error {
     Error::Unsupported("nullable path composition".into())
 }
 
@@ -38,7 +44,7 @@ fn variables(slots: &[Slot]) -> Vec<Var> {
     vars
 }
 
-type GraphScope = Option<(NodeId, u32)>;
+type PathContext = Option<(NodeId, Option<u32>)>;
 
 impl Builder {
     pub(super) fn hidden_path_variable(&mut self) -> Var {
@@ -54,15 +60,16 @@ impl Builder {
         subject: &TermPattern,
         path: &P,
         object: &TermPattern,
-        scope: GraphScope,
+        scope: PathContext,
     ) -> Result<NodeId, Error> {
         let start = self.slot(subject)?;
         let end = self.slot(object)?;
         self.path(path, [start, end], scope)
     }
 
-    fn path(&mut self, path: &P, ends: [Slot; 2], scope: GraphScope) -> Result<NodeId, Error> {
+    fn path(&mut self, path: &P, ends: [Slot; 2], scope: PathContext) -> Result<NodeId, Error> {
         let [start, end] = ends.clone();
+        let graph_scope = scope.and_then(|(context, graph)| Some((context, graph?)));
         match path {
             P::NamedNode(p) => {
                 let predicate = Slot::Parameter(self.parameter(Parameter::Term(p.clone().into())));
@@ -72,7 +79,7 @@ impl Builder {
                     Operator::Closed(C::Scan {
                         pattern,
                         context,
-                        credential: Some(credential),
+                        credential,
                     })
                 } else {
                     Operator::Scan(pattern)
@@ -127,7 +134,7 @@ impl Builder {
                         edges,
                         seed,
                         quantifier,
-                        scope,
+                        scope: graph_scope,
                     }),
                     vec![source, target],
                 )?;
@@ -144,7 +151,7 @@ impl Builder {
                     Operator::Closed(C::PathNegated {
                         ends,
                         excluded,
-                        scope,
+                        scope: graph_scope,
                     }),
                     vars,
                 )

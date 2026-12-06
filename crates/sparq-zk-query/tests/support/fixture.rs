@@ -193,6 +193,73 @@ pub fn assert_engine_on_graph(
     }
 }
 
+#[allow(dead_code)]
+pub fn assert_result_refused(
+    prover: &sparq_zk_compose::driver::ProgramProver,
+    trace: &sparq_zk_query::interp::Trace,
+    render: impl FnOnce(&sparq_zk_query::interp::Trace) -> String,
+) {
+    use sparq_zk_query::interp::ResultValue;
+    let mut changed = trace.clone();
+    let diagnostic = match &mut changed.result {
+        ResultValue::Ask(value) => {
+            *value = !*value;
+            "ASK result"
+        }
+        ResultValue::Select { variables, rows } if rows.is_empty() => {
+            rows.push(vec![Cell::default(); variables.len()]);
+            "operator length"
+        }
+        ResultValue::Select { variables, rows } if variables.is_empty() => {
+            rows.pop();
+            "operator length"
+        }
+        ResultValue::Select { variables, rows } => {
+            let original = rows[0][0];
+            let replacement = ["urn:altered-result", "urn:alternative-result"]
+                .into_iter()
+                .map(|label| FixtureEncoder.encode(&iri(label)).unwrap())
+                .find(|cell| *cell != original)
+                .unwrap();
+            rows.fill(vec![replacement; variables.len()]);
+            "canonical permutation"
+        }
+    };
+    // Rebind the new public answer, leaving every operator table unchanged.
+    let input = render(&changed);
+    assert_execution_refused(prover, &input, "altered_result", diagnostic);
+}
+
+#[allow(dead_code)]
+pub fn assert_digest_refused(
+    prover: &sparq_zk_compose::driver::ProgramProver,
+    input: &str,
+    alternate: &str,
+) {
+    fn binding(toml: &str) -> &str {
+        toml.lines().find(|line| line.starts_with("statement_binding = ")).unwrap()
+    }
+    assert_ne!(binding(input), binding(alternate));
+    // Keep the alternate request's derived graph names and reuse the original binding.
+    let changed = alternate.replacen(binding(alternate), binding(input), 1);
+    assert_execution_refused(prover, &changed, "altered_digest", "statement binding");
+}
+
+#[allow(dead_code)]
+pub fn assert_execution_refused(
+    prover: &sparq_zk_compose::driver::ProgramProver,
+    input: &str,
+    tag: &str,
+    diagnostic: &str,
+) {
+    use sparq_zk_compose::driver::DriverError;
+    let error = prover.execute(input, tag).unwrap_err();
+    assert!(
+        matches!(&error, DriverError::Tool { tool, stderr } if tool == "nargo execute" && stderr.contains(diagnostic)),
+        "expected {diagnostic:?}: {error}"
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Binding {
     Unbound,

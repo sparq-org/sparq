@@ -81,6 +81,18 @@ pub(super) fn group_aggregate(
     group_vars: &[Variable],
     aggregates: &[(Variable, AggregateExpression)],
 ) -> Result<Bindings, String> {
+    // BGP matching keeps existential blank bindings (including sequence midpoints)
+    // through its joins. Grouping observes only the solution's variable bindings
+    // while retaining every occurrence of the projected mapping.
+    let b = if b.vars.iter().any(|v| v.as_str().starts_with(BNODE_VAR_PREFIX)) {
+        let vars: Vec<_> = b.vars.iter()
+            .filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX))
+            .cloned()
+            .collect();
+        project_bindings(b, &vars)
+    } else {
+        b
+    };
     // A GROUP BY variable that is never bound anywhere in the WHERE clause has no column in
     // `b`. Per SPARQL 1.1 §11.1 the group key for such a variable evaluates to unbound for every
     // solution, so all rows share the same (unbound) key on that position — they collapse into one

@@ -218,19 +218,25 @@ index, so changing their contents or admitted length preserves plan hash and
 program source. Oversized lists receive the named `IN list` capacity refusal.
 The existing parameter enum and envelope group order are unchanged.
 
+The plan hash commits to per-table buckets and the bound check they require.
+Uniform explicit buckets can share a compiled program across public request
+ceilings, including ceilings above the compiled buckets.
+
 ### Property paths
 
 The research-grade, externally unaudited Noir query compiler admits inverse,
-sequence, alternative, `+`, `*`, `?` and negated property sets. Sequences count
-each matching midpoint and alternatives preserve duplicate answers across arms.
-A negated set deduplicates endpoint pairs within each direction.
+sequence, alternative, `+`, `*`, `?` and nonempty negated property sets.
+Sequences keep each matching route and project away the midpoint before
+aggregation. Alternatives preserve duplicate answers across arms. A negated
+set deduplicates endpoint pairs within each direction.
 Quantifiers return distinct endpoint pairs. Zero-length matches come from
 subjects and objects of the active graph, including literals, or from an explicit
 endpoint term even if it is absent. A named graph scopes both the steps and the
 zero-length domain. Default paths see the merged credential claims.
 `GRAPH vcq:verifiedIssuers` can traverse the method-derived issuer assertions,
-and `GRAPH ?g` evaluates the path separately in each named graph. The
-authenticated evaluator's host profile refuses `GRAPH`.
+and `GRAPH ?g` evaluates the path separately in each named graph. The separate
+V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
+[V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
 
 Both the path's single-step relation and its reachability table fit within the
 request's table limits. A reachability table overflow gives the named

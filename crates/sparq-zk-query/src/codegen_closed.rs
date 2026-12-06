@@ -776,14 +776,10 @@ fn emit_reads(i: usize, plan: &Plan, out: &mut String) {
     }
 }
 
-/// The shared generator's bound is a per-table limit. Closed profiles and
-/// plans with per-table buckets use that public value as a ceiling above
-/// independently compiled (and hashed) table buckets.
+/// Select bound wiring from the committed table shape. Independent table
+/// buckets can be smaller than the request ceiling.
 pub(super) fn finish(plan: &Plan, out: &mut String) {
-    let ceiling = plan.bounds().rows_per_table;
-    if crate::credential_graphs::is_profile(plan)
-        || plan.nodes.iter().any(|n| n.output.capacity != ceiling)
-    {
+    if plan.independent_row_ceiling || !plan.supports_bucket_bound_check() {
         *out = out.replace(
             "ops_core::check_bound(",
             "core::ops_closed_common::check_bound(",

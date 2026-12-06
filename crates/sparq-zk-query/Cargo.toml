@@ -22,7 +22,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 sparq-canon = { path = "../sparq-canon", default-features = false }
 oxrdf = { workspace = true }
-spargebra = { workspace = true, features = ["sparq-deterministic-paths"] }
+spargebra = { workspace = true }
 sparq-query-protocol = { path = "../sparq-query-protocol" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

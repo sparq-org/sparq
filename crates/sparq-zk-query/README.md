@@ -32,8 +32,8 @@ request-scoped named graph. The reserved named graph
 assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
 
 Property paths use the active graph for every step and zero-length seed.
-Sequences and alternatives preserve route multiplicity. Negated property sets deduplicate
-endpoint pairs per direction. `+`, `*` and `?` return distinct endpoint pairs.
+Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
+Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.
 Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for named refusals and composition limits.
