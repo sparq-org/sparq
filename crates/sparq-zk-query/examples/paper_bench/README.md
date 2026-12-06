@@ -56,6 +56,8 @@ Use `--reps 1`. `issuer-scoped-universal` runs the overlap controls with an ASK
 that requires a qualifying record and rules out returned payments in every
 qualifying record. It records the engine answer even when circuit admission
 refuses the query.
+Use `--signature-mode hidden|revealed` (default `hidden`) for the authenticated
+proof lane of `issuer-scoped` and `issuer-scoped-universal`.
 
 In `running-example`, join the unscoped ASK, duplicate-preserving SELECT and
 numeric FILTER records to the zkVM sweep on `matched_configuration`, which

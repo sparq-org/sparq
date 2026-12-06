@@ -18,6 +18,7 @@
 #   env noir-build e7-controls e8-circuit e9-negative zkvm-build e8-zkvm-n1
 #   e14-roles e12-catalogue e13-scaling e8-zkvm-n2 e12-coverage e15-universal
 #   zkvm-executor e8-zkvm-n4 e12-receipts summary
+# e14-roles-circuit-revealed measures revealed issuer signatures in the Noir proof lane.
 # --phases takes a comma- or space-separated selection, in campaign order.
 # --plan-only writes and prints campaign-plan.json without running the phases.
 # Override standalone budgets with SPARQ_BENCH_BUDGET_<STEP> in seconds (upper
@@ -360,6 +361,17 @@ phase_role_issuers() {
   return "$status"
 }
 
+phase_role_circuit_revealed() {
+  local name=issuer-scoped-revealed status=0
+  local cases=e2-q1-covering-returned-n2,e2-q1-covering-clean-n2
+  cases+=,e2-q1-select-covering-returned-n2,e2-q1-select-covering-clean-n2
+  HARDWARE_CONCURRENCY=$threads RAYON_NUM_THREADS=$threads "$bench_bin" --suite issuer-scoped \
+    --signature-mode revealed --case "$cases" --reps "$reps" --run-id "$name" \
+    --out "$out/noir/$name.jsonl" --resume --crs "$crs" --compile-once --node-verify || status=$?
+  summarize_noir "$name" || { if ((status == 0)); then status=1; fi; }
+  return "$status"
+}
+
 phase_role_verifier() {
   local budget=$1 mode=$2
   local -a proof=(--prove 1 --n 1 --timeout-seconds "$budget")
@@ -411,6 +423,7 @@ campaign() {
     "$step" e8-zkvm-n1 E8 "matched-$unit" proof "$zkvm_unit_budget_n1" phase_matched "$unit" "$zkvm_reps_n1"
   done
   "$step" e14-roles E14 e14-roles-issuers 300 phase_role_issuers
+  "$step" e14-roles E14 e14-roles-circuit-revealed 3600 phase_role_circuit_revealed
   "$step" e14-roles E14 e14-roles-hidden proof "$zkvm_unit_budget_n1" phase_role_verifier hidden
   "$step" e14-roles E14 e14-roles-revealed proof "$zkvm_unit_budget_revealed" phase_role_verifier revealed
   "$step" e12-catalogue E12 e12-catalogue-node 9000 phase_catalogue_node
@@ -500,8 +513,8 @@ fi
 export out repo note tools crs install bench_bin sweep_bin zkvm_target expected_image reps threads
 export artifacts authrdf_dir exact_dir retained_q1u driver_path
 export -f install_toolchains toolchain_versions phase_env stamp_build phase_noir_build summarize_noir noir_suite \
-  phase_controls phase_catalogue_node phase_zkvm_build phase_matched phase_role_issuers phase_role_verifier \
-  phase_receipt phase_sweep phase_summary
+  phase_controls phase_catalogue_node phase_zkvm_build phase_matched phase_role_issuers phase_role_circuit_revealed \
+  phase_role_verifier phase_receipt phase_sweep phase_summary
 cd "$repo"
 save_checkpoint
 campaign run_step

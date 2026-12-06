@@ -15,7 +15,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub fn open(path: &Path, resume: bool) -> AnyResult<Self> {
+    pub fn open(path: &Path, resume: bool, signature_mode: Option<&str>) -> AnyResult<Self> {
         let file = OpenOptions::new()
             .read(true)
             .append(true)
@@ -42,6 +42,9 @@ impl Output {
                 if resume
                     && record["schema"] == SCHEMA
                     && record["schema_revision"] == SCHEMA_REVISION
+                    && signature_mode.is_none_or(|mode| {
+                        record["signature_mode"].as_str().unwrap_or("hidden") == mode
+                    })
                     && (record["status"] == "ok"
                         || (record["status"] == "refused"
                             && (record["suite"] == "issuer-scoped-negative"
