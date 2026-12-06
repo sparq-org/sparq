@@ -277,6 +277,70 @@ mod count_distinct {
             assert_eq!(rows, vec![vec![Some(int_lit(2)), Some(int_lit(1))]], "{path}");
         }
     }
+
+    fn group_fixture() -> Graph {
+        Graph::load_str(
+            "@prefix : <urn:> . :one :grp :a ; :val 2 . :two :grp :a ; :val 2 .
+             :three :grp :b ; :val 5 .",
+            "turtle",
+        ).unwrap()
+    }
+
+    #[test]
+    fn grouped_aggregates_use_visible_solutions_and_keep_occurrences() {
+        let g = group_fixture();
+        let evaluate = |select: &str| {
+            query(&g, &format!("PREFIX : <urn:> {select}")).unwrap().rows
+                .into_iter().map(|row| row.into_iter().map(|cell| cell.unwrap().to_string())
+                    .collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let counts = |subject| evaluate(&format!(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d)
+             {{ {subject} :grp ?g ; :val ?v }} GROUP BY ?g ORDER BY ?g"
+        ));
+        assert_eq!(counts("?s"), [vec![int_lit(2), int_lit(2)], vec![int_lit(1), int_lit(1)]]);
+        assert_eq!(counts("_:s"), [vec![int_lit(2), int_lit(1)], vec![int_lit(1), int_lit(1)]]);
+        assert_eq!(evaluate(
+            "SELECT (SUM(?v) AS ?sum) (MIN(?v) AS ?min) (MAX(?v) AS ?max) (COUNT(DISTINCT ?v) AS ?d)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g ORDER BY ?g"
+        ), [vec![int_lit(4), int_lit(2), int_lit(2), int_lit(1)],
+            vec![int_lit(5), int_lit(5), int_lit(5), int_lit(1)]]);
+        assert_eq!(evaluate(
+            "SELECT ?g { _:s :grp ?g } GROUP BY ?g HAVING (COUNT(*) > 1)"
+        ), [vec!["<urn:a>".to_owned()]]);
+        assert!(evaluate(
+            "SELECT ?g { _:s :grp ?g } GROUP BY ?g HAVING (COUNT(DISTINCT *) > 1)"
+        ).is_empty());
+        assert_eq!(evaluate(
+            "SELECT (SUM(?n) AS ?total) { { SELECT ?g (COUNT(DISTINCT *) AS ?n)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g } }"
+        ), [vec![int_lit(2)]]);
+        assert_eq!(evaluate(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d)
+             { { SELECT ?g { _:s :grp ?g ; :val ?v } } }"
+        ), [vec![int_lit(3), int_lit(2)]]);
+        assert_eq!(evaluate(
+            "SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) { _:s :grp :a }"
+        ), [vec![int_lit(2), int_lit(1)]]);
+    }
+
+    #[test]
+    fn grouped_multiplicity_ignores_blank_node_witnesses() {
+        let g = group_fixture();
+        let result = query(&g,
+            "PREFIX : <urn:>
+             SELECT (MAX(MULTIPLICITY()) AS ?m) (SUM(?v * MULTIPLICITY()) AS ?weighted)
+                    (COUNT(*) AS ?n)
+             { _:s :grp ?g ; :val ?v } GROUP BY ?g ORDER BY ?g"
+        ).unwrap();
+        let rows: Vec<Vec<_>> = result.rows.into_iter().map(|row| {
+            row.into_iter().map(|cell| cell.unwrap().to_string()).collect()
+        }).collect();
+        assert_eq!(rows, [
+            vec![int_lit(2), int_lit(4), int_lit(2)],
+            vec![int_lit(1), int_lit(5), int_lit(1)],
+        ]);
+    }
 }
 
 // ─── filter_three_valued_logic ────────────────────────────────────────────────

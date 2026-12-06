@@ -156,7 +156,7 @@ mod tests {
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
                 false,
-                "332b361712089a436cc61966bfbb46c8b9c26d48ec58298aa67fad6b4140b4fa",
+                "a4ada07aeaeb7844fe3a7c161f180506bfae4dd628e7e6807f2a90c014f9c054",
             ),
             (
                 "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
@@ -164,7 +164,7 @@ mod tests {
                     FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
                 } }",
                 true,
-                "1b062fbf20c5fb2e876cadcdcd9bc925a11587d38e091332ea2def6751fb1b35",
+                "272ab5d52afa6c9c424044cfbfa5b7089201a45c3a5bfe865a7377347cee63b8",
             ),
         ] {
             let plan = lower(query, bounds).unwrap();

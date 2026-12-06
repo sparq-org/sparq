@@ -46,6 +46,15 @@ fn path_rejects_missing_absent_constant_identity() {
     reach(graph([[1, 2]]), unit_context(), empty::<2, 2>(), iri(8), true, true, empty::<2, 2>());
 }
 
+#[test(should_fail_with = "path missing seed or capacity")]
+fn path_rejects_missing_unrelated_object_identity() {
+    let mut dataset = graph([[1, 2], [2, 3]]);
+    dataset.rows[1][1] = iri(8);
+    let edges: Table<2, 2> = pairs([[1, 2]]);
+    let out: Table<4, 2> = pairs([[1, 1], [1, 2], [2, 2]]);
+    reach(dataset, unit_context(), edges, unbound(), true, true, out);
+}
+
 #[test(should_fail_with = "path not at fixpoint or capacity")]
 fn path_rejects_prefix_when_closure_exceeds_compiled_table() {
     let chain = [[1, 2], [2, 3], [3, 4]];

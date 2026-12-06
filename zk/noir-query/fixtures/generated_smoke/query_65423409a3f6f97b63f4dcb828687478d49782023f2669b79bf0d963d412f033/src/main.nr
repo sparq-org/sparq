@@ -55,9 +55,9 @@ fn main(
     core::ops_core_envelope::check_selected_holders::<0,1>(request_digest,holder_used_0,holder_evidence);
     core::ops_core_statement::check_suite_dataset([opened_0.message()], credential_count, presentation_salt, input_commitment);
     ops_core::unit(t0);
-    core::ops_closed_common::check_bound(t0, bounds[2]);
+    ops_core::check_bound(t0, bounds[2]);
     ops_core::project(t0, [1], t1);
-    core::ops_closed_common::check_bound(t1, bounds[2]);
+    ops_core::check_bound(t1, bounds[2]);
     ops_core::ask(t1, result);
     let envelope = ops_core_statement::envelope_words(issuer_root, issuer_depth, holder_required, holder_issuers_present, holder_issuer_count, holder_issuers, status_required, allow_missing_status, snapshot_root, snapshot_depth, validity_required, now, freshness_required, earliest_created);
     ops_core_statement::bind_ask_authenticated_modes(envelope, credential_quad_bounds, request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, revealed_count, revealed_messages, revealed_keys, statement_binding);

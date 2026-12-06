@@ -779,7 +779,7 @@ fn emit_reads(i: usize, plan: &Plan, out: &mut String) {
 /// Select bound wiring from the committed table shape. Independent table
 /// buckets can be smaller than the request ceiling.
 pub(super) fn finish(plan: &Plan, out: &mut String) {
-    if plan.independent_row_ceiling || !plan.supports_bucket_bound_check() {
+    if !plan.supports_bucket_bound_check() {
         *out = out.replace(
             "ops_core::check_bound(",
             "core::ops_closed_common::check_bound(",

@@ -703,9 +703,6 @@ pub fn with_row_bounds(
         rows_per_table: plan.result_schema().capacity,
         ..capacity
     };
-    // A uniform set of explicit table buckets can share a hash across request
-    // ceilings larger than those buckets. Commit its distinct bound gadget.
-    plan.independent_row_ceiling = plan.supports_bucket_bound_check();
     Ok(plan)
 }
 

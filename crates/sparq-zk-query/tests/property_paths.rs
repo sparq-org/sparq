@@ -169,7 +169,7 @@ fn property_path_wiring_is_committed_by_the_plan_hash() {
 
 #[test]
 fn row_ceiling_does_not_change_equal_path_programs() {
-    for (ceilings, rows) in [([3, 4], None), ([2, 4], Some(2)), ([4, 8], Some(4))] {
+    for (ceilings, rows) in [([5, 7], None), ([3, 4], Some(2)), ([5, 8], Some(4))] {
         let [a, b] = ceilings.map(|rows_per_table| {
             let bounds = Bounds {
                 rows_per_table,
@@ -196,8 +196,17 @@ fn row_ceiling_does_not_change_equal_path_programs() {
     }
     let default = lower(STAR, B).unwrap();
     let rows = vec![4; default.nodes().len()];
-    let independent = with_row_bounds(default.clone(), B, &rows).unwrap();
+    let exact = with_row_bounds(default.clone(), B, &rows).unwrap();
+    assert_eq!(default.hash(), exact.hash());
+    let independent = with_row_bounds(
+        default.clone(),
+        Bounds { rows_per_table: 8, ..B },
+        &rows,
+    ).unwrap();
     assert_ne!(default.hash(), independent.hash());
+    let rounded = lower(STAR, Bounds { rows_per_table: 3, ..B }).unwrap();
+    assert_eq!(rounded.hash(), independent.hash());
+    assert_eq!(generate_enveloped(&rounded).unwrap(), generate_enveloped(&independent).unwrap());
 }
 
 #[test]
@@ -220,7 +229,7 @@ fn equal_path_plans_execute_in_both_cache_orders() {
     let evidence = EnvelopeWitness::default();
     let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
     let tables = lower(STAR, B).unwrap().nodes().len();
-    for (ceilings, limits) in [([3, 4], None), ([2, 4], Some(2)), ([4, 8], Some(4))] {
+    for (ceilings, limits) in [([5, 7], None), ([3, 4], Some(2)), ([5, 8], Some(4))] {
         let limits = limits.map(|limit| vec![limit; tables]);
         for [first, second] in [ceilings, [ceilings[1], ceilings[0]]] {
             let root = tempfile::tempdir().unwrap();

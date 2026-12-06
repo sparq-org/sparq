@@ -25,6 +25,8 @@ public parameters, while capacities select a compiled shape.
 The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
 Finish outstanding requests with the issuing package version or issue fresh requests
 after upgrading.
+Reissue requests for the one-row authenticated smoke profile after its plan
+identity migration. Its verification key remains the same.
 
 Set `policy.signatureMode` to `'revealed'` when creating the stored request to
 disclose each credential's issuer Schnorr signature, signed digest word and

@@ -148,6 +148,10 @@ impl SparqlParser {
         state.preserve_path_sequences = self.preserve_path_sequences;
         #[cfg(feature = "standard-unicode-escaping")]
         let query = unescape_unicode_codepoints(query);
+        #[cfg(feature = "sparq-deterministic-paths")]
+        {
+            state.path_middle_prefix = unused_blank_prefix(&query, "sparqpath");
+        }
         #[cfg(feature = "sparq-deterministic-blank-nodes")]
         let _anonymous_prefix = AnonymousPrefixGuard::install(&query);
         match parser::QueryUnit(&query, &mut state) {
@@ -184,6 +188,10 @@ impl SparqlParser {
         );
         #[cfg(feature = "standard-unicode-escaping")]
         let update = unescape_unicode_codepoints(update);
+        #[cfg(feature = "sparq-deterministic-paths")]
+        {
+            state.path_middle_prefix = unused_blank_prefix(&update, "sparqpath");
+        }
         #[cfg(feature = "sparq-deterministic-blank-nodes")]
         let _anonymous_prefix = AnonymousPrefixGuard::install(&update);
         let operations = match parser::UpdateInit(&update, &mut state) {
@@ -416,7 +424,7 @@ fn add_to_triple_or_path_patterns(
     predicate: impl Into<VariableOrPropertyPath>,
     object: ReifiedTerm,
     patterns: &mut Vec<TripleOrPathPattern>,
-    preserve_path_sequences: bool,
+    state: &ParserState,
 ) -> Result<(), &'static str> {
     match predicate.into() {
         VariableOrPropertyPath::Variable(p) => {
@@ -434,13 +442,13 @@ fn add_to_triple_or_path_patterns(
                     reifiers: object.reifiers,
                 },
                 patterns,
-                preserve_path_sequences,
+                state,
             )?,
-            PropertyPathExpression::Sequence(a, b) if !preserve_path_sequences => {
+            PropertyPathExpression::Sequence(a, b) if !state.preserve_path_sequences => {
                 if !object.reifiers.is_empty() {
                     return Err("Reifiers are not allowed on property paths");
                 }
-                let middle = property_path_middle();
+                let middle = property_path_middle(state);
                 add_to_triple_or_path_patterns(
                     subject,
                     *a,
@@ -449,7 +457,7 @@ fn add_to_triple_or_path_patterns(
                         reifiers: Vec::new(),
                     },
                     patterns,
-                    preserve_path_sequences,
+                    state,
                 )?;
                 add_to_triple_or_path_patterns(
                     middle.into(),
@@ -459,7 +467,7 @@ fn add_to_triple_or_path_patterns(
                         reifiers: Vec::new(),
                     },
                     patterns,
-                    preserve_path_sequences,
+                    state,
                 )?;
             }
             path => {
@@ -1097,24 +1105,55 @@ mod path_sequence_tests {
         assert_eq!(construct_body(&reparsed), construct_body(&parsed));
     }
 
-    #[cfg(not(feature = "sparq-deterministic-paths"))]
-    #[test]
-    fn default_sequence_query_and_update_round_trip_as_triples() {
-        let parsed = SparqlParser::new().parse_query(QUERY).unwrap();
-        assert!(matches!(construct_body(&parsed), GraphPattern::Bgp { patterns } if patterns.len() == 2));
-        let reparsed = SparqlParser::new().parse_query(&parsed.to_string()).unwrap();
-        assert_eq!(construct_body(&reparsed), construct_body(&parsed));
+    const EXPANDED_BODY: &str =
+        "{ _:sparqpath0 <urn:r> ?s . ?s <urn:p>/^<urn:q>/<urn:p> ?o }";
 
-        let update = "INSERT { ?s <urn:edge> ?o } WHERE { ?s <urn:p>/^<urn:q> ?o }";
-        let parsed = SparqlParser::new().parse_update(update).unwrap();
-        let reparsed = SparqlParser::new().parse_update(&parsed.to_string()).unwrap();
-        let body = |update: &Update| {
+    fn assert_three_distinct_blank_labels(body: &GraphPattern) {
+        let GraphPattern::Bgp { patterns } = body else {
+            panic!("expected four triples: {body:?}");
+        };
+        assert_eq!(patterns.len(), 4);
+        let blanks: std::collections::BTreeSet<_> = patterns
+            .iter()
+            .flat_map(|p| [&p.subject, &p.object])
+            .filter_map(|term| match term {
+                TermPattern::BlankNode(node) => Some(node.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(blanks.contains("sparqpath0"));
+        assert_eq!(blanks.len(), 3);
+    }
+
+    #[test]
+    fn expanded_sequences_round_trip_in_construct() {
+        let query = format!("CONSTRUCT {{ ?s <urn:edge> ?o }} WHERE {EXPANDED_BODY}");
+        let parsed = SparqlParser::new().parse_query(&query).unwrap();
+        assert_three_distinct_blank_labels(construct_body(&parsed));
+        let rendered = parsed.to_string();
+        let reparsed = SparqlParser::new().parse_query(&rendered).unwrap();
+        assert_three_distinct_blank_labels(construct_body(&reparsed));
+        assert_eq!(
+            construct_body(&reparsed).to_string(),
+            construct_body(&parsed).to_string(),
+        );
+    }
+
+    #[test]
+    fn expanded_sequences_round_trip_in_update() {
+        fn body(update: &Update) -> &GraphPattern {
             let [GraphUpdateOperation::DeleteInsert { pattern, .. }] = update.operations.as_slice() else {
                 panic!("expected a single INSERT operation: {update:?}");
             };
-            without_projection(pattern).clone()
-        };
-        assert_eq!(body(&reparsed), body(&parsed));
+            without_projection(pattern)
+        }
+        let update = format!("INSERT {{ ?s <urn:edge> ?o }} WHERE {EXPANDED_BODY}");
+        let parsed = SparqlParser::new().parse_update(&update).unwrap();
+        assert_three_distinct_blank_labels(body(&parsed));
+        let rendered = parsed.to_string();
+        let reparsed = SparqlParser::new().parse_update(&rendered).unwrap();
+        assert_three_distinct_blank_labels(body(&reparsed));
+        assert_eq!(body(&reparsed).to_string(), body(&parsed).to_string());
     }
 }
 
@@ -1127,6 +1166,8 @@ pub struct ParserState {
     currently_used_bnodes: HashSet<BlankNode>,
     aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
     preserve_path_sequences: bool,
+    #[cfg(feature = "sparq-deterministic-paths")]
+    path_middle_prefix: String,
     // [OPUS-4.8] Current syntactic nesting depth (see `MAX_RECURSION_DEPTH`).
     // Incremented by `enter_recursion` when a recursive production commits to a
     // nested delimiter and decremented by `leave_recursion` on the way out. Like
@@ -1161,6 +1202,8 @@ impl ParserState {
             currently_used_bnodes: HashSet::new(),
             aggregates: Vec::new(),
             preserve_path_sequences: false,
+            #[cfg(feature = "sparq-deterministic-paths")]
+            path_middle_prefix: String::new(),
             recursion_depth: 0,        // [OPUS-4.8]
             hit_recursion_limit: false, // [OPUS-4.8]
         }
@@ -1287,7 +1330,7 @@ fn read_hex_char<const SIZE: usize>(input: &str) -> Result<(char, &str), &'stati
 }
 
 #[cfg(not(feature = "sparq-deterministic-paths"))]
-fn property_path_middle() -> BlankNode {
+fn property_path_middle(_: &ParserState) -> BlankNode {
     BlankNode::default()
 }
 
@@ -1296,12 +1339,22 @@ fn property_path_middle() -> BlankNode {
 // BLANK_NODE_LABEL, so query text cannot forge this reserved internal namespace.
 // This opt-in namespace is also recognized by the exact-evaluator admission rule.
 #[cfg(feature = "sparq-deterministic-paths")]
-fn property_path_middle() -> BlankNode {
+fn property_path_middle(state: &ParserState) -> BlankNode {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
         .expect("synthetic path namespace exhausted");
-    BlankNode::new_unchecked(format!("#sparq-path#{id}"))
+    BlankNode::new_unchecked(format!("{PATH_MIDDLE_MARKER}{}{id}", state.path_middle_prefix))
+}
+
+#[cfg(any(feature = "sparq-deterministic-blank-nodes", feature = "sparq-deterministic-paths"))]
+fn unused_blank_prefix(text: &str, base: &str) -> String {
+    let extensions = text
+        .match_indices(base)
+        .map(|(i, _)| 1 + text[i + base.len()..].bytes().take_while(|&c| c == b'x').count())
+        .max()
+        .unwrap_or(0);
+    format!("{base}{}", "x".repeat(extensions))
 }
 
 // Anonymous query/list/template nodes have no externally meaningful
@@ -1328,10 +1381,7 @@ impl AnonymousPrefixGuard {
     /// The generated labels stay valid `BLANK_NODE_LABEL`s, so algebra
     /// serialization round-trips.
     fn install(text: &str) -> Self {
-        let mut prefix = String::from("sparqanon");
-        while text.contains(prefix.as_str()) {
-            prefix.push('x');
-        }
+        let prefix = unused_blank_prefix(text, "sparqanon");
         Self(Some(ANONYMOUS_PREFIX.with(|p| p.replace(prefix))))
     }
 }
@@ -1912,7 +1962,7 @@ parser! {
             patterns.extend(s.patterns.into_iter().map(Into::into));
             for (p, os) in po.focus {
                 for o in os {
-                    add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state.preserve_path_sequences)?;
+                    add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state)?;
                 }
             }
             Ok(patterns)
@@ -2104,7 +2154,7 @@ parser! {
                 let mut patterns = po.patterns;
                 for (p, os) in po.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(s.clone(), p.clone(), o, &mut patterns, state.preserve_path_sequences)?;
+                        add_to_triple_or_path_patterns(s.clone(), p.clone(), o, &mut patterns, state)?;
                     }
                 }
                 Ok(patterns)
@@ -2114,7 +2164,7 @@ parser! {
                 patterns.extend(po.patterns);
                 for (p, os) in po.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state.preserve_path_sequences)?;
+                        add_to_triple_or_path_patterns(s.focus.clone(), p.clone(), o, &mut patterns, state)?;
                     }
                 }
                 Ok(patterns)
@@ -2281,7 +2331,7 @@ parser! {
             let mut bnode = TermPattern::from(anonymous_blank_node());
             for (p, os) in po.focus {
                 for o in os {
-                    add_to_triple_or_path_patterns(bnode.clone(), p.clone(), o, &mut patterns, state.preserve_path_sequences)?;
+                    add_to_triple_or_path_patterns(bnode.clone(), p.clone(), o, &mut patterns, state)?;
                 }
             }
             Ok(FocusedTripleOrPathPattern {
@@ -2358,7 +2408,7 @@ parser! {
                 if let Some(annotations) = a {
                     for (p, os) in annotations.focus {
                         for o in os {
-                            add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state.preserve_path_sequences)?;
+                            add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state)?;
                         }
                     }
                     output.patterns.extend(annotations.patterns);
@@ -2369,7 +2419,7 @@ parser! {
                 let mut output: FocusedTripleOrPathPattern<TermPattern> = FocusedTripleOrPathPattern::new(anonymous_blank_node());
                 for (p, os) in a.focus {
                     for o in os {
-                        add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state.preserve_path_sequences)?;
+                        add_to_triple_or_path_patterns(output.focus.clone(), p.clone(), o, &mut output.patterns, state)?;
                     }
                 }
                 output.patterns.extend(a.patterns);

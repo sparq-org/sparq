@@ -357,23 +357,36 @@ mod tests {
         assert!(SparqlParser::new().parse_query(&p.runnable).is_ok());
     }
 
-    #[test]
-    fn dataset_overrides_preserve_sequences_in_construct_and_update() {
-        let query = "CONSTRUCT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
-        let update = "INSERT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
-        let mut data = Graph::load_dataset(
+    fn sequence_dataset() -> Graph {
+        Graph::load_dataset(
             "<urn:a> <urn:p> <urn:b> <urn:g> .\n<urn:b> <urn:q> <urn:c> <urn:g> .",
             "nquads",
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn dataset_overrides_preserve_sequences_in_construct() {
+        let query = "CONSTRUCT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
+        let data = sequence_dataset();
         let rewritten = prepare_with_dataset(
             query,
             &DatasetOverride { default: vec!["urn:g".into()], named: vec![] },
         )
         .unwrap();
         let triples = sparq_engine::construct(&data, &rewritten.runnable).unwrap();
-        assert_eq!(triples.len(), 1);
+        let expected = sparq_engine::construct(
+            &data,
+            "CONSTRUCT { <urn:a> <urn:answer> <urn:c> } WHERE {}",
+        )
+        .unwrap();
+        assert_eq!(triples, expected);
+    }
 
+    #[test]
+    fn dataset_overrides_preserve_sequences_in_update() {
+        let update = "INSERT { ?s <urn:answer> ?o } WHERE { ?s <urn:p>/<urn:q> ?o }";
+        let mut data = sequence_dataset();
         let rewritten = apply_update_dataset(
             update,
             &UsingOverride { default: vec!["urn:g".into()], named: vec![] },

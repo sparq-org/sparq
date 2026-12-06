@@ -197,7 +197,7 @@ pub fn assert_engine_on_graph(
 pub fn assert_result_refused(
     prover: &sparq_zk_compose::driver::ProgramProver,
     trace: &sparq_zk_query::interp::Trace,
-    render: impl FnOnce(&sparq_zk_query::interp::Trace) -> String,
+    render: impl Fn(&sparq_zk_query::interp::Trace) -> String,
 ) {
     use sparq_zk_query::interp::ResultValue;
     let mut changed = trace.clone();
@@ -215,14 +215,29 @@ pub fn assert_result_refused(
             "operator length"
         }
         ResultValue::Select { variables, rows } => {
-            let original = rows[0][0];
-            let replacement = ["urn:altered-result", "urn:alternative-result"]
-                .into_iter()
-                .map(|label| FixtureEncoder.encode(&iri(label)).unwrap())
-                .find(|cell| *cell != original)
-                .unwrap();
-            rows.fill(vec![replacement; variables.len()]);
-            "canonical permutation"
+            let row = rows.len() - 1;
+            let columns = variables.len();
+            let replacements = ["urn:altered-result", "urn:alternative-result"]
+                .map(|label| FixtureEncoder.encode(&iri(label)).unwrap());
+            for column in 0..columns {
+                let mut changed = trace.clone();
+                let ResultValue::Select { rows, .. } = &mut changed.result else {
+                    unreachable!()
+                };
+                let original = rows[row][column];
+                rows[row][column] = *replacements
+                    .iter()
+                    .find(|cell| !cell.same_term(original))
+                    .unwrap();
+                rows.sort_by_key(|row| {
+                    row.iter().map(|c| (c.bound, c.enc, c.kind, c.scope)).collect::<Vec<_>>()
+                });
+                // Rebind each changed public answer with the honest operator tables.
+                let input = render(&changed);
+                let tag = format!("altered_result_{row}_{column}");
+                assert_execution_refused(prover, &input, &tag, "canonical permutation");
+            }
+            return;
         }
     };
     // Rebind the new public answer, leaving every operator table unchanged.

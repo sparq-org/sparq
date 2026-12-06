@@ -219,8 +219,11 @@ program source. Oversized lists receive the named `IN list` capacity refusal.
 The existing parameter enum and envelope group order are unchanged.
 
 The plan hash commits to per-table buckets and the bound check they require.
-Uniform explicit buckets can share a compiled program across public request
-ceilings, including ceilings above the compiled buckets.
+An ordinary plan with one uniform bucket and an exact ceiling retains its
+original plan identity. Uniform buckets using the independent ceiling check
+have a distinct identity and share a program across ceilings that use that check.
+Reissue stored requests whose uniform independent ceiling previously shared
+the exact-bucket identity.
 
 ### Property paths
 

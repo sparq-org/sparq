@@ -58,7 +58,6 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
         plan: Plan {
             bounds,
             capacity,
-            independent_row_ceiling: false,
             opening_profile: crate::capacity::OpeningProfile::default(),
             envelope_features: crate::plan::EnvelopeFeatures::default(),
             credential_quad_bounds: vec![],
