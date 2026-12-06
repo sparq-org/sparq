@@ -198,9 +198,12 @@ bytecode agreement. Key agreement is claimed only up to the WebAssembly prover
 bound below; a larger program is recorded separately with its native key. Above
 that bound, a program on which the WebAssembly compiler traps for memory keeps its
 native key with no agreement claim, and a program beyond the bundled CRS is
-counted with no claim at all; the evidence summary counts both. The maintainer source
-snapshot carries the query core and tagged dependencies as local files, so native
-witness execution needs no network or warmed user dependency cache.
+counted with no claim at all; the evidence summary counts both. CI reuses completed
+checks from `SPARQ_QUERY_AGREEMENT_CACHE`, where entries bind the program contents,
+compiler and prover versions, bundled CRS pins, and agreement code. Reused results
+are marked `cached` in the evidence. The maintainer source snapshot carries the
+query core and tagged dependencies as local files, so native witness execution needs
+no network or warmed user dependency cache.
 
 The maintainer prepack check refuses missing or mismatched assets and dependencies.
 Consumer tarballs include bindings, dependencies, sources, catalogue artifacts

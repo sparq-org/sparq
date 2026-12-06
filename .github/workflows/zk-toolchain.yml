@@ -207,6 +207,13 @@ jobs:
         with:
           path: /tmp/sparq-query-catalogue
           key: query-catalogue-${{ runner.os }}-${{ hashFiles('js/zk-query/assets/catalogue.json', 'js/zk-query/scripts/build-circuits.mjs', 'js/zk-query/scripts/artifact.mjs', 'js/zk-query/scripts/cache.mjs') }}
+      - name: Cache query compiler agreement
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/query-package-agreement
+          key: query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            query-agreement-${{ runner.os }}-${{ hashFiles('js/zk-query/scripts/compiler-agreement.mjs', 'js/zk-query/scripts/compiler-agreement-case.mjs', 'js/zk-query/package-lock.json') }}-
       - name: Build and exercise the split query prover package offline
         run: |
           set -euo pipefail
@@ -214,6 +221,7 @@ jobs:
           export SPARQ_BB="$(command -v bb)"
           # The runner context is unavailable in job-level env.
           export SPARQ_QUERY_TEST_DIR="$RUNNER_TEMP/query-package-evidence"
+          export SPARQ_QUERY_AGREEMENT_CACHE="$RUNNER_TEMP/query-package-agreement"
           bindgen_version="$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')"
           cargo install wasm-bindgen-cli --version "=$bindgen_version" --locked -j 2
           npm ci --prefix js/zk-query --ignore-scripts
