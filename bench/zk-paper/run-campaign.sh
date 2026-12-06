@@ -23,6 +23,7 @@
 # Override standalone budgets with SPARQ_BENCH_BUDGET_<STEP> in seconds (upper
 # case, hyphens become underscores, see the step names in campaign-plan.json).
 # e7-controls defaults to 14400s. e8-circuit uses --compile-once.
+# e12-catalogue-node defaults to 9000s and e13-scaling defaults to 10800s.
 # Matched units use 3 repetitions for n1 and 1 each for n2 and n4 by default.
 # Proof budgets default to 9000s for n1 (including hidden roles if proving),
 # 7200s for n2, 12600s for n4, and 5400s for receipts and revealed roles.
@@ -412,10 +413,10 @@ campaign() {
   "$step" e14-roles E14 e14-roles-issuers 300 phase_role_issuers
   "$step" e14-roles E14 e14-roles-hidden proof "$zkvm_unit_budget_n1" phase_role_verifier hidden
   "$step" e14-roles E14 e14-roles-revealed proof "$zkvm_unit_budget_revealed" phase_role_verifier revealed
-  "$step" e12-catalogue E12 e12-catalogue-node 5400 phase_catalogue_node
+  "$step" e12-catalogue E12 e12-catalogue-node 9000 phase_catalogue_node
   "$step" e12-catalogue E12 e12-catalogue-corpus 3600 "$bench_bin" corpus \
     --case-timeout 120 --resume --out "$out/noir/corpus.json"
-  "$step" e13-scaling E13 e13-scaling 7200 noir_suite scaling 1 --crs "$crs" \
+  "$step" e13-scaling E13 e13-scaling 10800 noir_suite scaling 1 --crs "$crs" \
     --prove-upto-log2 "${SPARQ_BENCH_PROVE_UPTO_LOG2:-22}" --pinned-crs-only
   for unit in q1u-n2 q2-n2 q4-n2; do
     "$step" e8-zkvm-n2 E8 "matched-$unit" proof "$zkvm_unit_budget_n2" phase_matched "$unit" "$zkvm_reps_n24"
