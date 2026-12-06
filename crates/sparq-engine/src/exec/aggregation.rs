@@ -209,10 +209,10 @@ pub(super) fn group_aggregate(
 /// it in aggregate evaluation and function dispatch; it is never a user-registrable IRI.
 pub(crate) const MULTIPLICITY_FN_IRI: &str = "urn:sparq:fn:multiplicity";
 
-// BGP joins retain blank-node witnesses and sequence midpoints. Only query
-// variables participate in the identity of the resulting solution mapping.
+// BGP joins retain blank-node and triple-term witnesses, including hidden
+// sequence midpoints. Solution mapping identity uses only query variables.
 fn solution_columns(b: &Bindings) -> Option<Vec<usize>> {
-    let visible = |v: &Variable| !v.as_str().starts_with(BNODE_VAR_PREFIX);
+    let visible = |v: &Variable| !is_witness_variable(v);
     if b.vars.iter().all(visible) {
         return None;
     }

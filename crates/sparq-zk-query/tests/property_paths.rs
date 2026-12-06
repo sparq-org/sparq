@@ -7,8 +7,8 @@ mod fixtures;
 mod support;
 
 use fixtures::{
-    assert_digest_refused, assert_engine, assert_result_refused, dataset, iri, FixtureEncoder,
-    Workspace,
+    assert_digest_refused, assert_engine, assert_execution_refused, assert_result_refused,
+    dataset, iri, FixtureEncoder, Workspace,
 };
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
@@ -35,6 +35,10 @@ const DIAMOND: &str = "<urn:a> <urn:p> <urn:b> .\n\
                        <urn:c> <urn:q> <urn:d> .\n";
 const CYCLE: &str = "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:a> .\n";
 const LITERAL: &str = "<urn:a> <urn:p> \"2\" .\n<urn:a> <urn:q> <urn:c> .\n";
+const MIXED_NEGATION: &str = "<urn:a> <urn:p> <urn:b> .\n\
+                             <urn:b> <urn:q> <urn:a> .\n\
+                             <urn:a> <urn:r> <urn:c> .\n\
+                             <urn:d> <urn:r> <urn:a> .\n";
 const STAR: &str = "SELECT ?o { <urn:a> <urn:p>* ?o }";
 const CASES: &[(&str, &str, usize)] = &[
     ("SELECT * { ?s <urn:p>/<urn:q> ?o }", DIAMOND, 2),
@@ -296,6 +300,20 @@ fn generated_paths_execute_with_bag_set_and_graph_scope_controls() {
     ) else {
         return;
     };
+    for (query, expected) in [
+        (
+            "SELECT ?o { <urn:a> !(<urn:p>|^<urn:q>) ?o }",
+            &["urn:c", "urn:d"][..],
+        ),
+        (
+            "SELECT ?o { <urn:a> !(<urn:q>|^<urn:p>) ?o }",
+            &["urn:b", "urn:b", "urn:c", "urn:d"][..],
+        ),
+    ] {
+        let (plan, data, trace) = fixture(query, MIXED_NEGATION, expected.len());
+        assert_iri_bag(&trace.result, expected);
+        execute(&plan, &data, trace);
+    }
     // The corpus covers the plain forms. These exercise nested wiring and seed selection.
     for &(query, rdf, count) in &CASES[1..8] {
         let (plan, data, trace) = fixture(query, rdf, count);
@@ -321,17 +339,24 @@ fn generated_paths_execute_with_bag_set_and_graph_scope_controls() {
     )
     .unwrap();
     let trace = evaluate_cells_for_request(&plan, &data, &FixtureEncoder, [7; 32]).unwrap();
-    let ResultValue::Select { rows, .. } = &trace.result else {
+    assert_iri_bag(&trace.result, &["urn:a", "urn:a", "urn:b"]);
+    execute(&plan, &data, trace);
+    support::complete(gate);
+}
+
+fn assert_iri_bag(result: &ResultValue, expected: &[&str]) {
+    let ResultValue::Select { variables, rows } = result else {
         panic!("expected SELECT");
     };
+    assert_eq!(variables, &["o"]);
     let mut got = rows.iter().map(|r| r[0].enc).collect::<Vec<_>>();
-    let mut expected =
-        ["urn:a", "urn:a", "urn:b"].map(|s| FixtureEncoder.encode(&iri(s)).unwrap().enc);
+    let mut expected = expected
+        .iter()
+        .map(|s| FixtureEncoder.encode(&iri(s)).unwrap().enc)
+        .collect::<Vec<_>>();
     got.sort_unstable();
     expected.sort_unstable();
     assert_eq!(got, expected);
-    execute(&plan, &data, trace);
-    support::complete(gate);
 }
 
 fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
@@ -351,9 +376,7 @@ fn execute(plan: &Plan, data: &[CredentialCells], mut trace: Trace) {
         .rows
         .pop()
         .is_some());
-    assert!(prover
-        .execute(&render(&trace), "missing_table_row")
-        .is_err());
+    assert_execution_refused(&prover, &render(&trace), "missing_table_row", "operator length");
 }
 
 #[test]

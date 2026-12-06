@@ -341,6 +341,34 @@ mod count_distinct {
             vec![int_lit(1), int_lit(5), int_lit(1)],
         ]);
     }
+
+    #[test]
+    fn grouped_aggregates_ignore_triple_term_witnesses() {
+        let g = Graph::load_str(
+            "PREFIX : <urn:>
+             :doc1 :records <<( :one :age 2 )>>, <<( :two :age 2 )>> .
+             :doc2 :records <<( :one :age 2 )>>, <<( :two :age 2 )>> .",
+            "turtle",
+        ).unwrap();
+        let pattern = "_:doc :records <<( _:b :age ?v )>>";
+        for body in [pattern.to_owned(), format!("{{ SELECT ?v {{ {pattern} }} }}")] {
+            let result = query(&g, &format!(
+                "PREFIX : <urn:>
+                 SELECT ?v (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) (MAX(MULTIPLICITY()) AS ?m)
+                 WHERE {{ {body} }} GROUP BY ?v"
+            )).unwrap();
+            let rows: Vec<Vec<_>> = result.rows.into_iter().map(|row| {
+                row.into_iter().map(|cell| cell.unwrap().to_string()).collect()
+            }).collect();
+            assert_eq!(rows, [vec![int_lit(2), int_lit(4), int_lit(1), int_lit(4)]], "{body}");
+
+            let having = query(&g, &format!(
+                "PREFIX : <urn:> SELECT ?v {{ {body} }} GROUP BY ?v
+                 HAVING (COUNT(DISTINCT *) > 1)"
+            )).unwrap();
+            assert!(having.rows.is_empty(), "{body}");
+        }
+    }
 }
 
 // ─── filter_three_valued_logic ────────────────────────────────────────────────
