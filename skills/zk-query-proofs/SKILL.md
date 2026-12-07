@@ -77,6 +77,13 @@ remains native. The [closed graph fixture adapter](references/query-method-contr
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+The Noir query compiler admits bounded property paths. Sequences and alternatives
+preserve multiplicity. Sequence midpoints stay local to each sequence join, and
+repetition returns distinct endpoint pairs. Steps and
+zero-length matches follow the active graph. The default graph contains the merged
+claims. A `GRAPH` pattern can select the reserved issuer graph. See the
+[property path profile](references/query-method-contracts.md#property-paths) for
+capacity refusals and composition limits.
 
 For an authenticated Noir query, use
 `request.with_signature_mode(SignatureMode::Revealed)?` to bind revealed mode

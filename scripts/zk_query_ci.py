@@ -13,9 +13,11 @@ HOSTED_TESTS = (
     "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
     "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
     "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+    "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
     "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
     "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",
     "tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings",
+    "tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
     "tests/authentication.rs::canonical_envelope_executes_complete_private_evidence_and_policy_controls",
     "tests/authentication.rs::converted_credential_view_cannot_be_witnessed_or_constructed",
 )
@@ -138,6 +140,7 @@ OPENING_AND_EXPRESSION_CONTRACTS = (
 )
 NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
     "ops_core_scan_tests::indexed_scan_",
+    "ops_path_tests::",
     "ops_core_tests::rows_", "ops_core_reads::", "ops_core_suite::table_identity_", "ops_core_tests::identity_",
     "ops_core_tests::expression_temporal_key_",
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",

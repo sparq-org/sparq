@@ -200,6 +200,48 @@ fn stored_signature_mode_checks_disclosures_before_proof_verification() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn minimum_row_bucket_retains_the_exact_native_key() {
+    use sha2::{Digest, Sha256};
+    use sparq_zk_query::codegen::generate;
+
+    let Some(gate) = support::gate(
+        "minimum_row_bucket_retains_the_exact_native_key",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(root.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let exact_bounds = Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 2 };
+    let exact = compiler.prepare("ASK {}", exact_bounds).unwrap();
+    let rounded = compiler.prepare(
+        "ASK {}",
+        Bounds { quads_per_credential: 2, rows_per_table: 1, ..exact_bounds },
+    ).unwrap();
+    assert_eq!(
+        generate(&exact.plan).unwrap().name,
+        "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
+    );
+    assert_eq!(
+        generate(&rounded.plan).unwrap().name,
+        "query_84db884431f7b091d40a8838b7817629135fa8dacaa4fee97d4a107c996a9403"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&exact.verification_key)),
+        "48ebe803f2f63ec459017a4194b37edb581266bcd29927cd60b52284d61d7b95"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&rounded.verification_key)),
+        "2c30c23982d48a84a39b908e5a001fc2c984a5bd86077f0b1a348437b4594695"
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
     let Some(gate) = support::gate(
         "revealed_signatures_verify_natively_for_catalogued_and_validity_shapes",

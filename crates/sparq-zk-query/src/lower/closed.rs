@@ -227,6 +227,11 @@ impl Builder {
     ) -> Result<NodeId, Error> {
         use GraphPattern as G;
         match pattern {
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, context.map(|node| (node, graph))),
             G::Group { .. } if context.is_some() => Err(Error::Unsupported(
                 "correlated GROUP BY / aggregate substitution".into(),
             )),

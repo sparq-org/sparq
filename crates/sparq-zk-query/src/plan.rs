@@ -113,7 +113,7 @@ pub enum Parameter {
 }
 
 /// Every operator produces lexicographically ordered term encodings in schema order.
-/// Equal rows retain multiplicity unless the operator is explicitly DISTINCT.
+/// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,
@@ -329,6 +329,15 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    pub(crate) fn supports_bucket_bound_check(&self) -> bool {
+        self.bounds.rows_per_table == self.capacity.rows_per_table && self.has_uniform_row_bucket()
+    }
+
+    fn has_uniform_row_bucket(&self) -> bool {
+        !crate::credential_graphs::is_profile(self)
+            && self.nodes.iter().all(|n| n.output.capacity == self.capacity.rows_per_table)
+    }
+
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.canonical_bytes_for(GenerationMode::CanonicalEnvelope)
@@ -452,6 +461,13 @@ impl Plan {
                 }
             }
         }
+        // Uniform buckets previously shared an identity even when their
+        // public ceilings selected different bound checks. Keep the exact
+        // bucket identity, and tag the independent check for uniform buckets.
+        // Heterogeneous buckets and credential profiles already imply it.
+        if self.has_uniform_row_bucket() && !self.supports_bucket_bound_check() {
+            w.u8(1);
+        }
         w.0
     }
 
@@ -551,7 +567,7 @@ impl Encoding<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{lower::lower, Error};
+    use crate::{lower::lower, plan_closed::with_row_bounds, Error};
 
     #[test]
     fn check_credential_counts_enforces_each_slots_public_bound() {
@@ -571,5 +587,29 @@ mod tests {
             plan.check_credential_counts(&[3, 4]),
             Err(Error::Capacity(reason)) if reason == "per-credential quad count"
         ));
+    }
+    #[test]
+    fn supports_bucket_bound_check_requires_an_exact_uniform_bucket() {
+        let bounds = |rows_per_table| Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table,
+        };
+        let query = "SELECT ?s { ?s <urn:p> ?o }";
+        for (ceiling, expected) in [(1, false), (2, true), (3, false), (4, true), (8, true)] {
+            let plan = lower(query, bounds(ceiling)).unwrap();
+            assert_eq!(plan.supports_bucket_bound_check(), expected, "{ceiling}");
+        }
+        let plan = lower(query, bounds(4)).unwrap();
+        let mut rows = vec![4; plan.nodes().len()];
+        rows[0] = 2;
+        let heterogeneous = with_row_bounds(plan.clone(), bounds(4), &rows).unwrap();
+        assert!(!heterogeneous.supports_bucket_bound_check());
+        rows.fill(4);
+        let independent = with_row_bounds(plan, bounds(8), &rows).unwrap();
+        assert!(!independent.supports_bucket_bound_check());
+        assert!(!crate::credential_graphs::lower(query, bounds(4))
+            .unwrap()
+            .supports_bucket_bound_check());
     }
 }

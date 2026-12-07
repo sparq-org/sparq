@@ -20,6 +20,8 @@ pub(super) fn evaluate(
                 | C::GraphSeed { .. }
                 | C::Graph { .. }
                 | C::Scan { credential: Some(_), .. }
+                | C::PathReach { scope: Some(_), .. }
+                | C::PathNegated { scope: Some(_), .. }
         );
     if needs_graphs
         && !input_dataset.counts.is_empty()
@@ -41,6 +43,21 @@ pub(super) fn evaluate(
     let rows = |id: NodeId| &tables[id as usize].rows;
     let schema = |id: NodeId| plan.nodes[id as usize].output.variables.as_slice();
     let vars = &node.output.variables;
+    let selected_graph = |index| {
+        let graph = graph_name(index)?;
+        Ok::<_, Error>(input_dataset
+            .quads
+            .iter()
+            .filter(move |q| graph.is_some_and(|g| q[3].same_term(g))))
+    };
+    let path_source = |scope: Option<(NodeId, u32)>| {
+        let triple = |q: &[Cell; 4]| [q[0], q[1], q[2]];
+        let triples = match scope {
+            Some((_, index)) => selected_graph(index)?.map(triple).collect(),
+            None => default_graph.iter().map(triple).collect::<Vec<_>>(),
+        };
+        Ok::<_, Error>(triples)
+    };
     let context_row = |context: Option<NodeId>, base_vars: &[Var], base: &[Cell]| {
         let mut all = base_vars.to_vec();
         if let Some(c) = context {
@@ -84,6 +101,37 @@ pub(super) fn evaluate(
             )
         }
         C::DatasetScan { pattern } => scan_rows(pattern, vars, default_graph.iter(), params, None),
+        C::PathReach {
+            edges,
+            seed,
+            quantifier,
+            scope,
+        } => {
+            if scope.is_some_and(|(id, _)| rows(id).is_empty()) {
+                vec![]
+            } else {
+                let source = path_source(*scope)?;
+                super::path::reach(
+                    rows(*edges),
+                    source.iter().flat_map(|q| [q[0], q[2]]),
+                    seed.map(|p| params[p as usize].expect("path seed")),
+                    *quantifier,
+                    plan.bounds.rows_per_table.min(node.output.capacity) as usize,
+                )?
+            }
+        }
+        C::PathMatch { input, ends } => super::path::bind(rows(*input), ends, vars, params),
+        C::PathNegated {
+            ends,
+            excluded,
+            scope,
+        } => {
+            if scope.is_some_and(|(id, _)| rows(id).is_empty()) {
+                vec![]
+            } else {
+                super::path::negated(&path_source(*scope)?, ends, excluded, vars, params)
+            }
+        }
         C::Group {
             input,
             keys,
@@ -299,9 +347,7 @@ pub(super) fn evaluate(
         } => {
             let capture = Some((schema(*context), rows(*context).first().map(Vec::as_slice)));
             if let Some(index) = credential {
-                let graph = graph_name(*index)?;
-                let quads = input_dataset.quads.iter().filter(|q| graph.is_some_and(|g| q[3].same_term(g)));
-                scan_rows(pattern, vars, quads, params, capture)
+                scan_rows(pattern, vars, selected_graph(*index)?, params, capture)
             } else {
                 scan_rows(pattern, vars, default_graph.iter(), params, capture)
             }

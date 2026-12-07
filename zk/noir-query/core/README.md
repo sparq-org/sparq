@@ -155,9 +155,9 @@ packed-time adapter for operator consumers and retains the exact zero-tail const
 
 ## Canonical table outputs
 
-Scan validates the supplied canonical bindings directly: every matching source
-binding is present, every active output has a matching source, and bindings are
-unique. Each metadata field is selected from its first matching source position.
+Indexed SCAN uses private target and source arrays to check that every matching
+source binding is present and every active output has a matching source.
+Bindings are unique. The first matching source fixes each output payload.
 `table::assert_canonicalized` checks stable canonical permutations for projection
 and SELECT. Computed occurrence ordinals preserve repeated rows and their full
 payload order. No witness-chosen permutation or source index is used; metadata
@@ -183,6 +183,19 @@ of its binding, retaining source-pair order for equal identities. The full paylo
 is bound at that occurrence. Complete pair coverage and complete output use
 preserve bag multiplicity; an undersized output refuses. All occurrence choices
 are computed inside the gadget.
+
+The property path gadget checks all single-step and zero-length seeds against
+the canonical endpoint table. Repetition also checks that every one-step
+extension is present. It propagates reachability from the seeds through that
+checked table, which rules out unsupported pairs even when they form a cycle.
+An undersized table fails the seed or extension check. Endpoint identity uses
+the authenticated term encoding and credential scope, and each cell's payload
+comes from the explicit seed or the first matching active graph node.
+The dataset view passed to the gadget masks rows outside the active graph.
+Default path views mask the reserved issuer slots. Named path views use the
+selected credential or issuer graph slot. Negated property sets mask excluded
+predicates, then use the closed scan relation to check distinct endpoint bindings.
+Endpoint comparisons reopen lexical values at their consumer's read site.
 
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.

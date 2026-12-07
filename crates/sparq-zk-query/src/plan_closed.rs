@@ -1,6 +1,6 @@
 //! Closed-world algebra extension. Tags in this module are independent of core tags.
 
-use crate::plan::{Expr, NodeId, Slot, Var};
+use crate::plan::{Expr, NodeId, ParameterId, Slot, Var};
 
 /// Boolean expressions containing correlated existence tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +34,14 @@ pub struct GroupAggregate {
     pub distinct: bool,
 }
 
+/// Set-valued property path repetition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathQuantifier {
+    OneOrMore,
+    ZeroOrMore,
+    ZeroOrOne,
+}
+
 /// New closed operators extend this enum without changing core dispatch again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClosedOperator {
@@ -41,6 +49,24 @@ pub enum ClosedOperator {
     Join {
         left: NodeId,
         right: NodeId,
+    },
+    /// Complete directed relation over a bounded table of single-step pairs.
+    PathReach {
+        edges: NodeId,
+        seed: Option<ParameterId>,
+        quantifier: PathQuantifier,
+        /// Named graph seed table and graph slot, including the reserved issuer slot.
+        /// The default graph uses `None`.
+        scope: Option<(NodeId, u32)>,
+    },
+    PathMatch {
+        input: NodeId,
+        ends: [Slot; 2],
+    },
+    PathNegated {
+        ends: [Slot; 2],
+        excluded: Vec<ParameterId>,
+        scope: Option<(NodeId, u32)>,
     },
     CredentialProfile {
         lexical_capacity: u32,
@@ -130,7 +156,13 @@ impl ClosedOperator {
         match self {
             Self::GraphScan { context, .. } => context.iter().copied().collect(),
             Self::CredentialProfile { .. } | Self::DatasetScan { .. } => vec![],
-            Self::Group { input, .. } => vec![*input],
+            Self::PathReach { edges, scope, .. } => {
+                let mut ids = vec![*edges];
+                ids.extend(scope.map(|(context, _)| context));
+                ids
+            }
+            Self::Group { input, .. } | Self::PathMatch { input, .. } => vec![*input],
+            Self::PathNegated { scope, .. } => scope.iter().map(|(context, _)| *context).collect(),
             Self::LeftJoin {
                 left,
                 right,
@@ -187,6 +219,44 @@ impl ClosedOperator {
                 w.byte(16);
                 w.id(*left);
                 w.id(*right);
+            }
+            Self::PathReach {
+                edges,
+                seed,
+                quantifier,
+                scope,
+            } => {
+                w.byte(17);
+                w.id(*edges);
+                w.optional(*seed);
+                w.byte(match quantifier {
+                    PathQuantifier::OneOrMore => 0,
+                    PathQuantifier::ZeroOrMore => 1,
+                    PathQuantifier::ZeroOrOne => 2,
+                });
+                w.graph_scope(*scope);
+            }
+            Self::PathMatch { input, ends } => {
+                w.byte(18);
+                w.id(*input);
+                for end in ends {
+                    w.slot(end);
+                }
+            }
+            Self::PathNegated {
+                ends,
+                excluded,
+                scope,
+            } => {
+                w.byte(19);
+                for end in ends {
+                    w.slot(end);
+                }
+                w.id(excluded.len() as u32);
+                for p in excluded {
+                    w.id(*p);
+                }
+                w.graph_scope(*scope);
             }
             Self::CredentialProfile {
                 lexical_capacity,
@@ -381,6 +451,12 @@ impl Writer<'_> {
         self.byte(u8::from(n.is_some()));
         if let Some(n) = n {
             self.id(n);
+        }
+    }
+    fn graph_scope(&mut self, scope: Option<(NodeId, u32)>) {
+        self.optional(scope.map(|(context, _)| context));
+        if let Some((_, credential)) = scope {
+            self.id(credential);
         }
     }
     fn slot(&mut self, s: &Slot) {

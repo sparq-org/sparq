@@ -6,6 +6,9 @@
 #[path = "interp_closed.rs"]
 mod closed;
 
+#[path = "interp_path.rs"]
+mod path;
+
 use crate::{plan::*, Error};
 use oxrdf::Term;
 use std::collections::BTreeSet;

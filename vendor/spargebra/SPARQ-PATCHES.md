@@ -365,10 +365,12 @@ The opt-in `sparq-deterministic-paths` feature also lowers fixed-length path
 intermediates into checked monotonic `#sparq-path#` blank-node patterns, on native
 and guest targets. These are existential query variables, excluded from
 `SELECT *`; they are not generated RDF data. The leading `#` cannot be written
-in a source blank-node label, allowing the exact evaluator to admit only these
-internal patterns while rejecting source blank nodes. Normal parser builds keep
-the upstream allocator. The detached evaluator enables this feature explicitly;
-its internal algebra is for execution, not a portable SPARQL text serialization.
+in a source blank-node label, allowing the exact evaluator to distinguish
+internal patterns from source blank nodes. The parser reserves a legal label
+prefix absent from the source. SPARQL serialization uses the reserved label
+without the internal marker, including for CONSTRUCT and UPDATE. Normal parser
+builds keep the upstream allocator. The detached evaluator enables this feature
+explicitly.
 
 The opt-in `sparq-deterministic-blank-nodes` feature (enabled by sparq-engine's
 `deterministic-blank-nodes`) replaces random labels for anonymous nodes (`[]`,

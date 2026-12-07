@@ -21,18 +21,22 @@ graph terms. Joins consume one output occurrence per compatible pair. FILTER che
 complete stable subsequence by destination rank. Leading projections preserve row order.
 Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
 
-The expression dispatcher uses the shared comparison, boolean and membership
-gadgets. Its value, SPARQL error and capacity channels remain separate. Capacity is
-asserted at the expression root and cannot be absorbed as a SPARQL error.
-Value consumers admit integer, decimal, date, dateTime, boolean and string datatypes.
-Identity operations use the authenticated kind, lexical form, datatype and language.
+The expression gadgets distinguish values, SPARQL errors and capacity refusals.
+Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
+dateTime, boolean and string datatypes. Identity operations use the RDF term encoding.
 Unsupported value datatypes, excess bytes and value ranges receive named refusals.
 
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph
 `<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
 assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
-Default and correlated default scans read the complete claim merge.
+
+Property paths use the active graph for every step and zero-length seed.
+Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
+Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.
+Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
+The complete reachability table must fit even when the released answer is smaller.
+See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for named refusals and composition limits.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
 path length before bounded padding. The public accepted-snapshot set depth is separate.
@@ -82,8 +86,7 @@ signer public key in slot order, linking presentations that reuse the credential
 checks each signature natively. The circuit binds the digest and key encoding to the opening
 and checks membership against the verifier's issuer root. Openings, salts and traces stay in the
 witness. Hidden presentations omit per-slot keys and signatures. The answer or roster can identify the signer.
-The dataset commitment binds ordered authenticated suite messages under a method
-domain and presentation salt, separately from the detached evaluator's profile.
+The dataset commitment binds ordered authenticated suite messages and the presentation salt.
 
 `new_authenticated_with_envelope` stores typed policy properties and uses
 `envelope_policy::derive` for admission and verifier reconstruction. Time values
@@ -96,14 +99,11 @@ its named graph and the subject of its verified-issuer assertion share one fixed
 
 Planning, interpretation, generation, layout, requests and presentations build for WebAssembly.
 Authenticated Node delivery uses the native catalogue. `method::Compiler` runs natively.
-The agreement ratchet compares native and WebAssembly bytecode and keys for every passing
-operator plan. Run `cargo test -p sparq-zk-query --test execution -- --ignored`
-for live execution or `cargo test -p sparq-zk-query -- --include-ignored` for the full live suite.
+The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
+Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
 native proof sweep. Hosted CI runs small authenticated and operator controls.
-Workflow dispatch with `full_query_proofs` selects the complete core, corpus and
-proof sweep with its default seed set. Differential execution checks operator
-fixtures; authenticated altered-witness controls run separately.
+Workflow dispatch with `full_query_proofs` selects the complete core, corpus and proof sweep.
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 

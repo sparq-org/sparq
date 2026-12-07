@@ -86,7 +86,11 @@ impl Bounds {
                 &[4, 8, 16, 64],
                 "quads per credential",
             )?,
-            rows_per_table: bucket(self.rows_per_table, &[2, 4, 8, 16, 32], "rows per table")?,
+            rows_per_table: bucket(
+                self.rows_per_table,
+                &[2, 4, 8, 16, 32],
+                "rows per table",
+            )?,
         })
     }
 

@@ -172,6 +172,8 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .any(|n| matches!(n.operator, Operator::Scan(_) | Operator::Closed(
             crate::plan_closed::ClosedOperator::DatasetScan { .. }
                 | crate::plan_closed::ClosedOperator::Scan { credential: None, .. }
+                | crate::plan_closed::ClosedOperator::PathReach { scope: None, .. }
+                | crate::plan_closed::ClosedOperator::PathNegated { scope: None, .. }
         )))
     {
         "dataset"

@@ -218,6 +218,46 @@ index, so changing their contents or admitted length preserves plan hash and
 program source. Oversized lists receive the named `IN list` capacity refusal.
 The existing parameter enum and envelope group order are unchanged.
 
+The plan hash commits to per-table buckets and the bound check they require.
+An ordinary plan with one uniform bucket and an exact ceiling retains its
+original plan identity. Uniform buckets using the independent ceiling check
+have a distinct identity and share a program across ceilings that use that check.
+Reissue stored requests whose uniform independent ceiling previously shared
+the exact-bucket identity.
+
+### Property paths
+
+The research-grade, externally unaudited Noir query compiler admits inverse,
+sequence, alternative, `+`, `*`, `?` and nonempty negated property sets.
+Sequences keep each matching route and project away the midpoint before
+aggregation. Alternatives preserve duplicate answers across arms. A negated
+set deduplicates endpoint pairs within each direction.
+Quantifiers return distinct endpoint pairs. Zero-length matches come from
+subjects and objects of the active graph, including literals, or from an explicit
+endpoint term even if it is absent. A named graph scopes both the steps and the
+zero-length domain. Default paths see the merged credential claims.
+`GRAPH vcq:verifiedIssuers` can traverse the method-derived issuer assertions,
+and `GRAPH ?g` evaluates the path separately in each named graph. The separate
+V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
+[V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
+
+Both the path's single-step relation and its reachability table fit within the
+request's table limits. A reachability table overflow gives the named
+`property path reachability table` capacity refusal, even when projection or
+endpoint filtering would make the final answer fit. Repetition has no separate
+depth parameter. A shortest derivation visits at most as many distinct pair rows as
+the table can hold, and the circuit checks that the table is closed under extension.
+Value comparisons over path endpoints use the same lexical read checks as other
+bindings. Arithmetic operands retain full reads when they also appear in typed
+comparisons.
+
+Sequences that contain `*` or `?`, and quantifiers over operands that contain
+`*` or `?`, receive the `nullable path composition` refusal. Residual property
+paths in EXISTS and NOT EXISTS receive the `residual property path in EXISTS`
+refusal. The Node package continues to require a catalogued plan.
+
+### Value reads
+
 Value reads carry a datatype profile per column. The compiler derives each
 profile from the hashed plan alone: the plan encoding carries the datatype class
 of every constant an expression reads (non-literal, numeric, date, dateTime,

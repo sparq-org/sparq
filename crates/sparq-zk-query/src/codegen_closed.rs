@@ -117,6 +117,47 @@ pub(super) fn generate(
             context,
         } => graph_scan_source(pattern, selector, *context, i, plan, ids, out),
         C::DatasetScan { pattern } => scan_source(pattern, None, None, i, plan, ids, out),
+        C::PathReach {
+            edges,
+            seed,
+            quantifier,
+            scope,
+        } => {
+            use crate::plan_closed::PathQuantifier as Q;
+            let (dataset, context) = path_source(*scope, plan, out);
+            let start = seed.map_or_else(|| "unbound()".into(), |p| term(p, ids));
+            let reflexive = *quantifier != Q::OneOrMore;
+            let repeat = *quantifier != Q::ZeroOrOne;
+            writeln!(out, "    core::ops_path::reach({dataset}, {context}, t{edges}, {start}, {reflexive}, {repeat}, t{i});").unwrap();
+        }
+        C::PathMatch { input, ends } => {
+            let constants = path_constants(ends, ids);
+            let columns = array((0..vars.len().max(1)).map(|i| {
+                vars.get(i)
+                    .and_then(|v| ends.iter().rposition(|s| *s == Slot::Variable(*v)))
+                    .unwrap_or(2)
+                    .to_string()
+            }));
+            let same_endpoint = matches!(ends, [Slot::Variable(a), Slot::Variable(b)] if a == b);
+            writeln!(out, "    core::ops_path::bind(t{input}, {constants}, {same_endpoint}, {columns}, t{i});").unwrap();
+        }
+        C::PathNegated {
+            ends,
+            excluded,
+            scope,
+        } => {
+            let (dataset, context) = path_source(*scope, plan, out);
+            let constants = path_constants(ends, ids);
+            let slots = array(ends.iter().map(|s| {
+                match s {
+                    Slot::Variable(v) => vars.iter().position(|x| x == v).expect("path column"),
+                    Slot::Parameter(_) => vars.len().max(1),
+                }
+                .to_string()
+            }));
+            let excluded = array(excluded.iter().map(|p| term(*p, ids)));
+            writeln!(out, "    core::ops_path::negated({dataset}, {context}, {excluded}, {slots}, {constants}, t{i});").unwrap();
+        }
         C::Group {
             input,
             keys,
@@ -490,6 +531,30 @@ fn scan_source(
         Slot::Parameter(p) => term(*p, ids),
         _ => "core::table::unbound()".into(),
     }));
+    let selected = selected_dataset(credential, plan, out);
+    let ctx = context
+        .map(|c| format!("t{c}"))
+        .unwrap_or_else(|| "core::ops_closed_dataset::unit_context()".into());
+    writeln!(out,"    core::ops_closed_dataset::scan({selected}, {ctx}, {mapping}, {captures}, {constants}, t{i});").unwrap();
+}
+
+fn path_constants(ends: &[Slot; 2], ids: &[u32]) -> String {
+    array(ends.iter().map(|s| match s {
+        Slot::Parameter(p) => term(*p, ids),
+        Slot::Variable(_) => "unbound()".into(),
+    }))
+}
+
+fn path_source(scope: Option<(NodeId, u32)>, plan: &Plan, out: &mut String) -> (String, String) {
+    let dataset = selected_dataset(scope.map(|(_, credential)| credential), plan, out);
+    let context = scope.map_or_else(
+        || "core::ops_closed_dataset::unit_context()".into(),
+        |(id, _)| format!("t{id}"),
+    );
+    (dataset, context)
+}
+
+fn selected_dataset(credential: Option<u32>, plan: &Plan, out: &mut String) -> String {
     let authenticated = out.contains("credential_0:");
     let capacities = if authenticated {
         plan.credential_quad_capacities()
@@ -504,7 +569,7 @@ fn scan_source(
     } else {
         "_dataset".into()
     };
-    let selected = match credential {
+    match credential {
         Some(c) if c == plan.capacity.credentials => {
             if has_issuer_graph(plan, out) {
                 ensure_graphs(plan, out);
@@ -519,11 +584,7 @@ fn scan_source(
             capacities[c as usize]
         ),
         None => "dataset".into(),
-    };
-    let ctx = context
-        .map(|c| format!("t{c}"))
-        .unwrap_or_else(|| "core::ops_closed_dataset::unit_context()".into());
-    writeln!(out,"    core::ops_closed_dataset::scan({selected}, {ctx}, {mapping}, {captures}, {constants}, t{i});").unwrap();
+    }
 }
 
 fn arithmetic_steps(
@@ -715,14 +776,10 @@ fn emit_reads(i: usize, plan: &Plan, out: &mut String) {
     }
 }
 
-/// The shared generator's bound is a per-table limit. Closed profiles and
-/// plans with per-table buckets use that public value as a ceiling above
-/// independently compiled (and hashed) table buckets.
+/// Select bound wiring from the committed table shape. Independent table
+/// buckets can be smaller than the request ceiling.
 pub(super) fn finish(plan: &Plan, out: &mut String) {
-    let ceiling = plan.bounds().rows_per_table;
-    if crate::credential_graphs::is_profile(plan)
-        || plan.nodes.iter().any(|n| n.output.capacity != ceiling)
-    {
+    if !plan.supports_bucket_bound_check() {
         *out = out.replace(
             "ops_core::check_bound(",
             "core::ops_closed_common::check_bound(",
