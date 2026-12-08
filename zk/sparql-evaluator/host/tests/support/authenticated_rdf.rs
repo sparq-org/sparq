@@ -1,4 +1,4 @@
-// zkp-14.5: public W3C fixture shared by the V5 host and guest tests.
+// zkp-14.5: public W3C fixture shared by the V6 host and guest tests.
 //! Published W3C vector: vc-di-eddsa Recommendation 2025-05-15, the
 //! `eddsa-rdfc-2022` representation, examples 7, 9, 10, 12, 13 and 15
 //! (<https://www.w3.org/TR/vc-di-eddsa/>). The bytes, public key and signature

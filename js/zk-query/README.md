@@ -236,6 +236,8 @@ pins and offline wrapper aligned.
 
 ## Maintainer checks
 
+Run `node js/zk-query/scripts/paper-bench.mjs --help` for the catalogue benchmark.
+
 Install locked dependencies with `npm ci --ignore-scripts --prefix js/zk-query`,
 then build with `node js/zk-query/scripts/build.mjs`. The build also generates
 shared support for the sibling package. Run the fast suite with

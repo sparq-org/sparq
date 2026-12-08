@@ -1,4 +1,4 @@
-// zkp-14.5: export the separate V5 guest for independent release review.
+// zkp-14.5: export the separate V6 guest for independent release review.
 use sparq_proved_evaluator::{embedded_authrdf_artifact, embedded_authrdf_pin, embedded_pin};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Both exports share the `guest.bin`/`pin.json` layout; never let one pass
     // for the other.
     if pin.sha256 == exact.sha256 || pin.image_id == exact.image_id {
-        return Err("V5 guest is indistinguishable from the exact guest".into());
+        return Err("V6 guest is indistinguishable from the exact guest".into());
     }
     // Refuse to overwrite an existing deployment directory.
     std::fs::create_dir(&directory)?;

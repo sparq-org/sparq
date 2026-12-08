@@ -1,7 +1,7 @@
-// zkp-14.5: retained V5 receipt evidence, bound to the approved V5 pin.
-//! Evidence for genuine V5 receipts, kept separate from `support/evidence.rs`.
+// zkp-14.5: retained V6 receipt evidence, bound to the approved V6 pin.
+//! Evidence for genuine V6 receipts, kept separate from `support/evidence.rs`.
 //!
-//! Every record names the exact typed request, the independently approved V5
+//! Every record names the exact typed request, the independently approved V6
 //! [`ArtifactPin`] from the job (never an embedded default), SHA-256 digests and
 //! the complete receipt. Before writing a record, this module re-verifies the
 //! receipt against that pin, requiring Succinct and dev mode disabled. Every
@@ -82,7 +82,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// A new evidence directory outside the checkout, tied to one approved V5 pin.
+/// A new evidence directory outside the checkout, tied to one approved V6 pin.
 pub struct Evidence {
     root: PathBuf,
     pin: ArtifactPin,
@@ -141,7 +141,7 @@ impl Evidence {
             .expect("presentation evidence");
     }
 
-    /// Re-verifies against the approved V5 pin, then writes the complete case record.
+    /// Re-verifies against the approved V6 pin, then writes the complete case record.
     ///
     /// Returns the record without the receipt body, for the run summary.
     /// `fixture` names the signed credential's source for this case.
@@ -163,7 +163,9 @@ impl Evidence {
                 &VerifierContext::default().with_dev_mode(false),
                 self.pin.image_id,
             )
-            .unwrap_or_else(|error| panic!("{case}: receipt does not verify with the V5 pin: {error}"));
+            .unwrap_or_else(|error| {
+                panic!("{case}: receipt does not verify with the V6 pin: {error}")
+            });
         let receipt_bytes = serde_json::to_vec(receipt).expect("receipt JSON");
         let request_bytes = serde_json::to_vec(request).expect("request JSON");
         let summary = json!({

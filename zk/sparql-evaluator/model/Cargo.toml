@@ -9,7 +9,7 @@ publish.workspace = true
 default = []
 evaluate = ["dep:sparq-engine", "dep:sparq-core", "dep:spargebra", "dep:oxrdf", "dep:oxttl"]
 graph-results = ["evaluate", "dep:sparq-canon", "sparq-engine/deterministic-blank-nodes"]
-# V5 issuer-authenticated RDF model; also compiled by the separate V5
+# V6 issuer-authenticated RDF model; also compiled by the separate V6
 # guest (`methods/guest-authrdf`), never by the exact guest. No receipt is recorded.
 authenticated-rdf = ["graph-results", "dep:ed25519-dalek"]
 

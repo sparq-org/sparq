@@ -1,4 +1,4 @@
-// zkp-14.6: ignored genuine-receipt driver for the V5 vcq adapter.
+// zkp-14.6: ignored genuine-receipt driver for the V6 vcq adapter.
 // Rust guideline compliant 2026-02-21
 //! Compiled only with `--features vcq-authenticated`.
 //!
@@ -17,7 +17,7 @@
 //! existing receipt and creates no proof. Evidence goes to the job's new output
 //! directory, which is never removed; `summary.json` is written last. Every
 //! challenge store here is an in-memory test double, never a production store.
-//! Not yet run at the current checkpoint: no V5 adapter receipt exists.
+//! Not yet run at the current checkpoint: no V6 adapter receipt exists.
 #![cfg(feature = "vcq-authenticated")]
 
 #[path = "support/authenticated_rdf_evidence.rs"]
@@ -34,7 +34,7 @@ use sha2::{Digest, Sha256};
 use sparq_proved_evaluator::authenticated_rdf::verify_with_artifact;
 use sparq_proved_evaluator::vcq::{self, ReleasedResult, VcqPresentation};
 use sparq_proved_evaluator::vcq_authenticated::{
-    self as vcq5, AuthenticatedOutput, Risc0AuthenticatedRdfV5,
+    self as vcq6, AuthenticatedOutput, Risc0AuthenticatedRdfV6,
 };
 use sparq_proved_evaluator::{AcceptedGuest, ArtifactPin, Presentation};
 use sparq_proved_evaluator_model::authenticated_rdf::{self as auth, Policy, Provenance};
@@ -82,7 +82,7 @@ const CHANGED_CONSTRUCT: &str = "CONSTRUCT { ?s <http://ex/other> ?o } \
 #[serde(deny_unknown_fields)]
 struct Job {
     schema: String,
-    /// Independently approved V5 guest artifact and its deployment-approved pin.
+    /// Independently approved V6 guest artifact and its deployment-approved pin.
     guest: PathBuf,
     pin: PathBuf,
     /// Independently approved exact V1–V3 guest and pin, for the cross-image control.
@@ -419,13 +419,13 @@ impl Spec {
             holder: Some(HolderPolicy::BearerAccepted),
             assembly: DatasetAssembly::UnionDefaultGraph,
             query_profile: QueryProfile {
-                dialect: id(vcq5::QUERY_DIALECT),
-                fragment: id(vcq5::QUERY_FRAGMENT),
+                dialect: id(vcq6::QUERY_DIALECT),
+                fragment: id(vcq6::QUERY_FRAGMENT),
             },
-            accepted_suites: vec![id(vcq5::SUITE)],
-            accepted_mappings: vec![id(vcq5::MAPPING_PROFILE)],
-            accepted_linking: vec![id(vcq5::LINKING_PROFILE)],
-            resources: ResourceBounds::new(self.released_rows, vcq5::MAX_PRESENTATION_BYTES)
+            accepted_suites: vec![id(vcq6::SUITE)],
+            accepted_mappings: vec![id(vcq6::MAPPING_PROFILE)],
+            accepted_linking: vec![id(vcq6::LINKING_PROFILE)],
+            resources: ResourceBounds::new(self.released_rows, vcq6::MAX_PRESENTATION_BYTES)
                 .expect("request bounds"),
             methods: vec![descriptor.clone()],
         })
@@ -447,7 +447,7 @@ impl Spec {
 
 /// Adapter verification with a verifier-recomputed admission for `method`'s own descriptor.
 fn verify_with(
-    method: &Risc0AuthenticatedRdfV5,
+    method: &Risc0AuthenticatedRdfV6,
     spec: &Spec,
     audience: &str,
     now: u64,
@@ -464,14 +464,14 @@ fn verify_with(
 
 /// The adapters and independent checker, all from approved pins, never embedded guests.
 struct Verifier {
-    method: Risc0AuthenticatedRdfV5,
+    method: Risc0AuthenticatedRdfV6,
     descriptor: MethodDescriptor,
-    /// Same approved V5 guest, for SDK-checked verification with test nonces.
+    /// Same approved V6 guest, for SDK-checked verification with test nonces.
     checker: AcceptedGuest,
-    /// The same approved V5 guest under verifier-owned substituted policies.
-    replaced: Vec<(&'static str, Risc0AuthenticatedRdfV5)>,
+    /// The same approved V6 guest under verifier-owned substituted policies.
+    replaced: Vec<(&'static str, Risc0AuthenticatedRdfV6)>,
     /// The approved exact guest and pin with the original policy.
-    cross_image: Risc0AuthenticatedRdfV5,
+    cross_image: Risc0AuthenticatedRdfV6,
 }
 
 /// Validated job inputs.
@@ -544,9 +544,15 @@ impl Setup {
         assert!(r0vm.is_file(), "r0vm must be an executable file");
         let (pin, pin_bytes) = load_pin(&job.pin);
         let (exact_pin, exact_pin_bytes) = load_pin(&job.exact_pin);
-        assert_ne!(pin.sha256, exact_pin.sha256, "V5 and exact artifacts must differ");
-        assert_ne!(pin.image_id, exact_pin.image_id, "V5 and exact image IDs must differ");
-        let guest_bytes = read_input(&job.guest, MAX_GUEST_BYTES).expect("V5 guest artifact");
+        assert_ne!(
+            pin.sha256, exact_pin.sha256,
+            "V6 and exact artifacts must differ"
+        );
+        assert_ne!(
+            pin.image_id, exact_pin.image_id,
+            "V6 and exact image IDs must differ"
+        );
+        let guest_bytes = read_input(&job.guest, MAX_GUEST_BYTES).expect("V6 guest artifact");
         let exact_bytes = read_input(&job.exact_guest, MAX_GUEST_BYTES).expect("exact guest");
         let mut datasets: Vec<Dataset> = Vec::new();
         for case in &cases {
@@ -557,20 +563,23 @@ impl Setup {
         let contexts = datasets
             .into_iter()
             .map(|dataset| {
-                let method =
-                    Risc0AuthenticatedRdfV5::new(&pin, accept(&guest_bytes, &pin), dataset.policy())
-                        .expect("adapter from the approved V5 pin")
-                        .with_r0vm(r0vm.clone());
+                let method = Risc0AuthenticatedRdfV6::new(
+                    &pin,
+                    accept(&guest_bytes, &pin),
+                    dataset.policy(),
+                )
+                .expect("adapter from the approved V6 pin")
+                .with_r0vm(r0vm.clone());
                 let replaced = replaced_policies(dataset)
                     .into_iter()
                     .map(|(name, policy)| {
                         let adapter =
-                            Risc0AuthenticatedRdfV5::new(&pin, accept(&guest_bytes, &pin), policy)
+                            Risc0AuthenticatedRdfV6::new(&pin, accept(&guest_bytes, &pin), policy)
                                 .expect("adapter under a substituted verifier policy");
                         (name, adapter)
                     })
                     .collect();
-                let cross_image = Risc0AuthenticatedRdfV5::new(
+                let cross_image = Risc0AuthenticatedRdfV6::new(
                     &exact_pin,
                     accept(&exact_bytes, &exact_pin),
                     dataset.policy(),
@@ -630,11 +639,11 @@ fn genuine_status(receipt: &Presentation) -> Value {
     })
 }
 
-/// SDK-checked V5 verification against the independently derived request, with test nonces.
+/// SDK-checked V6 verification against the independently derived request, with test nonces.
 fn underlying(v: &Verifier, receipt: &Presentation, expected: &auth::Request) -> auth::Journal {
     let mut nonces = CountingNonces::default();
     let journal = verify_with_artifact(receipt, expected, &mut nonces, &v.checker)
-        .expect("SDK-checked Succinct V5 verification");
+        .expect("SDK-checked Succinct V6 verification");
     assert_eq!(nonces.calls, 1, "test nonce set consulted once");
     journal
 }
@@ -656,8 +665,9 @@ fn prove_and_retain(s: &Setup, case: &Case, spec: &Spec) -> Proved {
         .method
         .admit(request.requirements(), &v.descriptor)
         .expect("admission");
-    let expected = vcq5::expected_v5_request(&request, &v.descriptor, v.method.policy(), Phase::Verify)
-        .expect("derived V5 request");
+    let expected =
+        vcq6::expected_v6_request(&request, &v.descriptor, v.method.policy(), Phase::Verify)
+            .expect("derived V6 request");
     // Native model only, to compare with the verified journal; never a proof.
     let native = auth::evaluate(&auth::Witness {
         request: expected.clone(),
@@ -732,9 +742,9 @@ fn check_claim(
         (output.dataset_commitment, journal.dataset_commitment),
         (anchor, anchor)
     );
-    let request_digest = auth::request_digest(&proved.expected).expect("V5 request digest");
+    let request_digest = auth::request_digest(&proved.expected).expect("V6 request digest");
     assert_eq!(
-        (output.v5_request_digest, journal.request_digest),
+        (output.v6_request_digest, journal.request_digest),
         (request_digest, request_digest)
     );
     assert_eq!(claim.descriptor(), &v.descriptor);
@@ -742,7 +752,7 @@ fn check_claim(
         (claim.contract(), claim.mode()),
         (case.contract, EvaluationMode::ExactBounded)
     );
-    let statement = vcq5::statement_digest(
+    let statement = vcq6::statement_digest(
         &spec.stored(&v.descriptor),
         &v.descriptor,
         &proved.receipt.receipt.journal.bytes,
@@ -759,14 +769,14 @@ fn check_claim(
         }
     );
     let tuple = claim.tuple();
-    assert_eq!(tuple.suite, Some(id(vcq5::SUITE)));
+    assert_eq!(tuple.suite, Some(id(vcq6::SUITE)));
     assert_eq!(
         (tuple.status, tuple.holder),
         (StatusPolicy::NotRequested, HolderPolicy::BearerAccepted)
     );
-    let relation = ObligationOutcome::Established(Enforcer::Relation(id(vcq5::RELATION)));
+    let relation = ObligationOutcome::Established(Enforcer::Relation(id(vcq6::RELATION)));
     let anchored = if agreed {
-        ObligationOutcome::Established(Enforcer::HostPublic(id(vcq5::ANCHOR_CHECK)))
+        ObligationOutcome::Established(Enforcer::HostPublic(id(vcq6::ANCHOR_CHECK)))
     } else {
         ObligationOutcome::NotEstablished
     };
@@ -837,7 +847,7 @@ fn binding_controls(
     };
     let presentation = &proved.presentation;
     let rejected = backend("vcq-proof-rejected");
-    let at = |method: &Risc0AuthenticatedRdfV5,
+    let at = |method: &Risc0AuthenticatedRdfV6,
               spec: &Spec,
               audience: &str,
               now: u64,
@@ -1022,7 +1032,7 @@ fn accepted_details(s: &Setup, case: &Case, spec: &Spec, proved: &Proved) -> Val
         "journal": journal,
         "status": status,
         "scope": {
-            "source_evidence": "IssuerAuthenticated (suite, mapping, linking and query by the V5 relation)",
+            "source_evidence": "IssuerAuthenticated (suite, mapping, linking and query by the V6 relation)",
             "status": "NotRequested (NotEstablished)",
             "holder": "BearerAccepted (holder binding NotEstablished)",
             "anchor_established": case.authority == AGREED,
@@ -1065,7 +1075,7 @@ fn row_bound_details(s: &Setup, case: &Case, spec: &Spec, proved: &Proved) -> Va
             "phase": "Verify",
             "code": format!("{bound:?}"),
             "original_challenge_store_calls": 0,
-            "underlying_v5_verified_with_test_nonces": true,
+            "underlying_v6_verified_with_test_nonces": true,
         },
     })
 }
@@ -1117,8 +1127,8 @@ fn genuine_vcq_authrdf_receipts_verify_declared_cases_and_reject_controls() {
             json!({
                 "dataset": context.dataset.name(),
                 "descriptor_sha256": hex(&vcq::descriptor_digest(&v.descriptor)),
-                "parameter_digest": hex(&vcq5::parameter_digest(policy).expect("valid policy")),
-                "policy_digest": hex(&vcq5::policy_digest(policy).expect("valid policy")),
+                "parameter_digest": hex(&vcq6::parameter_digest(policy).expect("valid policy")),
+                "policy_digest": hex(&vcq6::policy_digest(policy).expect("valid policy")),
                 "verifier_policy": policy,
                 "replaced_policies": v.replaced.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
                 "fixture": {
@@ -1299,10 +1309,10 @@ fn substituted_verifier_policies_are_valid_and_distinct() {
     // genuine-run rejection comes from the binding, not from policy validation.
     let mut digests = BTreeSet::new();
     for dataset in [W3C, PAYMENT] {
-        assert!(digests.insert(vcq5::parameter_digest(&dataset.policy()).unwrap()));
+        assert!(digests.insert(vcq6::parameter_digest(&dataset.policy()).unwrap()));
         for (name, policy) in replaced_policies(dataset) {
-            let digest = vcq5::parameter_digest(&policy)
-                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let digest =
+                vcq6::parameter_digest(&policy).unwrap_or_else(|error| panic!("{name}: {error:?}"));
             assert!(digests.insert(digest), "{name}: parameter digest unchanged");
         }
     }

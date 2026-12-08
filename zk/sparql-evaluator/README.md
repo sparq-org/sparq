@@ -16,9 +16,9 @@ The [V2 dataset API](../../skills/zk-query-proofs/references/exact-datasets-v2.m
 documents its separate wire schema, N-Quads/catalog commitment and GRAPH plus
 local-snapshot FROM/FROM NAMED behavior. V1 commitment semantics are unchanged.
 `coverage.json` inventories V1 only; its named-graph rejections do not describe V2.
-`coverage-authenticated-rdf.json` inventories the authenticated-RDF (V5) relation from
-guest executions of the accepted V5 image; `scripts/authenticated_rdf_coverage.py`
-regenerates it from the `host/examples/paper_sweep.rs` executor records.
+`coverage-authenticated-rdf.json` retains the historical V5 guest coverage.
+`scripts/authenticated_rdf_coverage.py` generates coverage from
+`host/examples/paper_sweep.rs` executor records for a single artifact.
 V2 native and actual-guest test definitions are listed in the linked V2 reference.
 The separate [V3 graph-result API](../../skills/zk-query-proofs/references/graph-results-v3.md)
 adds bounded blank-node/graph results; its guest/receipt evidence is separate.
@@ -376,29 +376,37 @@ for the record and its caveats.
 ## Issuer-authenticated RDF model
 
 The model crate's `authenticated-rdf` feature (off by default) adds the
-native relation version 5 in `authenticated_rdf`; V1–V3 are unchanged. The
+native relation version 6 in `authenticated_rdf`; V1–V3 are unchanged. The
 verifier-owned policy table authorizes each issuer, verification method and public
 key. Each credential needs strict Ed25519 over the hashes of its RDFC-1.0 canonical
 document and proof configuration and an issuer matching the method's table entry.
-The model internally builds the V3 default-graph union, scoping blank nodes per
-credential. `VerifierAgreed` and `HolderDeclared` authority bind distinct
+The model builds a deduplicated default-graph union, scoping blank nodes per
+credential. It also exposes each credential's claims through a named graph with
+a synthetic blank name derived from the request digest and sorted credential
+position. The reserved `vcq:verifiedIssuers` graph contains one
+`vcq:verifiedIssuer` assertion per credential linking its graph name to the
+authorized issuer. Signed source graph names and uses of the reserved predicate
+are refused. `VerifierAgreed` and `HolderDeclared` authority bind distinct
 authenticated provenance values. It makes no credential status, holder binding or
 wallet-completeness claim. See the
 [native model reference](../../skills/zk-query-proofs/references/authenticated-rdf-model.md).
 
-zkp-14.5 adds source for a separately pinned V5 guest
+The graph-capable relation runs in a separately pinned V6 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest. The host refuses `GRAPH` in authenticated RDF
-requests, including within subqueries and EXISTS. The API also exposes
+independently accepted V6 guest. The graph-enabled guest admits `GRAPH`,
+including inside supported `EXISTS` patterns. Requests with `FROM`, `FROM NAMED`,
+`SERVICE` or `DESCRIBE` are refused. Build and pin the V6 image to use this profile. The V6 request digest and
+journal bind this revision, while the source commitment uses the V5 format.
+The API also exposes
 `embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source
 `42d13fed` its bytes and image ID were the same with the feature off and on;
 a same-absolute-path control also found them unchanged from `8322a6ff`, while an
 earlier differing-path comparison failed, so arbitrary-path reproducibility is
-not established. All credential authentication runs inside the V5 guest. Its
+not established. In hidden mode, credential authentication runs inside the guest. Its
 `methods/guest-authrdf/Cargo.lock` is committed from an independently reviewed
 real Cargo resolution. An independently audited scoped gate at `42d13fed`
 passed the native host and job-parsing tests, a feature Clippy pass and direct
@@ -415,17 +423,17 @@ validated before any proof), so a bounded job can prove a subset and a later
 job the remainder. The research registry lists it as
 `method:risc0-authenticated-rdf` version 5, with `adapter_available: false`
 (see below). Experimental and not externally audited (`sq-qhy4`). See the
-[V5 guest reference](../../skills/zk-query-proofs/references/authenticated-rdf-guest.md)
+[authenticated-RDF guest reference](../../skills/zk-query-proofs/references/authenticated-rdf-guest.md)
 for digests, identities and audit records.
 
-## vcq adapter for authenticated RDF (V5)
+## vcq adapter for authenticated RDF (V6)
 
 zkp-14.6 adds the optional `vcq-authenticated` host feature (off by
 default; it only combines `vcq` and `authenticated-rdf`). It adds source for
-`vcq_authenticated::Risc0AuthenticatedRdfV5`, a `sparq-query-protocol`
-`QueryMethod` over the V5 relation. The method is
-`urn:sparq:vcq:method:risc0-authenticated-rdf` version 5. It is built from an
-independently approved V5 `ArtifactPin`, the `AcceptedGuest` loaded under it, and a
+`vcq_authenticated::Risc0AuthenticatedRdfV6`, a `sparq-query-protocol`
+`QueryMethod` over the V6 relation. The method is
+`urn:sparq:vcq:method:risc0-authenticated-rdf` version 6. It is built from an
+independently approved V6 `ArtifactPin`, the `AcceptedGuest` loaded under it, and a
 verifier-owned, immutable `authenticated_rdf::Policy`. The descriptor's parameter
 digest binds that policy through the model's own request digest of a fixed
 sentinel request. It also binds the suite, mapping, linking and relation
@@ -436,11 +444,12 @@ The six tuples are bag SELECT, boolean ASK and CONSTRUCT graphs, each under
 holder-declared or verifier-agreed authority. Source evidence is
 `IssuerAuthenticated` with the bounded canonical RDF `eddsa-rdfc-2022` suite
 profile, assembly is `UnionDefaultGraph`, status is `NotRequested`, and the
-holder is bearer only. The adapter rejects every other source evidence, suite,
-mapping, linking profile, stronger status or holder policy, named-graph or
-exact-source assembly, SELECT sequence, DESCRIBE and base IRI. It does so at
+holder is bearer only. The assembly selector identifies the merged default
+view, and `GRAPH` addresses the method-derived named graphs. The adapter rejects
+every other source evidence, suite, mapping, linking profile, stronger status or
+holder policy, other assembly selectors, SELECT sequence, DESCRIBE and base IRI. It does so at
 admission or by the typed query-shape check, before any proof or challenge use.
-The verifier rebuilds the V5 request from its stored request and its own policy.
+The verifier rebuilds the V6 request from its stored request and its own policy.
 The nonce is derived from the `local-struct-v1` stored request and descriptor.
 Every check, up to the released-row bound, runs before the original challenge is
 consumed once. There is no JSON-LD processing, status, holder binding or

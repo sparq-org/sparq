@@ -2276,7 +2276,10 @@ pub(super) fn eval_graph_named_pref(
             // accumulated relation on every graph, making `GRAPH ?g` over G graphs O(G²); a single
             // shared schema makes it O(total rows). The `?g`-first schema matches the old
             // `None`-branch insert order, so projected results are unchanged.
-            let mut out_vars: Option<Vec<Variable>> = None;
+            // A graph whose inner join stops at an empty intermediate can
+            // return only part of the schema. Use the full algebra for every graph.
+            let mut out_vars = vec![v.clone()];
+            out_vars.extend(in_scope_vars(inner).into_iter().filter(|var| var != v));
             let mut out_rows: Vec<Row> = Vec::new();
             let mut per_graph = |graph: &Graph, local: &mut LocalVocab, gname: &Term, sub: &Graph| -> Result<(), String> {
                 // zk-trace: each iteration of `GRAPH ?g` tags the enclosed scans/filters with the
@@ -2291,18 +2294,6 @@ pub(super) fn eval_graph_named_pref(
                     inner,
                 )?;
                 let gid = value_to_id(graph, local, &Value::Term(gname.clone()));
-                // Resolve this graph's columns into the shared `?g`-first schema (set on the first
-                // graph; every named sub-graph yields the same `inner` schema, so it is stable).
-                let schema = out_vars.get_or_insert_with(|| {
-                    let mut s = Vec::with_capacity(b.vars.len() + 1);
-                    s.push(v.clone());
-                    for var in &b.vars {
-                        if var != v {
-                            s.push(var.clone());
-                        }
-                    }
-                    s
-                });
                 match b.col(v) {
                     // The inner pattern itself binds the graph variable (e.g.
                     // `GRAPH ?g { ?g :p ?o }` or a VALUES/OPTIONAL inside): JOIN with
@@ -2325,15 +2316,8 @@ pub(super) fn eval_graph_named_pref(
                         }
                     }
                 }
-                // Map each row into the shared schema (column positions can differ per graph only
-                // if the inner schema ever reordered — it does not — so this is a cheap permute).
-                // Precompute schema-column -> position-in-`b.vars` ONCE per binding-set (instead of
-                // an O(vars) linear `position(..)` search per (row, var) cell — an O(rows·vars²)
-                // hotspot on large `GRAPH ?g` scans), then map each row with O(1) indexed lookups.
-                let col_map: Vec<Option<usize>> = schema
-                    .iter()
-                    .map(|var| b.vars.iter().position(|x| x == var))
-                    .collect();
+                // Resolve columns once per graph, since its plan can order them differently.
+                let col_map: Vec<Option<usize>> = out_vars.iter().map(|var| b.col(var)).collect();
                 for row in &b.rows {
                     out_rows.push(
                         col_map
@@ -2371,8 +2355,7 @@ pub(super) fn eval_graph_named_pref(
                     }
                 }
             }
-            let vars = out_vars.unwrap_or_else(|| vec![v.clone()]);
-            Ok(Bindings::unsorted(vars, out_rows))
+            Ok(Bindings::unsorted(out_vars, out_rows))
         }
     }
 }

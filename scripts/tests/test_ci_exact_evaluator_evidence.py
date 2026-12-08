@@ -269,7 +269,7 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 4)
+        self.assertEqual(len(reasons), 8)
         for reason in reasons:
             self.assertIn("creates no receipt", reason)
         # Executor only: no prover, presentation, proof job or receipt export.

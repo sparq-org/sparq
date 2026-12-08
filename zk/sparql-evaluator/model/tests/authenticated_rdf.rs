@@ -1,4 +1,4 @@
-// Native V5 authenticated-RDF model tests; no guest, receipt or proof coverage.
+// Native V6 authenticated-RDF model tests; no guest, receipt or proof coverage.
 #![cfg(feature = "authenticated-rdf")]
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
@@ -22,6 +22,28 @@ const W3C_DOCUMENT: &str = concat!(
     r#"<urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33> <https://www.w3.org/2018/credentials#issuer> <https://vc.example/issuers/5678> ."#, "\n",
     r#"<urn:uuid:58172aac-d8ba-11ed-83dd-0b3aef56cc33> <https://www.w3.org/2018/credentials#validFrom> "2023-01-01T00:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."#, "\n",
 );
+
+#[test]
+fn authenticated_static_query_shape_excludes_describe_and_dataset_clauses() {
+    for query in [
+        "DESCRIBE <urn:x>",
+        "ASK FROM <urn:g> {}",
+        "ASK FROM NAMED <urn:g> { GRAPH ?g {} }",
+    ] {
+        assert!(matches!(
+            auth::query_shape(query),
+            Err(v3::ShapeError::NotAdmitted(_))
+        ));
+    }
+    assert_eq!(
+        auth::query_shape("ASK { GRAPH ?g {} }"),
+        Ok(v3::QueryShape::Ask)
+    );
+    assert_eq!(
+        v3::query_shape("DESCRIBE <urn:x>"),
+        Ok(v3::QueryShape::Describe)
+    );
+}
 const W3C_PROOF: &str = concat!(
     r#"_:c14n0 <http://purl.org/dc/terms/created> "2023-02-24T23:36:38Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."#, "\n",
     r#"_:c14n0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> ."#, "\n",
@@ -164,6 +186,47 @@ fn run(
 
 fn holder(query: &str, list: Vec<SignedCredential>) -> Result<Journal, Rejected> {
     run(query, DatasetAuthority::HolderDeclared, Policy::new(table()), list)
+}
+
+#[test]
+fn verified_issuer_graph_links_only_to_the_authenticated_credential_scope() {
+    let credentials = vec![named(), aged()];
+    let check = |issuer, property, expected| {
+        let query = format!(
+            "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+             ASK {{ GRAPH vcq:verifiedIssuers {{ ?g vcq:verifiedIssuer <{issuer}> }}
+             GRAPH ?g {{ ?subject ex:{property} ?value }} }}"
+        );
+        assert_eq!(
+            holder(&query, credentials.clone()).unwrap().result,
+            v3::CanonicalResult::Ask(expected),
+            "{query}"
+        );
+    };
+    check(ISSUER_A, "name", true);
+    check(ISSUER_B, "age", true);
+    check(ISSUER_A, "age", false);
+    check(ISSUER_B, "name", false);
+    assert_eq!(
+        holder(
+            "ASK { GRAPH ?a { ?subject ex:name ?name } GRAPH ?b { ?subject ex:age ?age } }",
+            credentials.clone(),
+        )
+        .unwrap()
+        .result,
+        v3::CanonicalResult::Ask(false),
+        "equal issuer blank labels in different credentials remain disjoint"
+    );
+    assert_eq!(
+        holder(
+            "ASK { ?subject ex:name ?name GRAPH ?g { ?subject ex:name ?name } }",
+            credentials,
+        )
+        .unwrap()
+        .result,
+        v3::CanonicalResult::Ask(true),
+        "a claim keeps its scoped blank identity in both graph views"
+    );
 }
 
 fn authenticate(list: Vec<SignedCredential>) -> Result<[u8; 32], Rejected> {

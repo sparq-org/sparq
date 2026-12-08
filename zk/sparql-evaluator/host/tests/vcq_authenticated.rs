@@ -1,4 +1,4 @@
-// zkp-14.6: native gates of the optional V5 vcq adapter.
+// zkp-14.6: native gates of the optional V6 vcq adapter.
 // Rust guideline compliant 2026-02-21
 //! Compiled only with `--features vcq-authenticated`.
 //!
@@ -7,7 +7,7 @@
 //! challenge-store call. They are native adapter checks and never count as
 //! proof evidence; genuine receipts belong to the ignored driver in
 //! `vcq_authenticated_genuine.rs`. Every challenge store here is an in-memory
-//! test double, never a production store. The tests link the embedded V5 guest
+//! test double, never a production store. The tests link the embedded V6 guest
 //! artifact, so they need the `authenticated-rdf` guest build.
 #![cfg(feature = "vcq-authenticated")]
 
@@ -17,7 +17,7 @@ mod fixture;
 use fixture::Expect;
 use sha2::{Digest, Sha256};
 use sparq_proved_evaluator::vcq::{self, VcqPresentation};
-use sparq_proved_evaluator::vcq_authenticated::{self as vcq5, Risc0AuthenticatedRdfV5};
+use sparq_proved_evaluator::vcq_authenticated::{self as vcq6, Risc0AuthenticatedRdfV6};
 use sparq_proved_evaluator::{
     AcceptedGuest, ArtifactPin, embedded_artifact, embedded_authrdf_artifact,
     embedded_authrdf_pin, embedded_pin, method_id,
@@ -52,16 +52,19 @@ fn backend(code: &'static str) -> ErrorCode {
     ErrorCode::Backend(code)
 }
 
-fn v5_guest() -> AcceptedGuest {
-    AcceptedGuest::from_artifact(embedded_authrdf_artifact().to_vec(), &embedded_authrdf_pin())
-        .expect("embedded V5 guest matches its own pin")
+fn v6_guest() -> AcceptedGuest {
+    AcceptedGuest::from_artifact(
+        embedded_authrdf_artifact().to_vec(),
+        &embedded_authrdf_pin(),
+    )
+    .expect("embedded V6 guest matches its own pin")
 }
 
 /// The adapter under the verifier's one-entry table for the published vector.
-fn adapter() -> &'static Risc0AuthenticatedRdfV5 {
-    static ADAPTER: OnceLock<Risc0AuthenticatedRdfV5> = OnceLock::new();
+fn adapter() -> &'static Risc0AuthenticatedRdfV6 {
+    static ADAPTER: OnceLock<Risc0AuthenticatedRdfV6> = OnceLock::new();
     ADAPTER.get_or_init(|| {
-        Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), v5_guest(), fixture::policy())
+        Risc0AuthenticatedRdfV6::new(&embedded_authrdf_pin(), v6_guest(), fixture::policy())
             .expect("adapter")
     })
 }
@@ -146,15 +149,15 @@ impl Spec {
             authority: ScopeAuthority::HolderDeclared,
             anchor: None,
             source_evidence: SourceEvidence::IssuerAuthenticated,
-            suites: vec![vcq5::SUITE],
+            suites: vec![vcq6::SUITE],
             status: StatusPolicy::NotRequested,
             holder: HolderPolicy::BearerAccepted,
             assembly: DatasetAssembly::UnionDefaultGraph,
-            mapping: vcq5::MAPPING_PROFILE,
-            linking: vcq5::LINKING_PROFILE,
-            dialect: vcq5::QUERY_DIALECT,
+            mapping: vcq6::MAPPING_PROFILE,
+            linking: vcq6::LINKING_PROFILE,
+            dialect: vcq6::QUERY_DIALECT,
             rows: 4,
-            bytes: vcq5::MAX_PRESENTATION_BYTES,
+            bytes: vcq6::MAX_PRESENTATION_BYTES,
             methods: vec![adapter().descriptor().clone()],
             challenge: [0x11; 32],
             audience: AUDIENCE,
@@ -190,7 +193,7 @@ impl Spec {
             assembly: self.assembly,
             query_profile: QueryProfile {
                 dialect: id(self.dialect),
-                fragment: id(vcq5::QUERY_FRAGMENT),
+                fragment: id(vcq6::QUERY_FRAGMENT),
             },
             accepted_suites: self.suites.iter().map(|suite| id(suite)).collect(),
             accepted_mappings: vec![id(self.mapping)],
@@ -244,18 +247,18 @@ fn journal_bytes(journal: &auth::Journal) -> Vec<u8> {
 }
 
 #[test]
-fn descriptor_and_capabilities_pin_the_separate_v5_method() {
+fn descriptor_and_capabilities_pin_the_separate_v6_method() {
     fixture::check_published_vector();
     let descriptor = adapter().descriptor();
     assert_eq!(
         descriptor.method().as_str(),
         "urn:sparq:vcq:method:risc0-authenticated-rdf"
     );
-    assert_eq!(descriptor.version(), 5);
-    assert_eq!(descriptor.parameter_set().as_str(), vcq5::PARAMETER_SET);
+    assert_eq!(descriptor.version(), 6);
+    assert_eq!(descriptor.parameter_set().as_str(), vcq6::PARAMETER_SET);
     assert_eq!(
         descriptor.parameter_digest().as_bytes(),
-        &vcq5::parameter_digest(&fixture::policy()).unwrap()
+        &vcq6::parameter_digest(&fixture::policy()).unwrap()
     );
     let artifact: [u8; 32] = Sha256::digest(embedded_authrdf_artifact()).into();
     assert_eq!(
@@ -265,9 +268,9 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
             image_id: Digest32::new(vcq::image_id_bytes(embedded_authrdf_pin().image_id)).unwrap(),
         }
     );
-    assert_eq!(descriptor.backend().as_str(), vcq5::BACKEND_PIN);
+    assert_eq!(descriptor.backend().as_str(), vcq6::BACKEND_PIN);
     assert_eq!(
-        vcq5::descriptor(&embedded_authrdf_pin(), &fixture::policy()).unwrap(),
+        vcq6::descriptor(&embedded_authrdf_pin(), &fixture::policy()).unwrap(),
         *descriptor
     );
     assert_eq!(adapter().policy(), &fixture::policy());
@@ -295,8 +298,11 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
         (ceilings.released_rows(), ceilings.presentation_bytes()),
         (4_096, 16 << 20)
     );
-    assert_eq!(capabilities.disclosure().to_vec(), vec![id(vcq5::DISCLOSURE)]);
-    let relation = Enforcer::Relation(id(vcq5::RELATION));
+    assert_eq!(
+        capabilities.disclosure().to_vec(),
+        vec![id(vcq6::DISCLOSURE)]
+    );
+    let relation = Enforcer::Relation(id(vcq6::RELATION));
     let tuples = capabilities.tuples();
     assert_eq!(tuples.len(), 6);
     let mut seen = BTreeSet::new();
@@ -307,17 +313,17 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
         ));
         assert_eq!(tuple.mode, EvaluationMode::ExactBounded);
         assert_eq!(tuple.source_evidence, SourceEvidence::IssuerAuthenticated);
-        assert_eq!(tuple.suite, Some(id(vcq5::SUITE)));
+        assert_eq!(tuple.suite, Some(id(vcq6::SUITE)));
         assert_eq!(tuple.status, StatusPolicy::NotRequested);
         assert_eq!(tuple.holder, HolderPolicy::BearerAccepted);
         assert_eq!(tuple.assembly, DatasetAssembly::UnionDefaultGraph);
-        assert_eq!(tuple.mapping, id(vcq5::MAPPING_PROFILE));
-        assert_eq!(tuple.linking, vec![id(vcq5::LINKING_PROFILE)]);
+        assert_eq!(tuple.mapping, id(vcq6::MAPPING_PROFILE));
+        assert_eq!(tuple.linking, vec![id(vcq6::LINKING_PROFILE)]);
         assert_eq!(
             tuple.query_profile,
             QueryProfile {
-                dialect: id(vcq5::QUERY_DIALECT),
-                fragment: id(vcq5::QUERY_FRAGMENT),
+                dialect: id(vcq6::QUERY_DIALECT),
+                fragment: id(vcq6::QUERY_FRAGMENT),
             }
         );
         for obligation in [
@@ -332,7 +338,7 @@ fn descriptor_and_capabilities_pin_the_separate_v5_method() {
             assert_eq!(*tuple.enforcement.route(obligation), Enforcer::Absent);
         }
         let anchor = match tuple.authority {
-            ScopeAuthority::VerifierAgreedAnchor => Enforcer::HostPublic(id(vcq5::ANCHOR_CHECK)),
+            ScopeAuthority::VerifierAgreedAnchor => Enforcer::HostPublic(id(vcq6::ANCHOR_CHECK)),
             ScopeAuthority::HolderDeclared => Enforcer::Absent,
         };
         assert_eq!(tuple.enforcement.anchor, anchor);
@@ -346,32 +352,32 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
     let policy = fixture::policy();
     // Hand-built sentinel request; only the policy varies between descriptors.
     let sentinel = auth::Request {
-        version: 5,
+        version: 6,
         query: "ASK {}".to_owned(),
         authority: DatasetAuthority::HolderDeclared,
         policy: policy.clone(),
         nonce: *b"sparq/vcq/authrdf/policy-binding",
     };
     let mut hash = Sha256::new();
-    hash.update(b"sparq:vcq:risc0-authenticated-rdf:policy:v5\0");
+    hash.update(b"sparq:vcq:risc0-authenticated-rdf:policy:v6\0");
     hash.update(auth::request_digest(&sentinel).unwrap());
     let policy_digest: [u8; 32] = hash.finalize().into();
-    assert_eq!(vcq5::policy_digest(&policy).unwrap(), policy_digest);
+    assert_eq!(vcq6::policy_digest(&policy).unwrap(), policy_digest);
 
     let mut hash = Sha256::new();
-    hash.update(b"sparq:vcq:risc0-authenticated-rdf:parameters:v5\0");
-    hash.update(5_u32.to_be_bytes());
+    hash.update(b"sparq:vcq:risc0-authenticated-rdf:parameters:v6\0");
+    hash.update(6_u32.to_be_bytes());
     hash.update(policy_digest);
     for id in [
-        "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v5-bounded-canonical-rdf",
-        "urn:sparq:vcq:map:v5-scoped-canonical-union",
+        "urn:sparq:vcq:suite:di-eddsa-rdfc-2022:v6-bounded-canonical-rdf",
+        "urn:sparq:vcq:map:v6-scoped-canonical-union",
         "urn:sparq:vcq:link:authenticated-dataset-evaluation",
-        "urn:sparq:vcq:relation:risc0-authenticated-rdf-v5-guest",
+        "urn:sparq:vcq:relation:risc0-authenticated-rdf-v6-guest",
     ] {
         hash.update((id.len() as u64).to_be_bytes());
         hash.update(id.as_bytes());
     }
-    // Hand-copied bounds: query bytes, then the V5 model bounds in declaration
+    // Hand-copied bounds: query bytes, then the V6 model bounds in declaration
     // order. The witness bound is 8192 + 32768 + 16 * (2 * 512 + 128) + 4 * 384 + 4096.
     for bound in [
         8_192_u64, 4, 16, 512, 8_192, 2_048, 32_768, 128, 8, 256, 65_024,
@@ -382,7 +388,7 @@ fn policy_and_parameter_digests_follow_the_documented_composition() {
         hash.update(ceiling.to_be_bytes());
     }
     let expected: [u8; 32] = hash.finalize().into();
-    assert_eq!(vcq5::parameter_digest(&policy).unwrap(), expected);
+    assert_eq!(vcq6::parameter_digest(&policy).unwrap(), expected);
     assert_eq!(auth::MAX_WITNESS_BYTES, 65_024);
 }
 
@@ -445,17 +451,17 @@ fn every_policy_field_changes_every_binding_but_table_order_does_not() {
         image_id: [3; 8],
     };
     let bindings = |policy: &Policy| {
-        let descriptor = vcq5::descriptor(&pin, policy).unwrap();
+        let descriptor = vcq6::descriptor(&pin, policy).unwrap();
         let mut spec = Spec::bag();
         spec.methods = vec![descriptor.clone()];
         let stored = spec.stored();
         let expected =
-            vcq5::expected_v5_request(&stored, &descriptor, policy, Phase::Verify).unwrap();
+            vcq6::expected_v6_request(&stored, &descriptor, policy, Phase::Verify).unwrap();
         [
-            vcq5::policy_digest(policy).unwrap(),
-            vcq5::parameter_digest(policy).unwrap(),
+            vcq6::policy_digest(policy).unwrap(),
+            vcq6::parameter_digest(policy).unwrap(),
             vcq::descriptor_digest(&descriptor),
-            vcq5::derive_nonce(&stored, &descriptor),
+            vcq6::derive_nonce(&stored, &descriptor),
             auth::request_digest(&expected).unwrap(),
         ]
     };
@@ -479,7 +485,7 @@ fn stored_policy_is_the_canonically_ordered_verifier_copy() {
     let mut reordered = two_entry_policy();
     reordered.authorization.reverse();
     let method =
-        Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), v5_guest(), reordered).unwrap();
+        Risc0AuthenticatedRdfV6::new(&embedded_authrdf_pin(), v6_guest(), reordered).unwrap();
     let methods: Vec<&str> = method
         .policy()
         .authorization
@@ -491,7 +497,7 @@ fn stored_policy_is_the_canonically_ordered_verifier_copy() {
     assert_eq!(methods, sorted);
     assert_eq!(
         method.descriptor(),
-        &vcq5::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap()
+        &vcq6::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap()
     );
 }
 
@@ -534,9 +540,9 @@ fn invalid_policies_reject_before_any_descriptor() {
     let pin = embedded_authrdf_pin();
     for (name, policy) in &cases {
         let errors = [
-            vcq5::policy_digest(policy).unwrap_err(),
-            vcq5::parameter_digest(policy).unwrap_err(),
-            vcq5::descriptor(&pin, policy).unwrap_err(),
+            vcq6::policy_digest(policy).unwrap_err(),
+            vcq6::parameter_digest(policy).unwrap_err(),
+            vcq6::descriptor(&pin, policy).unwrap_err(),
         ];
         for error in errors {
             assert_eq!(
@@ -547,7 +553,7 @@ fn invalid_policies_reject_before_any_descriptor() {
         }
     }
     let error =
-        Risc0AuthenticatedRdfV5::new(&pin, v5_guest(), Policy::new(Vec::new())).unwrap_err();
+        Risc0AuthenticatedRdfV6::new(&pin, v6_guest(), Policy::new(Vec::new())).unwrap_err();
     assert_eq!(error.code(), backend(POLICY_INVALID));
 }
 
@@ -558,11 +564,11 @@ fn nonce_statement_and_expected_request_follow_the_documented_composition() {
     let request_digest: [u8; 32] = Sha256::digest(encode_stored_request(&request)).into();
     let descriptor_digest: [u8; 32] = Sha256::digest(encode_method_descriptor(descriptor)).into();
     let mut hash = Sha256::new();
-    hash.update(b"sparq:vcq:risc0-authenticated-rdf:v5-nonce:local-struct-v1\0");
+    hash.update(b"sparq:vcq:risc0-authenticated-rdf:v6-nonce:local-struct-v1\0");
     hash.update(request_digest);
     hash.update(descriptor_digest);
     let nonce: [u8; 32] = hash.finalize().into();
-    assert_eq!(vcq5::derive_nonce(&request, descriptor), nonce);
+    assert_eq!(vcq6::derive_nonce(&request, descriptor), nonce);
     assert_ne!(&nonce, request.challenge().as_bytes(), "never the original challenge");
     assert_ne!(
         vcq::derive_nonce(&request, descriptor),
@@ -571,17 +577,19 @@ fn nonce_statement_and_expected_request_follow_the_documented_composition() {
     );
 
     let mut hash = Sha256::new();
-    hash.update(b"sparq:vcq:risc0-authenticated-rdf:statement:v5\0");
+    hash.update(b"sparq:vcq:risc0-authenticated-rdf:statement:v6\0");
     hash.update(request_digest);
     hash.update(descriptor_digest);
     hash.update(Sha256::digest(b"journal"));
     let statement: [u8; 32] = hash.finalize().into();
-    assert_eq!(vcq5::statement_digest(&request, descriptor, b"journal"), statement);
+    assert_eq!(
+        vcq6::statement_digest(&request, descriptor, b"journal"),
+        statement
+    );
 
     let expected =
-        vcq5::expected_v5_request(&request, descriptor, adapter().policy(), Phase::Verify)
-            .unwrap();
-    assert_eq!(expected.version, 5);
+        vcq6::expected_v6_request(&request, descriptor, adapter().policy(), Phase::Verify).unwrap();
+    assert_eq!(expected.version, 6);
     assert_eq!(expected.query, fixture::SELECT_BAG);
     assert_eq!(expected.authority, DatasetAuthority::HolderDeclared);
     assert_eq!(expected.policy, fixture::policy());
@@ -591,24 +599,25 @@ fn nonce_statement_and_expected_request_follow_the_documented_composition() {
     let anchor = fixture::anchor(fixture::SALT);
     let agreed = Spec::bag().agreed(anchor).stored();
     let expected =
-        vcq5::expected_v5_request(&agreed, descriptor, adapter().policy(), Phase::Verify)
-            .unwrap();
+        vcq6::expected_v6_request(&agreed, descriptor, adapter().policy(), Phase::Verify).unwrap();
     assert_eq!(
         expected.authority,
         DatasetAuthority::VerifierAgreed { commitment: anchor }
     );
     // The verifier's own policy is required; a substituted one is refused.
-    let error =
-        vcq5::expected_v5_request(&agreed, descriptor, &two_entry_policy(), Phase::Verify)
-            .unwrap_err();
-    assert_eq!(error.code(), backend("vcq-authrdf-policy-descriptor-mismatch"));
+    let error = vcq6::expected_v6_request(&agreed, descriptor, &two_entry_policy(), Phase::Verify)
+        .unwrap_err();
+    assert_eq!(
+        error.code(),
+        backend("vcq-authrdf-policy-descriptor-mismatch")
+    );
 }
 
 #[test]
 fn representative_stored_request_fields_change_the_nonce() {
     // A subset; full field coverage lives in the shared encoding tests.
     let base = Spec::bag();
-    let other = vcq5::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap();
+    let other = vcq6::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap();
     let mut cases: Vec<(&'static str, Spec)> = vec![("base", base.clone())];
     let mut push = |name: &'static str, change: &dyn Fn(&mut Spec)| {
         let mut spec = base.clone();
@@ -637,14 +646,14 @@ fn representative_stored_request_fields_change_the_nonce() {
     let descriptor = adapter().descriptor();
     let nonces: BTreeSet<[u8; 32]> = cases
         .iter()
-        .map(|(_, spec)| vcq5::derive_nonce(&spec.stored(), descriptor))
+        .map(|(_, spec)| vcq6::derive_nonce(&spec.stored(), descriptor))
         .collect();
     let names: Vec<&str> = cases.iter().map(|(name, _)| *name).collect();
     assert_eq!(nonces.len(), cases.len(), "distinct nonces for {names:?}");
     let stored = base.stored();
     assert_ne!(
-        vcq5::derive_nonce(&stored, descriptor),
-        vcq5::derive_nonce(&stored, &other),
+        vcq6::derive_nonce(&stored, descriptor),
+        vcq6::derive_nonce(&stored, &other),
         "selected descriptor, and through it the policy"
     );
 }
@@ -702,7 +711,7 @@ fn stronger_weaker_and_foreign_requests_fail_admission() {
 
     // A foreign descriptor, even when listed, is not this backend.
     let exact = vcq::descriptor(&embedded_pin()).unwrap();
-    let replaced = vcq5::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap();
+    let replaced = vcq6::descriptor(&embedded_authrdf_pin(), &two_entry_policy()).unwrap();
     for foreign in [exact, replaced] {
         let mut spec = Spec::bag();
         spec.methods = vec![foreign.clone()];
@@ -732,8 +741,8 @@ fn typed_query_shape_rejections_precede_any_proof_or_challenge_use() {
     let cases: Vec<(Spec, FailureClass, ErrorCode)> = vec![
         (
             Spec::bag().with(ResultContract::GraphRdfc10, QueryForm::Construct, describe),
-            FailureClass::Invalid,
-            backend("vcq-query-form-mismatch"),
+            FailureClass::Unsupported,
+            backend("vcq-query-not-admitted"),
         ),
         (
             Spec::bag().with(ResultContract::SelectBag, QueryForm::Select, fixture::ASK_ISSUER),
@@ -754,8 +763,16 @@ fn typed_query_shape_rejections_precede_any_proof_or_challenge_use() {
             FailureClass::Unsupported,
             backend("vcq-select-sequence-unsupported"),
         ),
-        (described, FailureClass::Unsupported, backend("vcq-describe-unsupported")),
-        (based, FailureClass::Unsupported, backend("vcq-base-iri-unsupported")),
+        (
+            described,
+            FailureClass::Unsupported,
+            backend("vcq-query-not-admitted"),
+        ),
+        (
+            based,
+            FailureClass::Unsupported,
+            backend("vcq-base-iri-unsupported"),
+        ),
         (
             Spec::bag().with(
                 ResultContract::SelectBag,
@@ -921,7 +938,7 @@ fn verify_gates_run_before_receipt_decoding_and_consumption() {
         .unwrap_err();
     assert_eq!(unconfigured.code(), backend("vcq-verifier-context-missing"));
     let configured =
-        Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), v5_guest(), fixture::policy())
+        Risc0AuthenticatedRdfV6::new(&embedded_authrdf_pin(), v6_guest(), fixture::policy())
             .unwrap()
             .with_verifier(id(AUDIENCE), || NOW);
     let error = configured
@@ -935,7 +952,7 @@ fn verify_gates_run_before_receipt_decoding_and_consumption() {
 fn fake_and_foreign_receipts_are_rejected_without_consumption() {
     let anchor = fixture::anchor(fixture::SALT);
     let request = Spec::bag().agreed(anchor).stored();
-    let expected = vcq5::expected_v5_request(
+    let expected = vcq6::expected_v6_request(
         &request,
         adapter().descriptor(),
         adapter().policy(),
@@ -947,14 +964,14 @@ fn fake_and_foreign_receipts_are_rejected_without_consumption() {
         dataset: credentials(fixture::SALT),
     };
     // Native differential journal for the published vector; not a proof.
-    let journal = auth::evaluate(&witness).expect("native V5 evaluation");
+    let journal = auth::evaluate(&witness).expect("native V6 evaluation");
     auth::bind_journal(&journal, &witness.request).unwrap();
     assert_eq!(journal.result, Expect::Bag.result(), "hand-defined duplicate bag");
     assert_eq!(journal.provenance, auth::Provenance::VerifierAgreedAuthenticated);
     assert_eq!(journal.dataset_commitment, anchor);
     let bytes = journal_bytes(&journal);
     let own = vcq::descriptor_digest(adapter().descriptor());
-    // Fake receipts claiming the V5 image and the exact V1-V3 image.
+    // Fake receipts claiming the V6 image and the exact V1-V3 image.
     for image in [embedded_authrdf_pin().image_id, method_id()] {
         let fake = serde_json::to_vec(&fixture::fake_receipt(image, bytes.clone())).unwrap();
         let presentation = VcqPresentation::new(own, fake);
@@ -993,7 +1010,7 @@ fn fake_and_foreign_receipts_are_rejected_without_consumption() {
 fn mismatched_guest_and_pin_are_rejected() {
     let exact = AcceptedGuest::from_artifact(embedded_artifact().to_vec(), &embedded_pin())
         .expect("embedded exact guest matches its own pin");
-    let error = Risc0AuthenticatedRdfV5::new(&embedded_authrdf_pin(), exact, fixture::policy())
+    let error = Risc0AuthenticatedRdfV6::new(&embedded_authrdf_pin(), exact, fixture::policy())
         .unwrap_err();
     assert_eq!(
         (error.class(), error.phase(), error.code()),
@@ -1008,7 +1025,9 @@ fn mismatched_guest_and_pin_are_rejected() {
         image_id: [0; 8],
     };
     assert_eq!(
-        vcq5::descriptor(&zero, &fixture::policy()).unwrap_err().code(),
+        vcq6::descriptor(&zero, &fixture::policy())
+            .unwrap_err()
+            .code(),
         ErrorCode::ZeroDigest
     );
     // Guest bytes never become accepted under another artifact's pin.
@@ -1046,7 +1065,7 @@ fn native_oracle_matches_every_hand_defined_expectation() {
             adapter()
                 .prepare(&request, &admission, credentials(fixture::SALT))
                 .expect("prepared");
-            let expected = vcq5::expected_v5_request(
+            let expected = vcq6::expected_v6_request(
                 &request,
                 adapter().descriptor(),
                 adapter().policy(),
@@ -1057,7 +1076,7 @@ fn native_oracle_matches_every_hand_defined_expectation() {
                 request: expected,
                 dataset: credentials(fixture::SALT),
             })
-            .expect("native V5 evaluation");
+            .expect("native V6 evaluation");
             assert_eq!(journal.result, expect.result(), "{query}");
         }
     }

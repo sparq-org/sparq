@@ -2,6 +2,7 @@
 use super::*;
 use crate::evaluate::{DatasetProfile, admit_query, ordered, query_budget};
 use crate::EvaluationError;
+use sparq_core::Graph;
 use sparq_engine::{
     PreparedQuery, QueryFailure, construct_prepared_with_budget_detailed,
     describe_prepared_with_budget_detailed, query_prepared_with_budget_detailed,
@@ -82,13 +83,54 @@ fn evaluate_inner<E: From<Rejected>>(
     {
         admit_query(prepared.query(), DatasetProfile::GraphResults)?;
     }
-    let max_rows = request.policy.dataset.max_rows;
+    Ok(Journal {
+        version: VERSION,
+        result: evaluate_graph(&graph, &prepared, &request.policy, failure)?,
+        request_digest: request_digest(request)?,
+        dataset_commitment: commitment,
+        provenance,
+    })
+}
+
+/// Evaluate the method-derived authenticated dataset with V3's result encoding and budget.
+#[cfg(feature = "authenticated-rdf")]
+pub(crate) fn evaluate_authenticated(
+    graph: &Graph,
+    request: &crate::authenticated_rdf::Request,
+) -> Result<CanonicalResult, Rejected> {
+    let prepared =
+        PreparedQuery::parse(&request.query).map_err(|_| Rejected("SPARQL parse rejected"))?;
+    let blank_claims = graph
+        .dict()
+        .iter()
+        .any(|(_, term)| matches!(term, sparq_core::dict::TermParts::Blank(_)));
+    admit_query(
+        prepared.query(),
+        DatasetProfile::AuthenticatedRdf { blank_claims },
+    )?;
+    evaluate_graph(
+        graph,
+        &prepared,
+        &request.policy.evaluation,
+        |_, message| Rejected(message),
+    )
+}
+
+fn evaluate_graph<E: From<Rejected>>(
+    graph: &Graph,
+    prepared: &PreparedQuery,
+    policy: &Policy,
+    failure: impl Fn(QueryFailure, &'static str) -> E,
+) -> Result<CanonicalResult, E> {
+    let max_rows = policy.dataset.max_rows;
     let budget = query_budget(max_rows);
-    let canonical = &request.policy.canonicalization;
+    let canonical = &policy.canonicalization;
     let result = match prepared.query() {
         spargebra::Query::Select { pattern, .. } => {
-            let table = query_prepared_with_budget_detailed(&graph, &prepared, &budget)
-                .map_err(|error| failure(error, "V3 query evaluation or resource budget rejected"))?;
+            let table =
+                query_prepared_with_budget_detailed(graph, prepared, &budget).map_err(|error| {
+                    failure(error, "V3 query evaluation or resource budget rejected")
+                })?;
             if table.rows.len() > max_rows as usize {
                 return Err(Rejected("V3 result row capacity").into());
             }
@@ -103,21 +145,23 @@ fn evaluate_inner<E: From<Rejected>>(
             )?
         }
         spargebra::Query::Ask { .. } => {
-            let table = query_prepared_with_budget_detailed(&graph, &prepared, &budget)
-                .map_err(|error| failure(error, "V3 query evaluation or resource budget rejected"))?;
+            let table =
+                query_prepared_with_budget_detailed(graph, prepared, &budget).map_err(|error| {
+                    failure(error, "V3 query evaluation or resource budget rejected")
+                })?;
             CanonicalResult::Ask(!table.rows.is_empty())
         }
         spargebra::Query::Construct { .. } => {
-            let triples = construct_prepared_with_budget_detailed(&graph, &prepared, &budget)
+            let triples = construct_prepared_with_budget_detailed(graph, prepared, &budget)
                 .map_err(|error| failure(error, "V3 graph evaluation or resource budget rejected"))?;
             result::graph(triples, canonical)?
         }
         spargebra::Query::Describe { .. } => {
             // The enum has one explicitly bound closure policy; the engine
             // traverses outgoing blank objects in the selected active default graph.
-            let triples = match &request.policy.describe {
+            let triples = match &policy.describe {
                 DescribePolicy::OutgoingBlankNodeClosure => {
-                    describe_prepared_with_budget_detailed(&graph, &prepared, &budget)
+                    describe_prepared_with_budget_detailed(graph, prepared, &budget)
                 }
             }
             .map_err(|error| failure(error, "V3 graph evaluation or resource budget rejected"))?;
@@ -125,11 +169,5 @@ fn evaluate_inner<E: From<Rejected>>(
         }
     };
     result::check_output(&result, canonical)?;
-    Ok(Journal {
-        version: VERSION,
-        request_digest: request_digest(request)?,
-        dataset_commitment: commitment,
-        provenance,
-        result,
-    })
+    Ok(result)
 }

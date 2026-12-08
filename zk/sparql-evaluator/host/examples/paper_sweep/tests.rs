@@ -7,18 +7,7 @@ fn native_records_include_complete_credential_sizes_without_receipt_work() {
         &embedded_authrdf_pin(),
     )
     .unwrap();
-    let args = Args {
-        set: "main".into(),
-        execute: false,
-        phases: false,
-        prove: 0,
-        only: None,
-        suite: None,
-        mode: None,
-        n: None,
-        size: None,
-        blank_free: false,
-    };
+    let args = Args::default();
     for suite in [
         Cryptosuite::EddsaRdfc2022,
         Cryptosuite::EddsaSha256Merkle2026,
@@ -36,7 +25,7 @@ fn native_records_include_complete_credential_sizes_without_receipt_work() {
                     size: 16,
                 },
                 &guest,
-                issue,
+                issue_with_message,
             );
             assert_eq!(record["schema"], "sparq.zk-paper-sweep.v3");
             assert_eq!(record["admitted"], true);
@@ -88,18 +77,7 @@ fn run_fails_loudly_on_issuer_drift_before_native_admission() {
         &embedded_authrdf_pin(),
     )
     .unwrap();
-    let args = Args {
-        set: "main".into(),
-        execute: false,
-        phases: false,
-        prove: 0,
-        only: None,
-        suite: None,
-        mode: None,
-        n: None,
-        size: None,
-        blank_free: false,
-    };
+    let args = Args::default();
     run(
         &args,
         "main",
@@ -113,9 +91,10 @@ fn run_fails_loudly_on_issuer_drift_before_native_admission() {
         },
         &guest,
         |document, config, suite, salt| {
-            let (mut credential, timings) = issue(document, config, suite, salt);
+            let (mut credential, timings, message) =
+                issue_with_message(document, config, suite, salt);
             credential.signature[0] ^= 1;
-            (credential, timings)
+            (credential, timings, message)
         },
     );
 }
