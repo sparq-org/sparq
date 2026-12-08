@@ -21,6 +21,18 @@ pub fn compare(a:(Lane<Numeric>,bool),b:(Lane<Numeric>,bool),op:u8)->Boolean{
 }
 pub fn evaluate<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,parameters:[TermCell;P],steps:[Step;E],op:u8,left:u32,right:u32)->[Boolean;R]{
     crate::table::check_table(input);
+    evaluate_rows(input,parameters,steps,op,left,right)
+}
+
+pub fn evaluate_overlaid<let R:u32,let V:u32,let C:u32,let VC:u32,let W:u32,let P:u32,let E:u32>(
+    input:Table<R,V>,context:Table<C,VC>,columns:[u32;W],context_cols:[u32;W],
+    parameters:[TermCell;P],steps:[Step;E],op:u8,left:u32,right:u32,
+)->[Boolean;R] {
+    let rows=crate::ops_closed_common::overlay(input,context,columns,context_cols);
+    evaluate_rows(rows,parameters,steps,op,left,right)
+}
+
+fn evaluate_rows<let R:u32,let V:u32,let P:u32,let E:u32>(input:Table<R,V>,parameters:[TermCell;P],steps:[Step;E],op:u8,left:u32,right:u32)->[Boolean;R]{
     assert((left<E)&(right<E),"integer roots");
     for s in 0..E {let step=steps[s];
         if step.op==0 {assert(step.parameter<=V,"integer column");}

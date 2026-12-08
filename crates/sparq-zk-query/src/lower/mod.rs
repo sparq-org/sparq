@@ -22,6 +22,7 @@ mod closed_group;
 mod closed_graph;
 mod closed_join;
 mod closed_arith;
+mod paths;
 
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
@@ -29,13 +30,16 @@ use spargebra::{algebra::GraphPattern, SparqlParser};
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
-    let parsed = SparqlParser::new().parse_query(query).map_err(|e| {
-        if SparqlParser::new().parse_update(query).is_ok() {
-            Error::Excluded("SPARQL Update".into())
-        } else {
-            Error::Parse(e.to_string())
-        }
-    })?;
+    let parsed = SparqlParser::new()
+        .with_preserved_path_sequences()
+        .parse_query(query)
+        .map_err(|e| {
+            if SparqlParser::new().parse_update(query).is_ok() {
+                Error::Excluded("SPARQL Update".into())
+            } else {
+                Error::Parse(e.to_string())
+            }
+        })?;
     if let Some(dataset) = parsed.dataset() {
         return Err(Error::Excluded(if dataset.default.is_empty() {
             "FROM NAMED".into()
@@ -116,6 +120,11 @@ impl Builder {
         use GraphPattern as G;
         match pattern {
             _ if closed::handles(pattern, outer) => self.closed_pattern(pattern, None),
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, None),
             G::Bgp { patterns } => {
                 let mut input = None;
                 for pattern in patterns {
@@ -214,7 +223,6 @@ impl Builder {
             G::Service { .. } => Err(Error::Excluded("SERVICE".into())),
             other => Err(Error::Unsupported(
                 match other {
-                    G::Path { .. } => "property path",
                     G::LeftJoin { .. } => "OPTIONAL",
                     G::Union { .. } => "UNION",
                     G::Graph { .. } => "GRAPH",

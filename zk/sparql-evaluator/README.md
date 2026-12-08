@@ -390,7 +390,9 @@ zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest, plus `embedded_authrdf_artifact()`,
+independently accepted V5 guest. The host refuses `GRAPH` in authenticated RDF
+requests, including within subqueries and EXISTS. The API also exposes
+`embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source
 `42d13fed` its bytes and image ID were the same with the feature off and on;

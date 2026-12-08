@@ -36,6 +36,26 @@ test('stored request derives its plan and refuses uncatalogued plans and unsuppo
   // Envelope policy selects a different program; an uncatalogued combination refuses.
   assert.throws(() => request({ query: r.query, policy: { ...r.policy, holderBinding: {} }, nonce: r.nonce }), /missing catalogue plan/);
 });
+test('signature mode is bound to the stored request and shares the catalogue plan', () => {
+  const { query, policy, nonce } = fixture.request;
+  const withMode = signatureMode => request({ query, policy: { ...policy, signatureMode }, nonce });
+  assert.deepEqual(withMode('hidden'), fixture.request);
+  const revealed = withMode('revealed');
+  assert.equal(revealed.policy.signatureMode, 'revealed');
+  assert.equal(revealed.planHash, fixture.request.planHash);
+  assert.equal(revealed.verificationKey, fixture.request.verificationKey);
+  assert.notEqual(revealed.digest, fixture.request.digest);
+  assert.match(revealed.requestRdf, /signatureMode/);
+  assert.throws(() => withMode('other'), /unknown variant/);
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  const presentation = { ...fixture.presentation, requestDigest: revealed.digest, signatureMode: 0 };
+  const malformed = { message: '', publicKey: '', signatureHex: '' };
+  const statement = (signatureMode, revealedSignatures) => host.hostCall('statement', JSON.stringify({
+    request: revealed, presentation: { ...presentation, signatureMode, revealedSignatures },
+  }));
+  assert.throws(() => statement(0, [malformed, malformed]), /revealed credential count/);
+  assert.throws(() => statement(1, [malformed]), /signature mode mismatch: expected revealed \(0\), received hidden \(1\)/);
+});
 test('holder refuses a key mismatch before decoding credentials', async () => {
   const r = clone(fixture.request); r.verificationKey = '00';
   await assert.rejects(prove({ request: r, credentials: null }), /request reconstruction|key mismatch/);

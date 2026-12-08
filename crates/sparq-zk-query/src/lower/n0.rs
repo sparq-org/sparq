@@ -210,7 +210,7 @@ fn check_expression(e: &Expression) -> Result<(), Error> {
             }
         }
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => check_expression(a)?,
-        E::Exists(g) => check_exclusions(g)?,
+        E::Exists(g) => check_pattern(g, true)?,
         E::Literal(literal) => check_term(&literal.clone().into())?,
         E::NamedNode(_) | E::Variable(_) | E::Bound(_) => {}
     }
@@ -236,6 +236,10 @@ fn check_pattern_term(term: &TermPattern) -> Result<(), Error> {
 }
 
 pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
+    check_pattern(g, false)
+}
+
+fn check_pattern(g: &GraphPattern, in_exists: bool) -> Result<(), Error> {
     use GraphPattern as G;
     match g {
         G::Service { .. } => return Err(Error::Excluded("SERVICE".into())),
@@ -243,32 +247,32 @@ pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
         | G::Union { left, right }
         | G::Minus { left, right }
         | G::Lateral { left, right } => {
-            check_exclusions(left)?;
-            check_exclusions(right)?;
+            check_pattern(left, in_exists)?;
+            check_pattern(right, in_exists)?;
         }
         G::LeftJoin {
             left,
             right,
             expression,
         } => {
-            check_exclusions(left)?;
-            check_exclusions(right)?;
+            check_pattern(left, in_exists)?;
+            check_pattern(right, in_exists)?;
             if let Some(e) = expression {
                 check_expression(e)?;
             }
         }
         G::Filter { inner, expr } => {
-            check_exclusions(inner)?;
+            check_pattern(inner, in_exists)?;
             check_expression(expr)?;
         }
         G::Extend {
             inner, expression, ..
         } => {
-            check_exclusions(inner)?;
+            check_pattern(inner, in_exists)?;
             check_expression(expression)?;
         }
         G::OrderBy { inner, expression } => {
-            check_exclusions(inner)?;
+            check_pattern(inner, in_exists)?;
             for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
                 check_expression(e)?;
             }
@@ -276,7 +280,7 @@ pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
         G::Group {
             inner, aggregates, ..
         } => {
-            check_exclusions(inner)?;
+            check_pattern(inner, in_exists)?;
             for (_, agg) in aggregates {
                 if let AggregateExpression::FunctionCall { expr, .. } = agg {
                     check_expression(expr)?;
@@ -287,7 +291,7 @@ pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
         | G::Project { inner, .. }
         | G::Distinct { inner }
         | G::Reduced { inner }
-        | G::Slice { inner, .. } => check_exclusions(inner)?,
+        | G::Slice { inner, .. } => check_pattern(inner, in_exists)?,
         G::Bgp { patterns } => {
             for pattern in patterns {
                 check_pattern_term(&pattern.subject)?;
@@ -295,10 +299,15 @@ pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
             }
         }
         G::Path {
-            subject, object, ..
+            subject,
+            path,
+            object,
         } => {
             check_pattern_term(subject)?;
             check_pattern_term(object)?;
+            if in_exists && !super::paths::is_fixed_bgp(path) {
+                return Err(Error::Unsupported("residual property path in EXISTS".into()));
+            }
         }
         G::Values { bindings, .. } => {
             for term in bindings.iter().flatten().flatten() {

@@ -1,10 +1,11 @@
 //! Whole-input value-read sites for closed operators, shared by codegen and witness.
 use crate::{
     closed_arith::Integer,
-    plan::{Expr, NodeId, Operator, Plan, Slot, Var},
+    codegen::{READ_ALL, READ_STRING},
+    plan::{NodeId, Operator, Plan, Slot, Var},
     plan_closed::{ClosedOperator as C, Predicate},
 };
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub(crate) struct ReadSite {
     pub input: NodeId,
@@ -18,58 +19,38 @@ impl ReadSite {
         format!("closed_reads_{node}_{}", self.input)
     }
     pub fn profiled(&self) -> bool {
-        self.profiles.iter().any(|&p| p != crate::codegen::READ_ALL)
+        self.profiles.iter().any(|&p| p != READ_ALL)
     }
 }
-fn arithmetic(e: &Integer, vars: &mut BTreeSet<Var>) {
+fn arithmetic(e: &Integer, profiles: &mut BTreeMap<Var, u32>) {
     match e {
         Integer::Term(Slot::Variable(v)) => {
-            vars.insert(*v);
+            profiles.insert(*v, READ_ALL);
         }
         Integer::Term(_) => (),
         Integer::Add(a, b) | Integer::Subtract(a, b) | Integer::Multiply(a, b) => {
-            arithmetic(a, vars);
-            arithmetic(b, vars);
+            arithmetic(a, profiles);
+            arithmetic(b, profiles);
         }
     }
 }
-fn expression(e: &Expr, plan: &Plan, vars: &mut BTreeSet<Var>) {
-    // Reuse the compiler's consumer analysis, including effective boolean reads.
-    let schema: Vec<_> = (0..plan.variable_names().len() as Var).collect();
-    vars.extend(
-        crate::codegen::read_columns(e, &schema)
-            .into_iter()
-            .map(|i| schema[i]),
-    );
-}
-fn predicate(p: &Predicate, plan: &Plan, vars: &mut BTreeSet<Var>) {
-    match p {
-        Predicate::Expression(e) => expression(e, plan, vars),
-        Predicate::Arithmetic(e) => {
-            arithmetic(&e.left, vars);
-            arithmetic(&e.right, vars);
-        }
-        Predicate::Not(a) => predicate(a, plan, vars),
-        Predicate::And(a, b) | Predicate::Or(a, b) => {
-            predicate(a, plan, vars);
-            predicate(b, plan, vars);
-        }
-        // EXISTS reads table cardinality. Its child value consumers get their own sites.
-        Predicate::Exists(_) | Predicate::SemiJoin(_) => (),
-        // FILTER membership is a term-identity test, not a value read: no site.
-        Predicate::Membership { .. } => (),
-    }
-}
-fn profiles(p: &Predicate, plan: &Plan, out: &mut std::collections::BTreeMap<Var, u32>) {
+fn profiles(p: &Predicate, plan: &Plan, out: &mut BTreeMap<Var, u32>) {
     match p {
         Predicate::Expression(e) => crate::codegen::read_profiles(e, plan.parameters(), out),
+        Predicate::Arithmetic(e) => {
+            // Arithmetic consumes the numeric key regardless of sibling comparisons.
+            arithmetic(&e.left, out);
+            arithmetic(&e.right, out);
+        }
         Predicate::Not(a) => profiles(a, plan, out),
         Predicate::And(a, b) | Predicate::Or(a, b) => {
             profiles(a, plan, out);
             profiles(b, plan, out);
         }
-        // Arithmetic operands and every other consumer keep the full profile.
-        _ => (),
+        // EXISTS reads table cardinality. Its child value consumers get their own sites.
+        Predicate::Exists(_) | Predicate::SemiJoin(_) => (),
+        // FILTER membership is a term-identity test, not a value read: no site.
+        Predicate::Membership { .. } => (),
     }
 }
 fn identity_strings(p: &Predicate) -> bool {
@@ -85,10 +66,9 @@ fn identity_strings(p: &Predicate) -> bool {
     }
 }
 pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
-    let mut vars = BTreeSet::new();
     let mut inputs = vec![];
     let mut identities = false;
-    let mut typed = std::collections::BTreeMap::new();
+    let mut typed = BTreeMap::new();
     match &plan.nodes()[node].operator {
         Operator::Closed(
             C::Filter {
@@ -103,7 +83,6 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
                 ..
             },
         ) => {
-            predicate(p, plan, &mut vars);
             profiles(p, plan, &mut typed);
             identities = identity_strings(p);
             inputs.push(*input);
@@ -115,7 +94,6 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
             condition: Some(e),
             context,
         }) => {
-            expression(e, plan, &mut vars);
             crate::codegen::read_profiles(e, plan.parameters(), &mut typed);
             identities = crate::codegen::identity_string_reads(e);
             inputs.extend([*left, *right]);
@@ -125,11 +103,11 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
             input, aggregates, ..
         }) => {
             use crate::interp_closed_group::AggregateKind as A;
-            vars.extend(
+            typed.extend(
                 aggregates
                     .iter()
                     .filter(|a| matches!(a.kind, A::Sum | A::Avg | A::Min | A::Max))
-                    .filter_map(|a| a.operand),
+                    .filter_map(|a| a.operand.map(|v| (v, READ_ALL))),
             );
             inputs.push(*input);
         }
@@ -137,29 +115,21 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
     }
     inputs.sort_unstable();
     inputs.dedup();
+    // Identity-mode strings never reach a value check.
+    let strip = if identities { READ_STRING } else { 0 };
     inputs
         .into_iter()
         .filter_map(|input| {
-            let columns = plan.nodes()[input as usize]
+            let (columns, profiles): (Vec<_>, Vec<_>) = plan.nodes()[input as usize]
                 .output
                 .variables
                 .iter()
                 .enumerate()
-                .filter_map(|(i, v)| vars.contains(v).then_some(i))
-                .collect::<Vec<_>>();
-            let profiles = columns
-                .iter()
-                .map(|&i| {
-                    let v = plan.nodes()[input as usize].output.variables[i];
-                    let profile = typed.get(&v).copied().unwrap_or(crate::codegen::READ_ALL);
-                    // Identity-mode strings never reach a value check.
-                    if identities {
-                        profile & !crate::codegen::READ_STRING
-                    } else {
-                        profile
-                    }
+                .filter_map(|(i, v)| {
+                    let profile = *typed.get(v)?;
+                    Some((i, profile & !strip))
                 })
-                .collect();
+                .unzip();
             (!columns.is_empty()).then_some(ReadSite {
                 input,
                 columns,
@@ -168,4 +138,75 @@ pub(crate) fn sites(plan: &Plan, node: usize) -> Vec<ReadSite> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{capacity::Bounds, lower::lower};
+
+    #[test]
+    fn mixed_arithmetic_requires_full_reads_on_each_input() {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 1,
+            rows_per_table: 1,
+        };
+        for (query, contextual, expected_hash) in [
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 4 || ?n = true) }",
+                false,
+                "a4ada07aeaeb7844fe3a7c161f180506bfae4dd628e7e6807f2a90c014f9c054",
+            ),
+            (
+                "ASK { <urn:s> <urn:p> ?n FILTER EXISTS {
+                    VALUES (?n ?flag) { (UNDEF true) }
+                    FILTER (?flag = true && (?n = true || !(?n + 1 < 4)))
+                } }",
+                true,
+                "272ab5d52afa6c9c424044cfbfa5b7089201a45c3a5bfe865a7377347cee63b8",
+            ),
+        ] {
+            let plan = lower(query, bounds).unwrap();
+            let (node, input, context) = plan
+                .nodes()
+                .iter()
+                .enumerate()
+                .find_map(|(i, node)| match &node.operator {
+                    Operator::Closed(C::Filter {
+                        input,
+                        predicate: Predicate::Or(..) | Predicate::And(..),
+                        context,
+                    }) => Some((i, *input, *context)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(context.is_some(), contextual);
+            let sites = sites(&plan, node);
+            assert_eq!(sites.len(), 1 + usize::from(contextual));
+            for table in [Some(input), context].into_iter().flatten() {
+                let site = sites.iter().find(|site| site.input == table).unwrap();
+                let profiles: BTreeMap<_, _> = site
+                    .columns
+                    .iter()
+                    .zip(&site.profiles)
+                    .map(|(&column, &profile)| {
+                        let var = plan.nodes()[table as usize].output.variables[column];
+                        (plan.variable_names()[var as usize].as_str(), profile)
+                    })
+                    .collect();
+                assert_eq!(profiles["n"], READ_ALL);
+                if contextual && table == input {
+                    const READ_BOOLEAN: u32 = 1 << 5;
+                    assert_eq!(profiles["flag"], READ_BOOLEAN);
+                }
+                assert!(!site.identity_strings);
+            }
+            assert_eq!(
+                blake3::Hash::from(plan.hash()).to_hex().as_str(),
+                expected_hash,
+                "{query}",
+            );
+        }
+    }
 }
