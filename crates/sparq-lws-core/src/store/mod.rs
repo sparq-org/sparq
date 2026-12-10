@@ -63,6 +63,7 @@ pub struct Lifecycle {
 
 impl Lifecycle {
     /// Take the lease, unless it is held: the guard gives it back when dropped.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> Option<LifecycleGuard> {
         use std::sync::atomic::Ordering;
         self.held

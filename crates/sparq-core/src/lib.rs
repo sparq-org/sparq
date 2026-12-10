@@ -4,6 +4,8 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod accept;
+#[path = "accept/specificity.rs"]
+mod accept_specificity;
 pub mod baseenc;
 #[cfg(feature = "mmap")]
 mod backing;

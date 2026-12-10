@@ -78,6 +78,16 @@ console.log(response.status);
 - No Tokio reactor, native listener, filesystem, TLS, OIDC verifier, PoP,
   notifications, or network backend is linked into the wasm artifact.
 
+## Contributor checks
+
+The `js` workflow runs strict Clippy on both adapter tiers. Run the same checks
+from the workspace with the `wasm32-unknown-unknown` target installed.
+
+```sh
+cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets --features sparql-endpoint -- -D warnings
+```
+
 ## 📚 Learn more
 
 - Usage and host-authentication contract:
