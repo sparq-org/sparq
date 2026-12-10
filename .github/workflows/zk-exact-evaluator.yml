@@ -251,6 +251,7 @@ jobs:
         run: |
           cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
           cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
+          python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
 
       - name: Guest execution reproducibility and randomness boundary
         timeout-minutes: 60
