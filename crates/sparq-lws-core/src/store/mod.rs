@@ -512,7 +512,8 @@ pub trait Store: Send + Sync {
     }
 
     /// Begin the index's writer epoch under the held lifecycle lease, before recovery.
-    /// Wrappers forward this to their backend. In-process stores need no durable epoch.
+    /// Wrappers that support LWS startup forward this to their backend. In-process stores need no
+    /// durable epoch.
     async fn begin_epoch(&self, lease: &LifecycleGuard) -> ServerResult<u64> {
         let _ = lease;
         Ok(0)

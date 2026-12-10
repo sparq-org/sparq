@@ -483,6 +483,7 @@ impl HttpSparqClient {
     async fn put_meta_unchecked(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
         let nonce = next_nonce()?;
         let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
+        let epoch = self.epoch.load(Ordering::Acquire);
         let u = sparql::update_put_meta_snapshot_fenced(
             iri,
             &meta.content_type,
@@ -490,10 +491,11 @@ impl HttpSparqClient {
             &meta.etag,
             modified.as_deref(),
             &nonce,
-            self.epoch.load(Ordering::Acquire),
+            epoch,
             meta.append_seq,
         )?;
-        self.write_and_confirm(&u, iri, &nonce, &[iri]).await?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &[iri])
+            .await?;
         self.clear_completion(iri, &nonce).await;
         Ok(())
     }
@@ -504,6 +506,7 @@ impl HttpSparqClient {
         u: &str,
         iri: &str,
         nonce: &str,
+        epoch: u64,
         touches: &[&str],
     ) -> Result<(), SparqError> {
         let fenced = self.update_fenced(u, nonce, touches).await?;
@@ -511,14 +514,16 @@ impl HttpSparqClient {
             .query_raw(&sparql::ask_delete_marker(iri, nonce)?, ACCEPT_RESULTS_JSON)
             .await
             .map_err(SparqHttpError::into_sparq)?;
-        if !parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
-            return Err(SparqError::Backend(if fenced {
-                "fatal: the write did not commit".into()
-            } else {
-                "fatal: writer epoch superseded".into()
-            }));
+        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+            return Ok(());
         }
-        Ok(())
+        if fenced {
+            self.require_epoch(epoch).await?;
+            return Err(SparqError::Backend(
+                "fatal: the write did not commit".into(),
+            ));
+        }
+        Err(SparqError::Backend("fatal: writer epoch superseded".into()))
     }
 
     async fn clear_completion(&self, iri: &str, nonce: &str) {
@@ -751,9 +756,10 @@ impl SparqClient for HttpSparqClient {
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let nonce = next_nonce()?;
-        let u =
-            sparql::update_delete_resource_fenced(iri, &nonce, self.epoch.load(Ordering::Acquire))?;
-        self.write_and_confirm(&u, iri, &nonce, &[iri]).await?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_delete_resource_fenced(iri, &nonce, epoch)?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &[iri])
+            .await?;
         self.clear_completion(iri, &nonce).await;
         Ok(())
     }
@@ -765,15 +771,13 @@ impl SparqClient for HttpSparqClient {
     ) -> Result<Option<String>, SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri), parent])?;
         let nonce = next_nonce()?;
-        let u = sparql::update_delete_resource_with_parent_fenced(
-            iri,
-            parent,
-            &nonce,
-            self.epoch.load(Ordering::Acquire),
-        )?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_delete_resource_with_parent_fenced(iri, parent, &nonce, epoch)?;
         let touches: Vec<&str> = std::iter::once(iri).chain(parent).collect();
-        self.write_and_confirm(&u, iri, &nonce, &touches).await?;
+        self.write_and_confirm(&u, iri, &nonce, epoch, &touches)
+            .await?;
         // The update captured the prior key atomically; no pre-read can prevent fencing the write.
+        // If the receipt read fails, its completion evidence is left for index reconciliation.
         let (body, _) = self
             .query_raw(
                 &sparql::select_deleted_blob_key(&nonce)?,
@@ -935,6 +939,8 @@ impl SparqClient for HttpSparqClient {
     }
 
     async fn fence(&self, fence: &super::sparq::Fence) -> Result<(), SparqError> {
+        // Settle in one request. A write that already committed leaves its completion evidence
+        // for index reconciliation. Callers check the settled outcome by reading resource state.
         self.update_raw(&sparql::update_fence(fence.nonce()))
             .await
             .map_err(SparqHttpError::into_sparq)
@@ -948,13 +954,9 @@ impl SparqClient for HttpSparqClient {
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let nonce = next_nonce()?;
-        let u = sparql::update_remove_child_fenced(
-            container,
-            child,
-            &nonce,
-            self.epoch.load(Ordering::Acquire),
-        )?;
-        self.write_and_confirm(&u, child, &nonce, &[container, child])
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let u = sparql::update_remove_child_fenced(container, child, &nonce, epoch)?;
+        self.write_and_confirm(&u, child, &nonce, epoch, &[container, child])
             .await?;
         self.clear_completion(child, &nonce).await;
         Ok(())

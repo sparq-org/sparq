@@ -62,6 +62,8 @@ struct MockMode {
     commit_late: Option<Duration>,
     /// Fence updates answer `503`, as while the endpoint cannot apply them.
     fail_fences: bool,
+    /// Guarded writes answer `503` before applying, while fences can still succeed.
+    fail_guarded_writes: bool,
     /// Completion cleanup can fail after the write has already been confirmed.
     fail_cleanup: bool,
 }
@@ -167,6 +169,9 @@ async fn handle_sparql(
             return (StatusCode::SERVICE_UNAVAILABLE, "fences fail").into_response();
         }
         let late = if sparql.contains("#fenced>") {
+            if mode.fail_guarded_writes && !is_fence(&sparql) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
             state.mode.lock().unwrap().commit_late.take()
         } else {
             None
@@ -1820,6 +1825,45 @@ async fn the_mock_refuses_superseded_epoch_writes() {
         assert_eq!(client.get_meta(CHILD).await.unwrap(), meta());
         assert_eq!(client.list_children(CONTAINER).await.unwrap(), [CHILD]);
     }
+}
+
+#[tokio::test]
+async fn fenced_uncommitted_writes_distinguish_a_superseded_writer_epoch() {
+    let (url, state) = spawn_mock().await;
+    let client = HttpSparqClient::new(url);
+    client.put_meta(CONTAINER, meta()).await.unwrap();
+    client.create_child(CONTAINER, CHILD, meta()).await.unwrap();
+    state.mode.lock().unwrap().fail_guarded_writes = true;
+
+    for (epoch, expected) in [
+        (None, "fatal: the write did not commit"),
+        (Some(1), "fatal: writer epoch superseded"),
+    ] {
+        state.store.lock().unwrap().epoch = epoch;
+        let replacement = ResourceMeta {
+            blob_key: "replacement".into(),
+            ..meta()
+        };
+        for operation in ["put", "delete", "detach", "delete_resource"] {
+            let result = match operation {
+                "put" => client.put_meta(CHILD, replacement.clone()).await,
+                "delete" => client.delete_meta(CHILD).await,
+                "detach" => client.remove_child(CONTAINER, CHILD).await,
+                "delete_resource" => client
+                    .delete_resource(CHILD, Some(CONTAINER))
+                    .await
+                    .map(|_| ()),
+                _ => unreachable!(),
+            };
+            assert!(
+                matches!(result, Err(SparqError::Backend(ref error)) if error == expected),
+                "epoch {epoch:?}, {operation}: {result:?}"
+            );
+            assert_eq!(client.get_meta(CHILD).await.unwrap(), meta());
+            assert_eq!(client.list_children(CONTAINER).await.unwrap(), [CHILD]);
+        }
+    }
+    assert_eq!(state.store.lock().unwrap().fences.len(), 8);
 }
 
 #[tokio::test]

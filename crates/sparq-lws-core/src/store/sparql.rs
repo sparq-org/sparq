@@ -60,8 +60,8 @@ pub fn p_delete_marker() -> String {
 }
 /// The reserved scratch graph that per-operation delete markers are written into. It is a DISTINCT
 /// graph from any resource's own graph, so dropping a resource's graph never touches a marker, and a
-/// marker can confirm a delete whose own graph is gone. (Markers are operation-scoped + pruned by the
-/// reconciler — M3-next.)
+/// marker can confirm a delete whose own graph is gone. The HTTP client attempts to remove the
+/// marker after confirmation and any required receipt read succeed.
 pub fn g_delete_markers() -> String {
     format!("{PSS_NS}deleteMarkers")
 }
