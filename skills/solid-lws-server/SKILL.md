@@ -90,8 +90,9 @@ SOLID_SERVER_TRUSTED_ISSUER=https://idp.example \
 cargo run -p sparq-lws-core
 ```
 
-`SOLID_SERVER_BASE_URL` must be the public origin seen by clients and encoded in
-resource IRIs. `SOLID_SERVER_AUDIENCE` defaults to that URL. Keep
+`SOLID_SERVER_BASE_URL` must be the public base URL seen by clients and encoded in
+resource IRIs. For a base with a path in LWS mode, see [native LWS request mapping](#native-lws-request-mapping).
+`SOLID_SERVER_AUDIENCE` defaults to that URL. Keep
 `SOLID_SERVER_ALLOW_LOOPBACK` and `SOLID_SERVER_BIDIRECTIONAL=off` for local
 development or conformance work only; the normal posture requires HTTPS IdP and
 WebID URLs, DPoP, and strict WebID-to-issuer verification.
@@ -1628,7 +1629,7 @@ as relative to storage: its public resource or service URL is
 `<base>/`. The native binary preserves this mapping by default.
 
 For an origin-only base (`https://storage.example` or `https://storage.example/`),
-requests go directly to the native listener in either routing mode. For a path
+the request path reaches the native listener unchanged in either routing mode. For a path
 base (`https://storage.example/alice` or `https://storage.example/alice/`), use
 one of these setups; both base spellings select the same storage root:
 
@@ -1644,9 +1645,8 @@ one of these setups; both base spellings select the same storage root:
 Native mount mode accepts `1`, `true`, `True`, or `TRUE` to enable it, and
 `0`, `false`, `False`, or `FALSE` to disable it. Unset or empty is off by default;
 whitespace is trimmed, and any other value (including `on` or `yes`) fails startup.
-It affects only the native LWS binary composition, not the
-library router or Solid mode. Enable it for direct serving, or behind a proxy
-that preserves the full public path:
+This switch configures the native LWS binary. Enable it for direct serving or
+behind a proxy that preserves the full public path:
 
 ```sh
 SOLID_SERVER_PROTOCOL=lws \
@@ -1664,20 +1664,28 @@ In native mount mode the bare root `/alice` redirects with `308` to `/alice/`,
 preserving any query; `/alice/` selects the canonical storage URL directly.
 Follow resource `Location` and service URLs exactly as advertised.
 
-Origin-level protected-resource discovery is a separate mapping:
-`/.well-known/oauth-protected-resource/alice/child` must reach the native listener
-**unchanged**, outside the storage mount. Native mount mode forwards this namespace
-unchanged too; the LWS handler validates the storage scope. For the storage root,
-use `/.well-known/oauth-protected-resource/alice/` (retain its trailing slash).
-`/livez` and `/readyz` also stay at the origin. These are the exceptions to the
-native mount's outside-path `404` rule. The existing advertised authorization-server
-metadata, keys and token URLs remain beneath `/alice/.well-known/` and pass through
-the storage mapping; the native mount does not add origin-level aliases for them.
+Serve protected-resource discovery at the origin, outside the storage mount.
+Forward `/.well-known/oauth-protected-resource/alice/child` unchanged to the native
+listener in either configuration. The LWS handler validates the storage scope.
+For the storage root, use `/.well-known/oauth-protected-resource/alice/` with its
+trailing slash. The native health probes `/livez` and `/readyz` are also at the
+origin. Serve the advertised authorization-server metadata, key and token URLs
+beneath `/alice/.well-known/` using the storage mapping.
 After stripping the mount prefix, paths starting with
 `/.well-known/oauth-protected-resource` and paths containing literal or
 percent-encoded dot segments return `404`.
+
+When enabling the native mount, use an absolute HTTP(S) base URL with a host and
+omit user information, query and fragment. The mount path may contain percent-encoded
+octets and inner slashes. Use a single leading slash and avoid literal or percent-encoded
+dot segments. The native mount reserves the exact paths `/livez` and `/readyz` and the
+`/.well-known/oauth-protected-resource` namespace at the origin. The binary rejects
+unsupported mount bases before provisioning the LWS root and services.
+
 The library router stays storage-relative; native integrations opt in through
 `lws::native_routing::mount_lws_router(app, base_url, enabled)`.
+Use `lws::native_routing::prepare_lws_mount(base_url, enabled)` to validate before
+building the router. Apply the returned function to the storage-relative router.
 `lws::native_routing::parse_mount_base_path(value)` parses the optional switch
 using the accepted values above and returns an error for an unrecognized value.
 

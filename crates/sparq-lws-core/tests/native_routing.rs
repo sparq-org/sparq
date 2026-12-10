@@ -1,4 +1,4 @@
-//! Public URLs through the real native executable and a test prefix-stripping proxy.
+//! Public URLs through native LWS routing and a test prefix-stripping proxy.
 #![cfg(not(target_arch = "wasm32"))]
 
 mod common;
@@ -8,9 +8,13 @@ use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::Router;
-use common::process::Process;
+use common::process::{Directory, Process};
 use serde_json::Value;
-use sparq_lws_core::lws::{jose::EcKey, tokens, LwsConfig, LWS_CID, LWS_JSON};
+use sparq_lws_core::app::{with_overload_layers_and_cors, OverloadConfig};
+use sparq_lws_core::lws::{
+    self, jose::EcKey, native_routing, tokens, LwsConfig, LWS_CID, LWS_JSON,
+};
+use sparq_lws_core::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
 use tower::ServiceExt;
 
 const ORIGIN: &str = "https://storage.example";
@@ -22,9 +26,13 @@ const KEY: &str = concat!(
 
 struct Server {
     _process: Process,
-    app: Router,
     client: reqwest::Client,
     endpoint: String,
+    routing: Routing,
+}
+
+struct Routing {
+    app: Router,
     base: String,
     token: String,
 }
@@ -54,13 +62,6 @@ impl Server {
         }
         let mut process = Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), &values);
         process.wait_ready(&client, &endpoint).await;
-        let mut cfg = LwsConfig::new(base);
-        cfg.as_key =
-            EcKey::from_jwk(include_str!("fixtures/storage-description/test-key.json")).unwrap();
-        let token = tokens::mint(&cfg, OWNER, "https://app.example/", &cfg.realm());
-
-        // The test proxy forwards the request path it receives to the native listener.
-        // nest_service strips precisely one prefix and accepts both root slash forms.
         let forward = Router::new().fallback({
             let client = client.clone();
             let endpoint = endpoint.clone();
@@ -88,6 +89,21 @@ impl Server {
                 }
             }
         });
+        let mut cfg = LwsConfig::new(base);
+        cfg.as_key =
+            EcKey::from_jwk(include_str!("fixtures/storage-description/test-key.json")).unwrap();
+        Self {
+            _process: process,
+            client,
+            endpoint,
+            routing: Routing::new(forward, &cfg, proxy),
+        }
+    }
+}
+
+impl Routing {
+    fn new(forward: Router, cfg: &LwsConfig, proxy: bool) -> Self {
+        // nest_service strips precisely one prefix and accepts both root slash forms.
         let prefix = cfg.base_url.strip_prefix(ORIGIN).unwrap();
         let app = if proxy && !prefix.is_empty() {
             Router::new()
@@ -105,12 +121,9 @@ impl Server {
             forward
         };
         Self {
-            _process: process,
             app,
-            client,
-            endpoint,
-            base: cfg.base_url,
-            token,
+            base: cfg.base_url.clone(),
+            token: tokens::mint(cfg, OWNER, "https://app.example/", &cfg.realm()),
         }
     }
 
@@ -140,7 +153,7 @@ async fn json(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
 }
 
-async fn exercise_advertised_urls(server: &Server, native_mount: bool) {
+async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
     let root = format!("{}/", server.base);
     let auth = format!("Bearer {}", server.token);
     let description = json(server.call("GET", &root, &[("accept", LWS_CID)], "").await).await;
@@ -151,10 +164,12 @@ async fn exercise_advertised_urls(server: &Server, native_mount: bool) {
             .await;
         if native_mount {
             assert_eq!(bare.status(), StatusCode::PERMANENT_REDIRECT);
-            assert_eq!(
-                bare.headers()[header::LOCATION],
-                root.strip_prefix(ORIGIN).unwrap()
-            );
+            let location = bare.headers()[header::LOCATION].to_str().unwrap();
+            assert_eq!(location, root.strip_prefix(ORIGIN).unwrap());
+            let redirected = server
+                .call("GET", location, &[("accept", LWS_CID)], "")
+                .await;
+            assert_eq!(json(redirected).await, description);
             for query in ["q", "q=a%2Fb&view=private"] {
                 let response = server
                     .call("GET", &format!("{}?{query}", server.base), &[], "")
@@ -266,6 +281,7 @@ async fn exercise_advertised_urls(server: &Server, native_mount: bool) {
     );
 
     let mut targets = vec![
+        root.clone(),
         subscriptions.to_owned(),
         format!("{root}a%2fb%20/"),
         format!("{root}a//b/?view=private"),
@@ -288,6 +304,7 @@ async fn exercise_advertised_urls(server: &Server, native_mount: bool) {
             .unwrap();
         let resource = target.split('?').next().unwrap();
         let suffix = resource.strip_prefix(ORIGIN).unwrap();
+        let suffix = if suffix == "/" { "" } else { suffix };
         assert_eq!(
             metadata,
             format!("{ORIGIN}/.well-known/oauth-protected-resource{suffix}")
@@ -356,6 +373,30 @@ async fn exercise_advertised_urls(server: &Server, native_mount: bool) {
 }
 
 #[tokio::test]
+async fn native_router_and_proxy_follow_advertised_urls_without_a_listener() {
+    for base in [
+        ORIGIN.to_owned(),
+        format!("{ORIGIN}/"),
+        format!("{ORIGIN}/alice"),
+        format!("{ORIGIN}/alice/"),
+    ] {
+        for native_mount in [true, false] {
+            let mount = native_routing::prepare_lws_mount(&base, native_mount).unwrap();
+            let mut cfg = LwsConfig::new(&base);
+            cfg.owner = Some(OWNER.to_owned());
+            let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+            let app = lws::router(store, cfg.clone()).await.unwrap();
+            let app = with_overload_layers_and_cors(
+                mount(app),
+                OverloadConfig::new(8, None),
+                cfg.cors.clone(),
+            );
+            exercise_advertised_urls(&Routing::new(app, &cfg, !native_mount), native_mount).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn native_mount_follows_public_urls_and_rejects_outside_paths() {
     for (base, mount) in [
         (ORIGIN.to_string(), "1"),
@@ -364,8 +405,9 @@ async fn native_mount_follows_public_urls_and_rejects_outside_paths() {
         (format!("{ORIGIN}/alice/"), "True"),
         (format!("{ORIGIN}/team/alice/"), "TRUE"),
     ] {
-        let server = Server::start(&base, Some(mount), false).await;
-        exercise_advertised_urls(&server, true).await;
+        let process = Server::start(&base, Some(mount), false).await;
+        let server = &process.routing;
+        exercise_advertised_urls(server, true).await;
         if server.base != ORIGIN {
             for path in [
                 "/",
@@ -430,13 +472,13 @@ async fn default_native_mapping_follows_urls_through_a_stripping_proxy() {
             format!("{ORIGIN}/alice/"),
         ] {
             let server = Server::start(&base, mount, true).await;
-            exercise_advertised_urls(&server, false).await;
-            if server.base != ORIGIN {
+            exercise_advertised_urls(&server.routing, false).await;
+            if server.routing.base != ORIGIN {
                 // Bypass the proxy: default mode MUST NOT strip even a matching path prefix.
                 let response = server
                     .client
                     .get(format!("{}/alice/child", server.endpoint))
-                    .bearer_auth(&server.token)
+                    .bearer_auth(&server.routing.token)
                     .send()
                     .await
                     .unwrap();
@@ -470,5 +512,35 @@ fn native_mount_rejects_unrecognized_switch_values_at_boot() {
         );
         assert!(message.contains(value), "{message}");
         assert!(message.contains("expected"), "{message}");
+    }
+}
+
+#[test]
+fn native_mount_rejects_unsupported_base_before_listening() {
+    let directory = Directory::new();
+    let key = directory.0.join("as-key.json");
+    for (base, reason) in [
+        ("https://storage.example/livez/", "reserved"),
+        ("https://storage.example//", "single leading slash"),
+    ] {
+        let output = Process::start(
+            env!("CARGO_BIN_EXE_sparq-lws-core"),
+            &[
+                ("SOLID_SERVER_PROTOCOL", "lws"),
+                ("SOLID_SERVER_BIND", "127.0.0.1:invalid"),
+                ("SOLID_SERVER_BASE_URL", base),
+                ("SOLID_SERVER_LWS_MOUNT_BASE_PATH", "1"),
+                ("SOLID_SERVER_LWS_AS_KEY_FILE", key.to_str().unwrap()),
+            ],
+        )
+        .finish();
+        assert!(!output.status.success());
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains("invalid LWS mount base URL"), "{message}");
+        assert!(message.contains(reason), "{message}");
+        assert!(
+            !key.exists(),
+            "startup provisioned a signing key for {base}"
+        );
     }
 }

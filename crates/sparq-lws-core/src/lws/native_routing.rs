@@ -5,8 +5,11 @@ use axum::http::{StatusCode, Uri};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
+use url::Url;
 
 use super::discovery;
+
+const METADATA: &str = "/.well-known/oauth-protected-resource";
 
 /// Parse the native mount switch; unset or empty values leave mounting disabled.
 pub fn parse_mount_base_path(value: Option<&str>) -> Result<bool, String> {
@@ -21,26 +24,71 @@ pub fn parse_mount_base_path(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// Opt in to native base-path mounting around a storage-relative LWS router.
+///
+/// When enabled, the base must be an absolute HTTP(S) URL with its path in the
+/// form clients send. The origin's health and protected-resource discovery paths
+/// are reserved. Disabled mounts return the storage-relative router directly.
 pub fn mount_lws_router(app: Router, base_url: &str, enabled: bool) -> Result<Router, String> {
-    if !enabled {
-        return Ok(app);
-    }
-    // Use the HTTP spelling of the path: URL parsing would normalize stored resource names.
+    Ok(prepare_lws_mount(base_url, enabled)?(app))
+}
+
+/// Prepare a native mount before initializing the router's storage and services.
+pub fn prepare_lws_mount(
+    base_url: &str,
+    enabled: bool,
+) -> Result<impl FnOnce(Router) -> Router, String> {
+    let prefix = if enabled {
+        mount_prefix(base_url)?
+    } else {
+        None
+    };
+    Ok(move |app: Router| match prefix {
+        Some(prefix) => app.layer(from_fn_with_state(prefix, strip_base_path)),
+        None => app,
+    })
+}
+
+fn mount_prefix(base_url: &str) -> Result<Option<String>, String> {
+    let public = Url::parse(base_url).map_err(|e| format!("invalid LWS mount base URL: {e}"))?;
     let base: Uri = base_url
         .parse()
         .map_err(|e| format!("invalid LWS mount base URL: {e}"))?;
-    let prefix = base.path().trim_end_matches('/');
-    if prefix.is_empty() {
-        return Ok(app);
+    if !matches!(public.scheme(), "http" | "https")
+        || !public.has_host()
+        || base.authority().is_none_or(|a| a.as_str().contains('@'))
+        || public.query().is_some()
+        || public.fragment().is_some()
+    {
+        return Err(
+            "invalid LWS mount base URL: expected an absolute HTTP(S) URL without \
+                    user information, query or fragment"
+                .into(),
+        );
     }
-    Ok(app.layer(from_fn_with_state(prefix.to_owned(), strip_base_path)))
+    // Match the HTTP spelling clients use, including encoded octets and inner slashes.
+    if base.path() != public.path() || base.path().starts_with("//") {
+        return Err(
+            "invalid LWS mount base URL: use a single leading slash and the encoded \
+                    HTTP path without dot segments"
+                .into(),
+        );
+    }
+    let prefix = base.path().trim_end_matches('/');
+    if matches!(prefix, "/livez" | "/readyz") || is_origin_metadata(prefix) {
+        return Err("invalid LWS mount base URL: path is reserved at the origin".into());
+    }
+    Ok((!prefix.is_empty()).then(|| prefix.to_owned()))
+}
+
+fn is_origin_metadata(path: &str) -> bool {
+    path.strip_prefix(METADATA)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
 async fn strip_base_path(State(prefix): State<String>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     // RFC 9728 metadata lives at the origin, before the storage path. Forward it verbatim.
-    const METADATA: &str = "/.well-known/oauth-protected-resource";
-    if path == METADATA || path.starts_with(&format!("{METADATA}/")) {
+    if is_origin_metadata(path) {
         return next.run(req).await;
     }
     let Some(suffix) = path.strip_prefix(&prefix) else {
@@ -121,6 +169,33 @@ mod tests {
             );
         }
         assert!(mount_lws_router(echo(), "https://[", false).is_ok());
+    }
+
+    #[test]
+    fn native_mount_rejects_unsupported_public_bases() {
+        for base in [
+            "/alice",
+            "storage.example:443",
+            "ftp://storage.example/alice",
+            "https://user@storage.example/alice",
+            "https://storage.example/alice?view=private",
+            "https://storage.example/alice#fragment",
+            "https://storage.example//",
+            "https://storage.example//alice",
+            "https://storage.example/team/../alice",
+            "https://storage.example/team/%2e/alice/",
+            "https://storage.example/livez/",
+            "https://storage.example/readyz",
+            "https://storage.example/.well-known/oauth-protected-resource",
+            "https://storage.example/.well-known/oauth-protected-resource/alice/",
+        ] {
+            let result = mount_lws_router(echo(), base, true);
+            assert!(
+                matches!(result, Err(message) if message.contains("invalid LWS mount base URL")),
+                "{base}"
+            );
+            assert!(mount_lws_router(echo(), base, false).is_ok(), "{base}");
+        }
     }
 
     #[tokio::test]
