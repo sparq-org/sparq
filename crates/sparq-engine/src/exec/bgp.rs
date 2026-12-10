@@ -753,11 +753,8 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
         // fails closed (ZkTrace::first_uncaptured).
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let mut b = eval_bgp(graph, &rewritten)?;
-        for c in &constraints {
-            b = join_bindings(b, quoted_relation(graph, c));
-        }
-        return Ok(b);
+        let bindings = eval_bgp(graph, &rewritten)?;
+        return Ok(join_quoted_constraints(graph, bindings, &constraints));
     }
     if patterns.len() >= 3 && bgp_is_cyclic(patterns) {
         return eval_bgp_wcoj(graph, patterns);
