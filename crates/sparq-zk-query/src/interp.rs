@@ -159,6 +159,22 @@ pub fn evaluate(
     )
 }
 
+/// Evaluate for holder proof preparation, with capacity details available to a local callback.
+pub fn evaluate_for_holder(
+    plan: &Plan,
+    dataset: &Dataset,
+    encoder: &impl EncodeTerm,
+    on_capacity: impl FnOnce(&str),
+) -> Result<Trace, Error> {
+    evaluate_dataset(plan, dataset, encoder).map_err(|error| match error {
+        Error::Capacity(reason) => {
+            on_capacity(&reason);
+            Error::EvaluationCapacity
+        }
+        other => other,
+    })
+}
+
 /// Evaluate the complete method dataset; ordinary scans use its default merge.
 pub fn evaluate_dataset(
     plan: &Plan,

@@ -107,6 +107,10 @@ credential's `confidenceMethod` Multikey; needs `openingProfile: 'long-objects'`
 `earliestCreated` (epoch milliseconds), `tableRowBounds` and `openingProfile`.
 The holder calls `prove({ request, credentials, holder, statusLists })`, with
 `holder` from `holderKeygen()` (or test-only `testHolderKeygen(seedHex)`).
+An interpreter capacity failure rejects `prove` with `capacity refusal`. Supply
+`onCapacityDiagnostic(reason)` to inspect the reason locally. The callback can
+be async and may finish after `prove` rejects. Callback exceptions and promise
+rejections are discarded. The underlying binding is `prepareProofWithCapacityDiagnostics`.
 Set bits, unaccepted or missing lists and missing or unrequested holder keys
 refuse before proving; out-of-window, too-old or foreign-holder credentials refuse
 at witness execution. Without envelope fields, `prove({ request, credentials })`
@@ -150,8 +154,9 @@ checks pinned native proof verification and the portable operator prover.
 The catalogue route is a trust assumption: in Node, holder and verifier both rely
 on the package's digest-pinned mapping from plan to program and key, rebuilt in CI
 from the native compiler. Only catalogued query shapes work, and the catalogue
-fixes each shape's row buckets (the holder's allow-list). A native party can check
-any entry by compiling the plan itself.
+fixes each shape's `tableRowBounds` and public `rowsPerTable` limit. Node checks
+this allow-list when creating a request and before witness preparation. The native
+holder defaults to the same list. See the [query-method contracts](../zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
 
 For a verifier-agreed `inputCommitment`, the holder passes the existing commitment's
 salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding

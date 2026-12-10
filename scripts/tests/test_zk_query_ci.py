@@ -32,12 +32,27 @@ OPENING_AND_EXPRESSION_TESTS = (
 )
 
 
+class QueryPrivacyDocs(unittest.TestCase):
+    def test_native_readme_keeps_answer_and_row_bound_disclosures(self):
+        readme = ROOT / "crates/sparq-zk-query/README.md"
+        paragraphs = readme.read_text().split("\n\n")
+        policy = next((p for p in paragraphs if "`Compiler::with_bucket_policy`" in p), "")
+        self.assertIn(
+            "Successive answers can reveal additional information even with one approved bucket vector",
+            " ".join(policy.split()),
+        )
+        target = "../../skills/zk-query-proofs/references/query-method-contracts.md"
+        self.assertIn(f"]({target}#holder-row-bucket-policy)", policy)
+        self.assertIn("### Holder row bucket policy", (readme.parent / target).read_text().splitlines())
+
+
 class QueryProfiles(unittest.TestCase):
     def test_hosted_keeps_agreement_authentication_and_native_verification(self):
         required = {
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
             "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
             "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+            "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
             "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
             "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
             "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",
