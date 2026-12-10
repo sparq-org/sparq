@@ -47,6 +47,18 @@ assert_eq!(r.len(), 1);                   // London–Paris ≈ 343.6 km
 
 `POINT` / WKT coordinates are **longitude latitude** (CRS84, the GeoSPARQL default). A leading `<CRS-IRI>` before the WKT selects a CRS; `EPSG:4326` literals are LAT/LONG and are axis-swapped to internal long/lat on parse and back on output.
 
+An empty or whitespace-only `geo:wktLiteral` or `geo:gmlLiteral` represents an
+empty geometry in CRS84. GML `Point` and `LineString` elements containing only a
+blank `posList` without `count` also represent empty geometries. The list may
+contain XML whitespace, including in CDATA, character references, or literal
+whitespace entities. A blank list supports a bare doctype or an internal
+subset of literal entity declarations. GML `MultiPoint` and `MultiCurve` omit
+empty members when parsed. `geof:sfEquals`
+returns `true` for two empty geometries in compatible CRSs, including mixed WKT
+and GML operands. Dimensions are undefined for empty geometries.
+GML coordinate parsing inherits `srsDimension` from the nearest enclosing
+element that declares it, with an element's own declaration taking precedence.
+
 ## Key APIs
 
 ```rust
@@ -281,14 +293,15 @@ Results are the lowest-dimension geometry capturing the answer and serialise bac
   term metadata and lexical values, WKT space/newline removal and lowercasing,
   GML XML canonicalization without comments, and numbered alternative answers.
   Numeric rounding, geometry equivalence and reordered rows are not accepted.
+  At the pinned revision, the empty WKT/GML literal equality queries (R13/R16),
+  default-SRS query (R11), and axis-order query (R12) pass.
 
   **Known benchmark gaps:** topology-property queries and the rewrite extension
   do not yet preserve the benchmark's asserted-plus-inferred answers. RDFS closure
   also adds geometry-property solutions absent from some expected answers.
-  Empty WKT/GML literal equality queries (R13/R16) return an unbound result;
-  the default-SRS and axis-order queries (R11/R12) pass. Non-topological functions differ
-  in metric results and exact geometry serialization (ring start/orientation,
-  singleton geometry types, coordinate precision and GML/WKT output choices).
+  Non-topological functions differ in metric results and exact geometry
+  serialization (ring start/orientation, singleton geometry types, coordinate
+  precision and GML/WKT output choices).
   These failures do not by themselves establish an incorrect geometry: the
   benchmark compares serialization, not spatial equivalence. This community
   corpus is not an official OGC ETS and passing it does not confer certification.
