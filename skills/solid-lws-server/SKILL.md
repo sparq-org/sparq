@@ -179,18 +179,23 @@ Set `PSS_SPARQ_BACKEND` to one of:
   A resource delete detaches its parent edge in the same update and captures the
   removed blob key in an operation receipt. Every acknowledged update is confirmed
   through its completion marker or receipt, including updates whose guard matched nothing.
-  An acknowledged update carrying a superseded writer epoch is reported as refused with
-  `Backend("fatal: writer epoch superseded")`, including child creates and conditional
-  empty-container deletes. After confirmation and any receipt read, the client removes
-  only that operation's marker and receipt. Cleanup is best effort: a failed cleanup
-  leaves the confirmed outcome unchanged. An unsettled outcome retains its fence and
-  any candidate blob bytes through the store and journal. Backend counters include
-  completion confirmation, receipt reads and cleanup in their HTTP request model.
+  A write refused under a superseded epoch reports `Backend("fatal: writer epoch superseded")`
+  after either acknowledgement or fencing. After confirmation and any receipt read,
+  the client attempts to remove that operation's marker and receipt. A failed delete
+  receipt read or cleanup can leave completion evidence in the index. `Store::fence` settles
+  in one request and also leaves any completion evidence. Its callers determine the outcome
+  from resource state. Retained markers and receipts stay in the index until separate
+  index maintenance removes them. The periodic orphan-blob reconciler can reclaim
+  the unreferenced bytes from a committed delete independently. An unsettled
+  outcome retains its fence and any candidate blob bytes through the store and journal.
+  Backend counters include completion confirmation, receipt reads and cleanup in their
+  HTTP request model.
 
   `SparqClient::begin_epoch(&LifecycleGuard) -> Result<u64, SparqError>` raises the
   reserved `urn:x-sparq-lws:writer-epoch` record before recovery, under the service's
   lifecycle lease. HTTP checks that the guard belongs to its backend before any
-  index request. `Store::begin_epoch` and pass-through wrappers forward it.
+  index request. `CompositeStore` and wrappers that support LWS startup forward `begin_epoch`.
+  The wasm adapter's `PersistentStore` serves LDP snapshots and uses the default epoch method.
   The raise only advances the epoch and records a fresh owner nonce; startup confirms
   both the epoch and its owner, so competing starts cannot claim the same epoch.
   `sparql::update_begin_epoch(epoch, owner)` builds that raise. Every HTTP `*_fenced`
@@ -1513,11 +1518,11 @@ What the server exposes, all discoverable from the storage description
 - Access grant/request IDs owned by someone else answer exactly like absent IDs for every
   method: a challenge if authentication is needed, otherwise `404`. Ownership is checked on
   a borrowed record; only a match is cloned. Subscription lookups do the same.
-- Pass-through `SparqClient` and `Store` wrappers forward `lifecycle`, `begin_epoch`,
-  `exclusive`, `call_timeout`, and supported marker
-  operations, including `reset_marker` with its lifecycle guard. Their defaults refuse exclusive
-  ownership and marker resets, and use the default call timeout. Generic `delete_resource`
-  refuses marker operands, including the parent, before any backend call.
+- Pass-through `SparqClient` and `Store` wrappers forward `lifecycle`, `exclusive`,
+  `call_timeout`, and supported marker operations, including `reset_marker` with its lifecycle
+  guard. Wrappers that support LWS startup also forward `begin_epoch`. The trait defaults refuse
+  exclusive ownership and marker resets, and use the default call timeout. Generic
+  `delete_resource` refuses marker operands, including the parent, before any backend call.
 - Resource-linkset `OPTIONS` returns a fixed `204` for every caller; unsupported methods such as
   `POST` and `DELETE` return `405`. Both answer before authorization, existence checks, preconditions,
   or set-aside checks, with fixed `Allow`, `Accept-Patch`, and anchor `Link` headers and no

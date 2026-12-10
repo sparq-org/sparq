@@ -95,7 +95,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
   - `blob-fs` (**default-on**, native only) — async adapter for [`sparq-lws-blob-fs`](../sparq-lws-blob-fs); hold the data-directory lock before open and until drop.
   - `embedded-sparq` (**default-on**, sq-gg0qq.3) — the first-class in-process SPARQ engine backend (in-workspace path deps on `sparq-core`/`sparq-engine`); `--no-default-features` builds the engine-free profile.
   - `sparql-endpoint` (**default-on**, sq-r1ei8) — query-only endpoints: `/sparql` under WAC in Solid mode and `/.lws/sparql` under LWS Read rules; internal Store methods remain independent.
-  - `http-sparq` (off) — the remote SPARQL-over-HTTP backend (`PSS_SPARQ_BACKEND=http`) for a shared-service deployment.
+  - `http-sparq` (off) — the remote SPARQL-over-HTTP backend (`PSS_SPARQ_BACKEND=http`) for a shared-service deployment. See the [HTTP storage contract](../../skills/solid-lws-server/SKILL.md#choose-a-data-backend) for writer epochs, fencing, and completion evidence.
   - `http3` (off, sq-oprna.2) — with the TLS PEM variables configured, also serve
     the same hardened LDP router over HTTP/3 on UDP at the resolved `SOLID_SERVER_BIND`
     address+port; TCP stays HTTP/2 + HTTP/1.1 (and WS).
