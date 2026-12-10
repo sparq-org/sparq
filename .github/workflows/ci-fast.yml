@@ -3,13 +3,13 @@ name: ci-fast
 # ci-fast — the ONE required check (docs/branch-protection.md). Fast and self-contained.
 #
 # WHAT: one workflow whose jobs are ordinary `needs:` edges — no cross-workflow polling.
-# Four required work jobs cover the core crates and sparq-reason, and one aggregating job
-# named `ci-fast` is the check the ruleset requires:
+# One aggregating job named `ci-fast` is the check the ruleset requires:
 #   * lint        — clippy -D warnings + path-filtered unsafe register/count checks
 #                   (fmt is informational: see below)
 #   * test        — nextest + doctests on the core crates, default features
 #   * test-reason — nextest + doctests on sparq-reason, default features
 #   * conformance — the W3C SPARQL conformance ratchet, the same command + floor as ci.yml
+#   * evaluator-docs — strict detached evaluator rustdoc and HTML links on relevant diffs
 #   * ci-fast     — `if: always()`; green iff every job above concluded `success`
 # An independent backing-mode matrix runs the complete storage suite on every change;
 # it is deliberately outside the required aggregator's dependencies.
@@ -247,12 +247,71 @@ jobs:
           echo "pass: ${PASS:-unknown} + documented divergences: ${DIV:-0} = $TOTAL (ratchet: $RATCHET)"
           [ -n "$PASS" ] && [ "$TOTAL" -ge "$RATCHET" ] || { echo "::error::conformance regressed below the ratchet ($TOTAL < $RATCHET)"; exit 1; }
 
+  evaluator-docs:
+    name: Detached evaluator documentation
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_TARGET_DIR: ${{ github.workspace }}/zk/sparql-evaluator/target
+      RISC0_BUILD_LOCKED: 1
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Test evaluator path classification and required check wiring
+        run: python3 -m unittest discover -s scripts/tests -p 'test_ci_exact_evaluator_paths.py'
+
+      - name: Classify evaluator documentation inputs
+        id: changes
+        env:
+          EXACT_BASE_SHA: ${{ github.event.merge_group.base_sha || github.event.before }}
+          EXACT_HEAD_SHA: ${{ github.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # Use the test merge's first parent. Unavailable parents leave the
+            # base empty, which makes the classifier require the builds.
+            EXACT_BASE_SHA=
+            if git rev-parse --verify --quiet "$EXACT_HEAD_SHA^2" >/dev/null; then
+              EXACT_BASE_SHA=$(git rev-parse --verify --quiet "$EXACT_HEAD_SHA^1") || EXACT_BASE_SHA=
+            fi
+            export EXACT_BASE_SHA
+          fi
+          python3 scripts/ci_exact_evaluator_paths.py --scope evaluator-docs
+
+      - name: Require explicit documentation classification
+        env:
+          DOCS_REQUIRED: ${{ steps.changes.outputs.required }}
+        run: |
+          case "$DOCS_REQUIRED" in
+            true) ;;
+            false) echo "No detached evaluator documentation inputs changed." ;;
+            *) echo "Missing or invalid evaluator documentation classification" >&2; exit 1 ;;
+          esac
+
+      - name: Set up exact evaluator toolchains
+        if: steps.changes.outputs.required == 'true'
+        uses: ./.github/actions/zk-exact-setup
+        with:
+          cache-key: zk-evaluator-docs-risc0-3.0.6-rust-1.97.0
+
+      - name: Check detached evaluator documentation
+        if: steps.changes.outputs.required == 'true'
+        env:
+          RUSTDOCFLAGS: '-D warnings'
+        run: |
+          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
+          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
+          python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
+
   ci-fast:
     # THE check a ruleset would require. `always()` so it reports a verdict even when a
     # need failed or was cancelled (a skipped required check would otherwise read as
     # "pending" forever, or worse, as satisfied).
     name: ci-fast
-    needs: [lint, test, test-reason, conformance]
+    needs: [lint, test, test-reason, conformance, evaluator-docs]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

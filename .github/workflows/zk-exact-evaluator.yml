@@ -244,15 +244,6 @@ jobs:
         with:
           cache-key: zk-guest-reproducibility-risc0-3.0.6-rust-1.97.0
 
-      - name: Check detached evaluator documentation
-        if: steps.changes.outputs.required == 'true'
-        env:
-          RUSTDOCFLAGS: '-D warnings'
-        run: |
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --features phase-cycles
-          cargo doc --locked --manifest-path zk/sparql-evaluator/Cargo.toml --workspace --no-deps --all-features
-          python3 zk/sparql-evaluator/scripts/check_adapter_doc_links.py "$CARGO_TARGET_DIR/doc"
-
       - name: Guest execution reproducibility and randomness boundary
         timeout-minutes: 60
         if: steps.changes.outputs.required == 'true'
