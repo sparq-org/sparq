@@ -459,10 +459,10 @@ fn exact_k_through_refuses_a_source_that_does_not_match_the_backend() {
 /// A malformed draw anywhere in the chain is refused by the check at its
 /// consumption site: the first own-input draw is a hop equality's operand bit
 /// (shape-checked in `compare`), and the first draw after the two operands'
-/// `2 · COMPARE_BITS` bits is a degree-reduction re-sharing.
+/// `2 · KEY_BITS` bits is a degree-reduction re-sharing.
 #[test]
 fn malformed_draws_in_the_chain_are_refused() {
-    use crate::compare::COMPARE_BITS;
+    use crate::compare::KEY_BITS;
     use crate::randomness::test_sources::{
         MalformedSource, SeamMethod, ALL_MALFORMATIONS, SHAPE_REFUSAL,
     };
@@ -473,7 +473,7 @@ fn malformed_draws_in_the_chain_are_refused() {
     ]);
     for (skip, expected) in [
         (0, SHAPE_REFUSAL),
-        (2 * COMPARE_BITS, "re-sharing that is not the canonical"),
+        (2 * KEY_BITS, "re-sharing that is not the canonical"),
     ] {
         for how in ALL_MALFORMATIONS {
             let mut src =
@@ -594,12 +594,9 @@ const PIN_EDGES: [(&str, &str); 2] = [
     ("http://ex/b", "http://ex/c"),
 ];
 
-/// Captured on the PRE-ROUTING code by logging every dealer draw and re-checked
-/// byte-identical after the routing: the connected-bit sharings pin the values,
-/// the trailing `draw_fp()` WITNESS pins the draw count, and the revealed slot
-/// order pins the public output.
+/// Pin the seeded shares, the next dealer draw, and the output slot order.
 #[test]
-fn seeded_exact_k_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
+fn seeded_exact_k_stage_shares_and_slots_are_pinned() {
     let backend = ShamirBackend::new_seeded(3, 0x9A7B).unwrap();
     let (edges, _) = hidden_edges(&PIN_EDGES);
     let mut dealer = backend.dealer();
@@ -610,36 +607,30 @@ fn seeded_exact_k_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
         [
             (
                 pair("a", "b"),
-                vec![200120304358927318, 400240608717854636, 600360913076781954]
+                vec![412754832749484923, 825509665498969846, 1238264498248454769]
             ),
             (
                 pair("a", "c"),
-                vec![1085933241605771511, 2171866483211543021, 951956715603620580]
+                vec![1306906970687115231, 307970932160536510, 1614877902847651740]
             ),
             (
                 pair("b", "b"),
-                vec![1627966387087110708, 950089764960527465, 272213142833944222]
+                vec![673750926599072873, 1347501853198145746, 2021252779797218619]
             ),
             (
                 pair("b", "c"),
-                vec![501855066999073978, 1003710133998147956, 1505565200997221934]
+                vec![1280432269502270757, 255021529790847563, 1535453799293118320]
             ),
         ]
     );
-    assert_eq!(dealer.draw_fp().value(), 641842556892271371);
-    // The REVEALED slot ORDER has moved twice: first in #6117 step 6 (the output
-    // stage draws its sharings and its shuffle from the SAME source as the chain
-    // stage instead of minting a second dealer), then again when the output stage's
-    // per-element degree reduction added its re-sharings, so the shuffle samples a
-    // later point of one continuous keystream. The order is the shuffle's secret
-    // permutation and carries no result meaning — the canonicalised multiset below
-    // is byte-identical to the pre-routing capture.
+    assert_eq!(dealer.draw_fp().value(), 783082650649168714);
+    // Pin the seeded shuffle order and disclosed multiset separately.
     let (slots, cost) = eval_exact_k_chain_hidden_slots(&backend, &edges, 2, 5).unwrap();
     assert_eq!(
         slot_strings(&slots),
         [
-            "<http://ex/a> <http://ex/c>",
             "dummy",
+            "<http://ex/a> <http://ex/c>",
             "dummy",
             "dummy",
             "dummy"
@@ -733,14 +724,10 @@ fn rejected_two_hop_pairs_payloads_open_to_the_dummy_encoding() {
 /// **This is the #6117-step-6 guard.** The transcript now ends in the output
 /// stage's 141 `vss_own_input` draws and its `oblivious_shuffle`: if
 /// `eval_exact_k_chain_hidden_slots_through` went back to minting its own dealer
-/// for the output stage the log would stop at 1920 entries and both the length and
+/// for the output stage the log would stop at 1952 entries and both the length and
 /// the suffix assertion would fail.
 ///
-/// The 1920-entry PREFIX is the pre-routing whole-log pin
-/// (`0x1013_9382_581b_a7e3`, captured on the pre-routing code), asserted here
-/// unchanged: the routing appended an output-stage SUFFIX and moved nothing in the
-/// chain part, and the output stage's per-element degree reduction only grew that
-/// suffix. The full-log fingerprint is the new pin.
+/// The prefix captures the full-width key comparisons before the output stage.
 #[test]
 fn seeded_exact_k_stage_transcript_is_pinned() {
     use crate::randomness::test_sources::{
@@ -758,19 +745,14 @@ fn seeded_exact_k_stage_transcript_is_pinned() {
         5,
     )
     .unwrap();
-    assert_eq!(rec.log.len(), 2062);
-    // Prefix unchanged from the pre-routing pin; the whole move is in the output
-    // suffix, which grew by the per-element degree reductions.
-    assert_eq!(fingerprint(&rec.log[..1920]), 0x1013_9382_581b_a7e3);
-    // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-    // fingerprint is the value the pre-re-randomisation code produced, so only
-    // the shuffle's own output and the draws after it moved.
+    assert_eq!(rec.log.len(), 2094);
+    assert_eq!(fingerprint(&rec.log[..1952]), 0x63a0_68f1_e101_bd57);
     assert_eq!(
         fingerprint(prefix_before_first_shuffle(&rec.log)),
-        0x57c8_25d3_c07f_3fe9
+        0x1db0_4aa0_bd6a_6dda
     );
-    assert_eq!(fingerprint(&rec.log), 0x33fc_792d_1e0b_566a);
-    let suffix: Vec<&str> = rec.log[1920..].iter().map(|(m, _)| *m).collect();
+    assert_eq!(fingerprint(&rec.log), 0xbafb_6efb_cccd_ca8a);
+    let suffix: Vec<&str> = rec.log[1952..].iter().map(|(m, _)| *m).collect();
     assert_eq!(
         suffix,
         [["vss_own_input"; 141].as_slice(), &["oblivious_shuffle"]].concat()

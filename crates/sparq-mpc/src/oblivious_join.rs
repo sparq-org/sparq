@@ -5338,27 +5338,20 @@ mod output_randomness_seam_tests {
     /// to minting its own dealer for the output, the recorded log would stop at the
     /// equality chain and both the length and the tail assertion would fail.
     ///
-    /// The 4293-entry PREFIX is the equality chain, which this change does not
-    /// touch: it is pinned unchanged, so the whole move is in the output suffix.
+    /// The prefix captures the full-width key comparisons before the output stage.
     #[test]
     fn seeded_hidden_keys_transcript_is_pinned() {
         let (b, left, right) = hidden_key_fixture();
         let mut rec = RecordingSource::new(b.dealer());
         oblivious_set_output_hidden_keys_through(&mut rec, &b, &left, &right, 9).unwrap();
-        assert_eq!(rec.log.len(), 4402);
-        // The equality-chain prefix is untouched by the output stage's change, and
-        // is pinned equal to its pre-change value; the full-log fingerprint is the
-        // new pin.
-        assert_eq!(fingerprint(&rec.log[..4293]), 0x94ae_8e7b_302d_0377);
-        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-        // fingerprint is the value the pre-re-randomisation code produced, so only
-        // the shuffle's own output and the draws after it moved.
+        assert_eq!(rec.log.len(), 4474);
+        assert_eq!(fingerprint(&rec.log[..4365]), 0x1f25_f1e8_ec58_b571);
         assert_eq!(
             fingerprint(prefix_before_first_shuffle(&rec.log)),
-            0x0946_3640_b70d_c468
+            0x570a_f705_ba97_d26d
         );
-        assert_eq!(fingerprint(&rec.log), 0x5fe0_5647_7c3b_9594);
-        let tail: Vec<&str> = rec.log[4293..].iter().map(|(m, _)| *m).collect();
+        assert_eq!(fingerprint(&rec.log), 0x5f96_f14b_31eb_411c);
+        let tail: Vec<&str> = rec.log[4365..].iter().map(|(m, _)| *m).collect();
         assert_eq!(
             tail,
             [["vss_own_input"; 108].as_slice(), &["oblivious_shuffle"]].concat()
