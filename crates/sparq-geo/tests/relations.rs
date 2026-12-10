@@ -406,6 +406,145 @@ fn set_operations_on_polygons() {
 }
 
 #[test]
+fn constructed_rings_have_stable_wkt() {
+    let polygon = "POLYGON((4 3,0 3,0 0,4 0,4 3))";
+    let clockwise = "POLYGON((0 0,0 3,4 3,4 0,0 0))";
+    assert_eq!(lex::convex_hull(polygon).unwrap(), clockwise);
+    assert_eq!(lex::envelope("LINESTRING(4 3,0 0)").unwrap(), clockwise);
+}
+
+#[test]
+fn polygon_boundary_preserves_the_ring_and_handles_empty_input() {
+    let polygon = "POLYGON((4 3,0 3,0 0,4 0,4 3))";
+    assert_eq!(
+        lex::boundary(polygon).unwrap(),
+        "LINESTRING(4 3,0 3,0 0,4 0,4 3)"
+    );
+    assert_eq!(
+        lex::boundary("MULTIPOLYGON(((4 3,0 3,0 0,4 0,4 3)))").unwrap(),
+        "LINESTRING(4 3,0 3,0 0,4 0,4 3)"
+    );
+    assert_eq!(
+        lex::boundary("POLYGON EMPTY").unwrap(),
+        "MULTILINESTRING EMPTY"
+    );
+}
+
+#[test]
+fn polygon_overlay_preserves_nodes_and_coordinate_precision() {
+    let a = "POLYGON((2.1 1.3,6.8 1.3,6.8 5.2,2.1 5.2,2.1 1.3))";
+    let b = "POLYGON((2.1 1.3,3.4 1.3,3.4 3.5,2.1 3.5,2.1 1.3))";
+    assert_eq!(
+        lex::intersection(a, b).unwrap(),
+        "POLYGON((3.4 1.3,2.1 1.3,2.1 3.5,3.4 3.5,3.4 1.3))"
+    );
+    let union = lex::union(a, b).unwrap();
+    assert_eq!(
+        union,
+        "POLYGON((3.4 1.3,2.1 1.3,2.1 3.5,2.1 5.2,6.8 5.2,6.8 1.3,3.4 1.3))"
+    );
+    assert_geo_eq(&union, a);
+    assert_eq!(
+        lex::difference(a, b).unwrap(),
+        "POLYGON((2.1 3.5,2.1 5.2,6.8 5.2,6.8 1.3,3.4 1.3,3.4 3.5,2.1 3.5))"
+    );
+    assert_eq!(
+        lex::sym_difference(a, b).unwrap(),
+        lex::difference(a, b).unwrap()
+    );
+
+    // A clockwise operand keeps its direction. Its first edge runs downwards
+    // and is split by the second operand's endpoints.
+    let clockwise = "POLYGON((7 7,7 0,0 0,0 7,7 7))";
+    let inset = "POLYGON((7 5,7 2,5 2,5 5,7 5))";
+    assert_eq!(
+        lex::union(clockwise, inset).unwrap(),
+        "POLYGON((7 7,7 5,7 2,7 0,0 0,0 7,7 7))"
+    );
+}
+
+#[test]
+fn overlay_keeps_a_hole_that_touches_the_shell_at_one_point() {
+    use geo::Validation;
+    use geo_types::Geometry;
+
+    let outer = "POLYGON((0 0,6 0,6 6,0 6,0 0))";
+    let inside = "POLYGON((2 3,3 1,4 3,3 6,2 3))";
+    let difference = lex::difference(outer, inside).unwrap();
+    let actual = parse_wkt_literal(&difference).unwrap();
+    assert!(actual.geometry.is_valid(), "{difference}");
+    let Geometry::Polygon(poly) = actual.geometry else {
+        panic!("expected one polygon, got {difference}");
+    };
+    assert_eq!(poly.interiors().len(), 1, "{difference}");
+    assert_geo_eq(
+        &difference,
+        "POLYGON((0 0,6 0,6 6,0 6,0 0),(2 3,3 1,4 3,3 6,2 3))",
+    );
+}
+
+#[test]
+fn polygon_union_recovers_from_a_collapsed_interior_ring() {
+    use geo::Validation;
+    use geo_types::Geometry;
+
+    let a = "POLYGON((0.5 -0.4,0.8 -0.2,-0.6 -0.9,1.2 -1.2,0.5 -0.4))";
+    let b = "POLYGON((0.3 -0.1,1.1 -1.3,1.1 -0.1,0.3 -0.1))";
+    for operand in [a, b] {
+        let operand = parse_wkt_literal(operand).unwrap();
+        operand.geometry.check_validation().unwrap();
+    }
+
+    let union = lex::union(a, b).unwrap();
+    let actual = parse_wkt_literal(&union).unwrap();
+    if let Err(error) = actual.geometry.check_validation() {
+        panic!("invalid union: {error:?}: {union}");
+    }
+    let Geometry::Polygon(poly) = actual.geometry else {
+        panic!("expected one polygon, got {union}");
+    };
+    assert!(poly.interiors().is_empty(), "{union}");
+}
+
+fn polygons_near_a_collapsed_intersection() -> (sparq_geo::GeoGeometry, sparq_geo::GeoGeometry) {
+    use geo::Validation;
+
+    let a = "POLYGON((-1 -1.1,-0.3 0.8,-1 0.6,-1.2 0.3,-1 -1.1))";
+    let b = "POLYGON((0.7 -0.9,0.3 -0.7,-0.2 -0.7,-1.2 -1.2,0.7 -0.9))";
+    let a = parse_wkt_literal(a).unwrap();
+    let b = parse_wkt_literal(b).unwrap();
+    a.geometry.check_validation().unwrap();
+    b.geometry.check_validation().unwrap();
+    (a, b)
+}
+
+#[test]
+fn polygon_intersection_recovers_an_empty_surface() {
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::intersection(&a, &b).unwrap();
+    assert_eq!(result.to_wkt_literal(), "MULTIPOLYGON EMPTY");
+}
+
+#[test]
+fn polygon_union_recovers_both_surfaces() {
+    use geo::{Area, Validation};
+    use geo_types::Geometry;
+
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::union(&a, &b).unwrap();
+    result.geometry.check_validation().unwrap();
+    let Geometry::MultiPolygon(polygons) = &result.geometry else {
+        panic!("expected a multipolygon, got {result:?}");
+    };
+    assert_eq!(polygons.0.len(), 2);
+    let input_area = a.geometry.unsigned_area() + b.geometry.unsigned_area();
+    assert!((polygons.unsigned_area() - input_area).abs() < 1e-8);
+    for point in ["POINT(-0.8 0.3)", "POINT(0.25 -0.85)"] {
+        assert!(geof::sf_contains(&result, &parse_wkt_literal(point).unwrap()).unwrap());
+    }
+}
+
+#[test]
 fn set_operations_crs_mismatch_still_errors() {
     let poly = "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))";
     let bng = "<http://www.opengis.net/def/crs/EPSG/0/27700> POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))";
@@ -689,7 +828,7 @@ fn buffer_metric_approximates_a_great_circle_disc() {
     // 100 km around a point at 51°N: a point 95 km north is inside, 105 km
     // north is outside (1 km of slack for the polygonal circle approximation).
     let buf = lex::buffer("POINT(0 51)", 100.0, UOM_KM).unwrap();
-    assert!(buf.contains("MULTIPOLYGON"), "got {buf}");
+    assert!(buf.starts_with("POLYGON("), "got {buf}");
     let dlat_95 = 95_000.0 / 111_194.93;
     let dlat_105 = 105_000.0 / 111_194.93;
     assert!(lex::sf_within(&format!("POINT(0 {})", 51.0 + dlat_95), &buf).unwrap());
@@ -707,11 +846,19 @@ fn buffer_grows_polygons_and_respects_units() {
     // A point 0.5° outside the polygon falls inside its 1°-buffer.
     let poly = "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))";
     let buf = lex::buffer(poly, 1.0, UOM_DEGREE).unwrap();
+    assert!(buf.starts_with("POLYGON("), "got {buf}");
     assert!(lex::sf_within("POINT(2.5 1)", &buf).unwrap());
     assert!(!lex::sf_within("POINT(3.5 1)", &buf).unwrap());
     // Radian radius: same buffer expressed in radians.
     let buf_rad = lex::buffer(poly, 1.0f64.to_radians(), UOM_RADIAN).unwrap();
     assert!(lex::sf_within("POINT(2.5 1)", &buf_rad).unwrap());
+    // A ten-metre radius near the equator reaches about 0.00009° north.
+    let metric = lex::buffer(poly, 10.0, UOM_METRE).unwrap();
+    assert!(lex::sf_within("POINT(1 2.00008)", &metric).unwrap());
+    assert!(!lex::sf_within("POINT(1 2.00010)", &metric).unwrap());
+    let separate = lex::buffer("MULTIPOINT((0 0),(10 0))", 1.0, UOM_DEGREE).unwrap();
+    assert!(separate.starts_with("MULTIPOLYGON("), "got {separate}");
+    assert!(!lex::sf_within("POINT(5 0)", &separate).unwrap());
     // Degree-unit buffering works in raw coordinate space for projected CRSs…
     let bng = "<http://www.opengis.net/def/crs/EPSG/0/27700> POINT(530000 180000)";
     let buf_bng = lex::buffer(bng, 100.0, UOM_DEGREE).unwrap();

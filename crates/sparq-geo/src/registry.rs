@@ -453,7 +453,7 @@ type GeomSetOp = fn(&GeoGeometry, &GeoGeometry) -> Result<GeoGeometry, GeoError>
 /// * `envelope` / `boundary` / `centroid` / `convexHull` `(g)` ->
 ///   `geo:wktLiteral`;
 /// * `simplify(g, tolerance)` -> Douglas–Peucker-simplified `geo:wktLiteral`;
-/// * `buffer(g, radius, unitIri)` -> `geo:wktLiteral` (a MULTIPOLYGON);
+/// * `buffer(g, radius, unitIri)` -> `geo:wktLiteral` (POLYGON or MULTIPOLYGON);
 /// * `intersection` / `union` / `difference` / `symDifference` `(g1, g2)` ->
 ///   `geo:wktLiteral` (point-set ops: polygon overlay plus the well-defined
 ///   line/point cases — see `geof` for the supported matrix);
@@ -631,7 +631,7 @@ pub fn geof_registry() -> FunctionRegistry {
         });
     }
 
-    // geof:buffer(?g, ?radius, ?unitIri) -> geo:wktLiteral (a MULTIPOLYGON).
+    // geof:buffer(?g, ?radius, ?unitIri) -> geo:wktLiteral.
     reg.register(format!("{GEOF_NS}buffer"), |args: &[Term]| {
         arity("buffer", args, 3)?;
         let g = geom_arg("buffer", args, 0)?;
@@ -901,7 +901,7 @@ mod tests {
         let inter = reg.get(&format!("{GEOF_NS}intersection")).unwrap();
         let Term::Literal(l) = inter(&[a.clone(), b.clone()]).unwrap() else { panic!("literal") };
         assert_eq!(l.datatype().as_str(), WKT_LITERAL);
-        assert!(l.value().contains("MULTIPOLYGON"), "got {}", l.value());
+        assert!(l.value().starts_with("POLYGON("), "got {}", l.value());
         // Line/point operands are now supported (sq-gn3): a point inside the
         // polygon survives; a point outside clips to an empty MULTIPOINT.
         let Term::Literal(inside) = inter(&[wkt("POINT(2 2)"), b.clone()]).unwrap() else {
@@ -934,7 +934,7 @@ mod tests {
         else {
             panic!("literal")
         };
-        assert!(l.value().contains("MULTIPOLYGON"), "got {}", l.value());
+        assert!(l.value().starts_with("POLYGON("), "got {}", l.value());
         assert!(buffer(&[wkt("POINT(0 51)"), wkt("POINT(0 0)"), metre]).is_err());
         assert!(buffer(&[wkt("POINT(0 51)"), radius, Term::NamedNode(NamedNode::new_unchecked("http://ex/furlong"))]).is_err());
     }

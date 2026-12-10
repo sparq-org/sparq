@@ -36,6 +36,34 @@ fn names(r: &sparq_engine::QueryResult, col: usize) -> Vec<String> {
 }
 
 #[test]
+fn polygon_boundary_has_the_same_wkt_for_wkt_and_gml_inputs() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix ex: <http://ex/> .
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        ex:area geo:asWKT "<http://www.opengis.net/def/crs/EPSG/0/4326> POLYGON((2 5,2 7,4 7,2 5))"^^geo:wktLiteral ;
+                geo:asGML "<gml:Polygon xmlns:gml='http://www.opengis.net/gml/3.2' srsName='EPSG:4326'><gml:exterior><gml:LinearRing><gml:posList>2 5 2 7 4 7 2 5</gml:posList></gml:LinearRing></gml:exterior></gml:Polygon>"^^geo:gmlLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let result = query_with_functions(
+        &graph,
+        &format!(
+            "{PREFIXES} PREFIX geo: <http://www.opengis.net/ont/geosparql#> \
+             SELECT (geof:boundary(?wkt) AS ?a) (geof:boundary(?gml) AS ?b) WHERE {{ \
+               ex:area geo:asWKT ?wkt ; geo:asGML ?gml . \
+             }}"
+        ),
+        &geof_registry(),
+    )
+    .unwrap();
+    let expected = r#""<http://www.opengis.net/def/crs/EPSG/0/4326> LINESTRING(2 5,2 7,4 7,2 5)"^^<http://www.opengis.net/ont/geosparql#wktLiteral>"#;
+    assert_eq!(names(&result, 0), [expected]);
+    assert_eq!(names(&result, 1), [expected]);
+}
+
+#[test]
 fn filter_distance() {
     // Cities within 400 km of London: Paris (≈343.6 km), not Lyon (≈750 km).
     let r = query_with_functions(

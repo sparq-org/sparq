@@ -323,7 +323,7 @@
       "is_extension": false,
       "label": "GeoSPARQL Compliance Benchmark",
       "note": "external 206-query community corpus, not an official OGC ETS; fixture-gated; RDFS materialization, accessor functions and query rewrite enabled",
-      "ratchet_floor": 124,
+      "ratchet_floor": 142,
       "runner": {
         "crate": "sparq-geo",
         "feature": "geosparql_rewrite,geof_accessors",
@@ -881,7 +881,7 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 8471,
+    "conformance_floor_total": 8489,
     "conformance_suites": 46,
     "extension_assertion_total": 19708,
     "extension_suites": 11
