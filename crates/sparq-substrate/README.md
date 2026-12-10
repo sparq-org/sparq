@@ -39,9 +39,10 @@ let n: Option<Num> = as_numeric(&lit);  // exact xsd:decimal (no f64 rounding)
 `"1200"^^xsd:byte` are invalid; raw boundary whitespace is invalid too.
 
 The finite tower uses `i64` integers, `i128` decimal mantissas and binary floats.
-Larger valid literals can return `None` here while validation returns `true`;
-overflow promotion is unchanged. Validation adds a lexical scan on decode;
-cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
+Larger valid literals can return `None` here while validation returns `true`.
+`Dec::checked_add` checks the sum at the greater operand scale, including when
+opposite-signed operands cancel after alignment. Validation adds a lexical scan on
+decode, and cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
 
 ## ✨ Features
 

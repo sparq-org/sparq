@@ -529,12 +529,12 @@ and rule sets, including unselected and deactivated nodes and included sets.
   NaN is least in this order; extrema retain the first member on equal values.
   `orderBy` uses the first output of each key expression.
   `sum` adds through the bounded exact decimal tower: integer-only sums stay
-  `xsd:integer`, a decimal
-  operand produces `xsd:decimal`, and float/double operands promote as in engine
-  arithmetic (a double operand produces `xsd:double`). Arithmetic overflow follows
-  the engine's floating fallback; a valid operand beyond the arithmetic tower
-  yields no sum result. `sum` ignores non-numeric and ill-typed members; empty
-  input sums to integer zero.
+  `xsd:integer` within capacity, and exact sums with a decimal operand produce
+  `xsd:decimal`. Adding zero or cancelling opposite-signed operands stays exact when
+  the sum fits at the greater operand scale. Floating operands promote as in engine
+  arithmetic. Exact addition that exceeds mantissa capacity falls back to double.
+  A valid operand beyond the arithmetic tower yields no sum result. `sum` ignores
+  non-numeric and ill-typed members. Empty input sums to integer zero.
 
 ## See also
 

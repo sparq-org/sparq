@@ -73,9 +73,9 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
   *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), pinned
   by the W3C `sparql/*` sub-suites.
-- **SHACL 1.2 node expressions** — standalone evaluation in both feature states via
-  `eval_node_expression_result(data, shapes, expr, focus, &scope)`, preserving an empty output
-  separately from evaluation failure; custom expression bodies also work in SPARQL functions.
+- **SHACL 1.2 node expressions** — in both feature states,
+  `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
+  from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
 - **SHACL Advanced Features (opt-in `shacl-af`)** — a rule **inference** step (`sh:rule` / `sh:values`, not part of
   `validate`): `sh:TripleRule`, `sh:SPARQLRule`, value rules, `sh:expression` / `sh:nodeByExpression`;
   `validate_with_domain` (and its model variant) selects asserted facts or `data ∪ inferred`. `apply_rules_in_scope` /

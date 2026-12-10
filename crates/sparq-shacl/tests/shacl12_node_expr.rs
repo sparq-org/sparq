@@ -423,6 +423,35 @@ fn sum_preserves_exact_digits_and_distinguishes_capacity_from_failure() {
 }
 
 #[test]
+fn sum_preserves_fine_scale_when_adding_zero() {
+    let tiny = format!("0.{}1", "0".repeat(40));
+    let expected = [Literal::new_typed_literal(&tiny, oxrdf::vocab::xsd::DECIMAL).into()];
+    for members in [format!("0 {tiny}"), format!("{tiny} 0")] {
+        assert_eq!(
+            eval(&format!("[shnex:sum ({members})]")).unwrap(),
+            expected,
+            "{members}"
+        );
+    }
+}
+
+#[test]
+fn sum_preserves_cancellation_at_the_decimal_capacity_boundary() {
+    let integer = "17014118346046923173168730371588410573";
+    let decimal = "17014118346046923173168730371588410572.7";
+    for (members, expected) in [
+        (format!("{integer} -{decimal}"), "0.3"),
+        (format!("{decimal} -{integer}"), "-0.3"),
+    ] {
+        assert_eq!(
+            eval(&format!("[shnex:sum ({members})]")).unwrap(),
+            [Literal::new_typed_literal(expected, oxrdf::vocab::xsd::DECIMAL).into()],
+            "{members}"
+        );
+    }
+}
+
+#[test]
 fn numeric_extrema_and_sort_refine_values_beyond_the_float_range() {
     let low = format!("1{}", "0".repeat(400));
     let high = format!("1{}1", "0".repeat(399));

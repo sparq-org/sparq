@@ -68,11 +68,39 @@ impl Dec {
         Some((a, b))
     }
 
-    /// EXACT addition, or `None` on overflow (the caller falls back to f64).
+    /// Exact addition, or `None` if the sum's mantissa overflows at the common scale.
     #[inline]
     pub fn checked_add(self, o: Dec) -> Option<Dec> {
-        let (a, b) = self.align(o)?;
-        Some(Dec { mant: a.checked_add(b)?, scale: self.scale.max(o.scale) })
+        let mant = match self.align(o) {
+            Some((a, b)) => a.checked_add(b)?,
+            None => self.add_after_alignment_overflow(o)?,
+        };
+        Some(Dec {
+            mant,
+            scale: self.scale.max(o.scale),
+        })
+    }
+
+    #[cold]
+    fn add_after_alignment_overflow(self, o: Dec) -> Option<i128> {
+        let (coarse, fine) = if self.scale < o.scale {
+            (self, o)
+        } else {
+            (o, self)
+        };
+        if coarse.mant == 0 {
+            return Some(fine.mant);
+        }
+        // Cancellation can bring an out-of-range aligned mantissa back into i128.
+        let magnitude = coarse
+            .mant
+            .unsigned_abs()
+            .checked_mul(10u128.checked_pow(fine.scale - coarse.scale)?)?;
+        if coarse.mant < 0 {
+            fine.mant.checked_sub_unsigned(magnitude)
+        } else {
+            fine.mant.checked_add_unsigned(magnitude)
+        }
     }
     /// EXACT subtraction, or `None` on overflow (the caller falls back to f64).
     #[inline]
