@@ -25,7 +25,9 @@ pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> R
     if p.request_digest != request.digest() {
         return Err("request digest".into());
     }
-    request::agreement(request, p.input_commitment)?;
+    request
+        .check_dataset_agreement(p.input_commitment)
+        .map_err(err)?;
     if let sparq_zk_query::answer::Answer::Select { rows, .. } = &p.result {
         if rows.len() > limits.released_rows() as usize {
             return Err("released result capacity".into());
@@ -87,10 +89,18 @@ pub(crate) fn verify(
             all
         }),
     };
+    let exactness = if request.stored().requirements().anchor().is_some() {
+        "agreed-dataset"
+    } else {
+        "presented-dataset"
+    };
     let mut report = json!({"rule":{"query":request.stored().query(),"planHash":hex(&plan.hash())},
         "issuers":policy.trusted_issuers,"subject":subject,"fresh":hex(request.stored().challenge().as_bytes()),"complete":true,
         "trustMembers":policy.trust_members,
-        "issuerRoot":hex(&request.issuer_root().map_err(err)?)});
+        "issuerRoot":hex(&request.issuer_root().map_err(err)?),"exactness":exactness});
+    if let Some(evidence) = request.coverage() {
+        report["coverage"] = crate::coverage::report(evidence);
+    }
     // Only enforced envelope properties are reported.
     if let Some(snapshots) = &policy.accepted_snapshots {
         report["status"] =

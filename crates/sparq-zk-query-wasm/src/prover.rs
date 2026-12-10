@@ -19,8 +19,6 @@ use sparq_zk_query::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    #[serde(rename = "request")]
-    _request: RequestWire,
     credentials: Vec<Credential>,
     clock: u64,
     #[serde(default, rename = "presentationSaltHex")]
@@ -31,10 +29,9 @@ struct Input {
     status_lists: Vec<crate::envelope::StatusList>,
 }
 pub(crate) fn prepare(input: &str) -> Result<Value> {
-    // Request/key checks precede decoding any private credential into suite cells.
-    let envelope: Value = crate::codec::parse(input)?;
-    let request_wire: RequestWire =
-        serde_json::from_value(envelope["request"].clone()).map_err(err)?;
+    // Check the request and key before deserializing the private credentials.
+    let mut envelope: Value = crate::codec::parse(input)?;
+    let request_wire = request::take_wire(&mut envelope)?;
     let request = request::restore(&request_wire)?;
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
@@ -59,6 +56,15 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
         });
     }
     let revealed_signatures = request.disclosed_signatures(&data).map_err(err)?;
+    let salt = if let Some(salt) = input.presentation_salt_hex {
+        crate::codec::word(&salt)?
+    } else {
+        let mut salt = [0; 32];
+        getrandom_latest::fill(&mut salt).map_err(err)?;
+        salt
+    };
+    let commitment = sparq_zk_query::credential::dataset_commitment(&data, salt).map_err(err)?;
+    request.check_dataset_agreement(commitment).map_err(err)?;
     let dataset = sparq_zk_query::credential::assemble_issuer_dataset(
         &data,
         &policy.trust_members,
@@ -78,15 +84,6 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
     )?;
     let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).map_err(err)?;
     let result = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).map_err(err)?;
-    let salt = if let Some(salt) = input.presentation_salt_hex {
-        crate::codec::word(&salt)?
-    } else {
-        let mut salt = [0; 32];
-        getrandom_latest::fill(&mut salt).map_err(err)?;
-        salt
-    };
-    let commitment = sparq_zk_query::credential::dataset_commitment(&data, salt).map_err(err)?;
-    request::agreement(&request, commitment)?;
     let presentation = Presentation {
         request_digest: request.digest(),
         input_commitment: commitment,

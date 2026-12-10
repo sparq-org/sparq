@@ -16,6 +16,7 @@ import { liveRuntimeHash } from './live-runtime.mjs';
 import './targets-live.mjs';
 import './consumer-live.mjs';
 import '../test/binary.live.js';
+import '../test/coverage.live.js';
 import '../test/revealed.live.js';
 import '../test/scan.live.js';
 import '../test/layout.live.js';

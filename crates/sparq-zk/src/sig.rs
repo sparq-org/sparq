@@ -1731,10 +1731,10 @@ pub fn public_key_to_hex(pk: &PublicKey) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a public key from hex. `None` on malformed/odd hex or a point that is
-/// not a valid compressed Baby-JubJub point (fail-closed).
+/// Parse a compressed Baby-JubJub public key from exactly 64 hex digits, with
+/// an optional `0x` prefix. Returns `None` for malformed encodings or points.
 pub fn public_key_from_hex(s: &str) -> Option<PublicKey> {
-    let bytes = from_hex(s)?;
+    let bytes = from_fixed_width_hex(s, 64)?;
     let pt = Affine::<EdwardsConfig>::deserialize_compressed(&bytes[..]).ok()?;
     let pk = PublicKey(pt);
     // codex #3 + sq-l15mi (audit H-1): fail-closed unless the key is a
@@ -1766,14 +1766,10 @@ pub fn signature_to_hex(sig: &Signature) -> String {
     to_hex(&bytes)
 }
 
-/// Parse a signature from hex (`compressed(R) ‖ scalar(s)`). `None` on any
-/// malformed input (fail-closed — prover-controlled bytes never panic).
+/// Parse a signature (`compressed(R) ‖ scalar(s)`) from exactly 128 hex digits,
+/// with an optional `0x` prefix. Returns `None` for malformed input.
 pub fn signature_from_hex(s: &str) -> Option<Signature> {
-    let bytes = from_hex(s)?;
-    // The compressed Edwards point is 32 bytes; the scalar is the remainder.
-    if bytes.len() < 32 {
-        return None;
-    }
+    let bytes = from_fixed_width_hex(s, 128)?;
     let (r_bytes, s_bytes) = bytes.split_at(32);
     let r = Affine::<EdwardsConfig>::deserialize_compressed(r_bytes).ok()?;
     let s_scalar = JjScalar::deserialize_compressed(s_bytes).ok()?;
@@ -1788,8 +1784,15 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-fn from_hex(s: &str) -> Option<Vec<u8>> {
+fn from_fixed_width_hex(s: &str, digits: usize) -> Option<Vec<u8>> {
     let s = s.strip_prefix("0x").unwrap_or(s);
+    if s.len() != digits {
+        return None;
+    }
+    from_hex(s)
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
     // sq-hbg7: stable-1.96 clippy `manual_is_multiple_of`.
     if !s.len().is_multiple_of(2) {
         return None;
@@ -2312,7 +2315,10 @@ mod tests {
         let h = public_key_to_hex(&pk);
         assert_eq!(public_key_from_hex(&h), Some(pk));
         assert_eq!(public_key_from_hex(&format!("0x{h}")), Some(pk));
-        assert!(public_key_from_hex("zz").is_none());
+        assert!(public_key_from_hex(&h[..62]).is_none());
+        assert!(public_key_from_hex(&format!("{h}00")).is_none());
+        assert!(public_key_from_hex(&format!("0x{h}00")).is_none());
+        assert!(public_key_from_hex(&h.replacen('0', "z", 1)).is_none());
         assert!(public_key_from_hex("abc").is_none()); // odd length
     }
 
@@ -2324,7 +2330,12 @@ mod tests {
         let h = signature_to_hex(&sig);
         let back = signature_from_hex(&h).expect("round-trips");
         assert!(verify(&pk, &m, &back), "deserialized sig verifies");
-        assert!(signature_from_hex("zz").is_none());
+        let prefixed = signature_from_hex(&format!("0x{h}")).expect("prefixed hex round-trips");
+        assert!(verify(&pk, &m, &prefixed));
+        assert!(signature_from_hex(&h[..126]).is_none());
+        assert!(signature_from_hex(&format!("{h}00")).is_none());
+        assert!(signature_from_hex(&format!("0x{h}00")).is_none());
+        assert!(signature_from_hex(&h.replacen('0', "z", 1)).is_none());
         assert!(signature_from_hex("00").is_none()); // too short for R
     }
 

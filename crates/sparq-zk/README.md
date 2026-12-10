@@ -7,10 +7,10 @@ The **engine-side ZK foundation** for [sparq](../../README.md): the off-circuit
 canonicalization, Poseidon2-BN254 per-graph commitments, graph-scoped term/triple
 field encoding, issuer signatures — including the **issuer-attested holder binding** (`sig::{holder_key_digest, commitment_message_with_holder, SecretKey::sign_commitment_with_holder}` for issuance, `sig::holder_pop_message` for the challenge-bound proof-of-possession, and `sig::in_circuit_holder_witness` for the hidden-key `holder_pok` member), whose fail-closed enforcement lives in `sparq-zk-compose`'s `verifier::{bind_holder_pop, bind_holder_pok}` under `HolderBindingPolicy` — and the `<urn:sparq:zk>` registry plumbing.
 
-Why it exists: everything here is off-circuit Rust whose outputs (BN254 field
-elements, leaf orderings, witness input sets) are exactly what the later Noir
-circuits and proof composition will consume — bit-compatible with
-`noir-lang/poseidon` and validated against the W3C `rdf-canon` test suite.
+The off-circuit outputs (BN254 field elements, leaf orderings and witness input
+sets) match what Noir circuits and proof composition consume. They are bit-compatible
+with `noir-lang/poseidon` and validated against the W3C `rdf-canon` test suite.
+Schnorr hex decoders require the fixed widths in the [usage skill](../../skills/zk-query-proofs/SKILL.md).
 
 > **Internal crate — not published** to crates.io (`publish = false`). Circuits and
 > proof composition are later deliverables; **no soundness or privacy claim** is made

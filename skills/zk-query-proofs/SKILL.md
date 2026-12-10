@@ -64,7 +64,16 @@ shape-checked base IRI, DESCRIBE policy), encodes it and descriptors under the L
 profile `local-struct-v1`, and defines a shared `ChallengeStore` contract that consumes the
 original challenge once. It has no backend, interoperable wire encoding, transport, parser,
 hash or other cryptography, ships no production challenge store, proves no cryptographic claim,
-and registers no method. See [query-method contracts](references/query-method-contracts.md).
+and registers no method. An exact, anchored request may bind an adapter-validated
+detached coverage digest using `StoredRequest::with_coverage_digest`. Such requests use
+`local-struct-v2`; the detached exact-evaluator adapters refuse them. See
+[query-method contracts](references/query-method-contracts.md) and
+[authenticated Node query coverage](../zk-query-javascript/SKILL.md).
+`sparq_zk_query::coverage::Coverage::check_document_size` checks the 64 KiB
+limit on each borrowed coverage N-Quads string. `Coverage::verify` applies the
+same limit for native callers. The shared Schnorr decoders
+`sig::public_key_from_hex` and `sig::signature_from_hex` require 64 and 128 hex
+digits respectively, with an optional `0x` prefix.
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the

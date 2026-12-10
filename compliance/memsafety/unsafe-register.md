@@ -49,7 +49,7 @@ register distinguishes two trust classes of `unsafe`:
 
 ## Register
 
-**126 `unsafe` sites** across 12 crates (the other crates contain no first-party `unsafe`).
+**128 `unsafe` sites** across 13 crates (the other crates contain no first-party `unsafe`).
 Counts and the file:line list are produced by `scripts/unsafe-gate.py --list` and
 must equal `bench/unsafe-snapshot.json`. Two crates are special allocator cases:
 **`sparq-lws-core`** (sq-gg0qq.2) ships a `forbid(unsafe_code)` lib + bin
@@ -402,15 +402,28 @@ standard toolchain. Miri does not model a `#[global_allocator]` that calls `Syst
 | `src/memory.rs:153` | `unsafe fn dealloc` | `ptr` came from this allocator with this `layout` | `System.dealloc(ptr, layout)` unchanged; holds because every `alloc`/`realloc` also forwarded to `System`. The counter decrement is balanced by construction — the allocator is installed before the first allocation, so no pointer predates it. |
 | `src/memory.rs:158` | `unsafe fn realloc` | caller's `ptr`/`layout`/`new_size` contract forwarded | `System.realloc(ptr, layout, new_size)` unchanged; only the returned pointer's nullness is inspected before recording the `layout.size()` → `new_size` delta, so a failed realloc leaves the old size counted (which it still is). |
 
+### `sparq-zk-query-wasm` — 5 sites (test-only counting allocator)
+
+The coverage admission integration test counts document-sized allocation requests
+and forwards allocation and deallocation to `System`.
+
+| File:line | Kind | Invariant relied on | Why sound / how bounded |
+|---|---|---|---|
+| `tests/coverage_admission.rs:16` | `unsafe impl GlobalAlloc for Counting` | Forward to `System` | The counter reads only the layout size. All arguments and return values pass through unchanged. |
+| `tests/coverage_admission.rs:18` | `unsafe fn alloc` | Caller provides a valid layout | The layout is forwarded unchanged to `System.alloc`. |
+| `tests/coverage_admission.rs:23` | `unsafe` block | Caller provides a valid layout | The call uses the caller's layout directly. |
+| `tests/coverage_admission.rs:27` | `unsafe fn dealloc` | Caller provides the pointer and layout from allocation | Allocations through this wrapper use `System`. |
+| `tests/coverage_admission.rs:29` | `unsafe` block | Pointer and layout match the allocation | The call forwards both arguments unchanged to `System.dealloc`. |
+
 ## NEEDS-REVIEW
 
-**None.** Every one of the 126 sites now carries a literal `// SAFETY:` comment
+**None.** Every site is documented with a `// SAFETY:` comment
 immediately preceding the `unsafe` block/impl, mechanically enforced by
 `clippy::undocumented_unsafe_blocks` (MS-G2 closed, sq-8wbn, [OPUS-4.8]) — set
 at crate root on unsafe-bearing libraries (including `sparq-lws-wasm`, sq-wubkf)
 and file-local on the `sparq-engine`, `sparq-reason`, `sparq-solid` and `sparq-mpc`
-integration tests and the `sparq-lws-core` example files that carry counting
-allocators. The 6 sites that
+integration tests, the `sparq-zk-query-wasm` coverage admission test and the
+`sparq-lws-core` example files that carry counting allocators. The 6 sites that
 previously relied on an adjacent block comment — the two `unsafe impl Send`/`Sync for
 SlotPtr` pairs (`dict.rs` + `dictspill.rs`), the `MmapMut` `from_raw_parts_mut` view, and
 the test `remove_var` — were reworded so the `// SAFETY:` token sits on the line directly

@@ -63,9 +63,9 @@ properties as well. `prepare_with_envelope_features` selects the optional consum
 
 The current suite profile opens complete credentials and checks canonical
 trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
-The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer,
-and consumes the shared challenge after proof verification and a final validity check.
+The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer, and consumes the shared challenge after proof verification and a final validity check.
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
+For `Request::with_coverage` and `Coverage::check_document_size`, see the [native usage notes](../../skills/zk-query-javascript/SKILL.md#verifying).
 
 The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.
 The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request digest, salted input commitment, signature
