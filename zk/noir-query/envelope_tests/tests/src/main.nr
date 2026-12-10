@@ -296,7 +296,8 @@ fn pinned<let N: u32>(d: Table<N, 4>, fact: TermCell, who: TermCell) -> bool {
                     d.rows[i][1],
                     from_suite_cell(envelope_core::envelope::verified_issuer_predicate()),
                 )
-                & equal_cell(d.rows[i][2], from_suite_cell(who));
+                & equal_cell(d.rows[i][2], from_suite_cell(who))
+                & equal_cell(d.rows[i][3], envelope_core::ops_core_suite::verified_issuers_graph());
             let statement = (j < d.len)
                 & equal_cell(
                     d.rows[j][1],
@@ -503,7 +504,7 @@ fn four_dataset_view(index: u32) {
                 graph,
                 from_suite_cell(envelope_core::envelope::verified_issuer_predicate()),
                 from_suite_cell(actual),
-                envelope_core::table::unbound(),
+                envelope_core::ops_core_suite::verified_issuers_graph(),
             ],
         )
             == 1,
@@ -537,7 +538,7 @@ fn four_shared_merge(cs: [OpenedCredential<64>; 4]) {
                         graph,
                         from_suite_cell(envelope_core::envelope::verified_issuer_predicate()),
                         from_suite_cell(actual),
-                        envelope_core::table::unbound(),
+                        envelope_core::ops_core_suite::verified_issuers_graph(),
                     ],
                 ],
                 len: 3,

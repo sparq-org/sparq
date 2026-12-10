@@ -3,7 +3,9 @@ PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 # 3c. GROUP BY / HAVING form
 SELECT ?lot WHERE {
-  ?g vcq:verifiedIssuer ?iss .
+  GRAPH vcq:verifiedIssuers {
+    ?g vcq:verifiedIssuer ?iss .
+  }
   FILTER(?iss IN (<urn:fictional:recycled-content:tier>,
                   <urn:fictional:recycled-content:tier-2>,
                   <urn:fictional:recycled-content:tier-3>))

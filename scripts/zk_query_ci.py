@@ -10,15 +10,31 @@ import subprocess
 
 QUERY_PREFIX = "crates/sparq-zk-query/"
 HOSTED_TESTS = (
+    "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
     "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
     "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+    "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
     "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
     "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",
     "tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings",
+    "tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope",
     "tests/authentication.rs::canonical_envelope_executes_complete_private_evidence_and_policy_controls",
     "tests/authentication.rs::converted_credential_view_cannot_be_witnessed_or_constructed",
 )
 OPERATORS = ("scan", "join", "filter", "project", "distinct", "slice", "values", "ask", "select")
+INDEXED_SCAN_CONTRACTS = (
+    "indexed_scan_rejects_a_dropped_match",
+    "indexed_scan_rejects_a_constant_match_in_output_padding",
+    "indexed_scan_rejects_an_extra_row",
+    "indexed_scan_rejects_a_wrong_payload_source",
+    "indexed_scan_rejects_a_later_source_with_consistent_payload",
+    "indexed_scan_rejects_wrong_but_inverse_hints",
+    "indexed_scan_accepts_zero_output_capacity_without_matches",
+    "indexed_scan_rejects_a_match_with_zero_output_capacity",
+    "indexed_scan_rejects_an_extra_row_with_an_empty_dataset",
+    "indexed_scan_rejects_a_later_source_after_nonmatching_rows",
+    "indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection",
+)
 ROWS_CONTRACTS = (
     "identity_named_view_excludes_default_assertions_and_inactive_rows",
     "rows_plain_string_numeric_class_is_not_a_numeric_value",
@@ -107,13 +123,30 @@ POLICY_CONTRACTS = (
     'selected_policy_refuses_an_unknown_feature_tag',
     'selected_holder_refuses_an_unknown_feature_tag',
 )
+OPENING_AND_EXPRESSION_CONTRACTS = (
+    "suite_metadata_tests::digest_default_graph_is_canonical",
+    "suite_metadata_tests::digest_opening_authenticates_the_same_signed_tree",
+    "suite_metadata_tests::digest_opening_cannot_change_a_term",
+    "suite_metadata_tests::digest_opening_cannot_change_a_term_kind",
+    "suite_metadata_tests::digest_padding_row_is_canonical",
+    "suite_metadata_tests::digest_predicate_must_be_an_iri",
+    "suite_metadata_tests::digest_subject_cannot_be_the_default_graph",
+    "expr_tests::capacity_and_error_channels_remain_distinct",
+    "expr_tests::conditional_and_coalesce",
+    "expr_tests::empty_membership_capacity_root_rejected",
+    "expr_tests::literal_dispatch_matches_recommendation",
+    "expr_binding_tests::bind_error_is_unbound",
+    "expr_binding_tests::computed_numeric_canonical_lexical",
+)
 NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
+    "ops_core_scan_tests::indexed_scan_",
+    "ops_path_tests::",
     "ops_core_tests::rows_", "ops_core_reads::", "ops_core_suite::table_identity_", "ops_core_tests::identity_",
     "ops_core_tests::expression_temporal_key_",
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",
     "ops_core_tests::expression_string_ordering_keeps_checked_payloads",
     "ops_core_envelope::",
-)
+) + OPENING_AND_EXPRESSION_CONTRACTS
 
 
 def live_tests(root: Path) -> set[str]:
@@ -170,18 +203,29 @@ def steps(root: Path, profile: str) -> list[tuple[list[str], Path]]:
     return result
 
 
+def listed_core_tests(output: str) -> set[str]:
+    names = set()
+    for line in output.splitlines():
+        words = line.split()
+        if len(words) == 2 and words[0] == "sparq_noir_query_core":
+            names.add(words[1])
+    return names
+
+
 def check_noir_listing(output: str) -> int:
-    names = {line.split()[-1] for line in output.splitlines() if len(line.split()) == 2}
+    names = listed_core_tests(output)
     required = {f"ops_core_tests::{op}_{case}" for op in OPERATORS
                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
     required |= {f"ops_core_tests::{name}" for name in ROWS_CONTRACTS}
+    required |= {f"ops_core_scan_tests::{name}" for name in INDEXED_SCAN_CONTRACTS}
+    required.update(OPENING_AND_EXPRESSION_CONTRACTS)
     if not required <= names or not any(n.startswith("ops_core_reads::") for n in names):
         raise ValueError("hosted Noir contract inventory is incomplete")
     return len(names)
 
 
 def check_policy_listing(output: str) -> None:
-    names = {line.split()[-1] for line in output.splitlines() if len(line.split()) == 2}
+    names = listed_core_tests(output)
     required = {f"ops_core_envelope::{name}" for name in POLICY_CONTRACTS}
     if not required <= names:
         raise ValueError("hosted policy contract inventory is incomplete")
@@ -214,7 +258,7 @@ def main() -> int:
     for command, cwd in commands:
         print("Running", cwd.relative_to(root), *command, flush=True)
         if command[:2] == ["nargo", "test"] and cwd == root / "zk/noir-query/core" and args.profile == "hosted":
-            listing = subprocess.run(["nargo", "test", "--list-tests", *NOIR_FILTERS], cwd=cwd, env=env,
+            listing = subprocess.run([*command, "--list-tests"], cwd=cwd, env=env,
                                      text=True, capture_output=True, check=True)
             check_noir_listing(listing.stdout)
             check_policy_listing(listing.stdout)

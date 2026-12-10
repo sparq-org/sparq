@@ -118,7 +118,7 @@ Suite conversion obtains presentation-local graph names from the shared term
 constructor. The envelope integration can call `ops_core_suite::authenticate`,
 check its returned opaque suite object, and pass it to `from_authenticated`.
 `append_verified_issuer` consumes the envelope-authenticated issuer cell and adds
-a default-only assertion. Constant-list evaluation uses `evaluate_indexed` with
+an assertion to the reserved `vcq:verifiedIssuers` named graph. Constant-list evaluation uses `evaluate_indexed` with
 the public active-length index. Canonical policy consumption uses the envelope module; graph
 dispatch retains its own admission contract.
 
@@ -140,24 +140,24 @@ when assembled from ABI-safe raw witnesses inside constrained code. Empty
 datatype capacity excludes literals; the constructor still checks metadata and
 canonical backing padding. Term identifiers and the byte encoding remain pinned.
 
-The generated query wiring uses `ops_core_envelope::open_slot` and the shared
-public-policy consumer. It accumulates holder coverage before checking signatures,
-and uses the returned issuer with `append_verified_issuer`.
+The generated query wiring uses `ops_core_envelope::open_slot_selected` and the shared
+public-policy consumer. It accumulates holder coverage before checking holder
+signatures and passes the returned issuer to `append_verified_issuer`.
 `authenticate_profile_bounded_mode` returns the same opaque suite opening for
 later envelope checks. It calls the shared Schnorr verifier in hidden mode;
 revealed mode binds the opening's message and suite signer encoding to public
 inputs and requires the unused signature witness to be zero. Global mode flags
 bind the revealed count and inactive-slot padding. Legacy hidden-only wrappers
-retain their existing signatures. The public layout and external signature
-admission live in the query crate; the native Compiler currently accepts hidden
-mode. `ops_core_expr::temporal_payload` is the shared packed-time adapter for
-operator consumers, retaining the exact zero-tail constraint.
+retain their existing signatures. The native `Compiler` and Node API support both
+modes. The query crate rebuilds the public layout from the stored request and checks
+revealed signatures on the host. `ops_core_expr::temporal_payload` is the shared
+packed-time adapter for operator consumers and retains the exact zero-tail constraint.
 
 ## Canonical table outputs
 
-Scan validates the supplied canonical bindings directly: every matching source
-binding is present, every active output has a matching source, and bindings are
-unique. Each metadata field is selected from its first matching source position.
+Indexed SCAN uses private target and source arrays to check that every matching
+source binding is present and every active output has a matching source.
+Bindings are unique. The first matching source fixes each output payload.
 `table::assert_canonicalized` checks stable canonical permutations for projection
 and SELECT. Computed occurrence ordinals preserve repeated rows and their full
 payload order. No witness-chosen permutation or source index is used; metadata
@@ -184,6 +184,19 @@ is bound at that occurrence. Complete pair coverage and complete output use
 preserve bag multiplicity; an undersized output refuses. All occurrence choices
 are computed inside the gadget.
 
+The property path gadget checks all single-step and zero-length seeds against
+the canonical endpoint table. Repetition also checks that every one-step
+extension is present. It propagates reachability from the seeds through that
+checked table, which rules out unsupported pairs even when they form a cycle.
+An undersized table fails the seed or extension check. Endpoint identity uses
+the authenticated term encoding and credential scope, and each cell's payload
+comes from the explicit seed or the first matching active graph node.
+The dataset view passed to the gadget masks rows outside the active graph.
+Default path views mask the reserved issuer slots. Named path views use the
+selected credential or issuer graph slot. Negated property sets mask excluded
+predicates, then use the closed scan relation to check distinct endpoint bindings.
+Endpoint comparisons reopen lexical values at their consumer's read site.
+
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
 
@@ -199,8 +212,9 @@ Its private construction marker excludes it from entry-point witnesses and exter
 struct construction. Generated slots return that view after their envelope checks.
 
 `ops_core::named_view(dataset)` retains the rows and graph cells and masks activity
-to authenticated named facts. Generated GRAPH scans use that view; default and
-correlated scans use the complete dataset, including the method's issuer assertions.
+to named rows. Generated GRAPH scans use that view, including the issuer rows in
+`vcq:verifiedIssuers`. Default scans, including correlated default scans, use the
+range holding only authenticated credential claims.
 
 The raw status adapter carries each evidence row's actual private depth to
 `envelope::check_status_bounded`. It uses the shared bounded path and snapshot

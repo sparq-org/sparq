@@ -81,8 +81,7 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
         "bindProof" => prover::bind(input)?,
         "statement" => {
             let input: verification::Input = codec::parse(input)?;
-            let request = request::restore(&input.request)?;
-            verification::statement(&request, &input.presentation)?
+            verification::statement(&request::restore(&input.request)?, &input.presentation)?
         }
         "auditArtifact" => {
             let input: Value = codec::parse(input)?;

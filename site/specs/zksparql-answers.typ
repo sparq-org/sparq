@@ -102,7 +102,8 @@ This document uses the RDF 1.2 terms #emph[RDF dataset], #emph[graph], #emph[IRI
   the proof method states. The methods in this document use the RDF merge
   #cite("RDF12-SEMANTICS") of the credentials' graphs as the default graph, which keeps each
   credential's blank nodes apart. The credential statement profile also gives each credential
-  a named graph and adds its verified issuer to the default graph (@sec-envelope-draft).
+  a named graph and collects verified issuer assertions in one reserved named graph
+  (@sec-envelope-draft).
 / Dataset commitment: A digest that fixes the input dataset without revealing it. It includes
   a random salt chosen by the holder, so equal datasets do not give equal commitments unless
   the same salt is reused.
@@ -745,8 +746,10 @@ method implementing this profile MUST open every quad of every selected credenti
 credential MUST contain only a default graph; a credential containing a named graph MUST be
 refused. The method assigns each credential a distinct presentation-local blank node graph name,
 scopes its blank nodes to that credential, and places its triples in that named graph. The
-default graph is the RDF merge of those graphs, with duplicate triples collapsed, plus exactly
-one method-asserted triple per credential:
+default graph is the RDF merge of the credential graphs, with duplicate triples collapsed. The
+method adds one named graph, `vcq:verifiedIssuers`
+(`https://w3id.org/sparq/vcq#verifiedIssuers`), containing exactly one method-asserted triple per
+credential:
 
 ```sparql
 ?credentialGraph vcq:verifiedIssuer ?verifiedIssuer .
@@ -757,9 +760,10 @@ predicate MUST be refused. The assertion's subject is the credential's assigned 
 object MUST be an IRI, with exactly the spelling of the issuer in the trust-set member whose key
 actually verified the credential, and in the credential's `issuer` or `issuer.id`. A non-IRI
 issuer or a different spelling MUST be refused. There is no case folding, trailing-slash change
-or `did:` rewriting; a `did:web:` issuer remains a `did:web:` IRI. The assertion is in the
-default graph, outside `GRAPH` blocks. `GRAPH` uses a variable because the graph name is a blank
-node. The graph name is the suite-domain hash of the two unsigned big-endian halves of the
+or `did:` rewriting; a `did:web:` issuer remains a `did:web:` IRI. Ordinary graph patterns
+read only the credential merge. `GRAPH ?g` ranges over all named graphs, including
+`vcq:verifiedIssuers`. A credential graph is addressed through a variable because its name is
+a blank node. The graph name is the suite-domain hash of the two unsigned big-endian halves of the
 public request digest and the credential index; its blank-node scope is that index plus one.
 The request digest MUST supply this scope; a private presentation value MUST NOT replace it.
 Different request digests change graph names. Reusing a request repeats its graph names.
@@ -775,7 +779,7 @@ fact, for example:
 
 ```sparql
 GRAPH ?c { ?payment ex:status ex:Returned }
-?c vcq:verifiedIssuer <https://bank.example/> .
+GRAPH vcq:verifiedIssuers { ?c vcq:verifiedIssuer <https://bank.example/> . }
 ```
 
 A query that does not select or pin the issuer does not require its identity to be released. A

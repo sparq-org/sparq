@@ -23,7 +23,30 @@ pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
 const BACKEND: &str = "urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324";
 const VCQ: &str = "https://w3id.org/sparq/vcq#";
 
+/// How the verifier checks the issuer signatures for an authenticated request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SignatureMode {
+    /// The circuit verifies the issuer signatures privately.
+    #[default]
+    Hidden,
+    /// The verifier checks disclosed signatures over the public credential messages.
+    Revealed,
+}
+impl SignatureMode {
+    /// The authenticated circuit's public signature mode word.
+    pub fn word(self) -> u8 {
+        u8::from(self == Self::Hidden)
+    }
+}
+
 /// Immutable verifier request. No field is obtained from the presentation.
+///
+/// The ambiguous unauthenticated constructor is unavailable:
+///
+/// ```compile_fail,E0599
+/// use sparq_zk_query::request::Request;
+/// let _ = Request::new;
+/// ```
 #[derive(Clone, Debug)]
 pub struct Request {
     stored: StoredRequest,
@@ -38,6 +61,7 @@ pub struct Request {
     table_row_bounds: Option<Vec<u32>>,
     opening_profile: OpeningProfile,
     envelope_features: EnvelopeFeatures,
+    signature_mode: SignatureMode,
 }
 
 /// The one trusted plan reconstruction shared by request construction and `Request::plan`.
@@ -84,7 +108,14 @@ pub fn descriptor(plan: &Plan, key: &[u8]) -> Result<MethodDescriptor, Error> {
 }
 
 impl Request {
-    pub fn new(stored: StoredRequest, bounds: Bounds, key: Vec<u8>) -> Result<Self, Error> {
+    /// Construct an unauthenticated request for operator fixtures only.
+    /// This request cannot produce an authenticated proof. Supported proof routes
+    /// require [`Self::new_authenticated`] or its authenticated variants.
+    pub fn new_operator_fixture(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+    ) -> Result<Self, Error> {
         Self::new_inner(stored, bounds, key, None, None)
     }
     /// Store the verifier's authoritative issuer-set root, never a presentation value.
@@ -314,15 +345,12 @@ impl Request {
         if requirements.methods() != [descriptor(&plan, &key)?] {
             return Err(Error::Invalid("method descriptor".into()));
         }
-        let canonical_rdf =
-            canonical_request(&stored, bounds, &plan, &key, envelope.as_ref(), table_rows)?;
-        let digest = Sha256::digest(canonical_rdf.as_bytes()).into();
-        Ok(Self {
+        let mut request = Self {
             stored,
             bounds,
             key,
-            digest,
-            canonical_rdf,
+            digest: [0; 32],
+            canonical_rdf: String::new(),
             envelope,
             envelope_policy: None,
             credential_quad_bounds,
@@ -330,7 +358,94 @@ impl Request {
             table_row_bounds: table_rows.map(<[u32]>::to_vec),
             opening_profile,
             envelope_features,
-        })
+            signature_mode: SignatureMode::Hidden,
+        };
+        request.bind_canonical_request(&plan)?;
+        Ok(request)
+    }
+    /// Select the verifier's signature mode and bind it to the request digest.
+    /// The plan and key are shared by both modes.
+    pub fn with_signature_mode(mut self, mode: SignatureMode) -> Result<Self, Error> {
+        if self.signature_mode != mode {
+            self.envelope_inputs()?;
+            self.signature_mode = mode;
+            self.bind_canonical_request(&self.plan()?)?;
+        }
+        Ok(self)
+    }
+    fn bind_canonical_request(&mut self, plan: &Plan) -> Result<(), Error> {
+        self.canonical_rdf = canonical_request(self, plan)?;
+        self.digest = Sha256::digest(self.canonical_rdf.as_bytes()).into();
+        Ok(())
+    }
+    pub fn signature_mode(&self) -> SignatureMode {
+        self.signature_mode
+    }
+    /// Collect ordered issuer signatures for the presentation in revealed mode.
+    pub fn disclosed_signatures(
+        &self,
+        credentials: &[crate::credential::Credential],
+    ) -> Result<Vec<crate::statement::RevealedSignature>, Error> {
+        match self.signature_mode {
+            SignatureMode::Hidden => Ok(Vec::new()),
+            SignatureMode::Revealed => {
+                self.check_revealed_count(credentials.len())?;
+                crate::statement::RevealedSignature::collect(credentials)
+            }
+        }
+    }
+    /// Check the presentation's mode against this request and verify the disclosed
+    /// signatures before reconstructing public inputs. The proof checks the full
+    /// issuer, verification method and signer key against the stored issuer root.
+    pub fn revealed_inputs(
+        &self,
+        presentation: &crate::presentation::Presentation,
+    ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        let signatures = &presentation.revealed_signatures;
+        self.check_signature_disclosure(presentation.signature_mode, signatures.len())?;
+        if self.signature_mode == SignatureMode::Hidden {
+            return Ok(None);
+        }
+        if let Some(policy) = &self.envelope_policy {
+            for signature in signatures {
+                if !policy
+                    .trust_members
+                    .iter()
+                    .any(|member| member.key == signature.key)
+                {
+                    return Err(Error::Invalid("revealed issuer key is untrusted".into()));
+                }
+            }
+        }
+        crate::statement::RevealedInputs::verify(signatures).map(Some)
+    }
+    /// Check presentation mode and slot limits before decoding signature evidence.
+    pub fn check_signature_disclosure(&self, mode: u8, count: usize) -> Result<(), Error> {
+        if mode != self.signature_mode.word() {
+            return Err(match self.signature_mode {
+                SignatureMode::Hidden => Error::Unsupported("hidden suite signature mode".into()),
+                SignatureMode::Revealed => {
+                    let received = if mode == SignatureMode::Hidden.word() {
+                        "hidden"
+                    } else {
+                        "unknown"
+                    };
+                    Error::Invalid(format!(
+                        "signature mode mismatch: expected revealed (0), received {received} ({mode})"
+                    ))
+                }
+            });
+        }
+        if self.signature_mode == SignatureMode::Hidden && count != 0 {
+            return Err(Error::Invalid("hidden mode has revealed signatures".into()));
+        }
+        self.check_revealed_count(count)
+    }
+    fn check_revealed_count(&self, count: usize) -> Result<(), Error> {
+        if count > self.bounds.credentials as usize {
+            return Err(Error::Capacity("revealed credential count".into()));
+        }
+        Ok(())
     }
     pub fn issuer_root(&self) -> Result<[u8; 32], Error> {
         Ok(self.envelope_inputs()?.issuer_root)
@@ -369,15 +484,7 @@ impl Request {
             .stored
             .with_coverage_digest(coverage.digest())
             .map_err(Error::Protocol)?;
-        self.canonical_rdf = canonical_request(
-            &self.stored,
-            self.bounds,
-            &plan,
-            &self.key,
-            self.envelope.as_ref(),
-            self.table_row_bounds.as_deref(),
-        )?;
-        self.digest = Sha256::digest(self.canonical_rdf.as_bytes()).into();
+        self.bind_canonical_request(&plan)?;
         self.coverage = Some(coverage);
         Ok(self)
     }
@@ -433,14 +540,9 @@ impl Request {
     }
 }
 
-fn canonical_request(
-    stored: &StoredRequest,
-    b: Bounds,
-    plan: &Plan,
-    key: &[u8],
-    envelope: Option<&crate::statement::EnvelopeInputs>,
-    table_rows: Option<&[u32]>,
-) -> Result<String, Error> {
+fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
+    let stored = &request.stored;
+    let b = request.bounds;
     let mut rdf = String::new();
     let mut triple = |subject: &str, predicate: &str, object: String| {
         rdf.push_str(&format!("{subject} <{predicate}> {object} .\n"));
@@ -468,7 +570,7 @@ fn canonical_request(
     triple("_:r", &format!("{VCQ}query"), literal(stored.query()));
     triple("_:r", &format!("{VCQ}proofMethod"), "_:m".into());
     triple("_:m", &format!("{VCQ}method"), format!("<{METHOD}>"));
-    triple("_:m", &format!("{VCQ}verificationKey"), bytes(key));
+    triple("_:m", &format!("{VCQ}verificationKey"), bytes(&request.key));
     // The local structural encoding is an explicitly named method parameter,
     // never substituted for the request's RDF canonicalization.
     let mut parameters = serde_json::json!({
@@ -480,10 +582,14 @@ fn canonical_request(
         "storedRequestEncoding":sparq_query_protocol::stored_request_encoding_profile(stored),
         "storedRequest":URL_SAFE_NO_PAD.encode(sparq_query_protocol::encode_stored_request(stored)),
     });
-    if let Some(rows) = table_rows {
+    // Omission is the canonical encoding of the original hidden mode.
+    if request.signature_mode == SignatureMode::Revealed {
+        parameters["signatureMode"] = serde_json::json!("revealed");
+    }
+    if let Some(rows) = &request.table_row_bounds {
         parameters["tableRowBounds"] = serde_json::json!(rows);
     }
-    if let Some(policy) = envelope {
+    if let Some(policy) = &request.envelope {
         parameters["issuerRoot"] = serde_json::json!(URL_SAFE_NO_PAD.encode(policy.issuer_root));
         parameters["envelope"] = serde_json::json!(policy
             .words()?

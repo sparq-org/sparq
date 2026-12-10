@@ -31,7 +31,8 @@ fn suite_constants_for_closed_profile_match() {
     );
     assert_eq!(VERIFIED_ISSUER, sparq_zk_query::credential::VERIFIED_ISSUER);
     assert!(source.contains("crate::term::credential_graph"));
-    assert!(source.contains("crate::ops_core_suite::VERIFIED_ISSUER_ENCODING"));
+    assert!(source.contains("crate::ops_core_suite::issuer_predicate()"));
+    assert!(source.contains("crate::ops_core_suite::verified_issuers_graph()"));
     let issuer=SuiteEncoder.encode(&fixture_support::iri(ISSUER)).unwrap();
     let suite_source=std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk/noir-query/core/src/suite_constants.nr")).unwrap();
     assert!(suite_source.contains(&format!("0x{}",issuer.enc.iter().map(|b|format!("{b:02x}")).collect::<String>())));

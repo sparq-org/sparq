@@ -12,6 +12,8 @@ The package build generates bindings from source; no WebAssembly binary is track
 synchronous proof, atomic challenge-store and clock callbacks. Rust checks the
 stored request, reconstructs the statement, checks the catalogue key, calls the
 proof verifier, checks validity again and consumes the original challenge last.
+For a stored revealed-mode request, Rust also checks the disclosed issuer
+Schnorr signatures before invoking the proof verifier.
 The callbacks carry proof-system and storage operations; they do not evaluate queries.
 
 The native reference bridge accepts JSON on standard input:
@@ -36,7 +38,9 @@ openings against verifier-accepted snapshots); bearer requests need none.
 Verifier-supplied trust members bind issuer IRIs, verification methods and keys.
 Request construction, dataset assembly and authorization paths use the native
 typed policy APIs. Signed credentials must contain the matching canonical root
-and issuer properties and signed verification-method metadata.
+and issuer properties and signed verification-method metadata. The default graph
+uses the merged credential claims. The method exposes its verified-issuer
+assertions through the reserved `vcq:verifiedIssuers` named graph.
 
 For a covered request, the adapter verifies the detached credential against the
 configured authority, scope and dataset commitment. It stores the verifier's

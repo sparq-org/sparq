@@ -156,6 +156,7 @@
       "@id": "sec:proofValue",
       "@type": "sec:multibase"
     },
+    "verifiedIssuers": "vcq:verifiedIssuers",
     "verifiedIssuer": {
       "@id": "vcq:verifiedIssuer",
       "@type": "@id"

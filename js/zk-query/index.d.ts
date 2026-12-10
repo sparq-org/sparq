@@ -25,8 +25,11 @@ export interface CoveragePolicy {
   scope: CoverageScope;
   credential: Credential;
 }
+export type SignatureMode = 'hidden' | 'revealed';
 export interface Policy {
   bounds: Bounds; trustedIssuers: string[]; trustMembers: TrustMember[]; audience: string;
+  /** Defaults to hidden. Revealed mode discloses linkable issuer signature evidence. */
+  signatureMode?: SignatureMode;
   notBefore?: number; notAfter?: number; credentialQuadBounds?: number[];
   inputCommitment?: string; maxPresentationBytes?: number; maxResultSize?: number;
   /** Detached coverage evidence for the explicit inputCommitment. */
@@ -54,8 +57,18 @@ export interface Request {
   coverageCheckedAt?: number;
 }
 export type QueryResult = { boolean: boolean } | { variables: string[]; rows: (string | null)[][] };
+export interface RevealedSignature {
+  /** Signed credential digest as a 32-byte big-endian field word in hex. */
+  message: string;
+  /** The signer's compressed public key in hex. */
+  publicKey: string;
+  /** The issuer Schnorr signature in hex. */
+  signatureHex: string;
+}
 export interface Presentation {
-  requestDigest: string; inputCommitment: string; signatureMode: number;
+  requestDigest: string; inputCommitment: string; signatureMode: 0 | 1;
+  /** Ordered by credential slot. Omitted in hidden mode and when there are no credentials. */
+  revealedSignatures?: RevealedSignature[];
   result: QueryResult; proof: string;
 }
 export interface VerificationReport {

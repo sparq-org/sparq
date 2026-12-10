@@ -18,13 +18,18 @@ fn root() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../")
 }
 fn corpus() -> Value {
-    serde_json::from_str(
+    let mut corpus: Value = serde_json::from_str(
         &std::fs::read_to_string(
             root().join("zk/sparql-evaluator/fixtures/conformance/cases.json"),
         )
         .unwrap(),
     )
-    .unwrap()
+    .unwrap();
+    let local: Vec<Value> =
+        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
+            .unwrap();
+    corpus["cases"].as_array_mut().unwrap().extend(local);
+    corpus
 }
 fn merged_manifest() -> Value {
     let mut m: Value = serde_json::from_str(
@@ -89,6 +94,17 @@ const B: Bounds = Bounds {
     quads_per_credential: 16,
     rows_per_table: 4,
 };
+
+#[test]
+fn workspaces_for_the_same_plan_can_coexist() {
+    let plan = lower("ASK {}", B).unwrap();
+    let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+    let first = Workspace::new(&package);
+    let second = Workspace::new(&package);
+    assert_ne!(first.0, second.0);
+    drop(first);
+    assert!(second.0.join("Nargo.toml").is_file());
+}
 
 #[test]
 fn manifest_covers_the_corpus_without_overstating_and_never_lowers_the_floor() {
@@ -396,10 +412,45 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
     ) else {
         return;
     };
+    execute_corpus_cases(|fixture| !is_property_path_case(fixture));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn property_path_corpus_executes_with_altered_witness_controls() {
+    let Some(gate) = support::gate(
+        "property_path_corpus_executes_with_altered_witness_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    execute_corpus_cases(is_property_path_case);
+    support::complete(gate);
+}
+
+fn is_property_path_case(fixture: &Value) -> bool {
+    fixture["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| {
+            let name = feature.as_str().unwrap();
+            name.starts_with("paths_") || name == "nullable_path_composition"
+        })
+}
+
+fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
     let corpus = corpus();
     let manifest = merged_manifest();
     let mut workspaces = std::collections::BTreeMap::new();
-    for fixture in corpus["cases"].as_array().unwrap() {
+    let mut executed = 0;
+    for fixture in corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| in_scope(f))
+    {
         let entry = manifest["cases"]
             .as_array()
             .unwrap()
@@ -452,34 +503,15 @@ fn corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
                 fixture["id"]
             );
         }
-        let mut controls = 0;
-        let result_line = input.lines().find(|l| l.starts_with("result = ")).unwrap();
-        if matches!(trace.result, ResultValue::Ask(_)) {
-            let changed = input.replace(
-                result_line,
-                if result_line == "result = true" {
-                    "result = false"
-                } else {
-                    "result = true"
-                },
-            );
-            assert!(driver.execute(&changed, "altered_result").is_err());
-            controls += 1;
-        } else {
-            for (position, _) in result_line.match_indices("enc = \"0x") {
-                let mut changed = result_line.as_bytes().to_vec();
-                let p = position + "enc = \"0x".len() + 63;
-                changed[p] = if changed[p] == b'1' { b'2' } else { b'1' };
-                let changed = input.replace(result_line, &String::from_utf8(changed).unwrap());
-                assert!(driver.execute(&changed, "altered_result").is_err());
-                controls += 1;
-            }
-        }
-        assert!(controls > 0);
-        let changed = input.replace("request_digest = [7,", "request_digest = [8,");
-        assert!(driver.execute(&changed, "altered_public").is_err());
+        fixture_support::assert_result_refused(&driver, &trace, |changed| {
+            prover_toml(&plan, &data, &FixtureEncoder, changed, [7; 32], [3; 32]).unwrap()
+        });
+        let alternate = prover_toml(&plan, &data, &FixtureEncoder, &trace, [8; 32], [3; 32]).unwrap();
+        fixture_support::assert_digest_refused(&driver, &input, &alternate);
+        executed += 1;
+        eprintln!("Corpus execution and controls passed for {}", fixture["id"]);
     }
-    support::complete(gate);
+    assert!(executed > 0, "no admitted corpus cases executed");
 }
 
 #[test]

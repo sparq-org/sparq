@@ -11,7 +11,7 @@ use sparq_zk_query::{
     envelope_policy::{AcceptedSnapshots, HolderBinding, PolicyInput, TrustMember},
     lower::lower,
     plan::{EnvelopeFeatures, Plan, ResultForm},
-    request::{self, Request},
+    request::{self, Request, SignatureMode},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -54,6 +54,12 @@ impl Limits {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SignatureModeWire {
+    Hidden,
+    Revealed,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Policy {
@@ -62,6 +68,8 @@ pub(crate) struct Policy {
     #[serde(default)]
     pub trust_members: Vec<TrustMemberWire>,
     pub audience: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_mode: Option<SignatureModeWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +101,9 @@ pub(crate) struct Policy {
 impl Policy {
     pub fn normalize(&self) -> Result<Self> {
         let mut p = self.clone();
+        if p.signature_mode == Some(SignatureModeWire::Hidden) {
+            p.signature_mode = None;
+        }
         if p.opening_profile.as_deref() == Some(OpeningProfile::default().name()) {
             p.opening_profile = None;
         }
@@ -359,6 +370,12 @@ fn native(
         p.profile()?,
         p.table_row_bounds.as_deref(),
     )
+    .and_then(|request| {
+        request.with_signature_mode(match p.signature_mode {
+            Some(SignatureModeWire::Revealed) => SignatureMode::Revealed,
+            Some(SignatureModeWire::Hidden) | None => SignatureMode::Hidden,
+        })
+    })
     .map_err(err)?;
     match coverage {
         Some((coverage, issued_at)) => request.with_coverage(coverage, issued_at).map_err(err),
@@ -556,6 +573,44 @@ mod coverage_tests {
             .err()
             .unwrap()
             .contains("coverage signature"));
+    }
+
+    #[test]
+    fn covered_request_binds_revealed_signature_mode() {
+        let fixture = fixture();
+        let hidden_policy = policy(&fixture, 1).normalize().unwrap();
+        let coverage = hidden_policy.validated_coverage().unwrap().unwrap();
+        let key = bytes(&fixture.verification_key).unwrap();
+        let hidden = native(
+            &fixture.query,
+            &hidden_policy,
+            &fixture.nonce,
+            &key,
+            Some((coverage.clone(), 2)),
+        )
+        .unwrap();
+        let mut revealed_policy = hidden_policy;
+        revealed_policy.signature_mode = Some(SignatureModeWire::Revealed);
+        let revealed = native(
+            &fixture.query,
+            &revealed_policy,
+            &fixture.nonce,
+            &key,
+            Some((coverage.clone(), 2)),
+        )
+        .unwrap();
+        let covered_after_mode = hidden
+            .clone()
+            .with_signature_mode(SignatureMode::Revealed)
+            .unwrap();
+        let uncovered = native(&fixture.query, &revealed_policy, &fixture.nonce, &key, None)
+            .unwrap();
+
+        assert_eq!(revealed.signature_mode(), SignatureMode::Revealed);
+        assert_eq!(revealed.stored().coverage_digest(), Some(&coverage.digest()));
+        assert_eq!(revealed.digest(), covered_after_mode.digest());
+        assert_ne!(revealed.digest(), hidden.digest());
+        assert_ne!(revealed.digest(), uncovered.digest());
     }
 
     #[test]

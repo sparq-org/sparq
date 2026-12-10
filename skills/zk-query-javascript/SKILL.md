@@ -22,17 +22,45 @@ Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain
 public parameters, while capacities select a compiled shape.
+The reserved issuer graph changes the plan encoding and all catalogue plan hashes.
+Finish outstanding requests with the issuing package version or issue fresh requests
+after upgrading.
+Reissue requests for the one-row authenticated smoke profile after its plan
+identity migration. Its verification key remains the same.
+
+Set `policy.signatureMode` to `'revealed'` when creating the stored request to
+disclose each credential's issuer Schnorr signature, signed digest word and
+signer public key. These appear in credential-slot order in
+`presentation.revealedSignatures` and link presentations of the same
+credential. The verifier checks the signatures against trusted keys and the
+proof checks the openings and issuer membership. The default `'hidden'`
+keeps the issuer signature and per-slot signer key as private witnesses.
+The circuit computes the signed digest and checks the signature. Both modes
+keep credential openings, presentation salts and query traces private. The stored request
+binds the mode to its digest and both modes use the same catalogue key.
+The verification report lists the authorized roster in both modes. The revealed
+presentation identifies the actual signer in each credential slot. The released
+answer or roster can identify the signer even when hidden mode omits the disclosures.
+A disclosure list larger than `policy.bounds.credentials` receives a `revealed credential count`
+capacity refusal before verification.
 
 The native prover runs on the holder's machine as child processes, offline.
 Set `SPARQ_NARGO` and `SPARQ_BB`, or pass
 `backend: { type: 'native', nargoPath, bbPath }`; environment defaults are absent.
-The package requires the pinned version and digest for the native platform.
+The supported native platforms are `linux-x64`, `darwin-arm64` (Apple Silicon)
+and `darwin-x64` (Intel macOS), selected by Node's `process.platform` and
+`process.arch`. Other platforms refuse with
+`ProverRefusal: native platform has no binary pin`.
+The package requires nargo `1.0.0-beta.21` and bb `5.0.0-nightly.20260324`, with
+the platform's pinned executable SHA-256. Download and extract the official
+release archives listed in the [package README](../../js/zk-query/README.md#prover-backends-and-catalogue),
+then supply the `nargo` and `bb` paths. Pins hash executables, not archives.
 It copies binaries and witness material into private temporary directories and
 removes them afterwards. It does not send credentials to a proving service.
 `backend: 'wasm'` is opt-in and refuses entries outside its supported catalogue.
 Measured authenticated entries admit it and run the same proof and refusal
 contracts in the live suite, including queries spanning credentials. Native
-remains the default. The six Solid App Suite targets are catalogued with full
+remains the default. The `target-*` Solid App Suite entries are catalogued with full
 envelopes (holder binding on insurance and trial) and prove natively only.
 The WebAssembly prover is bounded at a dyadic circuit size of 2^21 and refuses
 larger programs up front; compiler key agreement is claimed up to that bound.
@@ -51,7 +79,21 @@ must equal `trustedIssuers`. Rust derives its canonical authorization root and
 membership paths. Signed graphs must include a VerifiableCredential root and
 issuer IRI, and the proof configuration must name the authorized verification
 method. Issuance preserves the supplied graph; it adds no envelope properties.
-Canonical evaluation includes the method's authenticated issuer assertions.
+Default graph patterns read the merged credential claims. In issuer-scoped
+queries, join the credential graph label to an assertion in the reserved graph.
+
+```sparql
+PREFIX vcq: <https://w3id.org/sparq/vcq#>
+SELECT ?s WHERE {
+  GRAPH ?g { ?s <urn:claim> ?o }
+  GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }
+}
+```
+
+`GRAPH ?g` ranges over each credential graph and `vcq:verifiedIssuers`. The Node
+package accepts catalogued plan shapes. For EXISTS and NOT EXISTS, the compiler
+refuses a subquery that uses an outer variable and omits it from its projection,
+or an OPTIONAL right operand that uses an outer variable.
 Optional
 `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
@@ -127,7 +169,12 @@ A source checkout builds bindings and pinned CRS with
 `node js/zk-query/scripts/build.mjs`; circuit regeneration is a separate
 `build-circuits.mjs` maintainer operation. Consumer tarballs are self-contained.
 `CARGO_BUILD_JOBS` also limits concurrent native catalogue compilations; unset
-means serial. Completed cache entries are checked against the committed pins.
+means serial. Generated sources, the library bundle and the toolchain pins
+together select the cache entry. Rebuilt programs and keys are checked against
+the committed pins. A changed source bundle requires a full catalogue selection
+for `--write-pins`. With an unchanged bundle, omitted plans must still match
+their generated build-input pins. The builder publishes under a lock after
+every selected build succeeds and the catalogue revision still matches.
 After rebuilding, regenerate every plan, key and fixture together; the catalogue
 test rejects stale assets and examples whose Rust-derived plan differs.
 The toolchain workflow's package job rebuilds the catalogue, runs the offline
@@ -145,3 +192,29 @@ salt as `backend: { type: 'native', presentationSaltHex }` (or the corresponding
 WebAssembly option). The salt is a full hexadecimal byte string, goes only into
 private witness inputs, and is checked against the stored commitment in Rust.
 Omitting this prover option draws a fresh random presentation salt.
+
+The consumer catalogue examples in
+[`consumer-cases.mjs`](../../js/zk-query/scripts/consumer-cases.mjs) include the
+sequential insurance count/completeness query, insurance NOT EXISTS without
+period checks, trial with its medication-complete flag, the original unscoped
+MIN comparison, and single-issuer degree IN with either the degree or only the
+subject projected. The degree policy has plans for strings, canonical integers
+and timezone-free dates. The first three preserve the consumer expressions and
+use credential GRAPH scopes with issuer matches in `vcq:verifiedIssuers`.
+Trial retains both age bindings and admits the full medication list.
+Native tests prove true and false releases, including a recycled fraction of
+0.29. The original MIN query checks only figures presented: it does not establish
+supplier participation or a common lot. Use `target-recycled-min` for the scoped
+lot and the distinct-issuer/value count conditions. Neither query establishes
+completeness beyond presented signed roots. Research grade, not externally audited.
+
+Native witness execution gives the pinned compiler a private process home under
+its temporary work directory, including its dependency-cache lock. Catalogue
+builds use a private home under their selected `--cache` directory. The parent
+process home is unchanged; vendored source dependencies need no shared home cache.
+
+The trial catalogue policy assumes one subject with one age, diagnosis and
+completeness value in its credential: its outer tables use the smallest two-row bucket, while the
+medication scan and filter retain their full list capacity. The pinned plan
+admits up to sixteen exclusion constants. A dataset exceeding
+any table bucket refuses; the query expressions are unchanged.

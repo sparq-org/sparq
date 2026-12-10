@@ -20,36 +20,37 @@ pub(crate) struct Input {
 }
 
 pub(crate) fn statement(request: &Request, presentation: &PresentationWire) -> Result<Value> {
-    let p = presentation.native()?;
+    let limits = request.stored().requirements().resources();
+    let p = presentation.native(request)?;
     if p.request_digest != request.digest() {
         return Err("request digest".into());
     }
-    request.check_dataset_agreement(p.input_commitment).map_err(err)?;
-    let limits = request.stored().requirements().resources();
+    request
+        .check_dataset_agreement(p.input_commitment)
+        .map_err(err)?;
     if let sparq_zk_query::answer::Answer::Select { rows, .. } = &p.result {
         if rows.len() > limits.released_rows() as usize {
             return Err("released result capacity".into());
         }
     }
-    if p.encoded().map_err(err)?.len() > limits.presentation_bytes() as usize
-        || serde_json::to_vec(presentation).map_err(err)?.len()
-            > limits.presentation_bytes() as usize
-    {
+    if p.encoded().map_err(err)?.len() > limits.presentation_bytes() as usize {
         return Err("presentation bytes capacity".into());
     }
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
+    let revealed = request.revealed_inputs(&p).map_err(err)?;
     let statement = Statement {
         request_digest: request.digest(),
         input_commitment: p.input_commitment,
-        signature_mode: p.signature_mode,
+        signature_mode: request.signature_mode().word(),
         result: p.result.encode(&SuiteEncoder).map_err(err)?,
     };
     let public = Layout::new(&plan)
-        .reconstruct_authenticated_with_envelope(
+        .reconstruct_authenticated_mode(
             &plan,
             &statement,
             &request.envelope_inputs().map_err(err)?,
+            revealed.as_ref(),
         )
         .map_err(err)?;
     Ok(

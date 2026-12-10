@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- Aggregation --------------------------------------------------------------
 
@@ -208,9 +209,32 @@ pub(super) fn group_aggregate(
 /// it in aggregate evaluation and function dispatch; it is never a user-registrable IRI.
 pub(crate) const MULTIPLICITY_FN_IRI: &str = "urn:sparq:fn:multiplicity";
 
+// BGP joins retain blank-node and triple-term witnesses, including hidden
+// sequence midpoints. Solution mapping identity uses only query variables.
+fn solution_columns(b: &Bindings) -> Option<Vec<usize>> {
+    let visible = |v: &Variable| !is_witness_variable(v);
+    if b.vars.iter().all(visible) {
+        return None;
+    }
+    Some(
+        b.vars
+            .iter()
+            .enumerate()
+            .filter_map(|(i, v)| visible(v).then_some(i))
+            .collect(),
+    )
+}
+
+fn solution_key<'a>(row: &'a Row, columns: Option<&[usize]>) -> Cow<'a, Row> {
+    match columns {
+        Some(columns) => Cow::Owned(columns.iter().map(|&i| row[i]).collect()),
+        None => Cow::Borrowed(row),
+    }
+}
+
 /// (sq-v411r, survey §B2) The DISTINCT solutions of a group paired with each
 /// one's bag cardinality (`multiplicity(μ|Ω)`): `(ri, card)` is a representative row index
-/// for a distinct solution mapping and how many rows in `members` are byte-identical to it,
+/// for a distinct solution mapping and how many rows in `members` represent it,
 /// in first-seen order. Returns `None` (and does NO work) unless `expr` actually calls
 /// `MULTIPLICITY()`, so an aggregate that never references it pays nothing and folds the
 /// full bag exactly as before.
@@ -220,26 +244,26 @@ pub(crate) const MULTIPLICITY_FN_IRI: &str = "urn:sparq:fn:multiplicity";
 /// DISTINCT elements weighted by `multiplicity`, so `SUM(?x * MULTIPLICITY())` must visit
 /// `?x=10` once (with multiplicity 3), not three times — otherwise a value occurring `k`
 /// times would contribute `k²·x` instead of `k·x`. With this collapse the standard identity
-/// `SUM(?x * MULTIPLICITY()) == SUM(?x)` (over the bag) holds. Solution identity is the
-/// whole row, matching `COUNT(DISTINCT *)`; BGP matching is bag semantics, so duplicate
+/// `SUM(?x * MULTIPLICITY()) == SUM(?x)` (over the bag) holds. Solution identity uses all
+/// query variables, matching `COUNT(DISTINCT *)`. BGP matching is bag semantics, so duplicate
 /// solutions are preserved as repeated rows up to this point.
 pub(super) fn group_multiplicities(b: &Bindings, members: &[usize], expr: &Expression) -> Option<Vec<(usize, u64)>> {
     if !expr_uses_multiplicity(expr) {
         return None;
     }
-    // Count identical rows, keeping a first-seen representative index for each distinct row.
-    let mut counts: FxHashMap<&Row, (usize, u64)> = FxHashMap::default();
-    let mut order: Vec<&Row> = Vec::new();
+    let columns = solution_columns(b);
+    let mut indices = FxHashMap::default();
+    let mut counts: Vec<(usize, u64)> = Vec::new();
     for &ri in members {
-        match counts.get_mut(&b.rows[ri]) {
-            Some(entry) => entry.1 += 1,
-            None => {
-                counts.insert(&b.rows[ri], (ri, 1));
-                order.push(&b.rows[ri]);
-            }
+        let index = indices
+            .entry(solution_key(&b.rows[ri], columns.as_deref()))
+            .or_insert(counts.len());
+        if *index == counts.len() {
+            counts.push((ri, 0));
         }
+        counts[*index].1 += 1;
     }
-    Some(order.into_iter().map(|row| counts[row]).collect())
+    Some(counts)
 }
 
 /// Whether `expr` contains a `MULTIPLICITY()` call anywhere in its tree. An `Exists`
@@ -283,8 +307,12 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
     match agg {
         AggregateExpression::CountSolutions { distinct } => {
             let n = if *distinct {
+                let columns = solution_columns(b);
                 let mut seen = WorkSet::new();
-                members.iter().filter(|&&ri| seen.insert(b.rows[ri].clone())).count()
+                members
+                    .iter()
+                    .filter(|&&ri| seen.insert(solution_key(&b.rows[ri], columns.as_deref())))
+                    .count()
             } else {
                 members.len()
             };

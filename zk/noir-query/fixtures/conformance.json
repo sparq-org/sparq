@@ -1,0 +1,43 @@
+[
+  {
+    "id": "exists-mixed-arithmetic-boolean",
+    "features": ["exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",
+    "dataset": "<urn:s> <urn:p> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+    "query": "ASK { <urn:s> <urn:p> ?n FILTER EXISTS { { SELECT ?b ?a WHERE { VALUES (?a ?b) { (<urn:x> <urn:y>) (<urn:y> <urn:x>) } } } FILTER (?n + 1 = 4 || ?n = true) } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "path-sequence-aggregate-bag",
+    "features": ["paths_sequence", "aggregate_distinct"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalPP",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:c> .\n<urn:b> <urn:q> <urn:d> .\n<urn:c> <urn:q> <urn:d> .",
+    "query": "SELECT (COUNT(*) AS ?count) (COUNT(DISTINCT *) AS ?distinct) WHERE { <urn:a> <urn:p>/<urn:q> <urn:d> }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["count", "distinct"],
+        "order": "Bag",
+        "rows": [["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
+      } }
+    }
+  },
+  {
+    "id": "path-alternative-aggregate-bag",
+    "features": ["paths_alternative", "paths_sequence", "aggregate_distinct"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalPP",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:c> .\n<urn:b> <urn:q> <urn:d> .\n<urn:c> <urn:q> <urn:d> .",
+    "query": "SELECT (COUNT(*) AS ?count) (COUNT(DISTINCT *) AS ?distinct) WHERE { <urn:a> (<urn:p>/<urn:q>|<urn:missing>) <urn:d> }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["count", "distinct"],
+        "order": "Bag",
+        "rows": [["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
+      } }
+    }
+  }
+]

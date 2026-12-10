@@ -110,7 +110,12 @@ export async function verify({ request, presentation, seenNonces }) {
   }
   let api;
   try {
-    const input = JSON.stringify({ request: snapshot(request), presentation: snapshot(presentation) });
+    const stored = snapshot(request);
+    const disclosures = presentation?.revealedSignatures;
+    if (Array.isArray(disclosures) && disclosures.length > stored?.policy?.bounds?.credentials) {
+      return refused('capacity refusal: revealed credential count');
+    }
+    const input = JSON.stringify({ request: stored, presentation: snapshot(presentation) });
     const known = catalogue();
     const pins = crsPins(known.table);
     api = await createBackend(new URL('crs/', assets), pins, 'verify');
