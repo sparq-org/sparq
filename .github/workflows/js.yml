@@ -28,17 +28,17 @@ on:
     # workspace members + root lockfile/manifest it installs from (the #953 root install),
     # every sparq-*-wasm crate the build compiles (sparq-wasm + reason/rsp/shacl/text/dl-wasm),
     # and this workflow file. A pure-Rust-engine or docs-only PR matches none of these.
-    # sparq-lws-core is listed too: it carries its own wasm32 dependency table, and only the
-    # solid-server step here compiles it for wasm32 (#6995 broke that build unnoticed). The
-    # other crates these bundles compile that declare target-specific dependencies are
-    # matched on their manifests only, so a wasm-only dependency change runs this lane
-    # without every engine source edit doing so.
+    # Include sparq-lws-core and the shared Accept code it compiles for wasm32. Other crates
+    # with target-specific dependencies are matched on their manifests only, so a wasm-only
+    # dependency change runs this lane without every engine source edit doing so.
     paths:
       - "js/**"
       - "packages/**"
       - "crates/sparq-wasm/**"
       - "crates/sparq-*-wasm/**"
       - "crates/sparq-lws-core/**"
+      - "crates/sparq-core/src/accept.rs"
+      - "crates/sparq-core/src/accept/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-merkle-suite/**"
       - "crates/sparq-engine/Cargo.toml"
@@ -121,6 +121,11 @@ jobs:
           # only, so PR runs are restore-only and never churn the shared budget).
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Clippy sparq-lws-wasm (wasm32, default)
+        run: cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Clippy sparq-lws-wasm (wasm32, sparql-endpoint)
+        run: cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets --features sparql-endpoint -- -D warnings
 
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
