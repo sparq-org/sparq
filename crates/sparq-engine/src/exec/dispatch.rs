@@ -2387,15 +2387,8 @@ pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &Grap
     } else {
         eval_graph_pattern_inner(graph, local, p)?
     };
-    // (sq-s5is) Byte-accounted cap: price THIS operator's output at its true
-    // WIDTH (`vars × BYTES_PER_ID`), the dimension the row cap misses. The operator
-    // dispatcher is the single cooperative chokepoint every materialised intermediate
-    // flows back through, so one width-aware check here bounds the widest intermediate.
-    // No-op (one thread-local read) when no budget is installed.
-    let prev = budget::set_width(b.vars.len());
-    let r = budget::check(b.rows.len());
-    budget::restore_width(prev);
-    r?;
+    // (sq-s5is) Price this operator's output at its materialized row width.
+    budget::check_with_width(b.rows.len(), b.vars.len())?;
     Ok(b)
 }
 
@@ -2474,10 +2467,7 @@ pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p:
     }
     // Charge the materialized intermediate before capture filtering and
     // projection reduce it. Tracing then sees the actual substituted output.
-    let previous = budget::set_width(bindings.vars.len());
-    let result = budget::check(bindings.rows.len());
-    budget::restore_width(previous);
-    result?;
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
