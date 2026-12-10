@@ -408,6 +408,9 @@ pub enum TermPattern {
     Variable(Variable),
 }
 
+#[cfg(feature = "sparq-deterministic-paths")]
+pub(crate) const PATH_MIDDLE_MARKER: &str = "#sparq-path#";
+
 impl TermPattern {
     /// Formats using the [SPARQL S-Expression syntax](https://jena.apache.org/documentation/notes/sse.html).
     pub(crate) fn fmt_sse(&self, f: &mut impl Write) -> fmt::Result {
@@ -427,7 +430,13 @@ impl fmt::Display for TermPattern {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NamedNode(term) => term.fmt(f),
-            Self::BlankNode(term) => term.fmt(f),
+            Self::BlankNode(term) => {
+                #[cfg(feature = "sparq-deterministic-paths")]
+                if let Some(label) = term.as_str().strip_prefix(PATH_MIDDLE_MARKER) {
+                    return write!(f, "_:{label}");
+                }
+                term.fmt(f)
+            }
             Self::Literal(term) => term.fmt(f),
             #[cfg(feature = "sparql-12")]
             Self::Triple(triple) => write!(f, "<<( {triple} )>>"),

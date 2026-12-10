@@ -18,10 +18,10 @@ pub fn named<let D:u32>(mut dataset:Dataset<D>,offset:u32,length:u32)->Dataset<D
     for i in 0..D {dataset.active[i]=dataset.active[i] & (i>=offset) & (i<offset+length);}
     dataset
 }
-pub fn default_graph<let D:u32,let C:u32,let O:u32>(dataset:Dataset<D>,offsets:[u32;C],lengths:[u32;C],count:u32)->Dataset<O>{
-    std::static_assert(O==D+C,"default graph capacity");
+pub fn with_fixture_issuers<let D:u32,let C:u32,let O:u32>(dataset:Dataset<D>,offsets:[u32;C],lengths:[u32;C],count:u32)->Dataset<O>{
+    std::static_assert(O==D+C,"fixture issuer graph capacity");
     let mut out=Dataset {rows:[[unbound();3];O],active:[false;O],graphs:[unbound();O]};
-    for i in 0..D {out.rows[i]=dataset.rows[i];out.active[i]=dataset.active[i];}
+    for i in 0..D {out.rows[i]=dataset.rows[i];out.active[i]=dataset.active[i];out.graphs[i]=dataset.graphs[i];}
     for c in 0..C {
         let mut issuer=unbound();
         for i in 0..D {
@@ -30,7 +30,11 @@ pub fn default_graph<let D:u32,let C:u32,let O:u32>(dataset:Dataset<D>,offsets:[
                 assert((value.kind==1) & (!issuer.bound | same_term(issuer,value)),"credential issuer field");issuer=value;
             }
         }
-        if (c<count) & issuer.bound {out.rows[D+c]=[if dataset.graphs[offsets[c]].bound {dataset.graphs[offsets[c]]}else{graph_name(c)},TermCell{bound:true,kind:1,enc:crate::ops_core_suite::VERIFIED_ISSUER_ENCODING,key_class:0,key:0,dt:0,lang:0,scope:0},issuer];out.active[D+c]=true;}
+        if (c<count) & issuer.bound {
+            out.rows[D+c]=[dataset.graphs[offsets[c]],crate::ops_core_suite::issuer_predicate(),issuer];
+            out.active[D+c]=true;
+            out.graphs[D+c]=crate::ops_core_suite::verified_issuers_graph();
+        }
     }
     out
 }

@@ -6,7 +6,7 @@ use crate::{
     plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
-use spargebra::algebra::{Expression, GraphPattern};
+use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
 
 /// The core lowering has one dispatch hook; later closed families register here.
 pub(super) fn handles(pattern: &GraphPattern, outer: bool) -> bool {
@@ -58,6 +58,13 @@ impl Builder {
         vars.sort_unstable();
         vars.dedup();
         vars
+    }
+    fn captures(&self, context: Option<NodeId>, mut used: impl FnMut(&str) -> bool) -> bool {
+        context.is_some_and(|c| {
+            self.schema(c)
+                .iter()
+                .any(|&v| used(&self.plan.variable_names[v as usize]))
+        })
     }
     /// The body can be evaluated once, without substitution, when every
     /// variable it shares with the outer row is bound on both sides: it is a
@@ -117,7 +124,11 @@ impl Builder {
         use Expression as E;
         if let Some((variable, constants)) = membership(e) {
             if let Some(v) = self.plan.variable_names.iter().position(|n| n == variable) {
-                if self.schema(input).contains(&(v as Var))
+                let v = v as Var;
+                // Captured variables can be unbound in the local table.
+                // The expression predicate reads the capture overlay.
+                if self.schema(input).contains(&v)
+                    && context.is_none_or(|c| !self.schema(c).contains(&v))
                     && constants.len() <= crate::plan::IN_CAPACITY
                 {
                     let start = self.plan.parameters.len() as ParameterId;
@@ -128,7 +139,7 @@ impl Builder {
                     }
                     let count = self.parameter(Parameter::Index(constants.len() as u32));
                     return Ok(Predicate::Membership {
-                        variable: v as Var,
+                        variable: v,
                         start,
                         count,
                     });
@@ -216,6 +227,11 @@ impl Builder {
     ) -> Result<NodeId, Error> {
         use GraphPattern as G;
         match pattern {
+            G::Path {
+                subject,
+                path,
+                object,
+            } => self.path_pattern(subject, path, object, context.map(|node| (node, graph))),
             G::Group { .. } if context.is_some() => Err(Error::Unsupported(
                 "correlated GROUP BY / aggregate substitution".into(),
             )),
@@ -234,6 +250,19 @@ impl Builder {
             } => {
                 let a = self.closed_in(left, context, graph)?;
                 let b = self.closed_in(right, context, graph)?;
+                if context.is_some_and(|c| !self.schema(c).is_empty()) {
+                    let mut used = vec![];
+                    pattern_variables(right, &mut used);
+                    // The parser lifts a top-level OPTIONAL filter into the join condition.
+                    if let Some(e) = expression {
+                        expression_variables(e, &mut used);
+                    }
+                    if self.captures(context, |v| used.iter().any(|name| name == v)) {
+                        return Err(Error::Unsupported(
+                            "EXISTS capture in OPTIONAL right operand".into(),
+                        ));
+                    }
+                }
                 let condition = expression
                     .as_ref()
                     .map(|e| self.expression(e))
@@ -318,13 +347,25 @@ impl Builder {
             }
             G::Project { inner, variables } => {
                 let input = self.closed_in(inner, context, graph)?;
+                if context.is_some_and(|c| !self.schema(c).is_empty()) {
+                    let mut used = vec![];
+                    pattern_variables(inner, &mut used);
+                    if self.captures(context, |v| {
+                        used.iter().any(|name| name == v)
+                            && !variables.iter().any(|projected| projected.as_str() == v)
+                    }) {
+                        return Err(Error::Unsupported(
+                            "EXISTS capture hidden by subquery projection".into(),
+                        ));
+                    }
+                }
                 let vars = variables
                     .iter()
                     .map(|v| self.variable(v.as_str()))
                     .collect();
                 self.push(Operator::Project(input), vars)
             }
-            G::Graph { name, inner } if super::closed_graph::supported(inner) => {
+            G::Graph { name, inner } if super::closed_graph::supported(inner, name) => {
                 let selector = self.named_slot(name);
                 self.closed_graph_body(inner, context, &selector)
             }
@@ -345,7 +386,8 @@ impl Builder {
                     }
                 };
                 let mut output = None;
-                for credential in 0..self.plan.capacity.credentials {
+                // The final slot represents the reserved issuer graph.
+                for credential in 0..=self.plan.capacity.credentials {
                     let name = credential;
                     let seed = self.closed_push(
                         C::GraphSeed {
@@ -487,27 +529,117 @@ fn uncorrelated_shape(p: &GraphPattern, bound: &mut Vec<String>) -> bool {
             uncorrelated_shape(left, bound) && uncorrelated_shape(right, bound)
         }
         G::Graph { name, inner } => {
+            if !uncorrelated_shape(inner, bound) {
+                return false;
+            }
             if let N::Variable(v) = name {
                 bound.push(v.as_str().into());
             }
-            uncorrelated_shape(inner, bound)
+            true
         }
         G::Filter { expr, inner } => {
+            let mut local = vec![];
             let mut used = vec![];
-            uncorrelated_shape(inner, bound)
+            let independent = uncorrelated_shape(inner, &mut local)
                 && expression_variables(expr, &mut used)
-                && used.iter().all(|v| bound.contains(v))
+                && used.iter().all(|v| local.contains(v));
+            bound.extend(local);
+            independent
         }
         _ => false,
     }
 }
-/// Collect the variables an expression reads; false for forms that see outside it.
-fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
+// Include variables mentioned below projections and in expressions, which the
+// in-scope schema deliberately omits.
+fn pattern_variables(p: &GraphPattern, out: &mut Vec<String>) {
+    use spargebra::term::NamedNodePattern;
+    use GraphPattern as G;
+    match p {
+        G::Bgp { .. } | G::Path { .. } | G::Values { .. } => {
+            p.on_in_scope_variable(|v| out.push(v.as_str().into()));
+        }
+        G::Join { left, right }
+        | G::Union { left, right }
+        | G::Minus { left, right }
+        | G::Lateral { left, right } => {
+            pattern_variables(left, out);
+            pattern_variables(right, out);
+        }
+        G::LeftJoin {
+            left,
+            right,
+            expression,
+        } => {
+            pattern_variables(left, out);
+            pattern_variables(right, out);
+            if let Some(e) = expression {
+                expression_variables(e, out);
+            }
+        }
+        G::Graph { name, inner } | G::Service { name, inner, .. } => {
+            if let NamedNodePattern::Variable(v) = name {
+                out.push(v.as_str().into());
+            }
+            pattern_variables(inner, out);
+        }
+        G::Extend {
+            inner,
+            variable,
+            expression,
+        } => {
+            out.push(variable.as_str().into());
+            expression_variables(expression, out);
+            pattern_variables(inner, out);
+        }
+        G::Filter { inner, expr } => {
+            expression_variables(expr, out);
+            pattern_variables(inner, out);
+        }
+        G::OrderBy { inner, expression } => {
+            for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
+                expression_variables(e, out);
+            }
+            pattern_variables(inner, out);
+        }
+        G::Group {
+            inner,
+            variables,
+            aggregates,
+        } => {
+            out.extend(variables.iter().map(|v| v.as_str().into()));
+            for (v, aggregate) in aggregates {
+                out.push(v.as_str().into());
+                if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                    expression_variables(expr, out);
+                }
+            }
+            pattern_variables(inner, out);
+        }
+        G::Project { inner, variables } => {
+            out.extend(variables.iter().map(|v| v.as_str().into()));
+            pattern_variables(inner, out);
+        }
+        G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Slice { inner, .. } => pattern_variables(inner, out),
+    }
+}
+
+/// Collect every variable an expression reads. Return false for forms that see outside it.
+pub(super) fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
     use Expression as E;
     match e {
         E::Variable(v) => {
             out.push(v.as_str().into());
             true
+        }
+        E::Bound(v) => {
+            out.push(v.as_str().into());
+            false
+        }
+        E::Exists(body) => {
+            pattern_variables(body, out);
+            false
         }
         E::NamedNode(_) | E::Literal(_) => true,
         E::Or(a, b)
@@ -521,20 +653,19 @@ fn expression_variables(e: &Expression, out: &mut Vec<String>) -> bool {
         | E::Add(a, b)
         | E::Subtract(a, b)
         | E::Multiply(a, b)
-        | E::Divide(a, b) => expression_variables(a, out) && expression_variables(b, out),
+        | E::Divide(a, b) => expression_variables(a, out) & expression_variables(b, out),
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => expression_variables(a, out),
-        E::In(a, bs) => {
-            expression_variables(a, out) && bs.iter().all(|b| expression_variables(b, out))
-        }
+        E::In(a, bs) => bs.iter().fold(expression_variables(a, out), |local, b| {
+            local & expression_variables(b, out)
+        }),
         E::If(a, b, c) => {
             expression_variables(a, out)
-                && expression_variables(b, out)
-                && expression_variables(c, out)
+                & expression_variables(b, out)
+                & expression_variables(c, out)
         }
-        E::Coalesce(args) | E::FunctionCall(_, args) => {
-            args.iter().all(|a| expression_variables(a, out))
-        }
-        _ => false,
+        E::Coalesce(args) | E::FunctionCall(_, args) => args
+            .iter()
+            .fold(true, |local, a| local & expression_variables(a, out)),
     }
 }
 fn has_membership(e: &Expression) -> bool {

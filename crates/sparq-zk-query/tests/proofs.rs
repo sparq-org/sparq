@@ -12,8 +12,9 @@ use sparq_zk_query::credential::SuiteEncoder as FixtureEncoder;
 use sparq_zk_query::{
     answer::Answer,
     capacity::{Bounds, BucketPolicy},
+    envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
-    request::{Request, PROFILE},
+    request::{Request, SignatureMode, PROFILE},
     Error,
 };
 use std::{collections::HashSet, sync::Mutex};
@@ -83,11 +84,19 @@ fn authenticated_request(
     bounds: Bounds,
     key: Vec<u8>,
 ) -> Result<Request, Error> {
+    authenticated_request_with_policy(stored, bounds, key, canonical_policy())
+}
+fn authenticated_request_with_policy(
+    stored: StoredRequest,
+    bounds: Bounds,
+    key: Vec<u8>,
+    policy: PolicyInput,
+) -> Result<Request, Error> {
     Request::new_authenticated_with_envelope(
         authenticated_stored(&stored),
         bounds,
         key,
-        canonical_policy(),
+        policy,
         None,
     )
 }
@@ -110,6 +119,371 @@ impl ChallengeStore for Store {
             ChallengeOutcome::AlreadyConsumed
         })
     }
+}
+
+#[test]
+fn stored_signature_mode_checks_disclosures_before_proof_verification() {
+    use sparq_zk::sig;
+    use sparq_zk_query::{method::Presentation, request::descriptor};
+
+    let query = "ASK {}";
+    let plan = sparq_zk_query::lower::lower(query, B).unwrap();
+    let key = vec![1];
+    let prepared = Prepared {
+        descriptor: descriptor(&plan, &key).unwrap(),
+        plan,
+        verification_key: key.clone(),
+        artifact: serde_json::Value::Null,
+    };
+    let hidden =
+        authenticated_request(stored(&prepared, query, 7, "urn:verifier", None), B, key).unwrap();
+    let request = hidden
+        .clone()
+        .with_signature_mode(SignatureMode::Revealed)
+        .unwrap();
+    assert_ne!(request.digest(), hidden.digest());
+    let hidden_word = SignatureMode::Hidden.word();
+    let revealed_word = SignatureMode::Revealed.word();
+    assert_eq!(hidden.check_signature_disclosure(hidden_word, 0), Ok(()));
+    assert_eq!(
+        hidden.check_signature_disclosure(revealed_word, 0),
+        Err(Error::Unsupported("hidden suite signature mode".into()))
+    );
+    assert_eq!(
+        hidden.check_signature_disclosure(hidden_word, 1),
+        Err(Error::Invalid("hidden mode has revealed signatures".into()))
+    );
+    assert_eq!(
+        request.check_signature_disclosure(hidden_word, 0),
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received hidden (1)".into()
+        ))
+    );
+    assert_eq!(
+        request.check_signature_disclosure(2, 0),
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received unknown (2)".into()
+        ))
+    );
+    let slots = request.bounds().credentials as usize;
+    assert_eq!(request.check_signature_disclosure(revealed_word, 0), Ok(()));
+    assert_eq!(
+        request.check_signature_disclosure(revealed_word, slots),
+        Ok(())
+    );
+    assert_eq!(
+        request.check_signature_disclosure(revealed_word, slots + 1),
+        Err(Error::Capacity("revealed credential count".into()))
+    );
+
+    let data = fixture();
+    let mut presentation = Presentation {
+        request_digest: request.digest(),
+        input_commitment: [3; 32],
+        signature_mode: revealed_word,
+        revealed_signatures: request.disclosed_signatures(&data).unwrap(),
+        result: Answer::Ask(true),
+        proof: Vec::new(),
+    };
+    assert!(request.revealed_inputs(&presentation).unwrap().is_some());
+    assert!(hidden.disclosed_signatures(&data).unwrap().is_empty());
+    let other = sig::SecretKey::from_seed(20);
+    let other_signature = sig::sign_deterministic(&other, &data[0].signed_message().unwrap());
+    presentation.revealed_signatures[0].signature = other_signature;
+    assert_eq!(
+        request.revealed_inputs(&presentation).unwrap_err(),
+        Error::Invalid("revealed credential signature".into())
+    );
+    presentation.revealed_signatures[0].key = other.public_key();
+    assert_eq!(
+        request.revealed_inputs(&presentation).unwrap_err(),
+        Error::Invalid("revealed issuer key is untrusted".into())
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn minimum_row_bucket_retains_the_exact_native_key() {
+    use sha2::{Digest, Sha256};
+    use sparq_zk_query::codegen::generate;
+
+    let Some(gate) = support::gate(
+        "minimum_row_bucket_retains_the_exact_native_key",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(root.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let exact_bounds = Bounds { credentials: 1, quads_per_credential: 4, rows_per_table: 2 };
+    let exact = compiler.prepare("ASK {}", exact_bounds).unwrap();
+    let rounded = compiler.prepare(
+        "ASK {}",
+        Bounds { quads_per_credential: 2, rows_per_table: 1, ..exact_bounds },
+    ).unwrap();
+    assert_eq!(
+        generate(&exact.plan).unwrap().name,
+        "query_65423409a3f6f97b63f4dcb828687478d49782023f2669b79bf0d963d412f033"
+    );
+    assert_eq!(
+        generate(&rounded.plan).unwrap().name,
+        "query_84db884431f7b091d40a8838b7817629135fa8dacaa4fee97d4a107c996a9403"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&exact.verification_key)),
+        "48ebe803f2f63ec459017a4194b37edb581266bcd29927cd60b52284d61d7b95"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&rounded.verification_key)),
+        "2c30c23982d48a84a39b908e5a001fc2c984a5bd86077f0b1a348437b4594695"
+    );
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
+    let Some(gate) = support::gate(
+        "revealed_signatures_verify_natively_for_catalogued_and_validity_shapes",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    use sha2::{Digest, Sha256};
+    use sparq_zk::{field::field_to_be_bytes_32, sig};
+    use sparq_zk_query::{
+        capacity::OpeningProfile, envelope_policy::TrustMember, plan::EnvelopeFeatures,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(tmp.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let audience = id("urn:verifier");
+    let query = "SELECT ?s WHERE {?s <urn:p> ?x . ?s <urn:q> ?y}";
+    let bounds = Bounds {
+        credentials: 2,
+        quads_per_credential: 4,
+        rows_per_table: 4,
+    };
+    let prepared = compiler.prepare(query, bounds).unwrap();
+    let catalogue: serde_json::Value =
+        serde_json::from_str(include_str!("../../../js/zk-query/assets/catalogue.json")).unwrap();
+    assert!(catalogue["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| {
+            entry["example"]["name"] == "join-two-credentials"
+                && entry["vkSha256"] == format!("{:x}", Sha256::digest(&prepared.verification_key))
+        }));
+    let validity_query = "ASK {?s <urn:p> ?x}";
+    let validity_plan = compiler
+        .prepare_with_envelope_features(
+            validity_query,
+            B,
+            None,
+            OpeningProfile::Solid,
+            EnvelopeFeatures {
+                validity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut buckets = BucketPolicy::catalogue().unwrap().clone();
+    buckets.allow_plan(&validity_plan.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let second_key = sig::SecretKey::from_seed(21);
+    let second_member = TrustMember {
+        issuer: oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
+        verification_method: oxrdf::NamedNode::new("urn:method:2").unwrap(),
+        key: second_key.public_key(),
+    };
+    let mut policy = canonical_policy();
+    policy.trust_members.push(second_member.clone());
+    let hidden = authenticated_request_with_policy(
+        stored(&prepared, query, 7, audience.as_str(), None),
+        bounds,
+        prepared.verification_key,
+        policy,
+    )
+    .unwrap();
+    let request = hidden
+        .clone()
+        .with_signature_mode(SignatureMode::Revealed)
+        .unwrap();
+    assert_eq!(
+        hidden.plan().unwrap().hash(),
+        request.plan().unwrap().hash()
+    );
+    assert_eq!(hidden.key(), request.key());
+    assert_ne!(hidden.digest(), request.digest());
+    assert!(request.canonical_rdf().contains("signatureMode"));
+    assert_eq!(
+        request
+            .clone()
+            .with_signature_mode(SignatureMode::Hidden)
+            .unwrap()
+            .canonical_rdf(),
+        hidden.canonical_rdf()
+    );
+
+    let data = [
+        authenticated::canonical_sign("<urn:a> <urn:p> <urn:x> .", 0),
+        authenticated::canonical_sign_with_key(
+            "<urn:a> <urn:q> <urn:y> .",
+            1,
+            second_member.issuer.as_str(),
+            second_member.verification_method.as_str(),
+            &second_key,
+        ),
+    ];
+    assert_ne!(data[0].issuer, data[1].issuer);
+    let presentation = compiler
+        .prove(&request, &data, &[], &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    assert_eq!(presentation.signature_mode, 0);
+    assert_eq!(presentation.revealed_signatures.len(), 2);
+    for (disclosed, credential) in presentation.revealed_signatures.iter().zip(&data) {
+        assert_eq!(disclosed.key, credential.issuer);
+        assert_eq!(disclosed.signature, credential.credential.signature);
+        assert_eq!(
+            disclosed.message,
+            field_to_be_bytes_32(&credential.signed_message().unwrap())
+        );
+    }
+    let expected = Answer::Select {
+        variables: vec!["s".into()],
+        rows: vec![vec![Some(iri("urn:a"))]],
+    };
+    let store = Store::default();
+    let verify = |request: &Request, presentation: &sparq_zk_query::method::Presentation| {
+        compiler.verify(
+            request,
+            presentation,
+            &FixtureEncoder,
+            &audience,
+            &store,
+            || NOW,
+        )
+    };
+    for (slot, other_slot) in [(0, 1), (1, 0)] {
+        let mut bad = presentation.clone();
+        bad.revealed_signatures[slot].signature =
+            presentation.revealed_signatures[other_slot].signature;
+        assert_eq!(
+            verify(&request, &bad),
+            Err(Error::Invalid("revealed credential signature".into())),
+            "signature at slot {slot}"
+        );
+        assert!(store.0.lock().unwrap().is_empty());
+    }
+
+    let mut bad = presentation.clone();
+    bad.revealed_signatures[0].message = presentation.revealed_signatures[1].message;
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Invalid("revealed credential signature".into()))
+    );
+
+    let mut bad = presentation.clone();
+    bad.signature_mode = 1;
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Invalid(
+            "signature mode mismatch: expected revealed (0), received hidden (1)".into()
+        ))
+    );
+    bad.request_digest = hidden.digest();
+    bad.revealed_signatures.clear();
+    assert_eq!(
+        verify(&hidden, &bad),
+        Err(Error::Invalid("query proof".into()))
+    );
+
+    let mut bad = presentation.clone();
+    bad.revealed_signatures.swap(0, 1);
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Invalid("query proof".into()))
+    );
+
+    let mut bad = presentation.clone();
+    bad.revealed_signatures.pop();
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Invalid("query proof".into()))
+    );
+
+    let mut bad = presentation.clone();
+    bad.revealed_signatures
+        .push(presentation.revealed_signatures[0].clone());
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Capacity("revealed credential count".into()))
+    );
+
+    let other_key = sig::SecretKey::from_seed(20);
+    let message = data[0].signed_message().unwrap();
+    let mut bad = presentation.clone();
+    bad.revealed_signatures[0].key = other_key.public_key();
+    bad.revealed_signatures[0].signature = sig::sign_deterministic(&other_key, &message);
+    assert_eq!(
+        verify(&request, &bad),
+        Err(Error::Invalid("revealed issuer key is untrusted".into()))
+    );
+    let root_only = Request::new_authenticated_with_policy(
+        request.stored().clone(),
+        bounds,
+        request.key().to_vec(),
+        request.envelope_inputs().unwrap(),
+        None,
+    )
+    .unwrap()
+    .with_signature_mode(SignatureMode::Revealed)
+    .unwrap();
+    assert_eq!(root_only.digest(), request.digest());
+    assert_eq!(
+        verify(&root_only, &bad),
+        Err(Error::Invalid("query proof".into()))
+    );
+    assert!(store.0.lock().unwrap().is_empty());
+    assert_eq!(verify(&root_only, &presentation).unwrap(), expected);
+    assert_eq!(store.0.lock().unwrap().len(), 1);
+
+    let policy = sparq_zk_query::envelope_policy::PolicyInput {
+        validity_time: Some(NOW * 1000),
+        ..canonical_policy()
+    };
+    let request = authenticated_request_with_policy(
+        stored(&validity_plan, validity_query, 8, audience.as_str(), None),
+        B,
+        validity_plan.verification_key,
+        policy,
+    )
+    .unwrap()
+    .with_signature_mode(SignatureMode::Revealed)
+    .unwrap();
+    let data = [authenticated::canonical_sign(
+        concat!(
+            "<urn:a> <urn:p> <urn:x> .\n",
+            "<urn:credential> <https://www.w3.org/2018/credentials#validFrom> ",
+            "\"2020-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."
+        ),
+        2,
+    )];
+    let presentation = compiler
+        .prove_with_envelope(&request, &data, &[], [4; 32], &Default::default(), || NOW)
+        .unwrap();
+    assert_eq!(presentation.signature_mode, 0);
+    assert_eq!(presentation.revealed_signatures.len(), 1);
+    assert_eq!(verify(&request, &presentation).unwrap(), Answer::Ask(true));
+    assert_eq!(store.0.lock().unwrap().len(), 2);
+    support::complete(gate);
 }
 
 #[test]
@@ -480,16 +854,8 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&prepared.plan, &dataset, &FixtureEncoder)
                 .unwrap();
-        // The oracle observes the complete default merge, including signed metadata
-        // and the one authenticated issuer assertion per presentation graph.
-        let mut source = String::new();
-        for (i, credential) in data.iter().enumerate() {
-            source.push_str(&credential.credential.document);
-            source.push_str(&format!(
-                "_:graph{i} <{}> <urn:issuer> .\n",
-                sparq_zk_query::credential::VERIFIED_ISSUER
-            ));
-        }
+        // The default graph is the merge of the signed credential documents.
+        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,
@@ -705,6 +1071,7 @@ fn operator_fixture_requests_refuse_authenticated_proof_routes() {
         request_digest: request.digest(),
         input_commitment: [3; 32],
         signature_mode: 0,
+        revealed_signatures: vec![],
         result: Answer::Ask(true),
         proof: vec![],
     };
@@ -882,10 +1249,10 @@ fn shape_cache_reuses_constants_and_invalidates_library_revisions() {
             },
         )
         .unwrap();
-    assert_eq!(original.plan.hash(), tighter.plan.hash());
+    assert_ne!(original.plan.hash(), tighter.plan.hash());
     assert!(
         original.artifact["bytecode"] != tighter.artifact["bytecode"],
-        "different row bounds select different generated checks"
+        "different bound checks generate different programs"
     );
     assert_eq!(entries(), 2);
     use std::io::Write;
@@ -1106,8 +1473,8 @@ fn holder_refuses_unlisted_row_buckets_before_proving() {
     use sparq_zk_query::{lower::lower, plan_closed::with_row_bounds};
 
     let query = "SELECT ?s WHERE { ?s <urn:p> ?o }";
-    let make = |query: &str, rows: &[u32]| {
-        let plan = with_row_bounds(lower(query, B).unwrap(), B, rows).unwrap();
+    let make = |query: &str, bounds: Bounds, rows: &[u32]| {
+        let plan = with_row_bounds(lower(query, bounds).unwrap(), bounds, rows).unwrap();
         let key = vec![41; 8];
         let prepared = Prepared {
             descriptor: sparq_zk_query::request::descriptor(&plan, &key).unwrap(),
@@ -1117,7 +1484,7 @@ fn holder_refuses_unlisted_row_buckets_before_proving() {
         };
         Request::new_authenticated_with_envelope_profile_and_table_rows(
             authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None)),
-            B,
+            bounds,
             key,
             canonical_policy(),
             None,
@@ -1127,9 +1494,17 @@ fn holder_refuses_unlisted_row_buckets_before_proving() {
         .unwrap()
     };
 
-    let allowed = make(query, &[2, 4]);
-    let swapped = make(query, &[4, 2]);
-    let other_shape = make("SELECT ?s WHERE { ?s ?p ?o }", &[2, 4]);
+    let allowed = make(query, B, &[2, 4]);
+    let swapped = make(query, B, &[4, 2]);
+    let other_shape = make("SELECT ?s WHERE { ?s ?p ?o }", B, &[2, 4]);
+    let wider = make(
+        query,
+        Bounds {
+            rows_per_table: 5,
+            ..B
+        },
+        &[2, 4],
+    );
     let mut buckets = BucketPolicy::default();
     buckets.allow_plan(&allowed.plan().unwrap());
 
@@ -1152,9 +1527,10 @@ fn holder_refuses_unlisted_row_buckets_before_proving() {
         [2, 4]
     );
     sparq_zk_query::codegen::generate(&approved_plan).unwrap();
+    assert_eq!(approved_plan.hash(), wider.plan().unwrap().hash());
 
     let clock = || panic!("holder refusal must precede the proof clock");
-    for denied in [&swapped, &other_shape] {
+    for denied in [&swapped, &other_shape, &wider] {
         assert_eq!(
             compiler
                 .prove(denied, &[], &[], &FixtureEncoder, [3; 32], clock)
@@ -1220,7 +1596,7 @@ fn holder_defaults_to_the_catalogue_row_policy() {
     let allowed = make(1);
     let denied = make(2);
     let allowed_plan = allowed.plan().unwrap();
-    assert_eq!(allowed_plan.hash(), denied.plan().unwrap().hash());
+    assert_ne!(allowed_plan.hash(), denied.plan().unwrap().hash());
     let work = tempfile::tempdir().unwrap();
     let compiler = Compiler::new(work.path(), work.path()).unwrap();
     assert_eq!(compiler.holder_plan(&allowed).unwrap(), allowed_plan);
@@ -1532,14 +1908,7 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
         .unwrap();
         let trace =
             sparq_zk_query::interp::evaluate_dataset(&plan, &dataset, &FixtureEncoder).unwrap();
-        let mut source = String::new();
-        for (i, credential) in data.iter().enumerate() {
-            source.push_str(&credential.credential.document);
-            source.push_str(&format!(
-                "_:graph{i} <{}> <urn:issuer> .\n",
-                sparq_zk_query::credential::VERIFIED_ISSUER
-            ));
-        }
+        let source: String = data.iter().map(|c| c.credential.document.as_str()).collect();
         if case.name != "slice" {
             fixture_support::assert_engine_with_encoder(
                 case.query,

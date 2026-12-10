@@ -10,6 +10,38 @@ const B: Bounds = Bounds {
 };
 
 #[test]
+fn scan_hints_follow_the_dataset_layout_in_each_generation_mode() {
+    use sparq_zk_query::codegen::{generate_operator_fixture, generate_suite_fixture};
+    let plan = lower(
+        "ASK {?s <urn:p> ?o}",
+        Bounds {
+            quads_per_credential: 8,
+            ..B
+        },
+    )
+    .unwrap()
+    .with_credential_quad_bounds(&[4, 8])
+    .unwrap();
+    for (package, dataset_capacity) in [
+        (generate_operator_fixture(&plan).unwrap(), 16),
+        (generate_suite_fixture(&plan).unwrap(), 12),
+        (generate(&plan).unwrap(), 14),
+    ] {
+        let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert!(source.contains(&format!("target_0: [u32; {dataset_capacity}]")));
+        assert!(source.contains("source_0: [u32; 4]"));
+        assert!(source.contains("t0, target_0, source_0);"));
+        assert!(!source.contains("target_0: pub"));
+        assert!(!source.contains("source_0: pub"));
+    }
+    let plan = lower("ASK {}", B).unwrap();
+    let package = generate(&plan).unwrap();
+    let source = &package.files[&format!("{}/src/main.nr", package.name)];
+    assert!(!source.contains("target_"));
+    assert!(!source.contains("source_"));
+}
+
+#[test]
 fn canonical_generation_keeps_fixture_issuer_profiles_explicit() {
     let plan = sparq_zk_query::credential_graphs::lower("ASK {}", B).unwrap();
     let plan = sparq_zk_query::credential_graphs::bind_issuer_registry(
@@ -400,10 +432,9 @@ fn status_slot_count_matches_the_noir_consumer() {
     assert!(source.contains(&expected), "{expected}");
 }
 
-/// Admitted corpus plans with the same hash and exact row limit generate identical
-/// source in every generation mode.
+/// Admitted corpus plans with the same hash generate identical source in every mode.
 #[test]
-fn equal_plan_hashes_and_row_limits_generate_identical_programs() {
+fn equal_plan_hashes_generate_identical_programs() {
     use sparq_zk_query::codegen::{generate_operator_fixture, generate_suite_fixture};
     let cases = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../zk/sparql-evaluator/fixtures/conformance/cases.json");
@@ -423,7 +454,7 @@ fn equal_plan_hashes_and_row_limits_generate_identical_programs() {
         ));
     }
     let mut programs = std::collections::BTreeMap::new();
-    for rows_per_table in [3, B.rows_per_table] {
+    for rows_per_table in [3, B.rows_per_table, 5, 6] {
         let bounds = Bounds {
             rows_per_table,
             ..B
@@ -441,11 +472,11 @@ fn equal_plan_hashes_and_row_limits_generate_identical_programs() {
             ];
             for package in packages.into_iter().flatten() {
                 let (first, files) = programs
-                    .entry((package.name, rows_per_table))
+                    .entry(package.name)
                     .or_insert_with(|| (query, package.files.clone()));
                 assert_eq!(
                     *files, package.files,
-                    "{first} and {query} share a plan hash and row limit {rows_per_table}"
+                    "{first} and {query} share a plan hash at row limit {rows_per_table}"
                 );
             }
         }

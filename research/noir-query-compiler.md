@@ -98,22 +98,21 @@ freshness relations. A raw private-evidence adapter builds their sealed observat
 inside constrained code. Each credential opens once; its converted view, issuer
 assertion and holder coverage come from that same slot. Holder signatures are checked
 once after coverage is accumulated. The native method derives public policy from the
-stored request and evaluates the same named credential graphs and default issuer
-assertions. The structural request constructor cannot satisfy the authenticated
-proof path without a stored issuer root.
+stored request and evaluates the credential claim merge, the named credential graphs,
+and the reserved `vcq:verifiedIssuers` graph. The structural request constructor cannot
+satisfy the authenticated proof path without a stored issuer root.
 
-The canonical generator passes a facts-only named view to the closed GRAPH
-dispatcher. It preserves the complete dataset for default scans and correlated
-substitution, so the authenticated issuer assertions have one origin and remain
-outside named graphs. Exact target host interpretation, source generation,
+The canonical generator passes the credential claim range to default and
+correlated default scans. The closed GRAPH dispatcher also receives the
+reserved issuer graph, so `GRAPH ?g` can enumerate it alongside the credential
+graphs. Exact target host interpretation, source generation,
 canonical witness preparation, circuit execution and proof verification are
 separate evidence stages.
 
-The cache key includes the plan hash, the exact public row limit and a fingerprint
-of the trusted library sources and pinned dependency declarations. Compilation uses
-private source snapshots. Cached keys are never accepted from a presentation or
-loaded as trusted serialized cache bytes. Independent native compilations check
-ACIR and key identity.
+The cache is indexed by plan shape and invalidated by a fingerprint of the trusted
+library sources and pinned dependency declarations. It compiles from private source
+snapshots. Cached keys are never accepted from a presentation or loaded as trusted
+serialized cache bytes. Independent native compilations check ACIR and key identity.
 The primitive lives in the proof driver module with method re-exports so the adapter
 lane's owned files remain available for its implementation.
 
@@ -175,12 +174,12 @@ the generator emits the indexed expression gadget call. Native controls rebind
 the statement while retaining a trace that would match inactive padding, and
 require the operator relation to refuse it.
 
-Dataset assembly retains complete named copies and original signed counts. Its
-default view merges those facts and the method's issuer assertions; ordinary scans
-deduplicate the merged triples. The Noir representation keeps a parallel graph
-array beside rows and active flags. Issuer terms enter only after the envelope
-layer's trust check. The production method awaits that consumer and graph dispatch;
-the assembly helpers alone do not establish a target-query proof.
+Dataset assembly keeps the original signed counts and assigns each credential's
+claims a request-scoped named graph. Default scans deduplicate the merged claims.
+After the envelope checks issuer trust, the method places its issuer assertions
+in the reserved `vcq:verifiedIssuers` named graph. The Noir representation keeps
+graph names alongside rows and active flags. `GRAPH ?g` ranges over the
+credential graphs and the reserved graph.
 
 The production adapter contains raw witness structs and resource normalization.
 It constructs zero resource metadata and default graph openings, then calls the

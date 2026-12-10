@@ -51,8 +51,7 @@ passing the proof tests does not satisfy these dependency gates.
 The [VC query protocol draft](../../research/vc-query-protocol.md) and its
 [method registry](../../research/vc-query-methods.json) propose separating credential suites
 from pluggable query proof methods, and map the selected-result, exact-evaluator and native
-paths from source. They are design records: no JSON signature mode or cross-method linking
-exists, a registry label shows no support, and none is externally audited. Only
+paths from source. They are externally unaudited design records. In the registry, only
 `method:risc0-exact` version 3 has `adapter_available: true`, for exactly the six tuples of the
 exact V3 adapter below; every other entry and version stays `false`.
 
@@ -68,11 +67,38 @@ hash or other cryptography, ships no production challenge store, proves no crypt
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
-private holder/status evidence and native proof lifecycle. Its subprocess driver
+private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
+credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
+to match the issuer for a credential graph. Released COUNT results resolve to
+RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
+variables used by a subquery in its projection and keep outer references out of
+OPTIONAL right operands. Its subprocess driver
 remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+The Noir query compiler admits bounded property paths. Sequences and alternatives
+preserve multiplicity. Sequence midpoints stay local to each sequence join, and
+repetition returns distinct endpoint pairs. Steps and
+zero-length matches follow the active graph. The default graph contains the merged
+claims. A `GRAPH` pattern can select the reserved issuer graph. See the
+[property path profile](references/query-method-contracts.md#property-paths) for
+capacity refusals and composition limits.
+
+For an authenticated Noir query, use
+`request.with_signature_mode(SignatureMode::Revealed)?` to bind revealed mode
+into the verifier's request digest. `Compiler::prove` and
+`Compiler::prove_with_envelope` then disclose the issuer Schnorr signature,
+signed digest word and signer public key for each credential, in slot order.
+These values link repeated presentations of the credential. `Compiler::verify`
+uses the stored request and checks those signatures outside the circuit. The
+proof binds the signed words and signer keys to the credential openings and the
+stored issuer root. Hidden is the default. It keeps signatures and per-slot
+signer keys as private witnesses, with signed digests computed inside the same
+circuit for signature verification. Both modes keep credential openings,
+presentation salts and query traces in the witness. The released answer or trust
+roster can still identify the signer. `capacity::MAX_CREDENTIALS` is the protocol
+ceiling for credential slots, and the stored request may impose a smaller bound.
 
 The detached exact-evaluator host crate's optional `vcq` feature (off by default) adds
 the first `QueryMethod` adapter, `sparq_proved_evaluator::vcq::Risc0ExactV3`, over the V3 relation:
@@ -97,7 +123,8 @@ The V5 host also exposes `AnswerPresentation`, `verify_answer_with_artifact` and
 `verify_answer_with_artifact_timed`. The timed entry point partitions the existing
 verifier work once, with an absent signature interval in hidden mode; see the
 [authenticated RDF guest reference](references/authenticated-rdf-guest.md) and its
-linked host measurement boundaries. Size records distinguish serde_json number-array
+linked host measurement boundaries. Authenticated evaluator requests are limited to
+the default graph and receive a named host refusal for `GRAPH`. Size records distinguish serde_json number-array
 carriers from complete bincode companion encodings. These local diagnostics add no cryptographic
 assurance; external audit remains pending.
 
@@ -195,9 +222,11 @@ The query compiler exposes the same explicit path setting. Its draft
 `method::Compiler::{prepare, prove, verify}` primitive lives in `driver.rs`;
 `request::Request` owns the stored protocol request, bounds and expected key.
 The generated proof path opens complete Poseidon Merkle-suite credentials and
-uses shared hidden signatures and canonical trust-member membership. Construct its
-request with `Request::new_authenticated_with_envelope` for typed policy, or provide
-the authoritative canonical root through `Request::new_authenticated`. `Compiler::prove` takes `credential::Credential` inputs; the fixed
+checks canonical trust-member membership in both signature modes. The circuit
+verifies issuer signatures in hidden mode, and the verifier checks them natively
+in revealed mode. Use `Request::new_authenticated_with_envelope` for typed policy
+or `Request::new_authenticated` to supply the authoritative issuer root.
+`Compiler::prove` takes `credential::Credential` inputs. The fixed
 `credential::SuiteEncoder` drives request constants and RDF result reconstruction.
 For distinct public quad limits per credential slot, use
 `prepare_with_credential_quad_bounds` and
@@ -220,8 +249,8 @@ For a custom list, start with `capacity::BucketPolicy::default()`, call
 `Compiler::with_bucket_policy`. `Compiler::holder_plan(&request)` checks the
 request's plan hash and public row limit. `prove` and `prove_with_envelope`
 return `Error::RowBucketsNotAllowed` on a policy miss before compiling or
-generating a witness. For generated source, use the plan hash and
-`Plan::bounds().rows_per_table` together as the cache key. See the
+generating a witness. Use the plan hash to identify generated source and include
+the exact public row limit when approving requests. See the
 [query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
 
 The query crate's `envelope_policy::{PolicyInput, derive, public_words}` helper
@@ -353,7 +382,9 @@ remaining proof obligations. Its credential/leaf references and metrics are
 PRIVATE planning data; authentication remains required for public triples and
 FILTER operands. See [disclosure planning](references/disclosure-planner.md) for
 the API, bounds, result contract, and limitations. Host planning is not
-cryptographic verification; this surface is not externally audited.
+cryptographic verification; this surface is not externally audited. Typed IN
+obligations live in `DisclosureQuery::in_filters` and require backend enforcement
+separately from numeric filters; see the [membership contract](references/successful-results.md#typed-constant-list-membership).
 `planner::signed::SignedDisclosureQuery` and its signed planning/optimization
 functions separately admit canonical `i64` FILTERs. They preserve committed RDF
 terms and do not extend the existing unsigned proof verifier. See the signed
@@ -412,7 +443,10 @@ from `verify_manifest`: only nonempty positive `SELECT DISTINCT` answers, select
 IRIs/literals, private canonical nonnegative integer predicates, and canonical
 timezone-free `xsd:date` comparisons are admitted. `ResultOptions::integer_capacity` selects the default
 range policy or explicit `IntegerCapacityPolicy::HideInU64`; method-bound hidden
-integers always use the full-width family and keep decimal length private.
+integer comparisons use the full-width family and keep decimal length private.
+Hidden `IN` membership requires the default capacity policy. The result adapter
+admits one triple pattern per graph variable for scoped queries with `IN` or with
+lowered text that exceeds the query budget.
 Status capacity is independently derived from all freshness-accepted snapshots.
 Public predicates run in the verifier and select the member without numeric
 circuitry. Roots/salts/status indices and intermediate encodings are private;
@@ -441,6 +475,9 @@ including the exact datatype and Gregorian calendar validation. Query admission
 refuses timezone suffixes, alternate date spellings and date-time bounds by name.
 `planner::IntegerFilter::datatype` records `PredicateDatatype::{Integer, Date}`;
 planner admission and verification retain this distinction when evaluating keys.
+Both planners record projected and hidden IN obligations in `PlannedRow::filters`.
+Each IN obligation names its `DisclosureQuery::in_filters` index and authenticated
+operand slot. Hidden-IN result members require the default integer capacity.
 Research-stage, not externally
 audited: no complete-answer, absence, wallet-size or holder-identity guarantee.
 
@@ -632,7 +669,8 @@ The [Node package and host seam](references/successful-results.md#node-package-a
 use the same private preparation and independent statement reconstruction.
 
 The Node policy's optional `issuers` map admits GRAPH queries naming one issuer
-per proof. `planner::lower_issuer_scope` shares syntax lowering; the adapter checks
+per proof. The adapter parses the request with `planner::AdmittedIssuerQuery::parse`
+and carries its admitted algebra through preparation and reconstruction. It checks
 the policy key against credentials and every authenticated public issuer slot.
 Per-fact binding across issuers belongs to the query method. See the contract for
 named refusals and report semantics. Research grade, not externally audited.

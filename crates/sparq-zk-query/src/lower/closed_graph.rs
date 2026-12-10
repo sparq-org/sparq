@@ -2,6 +2,8 @@
 use super::Builder;
 use crate::{plan::*, plan_closed::ClosedOperator as C, Error};
 use spargebra::algebra::GraphPattern as G;
+use spargebra::term::NamedNodePattern;
+
 fn has_scan(g: &G) -> bool {
     match g {
         G::Bgp { patterns } => !patterns.is_empty(),
@@ -10,19 +12,33 @@ fn has_scan(g: &G) -> bool {
         _ => false,
     }
 }
-fn allowed(g: &G) -> bool {
+fn allowed(g: &G, selector: Option<&str>) -> bool {
     match g {
         G::Bgp { patterns } => !patterns.is_empty(),
         G::Values { .. } => true,
         G::Filter { inner, expr } => {
-            !super::closed::has_exists(expr) && has_scan(inner) && allowed(inner)
+            // The optimized scan carries the graph name through the body.
+            // A filter reading that variable must run before GRAPH binds it.
+            let independent = selector.is_none_or(|name| {
+                let mut used = vec![];
+                super::closed::expression_variables(expr, &mut used)
+                    && !used.iter().any(|v| v == name)
+            });
+            independent
+                && !super::closed::has_exists(expr)
+                && has_scan(inner)
+                && allowed(inner, selector)
         }
-        G::Join { left, right } => allowed(left) && allowed(right),
+        G::Join { left, right } => allowed(left, selector) && allowed(right, selector),
         _ => false,
     }
 }
-pub(super) fn supported(g: &G) -> bool {
-    has_scan(g) && allowed(g)
+pub(super) fn supported(g: &G, name: &NamedNodePattern) -> bool {
+    let selector = match name {
+        NamedNodePattern::Variable(v) => Some(v.as_str()),
+        NamedNodePattern::NamedNode(_) => None,
+    };
+    has_scan(g) && allowed(g, selector)
 }
 impl Builder {
     pub(super) fn closed_graph_body(

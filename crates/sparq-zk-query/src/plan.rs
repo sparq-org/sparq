@@ -1,6 +1,6 @@
-//! Typed, bounded algebra. The shape encoding includes parameter [`ConstantClass`] and
-//! [`GenerationMode`] and omits parameter values and variable names. Generated programs
-//! are identified by the plan hash together with the exact public row limit.
+//! Typed, bounded algebra. The shape encoding excludes parameter values and variable names,
+//! but includes every property of a parameter that the generator reads (its [`ConstantClass`])
+//! and the [`GenerationMode`], so the plan hash names exactly one program.
 
 use crate::capacity::{Bounds, Capacity, OpeningProfile};
 use oxrdf::Term;
@@ -93,8 +93,8 @@ pub(crate) fn class_byte(parameters: &[Parameter], p: ParameterId) -> u8 {
     }
 }
 
-/// Which program the generator emits for a plan. Each mode contributes a distinct
-/// tag to the plan hash. Production preparation uses `CanonicalEnvelope`.
+/// Which program the generator emits for a plan. Each mode hashes differently, so one
+/// hash never names two programs. Production preparation uses `CanonicalEnvelope`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GenerationMode {
     /// Operator relation over supplied cells; authenticates nothing.
@@ -113,7 +113,7 @@ pub enum Parameter {
 }
 
 /// Every operator produces lexicographically ordered term encodings in schema order.
-/// Equal rows retain multiplicity unless the operator is explicitly DISTINCT.
+/// Ordering preserves multiplicity for bag-valued operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CanonicalOrder {
     TermEncoding,
@@ -276,6 +276,17 @@ impl Plan {
             self.credential_quad_bounds.clone()
         }
     }
+    pub(crate) fn check_credential_counts(&self, counts: &[usize]) -> Result<(), crate::Error> {
+        self.bounds.check_credentials(counts)?;
+        if counts
+            .iter()
+            .zip(self.credential_quad_bounds())
+            .any(|(&count, bound)| count > bound as usize)
+        {
+            return Err(crate::Error::Capacity("per-credential quad count".into()));
+        }
+        Ok(())
+    }
     pub fn credential_quad_capacities(&self) -> Vec<u32> {
         let mut capacities: Vec<_> = self
             .credential_quad_bounds()
@@ -318,6 +329,15 @@ impl Plan {
         &self.nodes[self.result as usize].output
     }
 
+    pub(crate) fn supports_bucket_bound_check(&self) -> bool {
+        self.bounds.rows_per_table == self.capacity.rows_per_table && self.has_uniform_row_bucket()
+    }
+
+    fn has_uniform_row_bucket(&self) -> bool {
+        !crate::credential_graphs::is_profile(self)
+            && self.nodes.iter().all(|n| n.output.capacity == self.capacity.rows_per_table)
+    }
+
     /// The canonical-envelope encoding: [`Self::canonical_bytes_for`] in production mode.
     pub fn canonical_bytes(&self) -> Vec<u8> {
         self.canonical_bytes_for(GenerationMode::CanonicalEnvelope)
@@ -328,10 +348,8 @@ impl Plan {
     /// constant an expression reads are encoded; parameter values are not, and neither are
     /// the classes of public list members or pattern constants, which the generator never
     /// reads.
-    /// Row capacities are encoded as buckets. The exact public row limit is supplied
-    /// separately by [`Self::bounds`].
     pub fn canonical_bytes_for(&self, mode: GenerationMode) -> Vec<u8> {
-        let mut w = Encoding(b"sparq.noir-query.plan\0\x05".to_vec(), &self.parameters);
+        let mut w = Encoding(b"sparq.noir-query.plan\0\x06".to_vec(), &self.parameters);
         w.u8(mode as u8);
         for n in [
             self.capacity.credentials,
@@ -391,7 +409,8 @@ impl Plan {
                 }
                 Operator::Unit => w.u8(0),
                 Operator::Scan(slots) => {
-                    w.u8(1);
+                    // Tag 1 encoded the scan without private target and source indices.
+                    w.u8(9);
                     for s in slots {
                         w.slot(s);
                     }
@@ -442,33 +461,22 @@ impl Plan {
                 }
             }
         }
+        // Uniform buckets previously shared an identity even when their
+        // public ceilings selected different bound checks. Keep the exact
+        // bucket identity, and tag the independent check for uniform buckets.
+        // Heterogeneous buckets and credential profiles already imply it.
+        if self.has_uniform_row_bucket() && !self.supports_bucket_bound_check() {
+            w.u8(1);
+        }
         w.0
     }
 
     /// The plan hash in production (canonical envelope) mode.
-    ///
-    /// Include `bounds().rows_per_table` when caching generated files. Different exact
-    /// limits can share a capacity bucket and plan hash and generate different row checks.
-    ///
-    /// ```
-    /// use sparq_zk_query::{capacity::Bounds, codegen::generate, lower::lower, plan::Plan};
-    ///
-    /// let plan = |rows_per_table| {
-    ///     let bounds = Bounds { credentials: 1, quads_per_credential: 8, rows_per_table };
-    ///     lower("ASK { ?s <urn:p> ?o }", bounds).unwrap()
-    /// };
-    /// let (three, four) = (plan(3), plan(4));
-    /// assert_eq!(three.hash(), four.hash());
-    /// let cache_key = |p: &Plan| (p.hash(), p.bounds().rows_per_table);
-    /// assert_ne!(cache_key(&three), cache_key(&four));
-    /// assert_ne!(generate(&three).unwrap().files, generate(&four).unwrap().files);
-    /// ```
     pub fn hash(&self) -> [u8; 32] {
         self.hash_for(GenerationMode::CanonicalEnvelope)
     }
 
-    /// The plan hash in `mode`. Pair it with `bounds().rows_per_table` for the
-    /// generated program's identity, as in [`Self::hash`].
+    /// The hash that names the program generated in `mode`.
     pub fn hash_for(&self, mode: GenerationMode) -> [u8; 32] {
         *blake3::hash(&self.canonical_bytes_for(mode)).as_bytes()
     }
@@ -553,5 +561,55 @@ impl Encoding<'_> {
                 self.u32(IN_CAPACITY as u32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lower::lower, plan_closed::with_row_bounds, Error};
+
+    #[test]
+    fn check_credential_counts_enforces_each_slots_public_bound() {
+        let plan = lower(
+            "ASK {}",
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap()
+        .with_credential_quad_bounds(&[2, 4])
+        .unwrap();
+        assert!(plan.check_credential_counts(&[2, 4]).is_ok());
+        assert!(matches!(
+            plan.check_credential_counts(&[3, 4]),
+            Err(Error::Capacity(reason)) if reason == "per-credential quad count"
+        ));
+    }
+    #[test]
+    fn supports_bucket_bound_check_requires_an_exact_uniform_bucket() {
+        let bounds = |rows_per_table| Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table,
+        };
+        let query = "SELECT ?s { ?s <urn:p> ?o }";
+        for (ceiling, expected) in [(1, false), (2, true), (3, false), (4, true), (8, true)] {
+            let plan = lower(query, bounds(ceiling)).unwrap();
+            assert_eq!(plan.supports_bucket_bound_check(), expected, "{ceiling}");
+        }
+        let plan = lower(query, bounds(4)).unwrap();
+        let mut rows = vec![4; plan.nodes().len()];
+        rows[0] = 2;
+        let heterogeneous = with_row_bounds(plan.clone(), bounds(4), &rows).unwrap();
+        assert!(!heterogeneous.supports_bucket_bound_check());
+        rows.fill(4);
+        let independent = with_row_bounds(plan, bounds(8), &rows).unwrap();
+        assert!(!independent.supports_bucket_bound_check());
+        assert!(!crate::credential_graphs::lower(query, bounds(4))
+            .unwrap()
+            .supports_bucket_bound_check());
     }
 }

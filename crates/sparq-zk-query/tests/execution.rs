@@ -18,6 +18,102 @@ use sparq_zk_query::{
 use fixture_support::Workspace;
 
 #[test]
+fn indexed_scan_hints_execute_in_each_witness_layout() {
+    let Some(gate) = support::gate(
+        "indexed_scan_hints_execute_in_each_witness_layout",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    use sparq_zk_query::{
+        codegen::{generate as canonical, generate_suite_fixture},
+        credential::{assemble_issuer_dataset, SuiteEncoder},
+        interp::evaluate_dataset,
+        witness::{
+            prover_toml_enveloped, prover_toml_suite_fixture, EnvelopeInput, EnvelopeWitness,
+        },
+    };
+    let bounds = Bounds {
+        credentials: 2,
+        quads_per_credential: 8,
+        rows_per_table: 4,
+    };
+    let plan = lower("ASK {?s <urn:p> ?o}", bounds)
+        .unwrap()
+        .with_credential_quad_bounds(&[4, 8])
+        .unwrap();
+    let credentials = vec![
+        authenticated::sign("<urn:a> <urn:q> <urn:b> .\n", 0),
+        authenticated::fixture().remove(0),
+    ];
+    let cells = credentials
+        .iter()
+        .enumerate()
+        .map(|(i, c)| c.cells(i as u32).unwrap())
+        .collect::<Vec<_>>();
+    let trace = evaluate(&plan, &cells, &SuiteEncoder).unwrap();
+    let operator = prover_toml(&plan, &cells, &SuiteEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    let suite = prover_toml_suite_fixture(
+        &plan,
+        &credentials,
+        &trace,
+        [7; 32],
+        [3; 32],
+        authenticated::issuer_root(),
+    )
+    .unwrap();
+    let wildcard_plan = lower("SELECT * WHERE {?s ?p ?o}", bounds)
+        .unwrap()
+        .with_credential_quad_bounds(&[4, 8])
+        .unwrap();
+    let policy = authenticated::canonical_policy();
+    let canonical_data = [
+        authenticated::canonical_sign("", 0),
+        authenticated::canonical_sign("<urn:a> <urn:p> <urn:o> .", 1),
+    ];
+    let dataset = assemble_issuer_dataset(&canonical_data, &policy.trust_members, [7; 32]).unwrap();
+    let wildcard_trace = evaluate_dataset(&wildcard_plan, &dataset, &SuiteEncoder).unwrap();
+    assert_eq!(wildcard_trace.tables[0].rows.len(), 4);
+    let envelope = prover_toml_enveloped(
+        &wildcard_plan,
+        &canonical_data,
+        &wildcard_trace,
+        [7; 32],
+        [3; 32],
+        EnvelopeInput {
+            policy: &policy,
+            evidence: &EnvelopeWitness::default(),
+            revealed: None,
+        },
+    )
+    .unwrap();
+    for (package, input) in [
+        (generate(&plan).unwrap(), operator),
+        (generate_suite_fixture(&plan).unwrap(), suite),
+        (canonical(&wildcard_plan).unwrap(), envelope),
+    ] {
+        let workspace = Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        driver.execute(&input, "scan_honest").unwrap();
+        for name in ["target_0", "source_0"] {
+            let line = input
+                .lines()
+                .find(|line| line.starts_with(&format!("{name} = [")))
+                .unwrap();
+            let count = line.split(',').count();
+            let bad = format!("{name} = [{}]", vec!["4294967295"; count].join(", "));
+            assert!(
+                driver
+                    .execute(&input.replace(line, &bad), "scan_wrong_hint")
+                    .is_err(),
+                "{name}"
+            );
+        }
+    }
+    support::complete(gate);
+}
+
+#[test]
 fn generated_driver_refuses_path_packages_before_io() {
     for name in [
         "",

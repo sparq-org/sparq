@@ -10,6 +10,7 @@
   "evidence": {
     "layer": "circuit_execution",
     "corpus": "../sparql-evaluator/fixtures/conformance/cases.json",
+    "compiler_fixtures": "fixtures/conformance.json",
     "runner": "../../crates/sparq-zk-query/tests/coverage.rs",
     "command": "cargo test -p sparq-zk-query --test coverage -- --include-ignored",
     "guest_proof_coverage": "not_asserted",
@@ -22,7 +23,9 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_aggCount",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "aggregate-count-distinct-unbound"
+        "aggregate-count-distinct-unbound",
+        "path-sequence-aggregate-bag",
+        "path-alternative-aggregate-bag"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -169,7 +172,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#neg-exists",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "exists-filter-only-outer-variable"
+        "exists-filter-only-outer-variable",
+        "exists-mixed-arithmetic-boolean"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -246,10 +250,22 @@
     {
       "id": "named_graphs",
       "spec": "https://www.w3.org/TR/sparql11-query/#queryDataset",
-      "status": "not_attempted",
-      "positive_cases": [],
-      "rejection_cases": [],
-      "guest_proof_evidence": "not_asserted"
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "noir:ops_core_suite::verified_issuer_assertion_is_in_the_reserved_graph"
+      ],
+      "rejection_cases": [
+        "noir:ops_closed_graph::graph_name_rejects_other_iris"
+      ],
+      "guest_proof_evidence": "not_asserted",
+      "evidence": {
+        "layer": "isolated_gadget_execution",
+        "corpus": "core/src/ops_core_suite.nr",
+        "runner": "nargo test --program-dir zk/noir-query/core",
+        "guest_proof_coverage": "not_asserted",
+        "full_w3c_conformance": false,
+        "negative_cases_are_feature_support": false
+      }
     },
     {
       "id": "not_exists",
@@ -303,8 +319,11 @@
     {
       "id": "paths_alternative",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-alternative-duplicates",
+        "path-alternative-aggregate-bag"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -321,32 +340,45 @@
     {
       "id": "paths_negated",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-negated-set",
+        "path-negated-duplicate-forward",
+        "path-negated-duplicate-reverse",
+        "path-negated-both-orientations"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_sequence",
       "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-sequence",
+        "path-sequence-aggregate-bag"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_transitive",
       "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-transitive-deduplicates"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "paths_zero",
       "spec": "https://www.w3.org/TR/sparql11-query/#PropertyPathPatterns",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "path-zero-length",
+        "path-zero-or-one"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -514,17 +546,25 @@
     {
       "id": "exists_complex_bodies",
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "exists-correlated-filter",
+        "not-exists-correlated-filter"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "id": "nullable_path_composition",
       "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalPP",
-      "status": "not_attempted",
-      "positive_cases": [],
-      "rejection_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "nullable-path-alternative-absent-constant"
+      ],
+      "rejection_cases": [
+        "reject-nullable-path-lowered-sequence",
+        "reject-nullable-path-nested-quantifier"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -1206,7 +1246,7 @@
     },
     {
       "id": "exists-correlated-filter",
-      "status": "not_attempted"
+      "status": "passing"
     },
     {
       "id": "aggregate-group-having",
@@ -1265,8 +1305,7 @@
     },
     {
       "id": "path-sequence",
-      "status": "refused",
-      "refusal": "query blank node is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-inverse",
@@ -1274,28 +1313,31 @@
     },
     {
       "id": "path-alternative-duplicates",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
+    },
+    {
+      "id": "path-sequence-aggregate-bag",
+      "status": "passing"
+    },
+    {
+      "id": "path-alternative-aggregate-bag",
+      "status": "passing"
     },
     {
       "id": "path-transitive-deduplicates",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-zero-length",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-zero-or-one",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-set",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "term-types",
@@ -1548,10 +1590,14 @@
     },
     {
       "id": "not-exists-correlated-filter",
-      "status": "not_attempted"
+      "status": "passing"
     },
     {
       "id": "exists-filter-only-outer-variable",
+      "status": "passing"
+    },
+    {
+      "id": "exists-mixed-arithmetic-boolean",
       "status": "passing"
     },
     {
@@ -1593,12 +1639,12 @@
     {
       "id": "reject-exists-nullable-path",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "residual property path in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-residual-path",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "residual property path in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-nested-exists",
@@ -1615,33 +1661,29 @@
     },
     {
       "id": "nullable-path-alternative-absent-constant",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "reject-nullable-path-lowered-sequence",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "nullable path composition is not yet supported by the query method"
     },
     {
       "id": "reject-nullable-path-nested-quantifier",
       "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "refusal": "nullable path composition is not yet supported by the query method"
     },
     {
       "id": "path-negated-duplicate-forward",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-duplicate-reverse",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "path-negated-both-orientations",
-      "status": "refused",
-      "refusal": "property path is not yet supported by the query method"
+      "status": "passing"
     }
   ],
   "isolated_extensions": [

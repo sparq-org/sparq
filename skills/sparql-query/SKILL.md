@@ -405,6 +405,8 @@ sparq_engine::query(&g,
 Alternatives preserve duplicate solutions: `ex:p|ex:p` contributes each matching
 edge twice. Sequences multiply compatible occurrences; `DISTINCT` removes duplicates
 when requested. Reachability operators (`*`, `+`, `?`) retain endpoint set semantics.
+Sequence midpoints are existential. `COUNT(*)` counts matching routes and
+`COUNT(DISTINCT *)` deduplicates the resulting solution mappings.
 Nullable paths distinguish concrete RDF terms from variables under the published
 SPARQL 1.1 endpoint rules. For example, on an empty graph, `<urn:x> (ex:p*|ex:p*)
 ?o` returns two bindings of `?o` to `<urn:x>`, whereas `?s ex:p* ?o` returns none.
