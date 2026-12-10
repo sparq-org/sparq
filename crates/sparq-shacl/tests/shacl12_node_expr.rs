@@ -452,6 +452,16 @@ fn sum_preserves_cancellation_at_the_decimal_capacity_boundary() {
 }
 
 #[test]
+fn nested_sum_preserves_the_minimum_decimal_mantissa() {
+    let expression = "[shnex:sum ([shnex:sum (-17014118346046923173168730371588410573 0.2)] 1)]";
+    let expected = Literal::new_typed_literal(
+        "-17014118346046923173168730371588410571.8",
+        oxrdf::vocab::xsd::DECIMAL,
+    );
+    assert_eq!(eval(expression).unwrap(), [expected.into()]);
+}
+
+#[test]
 fn numeric_extrema_and_sort_refine_values_beyond_the_float_range() {
     let low = format!("1{}", "0".repeat(400));
     let high = format!("1{}1", "0".repeat(399));

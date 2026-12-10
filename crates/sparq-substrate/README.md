@@ -40,9 +40,8 @@ let n: Option<Num> = as_numeric(&lit);  // exact xsd:decimal (no f64 rounding)
 
 The finite tower uses `i64` integers, `i128` decimal mantissas and binary floats.
 Larger valid literals can return `None` here while validation returns `true`.
-`Dec::checked_add` checks the sum at the greater operand scale, including when
-opposite-signed operands cancel after alignment. Validation adds a lexical scan on
-decode, and cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
+`Dec::checked_add` keeps sums exact when they fit at the greater operand scale, including after cancellation.
+Validation scans lexicals on decode. Cached values avoid per-row parsing. [Numeric guide](../../skills/substrate/SKILL.md).
 
 ## ✨ Features
 

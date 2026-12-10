@@ -51,12 +51,7 @@ impl Dec {
     #[inline]
     pub fn parse(s: &str) -> Option<Dec> {
         let (neg, int, frac) = split_decimal(s)?;
-        let scale = frac.len() as u32;
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10)?.checked_add((ch - b'0') as i128)?;
-        }
-        Some(Dec { mant: if neg { -mag } else { mag }, scale })
+        Self::from_digits(neg, int, frac)
     }
 
     /// Both mantissas scaled to the common (max) scale, or `None` on overflow.
@@ -140,11 +135,20 @@ impl Dec {
         if (int.is_empty() && frac.is_empty()) || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit()) {
             return None;
         }
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10)?.checked_add((ch - b'0') as i128)?;
+        Self::from_digits(neg, int, frac)
+    }
+
+    #[inline]
+    fn from_digits(negative: bool, int: &str, frac: &str) -> Option<Dec> {
+        // Accumulate negatively so i128::MIN fits throughout the digit scan.
+        let mut mant: i128 = 0;
+        for digit in int.bytes().chain(frac.bytes()) {
+            mant = mant.checked_mul(10)?.checked_sub(i128::from(digit - b'0'))?;
         }
-        Some(Dec { mant: if neg { -mag } else { mag }, scale: frac.len() as u32 })
+        if !negative {
+            mant = mant.checked_neg()?;
+        }
+        Some(Dec { mant, scale: frac.len() as u32 })
     }
 
     /// EXACT decimal division. The result's scale is the SMALLEST `s >= 1` at which the
@@ -1138,6 +1142,23 @@ mod tests {
         assert!(Dec::parse("1.2.3").is_none());
         assert!(Dec::parse("1e5").is_none()); // exponential is not a decimal lexical
         assert_eq!(Dec::parse("0.25"), Some(Dec { mant: 25, scale: 2 }));
+    }
+
+    #[test]
+    fn decimal_parsers_cover_the_signed_mantissa_range() {
+        for mant in [i128::MIN, i128::MAX] {
+            let decimal = Dec { mant, scale: 1 };
+            let lexical = decimal.lexical();
+            assert_eq!(Dec::parse(&lexical), Some(decimal), "{lexical}");
+            assert_eq!(Dec::parse_lexical(&lexical), Some(decimal), "{lexical}");
+        }
+        for lexical in [
+            "+17014118346046923173168730371588410572.8",
+            "-17014118346046923173168730371588410572.9",
+        ] {
+            assert_eq!(Dec::parse(lexical), None, "{lexical}");
+            assert_eq!(Dec::parse_lexical(lexical), None, "{lexical}");
+        }
     }
 
     #[test]
