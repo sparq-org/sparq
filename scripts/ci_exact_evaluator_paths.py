@@ -43,7 +43,7 @@ PR_FILES = (EXACT_FILES - {"Cargo.toml", "Cargo.lock"}) | {
     "crates/sparq-engine/tests/fixtures/exact_temporal.json",
     "crates/sparq-engine/tests/fixtures/temporal_lexical.json",
 }
-SCOPES = ("exact-evaluator",)
+SCOPES = ("exact-evaluator", "evaluator-docs")
 # On pull requests these dependencies need the executor check alone. Other events
 # retain the full evaluator input set for both jobs.
 EXECUTOR_ONLY_PR_PREFIXES = (
@@ -54,7 +54,8 @@ EXECUTOR_ONLY_PR_PREFIXES = (
 def relevant_path(path: str, scope: str = "exact-evaluator") -> bool:
     if scope not in SCOPES:
         raise ValueError(f"unknown selection scope: {scope!r}")
-    return path.startswith(EXACT_PREFIXES) or path in EXACT_FILES
+    return (path.startswith(EXACT_PREFIXES) or path in EXACT_FILES
+            or (scope == "evaluator-docs" and path == ".github/workflows/ci-fast.yml"))
 
 
 def execution_requirements(event: str, base: str, head: str,
