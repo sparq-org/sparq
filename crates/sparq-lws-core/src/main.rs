@@ -1163,6 +1163,7 @@ where
             Err(std::env::VarError::NotPresent) => false,
             Err(error) => return Err(format!("{ENV_LWS_MOUNT_BASE_PATH}: {error}").into()),
         };
+        let mount = native_routing::prepare_lws_mount(base_url, mount_base_path)?;
         let mut cfg = sparq_lws_core::lws::LwsConfig::from_env(base_url)?;
         // One body ceiling for both surfaces: the LWS dispatcher reads the body itself, so it is
         // handed the configured limit rather than relying on the `DefaultBodyLimit` layer.
@@ -1177,12 +1178,8 @@ where
         let _ = (issuer, jwks_cache_ttl, auth, identity);
         // The same overload stack the Solid router carries: the per-IP rate limiter, admission
         // control, the request timeout and the body ceiling, with /livez and /readyz outside it.
-        let mount_base_url = cfg.base_url.clone();
         let lws = sparq_lws_core::lws::router(store, cfg).await?;
-        let lws = native_routing::mount_lws_router(
-            lws, &mount_base_url, mount_base_path,
-        )?;
-        return Ok(with_overload_layers_and_cors(lws, overload_config, cors));
+        return Ok(with_overload_layers_and_cors(mount(lws), overload_config, cors));
     }
     // Dev/conformance seeding (gated): write the test users' WebID profiles + the container tree the
     // Solid CTH dereferences to bootstrap. Done BEFORE the store is moved into the LDP state; a seeding
