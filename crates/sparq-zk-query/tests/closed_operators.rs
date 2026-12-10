@@ -118,6 +118,34 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
         .to_string()
         .contains("ABS"));
 }
+
+#[test]
+fn variable_graph_inside_exists_observes_sliced_bindings() {
+    let query = "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS {
+        GRAPH ?g { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } }
+    } }";
+    assert_eq!(
+        lower(query, B).unwrap_err(),
+        sparq_zk_query::Error::Unsupported(
+            "LIMIT/OFFSET with observable bindings in EXISTS".into()
+        ),
+    );
+}
+
+#[test]
+fn limit_zero_inside_exists_can_discard_a_nested_slice() {
+    let query = "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS {
+        { SELECT ?g WHERE { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } } LIMIT 0 }
+        FILTER(?g = <urn:a>)
+    } }";
+    let plan = lower(query, B).unwrap();
+    let rdf = "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .";
+    let (data, _) = fixtures::dataset(rdf);
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    assert_eq!(trace.result, ResultValue::Ask(false));
+    fixtures::assert_engine(query, rdf, &trace.result);
+}
+
 #[test]
 fn closed_capacity_never_truncates_before_limit() {
     let p = lower(

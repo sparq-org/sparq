@@ -39,5 +39,173 @@
         "rows": [["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
       } }
     }
+  },
+  {
+    "id": "exists-hidden-capture",
+    "features": ["exists", "subqueries"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:issuerOf> ?i } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "not-exists-hidden-capture",
+    "features": ["not_exists", "subqueries"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER NOT EXISTS { { SELECT ?g WHERE { ?g <urn:issuerOf> ?i } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "exists-projected-capture",
+    "features": ["exists", "subqueries"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { { SELECT ?g ?i WHERE { ?g <urn:issuerOf> ?i } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "exists-optional-capture",
+    "features": ["exists", "optional_correlation"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { OPTIONAL { ?g <urn:issuerOf> ?i } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "exists-optional-capture-filtered-result",
+    "features": ["exists", "optional_correlation"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { OPTIONAL { ?g <urn:issuerOf> ?i } FILTER(?g = <urn:g>) } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "not-exists-optional-capture",
+    "features": ["not_exists", "optional_correlation"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER NOT EXISTS { OPTIONAL { ?g <urn:issuerOf> ?i } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "exists-optional-projected-capture",
+    "features": ["exists", "optional_correlation", "subqueries"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { OPTIONAL { { SELECT ?g ?i WHERE { ?g <urn:issuerOf> ?i } } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "exists-optional-condition-capture",
+    "features": ["exists", "optional_correlation"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { OPTIONAL { ?g <urn:issuerOf> ?issuer FILTER(?i = ?issuer) } FILTER(?g = <urn:g>) } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "exists-optional-left-capture",
+    "features": ["exists", "optional_correlation"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:other> } FILTER EXISTS { ?g <urn:issuerOf> ?i OPTIONAL { VALUES ?x { 1 } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "exists-hidden-capture-offset",
+    "features": ["exists", "subqueries"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#evaluation-semantics",
+    "dataset": "<urn:g> <urn:issuerOf> <urn:issuer> .\n<urn:h> <urn:issuerOf> <urn:other> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:issuerOf> ?i } OFFSET 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": false }
+    }
+  },
+  {
+    "id": "exists-capture-limit-cardinality",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "not-exists-capture-nested-slice-cardinality",
+    "features": ["not_exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER NOT EXISTS { { SELECT ?g WHERE { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } } OFFSET 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "reject-exists-capture-limit-observed",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } FILTER(?g = <urn:a>) } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
+    "id": "reject-not-exists-capture-offset-observed",
+    "features": ["not_exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER NOT EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } OFFSET 1 } FILTER(?g = <urn:b>) } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
+    "id": "reject-exists-capture-slice-before-distinct-offset",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:q> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT DISTINCT ?g WHERE { { SELECT ?g WHERE { ?g ?p ?i } LIMIT 2 } } OFFSET 1 } } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
   }
 ]

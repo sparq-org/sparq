@@ -30,7 +30,17 @@ pub(super) fn eval_path(
     }
     let mut resolve = |t: &TermPattern| -> Result<End, String> {
         Ok(match t {
-            TermPattern::Variable(v) => End::Var(v.clone()),
+            TermPattern::Variable(v) => {
+                let captured = local
+                    .substitute_exists_domains
+                    .then(|| local.correlation.get(v))
+                    .flatten()
+                    .cloned();
+                match captured {
+                    Some(term) => End::Bound(graph.id_of(&term).unwrap_or_else(|| local.intern(term))),
+                    None => End::Var(v.clone()),
+                }
+            }
             TermPattern::BlankNode(b) => End::Var(bnode_var(b)),
             other => {
                 let term = term_pattern_to_term(other)?;

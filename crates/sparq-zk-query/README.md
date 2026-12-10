@@ -25,15 +25,15 @@ Value consumers recompute keys from authenticated lexicals for integer, decimal,
 dateTime, boolean and string datatypes. Identity operations use the RDF term encoding.
 The interpreter rejects unsupported value datatypes, excess bytes and value ranges.
 
-The default graph contains only the merged credential claims. Each credential also gets a
-request-scoped named graph. The reserved named graph
-`<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
-assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
+The default graph merges credential claims. `GRAPH ?g` ranges over request-scoped credential
+graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
-Property paths use the active graph for every step and zero-length seed.
-Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
-Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.
-Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
+EXISTS and NOT EXISTS carry captures through subquery projection and both OPTIONAL operands.
+Unordered slices in these bodies require the planner to establish that only row counts matter.
+
+Property paths use the active graph for every step and zero-length seed. Sequences and alternatives
+preserve route multiplicity. Nonempty negated property sets deduplicate endpoint pairs per direction.
+`+`, `*` and `?` return distinct pairs.
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 

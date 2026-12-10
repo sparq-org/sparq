@@ -173,9 +173,21 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "exists-filter-only-outer-variable",
-        "exists-mixed-arithmetic-boolean"
+        "exists-mixed-arithmetic-boolean",
+        "exists-hidden-capture",
+        "exists-projected-capture",
+        "exists-optional-capture",
+        "exists-optional-capture-filtered-result",
+        "exists-optional-projected-capture",
+        "exists-optional-condition-capture",
+        "exists-optional-left-capture",
+        "exists-hidden-capture-offset",
+        "exists-capture-limit-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-capture-limit-observed",
+        "reject-exists-capture-slice-before-distinct-offset"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -273,9 +285,14 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "not-exists-correlated",
-        "not-exists-fixed-pattern-removes-all"
+        "not-exists-fixed-pattern-removes-all",
+        "not-exists-hidden-capture",
+        "not-exists-optional-capture",
+        "not-exists-capture-nested-slice-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-not-exists-capture-offset-observed"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -301,8 +318,15 @@
     {
       "id": "optional_correlation",
       "spec": "https://www.w3.org/TR/sparql11-query/#OptionalMatching",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "exists-optional-capture",
+        "exists-optional-capture-filtered-result",
+        "not-exists-optional-capture",
+        "exists-optional-projected-capture",
+        "exists-optional-condition-capture",
+        "exists-optional-left-capture"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -311,9 +335,15 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "limit-zero"
+        "limit-zero",
+        "exists-capture-limit-cardinality",
+        "not-exists-capture-nested-slice-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-capture-limit-observed",
+        "reject-not-exists-capture-offset-observed",
+        "reject-exists-capture-slice-before-distinct-offset"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -438,7 +468,14 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#subqueries",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "subquery-project-scope"
+        "subquery-project-scope",
+        "exists-hidden-capture",
+        "not-exists-hidden-capture",
+        "exists-projected-capture",
+        "exists-optional-projected-capture",
+        "exists-hidden-capture-offset",
+        "exists-capture-limit-cardinality",
+        "not-exists-capture-nested-slice-cardinality"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1608,6 +1645,69 @@
     {
       "id": "exists-minus-disjoint-domain-after-substitution",
       "status": "passing"
+    },
+    {
+      "id": "exists-hidden-capture",
+      "status": "passing"
+    },
+    {
+      "id": "not-exists-hidden-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-projected-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-optional-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-optional-capture-filtered-result",
+      "status": "passing"
+    },
+    {
+      "id": "not-exists-optional-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-optional-projected-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-optional-condition-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-optional-left-capture",
+      "status": "passing"
+    },
+    {
+      "id": "exists-hidden-capture-offset",
+      "status": "passing"
+    },
+    {
+      "id": "exists-capture-limit-cardinality",
+      "status": "passing"
+    },
+    {
+      "id": "not-exists-capture-nested-slice-cardinality",
+      "status": "passing"
+    },
+    {
+      "id": "reject-exists-capture-limit-observed",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-not-exists-capture-offset-observed",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-exists-capture-slice-before-distinct-offset",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-optional",

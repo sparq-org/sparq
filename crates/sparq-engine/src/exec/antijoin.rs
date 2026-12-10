@@ -51,6 +51,9 @@ pub(super) fn try_theta_antijoin(
     if !theta_antijoin::enabled() {
         return Ok(None);
     }
+    if !local.correlation.is_empty() {
+        return Ok(None);
+    }
     // Shape: outer filter is exactly `!bound(?nb)` over a `LeftJoin` WITH a condition.
     let Some(nb) = as_not_bound_var(filter_expr) else { return Ok(None) };
     let GraphPattern::LeftJoin { left, right, expression: Some(cond) } = inner else {
@@ -573,8 +576,17 @@ pub(super) fn pattern_has_var(p: &GraphPattern, var: &Variable) -> bool {
                     OrderExpression::Asc(e) | OrderExpression::Desc(e) => expr_has_var(e, var),
                 })
         }
-        G::Project { inner, variables } | G::Group { inner, variables, .. } => {
-            variables.iter().any(|v| v == var) || pattern_has_var(inner, var)
+        G::Project { inner, variables } => {
+            variables.contains(var) || pattern_has_var(inner, var)
+        }
+        G::Group { inner, variables, aggregates } => {
+            variables.contains(var)
+                || aggregates.iter().any(|(output, aggregate)| {
+                    output == var
+                        || matches!(aggregate, AggregateExpression::FunctionCall { expr, .. }
+                            if expr_has_var(expr, var))
+                })
+                || pattern_has_var(inner, var)
         }
         G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
             pattern_has_var(inner, var)

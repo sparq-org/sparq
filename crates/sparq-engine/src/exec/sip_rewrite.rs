@@ -448,7 +448,11 @@ pub(super) fn try_sip_join(
     left: &Bindings,
     right: &GraphPattern,
 ) -> Result<Option<Bindings>, String> {
-    if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
+    if !sip::enabled()
+        || local.substitute_exists_domains
+        || left.rows.is_empty()
+        || left.rows.len() > SIP_MAX_SMALL_ROWS
+    {
         return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.

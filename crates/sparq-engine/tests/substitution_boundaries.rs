@@ -142,3 +142,91 @@ fn triple_term_path_endpoints_keep_the_cold_evaluator_error() {
         );
     }
 }
+
+#[test]
+fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
+    let graph = Graph::load_dataset(
+        "<urn:g> <urn:verifiedIssuer> <urn:issuer> <urn:issuers> .",
+        "nquads",
+    )
+    .unwrap();
+    let scan = "GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?i }";
+    let optional = "GRAPH <urn:issuers> { OPTIONAL { ?g <urn:verifiedIssuer> ?i } }";
+    let scan_with_filter =
+        "GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?issuer } FILTER(?issuer = ?i)";
+    for (body, other, issuer) in [
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), false, true),
+        (
+            format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"),
+            false,
+            true,
+        ),
+        (
+            format!("{{ SELECT ?g WHERE {{ {scan} }} LIMIT 1 }}"),
+            false,
+            true,
+        ),
+        (
+            "GRAPH <urn:issuers> { { SELECT DISTINCT ?g WHERE { ?g <urn:verifiedIssuer> ?i } } }"
+                .into(),
+            false,
+            true,
+        ),
+        (
+            format!("{{ SELECT ?g WHERE {{ {scan_with_filter} }} }}"),
+            false,
+            true,
+        ),
+        (optional.into(), true, true),
+        (
+            format!("{{ SELECT ?g WHERE {{ {optional} FILTER(BOUND(?g)) }} }}"),
+            false,
+            true,
+        ),
+        (
+            format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
+            true,
+            true,
+        ),
+        (format!("OPTIONAL {{ {scan_with_filter} }}"), true, true),
+        (
+            format!("{scan} OPTIONAL {{ VALUES ?x {{ 1 }} }}"),
+            false,
+            true,
+        ),
+        (
+            "OPTIONAL { VALUES (?i ?g) { (<urn:issuer> <urn:g>) } } FILTER(BOUND(?g))".into(),
+            false,
+            true,
+        ),
+        (
+            format!("{{ SELECT ?g WHERE {{ {scan} MINUS {{ {scan} }} }} }}"),
+            false,
+            false,
+        ),
+    ] {
+        for (value, matches) in [("urn:other", other), ("urn:issuer", issuer)] {
+            for (exists, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
+                let query =
+                    format!("ASK {{ VALUES ?i {{ <{value}> }} FILTER {exists} {{ {body} }} }}");
+                assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
+            }
+        }
+    }
+    let query = format!(
+        "ASK {{ VALUES ?i {{ UNDEF }} FILTER EXISTS {{ {{ SELECT ?g WHERE {{ {scan} }} }} }} }}"
+    );
+    assert_eq!(sparq_engine::ask(&graph, &query), Ok(true), "{query}");
+}
+
+#[test]
+fn exists_subquery_capture_reaches_the_graph_selector_and_path_endpoints() {
+    let graph = Graph::load_dataset("<urn:g> <urn:p> <urn:o> <urn:present> .", "nquads").unwrap();
+    for (query, expected) in [
+        ("ASK { VALUES ?g { <urn:present> } FILTER EXISTS { { SELECT ?x { GRAPH ?g { ?x <urn:p> ?o } } } } }", true),
+        ("ASK { VALUES ?g { <urn:absent> } FILTER EXISTS { { SELECT ?x { GRAPH ?g { ?x <urn:p> ?o } } } } }", false),
+        ("ASK { VALUES ?x { <urn:absent> } FILTER EXISTS { { SELECT ?y { ?x <urn:p>* ?y } } } }", true),
+    ] {
+        assert_eq!(sparq_engine::ask(&graph, query), Ok(expected), "{query}");
+    }
+}
