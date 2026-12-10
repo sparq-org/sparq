@@ -111,7 +111,10 @@ The interval ends at or before `asOf`. The request must be created in
 `[asOf, expiresAt)`, and its validity window must fit within that interval.
 When `notAfter` is omitted, its default is capped at `expiresAt`.
 The profile accepts one to 64 distinct claim types and up to 64 KiB each for the
-signed claims document and proof configuration.
+signed claims document and proof configuration. Request admission and stored
+request reconstruction reject excess bytes with `coverage document size`.
+The coverage authority and credential use 64-digit Schnorr public keys and a
+128-digit signature, with an optional `0x` prefix on each.
 
 Keep the detached credential and `coverageCheckedAt` in the stored request.
 The latter records the verifier's creation time in Unix seconds. The holder passes only the
@@ -155,6 +158,7 @@ request and gives the signed authority, verification method, scope, timestamps,
 dataset commitment and digest. Use that signed scope when relying on coverage.
 
 In Rust, `CoverageClaims::issuance_documents` builds suite inputs and
+`Coverage::check_document_size` applies the N-Quads size limit to borrowed input.
 `Coverage::verify` checks the detached credential against the chosen authority,
 scope and anchor. `Coverage::check_valid_at` accepts a verifier-supplied instant
 in Unix seconds. `Request::with_coverage(coverage, issued_at)` checks that instant

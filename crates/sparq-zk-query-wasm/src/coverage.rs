@@ -71,6 +71,14 @@ pub(crate) struct CoverageWire {
 }
 
 impl CoverageWire {
+    pub fn check_document_size(&self) -> Result<()> {
+        Coverage::check_document_size(
+            &self.credential.graph_n_quads,
+            &self.credential.proof_config_n_quads,
+        )
+        .map_err(err)
+    }
+
     pub fn normalize(&mut self) -> Result<()> {
         self.scope.claim_types.sort();
         self.scope.claim_types.dedup();

@@ -74,7 +74,7 @@ impl CoverageClaims {
             suite::SCHNORR_POSEIDON2_MERKLE_2026,
             self.verification_method,
         );
-        check_size(&document, &config)?;
+        Coverage::check_document_size(&document, &config)?;
         Ok((document, config))
     }
 
@@ -99,6 +99,14 @@ pub struct Coverage {
 }
 
 impl Coverage {
+    /// Checks the 64 KiB limit on each coverage N-Quads string before decoding.
+    pub fn check_document_size(document: &str, proof_config: &str) -> Result<(), Error> {
+        if document.len() > MAX_RDF_BYTES || proof_config.len() > MAX_RDF_BYTES {
+            return Err(invalid("document size"));
+        }
+        Ok(())
+    }
+
     /// Checks the credential signature, authority, scope and dataset commitment.
     /// The request separately checks that its validity window fits the claims.
     pub fn verify(
@@ -107,7 +115,7 @@ impl Coverage {
         scope: &CoverageScope,
         anchor: Digest32,
     ) -> Result<Self, Error> {
-        check_size(&credential.document, &credential.proof_config)?;
+        Self::check_document_size(&credential.document, &credential.proof_config)?;
         check_types(scope)?;
         let mut properties = properties(&credential.document)?;
         for (predicate, expected, field) in fixed_claims(
@@ -297,13 +305,6 @@ fn commitment_term(anchor: &Digest32) -> Term {
 fn check_types(scope: &CoverageScope) -> Result<(), Error> {
     if scope.claim_types.is_empty() || scope.claim_types.len() > MAX_CLAIM_TYPES {
         return Err(invalid("scope claim types"));
-    }
-    Ok(())
-}
-
-fn check_size(document: &str, config: &str) -> Result<(), Error> {
-    if document.len() > MAX_RDF_BYTES || config.len() > MAX_RDF_BYTES {
-        return Err(invalid("document size"));
     }
     Ok(())
 }

@@ -100,6 +100,9 @@ pub(crate) struct Policy {
 }
 impl Policy {
     pub fn normalize(&self) -> Result<Self> {
+        if let Some(coverage) = &self.coverage {
+            coverage.check_document_size()?;
+        }
         let mut p = self.clone();
         if p.signature_mode == Some(SignatureModeWire::Hidden) {
             p.signature_mode = None;
@@ -538,6 +541,43 @@ mod coverage_tests {
         policy["notBefore"] = json!(2);
         policy["notAfter"] = json!(6);
         serde_json::from_value(policy).unwrap()
+    }
+
+    #[test]
+    fn coverage_document_size_is_checked_before_decode() {
+        let fixture = fixture();
+        let policy = serde_json::to_value(policy(&fixture, 1)).unwrap();
+        let input = |policy: &Value| {
+            json!({
+                "query": fixture.query, "nonce": fixture.nonce, "clock": 2,
+                "policy": policy, "verificationKey": fixture.verification_key
+            })
+            .to_string()
+        };
+        let at_limit = "é".repeat(32 * 1024);
+        let oversize = format!("{at_limit}a");
+        for field in ["graphNQuads", "proofConfigNQuads"] {
+            let mut policy = policy.clone();
+            policy["coverage"]["credential"][field] = json!(at_limit);
+            policy["coverage"]["credential"]["saltHex"] = json!("invalid");
+            assert_eq!(
+                create(&input(&policy)).err().as_deref(),
+                Some("coverage signature: noncanonical field encoding"),
+                "{field}"
+            );
+
+            policy["coverage"]["credential"][field] = json!(oversize);
+            policy["coverage"]["authority"]["publicKey"] = json!("invalid");
+            let refusal = "invalid query-method input: coverage document size";
+            assert_eq!(
+                create(&input(&policy)).err().as_deref(),
+                Some(refusal),
+                "{field}"
+            );
+            let mut wire = fixture.clone();
+            wire.policy = serde_json::from_value(policy).unwrap();
+            assert_eq!(restore(&wire).err().as_deref(), Some(refusal), "{field}");
+        }
     }
 
     #[test]

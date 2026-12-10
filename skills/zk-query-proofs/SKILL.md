@@ -69,6 +69,11 @@ detached coverage digest using `StoredRequest::with_coverage_digest`. Such reque
 `local-struct-v2`; the detached exact-evaluator adapters refuse them. See
 [query-method contracts](references/query-method-contracts.md) and
 [authenticated Node query coverage](../zk-query-javascript/SKILL.md).
+`sparq_zk_query::coverage::Coverage::check_document_size` checks the 64 KiB
+limit on each borrowed coverage N-Quads string. `Coverage::verify` applies the
+same limit for native callers. The shared Schnorr decoders
+`sig::public_key_from_hex` and `sig::signature_from_hex` require 64 and 128 hex
+digits respectively, with an optional `0x` prefix.
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the

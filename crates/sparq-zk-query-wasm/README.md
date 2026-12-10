@@ -43,10 +43,11 @@ uses the merged credential claims. The method exposes its verified-issuer
 assertions through the reserved `vcq:verifiedIssuers` named graph.
 
 For a covered request, the adapter verifies the detached credential against the
-configured authority, scope and dataset commitment. It stores the verifier's
-creation time as `coverageCheckedAt` and rechecks it when reconstructing the
-request. Verification reports the basis for query exactness and includes the
-signed scope when coverage was validated.
+configured authority, scope and dataset commitment. Request admission checks the
+64 KiB limit on each coverage N-Quads string before normalizing the policy.
+It stores the verifier's creation time as `coverageCheckedAt` and rechecks it
+when reconstructing the request. Verification reports the basis for query exactness
+and includes the signed scope when coverage was validated.
 
 ## 📚 Contract
 
