@@ -47,21 +47,17 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
 
 ## ✨ Features
 
-- **OGC conformance scoreboard** — 45 `geof:` IRIs cover topology, measurements, centroid, simplification, geometry/set operations, and `getSRID`. A self-written executable probe
-  per OGC requirement ([`tests/ogc_geosparql_requirements.rs`](tests/ogc_geosparql_requirements.rs))
-  scores **30 / 30** of the standard's R1–R30 taxonomy — OGC never shipped an executable
-  ETS, and the GPL academic compliance benchmark cannot be vendored into this MIT tree,
-  so this is sparq's own probe, not a TEAM-Engine run. A sibling hand-curated DE-9IM
-  topology ratchet ([`tests/ogc_compliance_ratchet.rs`](tests/ogc_compliance_ratchet.rs))
-  pins the exact truth value of every `sf*`/`eh*`/`rcc8*` relation over point/line/
-  polygon/MULTI\* operands in both orders; its floor only rises with genuinely-passing,
-  hand-derived assertions.
+- **OGC conformance scoreboard** — 45 `geof:` IRIs cover topology, measurements,
+  centroid, simplification, geometry/set operations, and `getSRID`. Sparq's own
+  [requirement probes](tests/ogc_geosparql_requirements.rs) pass all R1–R30.
+  The [DE-9IM ratchet](tests/ogc_compliance_ratchet.rs) pins `sf*`/`eh*`/`rcc8*`
+  results for point, line, polygon, and multipart operands in both orders.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
-- **Geometry results** — buffers and polygon overlays with one surface return
-  `POLYGON`. A surface boundary with one ring returns `LINESTRING`. Polygon
-  overlays retain collinear boundary nodes, while hulls and envelopes start
-  at the least coordinate in internal X/Y order.
+- **Geometry results** — single-surface buffers and polygon overlays return `POLYGON`.
+  Single-ring surface boundaries return `LINESTRING`. Hulls and envelopes start at the
+  least coordinate in internal X/Y order. Polygon overlays retain collinear boundary
+  nodes and retry with the OGC extractor if validation fails.
 - **WKT + GML, two serializations** — `geo:wktLiteral` and the GML Simple-Features
   profile of `geo:gmlLiteral` parse to the same `geo_types` + CRS and interoperate in
   one `geof:` call. `GeoGeometry::to_gml_literal` emits the six GML 3

@@ -484,6 +484,44 @@ fn overlay_keeps_a_hole_that_touches_the_shell_at_one_point() {
 }
 
 #[test]
+fn polygon_union_recovers_from_a_collapsed_interior_ring() {
+    use geo::Validation;
+    use geo_types::Geometry;
+
+    let a = "POLYGON((0.5 -0.4,0.8 -0.2,-0.6 -0.9,1.2 -1.2,0.5 -0.4))";
+    let b = "POLYGON((0.3 -0.1,1.1 -1.3,1.1 -0.1,0.3 -0.1))";
+    for operand in [a, b] {
+        let operand = parse_wkt_literal(operand).unwrap();
+        operand.geometry.check_validation().unwrap();
+    }
+
+    let union = lex::union(a, b).unwrap();
+    let actual = parse_wkt_literal(&union).unwrap();
+    if let Err(error) = actual.geometry.check_validation() {
+        panic!("invalid union: {error:?}: {union}");
+    }
+    let Geometry::Polygon(poly) = actual.geometry else {
+        panic!("expected one polygon, got {union}");
+    };
+    assert!(poly.interiors().is_empty(), "{union}");
+}
+
+#[test]
+fn polygon_intersection_rejects_a_still_invalid_fallback() {
+    use geo::Validation;
+
+    let a = "POLYGON((-1 -1.1,-0.3 0.8,-1 0.6,-1.2 0.3,-1 -1.1))";
+    let b = "POLYGON((0.7 -0.9,0.3 -0.7,-0.2 -0.7,-1.2 -1.2,0.7 -0.9))";
+    let a = parse_wkt_literal(a).unwrap();
+    let b = parse_wkt_literal(b).unwrap();
+    a.geometry.check_validation().unwrap();
+    b.geometry.check_validation().unwrap();
+
+    let result = geof::intersection(&a, &b);
+    assert!(matches!(result, Err(GeoError::Unsupported(_))), "{result:?}");
+}
+
+#[test]
 fn set_operations_crs_mismatch_still_errors() {
     let poly = "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))";
     let bng = "<http://www.opengis.net/def/crs/EPSG/0/27700> POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))";

@@ -48,7 +48,7 @@ use geo::relate::IntersectionMatrix;
 use geo::{
     Area, BoundingRect, Buffer, Centroid, Closest, ConvexHull, CoordsIter, Distance,
     Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate, Simplify, Winding,
+    LineIntersection, MapCoords, Relate, Simplify, Validation, Winding,
 };
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
@@ -761,7 +761,6 @@ use i_overlay::i_float::adapter::FloatPointAdapter;
 use i_overlay::segm::boolean::ShapeCountBoolean;
 use i_overlay::string::clip::ClipRule;
 use i_overlay::vector::edge::DataVectorEdge;
-use rustc_hash::FxHashSet;
 
 /// The topological dimension of a geometry: 0 = point(s), 1 = curve(s),
 /// 2 = surface(s). `None` for an empty geometry or a heterogeneous
@@ -879,7 +878,7 @@ fn polygon_overlay(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,
     rule: OverlayRule,
-) -> Geometry<f64> {
+) -> Result<Geometry<f64>, GeoError> {
     let subject = polygon_to_shapes(a);
     let clip = polygon_to_shapes(b);
     let points = subject.iter().chain(&clip).flatten().flatten();
@@ -913,45 +912,45 @@ fn polygon_overlay(
             }
         }
     }
-    let shapes = overlay.build_vector_shapes(rule, FillRule::EvenOdd);
-    let mut vertices = FxHashSet::default();
-    let self_touch = shapes.iter().flatten().any(|ring| {
-        vertices.clear();
-        ring.iter().any(|edge| !vertices.insert(edge.a))
-    });
-    let polygons = if self_touch {
-        // Vector extraction can trace a touching hole as part of the shell.
-        // The OGC extractor separates such rings at the shared vertex.
-        let mut options = OverlayOptions::ogc();
-        options.output_direction = ContourDirection::Clockwise;
-        options.preserve_input_collinear = true;
-        options.preserve_output_collinear = true;
-        FloatOverlay::<_, i64>::from_subj_and_clip_custom(
-            &subject,
-            &clip,
-            options,
-            Default::default(),
-        )
-        .overlay(rule, FillRule::EvenOdd)
+    let polygons: MultiPolygon<_> = overlay
+        .build_vector_shapes(rule, FillRule::EvenOdd)
         .into_iter()
-        .map(|shape| polygon_from_rings(shape.into_iter().map(LineString::from)))
-        .collect()
-    } else {
-        shapes
-            .into_iter()
-            .map(|shape| {
-                polygon_from_rings(shape.into_iter().map(|mut edges| {
-                    let start = overlay_ring_start(&edges);
-                    edges.rotate_left(start);
-                    edges
-                        .iter()
-                        .map(|edge| adapter.int_to_float(&edge.a))
-                        .collect()
-                }))
-            })
-            .collect()
-    };
-    collect_polygons(MultiPolygon(polygons))
+        .map(|shape| {
+            polygon_from_rings(shape.into_iter().map(|mut edges| {
+                let start = overlay_ring_start(&edges);
+                edges.rotate_left(start);
+                edges
+                    .iter()
+                    .map(|edge| adapter.int_to_float(&edge.a))
+                    .collect()
+            }))
+        })
+        .collect();
+    if polygons.is_valid() {
+        return Ok(collect_polygons(polygons));
+    }
+
+    // Vector extraction can trace a touching hole as part of the shell, and
+    // conversion to f64 can collapse distinct grid vertices. The OGC extractor
+    // separates touching rings and cleans the converted coordinates.
+    let mut options = OverlayOptions::ogc();
+    options.output_direction = ContourDirection::Clockwise;
+    options.preserve_input_collinear = true;
+    options.preserve_output_collinear = true;
+    let polygons: MultiPolygon<_> = FloatOverlay::<_, i64>::from_subj_and_clip_custom(
+        &subject,
+        &clip,
+        options,
+        Default::default(),
+    )
+    .overlay(rule, FillRule::EvenOdd)
+    .into_iter()
+    .map(|shape| polygon_from_rings(shape.into_iter().map(LineString::from)))
+    .collect();
+    polygons.check_validation().map_err(|error| {
+        GeoError::Unsupported(format!("polygon overlay produced invalid geometry: {error}"))
+    })?;
+    Ok(collect_polygons(polygons))
 }
 
 fn polygon_from_rings(mut rings: impl Iterator<Item = LineString<f64>>) -> Polygon<f64> {
@@ -1055,7 +1054,7 @@ pub fn intersection(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, Geo
 fn intersection_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     // Polygon × polygon: the polygon overlay.
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return Ok(polygon_overlay(&pa, &pb, OverlayRule::Intersect));
+        return polygon_overlay(&pa, &pb, OverlayRule::Intersect);
     }
     match (dimension(a), dimension(b)) {
         // Either operand empty (or a heterogeneous collection): no intersection.
@@ -1335,7 +1334,7 @@ pub fn union(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoError> 
 
 fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return Ok(polygon_overlay(&pa, &pb, OverlayRule::Union));
+        return polygon_overlay(&pa, &pb, OverlayRule::Union);
     }
     match (dimension(a), dimension(b)) {
         // Empty operand: the union is the other operand (cloned).
@@ -1380,7 +1379,7 @@ pub fn difference(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoEr
 
 fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return Ok(polygon_overlay(&pa, &pb, OverlayRule::Difference));
+        return polygon_overlay(&pa, &pb, OverlayRule::Difference);
     }
     match (dimension(a), dimension(b)) {
         // Empty `a`: nothing to keep. Empty `b`: `a` unchanged.
@@ -1444,7 +1443,7 @@ fn sym_difference_geometry(
     b: &Geometry<f64>,
 ) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return Ok(polygon_overlay(&pa, &pb, OverlayRule::Xor));
+        return polygon_overlay(&pa, &pb, OverlayRule::Xor);
     }
     match (dimension(a), dimension(b)) {
         (None, None) => Ok(empty_of_dimension(0)),
