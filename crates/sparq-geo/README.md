@@ -60,10 +60,10 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
 - **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
   interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
-  CRS84. GML `Point` and `LineString` can use a blank `posList` without `count`.
-  GML `MultiPoint` and `MultiCurve` omit empty members. Empty geometries have
-  undefined dimensions and compare equal via `geof:sfEquals` in compatible CRSs.
-  A GML `srsDimension` declaration applies to its element and descendants.
+  CRS84. GML `Point` and `LineString` accept a blank `posList` without `count`
+  or unprocessed DTD declarations. GML `MultiPoint` and `MultiCurve` omit empty
+  members. Empty geometries have undefined dimensions and compare equal via
+  `geof:sfEquals` in compatible CRSs. GML `srsDimension` applies to its subtree.
   `GeoGeometry::to_gml_literal` emits GML 3 Simple Features and preserves CRS axis order.
   The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
   (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and

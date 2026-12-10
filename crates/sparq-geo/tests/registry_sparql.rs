@@ -224,6 +224,33 @@ fn sf_equals_skips_entity_references_in_gml_metadata() {
 }
 
 #[test]
+fn sf_equals_accepts_whitespace_entities_around_gml_geometry_children() {
+    let point = r#""POINT(1 2)"^^geo:wktLiteral"#;
+    let coords = r#"<Point xmlns="http://www.opengis.net/gml">&ws;<pos>1 2</pos>&ws;</Point>"#;
+    let member =
+        format!("<MultiPoint>&ws;<pointMember>&ws;{coords}&ws;</pointMember></MultiPoint>");
+    for (root, geometry) in [("Point", coords), ("MultiPoint", &member)] {
+        let gml = format!(
+            r#"'<!DOCTYPE {root} [<!ENTITY ws " ">]>{geometry}'^^geo:gmlLiteral"#
+        );
+        assert_sf_equals(point, &gml, Some(true));
+    }
+}
+
+#[test]
+fn sf_equals_rejects_unresolved_or_non_whitespace_gml_entities() {
+    for invalid in [
+        r#"'<!DOCTYPE Point [<!ENTITY word "oops">]><Point>&word;<pos>1 2</pos></Point>'^^geo:gmlLiteral"#,
+        r#"'<Point>&unknown;<pos>1 2</pos></Point>'^^geo:gmlLiteral"#,
+        r#"'<MultiPoint><pointMembers><Point>&unknown;<pos>1 2</pos></Point></pointMembers></MultiPoint>'^^geo:gmlLiteral"#,
+        r#"'<Point><pos>1 &unknown; 2</pos></Point>'^^geo:gmlLiteral"#,
+        r#"'<!DOCTYPE Point [<!ENTITY ws "x"><!ENTITY ws " ">]><Point>&ws;<pos>1 2</pos></Point>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(r#""POINT(1 2)"^^geo:wktLiteral"#, invalid, None);
+    }
+}
+
+#[test]
 fn sf_equals_skips_entity_references_in_populated_gml_metadata_attributes() {
     assert_sf_equals(
         r#""POINT(1 2)"^^geo:wktLiteral"#,
@@ -248,6 +275,57 @@ fn sf_equals_rejects_count_on_empty_gml_position_lists() {
     assert_sf_equals(
         EMPTY_GML,
         r#"'<gml:Point><gml:posList xmlns:count="urn:example"/></gml:Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_empty_gml_namespace_declaration_does_not_supply_crs() {
+    let gml = r#"<LineString xmlns="http://www.opengis.net/gml" xmlns:srsName="urn:other"><posList/></LineString>"#;
+    assert_eq!(parse_gml_literal(gml).unwrap().crs, sparq_geo::Crs::Crs84);
+    assert_sf_equals(EMPTY_GML, &format!("'{gml}'^^geo:gmlLiteral"), Some(true));
+}
+
+#[test]
+fn sf_equals_ignores_namespace_declarations_when_reading_gml_dimensions() {
+    assert_sf_equals(
+        r#""POINT(1 2)"^^geo:wktLiteral"#,
+        r#"'<Point xmlns="http://www.opengis.net/gml" xmlns:srsDimension="3"><pos>1 2</pos></Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_empty_gml_validates_processing_instruction_targets() {
+    for (target, expected) in [("1invalid", None), ("δοκιμή-1", Some(true))] {
+        let gml = format!(
+            "'<LineString xmlns=\"http://www.opengis.net/gml\"><posList><?{target}?></posList></LineString>'^^geo:gmlLiteral"
+        );
+        assert_sf_equals(EMPTY_GML, &gml, expected);
+    }
+}
+
+#[test]
+fn sf_equals_empty_gml_requires_a_doctype_without_unprocessed_defaults() {
+    for doctype in [
+        "<!DOCTYPE 1LineString>",
+        "<!doctype LineString>",
+        r#"<!DOCTYPE LineString [<!ATTLIST posList count CDATA "2">]>"#,
+        r#"<!DOCTYPE LineString SYSTEM "urn:external">"#,
+    ] {
+        let gml = format!(
+            "'{doctype}<LineString xmlns=\"http://www.opengis.net/gml\"><posList/></LineString>'^^geo:gmlLiteral"
+        );
+        assert_sf_equals(EMPTY_GML, &gml, None);
+    }
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<!DOCTYPE LineString[<!ENTITY ws "&#x9; ">]><LineString xmlns="http://www.opengis.net/gml"><posList>&ws;</posList></LineString>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'\uFEFF<!DOCTYPE LineString><LineString xmlns="http://www.opengis.net/gml"><posList/></LineString>'^^geo:gmlLiteral"#,
         Some(true),
     );
 }
@@ -301,6 +379,29 @@ fn gml_aggregates_with_empty_members_round_trip_through_wkt() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn sf_equals_rejects_extra_children_in_singular_gml_members() {
+    for invalid in [
+        r#"'<MultiPoint xmlns="http://www.opengis.net/gml"><pointMember><Point><posList/></Point><Point><pos>1 2</pos></Point></pointMember></MultiPoint>'^^geo:gmlLiteral"#,
+        r#"'<MultiCurve xmlns="http://www.opengis.net/gml"><curveMember><LineString><posList/></LineString><LineString><posList>0 0 1 1</posList></LineString></curveMember></MultiCurve>'^^geo:gmlLiteral"#,
+        r#"'<MultiGeometry xmlns="http://www.opengis.net/gml"><geometryMember/></MultiGeometry>'^^geo:gmlLiteral"#,
+        r#"'<MultiGeometry xmlns="http://www.opengis.net/gml"><geometryMember><Point><posList/></Point><LineString><posList/></LineString></geometryMember></MultiGeometry>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(r#""GEOMETRYCOLLECTION EMPTY"^^geo:wktLiteral"#, invalid, None);
+    }
+}
+
+#[test]
+fn sf_equals_rejects_character_data_and_unexpected_children_in_gml_members() {
+    for invalid in [
+        r#"'<MultiCurve xmlns="http://www.opengis.net/gml"><curveMembers>0 0 1 1<LineString><posList/></LineString></curveMembers></MultiCurve>'^^geo:gmlLiteral"#,
+        r#"'<MultiPoint xmlns="http://www.opengis.net/gml"><pointMember><![CDATA[1 2]]><Point><posList/></Point></pointMember></MultiPoint>'^^geo:gmlLiteral"#,
+        r#"'<MultiPoint xmlns="http://www.opengis.net/gml"><pointMembers><Point><posList/></Point><LineString><pos>1 2</pos></LineString></pointMembers></MultiPoint>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(r#""GEOMETRYCOLLECTION EMPTY"^^geo:wktLiteral"#, invalid, None);
     }
 }
 

@@ -50,8 +50,10 @@ assert_eq!(r.len(), 1);                   // London–Paris ≈ 343.6 km
 An empty or whitespace-only `geo:wktLiteral` or `geo:gmlLiteral` represents an
 empty geometry in CRS84. GML `Point` and `LineString` elements containing only a
 blank `posList` without `count` also represent empty geometries. The list may
-contain XML whitespace, including in CDATA or character references. GML
-`MultiPoint` and `MultiCurve` omit empty members when parsed. `geof:sfEquals`
+contain XML whitespace, including in CDATA, character references, or literal
+whitespace entities. A blank list supports a bare doctype or an internal
+subset of literal entity declarations. GML `MultiPoint` and `MultiCurve` omit
+empty members when parsed. `geof:sfEquals`
 returns `true` for two empty geometries in compatible CRSs, including mixed WKT
 and GML operands. Dimensions are undefined for empty geometries.
 GML coordinate parsing inherits `srsDimension` from the nearest enclosing

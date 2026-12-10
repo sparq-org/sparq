@@ -77,6 +77,7 @@ use geo_types::{
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write;
 
 // quick-xml 0.40 removed `BytesText::unescape()` and deprecated
@@ -109,7 +110,8 @@ fn unescape_attr_value(raw: &[u8]) -> Result<Cow<'_, str>, GeoError> {
 /// represents emptiness. A well-formed GML aggregate element that carries NO
 /// members (e.g. `<gml:MultiPoint/>`, `<gml:MultiGeometry/>`) is likewise empty.
 /// A `Point` or `LineString` containing only a blank `posList` without a
-/// `count` attribute is also empty. MultiPoint and MultiCurve omit empty members.
+/// `count` attribute is also empty when its prolog has no unprocessed DTD
+/// declarations. MultiPoint and MultiCurve omit empty members.
 /// An `srsDimension` declaration applies to its element and descendants.
 pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     // R16: an empty/whitespace-only lexical form is the empty geometry.
@@ -268,10 +270,10 @@ struct Node {
     text: String,
     /// Non-whitespace CDATA or references that the coordinate reader does not parse.
     has_unparsed_text: bool,
-    /// An entity outside the predefined XML set. Its text is unavailable to the geometry builder.
+    /// An entity whose replacement text is unavailable to the geometry builder.
     has_unresolved_entity: bool,
-    /// This element or an ancestor has an ignored attribute the decoder could not validate.
-    has_invalid_ignored_attr: bool,
+    /// An attribute value could not be validated, or the DTD may supply attributes.
+    has_unchecked_attributes: bool,
     has_position_count: bool,
     children: Vec<Node>,
 }
@@ -294,6 +296,34 @@ impl Node {
             )));
         }
         Ok(&self.text)
+    }
+
+    fn has_character_data(&self) -> bool {
+        !self.text.is_empty() || self.has_unparsed_text
+    }
+
+    fn member_children(&self, expected: Option<&str>) -> Result<&[Node], GeoError> {
+        if self.has_character_data() {
+            return Err(GeoError::Parse(format!(
+                "GML <{}>: member wrapper must contain only geometry elements",
+                self.name
+            )));
+        }
+        if self.name.ends_with("member") && self.children.len() != 1 {
+            return Err(GeoError::Parse(format!(
+                "GML <{}>: expected exactly one geometry child",
+                self.name
+            )));
+        }
+        match expected {
+            Some(expected) if self.children.iter().any(|child| child.name != expected) => {
+                Err(GeoError::Unsupported(format!(
+                    "GML <{}>: expected <{expected}> child",
+                    self.name
+                )))
+            }
+            _ => Ok(&self.children),
+        }
     }
 }
 
@@ -333,13 +363,18 @@ fn read_element(
 ) -> Result<Node, GeoError> {
     let mut crs = parent.map_or(Crs::Crs84, |node| node.crs.clone());
     let mut dim = parent.map_or(2, |node| node.dim);
-    let mut has_invalid_ignored_attr = parent.is_some_and(|node| node.has_invalid_ignored_attr);
+    let mut has_unchecked_attributes = parent.is_some_and(|node| node.has_unchecked_attributes);
     let mut has_position_count = false;
     for attr in e.attributes() {
         let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
-        match local_name(attr.key.as_ref()).as_str() {
-            "srsname" => crs = crs_from_srs_name(&unescape_attr_value(&attr.value)?),
-            "srsdimension" => {
+        let name = attr
+            .key
+            .as_namespace_binding()
+            .is_none()
+            .then(|| local_name(attr.key.as_ref()));
+        match name.as_deref() {
+            Some("srsname") => crs = crs_from_srs_name(&unescape_attr_value(&attr.value)?),
+            Some("srsdimension") => {
                 let val = unescape_attr_value(&attr.value)?;
                 // A malformed srsDimension is ignored (defaults stay), never a
                 // hard error — the coordinate count is the real arbiter.
@@ -350,13 +385,11 @@ fn read_element(
                 }
             }
             name => {
-                if name == "count" && attr.key.as_namespace_binding().is_none() {
-                    has_position_count = true;
-                }
+                has_position_count |= name == Some("count");
                 // Metadata may use entities that the coordinate reader does not resolve.
                 // Check the value only for admitting a blank position list.
-                has_invalid_ignored_attr =
-                    has_invalid_ignored_attr || unescape_attr_value(&attr.value).is_err();
+                has_unchecked_attributes =
+                    has_unchecked_attributes || unescape_attr_value(&attr.value).is_err();
             }
         }
     }
@@ -367,7 +400,7 @@ fn read_element(
         text: String::new(),
         has_unparsed_text: false,
         has_unresolved_entity: false,
-        has_invalid_ignored_attr,
+        has_unchecked_attributes,
         has_position_count,
         children: Vec::new(),
     })
@@ -375,6 +408,34 @@ fn read_element(
 
 fn is_xml_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+// XML 1.0 NameStartChar and NameChar (productions 4 and 4a).
+fn is_xml_name(name: &str) -> bool {
+    fn name_start(c: char) -> bool {
+        matches!(c,
+            ':' | 'A'..='Z' | '_' | 'a'..='z'
+            | '\u{C0}'..='\u{D6}' | '\u{D8}'..='\u{F6}' | '\u{F8}'..='\u{2FF}'
+            | '\u{370}'..='\u{37D}' | '\u{37F}'..='\u{1FFF}' | '\u{200C}'..='\u{200D}'
+            | '\u{2070}'..='\u{218F}' | '\u{2C00}'..='\u{2FEF}' | '\u{3001}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FDCF}' | '\u{FDF0}'..='\u{FFFD}' | '\u{10000}'..='\u{EFFFF}')
+    }
+    let mut chars = name.chars();
+    chars.next().is_some_and(name_start)
+        && chars.all(|c| {
+            name_start(c)
+                || matches!(c, '-' | '.' | '0'..='9' | '\u{B7}' | '\u{300}'..='\u{36F}' | '\u{203F}'..='\u{2040}')
+        })
+}
+
+fn is_xml_char(c: char) -> bool {
+    is_xml_whitespace(c)
+        || matches!(c, ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn quoted_xml_value(input: &str) -> Option<(&str, &str)> {
+    let quote = input.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    input.strip_prefix(quote)?.split_once(quote)
 }
 
 /// Consumes `S name Eq` and a quoted value from an XML declaration.
@@ -388,10 +449,70 @@ fn declaration_value<'a>(input: &mut &'a str, name: &str) -> Option<&'a str> {
         .trim_start_matches(is_xml_whitespace)
         .strip_prefix('=')?
         .trim_start_matches(is_xml_whitespace);
-    let quote = quoted.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-    let (value, rest) = quoted.strip_prefix(quote)?.split_once(quote)?;
+    let (value, rest) = quoted_xml_value(quoted)?;
     *input = rest;
     Some(value)
+}
+
+/// Recognizes internal general entity declarations with literal values. The
+/// first declaration determines whether a reference contributes only whitespace.
+fn internal_entities(subset: &str) -> Option<HashMap<&str, bool>> {
+    let mut entities = HashMap::new();
+    let mut rest = subset.trim_start_matches(is_xml_whitespace);
+    while !rest.is_empty() {
+        rest = rest.strip_prefix("<!ENTITY")?;
+        if !rest.starts_with(is_xml_whitespace) {
+            return None;
+        }
+        let (name, value) = rest
+            .trim_start_matches(is_xml_whitespace)
+            .split_once(is_xml_whitespace)?;
+        if !is_xml_name(name) || quick_xml::escape::resolve_xml_entity(name).is_some() {
+            return None;
+        }
+        let (value, after) = quoted_xml_value(value.trim_start_matches(is_xml_whitespace))?;
+        if value.contains('%') {
+            return None;
+        }
+        let value = quick_xml::escape::unescape(value).ok()?;
+        if !value.chars().all(is_xml_char) {
+            return None;
+        }
+        entities
+            .entry(name)
+            .or_insert_with(|| value.chars().all(is_xml_whitespace));
+        rest = after
+            .trim_start_matches(is_xml_whitespace)
+            .strip_prefix('>')?
+            .trim_start_matches(is_xml_whitespace);
+    }
+    Some(entities)
+}
+
+/// A bare doctype or a subset of literal entity declarations can be fully
+/// accounted for when checking a blank list for effective attributes.
+fn read_doctype(markup: &str) -> Result<Option<HashMap<&str, bool>>, GeoError> {
+    let body = markup
+        .strip_prefix("<!DOCTYPE")
+        .filter(|body| body.starts_with(is_xml_whitespace))
+        .and_then(|body| body.strip_suffix('>'))
+        .ok_or_else(|| GeoError::Parse("GML: malformed doctype".to_string()))?
+        .trim_matches(is_xml_whitespace);
+    let end = body
+        .find(|c| is_xml_whitespace(c) || c == '[')
+        .unwrap_or(body.len());
+    let (name, declarations) = body.split_at(end);
+    if !is_xml_name(name) {
+        return Err(GeoError::Parse("GML: malformed doctype name".to_string()));
+    }
+    let declarations = declarations.trim_start_matches(is_xml_whitespace);
+    if declarations.is_empty() {
+        return Ok(Some(HashMap::new()));
+    }
+    Ok(declarations
+        .strip_prefix('[')
+        .and_then(|subset| subset.strip_suffix(']'))
+        .and_then(internal_entities))
 }
 
 /// XMLDecl requires VersionInfo, followed by optional EncodingDecl and SDDecl.
@@ -428,18 +549,21 @@ fn validate_xml_declaration(decl: &quick_xml::events::BytesDecl<'_>) -> Option<(
 /// builders see the CRS and coordinate dimension).
 fn parse_root(lex: &str) -> Result<Node, GeoError> {
     let mut reader = Reader::from_str(lex);
+    // Reader positions exclude the leading UTF-8 BOM.
+    let lex = lex.strip_prefix('\u{FEFF}').unwrap_or(lex);
     reader.config_mut().expand_empty_elements = true;
     reader.config_mut().check_comments = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
+    let mut doctype_entities = Some(HashMap::new());
     let mut seen_doctype = false;
 
     loop {
-        let at_document_start = reader.buffer_position() == 0;
+        let event_start = reader.buffer_position() as usize;
         match reader.read_event() {
             Err(e) => return Err(GeoError::Parse(format!("GML XML error: {e}"))),
             Ok(Event::Eof) => break,
-            Ok(Event::Decl(_)) if !at_document_start => {
+            Ok(Event::Decl(_)) if event_start != 0 => {
                 return Err(GeoError::Parse(
                     "GML: XML declaration must come first".to_string(),
                 ));
@@ -448,10 +572,16 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                 validate_xml_declaration(&decl)
                     .ok_or_else(|| GeoError::Parse("GML: malformed XML declaration".to_string()))?;
             }
-            Ok(Event::PI(pi)) if pi.target().eq_ignore_ascii_case(b"xml") => {
-                return Err(GeoError::Parse(
-                    "GML: malformed XML declaration".to_string(),
-                ));
+            Ok(Event::PI(pi)) => {
+                if !std::str::from_utf8(pi.target())
+                    .is_ok_and(|name| !name.eq_ignore_ascii_case("xml") && is_xml_name(name))
+                    || !std::str::from_utf8(pi.content())
+                        .is_ok_and(|content| content.chars().all(is_xml_char))
+                {
+                    return Err(GeoError::Parse(
+                        "GML: malformed processing instruction".to_string(),
+                    ));
+                }
             }
             Ok(Event::DocType(_)) => {
                 if seen_doctype || !stack.is_empty() || root.is_some() {
@@ -460,12 +590,16 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                     ));
                 }
                 seen_doctype = true;
+                let markup = &lex[event_start..reader.buffer_position() as usize];
+                doctype_entities = read_doctype(markup)?;
             }
             Ok(Event::Start(e)) => {
                 if stack.is_empty() && root.is_some() {
                     return Err(GeoError::Parse("GML: multiple root elements".to_string()));
                 }
-                stack.push(read_element(&e, stack.last())?);
+                let mut node = read_element(&e, stack.last())?;
+                node.has_unchecked_attributes |= doctype_entities.is_none();
+                stack.push(node);
             }
             Ok(Event::Text(t)) => {
                 let decoded = t
@@ -507,11 +641,15 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                             let name = reference.decode().map_err(|err| {
                                 GeoError::Parse(format!("GML reference error: {err}"))
                             })?;
-                            // Metadata can carry entity references. Defer the error until a
-                            // geometry builder needs the text, and never count it as blank.
-                            top.has_unresolved_entity |=
-                                quick_xml::escape::resolve_xml_entity(&name).is_none();
-                            top.has_unparsed_text = true;
+                            let is_whitespace = doctype_entities
+                                .as_ref()
+                                .and_then(|entities| entities.get(name.as_ref()))
+                                == Some(&true);
+                            // Geometry builders may ignore verified whitespace and defer
+                            // errors in unused metadata.
+                            top.has_unresolved_entity |= !is_whitespace
+                                && quick_xml::escape::resolve_xml_entity(&name).is_none();
+                            top.has_unparsed_text |= !is_whitespace;
                         }
                     }
                 }
@@ -576,11 +714,10 @@ fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
 
 fn has_empty_pos_list(node: &Node) -> bool {
     // GML declares `count` as a positive integer, so a blank list omits it.
-    node.text.is_empty()
-        && !node.has_unparsed_text
+    !node.has_character_data()
         && matches!(node.children.as_slice(), [list]
-            if list.name == "poslist" && list.text.is_empty()
-                && !list.has_unparsed_text && !list.has_invalid_ignored_attr
+            if list.name == "poslist" && !list.has_character_data()
+                && !list.has_unchecked_attributes
                 && !list.has_position_count && list.children.is_empty())
 }
 
@@ -627,6 +764,7 @@ fn parse_coords(node: &Node, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
 /// effective coordinate dimension is the element's own (a `gml:pos` /
 /// `gml:posList` may carry its own `srsDimension`) else the inherited one.
 fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
+    let inline = node.resolved_text()?;
     if let Some(pl) = node.child("poslist") {
         return parse_coords(pl, pl.dim);
     }
@@ -643,7 +781,7 @@ fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
         return Ok(out);
     }
     // A bare element carrying inline text (some encoders put it directly).
-    if !node.text.is_empty() {
+    if !inline.is_empty() {
         return parse_coords(node, node.dim);
     }
     Err(GeoError::Parse(format!(
@@ -717,16 +855,11 @@ fn build_polygon(node: &Node) -> Result<Polygon<f64>, GeoError> {
 fn build_multipoint(node: &Node) -> Result<MultiPoint<f64>, GeoError> {
     let mut points = Vec::new();
     // gml:pointMember (one Point each) and gml:pointMembers (many Points).
-    for member in node.children_named("pointmember") {
-        member.resolved_text()?;
-        let p = member.child("point").ok_or_else(|| {
-            GeoError::Parse("GML gml:pointMember missing gml:Point".to_string())
-        })?;
-        points.extend(build_point(p)?);
-    }
-    for members in node.children_named("pointmembers") {
-        members.resolved_text()?;
-        for p in members.children_named("point") {
+    for member in node
+        .children_named("pointmember")
+        .chain(node.children_named("pointmembers"))
+    {
+        for p in member.member_children(Some("point"))? {
             points.extend(build_point(p)?);
         }
     }
@@ -741,18 +874,9 @@ fn build_multicurve(node: &Node) -> Result<MultiLineString<f64>, GeoError> {
     for member in node
         .children_named("curvemember")
         .chain(node.children_named("linestringmember"))
+        .chain(node.children_named("curvemembers"))
     {
-        member.resolved_text()?;
-        let ls = member.child("linestring").ok_or_else(|| {
-            GeoError::Unsupported(
-                "GML curve member is not a gml:LineString (only SF curves supported)".to_string(),
-            )
-        })?;
-        lines.push(build_linestring(ls)?);
-    }
-    for members in node.children_named("curvemembers") {
-        members.resolved_text()?;
-        for ls in members.children_named("linestring") {
+        for ls in member.member_children(Some("linestring"))? {
             lines.push(build_linestring(ls)?);
         }
     }
@@ -769,18 +893,9 @@ fn build_multisurface(node: &Node) -> Result<MultiPolygon<f64>, GeoError> {
     for member in node
         .children_named("surfacemember")
         .chain(node.children_named("polygonmember"))
+        .chain(node.children_named("surfacemembers"))
     {
-        member.resolved_text()?;
-        let poly = member.child("polygon").ok_or_else(|| {
-            GeoError::Unsupported(
-                "GML surface member is not a gml:Polygon (only SF surfaces supported)".to_string(),
-            )
-        })?;
-        polys.push(build_polygon(poly)?);
-    }
-    for members in node.children_named("surfacemembers") {
-        members.resolved_text()?;
-        for poly in members.children_named("polygon") {
+        for poly in member.member_children(Some("polygon"))? {
             polys.push(build_polygon(poly)?);
         }
     }
@@ -797,8 +912,7 @@ fn build_geometrycollection(node: &Node) -> Result<GeometryCollection<f64>, GeoE
         .children_named("geometrymember")
         .chain(node.children_named("geometrymembers"))
     {
-        member.resolved_text()?;
-        for child in &member.children {
+        for child in member.member_children(None)? {
             geoms.push(build_geometry(child)?);
         }
     }
