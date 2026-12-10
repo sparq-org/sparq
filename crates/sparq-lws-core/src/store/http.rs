@@ -193,7 +193,12 @@ pub struct HttpSparqClient {
     /// Fences writes from earlier processes. Clones and service instances using this client in
     /// the same process share the active epoch; it is not an instance ownership mechanism.
     epoch: Arc<AtomicU64>,
+    #[cfg(all(test, feature = "embedded-sparq"))]
+    test_exchange: Option<Arc<TestExchange>>,
 }
+
+#[cfg(all(test, feature = "embedded-sparq"))]
+type TestExchange = dyn Fn(&str, &[u8]) -> Result<(Bytes, String), SparqHttpError> + Send + Sync;
 
 impl HttpSparqClient {
     /// Build a client targeting `endpoint` (the SPARQ `/sparql` URL, e.g.
@@ -217,6 +222,8 @@ impl HttpSparqClient {
             lifecycle: Default::default(),
             timeout,
             epoch: Arc::new(AtomicU64::new(0)),
+            #[cfg(all(test, feature = "embedded-sparq"))]
+            test_exchange: None,
         }
     }
 
@@ -287,6 +294,14 @@ impl HttpSparqClient {
     ) -> Result<(Bytes, String), SparqHttpError> {
         self.query_raw_within(sparql, accept, MAX_RESPONSE_BYTES as usize)
             .await
+    }
+
+    async fn query_select(&self, query: &str) -> Result<SelectResult, SparqError> {
+        let (body, _) = self
+            .query_raw(query, ACCEPT_RESULTS_JSON)
+            .await
+            .map_err(SparqHttpError::into_sparq)?;
+        parse_select_json(&body).map_err(SparqHttpError::into_sparq)
     }
 
     /// [`query_raw`](Self::query_raw), its response read up to `cap` bytes
@@ -368,6 +383,12 @@ impl HttpSparqClient {
         req: Request<Full<Bytes>>,
         cap: usize,
     ) -> Result<(Bytes, String), SparqHttpError> {
+        #[cfg(all(test, feature = "embedded-sparq"))]
+        if let Some(exchange) = &self.test_exchange {
+            let (parts, body) = req.into_parts();
+            let body = body.collect().await.unwrap().to_bytes();
+            return exchange(parts.headers[header::CONTENT_TYPE].to_str().unwrap(), &body);
+        }
         let client = self.client.clone();
         let exchange = async move {
             let resp = client
@@ -544,31 +565,46 @@ impl HttpSparqClient {
             Some(epoch),
             only_if_absent,
         )?;
-        let query = if only_if_absent {
-            sparql::ask_delete_marker(child, &nonce)?
-        } else {
-            sparql::ask_create_marker(child, &nonce)?
-        };
         // The nonce confirms this operation even when a later update changes containment.
         let fenced = self
             .update_fenced(&update, &nonce, &[container, child])
             .await?;
-        let (body, _) = self
-            .query_raw(&query, ACCEPT_RESULTS_JSON)
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
-            self.clear_completion(child, &nonce).await;
-            return Ok(true);
+        if only_if_absent {
+            let receipt = sparql::create_child_receipt(&nonce);
+            let result = self
+                .query_select(&sparql::select_create_child_receipt(&receipt)?)
+                .await?;
+            if let [row] = result.rows.as_slice() {
+                let outcome = match row.get("outcome").map(String::as_str) {
+                    Some("created") => Ok(true),
+                    Some("child-present") => Ok(false),
+                    Some("parent-missing") => Err(SparqError::NotFound),
+                    _ => return Err(SparqError::Backend("invalid child create receipt".into())),
+                };
+                let _ = self
+                    .update_raw(&sparql::update_delete_resource(&receipt)?)
+                    .await;
+                return outcome;
+            }
+            if !result.rows.is_empty() {
+                return Err(SparqError::Backend("multiple child create outcomes".into()));
+            }
+        } else {
+            let query = sparql::ask_create_marker(child, &nonce)?;
+            let (body, _) = self
+                .query_raw(&query, ACCEPT_RESULTS_JSON)
+                .await
+                .map_err(SparqHttpError::into_sparq)?;
+            if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+                self.clear_completion(child, &nonce).await;
+                return Ok(true);
+            }
         }
         self.require_epoch(epoch).await?;
-        if fenced {
+        if fenced || only_if_absent {
             return Err(SparqError::Backend(
                 "fatal: the create failed and did not commit".into(),
             ));
-        }
-        if only_if_absent && self.exists(container).await? {
-            return Ok(false);
         }
         Err(SparqError::NotFound)
     }
@@ -588,12 +624,9 @@ impl HttpSparqClient {
     }
 
     async fn read_epoch(&self) -> Result<u64, SparqError> {
-        let (body, _) = self
-            .query_raw(&sparql::select_writer_epoch(), ACCEPT_RESULTS_JSON)
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let rows = parse_select_json(&body)
-            .map_err(SparqHttpError::into_sparq)?
+        let rows = self
+            .query_select(&sparql::select_writer_epoch())
+            .await?
             .rows;
         match rows.as_slice() {
             [] => Ok(0),
@@ -682,14 +715,9 @@ impl SparqClient for HttpSparqClient {
         let epoch = self.epoch.load(Ordering::Acquire);
         let update = sparql::update_fold_appends(iri, expected, blob_key, &receipt, &nonce, epoch)?;
         let fenced = self.update_fenced(&update, &nonce, &[iri]).await?;
-        let (body, _) = self
-            .query_raw(
-                &sparql::select_append_receipt(&receipt)?,
-                ACCEPT_RESULTS_JSON,
-            )
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let result = parse_select_json(&body).map_err(SparqHttpError::into_sparq)?;
+        let result = self
+            .query_select(&sparql::select_append_receipt(&receipt)?)
+            .await?;
         if result.rows.is_empty() {
             self.require_epoch(epoch).await?;
             return if fenced {
@@ -704,6 +732,26 @@ impl SparqClient for HttpSparqClient {
         Ok(true)
     }
 
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let result = self
+            .query_select(&sparql::select_fold_successor(iri, previous_key)?)
+            .await?;
+        match result.rows.as_slice() {
+            [] => Ok(None),
+            [row] => row
+                .get("bk")
+                .cloned()
+                .map(Some)
+                .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+            _ => Err(SparqError::Backend("multiple fold successors".into())),
+        }
+    }
+
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         super::limits::refuse_marker_operands(&[Some(iri)])?;
         let nonce = next_nonce()?;
@@ -715,14 +763,9 @@ impl SparqClient for HttpSparqClient {
             sparql::update_publish_append(iri, key, blob_key, &nonce, &modified, Some(epoch))?;
         let dir = super::append_dir(key);
         let fenced = self.update_fenced(&update, &nonce, &[iri, &dir]).await?;
-        let (body, _) = self
-            .query_raw(
-                &sparql::select_append_receipt(&receipt)?,
-                ACCEPT_RESULTS_JSON,
-            )
-            .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let result = parse_select_json(&body).map_err(SparqHttpError::into_sparq)?;
+        let result = self
+            .query_select(&sparql::select_append_receipt(&receipt)?)
+            .await?;
         if result.rows.is_empty() {
             self.require_epoch(epoch).await?;
             return Err(if fenced {
@@ -1140,6 +1183,147 @@ mod tests {
             etag: "e".into(),
             last_modified: None,
         }
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    fn in_process_engine(
+        graph: sparq_core::Graph,
+        after_first_update: Option<String>,
+    ) -> HttpSparqClient {
+        use std::sync::Mutex;
+
+        let state = Mutex::new((graph, after_first_update));
+        let mut client = HttpSparqClient::new("http://unused.invalid/sparql");
+        client.test_exchange = Some(Arc::new(move |content_type, body| {
+            let text = std::str::from_utf8(body).unwrap();
+            let (graph, after_first_update) = &mut *state.lock().unwrap();
+            match content_type {
+                CT_SPARQL_UPDATE => {
+                    sparq_engine::update_in_place_atomic(graph, text).unwrap();
+                    if let Some(update) = after_first_update.take() {
+                        sparq_engine::update_in_place_atomic(graph, &update).unwrap();
+                    }
+                    Ok((Bytes::new(), String::new()))
+                }
+                CT_SPARQL_QUERY => Ok((
+                    Bytes::from(sparq_engine::query_json(graph, text).unwrap()),
+                    ACCEPT_RESULTS_JSON.to_owned(),
+                )),
+                _ => panic!("unexpected request content type {content_type}"),
+            }
+        }));
+        client
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn conditional_create_confirms_the_outcome_before_later_index_changes() {
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        let parent_put =
+            sparql::update_put_meta(parent, "text/turtle", "parent", "p", None).unwrap();
+        let child_put =
+            sparql::update_put_meta(child, "text/plain", "existing", "e", None).unwrap();
+        let child_delete = sparql::update_delete_resource(child).unwrap();
+
+        let graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let client = in_process_engine(graph, Some(parent_put.clone()));
+        assert!(matches!(
+            client.create_child_if_absent(parent, child, meta()).await,
+            Err(SparqError::NotFound)
+        ));
+        assert!(client.exists(parent).await.unwrap());
+        assert!(!client.exists(child).await.unwrap());
+        assert!(client.list_children(parent).await.unwrap().is_empty());
+
+        for occupied in [false, true] {
+            let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+            sparq_engine::update_in_place_atomic(&mut graph, &parent_put).unwrap();
+            if occupied {
+                sparq_engine::update_in_place_atomic(&mut graph, &child_put).unwrap();
+            }
+            let client = in_process_engine(graph, Some(child_delete.clone()));
+            assert_eq!(
+                client
+                    .create_child_if_absent(parent, child, meta())
+                    .await
+                    .unwrap(),
+                !occupied
+            );
+            assert!(!client.exists(child).await.unwrap());
+        }
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn http_fold_successor_survives_inserts_and_clears_on_replacement() {
+        let graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let client = in_process_engine(graph, None);
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        client.put_meta(parent, meta()).await.unwrap();
+        let original = ResourceMeta {
+            content_type: "text/turtle".into(),
+            ..meta()
+        };
+        client
+            .create_child(parent, child, original.clone())
+            .await
+            .unwrap();
+        client
+            .publish_append(child, "candidate", "insert")
+            .await
+            .unwrap();
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "folded")
+            .await
+            .unwrap());
+        client
+            .publish_append(child, "folded", "other insert")
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .fold_successor(child, "candidate")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("folded")
+        );
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "second fold")
+            .await
+            .unwrap());
+        assert_eq!(
+            client.fold_successor(child, "candidate").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .fold_successor(child, "folded")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("second fold")
+        );
+        client.put_meta(child, original.clone()).await.unwrap();
+        assert_eq!(client.fold_successor(child, "folded").await.unwrap(), None);
+        client
+            .publish_append(child, "candidate", "last insert")
+            .await
+            .unwrap();
+        let appended = client.get_meta(child).await.unwrap();
+        assert!(client
+            .fold_appends(child, &appended, "final fold")
+            .await
+            .unwrap());
+        client.create_child(parent, child, original).await.unwrap();
+        assert_eq!(
+            client.fold_successor(child, "candidate").await.unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

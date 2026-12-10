@@ -374,10 +374,12 @@ primitive atomically publishes the insert record and directory, allocates its vi
 sequence and refreshes validators while the target still names `key`. Its default
 refuses. Composite append uses publication rather than a preliminary metadata bump,
 so a read snapshot cannot acquire an insert after its validators were issued.
-If publication loses to a fold, the store rereads metadata and retries once with
-the same insert blob when the new key has a cleared sequence and matching
-validators and content type. Other publication races return a retryable
-resource-change error.
+If publication loses to a fold, the store calls `SparqClient::fold_successor`
+with the original key and retries once with the same insert blob against the
+current key. A fold records its direct predecessor in the same index transaction.
+Inserts preserve that record, and replacement or deletion clears it. The default
+`fold_successor` reports no known successor. Other publication races return a
+retryable resource-change error.
 HTTP append and fold publication uses both the nonce fence and the active writer
 epoch, with confirmation through a unique receipt under the same serial-update
 backend assumption as reclamation. A superseded epoch is reported as refused before
@@ -427,7 +429,8 @@ publishes a new child and its containment edge through
 `SparqClient::create_child_if_absent(container, child, meta)`. Both return
 `true` on creation and `false` on an occupied child. The parent must exist.
 The trait defaults refuse, so storage adapters must implement or delegate the
-operation. The HTTP client fences the update and confirms its own receipt.
+operation. The HTTP client fences the update and confirms a nonce-scoped receipt
+that records creation, an occupied child, or a missing parent at update time.
 The wasm snapshot adapter journals successful creations with its existing
 child-create record.
 

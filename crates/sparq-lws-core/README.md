@@ -82,7 +82,7 @@ docker run --rm --name sparq-lws-core -p 127.0.0.1:3000:3000 \
   unreadable or uncertain resources never reach the query engine.
 - **Auth** — Solid-OIDC access tokens + mandatory DPoP, verified-token cache,
   tiered PoP: RFC 8705 mTLS cert-bound tokens and HKDF/HMAC DPoP-SK attestation.
-- **Storage seams** — `Store` / `SparqClient` / `BlobStore` traits: the default-enabled in-process engine (`PSS_SPARQ_BACKEND=embedded` or `SOLID_SERVER_DATA_DIR`), opt-in live SPARQ HTTP client, and filesystem blobs with immutable opaque keys. An unconfigured boot uses the in-memory double. Insert-only PATCH without Read uses `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent` for atomic child creation. See [stored inserts](../../skills/solid-lws-server/SKILL.md#stored-inserts).
+- **Storage seams** — `Store` / `SparqClient` / `BlobStore` traits: the default-enabled in-process engine (`PSS_SPARQ_BACKEND=embedded` or `SOLID_SERVER_DATA_DIR`), opt-in live SPARQ HTTP client, and filesystem blobs with immutable opaque keys. An unconfigured boot uses the in-memory double. Insert-only PATCH without Read uses `Store::create_in_container_if_absent` and `SparqClient::create_child_if_absent` for atomic child creation. `SparqClient::fold_successor` gives a pending append one retry against the current key after a direct fold. See [stored inserts](../../skills/solid-lws-server/SKILL.md#stored-inserts).
 - **Notification observability** — process-wide backlog-overflow totals
   are available through `notifications::ws::NotificationMetrics::snapshot()`. Subscribe and
   receive are WAC-gated per resource (re-checked before every frame; see the SKILL).

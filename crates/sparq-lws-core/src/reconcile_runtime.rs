@@ -47,6 +47,14 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         self.0.fold_appends(iri, expected, blob_key).await
     }
 
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        self.0.fold_successor(iri, previous_key).await
+    }
+
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         self.0.publish_append(iri, key, blob_key).await
     }

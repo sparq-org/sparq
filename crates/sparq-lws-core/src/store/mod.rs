@@ -1710,22 +1710,10 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .sparq
             .publish_append(iri, &target.blob_key, &blob_key)
             .await;
-        let result = if matches!(result, Err(SparqError::NotFound)) && target.append_seq > 0 {
-            match self.sparq.get_meta(iri).await {
-                // A fold preserves the representation and validators while replacing the base
-                // key and clearing its sequence. A replacement or deletion still stops the insert.
-                Ok(current)
-                    if current.blob_key != target.blob_key
-                        && current.append_seq == 0
-                        && current.etag == target.etag
-                        && current.last_modified == target.last_modified
-                        && current.content_type == target.content_type =>
-                {
-                    self.sparq
-                        .publish_append(iri, &current.blob_key, &blob_key)
-                        .await
-                }
-                Ok(_) => result,
+        let result = if matches!(result, Err(SparqError::NotFound)) {
+            match self.sparq.fold_successor(iri, &target.blob_key).await {
+                Ok(Some(key)) => self.sparq.publish_append(iri, &key, &blob_key).await,
+                Ok(None) => result,
                 Err(e) => Err(e),
             }
         } else {
@@ -2620,6 +2608,14 @@ mod tests {
 
     #[async_trait]
     impl SparqClient for PutBackFirst {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.inner.fold_successor(iri, previous_key).await
+        }
+
         async fn fold_appends(
             &self,
             iri: &str,
@@ -2822,6 +2818,14 @@ mod tests {
 
     #[async_trait]
     impl<T: SparqClient> SparqClient for Shared<T> {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.0.fold_successor(iri, previous_key).await
+        }
+
         async fn begin_reclaim_with_appends(&self, key: &str) -> Result<(bool, bool), SparqError> {
             self.0.begin_reclaim_with_appends(key).await
         }
@@ -3048,6 +3052,14 @@ mod tests {
 
     #[async_trait]
     impl SparqClient for FailsDetaching {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.inner.fold_successor(iri, previous_key).await
+        }
+
         async fn fold_appends(
             &self,
             iri: &str,

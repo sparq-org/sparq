@@ -733,17 +733,103 @@ async fn folding_does_not_overwrite_a_later_insert() {
     fold_races_an_insert(EmbeddedSparqClient::in_memory().unwrap()).await;
 }
 
-async fn insert_races_a_fold<S: SparqClient + 'static>(index: S) {
+#[derive(Clone, Copy)]
+enum OverlappingInsert {
+    None,
+    BeforeFold,
+    AfterFold,
+}
+
+async fn insert_races_a_fold<S: SparqClient + 'static>(index: S, overlap: OverlappingInsert) {
+    const LATER: &[u8] = b"overlapping insert\n";
+    const RACING: &[u8] = b"racing insert\n";
     let store = CompositeStore::new(index, PausingBlobs::default());
     store
         .write(DOC, Bytes::from_static(b"base\n"), "text/turtle")
         .await
         .unwrap();
-    for _ in 0..33 {
+    let threshold_insert = u64::from(matches!(overlap, OverlappingInsert::BeforeFold));
+    for _ in 0..APPEND_FOLD_THRESHOLD - threshold_insert {
         store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
     }
     let before = store.meta(DOC).await.unwrap().unwrap();
     let puts_before = store.blob.puts.load(std::sync::atomic::Ordering::Relaxed);
+
+    store
+        .blob
+        .pause
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let appending = store.clone();
+    let task = tokio::spawn(async move { appending.append(DOC, Bytes::from_static(RACING)).await });
+    store.blob.entered.notified().await;
+    if matches!(overlap, OverlappingInsert::BeforeFold) {
+        store.append(DOC, Bytes::from_static(LATER)).await.unwrap();
+    }
+    let mut merged = store.read(DOC).await.unwrap().body.to_vec();
+    let folded = store.meta(DOC).await.unwrap().unwrap();
+    assert_ne!(folded.blob_key, before.blob_key);
+    if matches!(overlap, OverlappingInsert::BeforeFold) {
+        assert_ne!(folded.etag, before.etag);
+        assert!(merged.ends_with(LATER));
+    } else {
+        assert_eq!(folded.etag, before.etag);
+    }
+    assert_eq!(folded.append_seq, 0);
+    let post_fold_insert = u64::from(matches!(overlap, OverlappingInsert::AfterFold));
+    if post_fold_insert != 0 {
+        store.append(DOC, Bytes::from_static(LATER)).await.unwrap();
+        merged.extend_from_slice(LATER);
+        assert_eq!(store.meta(DOC).await.unwrap().unwrap().append_seq, 1);
+    }
+
+    store.blob.resume.notify_one();
+    task.await.unwrap().unwrap();
+    let after = store.read(DOC).await.unwrap();
+    assert_eq!(after.meta.blob_key, folded.blob_key);
+    assert_eq!(after.meta.append_seq, 1 + post_fold_insert);
+    merged.extend_from_slice(RACING);
+    assert_eq!(after.body, merged);
+    assert_eq!(
+        store.blob.puts.load(std::sync::atomic::Ordering::Relaxed) - puts_before,
+        2 + (threshold_insert + post_fold_insert) as usize,
+        "the retry reuses the pending insert blob"
+    );
+    assert_eq!(
+        store.blob.list().await.unwrap().len(),
+        2 + post_fold_insert as usize
+    );
+}
+
+async fn check_fold_race(overlap: OverlappingInsert) {
+    insert_races_a_fold(InMemorySparqClient::new(), overlap).await;
+    #[cfg(feature = "embedded-sparq")]
+    insert_races_a_fold(EmbeddedSparqClient::in_memory().unwrap(), overlap).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_a_reader_folds_its_base() {
+    check_fold_race(OverlappingInsert::None).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_a_fold_that_included_another_insert() {
+    check_fold_race(OverlappingInsert::BeforeFold).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_another_insert_reaches_the_folded_base() {
+    check_fold_race(OverlappingInsert::AfterFold).await;
+}
+
+async fn insert_races_a_restore<S: SparqClient + 'static>(index: S) {
+    let store = CompositeStore::new(index, PausingBlobs::default());
+    store
+        .write(DOC, Bytes::from_static(b"base\n"), "text/turtle")
+        .await
+        .unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let before = store.read(DOC).await.unwrap();
+    assert_eq!(before.meta.append_seq, 1);
 
     store
         .blob
@@ -756,31 +842,33 @@ async fn insert_races_a_fold<S: SparqClient + 'static>(index: S) {
             .await
     });
     store.blob.entered.notified().await;
-    let merged = store.read(DOC).await.unwrap().body;
-    let folded = store.meta(DOC).await.unwrap().unwrap();
-    assert_ne!(folded.blob_key, before.blob_key);
-    assert_eq!(folded.etag, before.etag);
-    assert_eq!(folded.append_seq, 0);
+    store.delete(DOC, None).await.unwrap();
+    let restored = store
+        .restore(DOC, None, before.body.clone(), &before.meta)
+        .await
+        .unwrap();
+    assert_ne!(restored.blob_key, before.meta.blob_key);
+    assert_eq!(restored.append_seq, 0);
+    assert_eq!(restored.etag, before.meta.etag);
+    assert_eq!(restored.last_modified, before.meta.last_modified);
+    assert_eq!(restored.content_type, before.meta.content_type);
 
     store.blob.resume.notify_one();
-    task.await.unwrap().unwrap();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ServerError::ResourceChanged)
+    ));
     let after = store.read(DOC).await.unwrap();
-    assert_eq!(after.meta.blob_key, folded.blob_key);
-    assert_eq!(after.meta.append_seq, 1);
-    assert_eq!(after.body, [merged.as_ref(), b"racing insert\n"].concat());
-    assert_eq!(
-        store.blob.puts.load(std::sync::atomic::Ordering::Relaxed) - puts_before,
-        2,
-        "one put for the fold and one for the insert reused by the retry"
-    );
-    assert_eq!(store.blob.list().await.unwrap().len(), 2);
+    assert_eq!(after.meta, restored);
+    assert_eq!(after.body, before.body);
+    assert_eq!(store.blob.list().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn an_insert_retries_after_a_reader_folds_its_base() {
-    insert_races_a_fold(InMemorySparqClient::new()).await;
+async fn an_insert_does_not_follow_a_validator_preserving_restore() {
+    insert_races_a_restore(InMemorySparqClient::new()).await;
     #[cfg(feature = "embedded-sparq")]
-    insert_races_a_fold(EmbeddedSparqClient::in_memory().unwrap()).await;
+    insert_races_a_restore(EmbeddedSparqClient::in_memory().unwrap()).await;
 }
 
 async fn conditional_child_creation<S: SparqClient>(index: S) {

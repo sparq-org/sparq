@@ -987,6 +987,8 @@ impl SparqClient for EmbeddedSparqClient {
             modified.as_deref(),
             0,
         )?;
+        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
+        let update = format!("{update}; {lineage}");
         let expected = expected.clone();
         self.dispatch(move |graph| {
             let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
@@ -997,6 +999,27 @@ impl SparqClient for EmbeddedSparqClient {
             }
             commit(graph, &update, "fold_appends")?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let query = sparql::select_fold_successor(iri, previous_key)?;
+        self.dispatch(move |graph| {
+            let result =
+                sparq_engine::query(graph, &query).map_err(|e| engine_err("fold/successor", e))?;
+            match result.rows.as_slice() {
+                [] => Ok(None),
+                [row] => term_value(row.first().and_then(Option::as_ref))
+                    .map(Some)
+                    .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+                _ => Err(SparqError::Backend("multiple fold successors".into())),
+            }
         })
         .await
     }

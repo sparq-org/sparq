@@ -487,6 +487,14 @@ impl FailingIndex {
 
 #[async_trait]
 impl SparqClient for FailingIndex {
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        self.inner.fold_successor(iri, previous_key).await
+    }
+
     async fn fold_appends(
         &self,
         iri: &str,

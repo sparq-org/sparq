@@ -64,7 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Store::append` and `SparqClient::publish_append` support
   merged reads, replacement, put-back and reclamation. Reader-triggered folding uses
   `SparqClient::fold_appends` to replace a matching snapshot with merged bytes while
-  preserving its validators. The public `store::APPEND_FOLD_THRESHOLD` sets
+  preserving its validators. `SparqClient::fold_successor` lets a pending insert
+  retry after a direct fold. The public `store::APPEND_FOLD_THRESHOLD` sets
   when readers attempt a fold. Merged snapshots are cached and insert fetches overlap.
   `store::append_dir` names an insert directory, and
   `SparqClient::begin_reclaim_with_appends` reports its presence with a reclaim claim.
