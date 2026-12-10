@@ -70,10 +70,9 @@ cover portable planning, canonical envelope policy, verifier-selected capacities
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
-RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
-variables used by a subquery in its projection and keep outer references out of
-OPTIONAL right operands. Its subprocess driver
-remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
+RDF integers within the public row bound. In EXISTS and NOT EXISTS, captured
+bindings constrain subquery inputs before projection and both sides of OPTIONAL
+before matching. Its subprocess driver remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.

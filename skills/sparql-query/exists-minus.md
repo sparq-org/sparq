@@ -31,13 +31,12 @@ subtraction. Duplicate outer mappings and zero-column inner mappings retain thei
 multiplicity. Reused integer literals are compared as RDF terms, not by numeric
 value (for example, `10` and `"010"^^xsd:integer` differ as terms).
 
-The repair does not cross subquery projections, VALUES, BIND, OPTIONAL, GRAPH,
-path operators, nested EXISTS or triple-term patterns inside the body. Captured
-blank terms and captured BOUND positions are also outside this rule. Those shapes
-retain existing native practical behavior, which is not a complete published-2013
-semantics claim. The proof profile must enforce its own narrower supported shapes;
-in particular it must not interpret the native fallback as explicit support.
-EXISTS running inside an outer GRAPH continues to use that active named graph.
+The scoped 2013 rule has the algebra limits above. Correlated bodies containing
+a subquery projection or OPTIONAL also constrain their inputs before those
+operators run. Captured terms remain available to expressions, including
+OPTIONAL conditions, while their substituted columns are absent from the
+solution domain that operators such as MINUS inspect. EXISTS running inside
+an outer GRAPH uses that active named graph.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

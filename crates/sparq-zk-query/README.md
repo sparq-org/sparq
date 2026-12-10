@@ -30,6 +30,10 @@ request-scoped named graph. The reserved named graph
 `<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
 assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
 
+In EXISTS and NOT EXISTS, bound outer terms constrain the input to a subquery
+even when its projection omits the captured variable. Both OPTIONAL operands
+use the same capture, and an unmatched left row survives.
+
 Property paths use the active graph for every step and zero-length seed.
 Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
 Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.

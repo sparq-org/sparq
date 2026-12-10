@@ -1292,44 +1292,139 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
 }
 
 #[test]
-fn correlated_issuer_exists_refuses_hidden_projection_and_optional_capture() {
+#[ignore = "requires the pinned native query toolchain"]
+fn correlated_issuer_exists_executes_projection_and_optional_controls() {
+    let Some(gate) = support::gate(
+        "correlated_issuer_exists_executes_projection_and_optional_controls",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
     use sparq_zk_query::{
-        credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS},
-        Error,
+        credential::{assemble_issuer_dataset, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+        interp::{evaluate_dataset, Cell, ResultValue, Trace},
+        plan::Operator,
+        plan_closed::ClosedOperator,
+        witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
-    let issuer_scan = |variable| {
-        format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?{variable}}}")
-    };
-    let scan = issuer_scan("i");
-    let independent_scan = issuer_scan("issuer");
+    let policy = authenticated::canonical_policy();
+    let data = [authenticated::canonical_sign(
+        "<urn:a> <urn:p> <urn:o> .",
+        0,
+    )];
+    let graph = sparq_core::Graph::load_dataset(
+        &format!("_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> ."),
+        "nquads",
+    )
+    .unwrap();
+    let [digest, alternate_digest] = [[7; 32], [8; 32]];
+    let [dataset, alternate_dataset] = [digest, alternate_digest]
+        .map(|digest| assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap());
     let bounds = Bounds {
         credentials: 1,
         quads_per_credential: 4,
         rows_per_table: 2,
     };
-    let hidden = "EXISTS capture hidden by subquery projection";
-    let optional = "EXISTS capture in OPTIONAL right operand";
-    for exists in ["EXISTS", "NOT EXISTS"] {
-        for (body, reason) in [
-            (format!("{{SELECT ?g WHERE {{{scan}}}}}"), hidden),
-            (
-                format!("GRAPH <{VERIFIED_ISSUERS}> {{OPTIONAL {{?g <{VERIFIED_ISSUER}> ?i}}}}"),
-                optional,
-            ),
-            (format!("OPTIONAL {{{{SELECT ?g ?i WHERE {{{scan}}}}}}}"), optional),
-            ("OPTIONAL {{SELECT ?i WHERE {}}}".into(), optional),
-            (
-                format!("{{SELECT ?g WHERE {{{independent_scan} FILTER(?issuer = ?i)}}}}"),
-                hidden,
-            ),
-            (format!("OPTIONAL {{{independent_scan} FILTER(?issuer = ?i)}}"), optional),
-        ] {
-            let query = format!("ASK {{VALUES ?i {{<urn:other>}} FILTER {exists} {{{body}}}}}");
-            let error = lower(&query, bounds).unwrap_err();
-            assert!(matches!(&error, Error::Unsupported(name) if name == reason), "{query}: {error}");
+    let scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?i }}");
+    let optional =
+        format!("GRAPH <{VERIFIED_ISSUERS}> {{ OPTIONAL {{ ?g <{VERIFIED_ISSUER}> ?i }} }}");
+    for (body, value, matches, project) in [
+        (
+            format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
+            "urn:other",
+            false,
+            true,
+        ),
+        (
+            format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"),
+            "urn:other",
+            false,
+            true,
+        ),
+        (
+            format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
+            "urn:issuer",
+            true,
+            true,
+        ),
+        (optional, "urn:other", true, false),
+        (
+            format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
+            "urn:other",
+            true,
+            false,
+        ),
+    ] {
+        for (exists, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
+            let query = format!("ASK {{ VALUES ?i {{ <{value}> }} FILTER {exists} {{ {body} }} }}");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+            let workspace = fixture_support::Workspace::new(&package);
+            let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+            let render = |trace: &Trace, digest| {
+                prover_toml_enveloped(
+                    &plan,
+                    &data,
+                    trace,
+                    digest,
+                    [3; 32],
+                    EnvelopeInput {
+                        policy: &policy,
+                        evidence: &EnvelopeWitness::default(),
+                        revealed: None,
+                    },
+                )
+                .unwrap()
+            };
+            let input = render(&trace, digest);
+            driver
+                .execute(&input, "correlated_issuer")
+                .unwrap_or_else(|error| panic!("{query}: {error}"));
+
+            let (node, table) = plan
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(_, node)| {
+                    if project {
+                        matches!(node.operator, Operator::Project(_))
+                    } else {
+                        matches!(
+                            node.operator,
+                            Operator::Closed(ClosedOperator::LeftJoin { .. })
+                        )
+                    }
+                })
+                .unwrap();
+            let mut altered = trace.clone();
+            let rows = &mut altered.tables[node].rows;
+            if rows.pop().is_none() {
+                rows.push(vec![Cell::default(); table.output.variables.len()]);
+            }
+            fixture_support::assert_execution_refused(
+                &driver,
+                &render(&altered, digest),
+                "altered_correlated_table",
+                "operator length",
+            );
+            fixture_support::assert_result_refused(&driver, &trace, |changed| {
+                render(changed, digest)
+            });
+
+            let alternate = evaluate_dataset(&plan, &alternate_dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_digest_refused(
+                &driver,
+                &input,
+                &render(&alternate, alternate_digest),
+            );
         }
     }
+    support::complete(gate);
 }
+
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]

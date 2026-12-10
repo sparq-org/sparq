@@ -1,5 +1,5 @@
-// Bounded published-SPARQL-1.1 substitution for MINUS inside EXISTS.
-use super::{Bindings, Expression, Graph, GraphPattern, LocalVocab, Term, TermPattern};
+// Captured solution terms inside EXISTS.
+use super::{is_local, Bindings, Expression, Graph, GraphPattern, Id, LocalVocab, Term, TermPattern, NO_ID};
 use rustc_hash::FxHashMap;
 use spargebra::term::Variable;
 
@@ -89,6 +89,27 @@ fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) 
     true
 }
 
+/// Projection can hide a conflict, and OPTIONAL must see compatible candidates
+/// before deciding whether to retain an unmatched left row.
+pub(super) fn has_projection_or_optional(pattern: &GraphPattern) -> bool {
+    use GraphPattern as G;
+    match pattern {
+        G::Project { .. } | G::LeftJoin { .. } => true,
+        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
+            has_projection_or_optional(left) || has_projection_or_optional(right)
+        }
+        G::Filter { inner, .. }
+        | G::Graph { inner, .. }
+        | G::Extend { inner, .. }
+        | G::OrderBy { inner, .. }
+        | G::Distinct { inner }
+        | G::Reduced { inner }
+        | G::Group { inner, .. }
+        | G::Slice { inner, .. } => has_projection_or_optional(inner),
+        _ => false,
+    }
+}
+
 /// Filters exact captured terms, then removes their solution-domain columns.
 pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings) -> Bindings {
     let captured: Vec<_> = bindings
@@ -99,18 +120,16 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
             local
                 .correlation
                 .get(variable)
-                .map(|term| (column, graph.id_of(term)))
+                .map(|term| (column, term, graph.id_of(term)))
         })
         .collect();
     if captured.is_empty() {
         return bindings;
     }
-    // This branch contains only BGP leaves: each variable in a leaf's domain
-    // is bound. UNION introduces UNBOUND only after each branch was restricted.
     bindings.rows.retain(|row| {
         captured
             .iter()
-            .all(|&(column, expected)| expected == Some(row[column]))
+            .all(|&(column, term, id)| compatible_cell(local, row[column], term, id))
     });
     let remaining: Vec<_> = bindings
         .vars
@@ -120,4 +139,13 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
         .collect();
     // Projection preserves multiplicities and repairs sorted-column metadata.
     super::project_bindings(bindings, &remaining)
+}
+
+pub(super) fn compatible_cell(local: &LocalVocab, actual: Id, term: &Term, id: Option<Id>) -> bool {
+    actual == NO_ID
+        || if is_local(actual) {
+            local.term(actual) == term
+        } else {
+            id == Some(actual)
+        }
 }

@@ -146,7 +146,14 @@ fn undefined_capture_shapes_retain_native_practical_behavior() {
     let text = "PREFIX ex:<http://example.org/> SELECT ?s {?s ex:score ?n FILTER EXISTS {?s ex:score ?m MINUS {?s ex:score ?z}}}";
     assert!(query(&graph, text).unwrap().rows.is_empty());
     assert!(rows("SELECT ?s {VALUES ?s {ex:a} FILTER EXISTS {?s ex:score ?m FILTER(BOUND(?s)) MINUS {?s ex:score ?z}}}").is_empty());
-    assert!(rows("SELECT ?s {VALUES ?s {ex:a} FILTER EXISTS { {SELECT ?s ?m {?s ex:score ?m}} MINUS {?s ex:score ?z}}}").is_empty());
+}
+
+#[test]
+fn captured_columns_remain_unbound_after_projection_inside_exists() {
+    assert_eq!(
+        rows("SELECT ?s {VALUES ?s {ex:a} FILTER EXISTS { {SELECT ?s ?m {?s ex:score ?m}} MINUS {?s ex:score ?z}}}"),
+        iris(&["a"])
+    );
 }
 
 #[test]

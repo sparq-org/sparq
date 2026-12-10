@@ -376,27 +376,7 @@ pub(super) fn eval_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[
     }
 }
 
-/// Correlated `EXISTS { inner }` for one outer solution row. The bounded
-/// BGP/Join/UNION/FILTER/MINUS branch constrains captured IRI/literal values and
-/// removes their columns before MINUS observes child domains, per SPARQL 1.1.
-/// Other shapes retain the native practical compatibility evaluation, including
-/// the unresolved blank-node and variable-only-position substitution cases.
-/// These fallbacks are not a claim of complete published-2013 correlation support.
-///
-/// The inner pattern is evaluated against `graph`, which inside `GRAPH <g> { … }`
-/// is the active named graph — so an EXISTS nested in a GRAPH pattern sees the same
-/// dataset as its surrounding group, per the spec.
-///
-/// Note: the inner evaluation is re-run per outer row (the expression evaluator is
-/// read-only, so there is no per-FILTER place to memoise the inner bindings). Fine
-/// for correctness and small/mid results; a shared cache is a follow-up optimisation.
-///
-/// sq-rd2 early-exit: when the inner pattern shares NO in-scope variable
-/// with a BOUND outer cell, the row's compatibility test is vacuous — EXISTS is true
-/// iff the inner has ANY solution. That uncorrelated case routes through the same
-/// first-solution-stop path as ASK (`Slice { LIMIT 1 }`, which the single-pattern
-/// scan / count pushdown answers without materialising the whole relation) instead
-/// of building every inner solution just to call `.any()` on it.
+/// Evaluate EXISTS for a single outer solution in the current active graph.
 pub(super) fn eval_exists(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], inner: &GraphPattern) -> Result<bool, String> {
     // (sq-7d3dj.30.11, PR #1785 review) Defence-in-depth against the id-fast column set
     // leaking into EXISTS re-entry: install an EMPTY set for the whole inner evaluation, so a
@@ -445,24 +425,22 @@ pub(super) fn eval_exists_inner(
         }
     }
 
-    // MINUS observes solution domains before final compatibility. For
-    // the admitted BGP/Join/UNION/FILTER/MINUS shape, restrict and remove each
-    // bound IRI/literal column before its parent operator can inspect domains.
-    if exists_domain::required(inner, &inner_local.correlation) {
+    let correlated = inner_local
+        .correlation
+        .keys()
+        .any(|v| antijoin::pattern_has_var(inner, v));
+    // Restrict each operand before projection hides captures or OPTIONAL
+    // decides whether to emit an unmatched left row. The separate MINUS
+    // admission rule also requires substitution before inspecting domains.
+    if correlated
+        && (exists_domain::has_projection_or_optional(inner)
+            || exists_domain::required(inner, &inner_local.correlation))
+    {
         inner_local.substitute_exists_domains = true;
         let result = eval_graph_pattern(graph, &mut inner_local, inner)?;
         return Ok(!result.rows.is_empty());
     }
 
-    // Only shared solution columns require the compatibility scan below.
-    // Expression-only dependencies are already captured in inner_local and
-    // therefore remain valid under the first-solution shortcut.
-    let mut correlated = false;
-    inner.on_in_scope_variable(|v| {
-        if inner_local.correlation.contains_key(v) {
-            correlated = true;
-        }
-    });
     if !correlated {
         // First-solution stop, reusing the ASK machinery (count pushdown / capped
         // single-pattern scan). zk-trace stays armed inside via the scope above.
@@ -492,14 +470,8 @@ pub(super) fn eval_exists_inner(
         })
         .collect();
     Ok(inner_b.rows.iter().any(|irow| {
-        shared.iter().all(|&(ic, expected, graph_id)| {
-            let actual = irow[ic];
-            actual == NO_ID
-                || if !is_local(actual) {
-                    graph_id == Some(actual)
-                } else {
-                    inner_local.term(actual) == expected
-                }
+        shared.iter().all(|&(column, term, id)| {
+            exists_domain::compatible_cell(&inner_local, irow[column], term, id)
         })
     }))
 }
