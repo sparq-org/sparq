@@ -8,7 +8,7 @@
 use oxrdf::{Literal, Term};
 use sparq_core::Graph;
 use sparq_engine::query_with_functions;
-use sparq_geo::geof_registry;
+use sparq_geo::{geof_registry, parse_gml_literal, parse_wkt_literal};
 
 const PREFIXES: &str = "PREFIX geof: <http://www.opengis.net/def/function/geosparql/> \
                         PREFIX uom:  <http://www.opengis.net/def/uom/OGC/1.0/> \
@@ -84,6 +84,118 @@ fn sf_equals_empty_gml() {
 }
 
 #[test]
+fn sf_equals_empty_gml_with_cdata_or_character_references() {
+    for content in ["<![CDATA[]]>", r"<![CDATA[ \t\n]]>", "&#32;", "&#x9;"] {
+        let gml = format!(
+            "'<gml:Point><gml:posList>{content}</gml:posList></gml:Point>'^^geo:gmlLiteral"
+        );
+        assert_sf_equals(EMPTY_GML, &gml, Some(true));
+    }
+}
+
+#[test]
+fn sf_equals_requires_one_gml_root() {
+    for invalid in [
+        r#"'<junk/><gml:Point><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList/></gml:Point><gml:MultiPoint/>'^^geo:gmlLiteral"#,
+        r#"'junk<gml:Point><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList/></gml:Point>junk'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList/></gml:Point><![CDATA[ ]]>'^^geo:gmlLiteral"#,
+        r#"'&#32;<gml:Point><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList/></gml:Point>\u00A0'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<?xml version="1.0"?> <!-- before --> <gml:Point><gml:posList/></gml:Point> <?after?>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_rejects_malformed_empty_gml_attributes() {
+    for invalid in [
+        r#"'<gml:Point><gml:posList srsDimension="2" srsDimension="2"/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList srsDimension=2/></gml:Point>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
+}
+
+#[test]
+fn sf_equals_rejects_count_on_empty_gml_position_lists() {
+    for invalid in [
+        r#"'<gml:Point><gml:posList srsDimension="2" count="2"/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:LineString><gml:posList srsDimension="2" count="0"/></gml:LineString>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
+    assert_sf_equals(
+        r#""POINT(1 2)"^^geo:wktLiteral"#,
+        r#"'<gml:Point><gml:posList srsDimension="2" count="1">1<!-- comment --> 2</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<gml:Point><gml:posList xmlns:count="urn:example"/></gml:Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn gml_aggregates_with_empty_members_round_trip_through_wkt() {
+    for (aggregate, member, child, pos_list, empty_wkt, populated_wkt) in [
+        (
+            "MultiPoint",
+            "pointMember",
+            "Point",
+            "0 1",
+            "MULTIPOINT EMPTY",
+            "MULTIPOINT((0 1))",
+        ),
+        (
+            "MultiCurve",
+            "curveMember",
+            "LineString",
+            "0 0 1 1",
+            "MULTILINESTRING EMPTY",
+            "MULTILINESTRING((0 0,1 1))",
+        ),
+    ] {
+        let empty = format!("<gml:{child}><gml:posList/></gml:{child}>");
+        let populated =
+            format!("<gml:{child}><gml:posList>{pos_list}</gml:posList></gml:{child}>");
+        for (mixed, expected) in [(false, empty_wkt), (true, populated_wkt)] {
+            let populated = if mixed { populated.as_str() } else { "" };
+            let single = if mixed {
+                format!("<gml:{member}>{empty}</gml:{member}><gml:{member}>{populated}</gml:{member}>")
+            } else {
+                format!("<gml:{member}>{empty}</gml:{member}>")
+            };
+            let plural = format!("<gml:{member}s>{empty}{populated}</gml:{member}s>");
+            for members in [single, plural] {
+                let gml = format!("<gml:{aggregate}>{members}</gml:{aggregate}>");
+                let geometry = parse_gml_literal(&gml).unwrap_or_else(|err| panic!("{gml}: {err}"));
+                let metadata = geometry.metadata();
+                assert_eq!(metadata.is_empty, !mixed, "{gml}");
+                let wkt = metadata.has_serialization;
+                assert_eq!(
+                    parse_wkt_literal(&wkt).unwrap_or_else(|err| panic!("{gml} -> {wkt}: {err}")),
+                    parse_wkt_literal(expected).unwrap(),
+                    "{gml} -> {wkt}"
+                );
+                assert_sf_equals(
+                    &format!("'{gml}'^^geo:gmlLiteral"),
+                    &format!("'{wkt}'^^geo:wktLiteral"),
+                    Some(true),
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn sf_equals_empty_geometries_across_serializations() {
     assert_sf_equals(
         r#""GEOMETRYCOLLECTION EMPTY"^^geo:wktLiteral"#,
@@ -113,6 +225,10 @@ fn sf_equals_rejects_malformed_or_incompatible_empty_operands() {
         r#"'<gml:Point><gml:posList><gml:pos>1 2</gml:pos></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList><![CDATA[1 2]]></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList>&#49; &#50;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList><![CDATA[&#32;]]></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList><![CDATA[1 2]]>&#32;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList>&unknown;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList>&amp;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point srsName="EPSG:3857"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
     ] {
         assert_sf_equals(EMPTY_GML, invalid, None);

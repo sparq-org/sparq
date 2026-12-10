@@ -48,10 +48,12 @@ assert_eq!(r.len(), 1);                   // London–Paris ≈ 343.6 km
 `POINT` / WKT coordinates are **longitude latitude** (CRS84, the GeoSPARQL default). A leading `<CRS-IRI>` before the WKT selects a CRS; `EPSG:4326` literals are LAT/LONG and are axis-swapped to internal long/lat on parse and back on output.
 
 An empty or whitespace-only `geo:wktLiteral` or `geo:gmlLiteral` represents an
-empty geometry in CRS84. GML `Point` and `LineString` elements with an explicit
-empty `posList` also represent empty geometries. `geof:sfEquals` returns `true`
-for two empty geometries in compatible CRSs, including mixed WKT and GML
-operands. Dimensions are undefined for empty geometries.
+empty geometry in CRS84. GML `Point` and `LineString` elements containing only a
+blank `posList` without `count` also represent empty geometries. The list may
+contain XML whitespace, including in CDATA or character references. GML
+`MultiPoint` and `MultiCurve` omit empty members when parsed. `geof:sfEquals`
+returns `true` for two empty geometries in compatible CRSs, including mixed WKT
+and GML operands. Dimensions are undefined for empty geometries.
 
 ## Key APIs
 

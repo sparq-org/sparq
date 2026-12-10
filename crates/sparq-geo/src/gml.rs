@@ -104,7 +104,8 @@ fn unescape_attr_value(raw: &[u8]) -> Result<String, GeoError> {
 /// returned as an empty `GEOMETRYCOLLECTION` in CRS84 exactly as the WKT path
 /// represents emptiness. A well-formed GML aggregate element that carries NO
 /// members (e.g. `<gml:MultiPoint/>`, `<gml:MultiGeometry/>`) is likewise empty.
-/// A `Point` or `LineString` containing only an empty `posList` is also empty.
+/// A `Point` or `LineString` containing only a blank `posList` without a
+/// `count` attribute is also empty. MultiPoint and MultiCurve omit empty members.
 pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     // R16: an empty/whitespace-only lexical form is the empty geometry.
     if lex.trim().is_empty() {
@@ -260,8 +261,9 @@ struct Node {
     dim: usize,
     /// Concatenated character data directly inside this element.
     text: String,
-    /// Character data that the coordinate reader does not parse.
+    /// Non-whitespace CDATA or references that the coordinate reader does not parse.
     has_unparsed_text: bool,
+    has_position_count: bool,
     children: Vec<Node>,
 }
 
@@ -315,7 +317,9 @@ fn read_element(
 ) -> Result<Node, GeoError> {
     let mut crs = inherited_crs.clone();
     let mut dim = *inherited_dim;
-    for attr in e.attributes().flatten() {
+    let mut has_position_count = false;
+    for attr in e.attributes() {
+        let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
         match local_name(attr.key.as_ref()).as_str() {
             "srsname" => {
                 let val = unescape_attr_value(&attr.value)?;
@@ -333,6 +337,7 @@ fn read_element(
                     }
                 }
             }
+            "count" if attr.key.as_namespace_binding().is_none() => has_position_count = true,
             _ => {}
         }
     }
@@ -342,16 +347,21 @@ fn read_element(
         dim,
         text: String::new(),
         has_unparsed_text: false,
+        has_position_count,
         children: Vec::new(),
     })
+}
+
+fn is_xml_whitespace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\r' | '\n')
 }
 
 /// Reads the whole lexical form into a single root [`Node`] tree, propagating
 /// the root `srsName` / `srsDimension` down to children (so inner geometry
 /// builders see the CRS and coordinate dimension).
 fn parse_root(lex: &str) -> Result<Node, GeoError> {
-    let mut reader = Reader::from_str(lex.trim());
-    reader.config_mut().trim_text(true);
+    let mut reader = Reader::from_str(lex);
+    reader.config_mut().expand_empty_elements = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
     // The CRS / dimension in force: set by the first srsName / srsDimension seen,
@@ -364,40 +374,64 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
             Err(e) => return Err(GeoError::Parse(format!("GML XML error: {e}"))),
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
+                if stack.is_empty() && root.is_some() {
+                    return Err(GeoError::Parse("GML: multiple root elements".to_string()));
+                }
                 stack.push(read_element(&e, &mut inherited_crs, &mut inherited_dim)?);
             }
             Ok(Event::Text(t)) => {
+                let decoded = t
+                    .decode()
+                    .map_err(|err| GeoError::Parse(format!("GML text error: {err}")))?;
+                let txt = decoded.trim_matches(is_xml_whitespace);
+                if txt.is_empty() {
+                    continue;
+                }
+                let top = stack.last_mut().ok_or_else(|| {
+                    GeoError::Parse("GML: character data outside the root element".to_string())
+                })?;
+                if !top.text.is_empty() {
+                    top.text.push(' ');
+                }
+                top.text.push_str(txt);
+            }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) if stack.is_empty() => {
+                return Err(GeoError::Parse(
+                    "GML: character data outside the root element".to_string(),
+                ));
+            }
+            Ok(Event::CData(text)) => {
+                let decoded = text
+                    .decode()
+                    .map_err(|err| GeoError::Parse(format!("GML text error: {err}")))?;
                 if let Some(top) = stack.last_mut() {
-                    // 0.40: decode (no EOL normalization, matching the old
-                    // `unescape`) then resolve predefined entities.
-                    let decoded = t
-                        .decode()
-                        .map_err(|err| GeoError::Parse(format!("GML text error: {err}")))?;
-                    let txt = quick_xml::escape::unescape(&decoded)
-                        .map_err(|err| GeoError::Parse(format!("GML text error: {err}")))?;
-                    if !top.text.is_empty() {
-                        top.text.push(' ');
-                    }
-                    top.text.push_str(txt.trim());
+                    top.has_unparsed_text |= !decoded.chars().all(is_xml_whitespace);
                 }
             }
-            Ok(Event::CData(_) | Event::GeneralRef(_)) => {
+            Ok(Event::GeneralRef(reference)) => {
+                let is_whitespace = match reference
+                    .resolve_char_ref()
+                    .map_err(|err| GeoError::Parse(format!("GML reference error: {err}")))?
+                {
+                    Some(c) => is_xml_whitespace(c),
+                    None => {
+                        let name = reference.decode().map_err(|err| {
+                            GeoError::Parse(format!("GML reference error: {err}"))
+                        })?;
+                        if quick_xml::escape::resolve_xml_entity(&name).is_none() {
+                            return Err(GeoError::Parse(format!("GML: unknown entity &{name};")));
+                        }
+                        false
+                    }
+                };
                 if let Some(top) = stack.last_mut() {
-                    top.has_unparsed_text = true;
+                    top.has_unparsed_text |= !is_whitespace;
                 }
             }
             Ok(Event::End(_)) => {
                 let node = stack
                     .pop()
                     .ok_or_else(|| GeoError::Parse("GML: unbalanced end tag".to_string()))?;
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(node),
-                    None => root = Some(node),
-                }
-            }
-            // Empty self-closing element, e.g. <gml:pos/> (degenerate) — keep it.
-            Ok(Event::Empty(e)) => {
-                let node = read_element(&e, &mut inherited_crs, &mut inherited_dim)?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(node),
                     None => root = Some(node),
@@ -418,8 +452,10 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
 fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
     match node.name.as_str() {
         // Like WKT POINT EMPTY, an empty point uses geo-types' empty MultiPoint.
-        "point" if has_empty_pos_list(node) => Ok(Geometry::MultiPoint(MultiPoint::new(vec![]))),
-        "point" => Ok(Geometry::Point(build_point(node)?)),
+        "point" => Ok(match build_point(node)? {
+            Some(point) => Geometry::Point(point),
+            None => Geometry::MultiPoint(MultiPoint::new(vec![])),
+        }),
         "linestring" => Ok(Geometry::LineString(build_linestring(node)?)),
         "polygon" => Ok(Geometry::Polygon(build_polygon(node)?)),
         "multipoint" => Ok(Geometry::MultiPoint(build_multipoint(node)?)),
@@ -449,11 +485,12 @@ fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
 }
 
 fn has_empty_pos_list(node: &Node) -> bool {
+    // GML declares `count` as a positive integer, so a blank list omits it.
     node.text.is_empty()
         && !node.has_unparsed_text
         && matches!(node.children.as_slice(), [list]
             if list.name == "poslist" && list.text.is_empty()
-                && !list.has_unparsed_text && list.children.is_empty())
+                && !list.has_unparsed_text && !list.has_position_count && list.children.is_empty())
 }
 
 /// Parses a whitespace/comma-separated coordinate run into `(x, y)` pairs at the
@@ -523,7 +560,10 @@ fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     )))
 }
 
-fn build_point(node: &Node) -> Result<Point<f64>, GeoError> {
+fn build_point(node: &Node) -> Result<Option<Point<f64>>, GeoError> {
+    if has_empty_pos_list(node) {
+        return Ok(None);
+    }
     let coords = coords_of(node)?;
     if coords.len() != 1 {
         return Err(GeoError::Parse(format!(
@@ -531,7 +571,7 @@ fn build_point(node: &Node) -> Result<Point<f64>, GeoError> {
             coords.len()
         )));
     }
-    Ok(Point::from(coords[0]))
+    Ok(Some(Point::from(coords[0])))
 }
 
 fn build_linestring(node: &Node) -> Result<LineString<f64>, GeoError> {
@@ -589,11 +629,11 @@ fn build_multipoint(node: &Node) -> Result<MultiPoint<f64>, GeoError> {
         let p = member.child("point").ok_or_else(|| {
             GeoError::Parse("GML gml:pointMember missing gml:Point".to_string())
         })?;
-        points.push(build_point(p)?);
+        points.extend(build_point(p)?);
     }
     for members in node.children_named("pointmembers") {
         for p in members.children_named("point") {
-            points.push(build_point(p)?);
+            points.extend(build_point(p)?);
         }
     }
     // An empty gml:MultiPoint is the empty geometry (R16), not an error.
@@ -620,7 +660,9 @@ fn build_multicurve(node: &Node) -> Result<MultiLineString<f64>, GeoError> {
             lines.push(build_linestring(ls)?);
         }
     }
-    // An empty gml:MultiCurve is the empty geometry (R16), not an error.
+    // Empty members add no positions, and a WKT MultiLineString needs
+    // coordinate tuples for each populated member.
+    lines.retain(|line| !line.0.is_empty());
     Ok(MultiLineString::new(lines))
 }
 

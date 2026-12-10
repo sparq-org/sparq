@@ -58,20 +58,16 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   hand-derived assertions.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
-- **WKT + GML, two serializations** — `geo:wktLiteral` and the GML Simple-Features
-  profile of `geo:gmlLiteral` parse to the same `geo_types` + CRS and interoperate in
-  one `geof:` call. Empty lexical forms in either serialization represent an empty
-  geometry in CRS84. GML `Point` and `LineString` elements can use an empty `posList`.
-  `geof:sfEquals` returns `true` for two empty geometries in compatible CRSs, and
-  their dimensions are undefined. `GeoGeometry::to_gml_literal` emits the six GML 3
-  Simple Features forms with CRS-preserving axis order. Beyond GML-SF, non-SF forms are
-  parsed additively into the same 2-D model: `gml:Envelope` (-> bbox `Polygon`),
-  arc-segment `gml:Curve` / `gml:Surface` (`gml:Arc` / `gml:ArcString` /
-  `gml:CircularArcByCenterPoint`), **densified** to a polyline at a fixed `5°`-per-chord
-  step — an approximation, since `geo_types` has no circular-arc type — and 3-D
-  (`srsDimension="3"`) coordinates, whose Z ordinate is parsed then projected out (the
-  model is 2-D). Tessellated patches (`gml:Triangle` / `gml:TIN`) stay a clean
-  `GeoError::Unsupported` (`bd list -l area:sparq-geo`).
+- **WKT and GML** — `geo:wktLiteral` and GML Simple Features `geo:gmlLiteral` can
+  interoperate in one `geof:` call. Blank lexical forms represent empty geometries in
+  CRS84. GML `Point` and `LineString` can use a blank `posList` without `count`.
+  GML `MultiPoint` and `MultiCurve` omit empty members. Empty geometries have
+  undefined dimensions and compare equal via `geof:sfEquals` in compatible CRSs.
+  `GeoGeometry::to_gml_literal` emits GML 3 Simple Features and preserves CRS axis order.
+  The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
+  (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and
+  `gml:Surface` with a fixed `5°` step, and projects 3-D coordinates onto XY.
+  Tessellated patches (`gml:Triangle` and `gml:TIN`) return `GeoError::Unsupported`.
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
   proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).
