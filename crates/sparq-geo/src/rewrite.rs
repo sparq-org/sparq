@@ -66,11 +66,16 @@
 //! recurses through the whole query (UNION / OPTIONAL / sub-SELECT / GRAPH / …),
 //! rewriting every topology triple it finds.
 
-use crate::vocab::{AS_GML, AS_WKT, GEOF_NS, GEO_NS, HAS_DEFAULT_GEOMETRY, HAS_GEOMETRY};
-use spargebra::algebra::{Expression, Function, GraphPattern, PropertyPathExpression};
-use spargebra::term::{NamedNode, NamedNodePattern, TermPattern, TriplePattern, Variable};
+use crate::vocab::{AS_GML, AS_WKT, GEO_NS, GEOF_NS, HAS_DEFAULT_GEOMETRY, HAS_GEOMETRY};
+use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::Query;
-use std::sync::atomic::{AtomicU64, Ordering};
+use spargebra::algebra::{
+    AggregateExpression, Expression, Function, GraphPattern, OrderExpression,
+    PropertyPathExpression,
+};
+use spargebra::term::{
+    BlankNode, NamedNode, NamedNodePattern, TermPattern, TriplePattern, Variable,
+};
 
 /// The local names of the topology relation properties the rewrite recognises —
 /// the `geo:` (Topology vocabulary) predicates whose matching `geof:` (Geometry
@@ -124,27 +129,53 @@ pub fn is_topology_property(iri: &str) -> bool {
     topology_relation_local_name(iri).is_some()
 }
 
-/// Process-wide counter for internal geometry-variable names.
-static FRESH: AtomicU64 = AtomicU64::new(0);
-
-fn fresh_geom_var(endpoints: &[Variable]) -> Variable {
-    loop {
-        let n = FRESH.fetch_add(1, Ordering::Relaxed);
-        let var = Variable::new_unchecked(format!("__geo_g{n}"));
-        if !endpoints.contains(&var) {
-            return var;
-        }
-    }
+#[derive(Default)]
+struct Symbols {
+    used: FxHashSet<Variable>,
+    next: usize,
+    witnesses: FxHashMap<BlankNode, Variable>,
 }
 
-fn endpoint_variable(term: &TermPattern) -> Option<Variable> {
-    match term {
-        TermPattern::Variable(var) => Some(var.clone()),
-        // sparq-engine uses this column for a blank-node witness in a BGP or path.
-        TermPattern::BlankNode(node) => {
-            Some(Variable::new_unchecked(format!("#bn#{}", node.as_str())))
+impl Symbols {
+    fn fresh(&mut self) -> Variable {
+        loop {
+            let variable = Variable::new_unchecked(format!("__geo_g{}", self.next));
+            self.next += 1;
+            if self.used.insert(variable.clone()) {
+                return variable;
+            }
         }
-        _ => None,
+    }
+
+    fn hide_witnesses(&mut self, inner: &mut Box<GraphPattern>) {
+        if self.witnesses.is_empty() {
+            return;
+        }
+        let mut has_witness = false;
+        let mut variables = Vec::new();
+        inner.on_in_scope_variable(|variable| {
+            if self.witnesses.values().any(|witness| witness == variable) {
+                has_witness = true;
+            } else if !variables.contains(variable) {
+                variables.push(variable.clone());
+            }
+        });
+        if has_witness {
+            // An empty SELECT list would render as SELECT * in a SERVICE request.
+            // A fresh unbound column preserves the identity of zero-column rows.
+            if variables.is_empty() {
+                variables.push(self.fresh());
+            }
+            **inner = GraphPattern::Project {
+                // Keep the inner DISTINCT in its own SELECT when serialized.
+                // Lifting it over this projection would collapse witness rows.
+                inner: Box::new(GraphPattern::Join {
+                    left: std::mem::take(inner),
+                    right: Box::default(),
+                }),
+                variables,
+            };
+        }
     }
 }
 
@@ -172,17 +203,10 @@ fn resolve_geometry(endpoint: &TermPattern, literal: Variable, other: Variable) 
             object: TermPattern::Variable(other),
         }],
     };
-    let fallback = if matches!(endpoint, TermPattern::NamedNode(_)) {
-        // A constant endpoint supplies no shared variable for MINUS.
-        GraphPattern::Filter {
-            expr: Expression::Not(Box::new(Expression::Exists(Box::new(default_link)))),
-            inner: Box::new(fallback),
-        }
-    } else {
-        GraphPattern::Minus {
-            left: Box::new(fallback),
-            right: Box::new(default_link),
-        }
+    // The check must also work when prepared binding replaces an endpoint with an IRI.
+    let fallback = GraphPattern::Filter {
+        expr: Expression::Not(Box::new(Expression::Exists(Box::new(default_link)))),
+        inner: Box::new(fallback),
     };
     GraphPattern::Union {
         left: Box::new(primary),
@@ -203,7 +227,12 @@ fn geof_call(local: &str, g1: &Variable, g2: &Variable) -> Expression {
 }
 
 /// Form the set of asserted or derived RDF triples matching one topology pattern.
-fn expand_topology_triple(subject: TermPattern, object: TermPattern, local: &str) -> GraphPattern {
+fn expand_topology_triple(
+    subject: TermPattern,
+    object: TermPattern,
+    local: &str,
+    symbols: &mut Symbols,
+) -> GraphPattern {
     let asserted = GraphPattern::Bgp {
         patterns: vec![TriplePattern {
             subject: subject.clone(),
@@ -222,15 +251,17 @@ fn expand_topology_triple(subject: TermPattern, object: TermPattern, local: &str
         return asserted;
     }
 
-    let mut variables: Vec<_> = endpoint_variable(&subject).into_iter().collect();
-    if let Some(var) = endpoint_variable(&object) {
-        if !variables.contains(&var) {
-            variables.push(var);
+    let mut variables = Vec::new();
+    for endpoint in [&subject, &object] {
+        if let TermPattern::Variable(variable) = endpoint {
+            if !variables.contains(variable) {
+                variables.push(variable.clone());
+            }
         }
     }
-    let g1 = fresh_geom_var(&variables);
-    let g2 = fresh_geom_var(&variables);
-    let default_geom = fresh_geom_var(&variables);
+    let g1 = symbols.fresh();
+    let g2 = symbols.fresh();
+    let default_geom = symbols.fresh();
     let derived = GraphPattern::Filter {
         expr: geof_call(local, &g1, &g2),
         inner: Box::new(GraphPattern::Join {
@@ -261,29 +292,33 @@ fn expand_topology_triple(subject: TermPattern, object: TermPattern, local: &str
 /// Split a BGP's triple patterns into the topology ones (rewritten) and the
 /// remainder (kept as a `Bgp`), then conjoin everything with `Join`. Returns
 /// `None` if the BGP contains no topology triple (caller keeps the BGP as-is).
-fn rewrite_bgp(patterns: &[TriplePattern]) -> Option<GraphPattern> {
-    let has_topology = patterns.iter().any(|t| match &t.predicate {
-        NamedNodePattern::NamedNode(p) => is_topology_property(p.as_str()),
-        NamedNodePattern::Variable(_) => false,
-    });
-    if !has_topology {
+fn triple_relation(triple: &TriplePattern) -> Option<&'static str> {
+    match &triple.predicate {
+        NamedNodePattern::NamedNode(p) => topology_relation_local_name(p.as_str()),
+        NamedNodePattern::Variable(_) => None,
+    }
+}
+
+fn rewrite_bgp(patterns: &mut Vec<TriplePattern>, symbols: &mut Symbols) -> Option<GraphPattern> {
+    if !patterns
+        .iter()
+        .any(|triple| triple_relation(triple).is_some())
+    {
         return None;
     }
 
     let mut plain: Vec<TriplePattern> = Vec::new();
     let mut expanded: Vec<GraphPattern> = Vec::new();
-    for t in patterns {
-        match &t.predicate {
-            NamedNodePattern::NamedNode(p) if is_topology_property(p.as_str()) => {
-                let local = topology_relation_local_name(p.as_str())
-                    .expect("is_topology_property gate guarantees a local name");
-                expanded.push(expand_topology_triple(
-                    t.subject.clone(),
-                    t.object.clone(),
-                    local,
-                ));
-            }
-            _ => plain.push(t.clone()),
+    for triple in std::mem::take(patterns) {
+        if let Some(local) = triple_relation(&triple) {
+            expanded.push(expand_topology_triple(
+                triple.subject,
+                triple.object,
+                local,
+                symbols,
+            ));
+        } else {
+            plain.push(triple);
         }
     }
 
@@ -305,141 +340,214 @@ fn rewrite_bgp(patterns: &[TriplePattern]) -> Option<GraphPattern> {
     acc
 }
 
-/// Recursively expand topology triple patterns in `pattern`.
-fn rewrite_pattern(pattern: GraphPattern) -> GraphPattern {
-    match pattern {
-        GraphPattern::Bgp { patterns } => {
-            rewrite_bgp(&patterns).unwrap_or(GraphPattern::Bgp { patterns })
+// Visit the original algebra once for names, then revisit it to expand triples.
+// Both passes descend through the same scopes, including expression subpatterns.
+enum Rewrite<'a> {
+    Collect {
+        used: &'a mut FxHashSet<Variable>,
+        witnesses: &'a mut FxHashSet<BlankNode>,
+    },
+    Expand(&'a mut Symbols),
+}
+
+impl Rewrite<'_> {
+    fn variable(&mut self, variable: &Variable) {
+        if let Self::Collect { used, .. } = self {
+            used.insert(variable.clone());
         }
-        // A topology predicate written as a single-NamedNode property path
-        // (`?a geo:sfWithin ?b` can parse as a `Path` rather than a `Bgp`
-        // triple); expand it too.
-        GraphPattern::Path {
-            subject,
-            path,
-            object,
-        } => {
-            if let PropertyPathExpression::NamedNode(p) = &path {
-                if let Some(local) = topology_relation_local_name(p.as_str()) {
-                    return expand_topology_triple(subject, object, local);
+    }
+
+    fn name(&mut self, name: &NamedNodePattern) {
+        if let NamedNodePattern::Variable(variable) = name {
+            self.variable(variable);
+        }
+    }
+
+    fn term(&mut self, term: &mut TermPattern) {
+        match term {
+            TermPattern::Variable(variable) => self.variable(variable),
+            TermPattern::BlankNode(node) => {
+                if let Self::Expand(symbols) = self {
+                    if let Some(variable) = symbols.witnesses.get(node) {
+                        *term = TermPattern::Variable(variable.clone());
+                    }
                 }
             }
-            GraphPattern::Path {
+            TermPattern::Triple(triple) => self.triple(triple),
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) => {}
+        }
+    }
+
+    fn triple(&mut self, triple: &mut TriplePattern) {
+        self.term(&mut triple.subject);
+        self.name(&triple.predicate);
+        self.term(&mut triple.object);
+    }
+
+    fn topology_witnesses(&mut self, subject: &TermPattern, object: &TermPattern) {
+        if let Self::Collect { witnesses, .. } = self {
+            for endpoint in [subject, object] {
+                if let TermPattern::BlankNode(node) = endpoint {
+                    witnesses.insert(node.clone());
+                }
+            }
+        }
+    }
+
+    fn pattern(&mut self, pattern: &mut GraphPattern) {
+        use GraphPattern as G;
+        match pattern {
+            G::Bgp { patterns } => {
+                for triple in patterns.iter_mut() {
+                    self.triple(triple);
+                    if triple_relation(triple).is_some() {
+                        self.topology_witnesses(&triple.subject, &triple.object);
+                    }
+                }
+                if let Self::Expand(symbols) = self {
+                    if let Some(expanded) = rewrite_bgp(patterns, symbols) {
+                        *pattern = expanded;
+                    }
+                }
+            }
+            G::Path {
                 subject,
                 path,
                 object,
+            } => {
+                self.term(subject);
+                self.term(object);
+                if let PropertyPathExpression::NamedNode(predicate) = path {
+                    if let Some(local) = topology_relation_local_name(predicate.as_str()) {
+                        self.topology_witnesses(subject, object);
+                        if let Self::Expand(symbols) = self {
+                            *pattern = expand_topology_triple(
+                                subject.clone(),
+                                object.clone(),
+                                local,
+                                symbols,
+                            );
+                        }
+                    }
+                }
+            }
+            G::Join { left, right }
+            | G::Lateral { left, right }
+            | G::Union { left, right }
+            | G::Minus { left, right } => {
+                self.pattern(left);
+                self.pattern(right);
+            }
+            G::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                self.pattern(left);
+                self.pattern(right);
+                if let Some(expression) = expression {
+                    self.expression(expression);
+                }
+            }
+            G::Filter { expr, inner } => {
+                self.pattern(inner);
+                self.expression(expr);
+            }
+            G::Graph { name, inner } | G::Service { name, inner, .. } => {
+                self.name(name);
+                self.pattern(inner);
+            }
+            G::Extend {
+                inner,
+                variable,
+                expression,
+            } => {
+                self.variable(variable);
+                self.pattern(inner);
+                self.expression(expression);
+            }
+            G::OrderBy { inner, expression } => {
+                self.pattern(inner);
+                for OrderExpression::Asc(expr) | OrderExpression::Desc(expr) in expression {
+                    self.expression(expr);
+                }
+            }
+            G::Group {
+                inner,
+                variables,
+                aggregates,
+            } => {
+                self.pattern(inner);
+                if let Self::Expand(symbols) = self {
+                    // COUNT(DISTINCT *) and MULTIPLICITY use the visible input columns.
+                    symbols.hide_witnesses(inner);
+                }
+                for variable in variables {
+                    self.variable(variable);
+                }
+                for (variable, aggregate) in aggregates {
+                    self.variable(variable);
+                    if let AggregateExpression::FunctionCall { expr, .. } = aggregate {
+                        self.expression(expr);
+                    }
+                }
+            }
+            G::Project { inner, variables } => {
+                self.pattern(inner);
+                for variable in variables {
+                    self.variable(variable);
+                }
+            }
+            G::Values { variables, .. } => {
+                for variable in variables {
+                    self.variable(variable);
+                }
+            }
+            G::Distinct { inner } | G::Reduced { inner } | G::Slice { inner, .. } => {
+                self.pattern(inner);
             }
         }
-        GraphPattern::Join { left, right } => GraphPattern::Join {
-            left: Box::new(rewrite_pattern(*left)),
-            right: Box::new(rewrite_pattern(*right)),
-        },
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } => GraphPattern::LeftJoin {
-            left: Box::new(rewrite_pattern(*left)),
-            right: Box::new(rewrite_pattern(*right)),
-            expression: expression.map(rewrite_expression),
-        },
-        // `Lateral` exists because the workspace builds `spargebra` with `sep-0006`
-        // (LATERAL joins, SEP-0006).
-        GraphPattern::Lateral { left, right } => GraphPattern::Lateral {
-            left: Box::new(rewrite_pattern(*left)),
-            right: Box::new(rewrite_pattern(*right)),
-        },
-        GraphPattern::Filter { expr, inner } => GraphPattern::Filter {
-            expr: rewrite_expression(expr),
-            inner: Box::new(rewrite_pattern(*inner)),
-        },
-        GraphPattern::Union { left, right } => GraphPattern::Union {
-            left: Box::new(rewrite_pattern(*left)),
-            right: Box::new(rewrite_pattern(*right)),
-        },
-        GraphPattern::Graph { name, inner } => GraphPattern::Graph {
-            name,
-            inner: Box::new(rewrite_pattern(*inner)),
-        },
-        GraphPattern::Extend {
-            inner,
-            variable,
-            expression,
-        } => GraphPattern::Extend {
-            inner: Box::new(rewrite_pattern(*inner)),
-            variable,
-            expression: rewrite_expression(expression),
-        },
-        GraphPattern::Minus { left, right } => GraphPattern::Minus {
-            left: Box::new(rewrite_pattern(*left)),
-            right: Box::new(rewrite_pattern(*right)),
-        },
-        GraphPattern::OrderBy { inner, expression } => GraphPattern::OrderBy {
-            inner: Box::new(rewrite_pattern(*inner)),
-            expression,
-        },
-        GraphPattern::Project { inner, variables } => GraphPattern::Project {
-            inner: Box::new(rewrite_pattern(*inner)),
-            variables,
-        },
-        GraphPattern::Distinct { inner } => GraphPattern::Distinct {
-            inner: Box::new(rewrite_pattern(*inner)),
-        },
-        GraphPattern::Reduced { inner } => GraphPattern::Reduced {
-            inner: Box::new(rewrite_pattern(*inner)),
-        },
-        GraphPattern::Slice {
-            inner,
-            start,
-            length,
-        } => GraphPattern::Slice {
-            inner: Box::new(rewrite_pattern(*inner)),
-            start,
-            length,
-        },
-        GraphPattern::Group {
-            inner,
-            variables,
-            aggregates,
-        } => GraphPattern::Group {
-            inner: Box::new(rewrite_pattern(*inner)),
-            variables,
-            aggregates,
-        },
-        GraphPattern::Service {
-            name,
-            inner,
-            silent,
-        } => GraphPattern::Service {
-            name,
-            inner: Box::new(rewrite_pattern(*inner)),
-            silent,
-        },
-        // No nested graph pattern to recurse into.
-        GraphPattern::Values { .. } => pattern,
     }
-}
 
-/// Rewrite topology triples inside an expression's `EXISTS` / `NOT EXISTS`
-/// sub-pattern; everything else is structural recursion.
-fn rewrite_expression(expr: Expression) -> Expression {
-    match expr {
-        Expression::Exists(inner) => Expression::Exists(Box::new(rewrite_pattern(*inner))),
-        Expression::Or(a, b) => Expression::Or(
-            Box::new(rewrite_expression(*a)),
-            Box::new(rewrite_expression(*b)),
-        ),
-        Expression::And(a, b) => Expression::And(
-            Box::new(rewrite_expression(*a)),
-            Box::new(rewrite_expression(*b)),
-        ),
-        Expression::Not(a) => Expression::Not(Box::new(rewrite_expression(*a))),
-        Expression::If(c, t, e) => Expression::If(
-            Box::new(rewrite_expression(*c)),
-            Box::new(rewrite_expression(*t)),
-            Box::new(rewrite_expression(*e)),
-        ),
-        other => other,
+    fn expression(&mut self, expr: &mut Expression) {
+        use Expression as E;
+        match expr {
+            E::NamedNode(_) | E::Literal(_) => {}
+            E::Variable(variable) | E::Bound(variable) => self.variable(variable),
+            E::Exists(inner) => self.pattern(inner),
+            E::UnaryPlus(inner) | E::UnaryMinus(inner) | E::Not(inner) => self.expression(inner),
+            E::Or(a, b)
+            | E::And(a, b)
+            | E::Equal(a, b)
+            | E::SameTerm(a, b)
+            | E::Greater(a, b)
+            | E::GreaterOrEqual(a, b)
+            | E::Less(a, b)
+            | E::LessOrEqual(a, b)
+            | E::Add(a, b)
+            | E::Subtract(a, b)
+            | E::Multiply(a, b)
+            | E::Divide(a, b) => {
+                self.expression(a);
+                self.expression(b);
+            }
+            E::If(condition, yes, no) => {
+                self.expression(condition);
+                self.expression(yes);
+                self.expression(no);
+            }
+            E::In(inner, args) => {
+                self.expression(inner);
+                for expr in args {
+                    self.expression(expr);
+                }
+            }
+            E::Coalesce(args) | E::FunctionCall(_, args) => {
+                for expr in args {
+                    self.expression(expr);
+                }
+            }
+        }
     }
 }
 
@@ -447,47 +555,35 @@ fn rewrite_expression(expr: Expression) -> Expression {
 /// expanding every topology relation triple pattern (see
 /// [`is_topology_property`]) into the set of asserted and geometry-derived
 /// matches. A query with no topology triple is returned structurally identical.
-pub fn rewrite_query(query: Query) -> Query {
-    match query {
-        Query::Select {
-            dataset,
-            pattern,
-            base_iri,
-        } => Query::Select {
-            dataset,
-            pattern: rewrite_pattern(pattern),
-            base_iri,
-        },
+pub fn rewrite_query(mut query: Query) -> Query {
+    let mut symbols = Symbols::default();
+    let mut witnesses = FxHashSet::default();
+    let mut collect = Rewrite::Collect {
+        used: &mut symbols.used,
+        witnesses: &mut witnesses,
+    };
+    let pattern = match &mut query {
+        Query::Select { pattern, .. }
+        | Query::Describe { pattern, .. }
+        | Query::Ask { pattern, .. } => pattern,
         Query::Construct {
-            template,
-            dataset,
-            pattern,
-            base_iri,
-        } => Query::Construct {
-            template,
-            dataset,
-            pattern: rewrite_pattern(pattern),
-            base_iri,
-        },
-        Query::Describe {
-            dataset,
-            pattern,
-            base_iri,
-        } => Query::Describe {
-            dataset,
-            pattern: rewrite_pattern(pattern),
-            base_iri,
-        },
-        Query::Ask {
-            dataset,
-            pattern,
-            base_iri,
-        } => Query::Ask {
-            dataset,
-            pattern: rewrite_pattern(pattern),
-            base_iri,
-        },
+            template, pattern, ..
+        } => {
+            for triple in template {
+                collect.triple(triple);
+            }
+            pattern
+        }
+    };
+    collect.pattern(pattern);
+    // Parsed blank labels are scoped to one BGP, which the parser may split
+    // around paths. Rename every occurrence of a topology witness together.
+    for witness in witnesses {
+        let variable = symbols.fresh();
+        symbols.witnesses.insert(witness, variable);
     }
+    Rewrite::Expand(&mut symbols).pattern(pattern);
+    query
 }
 
 /// Parse `sparql` and apply the GeoSPARQL query-rewrite extension, returning a
@@ -571,7 +667,10 @@ mod tests {
     /// The rewrite expanded a topology triple: the `geof:` call and the
     /// `asWKT` resolution edge appear in the rewritten algebra.
     fn assert_expanded(s: &str) {
-        assert!(s.contains("function/geosparql/sfWithin"), "not expanded: {s}");
+        assert!(
+            s.contains("function/geosparql/sfWithin"),
+            "not expanded: {s}"
+        );
         assert!(s.contains("asWKT"), "no resolution path: {s}");
     }
 
@@ -699,9 +798,7 @@ mod tests {
         // A standalone VALUES block has no nested pattern; the Values arm
         // returns it unchanged (no topology triple to expand). The query is a
         // structural no-op for the rewrite.
-        let q = format!(
-            "{GEO_P} SELECT ?a WHERE {{ VALUES ?a {{ ex:x ex:y }} }}"
-        );
+        let q = format!("{GEO_P} SELECT ?a WHERE {{ VALUES ?a {{ ex:x ex:y }} }}");
         let before = sparq_engine::PreparedQuery::parse(&q).unwrap().into_query();
         let after = rewrite_query(before.clone());
         assert_eq!(before.to_string(), after.to_string());
@@ -738,9 +835,7 @@ mod tests {
         ));
         assert_expanded(&describe);
 
-        let ask = rw(&format!(
-            "{GEO_P} ASK WHERE {{ ?a geo:sfWithin ?b }}"
-        ));
+        let ask = rw(&format!("{GEO_P} ASK WHERE {{ ?a geo:sfWithin ?b }}"));
         assert_expanded(&ask);
     }
 

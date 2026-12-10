@@ -27,8 +27,8 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
-[Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
-solution-domain correction and the remaining native practical fallbacks.
+[Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
+affect solution domains, including those of eligible `SELECT DISTINCT` projections.
 
 Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
 12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and

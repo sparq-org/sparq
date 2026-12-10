@@ -72,15 +72,12 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
   proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).
-- **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment runs through
-  the GENERIC `sparq-reason` closure (no geo-specific reasoner). The OGC query-rewrite
-  extension (`/conf/query-rewrite-extension`) — topology PROPERTY forms like
-  `?f geo:sfWithin ?region` — is the **opt-in `geosparql_rewrite` feature** (OFF by
-  default). The [`geosparql_rewrite`](src/rewrite.rs) entry point combines asserted
-  topology triples with matches from the corresponding `geof:` function. It reads
-  WKT or GML directly from geometry nodes or through a feature's default geometry,
-  with `geo:hasGeometry` as a fallback when no default is linked. Each matching
-  triple contributes one match to the surrounding SPARQL query. Standard
+- **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment uses the
+  generic `sparq-reason` closure. The **opt-in `geosparql_rewrite` feature** enables
+  topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived
+  triples once each. [The rewrite](src/rewrite.rs) reads WKT or GML directly or via
+  `geo:hasDefaultGeometry`, with `geo:hasGeometry` as a fallback when no default is
+  linked. This precedence also applies to prepared endpoint bindings. Standard
   `sparq_engine` entry points match topology predicates as ordinary RDF triples.
   The `ogc_query_rewrite_ratchet` test pins property-form behavior.
 - **R-tree `GeoIndex`** — packed-STR `rstar` build over all graphs, with antimeridian-safe windows,

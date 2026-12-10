@@ -135,8 +135,9 @@ With `geosparql_rewrite`, write the topology relation as a triple pattern. The
 rewrite combines asserted matches with matches from the corresponding `geof:`
 function. Each operand can carry `geo:asWKT` or `geo:asGML` directly, or link to a
 geometry through `geo:hasDefaultGeometry`. `geo:hasGeometry` serves as a fallback
-when the feature has no default geometry link. Each matching RDF triple contributes
-one match before the rest of the query is evaluated.
+when the feature has no default geometry link, including when an endpoint is
+bound with `PreparedQuery::bind`. Each matching RDF triple contributes one match
+before the rest of the query is evaluated.
 
 ```rust
 let prepared = sparq_geo::geosparql_rewrite(

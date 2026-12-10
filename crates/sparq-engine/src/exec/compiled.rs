@@ -446,7 +446,7 @@ pub(super) fn eval_exists_inner(
     }
 
     // MINUS observes solution domains before final compatibility. For
-    // the admitted BGP/Join/UNION/FILTER/MINUS shape, restrict and remove each
+    // the admitted BGP/projected-set/Join/UNION/FILTER/MINUS shape, restrict and remove each
     // bound IRI/literal column before its parent operator can inspect domains.
     if exists_domain::required(inner, &inner_local.correlation) {
         inner_local.substitute_exists_domains = true;

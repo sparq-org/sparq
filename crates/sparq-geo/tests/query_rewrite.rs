@@ -9,7 +9,10 @@
 //! [`sparq_geo::geosparql_rewrite`] entry point.
 
 use sparq_core::Graph;
-use sparq_engine::{query_prepared, with_functions};
+use sparq_engine::{
+    LocalServiceRegistry, LocalServiceRows, PreparedQuery, query_prepared, with_functions,
+    with_local_services,
+};
 use sparq_geo::{geof_registry, geosparql_rewrite, rewrite_query};
 
 const PREFIXES: &str = "PREFIX geo: <http://www.opengis.net/ont/geosparql#>
@@ -39,8 +42,12 @@ ex:bigbenGeom geo:asWKT "POINT(-0.1246 51.5007)"^^geo:wktLiteral .
 
 fn run(graph: &Graph, sparql: &str) -> Vec<String> {
     let prepared = geosparql_rewrite(sparql).expect("rewrite + parse");
+    run_prepared(graph, &prepared)
+}
+
+fn run_prepared(graph: &Graph, prepared: &PreparedQuery) -> Vec<String> {
     let reg = geof_registry();
-    let r = with_functions(&reg, || query_prepared(graph, &prepared)).expect("execute");
+    let r = with_functions(&reg, || query_prepared(graph, prepared)).expect("execute");
     first_column(&r)
 }
 
@@ -141,7 +148,7 @@ fn geometry_nodes_support_wkt_and_gml_in_either_position() {
         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
         @prefix ex: <http://example.org/> .
         ex:feature geo:hasDefaultGeometry ex:gmlGeom .
-        ex:gmlGeom geo:asGML '<gml:Point xmlns:gml="http://www.opengis.net/ont/gml" srsName="http://www.opengis.net/def/crs/OGC/1.3/CRS84"><gml:pos>1 2</gml:pos></gml:Point>'^^geo:gmlLiteral .
+        ex:gmlGeom geo:asGML '<gml:Point xmlns:gml="http://www.opengis.net/gml/3.2" srsName="http://www.opengis.net/def/crs/OGC/1.3/CRS84"><gml:pos>1 2</gml:pos></gml:Point>'^^geo:gmlLiteral .
         ex:wktGeom geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
         "#,
         "turtle",
@@ -224,6 +231,199 @@ fn topology_pattern_keeps_blank_node_witnesses_for_join_and_projection() {
         ),
         ["<http://example.org/kept>"; 3]
     );
+}
+
+#[test]
+fn blank_node_witnesses_preserve_aggregate_solution_identity() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:s geo:sfEquals ex:one, ex:two .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let reg = geof_registry();
+    for subject in ["?s", "ex:s"] {
+        let text = format!(
+            "{PREFIXES} SELECT (COUNT(*) AS ?all) (COUNT(DISTINCT *) AS ?unique)
+             WHERE {{ {subject} geo:sfEquals _:target }}"
+        );
+        let prepared = geosparql_rewrite(&text).unwrap();
+        let reference = sparq_engine::query(&graph, &text).unwrap();
+        let reparsed = PreparedQuery::parse(&prepared.query().to_string()).unwrap();
+        for (stage, query) in [("rewritten", &prepared), ("reparsed", &reparsed)] {
+            let result = with_functions(&reg, || query_prepared(&graph, query)).unwrap();
+            assert_eq!(result.rows, reference.rows, "{stage}: {subject}");
+        }
+    }
+}
+
+fn default_geometry_fixture() -> Graph {
+    Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:a geo:hasDefaultGeometry ex:far ; geo:hasGeometry ex:near .
+        ex:near geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
+        ex:far geo:asWKT "POINT(3 4)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap()
+}
+
+#[test]
+fn exists_does_not_capture_an_outer_value_as_a_geometry_literal() {
+    let graph = default_geometry_fixture();
+    let sparql = format!(
+        "{PREFIXES} SELECT ?__geo_g0 WHERE {{
+          VALUES ?__geo_g0 {{ ex:unrelated }}
+          FILTER EXISTS {{ ex:a geo:sfEquals ex:a }}
+        }}"
+    );
+    assert_eq!(run(&graph, &sparql), ["<http://example.org/unrelated>"]);
+}
+
+#[test]
+fn exists_does_not_capture_an_outer_value_in_the_default_link_check() {
+    let graph = default_geometry_fixture();
+    let sparql = format!(
+        "{PREFIXES} SELECT ?o WHERE {{
+          VALUES (?o ?__geo_g2) {{ (ex:near ex:unrelated) (ex:far ex:unrelated) }}
+          FILTER EXISTS {{ ex:a geo:sfEquals ?o }}
+        }}"
+    );
+    assert_eq!(run(&graph, &sparql), ["<http://example.org/far>"]);
+}
+
+#[test]
+fn nested_expressions_and_projections_reserve_their_variable_names() {
+    let graph = default_geometry_fixture();
+    let prepared = geosparql_rewrite(&format!(
+        "{PREFIXES} SELECT ?a ?__geo_g1 WHERE {{
+          VALUES ?a {{ ex:a }}
+          FILTER EXISTS {{
+            {{ SELECT (ex:unrelated AS ?__geo_g0) WHERE {{}} }}
+            FILTER(COALESCE(EXISTS {{ ?a geo:sfEquals ex:a }}, ?__geo_g2))
+          }}
+        }}"
+    ))
+    .unwrap();
+    assert_eq!(run_prepared(&graph, &prepared), ["<http://example.org/a>"]);
+    let rendered = prepared.query().to_string();
+    for reserved in ["?__geo_g1", "?__geo_g2"] {
+        assert_eq!(rendered.matches(reserved).count(), 1, "{rendered}");
+    }
+}
+
+#[test]
+fn prepared_endpoint_binding_preserves_default_geometry_precedence() {
+    let graph = default_geometry_fixture();
+    let prepare = |subject| {
+        geosparql_rewrite(&format!(
+            "{PREFIXES} SELECT ?o WHERE {{
+              {subject} geo:sfEquals ?o VALUES ?o {{ ex:near ex:far }}
+            }}"
+        ))
+        .unwrap()
+    };
+    let bound = prepare("?s")
+        .bind(
+            "s",
+            oxrdf::NamedNode::new("http://example.org/a")
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+    let expected = run_prepared(&graph, &prepare("ex:a"));
+    assert_eq!(expected, ["<http://example.org/far>"]);
+    assert_eq!(run_prepared(&graph, &bound), expected);
+}
+
+#[test]
+fn exists_minus_sees_the_same_domains_as_materialized_topology() {
+    let geometries = r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:a geo:sfEquals ex:a ; ex:mark ex:yes .
+        ex:b geo:hasDefaultGeometry ex:g ; ex:mark ex:yes .
+        ex:g geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
+    "#;
+    let graph = Graph::load_str(geometries, "turtle").unwrap();
+    let materialized = Graph::load_str(
+        &format!("{geometries} ex:b geo:sfEquals ex:b, ex:g . ex:g geo:sfEquals ex:b, ex:g ."),
+        "turtle",
+    )
+    .unwrap();
+    for (inner, expected) in [
+        (
+            "?a geo:sfEquals ?a MINUS { ?a ex:mark ex:yes }",
+            vec!["<http://example.org/a>", "<http://example.org/b>"],
+        ),
+        (
+            "?a geo:sfEquals ex:a MINUS { ?a ex:mark ex:yes }",
+            vec!["<http://example.org/a>"],
+        ),
+        (
+            "?a geo:sfEquals ?o MINUS { ?a ex:mark ?o }",
+            vec!["<http://example.org/a>", "<http://example.org/b>"],
+        ),
+        ("?a geo:sfEquals ?o MINUS { ?a geo:sfEquals ?o }", vec![]),
+        (
+            "?a geo:sfEquals ?a . ex:b geo:sfEquals ex:g MINUS { ?a ex:mark ex:yes }",
+            vec!["<http://example.org/a>", "<http://example.org/b>"],
+        ),
+    ] {
+        let sparql = format!(
+            "{PREFIXES} SELECT ?a WHERE {{
+              VALUES ?a {{ ex:a ex:b ex:missing }}
+              FILTER EXISTS {{ {inner} }}
+            }}"
+        );
+        let standard = sparq_engine::query(&materialized, &sparql).unwrap();
+        assert_eq!(first_column(&standard), expected, "{inner}");
+        assert_eq!(run(&graph, &sparql), expected, "{inner}");
+    }
+}
+
+#[test]
+fn service_request_round_trips_blank_node_witnesses() {
+    let remote = Graph::load_str(
+        r#"
+        @prefix ex: <http://example.org/> .
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        ex:keep geo:sfEquals ex:tagged .
+        ex:discard geo:sfEquals ex:untagged .
+        ex:tagged ex:tag ex:yes ; ex:kind ex:valid .
+        ex:untagged ex:kind ex:valid .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let mut services = LocalServiceRegistry::new();
+    services.register("http://example.org/sparql", move |request| {
+        let result = sparq_engine::query(&remote, request.query())?;
+        Ok(LocalServiceRows::new(result.vars, result.rows))
+    });
+    let sparql = format!(
+        "{PREFIXES} SELECT * WHERE {{
+          SERVICE <http://example.org/sparql> {{
+            ?s geo:sfEquals _:target .
+            _:target (ex:kind|ex:otherKind) ex:valid .
+            _:target ex:tag ex:yes .
+          }}
+        }}"
+    );
+    let prepared = geosparql_rewrite(&sparql).unwrap();
+    let reg = geof_registry();
+    let result = with_local_services(&services, || {
+        with_functions(&reg, || query_prepared(&Graph::new(), &prepared))
+    })
+    .expect("reparse and execute the SERVICE request");
+    assert_eq!(result.vars, [oxrdf::Variable::new("s").unwrap()]);
+    assert_eq!(first_column(&result), ["<http://example.org/keep>"]);
 }
 
 #[test]
