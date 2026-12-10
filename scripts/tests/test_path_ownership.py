@@ -150,10 +150,11 @@ class MapValidityTests(unittest.TestCase):
 
     def test_query_catalogue_change_is_attributed_to_both_readers(self):
         entries = _real_map_entries()
-        self.assertEqual(
-            cs.apply_ownership_map("js/zk-query/assets/catalogue.json", entries),
-            ("crates", ["sparq-zk-query", "sparq-zk-query-wasm"]),
+        kind, owners = cs.apply_ownership_map(
+            "js/zk-query/assets/catalogue.json", entries
         )
+        self.assertEqual(kind, "crates")
+        self.assertCountEqual(owners, ["sparq-zk-query", "sparq-zk-query-wasm"])
         self.assertEqual(
             cs.apply_ownership_map("js/zk-query/index.js", entries),
             ("crates", ["sparq-zk-query-wasm"]),

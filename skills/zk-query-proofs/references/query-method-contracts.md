@@ -519,8 +519,10 @@ capacity failures. WebAssembly preparation and Node `prove` use the same
 `capacity refusal` message for every such failure. The holder can get the
 detailed reason through a local callback configured with
 `Compiler::with_capacity_diagnostics` or Node's `onCapacityDiagnostic` option.
-Keep callback output local. The callback is configured by the holder outside
-the stored request.
+The Node callback can be async and may finish after `prove` rejects. Callback
+exceptions and promise rejections are discarded in the Node binding. Keep
+callback output local. The holder configures the callback outside the stored
+request.
 
 In a proven evaluation, each table's active rows fit both its bucket and the
 public row limit. This includes intermediate scan and join outputs and the

@@ -538,7 +538,7 @@ crates = ["sparq-zk-query", "sparq-merkle-suite"]
 # The native holder and query adapter both embed the published catalogue.
 [[map]]
 pattern = "js/zk-query/assets/catalogue.json"
-crates = ["sparq-zk-query", "sparq-zk-query-wasm"]
+crates = ["sparq-zk-query-wasm", "sparq-zk-query"]
 
 # The query adapter embeds binary pins for independent validation.
 [[map]]

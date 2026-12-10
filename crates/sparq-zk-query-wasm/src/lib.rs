@@ -98,7 +98,7 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
 
 #[wasm_bindgen]
 extern "C" {
-    /// Synchronous host callback; arguments and storage outcomes use JSON strings.
+    /// Host callback for diagnostics or synchronous verification operations.
     #[derive(Clone)]
     pub type Callback;
     #[wasm_bindgen(method,catch,js_name=call)]
@@ -109,14 +109,28 @@ extern "C" {
     ) -> std::result::Result<JsValue, JsValue>;
 }
 
-/// Prepare a proof with a synchronous holder-local interpreter diagnostic callback.
+#[wasm_bindgen(inline_js = r#"
+export function reportCapacityDiagnostic(callback, reason) {
+    Promise.resolve(callback(reason)).catch(() => {});
+}
+"#)]
+extern "C" {
+    #[wasm_bindgen(catch, js_name = reportCapacityDiagnostic)]
+    fn report_capacity_diagnostic(
+        callback: &Callback,
+        reason: &str,
+    ) -> std::result::Result<(), JsValue>;
+}
+
+/// Prepare a proof with a holder-local interpreter diagnostic callback.
+/// Callback exceptions and promise rejections are discarded.
 #[wasm_bindgen(js_name=prepareProofWithCapacityDiagnostics)]
 pub fn prepare_proof_with_capacity_diagnostics(
     input: &str,
     diagnostic: &Callback,
 ) -> std::result::Result<String, String> {
     let prepared = prover::prepare(input, |reason| {
-        let _ = diagnostic.invoke(&JsValue::UNDEFINED, reason);
+        let _ = report_capacity_diagnostic(diagnostic, reason);
     })?;
     json(&prepared)
 }

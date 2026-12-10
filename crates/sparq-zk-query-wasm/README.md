@@ -18,7 +18,8 @@ The callbacks carry proof-system and storage operations; they do not evaluate qu
 
 `hostCall('prepareProof', input)` reports interpreter capacity failures as
 `capacity refusal`. `prepareProofWithCapacityDiagnostics(input, callback)` adds
-a synchronous holder-local diagnostic callback and returns the same refusal.
+a holder-local diagnostic callback and returns the same refusal. The callback
+can be async. Callback exceptions and promise rejections are discarded.
 
 The native reference bridge accepts JSON on standard input:
 `cargo run -p sparq-zk-query-wasm --example host_json`.

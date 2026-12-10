@@ -108,8 +108,9 @@ credential's `confidenceMethod` Multikey; needs `openingProfile: 'long-objects'`
 The holder calls `prove({ request, credentials, holder, statusLists })`, with
 `holder` from `holderKeygen()` (or test-only `testHolderKeygen(seedHex)`).
 An interpreter capacity failure rejects `prove` with `capacity refusal`. Supply
-a synchronous `onCapacityDiagnostic(reason)` callback to inspect the reason
-locally. The underlying holder binding is `prepareProofWithCapacityDiagnostics`.
+`onCapacityDiagnostic(reason)` to inspect the reason locally. The callback can
+be async and may finish after `prove` rejects. Callback exceptions and promise
+rejections are discarded. The underlying binding is `prepareProofWithCapacityDiagnostics`.
 Set bits, unaccepted or missing lists and missing or unrequested holder keys
 refuse before proving; out-of-window, too-old or foreign-holder credentials refuse
 at witness execution. Without envelope fields, `prove({ request, credentials })`

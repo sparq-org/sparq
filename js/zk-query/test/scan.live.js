@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { setImmediate } from 'node:timers/promises';
 import { Noir } from '@noir-lang/noir_js';
 import { prove, request, testIssuerKeygen } from '../index.js';
 import { sha256 } from '../internal/runtime.mjs';
@@ -71,5 +72,16 @@ test('holder capacity refusals are uniform and diagnostics stay in the local cal
       throw new Error('diagnostic sink failed');
     } }), refused);
     assert.deepEqual(diagnostics, [expected]);
+
+    const asyncDiagnostics = [];
+    await assert.rejects(prove({ ...options, async onCapacityDiagnostic(reason) {
+      await setImmediate();
+      asyncDiagnostics.push(reason);
+      throw new Error('async diagnostic sink failed');
+    } }), refused);
+    assert.deepEqual(asyncDiagnostics, []);
+    // Keep node:test listening for unhandled rejections through the callback's rejection.
+    await setImmediate();
+    assert.deepEqual(asyncDiagnostics, [expected]);
   }
 });

@@ -85,7 +85,10 @@ export function prove(input: {
   holder?: { secretKeyHex: string };
   statusLists?: StatusList[];
   backend?: Backend;
-  /** Synchronous holder-local reporting of interpreter capacity details. */
+  /**
+   * Receives holder-local interpreter capacity details. Async callbacks may finish
+   * after `prove` rejects. Callback exceptions and promise rejections are discarded.
+   */
   onCapacityDiagnostic?: (reason: string) => void;
 }): Promise<{ presentation: Presentation; result: QueryResult }>;
 export function verify(input: { request: Request; presentation: Presentation; seenNonces: ChallengeStore | Set<string> }): Promise<Verification>;
