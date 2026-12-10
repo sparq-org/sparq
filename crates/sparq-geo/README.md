@@ -58,6 +58,10 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   hand-derived assertions.
 - **External compliance benchmark** — the fixture-gated [`geosparql_benchmark`](tests/geosparql_benchmark.rs) runner executes the upstream corpus separately from the hand-curated probes.
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
+- **Geometry results** — buffers and polygon overlays with one surface return
+  `POLYGON`. A surface boundary with one ring returns `LINESTRING`. Polygon
+  overlays retain collinear boundary nodes, while hulls and envelopes start
+  at the least coordinate in internal X/Y order.
 - **WKT + GML, two serializations** — `geo:wktLiteral` and the GML Simple-Features
   profile of `geo:gmlLiteral` parse to the same `geo_types` + CRS and interoperate in
   one `geof:` call. `GeoGeometry::to_gml_literal` emits the six GML 3
