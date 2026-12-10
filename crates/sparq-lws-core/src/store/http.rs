@@ -777,7 +777,8 @@ impl SparqClient for HttpSparqClient {
         self.write_and_confirm(&u, iri, &nonce, epoch, &touches)
             .await?;
         // The update captured the prior key atomically; no pre-read can prevent fencing the write.
-        // If the receipt read fails, its completion evidence is left for index reconciliation.
+        // If the receipt read fails, the marker and any receipt stay in the index until
+        // separate maintenance removes them. The orphan-blob reconciler can reclaim the bytes.
         let (body, _) = self
             .query_raw(
                 &sparql::select_deleted_blob_key(&nonce)?,
@@ -939,8 +940,8 @@ impl SparqClient for HttpSparqClient {
     }
 
     async fn fence(&self, fence: &super::sparq::Fence) -> Result<(), SparqError> {
-        // Settle in one request. A write that already committed leaves its completion evidence
-        // for index reconciliation. Callers check the settled outcome by reading resource state.
+        // Settle in one request. A committed write's marker and any receipt stay in the index
+        // until separate maintenance removes them. Callers check the outcome through resource state.
         self.update_raw(&sparql::update_fence(fence.nonce()))
             .await
             .map_err(SparqHttpError::into_sparq)
@@ -1222,12 +1223,19 @@ mod tests {
         Arc<std::sync::Mutex<sparq_core::Graph>>,
         tokio::task::JoinHandle<()>,
     ) {
-        engine_endpoint_with_epoch_barrier(None).await
+        engine_endpoint_with_options(EngineEndpointOptions::default()).await
     }
 
     #[cfg(feature = "embedded-sparq")]
-    async fn engine_endpoint_with_epoch_barrier(
-        barrier: Option<Arc<tokio::sync::Barrier>>,
+    #[derive(Clone, Default)]
+    struct EngineEndpointOptions {
+        epoch_barrier: Option<Arc<tokio::sync::Barrier>>,
+        reject_writes_to: Option<&'static str>,
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    async fn engine_endpoint_with_options(
+        options: EngineEndpointOptions,
     ) -> (
         HttpSparqClient,
         Arc<std::sync::Mutex<sparq_core::Graph>>,
@@ -1236,25 +1244,30 @@ mod tests {
         use axum::{extract::State, response::IntoResponse, routing::post, Router};
         type Graph = Arc<std::sync::Mutex<sparq_core::Graph>>;
         async fn endpoint(
-            State((graph, barrier)): State<(Graph, Option<Arc<tokio::sync::Barrier>>)>,
+            State((graph, options)): State<(Graph, EngineEndpointOptions)>,
             headers: http::HeaderMap,
             body: Bytes,
         ) -> axum::response::Response {
             let text = std::str::from_utf8(&body).unwrap();
             let response = {
-                let mut graph = graph.lock().unwrap();
                 if headers[header::CONTENT_TYPE] == CT_SPARQL_UPDATE {
-                    sparq_engine::update_in_place_atomic(&mut graph, text).unwrap();
+                    if options
+                        .reject_writes_to
+                        .is_some_and(|iri| text.contains(&format!("<{iri}>")))
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    sparq_engine::update_in_place_atomic(&mut graph.lock().unwrap(), text).unwrap();
                     StatusCode::NO_CONTENT.into_response()
                 } else {
-                    sparq_engine::query_json(&graph, text)
+                    sparq_engine::query_json(&graph.lock().unwrap(), text)
                         .unwrap()
                         .into_response()
                 }
             };
             // Both starts read the old epoch before either is allowed to send its raise.
             if text.starts_with("SELECT ?epoch") {
-                if let Some(barrier) = barrier {
+                if let Some(barrier) = options.epoch_barrier {
                     barrier.wait().await;
                 }
             }
@@ -1265,7 +1278,7 @@ mod tests {
         ));
         let app = Router::new()
             .route("/sparql", post(endpoint))
-            .with_state((graph.clone(), barrier));
+            .with_state((graph.clone(), options));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = HttpSparqClient::with_timeout(
             format!("http://{}/sparql", listener.local_addr().unwrap()),
@@ -1275,6 +1288,43 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         (client, graph, server)
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn fenced_uncommitted_writes_distinguish_nonzero_writer_epochs() {
+        const IRI: &str = "https://pod.example/d";
+        let (client, graph, server) = engine_endpoint_with_options(EngineEndpointOptions {
+            reject_writes_to: Some(IRI),
+            ..Default::default()
+        })
+        .await;
+        let lease = client.lifecycle().acquire().unwrap();
+        assert_eq!(client.begin_epoch(&lease).await.unwrap(), 1);
+
+        for (index_epoch, expected) in [
+            (1, "fatal: the write did not commit"),
+            (2, "fatal: writer epoch superseded"),
+        ] {
+            if index_epoch == 2 {
+                let next_writer = HttpSparqClient::new(client.endpoint.clone());
+                let next_lease = next_writer.lifecycle().acquire().unwrap();
+                assert_eq!(next_writer.begin_epoch(&next_lease).await.unwrap(), 2);
+            }
+            let result = client.put_meta(IRI, meta()).await;
+            assert!(
+                matches!(result, Err(SparqError::Backend(ref error)) if error == expected),
+                "index epoch {index_epoch}: {result:?}"
+            );
+            assert!(!client.exists(IRI).await.unwrap());
+        }
+        let fences = sparq_engine::query(
+            &graph.lock().unwrap(),
+            "SELECT ?nonce WHERE { GRAPH <urn:pss:index#fences> { ?s <urn:pss:index#fenced> ?nonce } }",
+        )
+        .unwrap();
+        assert_eq!(fences.rows.len(), 2);
+        server.abort();
     }
 
     #[cfg(feature = "embedded-sparq")]
@@ -1564,8 +1614,11 @@ mod tests {
     #[tokio::test]
     async fn simultaneous_starts_confirm_only_the_owner_of_the_epoch() {
         use crate::store::{CompositeStore, InMemoryBlobStore, Store};
-        let (first, graph, server) =
-            engine_endpoint_with_epoch_barrier(Some(Arc::new(tokio::sync::Barrier::new(2)))).await;
+        let (first, graph, server) = engine_endpoint_with_options(EngineEndpointOptions {
+            epoch_barrier: Some(Arc::new(tokio::sync::Barrier::new(2))),
+            ..Default::default()
+        })
+        .await;
         let second = HttpSparqClient::new(first.endpoint.clone());
         let first_store = CompositeStore::new(first.clone(), InMemoryBlobStore::new());
         let second_store = CompositeStore::new(second.clone(), InMemoryBlobStore::new());

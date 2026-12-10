@@ -184,8 +184,9 @@ Set `PSS_SPARQ_BACKEND` to one of:
   the client attempts to remove that operation's marker and receipt. A failed delete
   receipt read or cleanup can leave completion evidence in the index. `Store::fence` settles
   in one request and also leaves any completion evidence. Its callers determine the outcome
-  from resource state. Retained markers and receipts are index reconciliation leftovers.
-  The periodic orphan-blob reconciler sweeps unreferenced bytes separately. An unsettled
+  from resource state. Retained markers and receipts stay in the index until separate
+  index maintenance removes them. The periodic orphan-blob reconciler can reclaim
+  the unreferenced bytes from a committed delete independently. An unsettled
   outcome retains its fence and any candidate blob bytes through the store and journal.
   Backend counters include completion confirmation, receipt reads and cleanup in their
   HTTP request model.
