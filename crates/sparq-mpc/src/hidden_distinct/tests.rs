@@ -137,10 +137,12 @@ fn differential_against_cleartext_distinct_many_shapes() {
 #[test]
 fn padding_reveals_exactly_bound_slots() {
     let backend = ShamirBackend::new_seeded(3, 7).unwrap();
+    let boundary = 1 << 60;
+    let max_key = (1 << 61) - 2;
     let pairs = vec![
-        pair(1, 2, "a", "b"),
-        pair(1, 2, "a", "b"),
-        pair(3, 4, "c", "d"),
+        pair(max_key, boundary, "a", "b"),
+        pair(max_key, 0, "a", "zero"),
+        pair(max_key, boundary, "a", "b"),
     ];
     let bound = 8; // padded well above |pairs|
     let (slots, cost) = distinct_hidden_pairs_slots(&backend, &pairs, bound).unwrap();
@@ -149,11 +151,25 @@ fn padding_reveals_exactly_bound_slots() {
         bound,
         "exactly B slots are revealed (L1 bound)"
     );
-    let real = slots
-        .iter()
-        .filter(|s| matches!(s, OutputSlot::Row(_)))
-        .count();
-    assert_eq!(real, 2, "2 distinct pairs survive; the rest are dummies");
+    let rows: Vec<_> = slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            OutputSlot::Row(row) => Some(row),
+            OutputSlot::Dummy => None,
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "2 distinct pairs survive; the rest are dummies"
+    );
+    assert_eq!(
+        rows.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            vec![Some(iri("a")), Some(iri("b"))],
+            vec![Some(iri("a")), Some(iri("zero"))],
+        ])
+    );
     assert_eq!(cost.rows, 3);
     assert_eq!(cost.output_bound, bound);
     // The sort over 3 items pays >0 compare-exchanges; the adjacent scan is N−1.
