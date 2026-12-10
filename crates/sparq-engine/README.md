@@ -55,9 +55,8 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Custom aggregates + window functions** *(opt-in `window-functions`, OFF by default)* —
   `CustomAggregateRegistry`, `window::apply_window` and `query_over` add named aggregates,
   ranking/offset/aggregate windows and frames. Window `ORDER BY` compares valid numeric
-  keys by value when determining peers. The **non-standard** inline `OVER`/`WINDOW` source
-  rewrite is confined to `query_over`.
-  See the [query guide](../../skills/sparql-query/SKILL.md) and rustdoc for supported forms.
+  keys by value to determine peers. For **non-standard** inline `OVER`/`WINDOW` syntax,
+  use `query_over` or `query_over_with_budget` ([query guide](../../skills/sparql-query/SKILL.md)).
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
   `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
   algebra rewriting, preventing bound data from altering query syntax. Unknown placeholders,
