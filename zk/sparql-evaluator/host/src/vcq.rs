@@ -60,6 +60,23 @@
 //! `method:risc0-exact` as available for version 3 and for exactly the six
 //! tuples above; every other version and contract has no adapter. This code
 //! never reads the registry: admission checks only the local [`Capabilities`].
+//!
+//! [`Risc0ExactV3`]: crate::vcq::Risc0ExactV3
+//! [`QueryMethod`]: sparq_query_protocol::QueryMethod
+//! [`QUERY_DIALECT`]: crate::vcq::QUERY_DIALECT
+//! [`QUERY_FRAGMENT`]: crate::vcq::QUERY_FRAGMENT
+//! [`MAPPING_PROFILE`]: crate::vcq::MAPPING_PROFILE
+//! [`LINKING_PROFILE`]: crate::vcq::LINKING_PROFILE
+//! [`RELATION`]: crate::vcq::RELATION
+//! [`ANCHOR_CHECK`]: crate::vcq::ANCHOR_CHECK
+//! [`parameter_digest`]: crate::vcq::parameter_digest
+//! [`derive_nonce`]: crate::vcq::derive_nonce
+//! [`NONCE_DOMAIN`]: crate::vcq::NONCE_DOMAIN
+//! [`StoredRequest`]: sparq_query_protocol::StoredRequest
+//! [`StoredRequest::challenge`]: sparq_query_protocol::StoredRequest::challenge
+//! [`ChallengeStore`]: sparq_query_protocol::ChallengeStore
+//! [`Phase::Verify`]: sparq_query_protocol::Phase::Verify
+//! [`Capabilities`]: sparq_query_protocol::Capabilities
 
 use crate::v3::{CheckedFailure, prove_with_artifact, verify_checked_with_artifact};
 use crate::{AcceptedGuest, ArtifactPin, Error, Nonces, Presentation};

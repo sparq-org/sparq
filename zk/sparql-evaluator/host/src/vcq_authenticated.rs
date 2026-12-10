@@ -113,6 +113,28 @@
 //! holder-declared authority the holder chooses which authenticated credentials
 //! to include, and under verifier-agreed authority completeness is relative to
 //! the agreed commitment only. Salt reuse makes commitments linkable.
+//!
+//! [`Risc0AuthenticatedRdfV5`]: crate::vcq_authenticated::Risc0AuthenticatedRdfV5
+//! [`QueryMethod`]: sparq_query_protocol::QueryMethod
+//! [`Policy`]: sparq_proved_evaluator_model::authenticated_rdf::Policy
+//! [`QUERY_DIALECT`]: crate::vcq_authenticated::QUERY_DIALECT
+//! [`QUERY_FRAGMENT`]: crate::vcq_authenticated::QUERY_FRAGMENT
+//! [`SUITE`]: crate::vcq_authenticated::SUITE
+//! [`MAPPING_PROFILE`]: crate::vcq_authenticated::MAPPING_PROFILE
+//! [`LINKING_PROFILE`]: crate::vcq_authenticated::LINKING_PROFILE
+//! [`RELATION`]: crate::vcq_authenticated::RELATION
+//! [`ANCHOR_CHECK`]: crate::vcq_authenticated::ANCHOR_CHECK
+//! [`parameter_digest`]: crate::vcq_authenticated::parameter_digest
+//! [`policy_digest`]: crate::vcq_authenticated::policy_digest
+//! [`POLICY_DOMAIN`]: crate::vcq_authenticated::POLICY_DOMAIN
+//! [`POLICY_SENTINEL_QUERY`]: crate::vcq_authenticated::POLICY_SENTINEL_QUERY
+//! [`POLICY_SENTINEL_NONCE`]: crate::vcq_authenticated::POLICY_SENTINEL_NONCE
+//! [`derive_nonce`]: crate::vcq_authenticated::derive_nonce
+//! [`NONCE_DOMAIN`]: crate::vcq_authenticated::NONCE_DOMAIN
+//! [`expected_v5_request`]: crate::vcq_authenticated::expected_v5_request
+//! [`StoredRequest`]: sparq_query_protocol::StoredRequest
+//! [`StoredRequest::challenge`]: sparq_query_protocol::StoredRequest::challenge
+//! [`ChallengeStore`]: sparq_query_protocol::ChallengeStore
 
 use crate::authenticated_rdf::{
     GRAPH_REFUSAL, check_query_text_profile, prove_with_artifact, verify_checked,
