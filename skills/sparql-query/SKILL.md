@@ -646,7 +646,13 @@ W3C-conformance SPARQL surface.
 *(a) Programmatic pass over a `QueryResult`* — the full surface. Run an ordinary SELECT, then apply a
 `WindowSpec` (`ROW_NUMBER` / `RANK` / `DENSE_RANK`; the offset/positional `Lag` / `Lead` / `Ntile`
 (sq-hqhc); or a windowed aggregate over the whole partition, or — sq-imj8 — over an explicit
-`ROWS`/`RANGE` frame). One column is appended; row order is preserved:
+`ROWS`/`RANGE` frame). One column is appended and row order is preserved.
+
+For both window entry points, ascending `ORDER BY` places valid numeric literals before
+other literals. It compares numeric values exactly when their floating-point images tie,
+so numeric keys with equal values compare equal across lexical spellings and numeric
+datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
+and lexical form.
 
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};

@@ -81,6 +81,57 @@ fn rank_has_gaps_after_ties() {
 }
 
 #[test]
+fn mixed_order_keys_rank_by_datatype() {
+    let q = r#"PREFIX ex: <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?emp (ROW_NUMBER() OVER (ORDER BY ?key) AS ?r)
+        WHERE { VALUES (?emp ?key) {
+            (ex:two_string "2"^^xsd:string)
+            (ex:ten_number 10)
+            (ex:two_lang "2"@en)
+            (ex:two_number 2)
+            (ex:ten_string "10"^^xsd:string)
+            (ex:invalid_integer "1.5"^^xsd:integer)
+            (ex:custom "0"^^ex:datatype)
+        } }"#;
+    let r = query_over(&Graph::new(), q).unwrap();
+    for (emp, rank) in [
+        ("two_number", 1),
+        ("ten_number", 2),
+        ("custom", 3),
+        ("two_lang", 4),
+        ("invalid_integer", 5),
+        ("ten_string", 6),
+        ("two_string", 7),
+    ] {
+        assert_eq!(for_emp(&r, emp, 1), rank, "{emp}");
+    }
+}
+
+#[test]
+fn numeric_order_keys_define_rank_and_range_peers() {
+    let q = r#"PREFIX ex: <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+        SELECT ?emp (RANK() OVER (ORDER BY ?key) AS ?r)
+            (COUNT(?key) OVER (ORDER BY ?key RANGE BETWEEN CURRENT ROW AND CURRENT ROW) AS ?peers)
+        WHERE { VALUES (?emp ?key) {
+            (ex:higher "+9007199254740993"^^xsd:integer)
+            (ex:integer "9007199254740992"^^xsd:integer)
+            (ex:double "9007199254740992E0"^^xsd:double)
+            (ex:float "9007199254740994"^^xsd:float)
+        } }"#;
+    let r = query_over(&Graph::new(), q).unwrap();
+    // The float's lexical rounds to the lower integer in the float value space.
+    for (emp, rank, peers) in [
+        ("higher", 4, 1),
+        ("integer", 1, 3),
+        ("double", 1, 3),
+        ("float", 1, 3),
+    ] {
+        assert_eq!(for_emp(&r, emp, 1), rank, "{emp}");
+        assert_eq!(for_emp(&r, emp, 2), peers, "{emp}");
+    }
+}
+
+#[test]
 fn trailing_keyword_order_direction() {
     // `ORDER BY ?sales DESC` (the SQL trailing-keyword spelling) parses the same
     // as `ORDER BY DESC(?sales)`.

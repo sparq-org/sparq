@@ -54,8 +54,9 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Custom functions** — register Rust closures under function IRIs; see [`docs/extension-functions.md`](../../docs/extension-functions.md).
 - **Custom aggregates + window functions** *(opt-in `window-functions`, OFF by default)* —
   `CustomAggregateRegistry`, `window::apply_window` and `query_over` add named aggregates,
-  ranking/offset/aggregate windows and frames. Inline `OVER`/`WINDOW` is a **non-standard**
-  source rewrite confined to `query_over`; ordinary `query`/`ask` retain standard syntax.
+  ranking/offset/aggregate windows and frames. Window `ORDER BY` compares valid numeric
+  keys by value when determining peers. The **non-standard** inline `OVER`/`WINDOW` source
+  rewrite is confined to `query_over`.
   See the [query guide](../../skills/sparql-query/SKILL.md) and rustdoc for supported forms.
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
   `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
