@@ -581,6 +581,15 @@ when the SELECT omits their variables. OPTIONAL evaluates both operands with
 the same capture and keeps an unmatched left row when the right has no
 compatible solution satisfying its condition. Unbound outer cells leave their
 variables free to match.
+
+Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
+planner can establish that the consumer needs only emptiness or row count, such
+as a slice directly under the boolean test. Admission refuses `LIMIT/OFFSET with
+observable bindings in EXISTS` when a later operation can inspect which rows
+survive. The planner treats filters, joins and variable GRAPH selectors as
+binding consumers. DISTINCT also consumes bindings when its row count feeds OFFSET.
+`LIMIT 0` always produces the empty table. `ORDER BY` remains outside this profile.
+
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

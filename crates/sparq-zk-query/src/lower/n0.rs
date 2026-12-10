@@ -210,7 +210,7 @@ fn check_expression(e: &Expression) -> Result<(), Error> {
             }
         }
         E::UnaryPlus(a) | E::UnaryMinus(a) | E::Not(a) => check_expression(a)?,
-        E::Exists(g) => check_pattern(g, true)?,
+        E::Exists(g) => check_pattern(g, PatternUse::Existence)?,
         E::Literal(literal) => check_term(&literal.clone().into())?,
         E::NamedNode(_) | E::Variable(_) | E::Bound(_) => {}
     }
@@ -236,43 +236,61 @@ fn check_pattern_term(term: &TermPattern) -> Result<(), Error> {
 }
 
 pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
-    check_pattern(g, false)
+    check_pattern(g, PatternUse::OutsideExists)
 }
 
-fn check_pattern(g: &GraphPattern, in_exists: bool) -> Result<(), Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternUse {
+    OutsideExists,
+    Existence,
+    Cardinality,
+    Bindings,
+}
+
+impl PatternUse {
+    fn read_bindings(self) -> Self {
+        match self {
+            Self::OutsideExists => self,
+            _ => Self::Bindings,
+        }
+    }
+}
+
+fn check_pattern(g: &GraphPattern, usage: PatternUse) -> Result<(), Error> {
     use GraphPattern as G;
     match g {
         G::Service { .. } => return Err(Error::Excluded("SERVICE".into())),
-        G::Join { left, right }
-        | G::Union { left, right }
-        | G::Minus { left, right }
-        | G::Lateral { left, right } => {
-            check_pattern(left, in_exists)?;
-            check_pattern(right, in_exists)?;
+        G::Join { left, right } | G::Minus { left, right } | G::Lateral { left, right } => {
+            check_pattern(left, usage.read_bindings())?;
+            check_pattern(right, usage.read_bindings())?;
+        }
+        G::Union { left, right } => {
+            check_pattern(left, usage)?;
+            check_pattern(right, usage)?;
         }
         G::LeftJoin {
             left,
             right,
             expression,
         } => {
-            check_pattern(left, in_exists)?;
-            check_pattern(right, in_exists)?;
+            check_pattern(left, usage.read_bindings())?;
+            check_pattern(right, usage.read_bindings())?;
             if let Some(e) = expression {
                 check_expression(e)?;
             }
         }
         G::Filter { inner, expr } => {
-            check_pattern(inner, in_exists)?;
+            check_pattern(inner, usage.read_bindings())?;
             check_expression(expr)?;
         }
         G::Extend {
             inner, expression, ..
         } => {
-            check_pattern(inner, in_exists)?;
+            check_pattern(inner, usage)?;
             check_expression(expression)?;
         }
         G::OrderBy { inner, expression } => {
-            check_pattern(inner, in_exists)?;
+            check_pattern(inner, usage.read_bindings())?;
             for OrderExpression::Asc(e) | OrderExpression::Desc(e) in expression {
                 check_expression(e)?;
             }
@@ -280,18 +298,50 @@ fn check_pattern(g: &GraphPattern, in_exists: bool) -> Result<(), Error> {
         G::Group {
             inner, aggregates, ..
         } => {
-            check_pattern(inner, in_exists)?;
+            check_pattern(inner, usage.read_bindings())?;
             for (_, agg) in aggregates {
                 if let AggregateExpression::FunctionCall { expr, .. } = agg {
                     check_expression(expr)?;
                 }
             }
         }
+        G::Graph {
+            name: NamedNodePattern::Variable(_),
+            inner,
+        } => {
+            // The graph name must be compatible with the child's binding.
+            check_pattern(inner, usage.read_bindings())?;
+        }
+        G::Distinct { inner } | G::Reduced { inner } if usage == PatternUse::Cardinality => {
+            check_pattern(inner, usage.read_bindings())?;
+        }
         G::Graph { inner, .. }
         | G::Project { inner, .. }
         | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Slice { inner, .. } => check_pattern(inner, in_exists)?,
+        | G::Reduced { inner } => check_pattern(inner, usage)?,
+        G::Slice {
+            inner,
+            start,
+            length,
+        } => {
+            // EXISTS tests emptiness. OFFSET makes it depend on the child count,
+            // and an intervening DISTINCT can make that count depend on bindings.
+            let input_usage = match (usage, length) {
+                (PatternUse::OutsideExists, _) => usage,
+                (_, Some(0)) => PatternUse::Existence,
+                (PatternUse::Existence, _) if *start > 0 => PatternUse::Cardinality,
+                _ => usage,
+            };
+            check_pattern(inner, input_usage)?;
+            if usage == PatternUse::Bindings
+                && *length != Some(0)
+                && (*start != 0 || length.is_some())
+            {
+                return Err(Error::Unsupported(
+                    "LIMIT/OFFSET with observable bindings in EXISTS".into(),
+                ));
+            }
+        }
         G::Bgp { patterns } => {
             for pattern in patterns {
                 check_pattern_term(&pattern.subject)?;
@@ -305,8 +355,10 @@ fn check_pattern(g: &GraphPattern, in_exists: bool) -> Result<(), Error> {
         } => {
             check_pattern_term(subject)?;
             check_pattern_term(object)?;
-            if in_exists && !super::paths::is_fixed_bgp(path) {
-                return Err(Error::Unsupported("residual property path in EXISTS".into()));
+            if usage != PatternUse::OutsideExists && !super::paths::is_fixed_bgp(path) {
+                return Err(Error::Unsupported(
+                    "residual property path in EXISTS".into(),
+                ));
             }
         }
         G::Values { bindings, .. } => {

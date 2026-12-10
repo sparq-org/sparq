@@ -181,9 +181,13 @@
         "exists-optional-projected-capture",
         "exists-optional-condition-capture",
         "exists-optional-left-capture",
-        "exists-hidden-capture-offset"
+        "exists-hidden-capture-offset",
+        "exists-capture-limit-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-capture-limit-observed",
+        "reject-exists-capture-slice-before-distinct-offset"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -283,9 +287,12 @@
         "not-exists-correlated",
         "not-exists-fixed-pattern-removes-all",
         "not-exists-hidden-capture",
-        "not-exists-optional-capture"
+        "not-exists-optional-capture",
+        "not-exists-capture-nested-slice-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-not-exists-capture-offset-observed"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -328,9 +335,15 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "limit-zero"
+        "limit-zero",
+        "exists-capture-limit-cardinality",
+        "not-exists-capture-nested-slice-cardinality"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-capture-limit-observed",
+        "reject-not-exists-capture-offset-observed",
+        "reject-exists-capture-slice-before-distinct-offset"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -460,7 +473,9 @@
         "not-exists-hidden-capture",
         "exists-projected-capture",
         "exists-optional-projected-capture",
-        "exists-hidden-capture-offset"
+        "exists-hidden-capture-offset",
+        "exists-capture-limit-cardinality",
+        "not-exists-capture-nested-slice-cardinality"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -1670,6 +1685,29 @@
     {
       "id": "exists-hidden-capture-offset",
       "status": "passing"
+    },
+    {
+      "id": "exists-capture-limit-cardinality",
+      "status": "passing"
+    },
+    {
+      "id": "not-exists-capture-nested-slice-cardinality",
+      "status": "passing"
+    },
+    {
+      "id": "reject-exists-capture-limit-observed",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-not-exists-capture-offset-observed",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-exists-capture-slice-before-distinct-offset",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-optional",

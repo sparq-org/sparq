@@ -149,5 +149,63 @@
       "kind": "result",
       "result": { "Ask": false }
     }
+  },
+  {
+    "id": "exists-capture-limit-cardinality",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "not-exists-capture-nested-slice-cardinality",
+    "features": ["not_exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER NOT EXISTS { { SELECT ?g WHERE { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } } OFFSET 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "reject-exists-capture-limit-observed",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } FILTER(?g = <urn:a>) } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
+    "id": "reject-not-exists-capture-offset-observed",
+    "features": ["not_exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER NOT EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } OFFSET 1 } FILTER(?g = <urn:b>) } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
+    "id": "reject-exists-capture-slice-before-distinct-offset",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:q> <urn:issuer> .\n<urn:b> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT DISTINCT ?g WHERE { { SELECT ?g WHERE { ?g ?p ?i } LIMIT 2 } } OFFSET 1 } } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
   }
 ]

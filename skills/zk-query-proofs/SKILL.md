@@ -72,7 +72,9 @@ credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:is
 to match the issuer for a credential graph. Released COUNT results resolve to
 RDF integers within the public row bound. In EXISTS and NOT EXISTS, captured
 bindings constrain subquery inputs before projection and both sides of OPTIONAL
-before matching. Its subprocess driver remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
+before matching. Unordered slices inside these bodies require the planner to
+establish that only cardinality matters. Its subprocess driver remains native.
+The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
