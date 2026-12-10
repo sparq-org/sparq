@@ -1531,6 +1531,14 @@ pub(super) fn compare_values(x: &Value, y: &Value) -> Option<Ordering> {
     compare_terms(x, y)
 }
 
+/// Adapts validated numeric window keys to the engine's total numeric order.
+#[cfg(feature = "window-functions")]
+pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
+    let a = Value::Term(Term::Literal(a.clone()));
+    let b = Value::Term(Term::Literal(b.clone()));
+    compare_values(&a, &b).unwrap_or(Ordering::Equal)
+}
+
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
 /// Unsupported functions (hashes, dateTime, REGEX, BNODE/RAND/UUID) return a clear error rather
 /// than a silent wrong answer. SPARQL type errors map to `Value::Error` (EBV false; unbound on BIND).
