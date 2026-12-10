@@ -76,11 +76,13 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   the GENERIC `sparq-reason` closure (no geo-specific reasoner). The OGC query-rewrite
   extension (`/conf/query-rewrite-extension`) — topology PROPERTY forms like
   `?f geo:sfWithin ?region` — is the **opt-in `geosparql_rewrite` feature** (OFF by
-  default): a dedicated [`geosparql_rewrite`](src/rewrite.rs) entry point expands them to
-  a default-geometry resolution + matching `geof:` FILTER. The standard `sparq_engine`
-  entry points stay W3C-conformant and untouched (a `geo:sfWithin` triple matches only
-  asserted triples there), so default SPARQL semantics never change. A conformance
-  ratchet pins the measured property-form pass count (`ogc_query_rewrite_ratchet`).
+  default). The [`geosparql_rewrite`](src/rewrite.rs) entry point combines asserted
+  topology triples with matches from the corresponding `geof:` function. It reads
+  WKT or GML directly from geometry nodes or through a feature's default geometry,
+  with `geo:hasGeometry` as a fallback when no default is linked. Each matching
+  triple contributes one match to the surrounding SPARQL query. Standard
+  `sparq_engine` entry points match topology predicates as ordinary RDF triples.
+  The `ogc_query_rewrite_ratchet` test pins property-form behavior.
 - **R-tree `GeoIndex`** — packed-STR `rstar` build over all graphs, with antimeridian-safe windows,
   incremental `apply_delta`, and opt-in prepared exact region scans via `topology_index` — which also certifies exact constant-region `sfWithin`/`sfContains` sets to the engine (`candidates_exact`), letting it skip the residual DE-9IM FILTER for indexed rows (sq-lk3aw.4).
 - **Constant-geometry parse + prepared-relate caching** — geometry arguments resolve

@@ -4,33 +4,13 @@
 //!
 //! # What the extension is
 //!
-//! The query-rewrite extension lets a TRIPLE PATTERN whose predicate is a
-//! *topology relation property* — `?f1 geo:sfWithin ?f2` — be answered as if the
-//! corresponding `geof:sfWithin(?g1, ?g2)` FILTER had been written over the two
-//! features' default geometries. The OGC rule (the RIF/SPARQL `geor:` rewrite)
-//! expands each such pattern by resolving each feature to its default-geometry
-//! WKT serialisation and applying the matching `geof:` extension function:
-//!
-//! ```text
-//! ?f1 geo:sfWithin ?f2 .
-//! ```
-//!
-//! becomes (the spec's default-geometry resolution path is
-//! `geo:hasDefaultGeometry/geo:asWKT`; we additionally accept `geo:hasGeometry`
-//! as the resolution edge, the pragmatic shape of most datasets):
-//!
-//! ```text
-//! ?f1 (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?__geo_g1 .
-//! ?f2 (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?__geo_g2 .
-//! FILTER( geof:sfWithin(?__geo_g1, ?__geo_g2) )
-//! ```
-//!
-//! The `geof:` FILTER functions (the *topology vocabulary extension*) are already
-//! the supported surface — see [`crate::geof_registry`]. This module adds the
-//! PROPERTY-form rewrite on top of them: the engine stays geometry-free; the
-//! rewrite produces ordinary SPARQL algebra (two geometry-resolution joins and a
-//! `geof:` FILTER) that the existing evaluator runs through
-//! [`crate::geof_registry`].
+//! The rewrite answers topology triple patterns such as `?a geo:sfWithin ?b`
+//! using asserted triples and the corresponding `geof:` function. As in the
+//! GeoSPARQL rules, each operand can be a geometry node with its own serialization
+//! or a feature with a default geometry. The rewrite accepts `geo:asWKT` and
+//! `geo:asGML`, and falls back to `geo:hasGeometry` for features with no default link.
+//! It uses ordinary SPARQL algebra and keeps one match per RDF triple before the
+//! rest of the query joins or projects the results.
 //!
 //! # Why an algebra rewrite (and not a parser change)
 //!
@@ -62,12 +42,14 @@
 //!     ex:regionGeom geo:asWKT "POLYGON((-0.25 51.45, 0.05 51.45, 0.05 51.57, -0.25 51.57, -0.25 51.45))"^^geo:wktLiteral .
 //! "#, "turtle").unwrap();
 //!
-//! // (sfWithin is reflexive under DE-9IM, so the region matches itself too; we
-//! // ask only for the OTHER features it contains.)
+//! // Restrict results to nodes that have a default geometry.
 //! let prepared = geosparql_rewrite(
 //!     "PREFIX geo: <http://www.opengis.net/ont/geosparql#>
 //!      PREFIX ex:  <http://example.org/>
-//!      SELECT ?f WHERE { ?f geo:sfWithin ex:region FILTER(?f != ex:region) }").unwrap();
+//!      SELECT ?f WHERE {
+//!        ?f geo:sfWithin ex:region ; geo:hasDefaultGeometry ?geom .
+//!        FILTER(?f != ex:region)
+//!      }").unwrap();
 //! let reg = geof_registry();
 //! let r = sparq_engine::with_functions(&reg, ||
 //!     sparq_engine::query_prepared(&g, &prepared)).unwrap();
@@ -84,7 +66,7 @@
 //! recurses through the whole query (UNION / OPTIONAL / sub-SELECT / GRAPH / …),
 //! rewriting every topology triple it finds.
 
-use crate::vocab::{AS_WKT, GEOF_NS, GEO_NS, HAS_DEFAULT_GEOMETRY, HAS_GEOMETRY};
+use crate::vocab::{AS_GML, AS_WKT, GEOF_NS, GEO_NS, HAS_DEFAULT_GEOMETRY, HAS_GEOMETRY};
 use spargebra::algebra::{Expression, Function, GraphPattern, PropertyPathExpression};
 use spargebra::term::{NamedNode, NamedNodePattern, TermPattern, TriplePattern, Variable};
 use spargebra::Query;
@@ -142,43 +124,70 @@ pub fn is_topology_property(iri: &str) -> bool {
     topology_relation_local_name(iri).is_some()
 }
 
-/// Process-wide counter for fresh geometry-variable names, so rewritten geometry
-/// variables never collide with each other or (by the reserved `__geo_g` prefix)
-/// with a user variable.
+/// Process-wide counter for internal geometry-variable names.
 static FRESH: AtomicU64 = AtomicU64::new(0);
 
-/// A fresh internal geometry variable (`?__geo_gN`). The `__geo_g` prefix is
-/// reserved; a user query that wrote such a variable would merely share bindings,
-/// never corrupt results, but the monotonic counter keeps each rewrite distinct.
-fn fresh_geom_var() -> Variable {
-    let n = FRESH.fetch_add(1, Ordering::Relaxed);
-    Variable::new_unchecked(format!("__geo_g{n}"))
+fn fresh_geom_var(endpoints: &[Variable]) -> Variable {
+    loop {
+        let n = FRESH.fetch_add(1, Ordering::Relaxed);
+        let var = Variable::new_unchecked(format!("__geo_g{n}"));
+        if !endpoints.contains(&var) {
+            return var;
+        }
+    }
 }
 
-/// The default-geometry resolution path `(geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT`:
-/// a FEATURE's default-geometry WKT serialisation.
-///
-/// The OGC rewrite resolves a feature through `geo:hasDefaultGeometry` (Jena's
-/// GeoSPARQL docs: the rewrite "requires the `hasDefaultGeometry` property to be
-/// used in the dataset"). We additionally accept `geo:hasGeometry` as the
-/// resolution edge — the pragmatic shape of most real datasets, and exactly what
-/// Jena's "apply `hasDefaultGeometry` to every single-`hasGeometry` feature"
-/// convenience makes equivalent. We deliberately do NOT add a bare `geo:asWKT`
-/// alternative: that would make a Geometry NODE (which carries `geo:asWKT` but is
-/// not a Feature with a default geometry) bind as if it were a feature, which is
-/// not the rewrite's subject.
-fn default_geometry_path() -> PropertyPathExpression {
-    let has_default =
-        PropertyPathExpression::NamedNode(NamedNode::new_unchecked(HAS_DEFAULT_GEOMETRY));
-    let has_geom = PropertyPathExpression::NamedNode(NamedNode::new_unchecked(HAS_GEOMETRY));
-    let as_wkt = PropertyPathExpression::NamedNode(NamedNode::new_unchecked(AS_WKT));
-    PropertyPathExpression::Sequence(
-        Box::new(PropertyPathExpression::Alternative(
-            Box::new(has_default),
-            Box::new(has_geom),
-        )),
-        Box::new(as_wkt),
-    )
+fn endpoint_variable(term: &TermPattern) -> Option<Variable> {
+    match term {
+        TermPattern::Variable(var) => Some(var.clone()),
+        // sparq-engine uses this column for a blank-node witness in a BGP or path.
+        TermPattern::BlankNode(node) => {
+            Some(Variable::new_unchecked(format!("#bn#{}", node.as_str())))
+        }
+        _ => None,
+    }
+}
+
+/// Resolve a geometry node directly or follow its feature's default geometry.
+/// The ordinary geometry link is a fallback only when there is no default link.
+fn resolve_geometry(endpoint: &TermPattern, literal: Variable, other: Variable) -> GraphPattern {
+    use PropertyPathExpression::{Alternative, NamedNode as Predicate, Sequence};
+    let predicate = |iri| Predicate(NamedNode::new_unchecked(iri));
+    let serialization = Alternative(Box::new(predicate(AS_WKT)), Box::new(predicate(AS_GML)));
+    let via = |iri| Sequence(Box::new(predicate(iri)), Box::new(serialization.clone()));
+    let path = |path| GraphPattern::Path {
+        subject: endpoint.clone(),
+        path,
+        object: TermPattern::Variable(literal.clone()),
+    };
+    let fallback = path(via(HAS_GEOMETRY));
+    let primary = path(Alternative(
+        Box::new(via(HAS_DEFAULT_GEOMETRY)),
+        Box::new(serialization),
+    ));
+    let default_link = GraphPattern::Bgp {
+        patterns: vec![TriplePattern {
+            subject: endpoint.clone(),
+            predicate: NamedNode::new_unchecked(HAS_DEFAULT_GEOMETRY).into(),
+            object: TermPattern::Variable(other),
+        }],
+    };
+    let fallback = if matches!(endpoint, TermPattern::NamedNode(_)) {
+        // A constant endpoint supplies no shared variable for MINUS.
+        GraphPattern::Filter {
+            expr: Expression::Not(Box::new(Expression::Exists(Box::new(default_link)))),
+            inner: Box::new(fallback),
+        }
+    } else {
+        GraphPattern::Minus {
+            left: Box::new(fallback),
+            right: Box::new(default_link),
+        }
+    };
+    GraphPattern::Union {
+        left: Box::new(primary),
+        right: Box::new(fallback),
+    }
 }
 
 /// A `geof:R(?g1, ?g2)` boolean extension-function expression for the topology
@@ -193,32 +202,59 @@ fn geof_call(local: &str, g1: &Variable, g2: &Variable) -> Expression {
     )
 }
 
-/// Expand ONE topology triple pattern `subject geo:R object` into its
-/// geometry-resolution + `geof:R` FILTER algebra. `local` is the `geo:R` /
-/// `geof:R` local name.
+/// Form the set of asserted or derived RDF triples matching one topology pattern.
 fn expand_topology_triple(subject: TermPattern, object: TermPattern, local: &str) -> GraphPattern {
-    let g1 = fresh_geom_var();
-    let g2 = fresh_geom_var();
-    let path = default_geometry_path();
-    // ?subject <defaultGeomPath> ?g1
-    let resolve_s = GraphPattern::Path {
-        subject,
-        path: path.clone(),
-        object: TermPattern::Variable(g1.clone()),
+    let asserted = GraphPattern::Bgp {
+        patterns: vec![TriplePattern {
+            subject: subject.clone(),
+            predicate: NamedNode::new_unchecked(format!("{GEO_NS}{local}")).into(),
+            object: object.clone(),
+        }],
     };
-    // ?object <defaultGeomPath> ?g2
-    let resolve_o = GraphPattern::Path {
-        subject: object,
-        path,
-        object: TermPattern::Variable(g2.clone()),
+    // Only IRIs and blank nodes can carry geometry links in the graph.
+    let is_resource = |term: &TermPattern| {
+        matches!(
+            term,
+            TermPattern::NamedNode(_) | TermPattern::BlankNode(_) | TermPattern::Variable(_)
+        )
     };
-    let join = GraphPattern::Join {
-        left: Box::new(resolve_s),
-        right: Box::new(resolve_o),
-    };
-    GraphPattern::Filter {
+    if !is_resource(&subject) || !is_resource(&object) {
+        return asserted;
+    }
+
+    let mut variables: Vec<_> = endpoint_variable(&subject).into_iter().collect();
+    if let Some(var) = endpoint_variable(&object) {
+        if !variables.contains(&var) {
+            variables.push(var);
+        }
+    }
+    let g1 = fresh_geom_var(&variables);
+    let g2 = fresh_geom_var(&variables);
+    let default_geom = fresh_geom_var(&variables);
+    let derived = GraphPattern::Filter {
         expr: geof_call(local, &g1, &g2),
-        inner: Box::new(join),
+        inner: Box::new(GraphPattern::Join {
+            left: Box::new(resolve_geometry(&subject, g1, default_geom.clone())),
+            right: Box::new(resolve_geometry(&object, g2, default_geom)),
+        }),
+    };
+    let matches = Box::new(GraphPattern::Union {
+        left: Box::new(asserted),
+        right: Box::new(derived),
+    });
+    if variables.is_empty() {
+        return GraphPattern::Filter {
+            expr: Expression::Exists(matches),
+            inner: Box::new(GraphPattern::Bgp { patterns: vec![] }),
+        };
+    }
+    // Remove geometry witnesses before deduplicating. The outer query can still
+    // project different matched triples to the same row or introduce its own duplicates.
+    GraphPattern::Distinct {
+        inner: Box::new(GraphPattern::Project {
+            variables,
+            inner: matches,
+        }),
     }
 }
 
@@ -269,8 +305,7 @@ fn rewrite_bgp(patterns: &[TriplePattern]) -> Option<GraphPattern> {
     acc
 }
 
-/// Recursively rewrite every topology triple pattern in `pattern` into its
-/// geometry-resolution + `geof:` FILTER form.
+/// Recursively expand topology triple patterns in `pattern`.
 fn rewrite_pattern(pattern: GraphPattern) -> GraphPattern {
     match pattern {
         GraphPattern::Bgp { patterns } => {
@@ -410,9 +445,8 @@ fn rewrite_expression(expr: Expression) -> Expression {
 
 /// Apply the GeoSPARQL query-rewrite extension to a parsed [`Query`]'s algebra,
 /// expanding every topology relation triple pattern (see
-/// [`is_topology_property`]) into its default-geometry resolution + `geof:`
-/// FILTER form. A query with no topology triple is returned structurally
-/// identical.
+/// [`is_topology_property`]) into the set of asserted and geometry-derived
+/// matches. A query with no topology triple is returned structurally identical.
 pub fn rewrite_query(query: Query) -> Query {
     match query {
         Query::Select {
@@ -459,9 +493,9 @@ pub fn rewrite_query(query: Query) -> Query {
 /// Parse `sparql` and apply the GeoSPARQL query-rewrite extension, returning a
 /// `sparq_engine::PreparedQuery` ready to execute under [`crate::geof_registry`].
 ///
-/// Topology relation triple patterns (`?a geo:sfWithin ?b`, etc.) are expanded
-/// into their default-geometry resolution joins + `geof:` FILTER; every other
-/// pattern is unchanged. Execute the result with the `geof:` functions installed:
+/// For each topology triple pattern (`?a geo:sfWithin ?b`, etc.), the rewrite
+/// combines asserted matches with matches from the corresponding `geof:` function.
+/// Execute the result with the `geof:` functions installed:
 ///
 /// ```ignore
 /// let prepared = sparq_geo::geosparql_rewrite(sparql)?;
@@ -507,13 +541,15 @@ mod tests {
                  SELECT ?a ?b WHERE { ?a geo:sfWithin ?b }";
         let rewritten = rewrite_query(sparq_engine::PreparedQuery::parse(q).unwrap().into_query());
         let s = rewritten.to_string();
-        // The geof: FILTER function appears; the geo: PROPERTY no longer does as a
-        // bare predicate (it is only referenced inside the resolution path).
         assert!(
             s.contains("function/geosparql/sfWithin"),
             "no geof:sfWithin in {s}"
         );
         assert!(s.contains("asWKT"), "no geometry resolution in {s}");
+        assert!(
+            s.contains("ont/geosparql#sfWithin"),
+            "no asserted branch in {s}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -522,9 +558,8 @@ mod tests {
     // a topology triple nested arbitrarily deep. Each query below places a
     // `geo:sfWithin` triple inside exactly one structural node so that the
     // corresponding `rewrite_pattern` arm is exercised AND we assert the
-    // topology predicate was expanded (the `geof:` call appears, the bare
-    // `geo:sfWithin` predicate does not survive as an asserted edge). A bare
-    // SERPENT (`SERVICE`) and `VALUES` are also driven so the leaf arms run.
+    // topology predicate was expanded (the `geof:` call appears). `SERVICE`
+    // and `VALUES` are also exercised.
     // -----------------------------------------------------------------------
 
     /// Parse, rewrite, and stringify a query.
@@ -640,20 +675,23 @@ mod tests {
 
     #[test]
     fn topology_as_single_predicate_path_is_expanded() {
-        // `?a geo:sfWithin+ ?b` parses as a `Path`; a one-hop path predicate is
-        // recognised and expanded by the `Path` arm's NamedNode branch.
-        // (`geo:sfWithin` alone is a Bgp triple, so use a property-path operator
-        // to force the `Path` node, then assert the leaf NamedNode of that path
-        // is still handled — here a plain `Path` with a single NamedNode is
-        // produced by an inverse path `^geo:sfContains`-style shape; we use a
-        // sequence-free single hop expressed via a path to keep it a `Path`.)
-        let q = format!(
-            "{GEO_P} SELECT ?a ?b WHERE {{ ?a (geo:sfWithin) ?b }}"
-        );
-        // Whether spargebra lowers `(geo:sfWithin)` to a Bgp or a Path, the
-        // rewrite must still expand it.
-        let s = rw(&q);
+        let query = Query::Ask {
+            dataset: None,
+            base_iri: None,
+            pattern: GraphPattern::Path {
+                subject: Variable::new_unchecked("a").into(),
+                path: PropertyPathExpression::NamedNode(NamedNode::new_unchecked(format!(
+                    "{GEO_NS}sfWithin"
+                ))),
+                object: Variable::new_unchecked("b").into(),
+            },
+        };
+        let s = rewrite_query(query).to_string();
         assert_expanded(&s);
+        assert!(
+            s.contains("ont/geosparql#sfWithin"),
+            "no asserted branch in {s}"
+        );
     }
 
     #[test]

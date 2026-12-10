@@ -12,6 +12,9 @@ use sparq_core::Graph;
 use sparq_engine::{query_prepared, with_functions};
 use sparq_geo::{geof_registry, geosparql_rewrite, rewrite_query};
 
+const PREFIXES: &str = "PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+                        PREFIX ex: <http://example.org/>";
+
 const TTL: &str = r#"
 @prefix geo: <http://www.opengis.net/ont/geosparql#> .
 @prefix ex:  <http://example.org/> .
@@ -38,6 +41,10 @@ fn run(graph: &Graph, sparql: &str) -> Vec<String> {
     let prepared = geosparql_rewrite(sparql).expect("rewrite + parse");
     let reg = geof_registry();
     let r = with_functions(&reg, || query_prepared(graph, &prepared)).expect("execute");
+    first_column(&r)
+}
+
+fn first_column(r: &sparq_engine::QueryResult) -> Vec<String> {
     // Project the single (first) projected column to comparable strings.
     let mut out: Vec<String> = r
         .rows
@@ -51,6 +58,226 @@ fn run(graph: &Graph, sparql: &str) -> Vec<String> {
         .collect();
     out.sort();
     out
+}
+
+#[test]
+fn asserted_and_inferred_pairs_are_unioned_for_each_family() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:feature geo:hasDefaultGeometry ex:geom ; geo:hasGeometry ex:geom ;
+            geo:sfEquals ex:feature, ex:assertedOnly ;
+            geo:ehEquals ex:feature, ex:assertedOnly ;
+            geo:rcc8eq ex:feature, ex:assertedOnly .
+        ex:geom geo:asWKT "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))"^^geo:wktLiteral,
+                         "POLYGON((2 0, 2 2, 0 2, 0 0, 2 0))"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+
+    for relation in ["sfEquals", "ehEquals", "rcc8eq"] {
+        let sparql = format!("{PREFIXES} SELECT ?o WHERE {{ ex:feature geo:{relation} ?o }}");
+        assert_eq!(
+            run(&graph, &sparql),
+            [
+                "<http://example.org/assertedOnly>",
+                "<http://example.org/feature>",
+                "<http://example.org/geom>"
+            ],
+            "{relation}"
+        );
+        let standard = sparq_engine::query(&graph, &sparql).unwrap();
+        assert_eq!(
+            first_column(&standard),
+            [
+                "<http://example.org/assertedOnly>",
+                "<http://example.org/feature>"
+            ],
+            "{relation}"
+        );
+    }
+}
+
+#[test]
+fn default_geometry_takes_precedence_after_rdfs_materialization() {
+    let (mut dict, mut triples) = Graph::parse_to_triples(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        geo:hasDefaultGeometry rdfs:subPropertyOf geo:hasGeometry .
+        ex:reference geo:hasDefaultGeometry ex:near ; geo:hasGeometry ex:far .
+        ex:other geo:hasDefaultGeometry ex:far ; geo:hasGeometry ex:near .
+        ex:incomplete geo:hasDefaultGeometry ex:missing ; geo:hasGeometry ex:near .
+        ex:fallback geo:hasGeometry ex:near .
+        ex:near geo:asWKT "POINT(1 1)"^^geo:wktLiteral .
+        ex:far geo:asWKT "POINT(9 9)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    sparq_reason::materialize_rdfs(&mut dict, &mut triples);
+    let graph = Graph::from_parts(dict, triples);
+    let got = run(
+        &graph,
+        &format!("{PREFIXES} SELECT ?o WHERE {{ ex:reference geo:sfEquals ?o }}"),
+    );
+    assert_eq!(
+        got,
+        [
+            "<http://example.org/fallback>",
+            "<http://example.org/near>",
+            "<http://example.org/reference>"
+        ]
+    );
+}
+
+#[test]
+fn geometry_nodes_support_wkt_and_gml_in_either_position() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:feature geo:hasDefaultGeometry ex:gmlGeom .
+        ex:gmlGeom geo:asGML '<gml:Point xmlns:gml="http://www.opengis.net/ont/gml" srsName="http://www.opengis.net/def/crs/OGC/1.3/CRS84"><gml:pos>1 2</gml:pos></gml:Point>'^^geo:gmlLiteral .
+        ex:wktGeom geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    for pattern in ["ex:wktGeom geo:sfEquals ?x", "?x geo:sfEquals ex:wktGeom"] {
+        assert_eq!(
+            run(
+                &graph,
+                &format!("{PREFIXES} SELECT ?x WHERE {{ {pattern} }}")
+            ),
+            [
+                "<http://example.org/feature>",
+                "<http://example.org/gmlGeom>",
+                "<http://example.org/wktGeom>"
+            ]
+        );
+    }
+}
+
+#[test]
+fn relation_identity_preserves_multiplicity_from_other_query_patterns() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:feature geo:hasDefaultGeometry ex:geom ; geo:sfEquals ex:geom .
+        ex:geom geo:asWKT "POINT(1 2)"^^geo:wktLiteral, "POINT(1.0 2.0)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let got = run(
+        &graph,
+        &format!(
+            "{PREFIXES} SELECT ?tag WHERE {{
+            VALUES ?tag {{ ex:tag ex:tag }}
+            ex:feature geo:sfEquals ?hidden
+        }}"
+        ),
+    );
+    assert_eq!(got, ["<http://example.org/tag>"; 4]);
+
+    let got = run(
+        &graph,
+        &format!(
+            "{PREFIXES} SELECT ?tag WHERE {{
+            VALUES ?tag {{ ex:tag ex:tag }}
+            ex:feature geo:sfEquals ex:geom
+        }}"
+        ),
+    );
+    assert_eq!(got, ["<http://example.org/tag>"; 2]);
+}
+
+#[test]
+fn topology_pattern_keeps_blank_node_witnesses_for_join_and_projection() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:feature geo:hasGeometry ex:geom ; geo:sfEquals ex:asserted .
+        ex:ordinary geo:hasGeometry ex:geom ; ex:tag ex:kept .
+        ex:geom geo:asWKT "POINT(1 2)"^^geo:wktLiteral ; ex:tag ex:kept .
+        ex:asserted ex:tag ex:kept .
+        ex:irrelevant ex:tag ex:unrelated .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            &graph,
+            &format!(
+                "{PREFIXES} SELECT ?tag WHERE {{
+            ex:feature geo:sfEquals _:target .
+            _:target ex:tag ?tag
+        }}"
+            )
+        ),
+        ["<http://example.org/kept>"; 3]
+    );
+}
+
+#[test]
+fn topology_rewrite_uses_only_the_active_graph() {
+    let graph = Graph::load_dataset(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:active {
+            ex:feature geo:hasGeometry ex:geom ; geo:sfEquals ex:asserted .
+            ex:geom geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
+        }
+        ex:elsewhere {
+            ex:feature geo:hasDefaultGeometry ex:other .
+            ex:other geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
+        }
+        "#,
+        "trig",
+    )
+    .unwrap();
+    let got = run(
+        &graph,
+        &format!(
+            "{PREFIXES} SELECT ?o WHERE {{ GRAPH ex:active {{ ex:feature geo:sfEquals ?o }} }}"
+        ),
+    );
+    assert_eq!(
+        got,
+        [
+            "<http://example.org/asserted>",
+            "<http://example.org/feature>",
+            "<http://example.org/geom>"
+        ]
+    );
+}
+
+#[test]
+fn asserted_topology_matches_even_without_geometry_operands() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:feature geo:sfEquals "opaque value" .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    assert_eq!(
+        run(
+            &graph,
+            &format!("{PREFIXES} SELECT ?s WHERE {{ ?s geo:sfEquals \"opaque value\" }}")
+        ),
+        ["<http://example.org/feature>"]
+    );
 }
 
 #[test]
@@ -69,10 +296,13 @@ fn sf_within_property_form_resolves_default_geometry() {
         got,
         vec![
             "<http://example.org/bigben>".to_string(),
+            "<http://example.org/bigbenGeom>".to_string(),
             "<http://example.org/london>".to_string(),
+            "<http://example.org/londonGeom>".to_string(),
             "<http://example.org/region>".to_string(),
+            "<http://example.org/regionGeom>".to_string(),
         ],
-        "sfWithin property form must select the features inside (or equal to) the region"
+        "sfWithin must select features and geometry nodes inside or equal to the region"
     );
 }
 
@@ -91,8 +321,11 @@ fn sf_contains_is_the_inverse_direction() {
         got,
         vec![
             "<http://example.org/bigben>".to_string(),
+            "<http://example.org/bigbenGeom>".to_string(),
             "<http://example.org/london>".to_string(),
+            "<http://example.org/londonGeom>".to_string(),
             "<http://example.org/region>".to_string(),
+            "<http://example.org/regionGeom>".to_string(),
         ]
     );
 }
@@ -236,8 +469,11 @@ fn egenhofer_property_form_resolves_default_geometry() {
     );
     assert_eq!(
         got,
-        vec!["<http://example.org/small>".to_string()],
-        "ehInside property form must select exactly the region strictly inside BIG"
+        [
+            "<http://example.org/small>",
+            "<http://example.org/smallGeom>"
+        ],
+        "ehInside must select the feature and geometry strictly inside BIG"
     );
 }
 
@@ -256,7 +492,9 @@ fn egenhofer_disjoint_property_form() {
         got,
         vec![
             "<http://example.org/big>".to_string(),
+            "<http://example.org/bigGeom>".to_string(),
             "<http://example.org/small>".to_string(),
+            "<http://example.org/smallGeom>".to_string(),
         ]
     );
 }
@@ -274,8 +512,11 @@ fn rcc8_ntpp_property_form_resolves_default_geometry() {
     );
     assert_eq!(
         got,
-        vec!["<http://example.org/small>".to_string()],
-        "rcc8ntpp property form must select exactly the non-tangential proper part of BIG"
+        [
+            "<http://example.org/small>",
+            "<http://example.org/smallGeom>"
+        ],
+        "rcc8ntpp must select the feature and geometry inside BIG without touching its boundary"
     );
 }
 
@@ -290,7 +531,13 @@ fn rcc8_inverse_direction_property_form() {
          PREFIX ex:  <http://example.org/>
          SELECT ?f WHERE { ex:big geo:rcc8ntppi ?f }",
     );
-    assert_eq!(got, vec!["<http://example.org/small>".to_string()]);
+    assert_eq!(
+        got,
+        [
+            "<http://example.org/small>",
+            "<http://example.org/smallGeom>"
+        ]
+    );
 }
 
 #[test]
