@@ -754,7 +754,7 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
         let bindings = eval_bgp(graph, &rewritten)?;
-        return Ok(join_quoted_constraints(graph, bindings, &constraints));
+        return join_quoted_constraints(graph, bindings, &constraints);
     }
     if patterns.len() >= 3 && bgp_is_cyclic(patterns) {
         return eval_bgp_wcoj(graph, patterns);

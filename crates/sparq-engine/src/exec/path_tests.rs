@@ -458,6 +458,29 @@ fn rdf_star_shared_component_after_bind() {
 }
 
 #[test]
+fn rdf_star_byte_budget_counts_the_full_join_row() {
+    let graph = Graph::load_str(
+        "PREFIX ex: <http://example.org/>\n\
+         ex:a ex:p <<( ex:s ex:q ex:o )>> .",
+        "turtle",
+    )
+    .unwrap();
+    let query =
+        "PREFIX ex: <http://example.org/> SELECT ?o WHERE { ex:a ex:p <<( ex:s ex:q ?o )>> }";
+    let mut budget = crate::QueryBudget {
+        max_bytes: Some(size_of::<Id>()),
+        ..crate::QueryBudget::unlimited()
+    };
+    let error = crate::query_with_budget(&graph, query, &budget).unwrap_err();
+    assert_eq!(error, "query budget exceeded (max-bytes)");
+
+    budget.max_bytes = Some(2 * size_of::<Id>());
+    let result = crate::query_with_budget(&graph, query, &budget).unwrap();
+    let object = Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://example.org/o"));
+    assert_eq!(result.rows, vec![vec![Some(object)]]);
+}
+
+#[test]
 fn rdf_star_shared_component_minus_disjoint_domains() {
     assert_shared_component_query(
         "MINUS { ex:a ex:p <<( ex:s ex:q ?other )>> }",

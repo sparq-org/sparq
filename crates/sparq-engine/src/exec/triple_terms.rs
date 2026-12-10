@@ -101,10 +101,11 @@ pub(super) fn join_quoted_constraints(
     graph: &Graph,
     mut bindings: Bindings,
     constraints: &[QuotedConstraint],
-) -> Bindings {
+) -> Result<Bindings, String> {
     for constraint in constraints {
         bindings = join_bindings(bindings, quoted_relation(graph, constraint));
     }
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
     // Each BGP reuses the same synthetic variable names. Drop their columns
     // after unification so separate BGPs share only actual pattern bindings.
     let vars: Vec<_> = bindings
@@ -113,7 +114,7 @@ pub(super) fn join_quoted_constraints(
         .filter(|v| !v.as_str().starts_with(QT_VAR_PREFIX))
         .cloned()
         .collect();
-    project_bindings(bindings, &vars)
+    Ok(project_bindings(bindings, &vars))
 }
 
 /// Binds `v` to `id`, or checks consistency when the variable is already bound
@@ -196,7 +197,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
         let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
-        return Ok(join_quoted_constraints(graph, bindings, &constraints));
+        return join_quoted_constraints(graph, bindings, &constraints);
     }
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 

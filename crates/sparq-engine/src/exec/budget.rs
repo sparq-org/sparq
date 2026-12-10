@@ -441,6 +441,15 @@ pub(crate) fn check(rows: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks materialized rows at their own width and restores the caller's width.
+#[inline]
+pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), String> {
+    let previous = set_width(width_in_ids);
+    let result = check(rows);
+    restore_width(previous);
+    result
+}
+
 // Read before Guard restores the parent frame. Only actual emitters
 // set these enums; arbitrary callback/evaluation error strings cannot do so.
 pub(crate) fn failure() -> Option<QueryFailure> {
