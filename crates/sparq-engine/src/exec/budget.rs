@@ -620,6 +620,28 @@ mod nested_budget_tests {
     }
 
     #[test]
+    fn check_with_width_restores_caller_width_on_success_and_error() {
+        let budget = QueryBudget {
+            max_bytes: Some(4 * BYTES_PER_ID),
+            ..QueryBudget::unlimited()
+        };
+        with_budget(&budget, || {
+            set_width(2);
+            let caller = snapshot();
+
+            assert_eq!(check_with_width(1, 3), Ok(()));
+            assert_state(caller, None);
+            assert_eq!(check(2), Ok(()));
+
+            assert_eq!(
+                check_with_width(2, 3),
+                Err("query budget exceeded (max-bytes)".to_owned())
+            );
+            assert_state(caller, Some("max-bytes"));
+        });
+    }
+
+    #[test]
     fn exact_parent_state_survives_three_levels_ok_err_and_unwind() {
         let outer = QueryBudget {
             max_rows: Some(7),
