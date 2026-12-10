@@ -15,7 +15,9 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::rc::Rc;
 
-use sparq_mpc::transport::{Channel, Message, StepCode, MAX_FRAME_BYTES, RECV_CHUNK_BYTES};
+use sparq_mpc::transport::{
+    Channel, Message, StepCode, SwapGate, MAX_FRAME_BYTES, RECV_CHUNK_BYTES,
+};
 use sparq_mpc::{Fp, Share};
 
 /// FIELD_BYTES — the on-wire size of one `Fp` value (the codec writes the
@@ -126,6 +128,18 @@ fn every_message_variant_round_trips_through_a_channel() {
             b: 4,
             swap: false,
         },
+        Message::SwapLayer(vec![
+            SwapGate {
+                a: 0,
+                b: 7,
+                swap: true,
+            },
+            SwapGate {
+                a: 3,
+                b: 4,
+                swap: false,
+            },
+        ]),
         Message::Done,
     ];
 
@@ -147,6 +161,27 @@ fn every_message_variant_round_trips_through_a_channel() {
         chan.bytes_sent, chan.bytes_recv,
         "every sent frame was read back exactly once"
     );
+}
+
+#[test]
+fn malformed_swap_layer_frames_are_refused() {
+    let encoded = Message::SwapLayer(vec![SwapGate {
+        a: 0,
+        b: 1,
+        swap: true,
+    }])
+    .encode()
+    .unwrap();
+    let body = &encoded[4..];
+    let mut bad_count = body.to_vec();
+    bad_count[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
+    let mut bad_flag = body.to_vec();
+    *bad_flag.last_mut().unwrap() = 2;
+    for malformed in [&body[..4], &body[..body.len() - 1], &bad_count, &bad_flag] {
+        let mut pipe = MemPipe::default();
+        pipe.push_raw(&frame(malformed));
+        assert!(Channel::new(pipe).recv().is_err());
+    }
 }
 
 #[test]
@@ -535,6 +570,11 @@ fn a_frame_with_trailing_bytes_is_refused() {
             b: 2,
             swap: true,
         },
+        Message::SwapLayer(vec![SwapGate {
+            a: 1,
+            b: 2,
+            swap: true,
+        }]),
         Message::Done,
     ];
     for msg in &msgs {

@@ -20,6 +20,10 @@ deferred malicious-security seams live in [`PLAN.md`](./PLAN.md).
 Per-protocol trust-model annotations (opt-in `secprop-annotations`):
 [`ontologies/secprop-mpc-methods.ttl`](./ontologies/secprop-mpc-methods.ttl).
 
+The networked disclosed-key sort sends a `Message::SwapLayer` frame per
+comparator layer. `Coordinator::sort` reports the network depth in rounds.
+Run the coordinator with party binaries that support `SwapLayer`.
+
 Plan: [`PLAN.md`](./PLAN.md).
 How-to: [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md).
 Design: [`research/mpc-zkp-research-and-architecture.md`](../../research/mpc-zkp-research-and-architecture.md).

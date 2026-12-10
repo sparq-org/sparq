@@ -72,7 +72,7 @@ entirely on internal single-model (Opus 4.8) self-audits.
 
 - **Network-tier loopback transport** (Tier 2): star-coordinator, each party a process
   holding only its Shamir column, hand-written length-prefixed wire codec with
-  `Message{Shares,Open,Step,Swap,Done}` and `StepCode{SumAndOpen=1,MulAndOpen=2,
+  `Message{Shares,Open,Step,Swap,SwapLayer,Done}` and `StepCode{SumAndOpen=1,MulAndOpen=2,
   SwapNetworkAndOpen=3}`, field elements as canonical u64 big-endian (8 bytes):
   `transport.rs:88–151` (sq-tg6b).
 
@@ -168,7 +168,9 @@ are designed-not-built and must not be stated as implemented:
 
 4. **Network wire protocol** (star-coordinator simulation, `transport.rs:88`): messages are
    self-describing length-prefixed frames — `Shares(Vec<Share>)` coordinator→party,
-   `Open(Vec<Share>)` party→coordinator, `Step(StepCode)`, `Swap{a,b,swap}`, `Done`;
+   `Open(Vec<Share>)` party→coordinator, `Step(StepCode)`, `Swap{a,b,swap}`,
+   `SwapLayer(Vec<SwapGate>)`, and `Done`. Each disclosed-key sort layer uses
+   one `SwapLayer` frame containing its disjoint compare-exchanges.
    `StepCode` in `{SumAndOpen=1,MulAndOpen=2,SwapNetworkAndOpen=3}`; field elements travel as
    canonical u64 big-endian, 8 bytes (`FIELD_BYTES`).
 
