@@ -1,7 +1,7 @@
 // sq-py8h.4 — tests for hidden-key endpoint DISTINCT.
 use super::*;
 use crate::shamir::ShamirBackend;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 fn iri(s: &str) -> Term {
     Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!("http://ex/{s}")))
@@ -185,19 +185,28 @@ fn bound_below_row_count_fails_closed() {
 }
 
 #[test]
-fn out_of_range_key_fails_closed() {
+fn distinct_deduplicates_high_field_keys() {
     let backend = ShamirBackend::new_seeded(3, 5).unwrap();
-    let pairs = vec![SecretEndpointPair {
-        a_key: Fp::new(COMPARE_MAX_EXCLUSIVE), // exactly the exclusive bound → out of range
-        b_key: Fp::new(1),
-        a_term: iri("a"),
-        b_term: iri("b"),
-    }];
-    let err = distinct_hidden_pairs(&backend, &pairs, 1).unwrap_err();
-    match err {
-        MpcError::Protocol(m) => assert!(m.contains("COMPARE_BITS"), "got: {m}"),
-        other => panic!("expected Protocol range error, got {other:?}"),
-    }
+    let boundary = 1 << 60;
+    let max_key = (1 << 61) - 2;
+    let distinct = [
+        pair(max_key, 0, "max", "zero"),
+        pair(0, max_key, "zero", "max"),
+        pair(0, boundary, "zero", "boundary"),
+        pair(max_key - boundary, 0, "low", "zero"),
+        pair(0, 0, "zero", "zero"),
+        pair(max_key, boundary, "max", "boundary"),
+    ];
+    let mut pairs = distinct.to_vec();
+    pairs.extend(distinct[..3].iter().cloned());
+
+    let result = distinct_hidden_pairs(&backend, &pairs, pairs.len()).unwrap();
+    let expected = distinct
+        .into_iter()
+        .map(|p| vec![Some(p.a_term), Some(p.b_term)])
+        .collect::<HashSet<_>>();
+    assert_eq!(result.rows.len(), expected.len());
+    assert_eq!(result.rows.into_iter().collect::<HashSet<_>>(), expected);
 }
 
 #[test]
@@ -439,14 +448,9 @@ fn slot_strings(slots: &[OutputSlot]) -> Vec<String> {
         .collect()
 }
 
-/// Every number below was captured on the PRE-ROUTING code (the stage calling
-/// the dealer's inherent `share` / `degree_reduce` and the `&mut ShamirDealer`
-/// comparison entry points) by logging every dealer draw, and re-checked
-/// byte-identical after the routing. The keep-bit sharings pin the values, the
-/// trailing `draw_fp()` WITNESS pins how many draws the stage consumed, and the
-/// revealed slot order pins the public output end-to-end.
+/// Pin the seeded shares, the next dealer draw, and the output slot order.
 #[test]
-fn seeded_distinct_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
+fn seeded_distinct_stage_shares_and_slots_are_pinned() {
     let backend = ShamirBackend::new_seeded(3, 0xD15C7).unwrap();
     let pairs = vec![
         pair(5, 6, "e", "f"),
@@ -480,31 +484,24 @@ fn seeded_distinct_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
             (
                 ef.clone(),
                 vec![
-                    2136424062827090610,
-                    1967005116440487268,
-                    1797586170053883926
+                    2211069411504672247,
+                    2116295813795650542,
+                    2021522216086628837
                 ]
             ),
             (
                 ef,
-                vec![977037174203969327, 1954074348407938654, 625268513398214030]
+                vec![1661013542374371471, 1016184075535048991, 371354608695726511]
             ),
         ]
     );
-    assert_eq!(dealer.draw_fp().value(), 888758199960741934);
+    assert_eq!(dealer.draw_fp().value(), 1125462992897240073);
 
-    // The REVEALED slot ORDER has moved twice: first in #6117 step 6 (the output
-    // stage draws its sharings and its shuffle from the SAME source as the
-    // sort-and-scan stage instead of minting a second dealer), then again when the
-    // output stage's per-element degree reduction added its re-sharings, so the
-    // shuffle samples a later point of one continuous keystream. The order is the
-    // shuffle's secret permutation and carries no result meaning — the
-    // canonicalised multiset below is what the recipient sees, and it is
-    // byte-identical to the pre-routing capture.
+    // Pin the seeded shuffle order and disclosed multiset separately.
     let expected_slots = [
-        "<http://ex/a> <http://ex/b>",
         "<http://ex/e> <http://ex/f>",
         "dummy",
+        "<http://ex/a> <http://ex/b>",
         "dummy",
     ];
     let canonical = [
@@ -555,14 +552,10 @@ fn seeded_distinct_stage_draws_exactly_what_the_dealer_drew_before_the_seam() {
 /// **This is the #6117-step-6 guard.** The transcript now ends in the output
 /// stage's 113 `vss_own_input` draws and its `oblivious_shuffle`: if
 /// `distinct_hidden_pairs_slots_through` went back to minting its own dealer for
-/// the output stage the log would stop at 8418 entries and both the length and the
+/// the output stage the log would stop at 8558 entries and both the length and the
 /// suffix assertion would fail.
 ///
-/// The 8418-entry PREFIX is the pre-routing whole-log pin
-/// (`0x5455_9ace_20c7_0f97`, captured on the pre-routing code), asserted here
-/// unchanged: the routing appended an output-stage SUFFIX and moved nothing in the
-/// sort-and-scan part, and the output stage's per-element degree reduction only
-/// grew that suffix. The full-log fingerprint is the new pin.
+/// The prefix captures the full-width key comparisons before the output stage.
 #[test]
 fn seeded_distinct_stage_transcript_is_pinned() {
     use crate::randomness::test_sources::{
@@ -577,19 +570,14 @@ fn seeded_distinct_stage_transcript_is_pinned() {
     let mut rec = RecordingSource::new(backend.dealer());
     distinct_hidden_pairs_slots_through(&mut rec, &backend, &pairs, PayloadWidths::derived(2), 4)
         .unwrap();
-    assert_eq!(rec.log.len(), 8532);
-    // Prefix unchanged from the pre-routing pin; the whole move is in the output
-    // suffix, which grew by the per-element degree reductions.
-    assert_eq!(fingerprint(&rec.log[..8418]), 0x5455_9ace_20c7_0f97);
-    // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
-    // fingerprint is the value the pre-re-randomisation code produced, so only
-    // the shuffle's own output and the draws after it moved.
+    assert_eq!(rec.log.len(), 8672);
+    assert_eq!(fingerprint(&rec.log[..8558]), 0x1c32_8192_f17e_9083);
     assert_eq!(
         fingerprint(prefix_before_first_shuffle(&rec.log)),
-        0x367d_69a7_76c8_bf27
+        0x415b_d88f_5cf5_c767
     );
-    assert_eq!(fingerprint(&rec.log), 0x4ec5_f6ca_6493_9b7a);
-    let suffix: Vec<&str> = rec.log[8418..].iter().map(|(m, _)| *m).collect();
+    assert_eq!(fingerprint(&rec.log), 0x45aa_e758_3375_6e5f);
+    let suffix: Vec<&str> = rec.log[8558..].iter().map(|(m, _)| *m).collect();
     assert_eq!(
         suffix,
         [["vss_own_input"; 113].as_slice(), &["oblivious_shuffle"]].concat()
@@ -681,14 +669,14 @@ fn both_distinct_entries_refuse_the_output_bound_cap_before_any_draw() {
     }
 }
 
-/// Public caps precede the input key-range check as well as the output stage.
+/// Both entries check the public payload width before drawing any shares.
 #[test]
-fn distinct_public_caps_precede_data_checks() {
+fn distinct_checks_payload_arity_before_draws() {
     use crate::oblivious_join::MAX_PAYLOAD_ARITY;
     use crate::randomness::test_sources::RecordingSource;
 
     let backend = ShamirBackend::new_seeded(5, 0x9D13).unwrap();
-    let pairs = vec![pair(COMPARE_MAX_EXCLUSIVE, 2, "a", "b")];
+    let pairs = vec![pair(1 << 60, 2, "a", "b")];
     for oblivious in [false, true] {
         let mut source = RecordingSource::new(backend.dealer());
         let widths = PayloadWidths::derived(MAX_PAYLOAD_ARITY + 1);

@@ -9,6 +9,9 @@ disclosure. The detailed per-operator security posture and the public-API surfac
 live in [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md); the build plan and the
 deferred malicious-security seams live in [`PLAN.md`](./PLAN.md).
 
+The fully oblivious join and hidden-key DISTINCT accept every canonical field
+key (`0 <= key < 2^61 - 1`), including every output of `encode_term`.
+
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**
 > Honest-majority, **semi-honest only** — NOT malicious security, NOT

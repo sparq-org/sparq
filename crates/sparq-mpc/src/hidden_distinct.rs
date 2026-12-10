@@ -29,7 +29,7 @@
 //! ## The construction (design §2.5 / §3, realised against landed primitives)
 //!
 //! Given `N` candidate rows, each carrying a secret-shared composite key
-//! `(a_key, b_key)` (both `< 2^`[`crate::compare::COMPARE_BITS`]) and the
+//! `(a_key, b_key)` (both canonical [`Fp`] field elements) and the
 //! disclosed-on-output endpoint terms `(a_term, b_term)`:
 //!
 //! 1. **Oblivious sort by the secret composite key.** Run the data-independent
@@ -37,7 +37,7 @@
 //!    compare-exchange access pattern is a function of `N` only, the obliviousness
 //!    substrate). At each compare-exchange `(i, j)` we decide the swap with a
 //!    **secret-shared** comparator: `swap = lex_greater((a_i,b_i), (a_j,b_j))` built
-//!    from [`crate::compare::secure_greater_than`] +
+//!    from full-field ordering and
 //!    [`crate::compare::secure_equal_to_bit`] (lexicographic on `a` then `b`) — a
 //!    fresh degree-`t` 0/1 sharing that is **NEVER opened**. The two rows' key limbs
 //!    are then swapped by the arithmetic **conditional swap** `x' = x + swap·(y − x)`,
@@ -121,9 +121,7 @@
 //! real-row tag and the payload limbs, even an EMPTY DISTINCT now fails closed
 //! under PRSS.
 
-use crate::compare::{
-    secure_equal_to_bit_through, secure_greater_than_through, COMPARE_MAX_EXCLUSIVE,
-};
+use crate::compare::{secure_equal_to_bit_through, secure_key_greater_than_through};
 use crate::field::Fp;
 use crate::oblivious::SortingNetwork;
 use crate::oblivious_join::{
@@ -149,9 +147,8 @@ pub const MAX_DISTINCT_ROWS: usize = 1 << 12; // 4096
 
 /// One candidate endpoint pair whose endpoints are **secret** join keys. The keys
 /// are compared in MPC and never reconstructed; the terms are the disclosed-on-
-/// output payload (convention #4 — the path result is the disclosed binding). Both
-/// keys must be `< 2^`[`crate::compare::COMPARE_BITS`] (fail-closed, so the secure
-/// comparator's bit-decomposition is injective).
+/// output payload (convention #4 — the path result is the disclosed binding).
+/// Both keys can be any canonical [`Fp`] field element.
 /// `Debug` is hand-written: both keys are private, and both terms are disclosed
 /// only if the pair survives the DISTINCT — a `Debug` rendering is not that
 /// condition. All four fields are redacted; they stay public for the callers that
@@ -239,9 +236,8 @@ fn secret_and(
 
 /// Secret-shared lexicographic strict-greater on the composite key `(a, b)`:
 /// `(a_i, b_i) > (a_j, b_j)` iff `a_i > a_j`, OR `a_i == a_j` AND `b_i > b_j`. Built
-/// from [`crate::compare::secure_greater_than`] +
-/// [`crate::compare::secure_equal_to_bit`] (their seam-drawing `*_through` forms);
-/// the result is a fresh degree-`t` 0/1 sharing that is **never opened** (it drives
+/// from full-field ordering and equality over the two limbs. The result is a
+/// fresh degree-`t` 0/1 sharing that is **never opened** (it drives
 /// the conditional swap arithmetically).
 fn lex_greater_bit(
     source: &mut dyn DistributedRandomness,
@@ -250,9 +246,9 @@ fn lex_greater_bit(
     a_j: Fp,
     b_j: Fp,
 ) -> Result<Vec<Share>, MpcError> {
-    let a_gt = secure_greater_than_through(source, a_i, a_j)?; // [a_i > a_j]
+    let a_gt = secure_key_greater_than_through(source, a_i, a_j)?; // [a_i > a_j]
     let a_eq = secure_equal_to_bit_through(source, a_i, a_j)?; // [a_i == a_j]
-    let b_gt = secure_greater_than_through(source, b_i, b_j)?; // [b_i > b_j]
+    let b_gt = secure_key_greater_than_through(source, b_i, b_j)?; // [b_i > b_j]
 
     // tie_break = [a_i == a_j] ∧ [b_i > b_j]
     let tie_break = secret_and(source, &a_eq, &b_gt)?;
@@ -304,13 +300,8 @@ fn const_sharing(n: usize, c: Fp) -> Vec<Share> {
 
 /// Fail-closed parameter checks: `n >= 2t+1` (the conditional swap / AND / compare
 /// all need the degree-reduction headroom), `N` within [`MAX_DISTINCT_ROWS`],
-/// `bound >= N` (never truncate a distinct pair), and every key `< 2^COMPARE_BITS`.
-/// Public shape checks precede the data-dependent key-range check; all precede draws.
-fn check_params(
-    backend: &ShamirBackend,
-    pairs: &[SecretEndpointPair],
-    bound: usize,
-) -> Result<(), MpcError> {
+/// and `bound >= N` (never truncate a distinct pair). All checks precede draws.
+fn check_params(backend: &ShamirBackend, row_count: usize, bound: usize) -> Result<(), MpcError> {
     let t = backend.threshold();
     if backend.parties() < 2 * t + 1 {
         return Err(MpcError::Protocol(format!(
@@ -319,12 +310,11 @@ fn check_params(
             backend.parties()
         )));
     }
-    if pairs.len() > MAX_DISTINCT_ROWS {
+    if row_count > MAX_DISTINCT_ROWS {
         return Err(MpcError::Protocol(format!(
-            "hidden-key DISTINCT over N={} rows exceeds the MAX_DISTINCT_ROWS cap of {} — \
-             refusing (the O(N log² N) oblivious sort would be a CPU/round denial-of-service)",
-            pairs.len(),
-            MAX_DISTINCT_ROWS
+            "hidden-key DISTINCT over N={row_count} rows exceeds the MAX_DISTINCT_ROWS cap of \
+             {MAX_DISTINCT_ROWS} — refusing (the O(N log² N) oblivious sort would be a CPU/round \
+             denial-of-service)"
         )));
     }
     // The guarantee is: BEFORE ANY DRAW OR ALLOCATION, not "first". The checks
@@ -333,20 +323,11 @@ fn check_params(
     // and no `B`-sized allocation can precede this. The sort-and-scan draws per
     // comparison and the output stage materialises `B` slots.
     crate::oblivious_join::check_output_bound_cap(bound)?;
-    if bound < pairs.len() {
+    if bound < row_count {
         return Err(MpcError::Protocol(format!(
-            "hidden-key DISTINCT: padded bound B={bound} < row count {} — would truncate \
-             candidates and could drop a distinct pair",
-            pairs.len()
+            "hidden-key DISTINCT: padded bound B={bound} < row count {row_count} — would truncate \
+             candidates and could drop a distinct pair"
         )));
-    }
-    for (k, p) in pairs.iter().enumerate() {
-        if p.a_key.value() >= COMPARE_MAX_EXCLUSIVE || p.b_key.value() >= COMPARE_MAX_EXCLUSIVE {
-            return Err(MpcError::Protocol(format!(
-                "hidden-key DISTINCT: row {k} has a key >= 2^COMPARE_BITS ({COMPARE_MAX_EXCLUSIVE}) \
-                 — out of the secure comparator's injective range",
-            )));
-        }
     }
     Ok(())
 }
@@ -534,7 +515,7 @@ pub(crate) fn distinct_hidden_pairs_slots_through(
     )?;
 
     require_source_matches(source, backend)?;
-    check_params(backend, pairs, bound)?;
+    check_params(backend, pairs.len(), bound)?;
     let (candidates, sort_ce, adj_eq) = build_distinct_candidates(backend, source, pairs)?;
     let (slots, _out_cost) =
         oblivious_set_output_through(source, backend, &candidates, widths, bound)?;
@@ -611,7 +592,7 @@ fn distinct_hidden_pairs_oblivious_through(
     )?;
 
     require_source_matches(source, backend)?;
-    check_params(backend, pairs, bound)?;
+    check_params(backend, pairs.len(), bound)?;
     let (candidates, _ce, _eq) = build_distinct_candidates(backend, source, pairs)?;
     oblivious_set_output_through(source, backend, &candidates, widths, bound)
 }
