@@ -1646,6 +1646,7 @@ prefix-stripping setup until you can use distinct public paths.
 | `/alice` | Proxy returns `308 Location: /alice/`, preserving any query | Native returns the same redirect |
 | `/alice/` | Proxy forwards `/` | Native forwards `/` to LWS |
 | `/alice/child` | Proxy forwards `/child` | Native forwards `/child` to LWS |
+| `/alice//child` | Proxy forwards `//child` | Native forwards `//child` to LWS |
 | `/alice/alice/child` | Proxy forwards `/alice/child` | Native forwards `/alice/child` to LWS |
 | `/alice/.lws/subscriptions/` | Proxy forwards `/.lws/subscriptions/` | Native forwards `/.lws/subscriptions/` to LWS |
 | `/.well-known/lws-configuration/alice` | Proxy rewrites to `/.well-known/lws-configuration` | Native forwards `/.well-known/lws-configuration` to LWS |
@@ -1669,11 +1670,12 @@ Keep it unset behind a proxy that already strips `/alice`. The default native
 listener never strips: a direct `/alice/child` request then maps to
 `https://storage.example/alice/alice/child`. In native mount mode a stripped
 `/child` request gets `404`; it is not retried as storage-relative. Each setup
-strips once and preserves query strings, percent-encoded octets and inner slashes.
-The redirect happens before LWS handles the request. An unauthenticated client
-can then follow the challenge from the canonical root `/alice/` and validate
-the matching resource identifier in the metadata. The proxy forwards the
-canonical request `/alice/` to upstream `/`. [RFC 9728 §3.3](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.3)
+strips once and preserves query strings, percent-encoded octets and every slash
+in the remaining path, including immediately after the storage prefix.
+The redirect happens before LWS handles the request. For the canonical root
+`/alice/` without a query, an unauthenticated client can follow the challenge and
+validate that the metadata's resource identifier matches the requested URL. The
+proxy forwards that canonical request to upstream `/`. [RFC 9728 §3.3](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.3)
 
 Follow resource `Location` and service URLs exactly as advertised.
 
@@ -1709,7 +1711,9 @@ returned mount function.
 The library router stays storage-relative; native integrations opt in through
 `lws::native_routing::mount_lws_router(app, base_url, enabled)`.
 Use `lws::native_routing::prepare_lws_mount(base_url, enabled)` to validate before
-building the router. Apply the returned function to the storage-relative router.
+building the router. Register any custom services in the `ServiceCatalog` and
+attach their storage-relative routes to the LWS router before applying the mount.
+The mount rewrites the request path before the LWS router matches these routes.
 `lws::native_routing::parse_mount_base_path(value)` parses the optional switch
 using the accepted values above and returns an error for an unrecognized value.
 

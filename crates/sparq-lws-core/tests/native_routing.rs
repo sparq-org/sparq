@@ -4,15 +4,15 @@
 mod common;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{Request, State};
+use axum::extract::Request;
 use axum::http::{header, StatusCode};
-use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::any;
+use axum::routing::{any, get};
 use axum::Router;
 use common::process::{Directory, Process};
 use serde_json::Value;
 use sparq_lws_core::app::{with_overload_layers_and_cors, OverloadConfig};
+use sparq_lws_core::describe::{ServiceCatalog, ServiceEntry};
 use sparq_lws_core::lws::{
     self, jose::EcKey, native_routing, tokens, LwsConfig, LWS_CID, LWS_JSON,
 };
@@ -105,14 +105,33 @@ impl Server {
     }
 }
 
+fn prefix_stripping_proxy(prefix: &str, upstream: Router) -> Router {
+    let prefix = prefix.to_owned();
+    Router::new().fallback(move |mut request: Request| async move {
+        let uri = request.uri();
+        let Some(suffix) = uri.path().strip_prefix(&prefix) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        // Keep the query and every slash after the prefix, including at the mount boundary.
+        let target = &uri.path_and_query().unwrap().as_str()[prefix.len()..];
+        if suffix.is_empty() {
+            return Redirect::permanent(&format!("{prefix}/{target}")).into_response();
+        }
+        if !suffix.starts_with('/') {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        *request.uri_mut() = target.parse().unwrap();
+        upstream.oneshot(request).await.unwrap()
+    })
+}
+
 impl Routing {
     fn new(forward: Router, cfg: &LwsConfig, proxy: bool) -> Result<Self, String> {
         let prefix = cfg.base_url.strip_prefix(ORIGIN).unwrap();
         let app = if proxy && !prefix.is_empty() {
             // Check the public paths before adding origin routes to the proxy.
             drop(native_routing::prepare_lws_mount(&cfg.base_url, true)?);
-            let mut proxy = Router::new()
-                .nest_service(prefix, forward.clone())
+            let mut proxy = prefix_stripping_proxy(prefix, forward.clone())
                 // Protected-resource discovery retains the entire public path.
                 .route_service(
                     "/.well-known/oauth-protected-resource",
@@ -137,19 +156,7 @@ impl Routing {
                     }),
                 );
             }
-            proxy.layer(from_fn_with_state(
-                prefix.to_owned(),
-                |State(prefix): State<String>, request: Request, next: Next| async move {
-                    if request.uri().path() == prefix {
-                        let location = match request.uri().query() {
-                            Some(query) => format!("{prefix}/?{query}"),
-                            None => format!("{prefix}/"),
-                        };
-                        return Redirect::permanent(&location).into_response();
-                    }
-                    next.run(request).await
-                },
-            ))
+            proxy
         } else {
             forward
         };
@@ -186,19 +193,23 @@ async fn json(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap()
 }
 
-async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
+fn service_endpoint<'a>(description: &'a Value, service_type: &str) -> &'a str {
+    description["service"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|service| service["type"] == service_type)
+        .unwrap()["serviceEndpoint"]
+        .as_str()
+        .unwrap()
+}
+
+async fn exercise_advertised_urls(server: &Routing) {
     let root = format!("{}/", server.base);
     let auth = format!("Bearer {}", server.token);
     let description = json(server.call("GET", &root, &[("accept", LWS_CID)], "").await).await;
     assert_eq!(description["id"], root);
-    let subscriptions = description["service"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|service| service["type"] == "NotificationService")
-        .unwrap()["serviceEndpoint"]
-        .as_str()
-        .unwrap();
+    let subscriptions = service_endpoint(&description, "NotificationService");
     assert_eq!(
         subscriptions,
         format!("{}/.lws/subscriptions/", server.base)
@@ -305,17 +316,17 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
                 format!("{}{query}", root.strip_prefix(ORIGIN).unwrap()),
                 "{bare}"
             );
-            targets.push(format!("{ORIGIN}{location}"));
+            if query.is_empty() {
+                targets.push(format!("{ORIGIN}{location}"));
+            }
         }
     }
     targets.extend([
         subscriptions.to_owned(),
         format!("{root}a%2fb%20/"),
-        format!("{root}a//b/?view=private"),
+        format!("{root}a//b/"),
+        format!("{root}/child"),
     ]);
-    if native_mount {
-        targets.push(format!("{root}/child"));
-    }
     for target in targets {
         let response = server.call("GET", &target, &[], "").await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -329,15 +340,14 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
             .split('"')
             .next()
             .unwrap();
-        let resource = target.split('?').next().unwrap();
-        let suffix = resource.strip_prefix(ORIGIN).unwrap();
+        let suffix = target.strip_prefix(ORIGIN).unwrap();
         let suffix = if suffix == "/" { "" } else { suffix };
         assert_eq!(
             metadata,
             format!("{ORIGIN}/.well-known/oauth-protected-resource{suffix}")
         );
         let protected = json(server.call("GET", metadata, &[], "").await).await;
-        assert_eq!(protected["resource"], resource);
+        assert_eq!(protected["resource"], target);
         if target == root {
             exercise_issuer_discovery(server, &protected).await;
         }
@@ -437,8 +447,48 @@ async fn native_router_and_proxy_follow_advertised_urls_without_a_listener() {
                 cfg.cors.clone(),
             );
             let routing = Routing::new(app, &cfg, !native_mount).unwrap();
-            exercise_advertised_urls(&routing, native_mount).await;
+            exercise_advertised_urls(&routing).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn path_mount_follows_explicit_service_from_storage_description() {
+    let mut cfg = LwsConfig::new(&format!("{ORIGIN}/alice/"));
+    cfg.owner = Some(OWNER.to_owned());
+    let path = "/.lws/extra";
+    let endpoint = format!("{}{path}", cfg.base_url);
+    let mut catalog = ServiceCatalog::default();
+    catalog.service(ServiceEntry {
+        fragment: "extra".into(),
+        type_term: "urn:test:ExtraService".into(),
+        endpoint: endpoint.clone(),
+        extras: Default::default(),
+    });
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    let app = lws::router_with_catalog(store, cfg.clone(), catalog)
+        .await
+        .unwrap()
+        .route(path, get(|| async { "extra service" }));
+
+    for native_mount in [false, true] {
+        let app =
+            native_routing::mount_lws_router(app.clone(), &cfg.base_url, native_mount).unwrap();
+        let routing = Routing::new(app, &cfg, !native_mount).unwrap();
+        let root = format!("{}/", routing.base);
+        let description = json(routing.call("GET", &root, &[("accept", LWS_CID)], "").await).await;
+        let advertised = service_endpoint(&description, "urn:test:ExtraService");
+        assert_eq!(advertised, endpoint);
+        let response = routing.call("GET", advertised, &[], "").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "native mount: {native_mount}"
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), 100).await.unwrap(),
+            "extra service"
+        );
     }
 }
 
@@ -463,7 +513,7 @@ async fn proxy_discovery_requires_distinct_routes_and_legacy_stripping_serves_th
             matches!(result, Err(message) if message.contains("path is reserved at the origin"))
         );
 
-        let legacy = Router::new().nest_service(&prefix, app);
+        let legacy = prefix_stripping_proxy(&prefix, app);
         let routing = Routing::new(legacy, &cfg, false).unwrap();
         let auth = format!("Bearer {}", routing.token);
         let response = routing
@@ -488,7 +538,7 @@ async fn native_mount_follows_public_urls_and_rejects_outside_paths() {
     ] {
         let process = Server::start(&base, Some(mount), false).await;
         let server = &process.routing;
-        exercise_advertised_urls(server, true).await;
+        exercise_advertised_urls(server).await;
         if server.base != ORIGIN {
             for path in [
                 "/",
@@ -553,7 +603,7 @@ async fn default_native_mapping_follows_urls_through_a_stripping_proxy() {
             format!("{ORIGIN}/alice/"),
         ] {
             let server = Server::start(&base, mount, true).await;
-            exercise_advertised_urls(&server.routing, false).await;
+            exercise_advertised_urls(&server.routing).await;
             if server.routing.base != ORIGIN {
                 // Bypass the proxy: default mode MUST NOT strip even a matching path prefix.
                 let response = server

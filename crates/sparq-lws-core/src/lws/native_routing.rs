@@ -5,6 +5,7 @@ use axum::http::{StatusCode, Uri};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
+use tower::Layer;
 use url::Url;
 
 use super::{discovery, AS_METADATA_OAUTH_PATH, AS_METADATA_PATH};
@@ -25,6 +26,8 @@ pub fn parse_mount_base_path(value: Option<&str>) -> Result<bool, String> {
 
 /// Opt in to native base-path mounting around a storage-relative LWS router.
 ///
+/// Register storage-relative routes on `app` before mounting it.
+///
 /// When enabled, the base must be an absolute HTTP(S) URL with its path in the
 /// form clients send. Origin-level discovery includes issuer-scoped authorization-server
 /// metadata. The origin's health and discovery paths are reserved where they overlap the
@@ -34,6 +37,8 @@ pub fn mount_lws_router(app: Router, base_url: &str, enabled: bool) -> Result<Ro
 }
 
 /// Prepare a native mount before initializing the router's storage and services.
+///
+/// Apply the returned function after registering all storage-relative routes.
 pub fn prepare_lws_mount(
     base_url: &str,
     enabled: bool,
@@ -44,7 +49,10 @@ pub fn prepare_lws_mount(
         None
     };
     Ok(move |app: Router| match prefix {
-        Some(prefix) => app.layer(from_fn_with_state(prefix, strip_base_path)),
+        Some(prefix) => {
+            // Rewrite before the inner router selects a route, including explicitly mounted services.
+            Router::new().fallback_service(from_fn_with_state(prefix, strip_base_path).layer(app))
+        }
         None => app,
     })
 }
