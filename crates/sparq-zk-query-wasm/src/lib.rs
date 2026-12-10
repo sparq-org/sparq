@@ -68,9 +68,8 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
         }
         "request" => serde_json::to_value(request::create(input)?).map_err(err)?,
         "holder" => {
-            let input: Value = codec::parse(input)?;
-            let wire: request::RequestWire =
-                serde_json::from_value(input["request"].clone()).map_err(err)?;
+            let mut input: Value = codec::parse(input)?;
+            let wire = request::take_wire(&mut input)?;
             let r = request::restore(&wire)?;
             let p = r.plan().map_err(err)?;
             request::checked_key(&p, r.key())?;
@@ -84,9 +83,8 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
             verification::statement(&request::restore(&input.request)?, &input.presentation)?
         }
         "auditArtifact" => {
-            let input: Value = codec::parse(input)?;
-            let wire: request::RequestWire =
-                serde_json::from_value(input["request"].clone()).map_err(err)?;
+            let mut input: Value = codec::parse(input)?;
+            let wire = request::take_wire(&mut input)?;
             let request = request::restore(&wire)?;
             sparq_zk_query::statement::Layout::new(&request.plan().map_err(err)?)
                 .audit_authenticated_artifact(&input["artifact"])

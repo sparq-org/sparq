@@ -292,6 +292,15 @@ pub(crate) struct RequestWire {
     pub digest: String,
     pub request_rdf: String,
 }
+
+pub(crate) fn take_wire(envelope: &mut Value) -> Result<RequestWire> {
+    let wire = envelope
+        .as_object_mut()
+        .and_then(|fields| fields.remove("request"))
+        .unwrap_or(Value::Null);
+    serde_json::from_value(wire).map_err(err)
+}
+
 fn id(s: &str) -> Result<Identifier> {
     Identifier::new(s).map_err(err)
 }
@@ -499,7 +508,7 @@ pub(crate) fn freshness(request: &Request, clock: u64) -> Result<()> {
 }
 
 #[cfg(test)]
-mod coverage_tests {
+mod tests {
     use super::*;
 
     fn fixture() -> RequestWire {
@@ -508,6 +517,26 @@ mod coverage_tests {
         ))
         .unwrap();
         serde_json::from_value(input["request"].clone()).unwrap()
+    }
+
+    #[test]
+    fn prepare_proof_checks_the_catalogue_key_before_deserializing_credentials() {
+        let mut wire = fixture();
+        let prepare = |wire: &RequestWire| {
+            crate::host_call(
+                "prepareProof",
+                &json!({"request": wire, "credentials": false, "clock": 1}).to_string(),
+            )
+            .unwrap_err()
+        };
+        assert!(prepare(&wire).contains("expected a sequence"));
+
+        let key = [0];
+        let request = native(&wire.query, &wire.policy, &wire.nonce, &key, None).unwrap();
+        wire.verification_key = hex(&key);
+        wire.digest = hex(&request.digest());
+        wire.request_rdf = request.canonical_rdf().into();
+        assert_eq!(prepare(&wire), "verification key mismatch");
     }
 
     fn policy(wire: &RequestWire, signing_seed: u8) -> Policy {

@@ -19,8 +19,6 @@ use sparq_zk_query::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
-    #[serde(rename = "request")]
-    _request: RequestWire,
     credentials: Vec<Credential>,
     clock: u64,
     #[serde(default, rename = "presentationSaltHex")]
@@ -31,10 +29,9 @@ struct Input {
     status_lists: Vec<crate::envelope::StatusList>,
 }
 pub(crate) fn prepare(input: &str) -> Result<Value> {
-    // Request/key checks precede decoding any private credential into suite cells.
-    let envelope: Value = crate::codec::parse(input)?;
-    let request_wire: RequestWire =
-        serde_json::from_value(envelope["request"].clone()).map_err(err)?;
+    // Check the request and key before deserializing the private credentials.
+    let mut envelope: Value = crate::codec::parse(input)?;
+    let request_wire = request::take_wire(&mut envelope)?;
     let request = request::restore(&request_wire)?;
     let plan = request.plan().map_err(err)?;
     request::checked_key(&plan, request.key())?;
