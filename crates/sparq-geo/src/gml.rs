@@ -270,6 +270,8 @@ struct Node {
     has_unparsed_text: bool,
     /// An entity outside the predefined XML set. Its text is unavailable to the geometry builder.
     has_unresolved_entity: bool,
+    /// This element or an ancestor has an ignored attribute the decoder could not validate.
+    has_invalid_ignored_attr: bool,
     has_position_count: bool,
     children: Vec<Node>,
 }
@@ -331,13 +333,14 @@ fn read_element(
 ) -> Result<Node, GeoError> {
     let mut crs = parent.map_or(Crs::Crs84, |node| node.crs.clone());
     let mut dim = parent.map_or(2, |node| node.dim);
+    let mut has_invalid_ignored_attr = parent.is_some_and(|node| node.has_invalid_ignored_attr);
     let mut has_position_count = false;
     for attr in e.attributes() {
         let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
-        let val = unescape_attr_value(&attr.value)?;
         match local_name(attr.key.as_ref()).as_str() {
-            "srsname" => crs = crs_from_srs_name(&val),
+            "srsname" => crs = crs_from_srs_name(&unescape_attr_value(&attr.value)?),
             "srsdimension" => {
+                let val = unescape_attr_value(&attr.value)?;
                 // A malformed srsDimension is ignored (defaults stay), never a
                 // hard error — the coordinate count is the real arbiter.
                 if let Ok(d) = val.trim().parse::<usize>() {
@@ -346,8 +349,15 @@ fn read_element(
                     }
                 }
             }
-            "count" if attr.key.as_namespace_binding().is_none() => has_position_count = true,
-            _ => {}
+            name => {
+                if name == "count" && attr.key.as_namespace_binding().is_none() {
+                    has_position_count = true;
+                }
+                // Metadata may use entities that the coordinate reader does not resolve.
+                // Check the value only for admitting a blank position list.
+                has_invalid_ignored_attr =
+                    has_invalid_ignored_attr || unescape_attr_value(&attr.value).is_err();
+            }
         }
     }
     Ok(Node {
@@ -357,6 +367,7 @@ fn read_element(
         text: String::new(),
         has_unparsed_text: false,
         has_unresolved_entity: false,
+        has_invalid_ignored_attr,
         has_position_count,
         children: Vec::new(),
     })
@@ -364,6 +375,52 @@ fn read_element(
 
 fn is_xml_whitespace(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\r' | '\n')
+}
+
+/// Consumes `S name Eq` and a quoted value from an XML declaration.
+fn declaration_value<'a>(input: &mut &'a str, name: &str) -> Option<&'a str> {
+    let trimmed = input.trim_start_matches(is_xml_whitespace);
+    if trimmed.len() == input.len() {
+        return None;
+    }
+    let quoted = trimmed
+        .strip_prefix(name)?
+        .trim_start_matches(is_xml_whitespace)
+        .strip_prefix('=')?
+        .trim_start_matches(is_xml_whitespace);
+    let quote = quoted.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let (value, rest) = quoted.strip_prefix(quote)?.split_once(quote)?;
+    *input = rest;
+    Some(value)
+}
+
+/// XMLDecl requires VersionInfo, followed by optional EncodingDecl and SDDecl.
+fn validate_xml_declaration(decl: &quick_xml::events::BytesDecl<'_>) -> Option<()> {
+    let mut input = std::str::from_utf8(decl).ok()?.strip_prefix("xml")?;
+    let version = declaration_value(&mut input, "version")?.strip_prefix("1.")?;
+    if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if let Some(encoding) = declaration_value(&mut input, "encoding") {
+        let (first, rest) = encoding.as_bytes().split_first()?;
+        if !first.is_ascii_alphabetic()
+            || !rest
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return None;
+        }
+    }
+    if !matches!(
+        declaration_value(&mut input, "standalone"),
+        None | Some("yes" | "no")
+    ) {
+        return None;
+    }
+    input
+        .trim_matches(is_xml_whitespace)
+        .is_empty()
+        .then_some(())
 }
 
 /// Reads the whole lexical form into a single root [`Node`] tree, propagating
@@ -385,6 +442,15 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
             Ok(Event::Decl(_)) if !at_document_start => {
                 return Err(GeoError::Parse(
                     "GML: XML declaration must come first".to_string(),
+                ));
+            }
+            Ok(Event::Decl(decl)) => {
+                validate_xml_declaration(&decl)
+                    .ok_or_else(|| GeoError::Parse("GML: malformed XML declaration".to_string()))?;
+            }
+            Ok(Event::PI(pi)) if pi.target().eq_ignore_ascii_case(b"xml") => {
+                return Err(GeoError::Parse(
+                    "GML: malformed XML declaration".to_string(),
                 ));
             }
             Ok(Event::DocType(_)) => {
@@ -514,7 +580,8 @@ fn has_empty_pos_list(node: &Node) -> bool {
         && !node.has_unparsed_text
         && matches!(node.children.as_slice(), [list]
             if list.name == "poslist" && list.text.is_empty()
-                && !list.has_unparsed_text && !list.has_position_count && list.children.is_empty())
+                && !list.has_unparsed_text && !list.has_invalid_ignored_attr
+                && !list.has_position_count && list.children.is_empty())
 }
 
 /// Parses a whitespace/comma-separated coordinate run into `(x, y)` pairs at the

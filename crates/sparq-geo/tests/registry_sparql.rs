@@ -131,11 +131,13 @@ fn sf_equals_rejects_malformed_empty_gml_attributes() {
 
 #[test]
 fn sf_equals_rejects_undeclared_entities_in_empty_gml_attributes() {
-    assert_sf_equals(
-        EMPTY_GML,
+    for invalid in [
         r#"'<gml:Point label="&unknown;"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
-        None,
-    );
+        r#"'<gml:LineString><gml:posList label="&unknown;"/></gml:LineString>'^^geo:gmlLiteral"#,
+        r#"'<gml:MultiPoint><gml:pointMember label="&unknown;"><gml:Point><gml:posList/></gml:Point></gml:pointMember></gml:MultiPoint>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
 }
 
 #[test]
@@ -147,6 +149,38 @@ fn sf_equals_requires_xml_declaration_at_the_start() {
     ] {
         assert_sf_equals(EMPTY_GML, invalid, None);
     }
+}
+
+#[test]
+fn sf_equals_validates_xml_declaration() {
+    for invalid in [
+        r#"<?xml encoding="UTF-8"?>"#,
+        r#"<?xml encoding="UTF-8" version="1.0"?>"#,
+        r#"<?xml version "1.0"?>"#,
+        r#"<?xml version=1.0?>"#,
+        r#"<?xml version="1.0?>"#,
+        r#"<?xml version="2.0"?>"#,
+        r#"<?xml version="1."?>"#,
+        r#"<?xml version="1.a"?>"#,
+        r#"<?xml version="1.0" version="1.0"?>"#,
+        r#"<?xml version="1.0"encoding="UTF-8"?>"#,
+        r#"<?xml version="1.0" encoding=""?>"#,
+        r#"<?xml version="1.0" encoding="8-UTF"?>"#,
+        r#"<?xml version="1.0" encoding="UTF/8"?>"#,
+        r#"<?xml version="1.0" standalone="maybe"?>"#,
+        r#"<?xml version="1.0" standalone="yes" encoding="UTF-8"?>"#,
+        r#"<?XML version="1.0"?>"#,
+    ] {
+        let gml = format!(
+            r#"'{invalid}<LineString xmlns="http://www.opengis.net/gml"><posList/></LineString>'^^geo:gmlLiteral"#
+        );
+        assert_sf_equals(EMPTY_GML, &gml, None);
+    }
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'''<?xml version = '1.0' encoding = "UTF-8" standalone = 'yes' ?>\n<LineString xmlns="http://www.opengis.net/gml"><posList/></LineString>'''^^geo:gmlLiteral"#,
+        Some(true),
+    );
 }
 
 #[test]
@@ -186,6 +220,15 @@ fn sf_equals_skips_entity_references_in_gml_metadata() {
         point,
         r#"'<!DOCTYPE Point [<!ENTITY label "sample">]><Point xmlns="http://www.opengis.net/gml"><pos>1 &label; 2</pos></Point>'^^geo:gmlLiteral"#,
         None,
+    );
+}
+
+#[test]
+fn sf_equals_skips_entity_references_in_populated_gml_metadata_attributes() {
+    assert_sf_equals(
+        r#""POINT(1 2)"^^geo:wktLiteral"#,
+        r#"'<!DOCTYPE gml:Point [<!ENTITY pointId "site1">]><gml:Point xmlns:gml="http://www.opengis.net/gml" gml:id="&pointId;"><gml:pos>1 2</gml:pos></gml:Point>'^^geo:gmlLiteral"#,
+        Some(true),
     );
 }
 
