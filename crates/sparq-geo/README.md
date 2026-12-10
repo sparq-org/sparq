@@ -56,8 +56,8 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
 - **Geometry results** — single-surface buffers and polygon overlays return `POLYGON`.
   Single-ring surface boundaries return `LINESTRING`. Hulls and envelopes start at the
-  least coordinate in internal X/Y order. Polygon overlays retain collinear boundary
-  nodes and retry with the OGC extractor if validation fails.
+  least coordinate in internal X/Y order. The primary overlay retains collinear
+  nodes. The OGC extractor and `geo::BooleanOps` serve as validated fallbacks.
 - **WKT + GML, two serializations** — `geo:wktLiteral` and the GML Simple-Features
   profile of `geo:gmlLiteral` parse to the same `geo_types` + CRS and interoperate in
   one `geof:` call. `GeoGeometry::to_gml_literal` emits the six GML 3

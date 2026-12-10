@@ -506,8 +506,7 @@ fn polygon_union_recovers_from_a_collapsed_interior_ring() {
     assert!(poly.interiors().is_empty(), "{union}");
 }
 
-#[test]
-fn polygon_intersection_rejects_a_still_invalid_fallback() {
+fn polygons_near_a_collapsed_intersection() -> (sparq_geo::GeoGeometry, sparq_geo::GeoGeometry) {
     use geo::Validation;
 
     let a = "POLYGON((-1 -1.1,-0.3 0.8,-1 0.6,-1.2 0.3,-1 -1.1))";
@@ -516,9 +515,33 @@ fn polygon_intersection_rejects_a_still_invalid_fallback() {
     let b = parse_wkt_literal(b).unwrap();
     a.geometry.check_validation().unwrap();
     b.geometry.check_validation().unwrap();
+    (a, b)
+}
 
-    let result = geof::intersection(&a, &b);
-    assert!(matches!(result, Err(GeoError::Unsupported(_))), "{result:?}");
+#[test]
+fn polygon_intersection_recovers_an_empty_surface() {
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::intersection(&a, &b).unwrap();
+    assert_eq!(result.to_wkt_literal(), "MULTIPOLYGON EMPTY");
+}
+
+#[test]
+fn polygon_union_recovers_both_surfaces() {
+    use geo::{Area, Validation};
+    use geo_types::Geometry;
+
+    let (a, b) = polygons_near_a_collapsed_intersection();
+    let result = geof::union(&a, &b).unwrap();
+    result.geometry.check_validation().unwrap();
+    let Geometry::MultiPolygon(polygons) = &result.geometry else {
+        panic!("expected a multipolygon, got {result:?}");
+    };
+    assert_eq!(polygons.0.len(), 2);
+    let input_area = a.geometry.unsigned_area() + b.geometry.unsigned_area();
+    assert!((polygons.unsigned_area() - input_area).abs() < 1e-8);
+    for point in ["POINT(-0.8 0.3)", "POINT(0.25 -0.85)"] {
+        assert!(geof::sf_contains(&result, &parse_wkt_literal(point).unwrap()).unwrap());
+    }
 }
 
 #[test]

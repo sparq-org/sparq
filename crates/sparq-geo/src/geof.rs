@@ -44,15 +44,19 @@
 
 use crate::literal::{Crs, GeoGeometry};
 use crate::GeoError;
+use geo::dimensions::Dimensions;
 use geo::relate::IntersectionMatrix;
+use geo::validation::{GeometryIndex, InvalidMultiPolygon};
 use geo::{
-    Area, BoundingRect, Buffer, Centroid, Closest, ConvexHull, CoordsIter, Distance,
-    Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length,
-    LineIntersection, MapCoords, Relate, Simplify, Validation, Winding,
+    Area, BooleanOps, BoundingRect, Buffer, Centroid, Closest, ConvexHull, CoordsIter, Distance,
+    Euclidean, HasDimensions, Haversine, HaversineClosestPoint, Intersects, Length, LineIntersection,
+    MapCoords, OpType, Relate, Simplify, Validation, Winding,
 };
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
 };
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::RTree;
 
 /// Mean-Earth-radius metres per degree of arc (GRS80 mean radius 6 371 008.8 m,
 /// the same sphere `geo`'s `Haversine` measures on): π·R/180.
@@ -874,11 +878,70 @@ fn collect_polygons(mut polygons: MultiPolygon<f64>) -> Geometry<f64> {
     }
 }
 
+type PolygonEnvelope = GeomWithData<Rectangle<[f64; 2]>, usize>;
+
+fn polygon_envelope_pairs(
+    tree: &RTree<PolygonEnvelope>,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    tree.intersection_candidates_with_other_tree(tree)
+        .filter_map(|(a, b)| (a.data < b.data).then_some((a.data, b.data)))
+}
+
+fn check_overlay_polygons(polygons: &MultiPolygon<f64>) -> Result<(), InvalidMultiPolygon> {
+    for (index, polygon) in polygons.0.iter().enumerate() {
+        polygon
+            .check_validation()
+            .map_err(|error| InvalidMultiPolygon::InvalidPolygon(GeometryIndex(index), error))?;
+    }
+    if polygons.0.len() < 2 {
+        return Ok(());
+    }
+
+    // Match geo's MultiPolygon checks, pruning pairs with disjoint envelopes.
+    let envelopes = RTree::bulk_load(
+        polygons
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(index, polygon)| {
+                let rect = polygon.bounding_rect()?;
+                let envelope = Rectangle::from_corners(
+                    [rect.min().x, rect.min().y],
+                    [rect.max().x, rect.max().y],
+                );
+                Some(GeomWithData::new(envelope, index))
+            })
+            .collect(),
+    );
+    for (i, j) in polygon_envelope_pairs(&envelopes) {
+        let relation = polygons.0[i].relate(&polygons.0[j]);
+        if relation.get(CoordPos::Inside, CoordPos::Inside) == Dimensions::TwoDimensional {
+            return Err(InvalidMultiPolygon::ElementsOverlaps(
+                GeometryIndex(i),
+                GeometryIndex(j),
+            ));
+        }
+        if relation.get(CoordPos::OnBoundary, CoordPos::OnBoundary) == Dimensions::OneDimensional {
+            return Err(InvalidMultiPolygon::ElementsTouchOnALine(
+                GeometryIndex(i),
+                GeometryIndex(j),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn polygon_overlay(
     a: &MultiPolygon<f64>,
     b: &MultiPolygon<f64>,
-    rule: OverlayRule,
+    operation: OpType,
 ) -> Result<Geometry<f64>, GeoError> {
+    let rule = match operation {
+        OpType::Intersection => OverlayRule::Intersect,
+        OpType::Union => OverlayRule::Union,
+        OpType::Difference => OverlayRule::Difference,
+        OpType::Xor => OverlayRule::Xor,
+    };
     let subject = polygon_to_shapes(a);
     let clip = polygon_to_shapes(b);
     let points = subject.iter().chain(&clip).flatten().flatten();
@@ -926,7 +989,7 @@ fn polygon_overlay(
             }))
         })
         .collect();
-    if polygons.is_valid() {
+    if check_overlay_polygons(&polygons).is_ok() {
         return Ok(collect_polygons(polygons));
     }
 
@@ -947,7 +1010,14 @@ fn polygon_overlay(
     .into_iter()
     .map(|shape| polygon_from_rings(shape.into_iter().map(LineString::from)))
     .collect();
-    polygons.check_validation().map_err(|error| {
+    if check_overlay_polygons(&polygons).is_ok() {
+        return Ok(collect_polygons(polygons));
+    }
+
+    // For near-coincident edges, try the previous overlay grid if the
+    // 64-bit OGC extractor still leaves an invalid surface.
+    let polygons = a.boolean_op(b, operation);
+    check_overlay_polygons(&polygons).map_err(|error| {
         GeoError::Unsupported(format!("polygon overlay produced invalid geometry: {error}"))
     })?;
     Ok(collect_polygons(polygons))
@@ -1054,7 +1124,7 @@ pub fn intersection(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, Geo
 fn intersection_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     // Polygon × polygon: the polygon overlay.
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return polygon_overlay(&pa, &pb, OverlayRule::Intersect);
+        return polygon_overlay(&pa, &pb, OpType::Intersection);
     }
     match (dimension(a), dimension(b)) {
         // Either operand empty (or a heterogeneous collection): no intersection.
@@ -1334,7 +1404,7 @@ pub fn union(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoError> 
 
 fn union_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return polygon_overlay(&pa, &pb, OverlayRule::Union);
+        return polygon_overlay(&pa, &pb, OpType::Union);
     }
     match (dimension(a), dimension(b)) {
         // Empty operand: the union is the other operand (cloned).
@@ -1379,7 +1449,7 @@ pub fn difference(a: &GeoGeometry, b: &GeoGeometry) -> Result<GeoGeometry, GeoEr
 
 fn difference_geometry(a: &Geometry<f64>, b: &Geometry<f64>) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return polygon_overlay(&pa, &pb, OverlayRule::Difference);
+        return polygon_overlay(&pa, &pb, OpType::Difference);
     }
     match (dimension(a), dimension(b)) {
         // Empty `a`: nothing to keep. Empty `b`: `a` unchanged.
@@ -1443,7 +1513,7 @@ fn sym_difference_geometry(
     b: &Geometry<f64>,
 ) -> Result<Geometry<f64>, GeoError> {
     if let (Some(pa), Some(pb)) = (polygonal(a), polygonal(b)) {
-        return polygon_overlay(&pa, &pb, OverlayRule::Xor);
+        return polygon_overlay(&pa, &pb, OpType::Xor);
     }
     match (dimension(a), dimension(b)) {
         (None, None) => Ok(empty_of_dimension(0)),
@@ -1719,8 +1789,55 @@ pub mod lex {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_empty, max_x, max_y, min_x, min_y};
+    use super::{
+        check_overlay_polygons, is_empty, max_x, max_y, min_x, min_y, polygon_envelope_pairs,
+    };
     use crate::{parse_wkt_literal, GeoError, GeoGeometry};
+    use geo::{wkt, MultiPolygon, Validation};
+    use rstar::primitives::{GeomWithData, Rectangle};
+    use rstar::RTree;
+
+    #[test]
+    fn sparse_polygon_validation_checks_only_intersecting_envelopes() {
+        let mut parcels: Vec<_> = (0..256)
+            .map(|index| {
+                let x = 3.0 * index as f64;
+                GeomWithData::new(Rectangle::from_corners([x, 0.0], [x + 1.0, 1.0]), index)
+            })
+            .collect();
+        let sparse = RTree::bulk_load(parcels.clone());
+        assert_eq!(polygon_envelope_pairs(&sparse).count(), 0);
+
+        // A parcel sharing an edge with the first must reach the topology check once.
+        parcels.push(GeomWithData::new(
+            Rectangle::from_corners([1.0, 0.0], [2.0, 1.0]),
+            parcels.len(),
+        ));
+        let touching = RTree::bulk_load(parcels);
+        assert!(polygon_envelope_pairs(&touching).eq([(0, 256)]));
+    }
+
+    #[test]
+    fn indexed_overlay_validation_matches_geo() {
+        let square = wkt!(POLYGON((0. 0., 2. 0., 2. 2., 0. 2., 0. 0.)));
+        for other in [
+            wkt!(POLYGON((3. 0., 4. 0., 4. 1., 3. 1., 3. 0.))), // Disjoint envelopes.
+            wkt!(POLYGON((1. 3., 3. 1., 3. 3., 1. 3.))),        // Overlapping envelopes.
+            wkt!(POLYGON((2. 2., 3. 2., 3. 3., 2. 3., 2. 2.))), // Point touch.
+            wkt!(POLYGON((2. 0., 3. 0., 3. 2., 2. 2., 2. 0.))), // Edge touch.
+            wkt!(POLYGON((1. 0., 3. 0., 3. 2., 1. 2., 1. 0.))), // Overlap.
+            wkt!(POLYGON((0.5 0.5, 1. 0.5, 1. 1., 0.5 1., 0.5 0.5))), // Containment.
+            wkt!(POLYGON((3. 0., 4. 0., 3. 0.))),               // Collapsed ring.
+            wkt!(POLYGON EMPTY),
+        ] {
+            let polygons = MultiPolygon(vec![square.clone(), other]);
+            assert_eq!(
+                check_overlay_polygons(&polygons),
+                polygons.check_validation(),
+                "{polygons:?}"
+            );
+        }
+    }
 
     type CoordinateAccessor = fn(&GeoGeometry) -> Result<f64, GeoError>;
 
