@@ -5,7 +5,8 @@ mod common;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{any, get};
 use axum::Router;
@@ -453,7 +454,7 @@ async fn native_router_and_proxy_follow_advertised_urls_without_a_listener() {
 }
 
 #[tokio::test]
-async fn path_mount_follows_explicit_service_from_storage_description() {
+async fn path_mount_follows_layered_service_from_storage_description() {
     let mut cfg = LwsConfig::new(&format!("{ORIGIN}/alice/"));
     cfg.owner = Some(OWNER.to_owned());
     let path = "/.lws/extra";
@@ -469,20 +470,37 @@ async fn path_mount_follows_explicit_service_from_storage_description() {
     let app = lws::router_with_catalog(store, cfg.clone(), catalog)
         .await
         .unwrap()
-        .route(path, get(|| async { "extra service" }));
+        .route(path, get(|| async { "extra service" }))
+        .route_layer(from_fn(|request: Request, next: Next| async move {
+            let mut response = next.run(request).await;
+            response
+                .headers_mut()
+                .insert("x-test-telemetry", HeaderValue::from_static("extra"));
+            response
+        }));
 
     for native_mount in [false, true] {
         let app =
             native_routing::mount_lws_router(app.clone(), &cfg.base_url, native_mount).unwrap();
         let routing = Routing::new(app, &cfg, !native_mount).unwrap();
         let root = format!("{}/", routing.base);
-        let description = json(routing.call("GET", &root, &[("accept", LWS_CID)], "").await).await;
+        let response = routing.call("GET", &root, &[("accept", LWS_CID)], "").await;
+        assert!(
+            !response.headers().contains_key("x-test-telemetry"),
+            "storage description reached service middleware (native mount: {native_mount})"
+        );
+        let description = json(response).await;
         let advertised = service_endpoint(&description, "urn:test:ExtraService");
         assert_eq!(advertised, endpoint);
         let response = routing.call("GET", advertised, &[], "").await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
+            "native mount: {native_mount}"
+        );
+        assert_eq!(
+            response.headers().get("x-test-telemetry"),
+            Some(&HeaderValue::from_static("extra")),
             "native mount: {native_mount}"
         );
         assert_eq!(

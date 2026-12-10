@@ -26,7 +26,11 @@ pub fn parse_mount_base_path(value: Option<&str>) -> Result<bool, String> {
 
 /// Opt in to native base-path mounting around a storage-relative LWS router.
 ///
-/// Register storage-relative routes on `app` before mounting it.
+/// Register storage-relative routes on `app`, then apply storage-scoped
+/// [`Router::route_layer`] middleware before mounting. An enabled mount with a non-root
+/// base path returns a router with only a fallback. Calling `route_layer` directly on
+/// that router panics. Apply [`Router::layer`] to the mounted router for middleware
+/// that should cover its fallback.
 ///
 /// When enabled, the base must be an absolute HTTP(S) URL with its path in the
 /// form clients send. Origin-level discovery includes issuer-scoped authorization-server
@@ -38,7 +42,9 @@ pub fn mount_lws_router(app: Router, base_url: &str, enabled: bool) -> Result<Ro
 
 /// Prepare a native mount before initializing the router's storage and services.
 ///
-/// Apply the returned function after registering all storage-relative routes.
+/// Register storage-relative routes, then apply storage-scoped [`Router::route_layer`]
+/// middleware before calling the returned function. Apply [`Router::layer`] afterward
+/// for middleware that should cover the mounted fallback. See [`mount_lws_router`].
 pub fn prepare_lws_mount(
     base_url: &str,
     enabled: bool,

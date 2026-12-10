@@ -1714,6 +1714,12 @@ Use `lws::native_routing::prepare_lws_mount(base_url, enabled)` to validate befo
 building the router. Register any custom services in the `ServiceCatalog` and
 attach their storage-relative routes to the LWS router before applying the mount.
 The mount rewrites the request path before the LWS router matches these routes.
+Apply storage-scoped `Router::route_layer` middleware to the inner router after
+registering its routes and before mounting. An enabled mount with a non-root
+base path returns a router with only a fallback. Calling `Router::route_layer`
+directly on that router panics.
+Use `Router::layer` on the mounted router for middleware that should also run
+on its fallback.
 `lws::native_routing::parse_mount_base_path(value)` parses the optional switch
 using the accepted values above and returns an error for an unrecognized value.
 
