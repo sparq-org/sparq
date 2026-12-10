@@ -43,10 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independently of resource existence and caller identity. Linkset
   edits that change `up`, and content replacements with `Prefer: set-linkset` that change it,
   return `409 Conflict` before writing when they declare a different parent; plain content
-  replacements leave `up` unchanged. Quiet container listings run concurrently; a busy
-  member or generation change redoes the listing once under the exclusive container lock,
-  waiting for commit or put-back. Acquiring that lock uses the usual lock wait and answers
-  `503` with `Retry-After` on timeout. Storage descriptions also link the root container type.
+  replacements leave `up` unchanged. Quiet container listings run concurrently. A listing
+  that encounters a busy member or detects an overlapping change is redone once under the
+  exclusive container lock. If the server cannot acquire that lock within the usual lock
+  wait, it returns `503` with `Retry-After`. Storage descriptions also link the root
+  container type.
   The builtin LWS.net ratchet checks exact expected failure names and requires their removal when they pass.
 
 ### Changed
