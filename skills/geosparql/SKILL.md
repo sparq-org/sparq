@@ -136,6 +136,8 @@ rewrite combines asserted matches with matches from the corresponding `geof:`
 function. Each operand can carry `geo:asWKT` or `geo:asGML` directly, or link to a
 geometry through `geo:hasDefaultGeometry` or `geo:defaultGeometry`.
 `geo:hasGeometry` serves as a fallback when neither default link is present.
+RCC8 functions return false for same-CRS pairs with a non-area operand.
+Asserted RCC8 triples match regardless of the operand geometries.
 When the engine's `params` feature is enabled, `PreparedQuery::bind` substitutes
 parameters before expanding topology patterns. Each matching RDF triple contributes
 one match before the rest of the query is evaluated.

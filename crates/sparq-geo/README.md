@@ -77,8 +77,9 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived
   triples once each. [The rewrite](src/rewrite.rs) reads WKT or GML directly or via
   `geo:hasDefaultGeometry` or `geo:defaultGeometry`, with `geo:hasGeometry` as a fallback
-  when neither default is linked. Prepared bindings run before expansion. Standard
-  `sparq_engine` entry points match topology predicates as ordinary RDF triples.
+  when neither default is linked. RCC8 functions require two area operands to
+  return true, while asserted RCC8 triples match independently of geometry.
+  Bindings precede expansion. Standard engine queries match ordinary RDF triples.
   The `ogc_query_rewrite_ratchet` test pins property-form behavior.
 - **R-tree `GeoIndex`** — packed-STR `rstar` build over all graphs, with antimeridian-safe windows,
   incremental `apply_delta`, and opt-in prepared exact region scans via `topology_index` — which also certifies exact constant-region `sfWithin`/`sfContains` sets to the engine (`candidates_exact`), letting it skip the residual DE-9IM FILTER for indexed rows (sq-lk3aw.4).

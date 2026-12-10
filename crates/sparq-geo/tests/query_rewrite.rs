@@ -108,6 +108,72 @@ fn asserted_and_inferred_pairs_are_unioned_for_each_family() {
 }
 
 #[test]
+fn rewritten_queries_preserve_numeric_capacity_checks_on_derived_matches() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+        ex:s ex:p "9223372036854775808"^^xsd:integer ;
+            geo:asWKT "POINT(1 1)"^^geo:wktLiteral .
+        ex:a geo:asWKT "POINT(1 1)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let sparql = format!(
+        "{PREFIXES} SELECT ?s {{ ?s ex:p ?v ; geo:sfEquals ex:a . FILTER(?v = ex:missing) }}"
+    );
+    let prepared = geosparql_rewrite(&sparql).unwrap();
+    assert!(run_prepared(&graph, &prepared).is_empty());
+    let budget = sparq_engine::QueryBudget {
+        strict_numeric_capacity: true,
+        ..sparq_engine::QueryBudget::unlimited()
+    };
+    let error = with_functions(&geof_registry(), || {
+        sparq_engine::query_prepared_with_budget_detailed(&graph, &prepared, &budget)
+    })
+    .unwrap_err();
+    assert_eq!(
+        error,
+        sparq_engine::QueryFailure::Capacity(
+            sparq_engine::EvaluationCapacity::NumericRepresentation
+        )
+    );
+}
+
+#[test]
+fn rcc8_derivation_requires_two_areas_and_keeps_asserted_matches() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:area geo:asWKT "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"^^geo:wktLiteral ;
+            geo:rcc8dc ex:assertedOnly, ex:assertedLine .
+        ex:assertedLine geo:asWKT "LINESTRING(5 5, 6 6)"^^geo:wktLiteral .
+        ex:otherArea geo:asWKT "MULTIPOLYGON(((5 5, 6 5, 6 6, 5 6, 5 5)))"^^geo:wktLiteral .
+        ex:line geo:asWKT "LINESTRING(5 5, 6 6)"^^geo:wktLiteral .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let sparql = format!("{PREFIXES} SELECT ?o {{ ex:area geo:rcc8dc ?o }}");
+    assert_eq!(
+        run(&graph, &sparql),
+        [
+            "<http://example.org/assertedLine>",
+            "<http://example.org/assertedOnly>",
+            "<http://example.org/otherArea>",
+        ]
+    );
+    assert!(run(
+        &graph,
+        &format!("{PREFIXES} SELECT ?o {{ ex:line geo:rcc8dc ?o }}")
+    )
+    .is_empty());
+}
+
+#[test]
 fn default_geometry_takes_precedence_after_rdfs_materialization() {
     let (mut dict, mut triples) = Graph::parse_to_triples(
         r#"

@@ -337,6 +337,15 @@ fn egenhofer_and_rcc8_partition_region_pairs() {
 }
 
 #[test]
+fn rcc8_disconnected_requires_areas_even_when_its_mask_matches() {
+    let area = "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))";
+    let line = "LINESTRING(5 5, 6 6)";
+    assert!(lex::relate(area, line, "FFTFFTTTT").unwrap());
+    assert!(!lex::rcc8_dc(area, line).unwrap());
+    assert!(!lex::rcc8_dc(line, area).unwrap());
+}
+
+#[test]
 fn egenhofer_and_rcc8_inverse_pairs_are_consistent() {
     const PAIRS: &[(&str, &str)] = &[
         ("POLYGON((1 1, 2 1, 2 2, 1 2, 1 1))", "POLYGON((0 0, 4 0, 4 4, 0 4, 0 0))"),

@@ -58,10 +58,10 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   keys by value to determine peers. For **non-standard** inline `OVER`/`WINDOW` syntax,
   use `query_over` or `query_over_with_budget` ([query guide](../../skills/sparql-query/SKILL.md)).
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
-  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
-  algebra rewriting, preventing bound data from altering query syntax. Unknown placeholders,
-  binder outputs and invalid term positions fail closed. `PreparedQuery::parse_with_transform`
-  reapplies an algebra transform after binding. [Query and template guide](../../skills/sparql-query/SKILL.md).
+  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` substitute typed
+  values into algebra and reject unknown placeholders, binder outputs and invalid
+  term positions. `PreparedQuery::parse_with_transform` runs after binding and before
+  optimization. Capacity checks use the transformed, unoptimized algebra. [Query guide](../../skills/sparql-query/SKILL.md).
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
   `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
   SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).
