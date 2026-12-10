@@ -97,23 +97,27 @@ pub enum Message {
     /// Coordinator → party: run this query-class step over the shares you hold.
     /// Carries the opcode so a party process is a thin protocol executor.
     Step(StepCode),
-    /// Coordinator → party (network-tier oblivious shuffle / sort, sq-bdbv): apply
-    /// ONE compare-exchange / permutation switch to the share-COLUMN you hold. The
-    /// gate acts on wire indices `(a, b)` (row positions, `a < b`); `swap` is the
-    /// public realised control bit / comparator outcome for THIS gate. A `swap`
-    /// exchanges the party's two share-points at those rows (pure-local relabeling,
-    /// degree `t` preserved — the same local swap the in-process
-    /// [`crate::oblivious`] network does); a non-swap leaves them. This is the
-    /// per-switch / per-comparison message the bead asks for — unlike the
-    /// single-round aggregate/join, the shuffle/sort drive one `Swap` per network
-    /// gate, so the round count is the network's gate count. The switch TOPOLOGY
-    /// (`a`, `b`) is data-INDEPENDENT (a function of the row count only — the
-    /// obliviousness substrate); only the boolean varies, and for the shuffle it is
-    /// a fresh random permutation's routing bit, for the disclosed-key sort the
-    /// public comparator outcome.
+    /// Coordinator → party: apply a single permutation switch to the party's
+    /// share column. The shuffle sends one frame per switch with its row indices
+    /// and public control bit.
     Swap { a: u32, b: u32, swap: bool },
+    /// Coordinator → party: apply one layer of disjoint compare-exchange gates
+    /// to the party's share column. The disclosed-key sort sends one frame per
+    /// layer, with a public comparator outcome for every gate.
+    SwapLayer(Vec<SwapGate>),
     /// Either direction: protocol is done for this cell; close cleanly.
     Done,
+}
+
+/// A compare-exchange instruction in a [`Message::SwapLayer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapGate {
+    /// First row index.
+    pub a: u32,
+    /// Second row index.
+    pub b: u32,
+    /// Whether to exchange the two rows.
+    pub swap: bool,
 }
 
 /// The per-cell protocol step a party executes (matches the in-process cells).
@@ -127,12 +131,9 @@ pub enum StepCode {
     /// back to open. The match bit is `product == 0`.
     MulAndOpen,
     /// Oblivious shuffle / sort (sq-bdbv): you hold ONE share-point per row (a
-    /// column of the secret-shared rows). Receive the dealt column, then a stream
-    /// of [`Message::Swap`] gates (the permutation network's switches / the sort
-    /// network's compare-exchanges, in application order), apply each locally to
-    /// your column, and on [`Message::Done`] send the whole permuted column back to
-    /// open. Multi-round: one `Swap` per network gate. The party never learns the
-    /// permutation as a whole — only the per-gate boolean — and never reconstructs.
+    /// column of the secret-shared rows). Receive the dealt column, then apply
+    /// [`Message::Swap`] switches or [`Message::SwapLayer`] layers in received
+    /// order. On [`Message::Done`], send the whole permuted column back to open.
     SwapNetworkAndOpen,
 }
 
@@ -160,6 +161,49 @@ const TAG_OPEN: u8 = 2;
 const TAG_STEP: u8 = 3;
 const TAG_DONE: u8 = 4;
 const TAG_SWAP: u8 = 5;
+const TAG_SWAP_LAYER: u8 = 6;
+const SWAP_GATE_BYTES: usize = 4 + 4 + 1;
+
+impl SwapGate {
+    fn write(self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.a.to_be_bytes());
+        buf.extend_from_slice(&self.b.to_be_bytes());
+        buf.push(u8::from(self.swap));
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self, MpcError> {
+        if bytes.len() < SWAP_GATE_BYTES {
+            return Err(MpcError::Protocol("short Swap frame".into()));
+        }
+        let a = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let b = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        let swap = match bytes[8] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(MpcError::Protocol(format!(
+                    "Swap flag must be 0 or 1, got {other}"
+                )));
+            }
+        };
+        Ok(Self { a, b, swap })
+    }
+
+    fn checked_indices(self, width: usize) -> Result<(usize, usize), MpcError> {
+        let (a, b) = (self.a as usize, self.b as usize);
+        if a >= width || b >= width {
+            return Err(MpcError::Protocol(format!(
+                "Swap gate ({a},{b}) out of range for column length {width}"
+            )));
+        }
+        if a == b {
+            return Err(MpcError::Protocol(format!(
+                "Swap gate touches one wire twice (a == b == {a})"
+            )));
+        }
+        Ok((a, b))
+    }
+}
 
 fn write_share(buf: &mut Vec<u8>, s: &Share) {
     buf.extend_from_slice(&s.x.to_be_bytes());
@@ -201,6 +245,21 @@ fn checked_item_count(
         )));
     }
     Ok(declared)
+}
+
+fn read_item_count(
+    body: &[u8],
+    off: &mut usize,
+    what: &str,
+    per_item: usize,
+) -> Result<usize, MpcError> {
+    let end = *off + 4;
+    let count = body
+        .get(*off..end)
+        .ok_or_else(|| MpcError::Protocol(format!("short {what} header")))?;
+    *off = end;
+    let count = u32::from_be_bytes(count.try_into().unwrap()) as usize;
+    checked_item_count(what, count, body.len() - end, per_item)
 }
 
 /// Refuse a wire `u64` that is not a CANONICAL `Fp` representative (`>= `[`P`]).
@@ -307,6 +366,7 @@ impl Message {
             Message::Open(_) => "Open",
             Message::Step(_) => "Step",
             Message::Swap { .. } => "Swap",
+            Message::SwapLayer(_) => "SwapLayer",
             Message::Done => "Done",
         }
     }
@@ -314,28 +374,25 @@ impl Message {
     /// The exact BODY length [`Self::encode`] will produce, in closed form from the
     /// message's element count — no serialisation.
     ///
-    /// `Shares` and `Open` carry `len` points of `8 + FIELD_BYTES` bytes each after
-    /// a tag byte and a `u32` count, so the size is known from the count alone.
-    /// Checked: a count whose byte size leaves `usize` is a refusal here rather
-    /// than a wrapped length later.
+    /// Vector messages carry fixed-width items after a tag byte and a `u32`
+    /// count. Compute their size with checked arithmetic before allocating.
     pub(crate) fn encoded_len(&self) -> Result<usize, MpcError> {
-        let points = |n: usize| -> Result<usize, MpcError> {
-            n.checked_mul(8 + FIELD_BYTES)
-                .and_then(|v| v.checked_add(5))
-                .ok_or_else(|| {
-                    MpcError::Protocol(format!(
-                        "outbound frame of {} share point(s) overflows a usize body length — \
-                         refusing before anything is serialised",
-                        n
-                    ))
-                })
+        let (count, item_bytes) = match self {
+            Message::Shares(v) | Message::Open(v) => (v.len(), 8 + FIELD_BYTES),
+            Message::SwapLayer(gates) => (gates.len(), SWAP_GATE_BYTES),
+            Message::Step(_) => return Ok(2),
+            Message::Swap { .. } => return Ok(1 + SWAP_GATE_BYTES),
+            Message::Done => return Ok(1),
         };
-        match self {
-            Message::Shares(v) | Message::Open(v) => points(v.len()),
-            Message::Step(_) => Ok(2),
-            Message::Swap { .. } => Ok(1 + 4 + 4 + 1),
-            Message::Done => Ok(1),
-        }
+        count
+            .checked_mul(item_bytes)
+            .and_then(|bytes| bytes.checked_add(5))
+            .ok_or_else(|| {
+                MpcError::Protocol(format!(
+                    "outbound {} frame of {count} item(s) overflows a usize body length",
+                    self.kind()
+                ))
+            })
     }
 
     /// Serialise to a length-prefixed frame: `[u32 len][u8 tag][payload]`. `len`
@@ -351,9 +408,8 @@ impl Message {
     /// braces for, and only the cap's own refusal is reachable from a caller.
     ///
     /// The cap is charged from `encoded_len`, a closed form of the message's
-    /// element count, BEFORE anything is serialised, so an over-cap `Shares` or
-    /// `Open` refuses without building its body. It was charged on `body.len()`
-    /// after the loop, which is a refusal that has already done the work.
+    /// element count, BEFORE anything is serialised, so an over-cap message
+    /// refuses without building its body.
     pub fn encode(&self) -> Result<Vec<u8>, MpcError> {
         let declared = self.encoded_len()?;
         if declared > MAX_FRAME_BYTES {
@@ -386,9 +442,19 @@ impl Message {
             }
             Message::Swap { a, b, swap } => {
                 body.push(TAG_SWAP);
-                body.extend_from_slice(&a.to_be_bytes());
-                body.extend_from_slice(&b.to_be_bytes());
-                body.push(if *swap { 1 } else { 0 });
+                SwapGate {
+                    a: *a,
+                    b: *b,
+                    swap: *swap,
+                }
+                .write(&mut body);
+            }
+            Message::SwapLayer(gates) => {
+                body.push(TAG_SWAP_LAYER);
+                body.extend_from_slice(&(gates.len() as u32).to_be_bytes());
+                for gate in gates {
+                    gate.write(&mut body);
+                }
             }
             Message::Done => body.push(TAG_DONE),
         }
@@ -442,19 +508,7 @@ impl Message {
         let mut off = 1;
         match tag {
             TAG_SHARES | TAG_OPEN => {
-                if off + 4 > body.len() {
-                    return Err(MpcError::Protocol("short share-vec header".into()));
-                }
-                let count = u32::from_be_bytes(body[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
-                // The count came from the frame; the frame's remaining length did
-                // not. Refuse a count those bytes cannot hold BEFORE reserving.
-                let count = checked_item_count(
-                    "share-vec frame",
-                    count,
-                    body.len() - off,
-                    8 + FIELD_BYTES,
-                )?;
+                let count = read_item_count(body, &mut off, "share-vec", 8 + FIELD_BYTES)?;
                 let mut v = Vec::with_capacity(count);
                 for _ in 0..count {
                     v.push(read_share(body, &mut off)?);
@@ -474,24 +528,17 @@ impl Message {
                 Ok((Message::Step(code), off + 1))
             }
             TAG_SWAP => {
-                // 4 (a) + 4 (b) + 1 (swap flag).
-                if off + 9 > body.len() {
-                    return Err(MpcError::Protocol("short Swap frame".into()));
-                }
-                let a = u32::from_be_bytes(body[off..off + 4].try_into().unwrap());
-                off += 4;
-                let b = u32::from_be_bytes(body[off..off + 4].try_into().unwrap());
-                off += 4;
-                let swap = match body[off] {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(MpcError::Protocol(format!(
-                            "Swap flag must be 0 or 1, got {other}"
-                        )))
-                    }
-                };
-                Ok((Message::Swap { a, b, swap }, off + 1))
+                let SwapGate { a, b, swap } = SwapGate::read(&body[off..])?;
+                Ok((Message::Swap { a, b, swap }, off + SWAP_GATE_BYTES))
+            }
+            TAG_SWAP_LAYER => {
+                let count = read_item_count(body, &mut off, "SwapLayer", SWAP_GATE_BYTES)?;
+                let end = off + count * SWAP_GATE_BYTES;
+                let gates = body[off..end]
+                    .chunks_exact(SWAP_GATE_BYTES)
+                    .map(SwapGate::read)
+                    .collect::<Result<_, _>>()?;
+                Ok((Message::SwapLayer(gates), end))
             }
             TAG_DONE => Ok((Message::Done, off)),
             other => Err(MpcError::Protocol(format!("unknown frame tag {other}"))),
@@ -746,13 +793,8 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                 chan.send(&Message::Open(products))?;
             }
             Message::Step(StepCode::SwapNetworkAndOpen) => {
-                // Next frame: this party's column — ONE share-point per row, all at
-                // this party's single evaluation point `x`. The party then receives
-                // a stream of `Swap` gates (one per network switch / compare-
-                // exchange) terminated by `Done`, applies each locally to its
-                // column, and sends the whole permuted column back to open. The
-                // party never reconstructs and never learns the permutation as a
-                // whole — only the per-gate public boolean. sq-bdbv.
+                // Receive one share-point per row, then apply the public swap
+                // instructions before returning the permuted column to open.
                 let mut column = match chan.recv()? {
                     Message::Shares(v) => v,
                     other => {
@@ -773,26 +815,34 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                 loop {
                     match chan.recv()? {
                         Message::Swap { a, b, swap } => {
-                            let (a, b) = (a as usize, b as usize);
-                            if a >= column.len() || b >= column.len() {
-                                return Err(MpcError::Protocol(format!(
-                                    "Swap gate ({a},{b}) out of range for column length {}",
-                                    column.len()
-                                )));
-                            }
-                            if a == b {
-                                return Err(MpcError::Protocol(format!(
-                                    "Swap gate touches one wire twice (a == b == {a})"
-                                )));
-                            }
+                            let (a, b) = SwapGate { a, b, swap }.checked_indices(column.len())?;
                             if swap {
                                 column.swap(a, b);
+                            }
+                        }
+                        Message::SwapLayer(gates) => {
+                            if gates.is_empty() {
+                                return Err(MpcError::Protocol("SwapLayer has no gates".into()));
+                            }
+                            let mut used = vec![false; column.len()];
+                            for gate in gates {
+                                let (a, b) = gate.checked_indices(column.len())?;
+                                if used[a] || used[b] {
+                                    return Err(MpcError::Protocol(
+                                        "SwapLayer gates must use disjoint rows".into(),
+                                    ));
+                                }
+                                used[a] = true;
+                                used[b] = true;
+                                if gate.swap {
+                                    column.swap(a, b);
+                                }
                             }
                         }
                         Message::Done => break,
                         other => {
                             return Err(MpcError::Protocol(format!(
-                                "SwapNetworkAndOpen: expected Swap or Done, got {}",
+                                "SwapNetworkAndOpen: expected Swap, SwapLayer or Done, got {}",
                                 other.kind()
                             )))
                         }
@@ -839,9 +889,9 @@ pub struct NetworkCell {
     pub bytes_sent: u64,
     /// Total bytes the coordinator received across all party channels.
     pub bytes_recv: u64,
-    /// Number of logical communication rounds the coordinator drove (one deal +
-    /// one open per protocol step — the MEASURED round count, to cross-check the
-    /// modelled `round_count`).
+    /// Number of logical communication rounds the coordinator drove. For a
+    /// swap network this counts gate broadcasts (one per sort layer or shuffle
+    /// switch), excluding the setup and opening frames.
     pub rounds: u64,
 }
 
@@ -1098,13 +1148,28 @@ impl<S: Read + Write> Coordinator<S> {
         // Same unbiased sampler the in-process `shuffle` uses (no second RNG path).
         let perm = crate::oblivious::sample_random_permutation(dealer, n_rows)?;
         let bits = net.route(&perm)?;
-        let gates: Vec<(usize, usize)> = net.switches().iter().map(|s| (s.a, s.b)).collect();
-        let opened = self.run_swap_network(dealer, values, &gates, &bits)?;
+        if net.switches().len() != bits.len() {
+            return Err(MpcError::Protocol(format!(
+                "shuffle: {} switches != {} control bits",
+                net.switches().len(),
+                bits.len()
+            )));
+        }
+        let switches = net
+            .switches()
+            .iter()
+            .zip(bits)
+            .map(|(switch, swap)| Message::Swap {
+                a: switch.a as u32,
+                b: switch.b as u32,
+                swap,
+            });
+        let (opened, rounds) = self.run_swap_network(dealer, values, switches)?;
         // Reconstruct each row at degree t (a swap is local relabeling — degree t
         // preserved, so the open degree is the deal degree).
         let t = self.backend.threshold();
         let result = reconstruct_rows(&opened, t)?;
-        Ok((result, gates.len() as u64))
+        Ok((result, rounds))
     }
 
     /// Run the **oblivious sort** (disclosed-key ORDER BY path) over a `scale`-row
@@ -1114,9 +1179,9 @@ impl<S: Read + Write> Coordinator<S> {
     /// compare-exchange sequence), decides each compare-exchange against the
     /// **disclosed** sort keys (the sound shippable regime — see
     /// [`crate::oblivious::sort_with_keys`]; the secret VALUES stay shared, only the
-    /// public keys drive the comparisons), and drives one compare-exchange per round
-    /// over the wire. Returns the opened sorted column (ascending) + the round
-    /// count. Mirrors the in-process `bench::check_sort`, but over the transport.
+    /// public keys drive the comparisons), and sends one [`Message::SwapLayer`]
+    /// per comparator layer. Returns the opened column and the number of sort
+    /// rounds, equal to the network depth.
     ///
     /// The comparator is over PUBLIC keys (here the keys equal the values, as the
     /// in-process gate does), so no secure comparator is needed; the access PATTERN
@@ -1131,47 +1196,41 @@ impl<S: Read + Write> Coordinator<S> {
         }
         let n_rows = values.len();
         let net = crate::oblivious::SortingNetwork::try_new(n_rows)?;
-        // Disclosed keys = the row values (matches the in-process `sort_with_keys`
-        // gate, which swaps on strict greater-than → stable ascending). The keys are
-        // tracked in lockstep with the swap decisions so each gate's bit is the
-        // public comparator outcome AT THAT POINT in the network.
-        let mut keys: Vec<u64> = values.to_vec();
-        let gates: Vec<(usize, usize)> = net.compare_exchanges().to_vec();
-        let mut bits = Vec::with_capacity(gates.len());
-        for &(i, j) in &gates {
-            let swap = keys[i] > keys[j];
-            if swap {
-                keys.swap(i, j);
-            }
-            bits.push(swap);
-        }
-        let opened = self.run_swap_network(dealer, values, &gates, &bits)?;
+        // Compare the original u64 keys, and update them after each swap so
+        // later layers see the same key order as the parties' share columns.
+        let mut keys = values.to_vec();
+        let layers = net.into_layers().into_iter().map(|layer| {
+            let gates = layer
+                .into_iter()
+                .map(|(i, j)| {
+                    let swap = keys[i] > keys[j];
+                    if swap {
+                        keys.swap(i, j);
+                    }
+                    SwapGate {
+                        a: i as u32,
+                        b: j as u32,
+                        swap,
+                    }
+                })
+                .collect();
+            Message::SwapLayer(gates)
+        });
+        let (opened, rounds) = self.run_swap_network(dealer, values, layers)?;
         let t = self.backend.threshold();
         let result = reconstruct_rows(&opened, t)?;
-        Ok((result, gates.len() as u64))
+        Ok((result, rounds))
     }
 
     /// Shared driver for the oblivious shuffle / sort network tier (sq-bdbv): deal
-    /// each party its share-COLUMN (one share-point per row), drive the gate stream
-    /// (`Step` → `Shares` → `Swap`* → `Done`), and collect each party's opened
-    /// permuted column. Returns `opened[row]` = the `Vec<Share>` for that output row
-    /// (one share per party), ready to reconstruct. The `gates`/`bits` are PUBLIC
-    /// (the data-independent topology + the per-gate control bit); the parties apply
-    /// them as local swaps — no field multiplication, degree `t` preserved.
+    /// each party its share column, broadcast one swap instruction frame per
+    /// round, then send `Done` and collect each party's permuted column.
     fn run_swap_network(
         &mut self,
         dealer: &mut ShamirDealer,
         values: &[u64],
-        gates: &[(usize, usize)],
-        bits: &[bool],
-    ) -> Result<Vec<Vec<Share>>, MpcError> {
-        if gates.len() != bits.len() {
-            return Err(MpcError::Protocol(format!(
-                "run_swap_network: {} gates != {} control bits",
-                gates.len(),
-                bits.len()
-            )));
-        }
+        instructions: impl IntoIterator<Item = Message>,
+    ) -> Result<(Vec<Vec<Share>>, u64), MpcError> {
         let n_rows = values.len();
         // Share each row value → a full sharing; party p gets the point at index p.
         let sharings: Vec<Vec<Share>> = values.iter().map(|&v| dealer.share(Fp::new(v))).collect();
@@ -1181,17 +1240,12 @@ impl<S: Read + Write> Coordinator<S> {
             let column: Vec<Share> = sharings.iter().map(|s| s[p]).collect();
             chan.send(&Message::Shares(column))?;
         }
-        // Drive the gate stream: one `Swap` per network switch / compare-exchange,
-        // to EVERY party, then a `Done` that ends the swap phase. Multi-round: the
-        // round count is the gate count (unlike the single-round aggregate/join).
-        for (&(i, j), &swap) in gates.iter().zip(bits) {
+        let mut rounds = 0;
+        for instruction in instructions {
             for chan in self.channels.iter_mut() {
-                chan.send(&Message::Swap {
-                    a: i as u32,
-                    b: j as u32,
-                    swap,
-                })?;
+                chan.send(&instruction)?;
             }
+            rounds += 1;
         }
         for chan in self.channels.iter_mut() {
             chan.send(&Message::Done)?; // end of swap phase → party opens its column.
@@ -1200,7 +1254,7 @@ impl<S: Read + Write> Coordinator<S> {
         let opened = self.collect_opens(n_rows)?;
         // End the cell (the outer Done the party's run loop returns on).
         self.broadcast_done()?;
-        Ok(opened)
+        Ok((opened, rounds))
     }
 
     /// Collect one [`Message::Open`] frame from every party and transpose it into
@@ -1392,8 +1446,8 @@ pub fn run_cell_networked(
             // ascending-order + permutation-of-input check lives in the in-crate
             // tests that call `Coordinator::sort` directly. sq-bdbv.
             let col_values: Vec<u64> = (0..scale as u64).map(|i| scale as u64 - i).collect();
-            let (opened, gates) = coord.sort(dealer, &col_values)?;
-            (opened.iter().copied().sum(), gates)
+            let (opened, rounds) = coord.sort(dealer, &col_values)?;
+            (opened.iter().copied().sum(), rounds)
         }
         QueryClass::HiddenBoundedPath => {
             // The hidden bounded property path (sq-py8h) has no live-wire
@@ -1578,6 +1632,32 @@ mod tests {
     fn decode_rejects_garbage_tag() {
         assert!(Message::decode(&[0xFF]).is_err());
         assert!(Message::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn party_refuses_invalid_swap_layers() {
+        let point = Share {
+            x: 1,
+            y: Fp::zero(),
+        };
+        let gate = |a, b| SwapGate { a, b, swap: false };
+        for (gates, reason) in [
+            (vec![], "no gates"),
+            (vec![gate(0, 4)], "out of range"),
+            (vec![gate(0, 0)], "touches one wire twice"),
+            (vec![gate(0, 1), gate(2, 1)], "disjoint rows"),
+        ] {
+            let mut bytes = Vec::new();
+            for msg in [
+                Message::Step(StepCode::SwapNetworkAndOpen),
+                Message::Shares(vec![point; 4]),
+                Message::SwapLayer(gates),
+            ] {
+                bytes.extend(msg.encode().unwrap());
+            }
+            let err = run_party(&mut Channel::new(std::io::Cursor::new(bytes))).unwrap_err();
+            assert!(matches!(err, MpcError::Protocol(msg) if msg.contains(reason)));
+        }
     }
 
     /// A declared item count is refused when the frame's remaining bytes cannot
@@ -1795,11 +1875,6 @@ mod tests {
         }
     }
 
-    // sq-bdbv: the oblivious shuffle + sort now run over the SAME
-    // Coordinator/Channel transport, multi-round (one `Swap` per network gate). The
-    // load-bearing anchor is the networked result == in-process result, exactly as
-    // for the aggregate/join.
-
     /// Helper: spin up `n` party threads over loopback and return a coordinator (the
     /// in-test stand-in for the process-per-party runner, same as
     /// `run_cell_networked`). Returns the coordinator + the join handles.
@@ -1909,7 +1984,7 @@ mod tests {
             let values: Vec<u64> = (0..9u64).map(|i| 9 - i).collect();
             let (mut coord, handles) = loopback_coordinator(&backend);
             let mut dealer = backend.dealer();
-            let (opened, gates) = coord.sort(&mut dealer, &values).unwrap();
+            let (opened, rounds) = coord.sort(&mut dealer, &values).unwrap();
             for h in handles {
                 h.join().unwrap().unwrap();
             }
@@ -1922,10 +1997,135 @@ mod tests {
             got.sort_unstable();
             want.sort_unstable();
             assert_eq!(got, want, "n={n}: sort must preserve the multiset");
-            assert!(
-                gates > 0,
-                "n={n}: sort must drive > 0 compare-exchange rounds"
-            );
+            assert!(rounds > 0, "n={n}: sort must drive > 0 layer rounds");
+        }
+    }
+
+    #[cfg(unix)]
+    mod batched_sort {
+        use super::*;
+        use crate::oblivious::SortingNetwork;
+        use crate::rng::{InsecureTestRng, MpcRng};
+        use std::io::{self, Cursor};
+        use std::os::unix::net::UnixStream;
+
+        struct RecordingStream {
+            stream: UnixStream,
+            sent: Vec<u8>,
+        }
+
+        impl Read for RecordingStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.stream.read(buf)
+            }
+        }
+
+        impl Write for RecordingStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let written = self.stream.write(buf)?;
+                self.sent.extend_from_slice(&buf[..written]);
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.stream.flush()
+            }
+        }
+
+        fn sort_over_wire(parties: usize, values: &[u64]) -> (Vec<u64>, u64, Vec<Vec<u8>>) {
+            let backend = ShamirBackend::new_seeded(parties, 0xB47C4E).unwrap();
+            let mut dealer = backend.dealer();
+            let mut channels = Vec::new();
+            let mut handles = Vec::new();
+            for _ in 0..parties {
+                let (stream, party) = UnixStream::pair().unwrap();
+                handles.push(std::thread::spawn(move || {
+                    run_party(&mut Channel::new(party))
+                }));
+                channels.push(Channel::new(RecordingStream {
+                    stream,
+                    sent: Vec::new(),
+                }));
+            }
+            let mut coordinator = Coordinator::new(channels, backend).unwrap();
+            let (opened, rounds) = coordinator.sort(&mut dealer, values).unwrap();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+            let sent = coordinator
+                .channels
+                .into_iter()
+                .map(|chan| chan.stream.sent)
+                .collect();
+            (opened, rounds, sent)
+        }
+
+        #[test]
+        fn batched_sort_matches_unbatched_on_random_inputs() {
+            let mut rng = InsecureTestRng::new(0x50_47);
+            for parties in [2, 3, 5] {
+                for width in [1, 2, 3, 8, 9, 31, 32, 65] {
+                    let net = SortingNetwork::try_new(width).unwrap();
+                    for key_range in [8, P, u64::MAX] {
+                        let values: Vec<_> =
+                            (0..width).map(|_| rng.next_u64() % key_range).collect();
+                        // Evaluate the original gate stream one comparator at a time.
+                        let mut expected = values.clone();
+                        for &(i, j) in net.compare_exchanges() {
+                            if expected[i] > expected[j] {
+                                expected.swap(i, j);
+                            }
+                        }
+                        let expected: Vec<_> =
+                            expected.into_iter().map(|v| Fp::new(v).value()).collect();
+                        let (opened, _, _) = sort_over_wire(parties, &values);
+                        assert_eq!(
+                            opened, expected,
+                            "parties={parties} width={width} range={key_range}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn batched_sort_sends_one_frame_per_layer_to_each_party() {
+            for width in [1, 9, 1024] {
+                let net = SortingNetwork::try_new(width).unwrap();
+                let values: Vec<_> = (0..width as u64).rev().collect();
+                let (_, rounds, sent) = sort_over_wire(3, &values);
+                let depth = net.depth();
+                assert_eq!(rounds, depth as u64, "width={width}");
+                if width.is_power_of_two() {
+                    // The successive Batcher merges have depths 1 through log2(width).
+                    let merge_stages = width.ilog2() as usize;
+                    assert_eq!(depth, merge_stages * (merge_stages + 1) / 2);
+                }
+                if width > 1 {
+                    assert!(depth < net.gate_count(), "width={width}");
+                }
+                for bytes in sent {
+                    let mut wire = Channel::new(Cursor::new(bytes));
+                    assert_eq!(
+                        wire.recv().unwrap(),
+                        Message::Step(StepCode::SwapNetworkAndOpen)
+                    );
+                    assert!(
+                        matches!(wire.recv().unwrap(), Message::Shares(shares) if shares.len() == width)
+                    );
+                    let mut gate_count = 0;
+                    for _ in 0..depth {
+                        let Message::SwapLayer(gates) = wire.recv().unwrap() else {
+                            panic!("expected one batched frame for this layer");
+                        };
+                        gate_count += gates.len();
+                    }
+                    assert_eq!(gate_count, net.gate_count());
+                    assert_eq!(wire.recv().unwrap(), Message::Done);
+                    assert_eq!(wire.recv().unwrap(), Message::Done);
+                    assert_eq!(wire.stream.position() as usize, wire.stream.get_ref().len());
+                }
+            }
         }
     }
 
@@ -1978,10 +2178,8 @@ mod tests {
             let want: u64 = (1..=9u64).sum();
             assert_eq!(cell.result, want, "n={n}: networked sort multiset sum");
             assert!(cell.total_bytes().unwrap() > 0);
-            assert!(
-                cell.rounds > 1,
-                "sort is multi-round (per-compare-exchange)"
-            );
+            let net = crate::oblivious::SortingNetwork::try_new(9).unwrap();
+            assert_eq!(cell.rounds, net.depth() as u64);
         }
     }
 
@@ -2232,7 +2430,7 @@ mod tests {
 
         // (b2) The same refusal on the other two step opcodes, so each site is
         // pinned on its own: `MulAndOpen` expects `Shares`, and the swap network
-        // expects first `Shares` and then `Swap`/`Done`.
+        // expects first `Shares` and then swap instructions or `Done`.
         for (step, then, expected) in [
             (
                 StepCode::MulAndOpen,
@@ -2268,7 +2466,7 @@ mod tests {
         }
 
         // (b3) Mid-swap-phase: a well-formed column, then a message that is
-        // neither `Swap` nor `Done`.
+        // neither a swap instruction nor `Done`.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let party = std::thread::spawn(move || -> Result<(), MpcError> {
@@ -2287,7 +2485,7 @@ mod tests {
         let text = shown(&err);
         assert!(!text.contains("898989"), "{}", text);
         assert!(
-            text.contains("SwapNetworkAndOpen: expected Swap or Done, got Open"),
+            text.contains("SwapNetworkAndOpen: expected Swap, SwapLayer or Done, got Open"),
             "{}",
             text
         );

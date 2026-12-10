@@ -1284,7 +1284,10 @@ impl SortingNetwork {
         if n >= 2 {
             oddeven_mergesort(0, n, &mut gates);
         }
-        let depth = layer_depth(&gates);
+        let depth = gates_with_layers(n, &gates)
+            .map(|(_, layer)| layer)
+            .max()
+            .map_or(0, |layer| layer + 1);
         SortingNetwork { n, gates, depth }
     }
 
@@ -1306,6 +1309,15 @@ impl SortingNetwork {
     /// Network depth (parallel comparator layers ≈ communication rounds).
     pub fn depth(&self) -> usize {
         self.depth
+    }
+
+    /// Group disjoint gates, preserving the order of all gates on each wire.
+    pub(crate) fn into_layers(self) -> Vec<Vec<(usize, usize)>> {
+        let mut layers = vec![Vec::new(); self.depth];
+        for (gate, layer) in gates_with_layers(self.n, &self.gates) {
+            layers[layer].push(gate);
+        }
+        layers
     }
 }
 
@@ -1360,32 +1372,18 @@ fn oddeven_pow2(n: usize, gates: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Greedy layering: assign each gate to the earliest layer in which neither of its
-/// wires is already used, returning the number of layers (a parallel-round count).
-fn layer_depth(gates: &[(usize, usize)]) -> usize {
-    use std::collections::HashMap;
-    let mut wire_layer: HashMap<usize, usize> = HashMap::new();
-    let mut max_layer = 0usize;
-    let mut any = false;
-    for &(i, j) in gates {
-        any = true;
-        let li = wire_layer.get(&i).copied();
-        let lj = wire_layer.get(&j).copied();
-        let layer = match (li, lj) {
-            (None, None) => 0,
-            (Some(a), None) => a + 1,
-            (None, Some(b)) => b + 1,
-            (Some(a), Some(b)) => a.max(b) + 1,
-        };
-        wire_layer.insert(i, layer);
-        wire_layer.insert(j, layer);
-        max_layer = max_layer.max(layer);
-    }
-    if any {
-        max_layer + 1
-    } else {
-        0
-    }
+/// Put each gate just after the latest gate on either of its wires.
+fn gates_with_layers(
+    n: usize,
+    gates: &[(usize, usize)],
+) -> impl Iterator<Item = ((usize, usize), usize)> + '_ {
+    let mut next_layer = vec![0; n];
+    gates.iter().map(move |&(i, j)| {
+        let layer = next_layer[i].max(next_layer[j]);
+        next_layer[i] = layer + 1;
+        next_layer[j] = layer + 1;
+        ((i, j), layer)
+    })
 }
 
 // =====================================================================

@@ -5,9 +5,9 @@ Honest-majority Shamir MPC over federated SPARQL (research question RQ2) provide
 secret sharing, authenticated MAC shares, hidden-value joins, robust reconstruction,
 and transports. The fully oblivious join and hidden-key DISTINCT accept every
 canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output.
-See [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md) for the API and per-operator
-security posture and [`PLAN.md`](./PLAN.md) for the build plan and deferred
-malicious-security work.
+For disclosed-key sorts, `Coordinator::sort` sends each party one
+`Message::SwapLayer` frame per comparator layer and reports the network depth in
+rounds.
 
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**
