@@ -18,6 +18,7 @@ use sparq_lws_ysync::{Access, Agent, Authorizer, Fault, Limits, LogFile, Relay, 
 use crate::auth::VerifiedToken;
 use crate::authz::wac::{Decision, WacAuthorizer};
 use crate::authz::{mode_for_operation, AccessMode};
+use crate::error::ServerError;
 use crate::ldp::handler::{delete_handler, post_handler, LdpState};
 use crate::lws::{self, access::Action, LwsRequest, LwsState};
 use crate::store::Store;
@@ -273,7 +274,10 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
             Self::Solid(s) => s.store.read(file).await,
             Self::Lws(w) => w.upgrade().ok_or(Fault::Store)?.store.read(file).await,
         }
-        .map_err(|_| Fault::Store)?;
+        .map_err(|error| match error {
+            ServerError::NotFound => Fault::NotFound,
+            _ => Fault::Store,
+        })?;
         let limit = match self {
             Self::Solid(s) => s.crdt_limits.document_bytes,
             Self::Lws(w) => {
@@ -371,16 +375,16 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
                     Ok(response) => response,
                     Err(error) => {
                         return Err(match error {
-                            crate::error::ServerError::NotFound => Fault::NotFound,
+                            ServerError::NotFound => Fault::NotFound,
                             // Ordinary Solid deletion also represents absence as a denial.
                             // Confirm absence before completing cleanup on that response.
-                            crate::error::ServerError::Forbidden
+                            ServerError::Forbidden
                                 if matches!(s.store.exists(file).await, Ok(false)) =>
                             {
                                 Fault::NotFound
                             }
                             _ => Fault::Store,
-                        })
+                        });
                     }
                 }
             }
@@ -754,5 +758,28 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
     } else {
         // Drive the queued close reply to completion before releasing the transport.
         let _ = tokio::time::timeout(Duration::from_secs(2), socket.recv()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
+
+    #[tokio::test]
+    async fn reading_removed_room_member_reports_not_found() {
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        let state = Arc::new(LdpState::new(store, "https://pod.example"));
+        let backend = Backend::Solid(state.clone());
+        let member = "https://pod.example/room/update";
+        let body = b"JYU1";
+        state
+            .store
+            .write(member, Bytes::from_static(body), "application/octet-stream")
+            .await
+            .unwrap();
+        assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
+        state.store.delete(member, None).await.unwrap();
+        assert_eq!(backend.read(member).await, Err(Fault::NotFound));
     }
 }

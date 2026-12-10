@@ -71,7 +71,7 @@ impl RoomStore for Memory {
             .unwrap()
             .get(file)
             .cloned()
-            .ok_or(Fault::Store)
+            .ok_or(Fault::NotFound)
     }
     async fn create(&self, _: &str, agent: &Agent, file: &LogFile) -> Result<String, Fault> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -165,7 +165,9 @@ async fn failed_flush_retries_and_keeps_pending_data() {
 
 #[tokio::test(start_paused = true)]
 async fn committed_failed_batch_reconciles_before_compaction() {
-    for quiet in [false, true] {
+    use std::time::Duration;
+
+    for (quiet, stale_listing) in [(false, false), (true, false), (true, true)] {
         let store = Memory::default();
         store.fail_after_create.store(true, Ordering::SeqCst);
         store.quiet_create.store(quiet, Ordering::SeqCst);
@@ -214,7 +216,7 @@ async fn committed_failed_batch_reconciles_before_compaction() {
             )
             .await
             .unwrap();
-        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        tokio::time::advance(Duration::from_millis(500)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
@@ -226,7 +228,28 @@ async fn committed_failed_batch_reconciles_before_compaction() {
             "another copy would exceed the ordinary flush budget"
         );
         store.fail_after_create.store(false, Ordering::SeqCst);
-        tokio::time::advance(std::time::Duration::from_millis(500)).await;
+        if stale_listing {
+            store
+                .files
+                .lock()
+                .unwrap()
+                .insert("vanishing-member".into(), Vec::new());
+            store.pause_list.store(true, Ordering::SeqCst);
+        }
+        tokio::time::advance(Duration::from_millis(500)).await;
+        if stale_listing {
+            tokio::time::timeout(Duration::from_secs(1), store.list_entered.notified())
+                .await
+                .unwrap();
+            // The listing captured an unrelated member that disappears before its read.
+            assert!(store
+                .files
+                .lock()
+                .unwrap()
+                .remove("vanishing-member")
+                .is_some());
+            store.list_released.notify_one();
+        }
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
@@ -371,6 +394,118 @@ async fn missing_folded_file_does_not_delay_compaction() {
         assert_eq!(snapshot.kind, LogKind::Snapshot);
         assert_eq!(snapshot.update, update);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn compaction_refreshes_listing_when_a_folded_member_disappears() {
+    compact_with_replaced_snapshot(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn compaction_skips_snapshot_when_refresh_has_no_updates() {
+    compact_with_replaced_snapshot(false).await;
+}
+
+async fn compact_with_replaced_snapshot(update_remains: bool) {
+    use std::time::Duration;
+
+    let store = Memory::default();
+    let doc = Doc::with_client_id(9);
+    let text = doc.get_or_insert_text("text");
+    text.push(&mut doc.transact_mut(), "folded");
+    let update = LogFile {
+        kind: LogKind::Update,
+        millis: 10,
+        nonce: 0,
+        update: doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default()),
+    };
+    {
+        let mut files = store.files.lock().unwrap();
+        files.insert("update".into(), update.encode());
+        files.insert(
+            "old-snapshot".into(),
+            LogFile {
+                kind: LogKind::Snapshot,
+                millis: 10,
+                nonce: 1,
+                update: vec![0, 0],
+            }
+            .encode(),
+        );
+    }
+    let relay = Relay::new(
+        store.clone(),
+        Limits {
+            compact_after: 1,
+            ..Default::default()
+        },
+        store.changes.clone(),
+    );
+    relay
+        .ticket(
+            [75; 32],
+            "room",
+            Agent {
+                subject: "writer".into(),
+                client: None,
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut session = relay.join([75; 32], "room").await.unwrap();
+    store.pause_list.store(true, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(1), store.list_entered.notified())
+        .await
+        .unwrap();
+    text.push(&mut doc.transact_mut(), "-concurrent");
+    {
+        let mut files = store.files.lock().unwrap();
+        files.insert(
+            "replacement".into(),
+            LogFile {
+                kind: LogKind::Snapshot,
+                millis: 10,
+                nonce: 2,
+                update: doc
+                    .transact()
+                    .encode_state_as_update_v1(&StateVector::default()),
+            }
+            .encode(),
+        );
+        assert!(files.remove("old-snapshot").is_some());
+        if !update_remains {
+            assert!(files.remove("update").is_some());
+        }
+    }
+    store.list_released.notify_one();
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let observed = std::iter::from_fn(|| session.incoming.try_recv().ok()).find_map(|frame| {
+        match Message::decode_v1(&frame.unwrap()).unwrap() {
+            Message::Sync(SyncMessage::Update(update)) => Some(restored_text(&update)),
+            _ => None,
+        }
+    });
+    assert_eq!(observed.as_deref(), Some("folded-concurrent"));
+    assert_eq!(
+        store.calls.load(Ordering::SeqCst),
+        usize::from(update_remains),
+        "compact this cycle if updates remain"
+    );
+    assert_eq!(
+        store.deletes.load(Ordering::SeqCst),
+        2 * usize::from(update_remains)
+    );
+    let files = store.files.lock().unwrap();
+    assert_eq!(files.len(), 1);
+    let snapshot = LogFile::decode(files.values().next().unwrap()).unwrap();
+    assert_eq!(snapshot.kind, LogKind::Snapshot);
+    assert_eq!(restored_text(&snapshot.update), "folded-concurrent");
 }
 
 #[tokio::test(start_paused = true)]

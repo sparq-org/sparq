@@ -801,6 +801,7 @@ backs off without progress; reload preserves concurrent appends while peers cont
 editing. Failed update creates reconcile by envelope key against the room listing
 before retrying, so an already stored batch can clear and allow compaction. Folded
 resources reported missing by an authorized deletion count as already deleted.
+The relay refreshes a stale listing once if a member disappears before its read.
 Admission keeps headroom for a compaction snapshot.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.

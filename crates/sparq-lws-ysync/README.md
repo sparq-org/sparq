@@ -15,6 +15,8 @@ snapshot and applies updates at or after its timestamp. Names are only hints.
 Compaction checks writer authority before reading the log and backs off without
 progress. Reload reads outside the room lock and retains concurrently recorded
 files. Compaction confirms snapshot creation before deleting any folded resources.
+If a listed member disappears before its read, the relay refreshes the listing
+once to pick up any replacement snapshot. This also covers failed-create reconciliation.
 
 `Relay`, `Limits`, `Session` and `Changes` support bounded room admission,
 single-use tickets, presence cleanup, retried flushes and event-driven ingestion.
