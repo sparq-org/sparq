@@ -5,6 +5,7 @@
 //! registry -> `geof::lex`).
 #![cfg(feature = "engine")]
 
+use oxrdf::{Literal, Term};
 use sparq_core::Graph;
 use sparq_engine::query_with_functions;
 use sparq_geo::geof_registry;
@@ -33,6 +34,89 @@ fn cities() -> Graph {
 
 fn names(r: &sparq_engine::QueryResult, col: usize) -> Vec<String> {
     r.rows.iter().map(|row| row[col].as_ref().unwrap().to_string()).collect()
+}
+
+fn assert_sf_equals(a: &str, b: &str, expected: Option<bool>) {
+    let result = query_with_functions(
+        &Graph::default(),
+        &format!(
+            "{PREFIXES}
+             PREFIX geo: <http://www.opengis.net/ont/geosparql#>
+             PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+             SELECT (xsd:boolean(?forward) AS ?equals) ?reverse WHERE {{
+               VALUES (?a ?b) {{ ({a} {b}) }}
+               BIND(geof:sfEquals(?a, ?b) AS ?forward)
+               BIND(geof:sfEquals(?b, ?a) AS ?reverse)
+             }}"
+        ),
+        &geof_registry(),
+    )
+    .unwrap();
+    let expected = expected.map(|value| Term::Literal(Literal::from(value)));
+    assert_eq!(
+        result.rows,
+        vec![vec![expected.clone(), expected]],
+        "{a} vs {b}"
+    );
+}
+
+const EMPTY_WKT: &str = r#"""^^geo:wktLiteral"#;
+const EMPTY_GML: &str = r#"""^^geo:gmlLiteral"#;
+const EMPTY_GML_POINT: &str =
+    r#"'<Point xmlns="http://www.opengis.net/gml"><posList/></Point>'^^geo:gmlLiteral"#;
+const EMPTY_GML_LINE: &str = r#"'<LineString xmlns="http://www.opengis.net/gml"><posList></posList></LineString>'^^geo:gmlLiteral"#;
+
+#[test]
+fn sf_equals_empty_wkt() {
+    assert_sf_equals(
+        EMPTY_WKT,
+        r#""LINESTRING EMPTY"^^geo:wktLiteral"#,
+        Some(true),
+    );
+    assert_sf_equals(EMPTY_WKT, r#""POINT EMPTY"^^geo:wktLiteral"#, Some(true));
+    assert_sf_equals(EMPTY_WKT, r#""POINT(0 0)"^^geo:wktLiteral"#, Some(false));
+}
+
+#[test]
+fn sf_equals_empty_gml() {
+    assert_sf_equals(EMPTY_GML, EMPTY_GML_LINE, Some(true));
+    assert_sf_equals(EMPTY_GML, EMPTY_GML_POINT, Some(true));
+}
+
+#[test]
+fn sf_equals_empty_geometries_across_serializations() {
+    assert_sf_equals(
+        r#""GEOMETRYCOLLECTION EMPTY"^^geo:wktLiteral"#,
+        EMPTY_GML_POINT,
+        Some(true),
+    );
+    assert_sf_equals(
+        r#""POINT EMPTY"^^geo:wktLiteral"#,
+        EMPTY_GML_LINE,
+        Some(true),
+    );
+    assert_sf_equals(
+        EMPTY_WKT,
+        r#"'<gml:MultiGeometry/>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_rejects_malformed_or_incompatible_empty_operands() {
+    for invalid in [
+        r#""<http://www.opengis.net/def/crs/OGC/1.3/CRS84>"^^geo:wktLiteral"#,
+        r#"'<gml:Point/>'^^geo:gmlLiteral"#,
+        r#"'<gml:LineString><gml:posList>1 2</gml:posList></gml:LineString>'^^geo:gmlLiteral"#,
+        r#"'<gml:LineString><gml:posList>bad</gml:posList></gml:LineString>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point>1 2<gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList><gml:pos>1 2</gml:pos></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList><![CDATA[1 2]]></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList>&#49; &#50;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point srsName="EPSG:3857"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
 }
 
 #[test]
@@ -567,7 +651,9 @@ fn geof_accessor_empty_geometry_is_a_per_row_expression_error() {
     let graph = Graph::load_str(
         r#"@prefix geo: <http://www.opengis.net/ont/geosparql#> .
            <http://ex/somewhere> <http://ex/loc> "POINT(1 2)"^^geo:wktLiteral .
-           <http://ex/nowhere>   <http://ex/loc> "POINT EMPTY"^^geo:wktLiteral ."#,
+           <http://ex/nowhere>   <http://ex/loc> "POINT EMPTY"^^geo:wktLiteral .
+           <http://ex/emptyLine> <http://ex/loc> "LINESTRING EMPTY"^^geo:wktLiteral .
+           <http://ex/emptyGml>  <http://ex/loc> "<gml:LineString><gml:posList/></gml:LineString>"^^geo:gmlLiteral ."#,
         "turtle",
     )
     .unwrap();

@@ -103,15 +103,12 @@ fn unescape_attr_value(raw: &[u8]) -> Result<String, GeoError> {
 /// geometry (GeoSPARQL Req 16 — the GML counterpart of the empty `wktLiteral`),
 /// returned as an empty `GEOMETRYCOLLECTION` in CRS84 exactly as the WKT path
 /// represents emptiness. A well-formed GML aggregate element that carries NO
-/// members (e.g. `<gml:MultiPoint/>`, `<gml:MultiGeometry/>`) is likewise the
-/// empty geometry rather than a parse error. sq-mzmh
+/// members (e.g. `<gml:MultiPoint/>`, `<gml:MultiGeometry/>`) is likewise empty.
+/// A `Point` or `LineString` containing only an empty `posList` is also empty.
 pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     // R16: an empty/whitespace-only lexical form is the empty geometry.
     if lex.trim().is_empty() {
-        return Ok(GeoGeometry {
-            crs: Crs::Crs84,
-            geometry: Geometry::GeometryCollection(GeometryCollection(Vec::new())),
-        });
+        return Ok(GeoGeometry::empty());
     }
     let node = parse_root(lex)?;
     let crs = node.crs.clone();
@@ -263,6 +260,8 @@ struct Node {
     dim: usize,
     /// Concatenated character data directly inside this element.
     text: String,
+    /// Character data that the coordinate reader does not parse.
+    has_unparsed_text: bool,
     children: Vec<Node>,
 }
 
@@ -305,15 +304,15 @@ fn crs_from_srs_name(srs: &str) -> Crs {
     }
 }
 
-/// Scans a start/empty element's attributes for `srsName` (-> [`Crs`]) and
+/// Reads a start/empty element and its `srsName` (-> [`Crs`]) and
 /// `srsDimension` (-> coordinate dimension), updating the inherited values in
 /// place so they propagate to descendants. Both attributes are matched on their
 /// LOCAL name, exactly as element names are. sq-47vu
-fn scan_element_attrs(
+fn read_element(
     e: &quick_xml::events::BytesStart<'_>,
     inherited_crs: &mut Crs,
     inherited_dim: &mut usize,
-) -> Result<(Crs, usize), GeoError> {
+) -> Result<Node, GeoError> {
     let mut crs = inherited_crs.clone();
     let mut dim = *inherited_dim;
     for attr in e.attributes().flatten() {
@@ -337,7 +336,14 @@ fn scan_element_attrs(
             _ => {}
         }
     }
-    Ok((crs, dim))
+    Ok(Node {
+        name: local_name(e.name().as_ref()),
+        crs,
+        dim,
+        text: String::new(),
+        has_unparsed_text: false,
+        children: Vec::new(),
+    })
 }
 
 /// Reads the whole lexical form into a single root [`Node`] tree, propagating
@@ -358,10 +364,7 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
             Err(e) => return Err(GeoError::Parse(format!("GML XML error: {e}"))),
             Ok(Event::Eof) => break,
             Ok(Event::Start(e)) => {
-                let name = local_name(e.name().as_ref());
-                let (crs, dim) =
-                    scan_element_attrs(&e, &mut inherited_crs, &mut inherited_dim)?;
-                stack.push(Node { name, crs, dim, text: String::new(), children: Vec::new() });
+                stack.push(read_element(&e, &mut inherited_crs, &mut inherited_dim)?);
             }
             Ok(Event::Text(t)) => {
                 if let Some(top) = stack.last_mut() {
@@ -378,6 +381,11 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                     top.text.push_str(txt.trim());
                 }
             }
+            Ok(Event::CData(_) | Event::GeneralRef(_)) => {
+                if let Some(top) = stack.last_mut() {
+                    top.has_unparsed_text = true;
+                }
+            }
             Ok(Event::End(_)) => {
                 let node = stack
                     .pop()
@@ -389,10 +397,7 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
             }
             // Empty self-closing element, e.g. <gml:pos/> (degenerate) — keep it.
             Ok(Event::Empty(e)) => {
-                let name = local_name(e.name().as_ref());
-                let (crs, dim) =
-                    scan_element_attrs(&e, &mut inherited_crs, &mut inherited_dim)?;
-                let node = Node { name, crs, dim, text: String::new(), children: Vec::new() };
+                let node = read_element(&e, &mut inherited_crs, &mut inherited_dim)?;
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(node),
                     None => root = Some(node),
@@ -412,6 +417,8 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
 /// Dispatches the root element by local name to the matching geometry builder.
 fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
     match node.name.as_str() {
+        // Like WKT POINT EMPTY, an empty point uses geo-types' empty MultiPoint.
+        "point" if has_empty_pos_list(node) => Ok(Geometry::MultiPoint(MultiPoint::new(vec![]))),
         "point" => Ok(Geometry::Point(build_point(node)?)),
         "linestring" => Ok(Geometry::LineString(build_linestring(node)?)),
         "polygon" => Ok(Geometry::Polygon(build_polygon(node)?)),
@@ -439,6 +446,14 @@ fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
             "unrecognised GML geometry element <{other}>"
         ))),
     }
+}
+
+fn has_empty_pos_list(node: &Node) -> bool {
+    node.text.is_empty()
+        && !node.has_unparsed_text
+        && matches!(node.children.as_slice(), [list]
+            if list.name == "poslist" && list.text.is_empty()
+                && !list.has_unparsed_text && list.children.is_empty())
 }
 
 /// Parses a whitespace/comma-separated coordinate run into `(x, y)` pairs at the
@@ -520,6 +535,9 @@ fn build_point(node: &Node) -> Result<Point<f64>, GeoError> {
 }
 
 fn build_linestring(node: &Node) -> Result<LineString<f64>, GeoError> {
+    if has_empty_pos_list(node) {
+        return Ok(LineString::new(vec![]));
+    }
     let coords = coords_of(node)?;
     if coords.len() < 2 {
         return Err(GeoError::Parse(

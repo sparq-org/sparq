@@ -60,7 +60,10 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   See the [skill](../../skills/geosparql/SKILL.md) for fetching, feature flags, EARL reporting, revision overrides and known gaps.
 - **WKT + GML, two serializations** — `geo:wktLiteral` and the GML Simple-Features
   profile of `geo:gmlLiteral` parse to the same `geo_types` + CRS and interoperate in
-  one `geof:` call. `GeoGeometry::to_gml_literal` emits the six GML 3
+  one `geof:` call. Empty lexical forms in either serialization represent an empty
+  geometry in CRS84. GML `Point` and `LineString` elements can use an empty `posList`.
+  `geof:sfEquals` returns `true` for two empty geometries in compatible CRSs, and
+  their dimensions are undefined. `GeoGeometry::to_gml_literal` emits the six GML 3
   Simple Features forms with CRS-preserving axis order. Beyond GML-SF, non-SF forms are
   parsed additively into the same 2-D model: `gml:Envelope` (-> bbox `Polygon`),
   arc-segment `gml:Curve` / `gml:Surface` (`gml:Arc` / `gml:ArcString` /

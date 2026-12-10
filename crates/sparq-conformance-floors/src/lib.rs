@@ -68,7 +68,7 @@ pub mod geo {
     /// Published community GeoSPARQL Benchmark query pass floor (not an OGC ETS).
     /// Enforced by `sparq-geo/tests/geosparql_benchmark.rs` with RDFS, accessors
     /// and query rewrite enabled at upstream revision 879e074.
-    pub const GEOSPARQL_BENCHMARK_FLOOR: usize = 124;
+    pub const GEOSPARQL_BENCHMARK_FLOOR: usize = 128;
 
     /// Pass floor for the hand-derived DE-9IM / simple-features topology
     /// assertions. Enforced as `OGC_RATCHET_FLOOR` in
