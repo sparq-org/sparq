@@ -4,9 +4,10 @@
 mod common;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{header, StatusCode};
-use axum::response::Response;
+use axum::middleware::{from_fn_with_state, Next};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::any;
 use axum::Router;
 use common::process::{Directory, Process};
@@ -15,7 +16,7 @@ use sparq_lws_core::app::{with_overload_layers_and_cors, OverloadConfig};
 use sparq_lws_core::lws::{
     self, jose::EcKey, native_routing, tokens, LwsConfig, LWS_CID, LWS_JSON,
 };
-use sparq_lws_core::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
+use sparq_lws_core::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient, Store};
 use tower::ServiceExt;
 
 const ORIGIN: &str = "https://storage.example";
@@ -99,16 +100,17 @@ impl Server {
             _process: process,
             client,
             endpoint,
-            routing: Routing::new(forward, &cfg, proxy),
+            routing: Routing::new(forward, &cfg, proxy).unwrap(),
         }
     }
 }
 
 impl Routing {
-    fn new(forward: Router, cfg: &LwsConfig, proxy: bool) -> Self {
-        // nest_service strips precisely one prefix and accepts both root slash forms.
+    fn new(forward: Router, cfg: &LwsConfig, proxy: bool) -> Result<Self, String> {
         let prefix = cfg.base_url.strip_prefix(ORIGIN).unwrap();
         let app = if proxy && !prefix.is_empty() {
+            // Check the public paths before adding origin routes to the proxy.
+            drop(native_routing::prepare_lws_mount(&cfg.base_url, true)?);
             let mut proxy = Router::new()
                 .nest_service(prefix, forward.clone())
                 // Protected-resource discovery retains the entire public path.
@@ -135,15 +137,27 @@ impl Routing {
                     }),
                 );
             }
-            proxy
+            proxy.layer(from_fn_with_state(
+                prefix.to_owned(),
+                |State(prefix): State<String>, request: Request, next: Next| async move {
+                    if request.uri().path() == prefix {
+                        let location = match request.uri().query() {
+                            Some(query) => format!("{prefix}/?{query}"),
+                            None => format!("{prefix}/"),
+                        };
+                        return Redirect::permanent(&location).into_response();
+                    }
+                    next.run(request).await
+                },
+            ))
         } else {
             forward
         };
-        Self {
+        Ok(Self {
             app,
             base: cfg.base_url.clone(),
             token: tokens::mint(cfg, OWNER, "https://app.example/", &cfg.realm()),
-        }
+        })
     }
 
     async fn call(
@@ -177,33 +191,6 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
     let auth = format!("Bearer {}", server.token);
     let description = json(server.call("GET", &root, &[("accept", LWS_CID)], "").await).await;
     assert_eq!(description["id"], root);
-    if server.base != ORIGIN {
-        let bare = server
-            .call("GET", &server.base, &[("accept", LWS_CID)], "")
-            .await;
-        if native_mount {
-            assert_eq!(bare.status(), StatusCode::PERMANENT_REDIRECT);
-            let location = bare.headers()[header::LOCATION].to_str().unwrap();
-            assert_eq!(location, root.strip_prefix(ORIGIN).unwrap());
-            let redirected = server
-                .call("GET", location, &[("accept", LWS_CID)], "")
-                .await;
-            assert_eq!(json(redirected).await, description);
-            for query in ["q", "q=a%2Fb&view=private"] {
-                let response = server
-                    .call("GET", &format!("{}?{query}", server.base), &[], "")
-                    .await;
-                assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT);
-                assert_eq!(
-                    response.headers()[header::LOCATION],
-                    format!("{}?{query}", root.strip_prefix(ORIGIN).unwrap())
-                );
-                assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
-            }
-        } else {
-            assert_eq!(json(bare).await, description);
-        }
-    }
     let subscriptions = description["service"]
         .as_array()
         .unwrap()
@@ -303,12 +290,29 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
         "the query must reach the listing handler"
     );
 
-    let mut targets = vec![
-        root.clone(),
+    let mut targets = Vec::new();
+    if server.base == ORIGIN {
+        targets.push(root.clone());
+    } else {
+        for query in ["", "?q", "?q=a%2Fb&view=private"] {
+            let bare = format!("{}{query}", server.base);
+            let response = server.call("GET", &bare, &[], "").await;
+            assert_eq!(response.status(), StatusCode::PERMANENT_REDIRECT, "{bare}");
+            assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+            let location = response.headers()[header::LOCATION].to_str().unwrap();
+            assert_eq!(
+                location,
+                format!("{}{query}", root.strip_prefix(ORIGIN).unwrap()),
+                "{bare}"
+            );
+            targets.push(format!("{ORIGIN}{location}"));
+        }
+    }
+    targets.extend([
         subscriptions.to_owned(),
         format!("{root}a%2fb%20/"),
         format!("{root}a//b/?view=private"),
-    ];
+    ]);
     if native_mount {
         targets.push(format!("{root}/child"));
     }
@@ -432,8 +436,44 @@ async fn native_router_and_proxy_follow_advertised_urls_without_a_listener() {
                 OverloadConfig::new(8, None),
                 cfg.cors.clone(),
             );
-            exercise_advertised_urls(&Routing::new(app, &cfg, !native_mount), native_mount).await;
+            let routing = Routing::new(app, &cfg, !native_mount).unwrap();
+            exercise_advertised_urls(&routing, native_mount).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn proxy_discovery_requires_distinct_routes_and_legacy_stripping_serves_the_resource() {
+    for metadata in [LWS_METADATA, OAUTH_METADATA] {
+        let prefix = format!("{metadata}/.well-known");
+        let base = format!("{ORIGIN}{prefix}");
+        let resource = format!("{ORIGIN}{metadata}{prefix}");
+        let mount = native_routing::prepare_lws_mount(&base, false).unwrap();
+        let mut cfg = LwsConfig::new(&base);
+        cfg.owner = Some(OWNER.to_owned());
+        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+        store
+            .write(&resource, "stored resource".into(), "text/plain")
+            .await
+            .unwrap();
+        let app = mount(lws::router(store, cfg.clone()).await.unwrap());
+
+        let result = Routing::new(app.clone(), &cfg, true);
+        assert!(
+            matches!(result, Err(message) if message.contains("path is reserved at the origin"))
+        );
+
+        let legacy = Router::new().nest_service(&prefix, app);
+        let routing = Routing::new(legacy, &cfg, false).unwrap();
+        let auth = format!("Bearer {}", routing.token);
+        let response = routing
+            .call("GET", &resource, &[("authorization", &auth)], "")
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{resource}");
+        assert_eq!(
+            to_bytes(response.into_body(), 100).await.unwrap(),
+            "stored resource"
+        );
     }
 }
 

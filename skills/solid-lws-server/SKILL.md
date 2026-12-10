@@ -1633,11 +1633,17 @@ as relative to storage: its public resource or service URL is
 For an origin-only base (`https://storage.example` or `https://storage.example/`),
 the request path reaches the native listener unchanged in either routing mode. For a path
 base (`https://storage.example/alice` or `https://storage.example/alice/`), use
-one of these setups; both base spellings select the same storage root:
+one of these setups. Both base spellings select the same storage root.
+
+Before adding discovery rewrites to a prefix-stripping proxy, require distinct
+public paths for origin discovery and storage resources. A discovery rule at
+the same public URL takes precedence and makes the storage resource unreachable
+there. If an existing deployment has overlapping paths, keep its current
+prefix-stripping setup until you can use distinct public paths.
 
 | Public request | Default, through a prefix-stripping proxy | Native mount (`SOLID_SERVER_LWS_MOUNT_BASE_PATH=1`) |
 |---|---|---|
-| `/alice` | Proxy forwards `/` | Native returns `308 Location: /alice/`, preserving any query |
+| `/alice` | Proxy returns `308 Location: /alice/`, preserving any query | Native returns the same redirect |
 | `/alice/` | Proxy forwards `/` | Native forwards `/` to LWS |
 | `/alice/child` | Proxy forwards `/child` | Native forwards `/child` to LWS |
 | `/alice/alice/child` | Proxy forwards `/alice/child` | Native forwards `/alice/child` to LWS |
@@ -1664,8 +1670,11 @@ listener never strips: a direct `/alice/child` request then maps to
 `https://storage.example/alice/alice/child`. In native mount mode a stripped
 `/child` request gets `404`; it is not retried as storage-relative. Each setup
 strips once and preserves query strings, percent-encoded octets and inner slashes.
-In native mount mode the bare root `/alice` redirects with `308` to `/alice/`,
-preserving any query; `/alice/` selects the canonical storage URL directly.
+The redirect happens before LWS handles the request. An unauthenticated client
+can then follow the challenge from the canonical root `/alice/` and validate
+the matching resource identifier in the metadata. The proxy forwards the
+canonical request `/alice/` to upstream `/`. [RFC 9728 §3.3](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.3)
+
 Follow resource `Location` and service URLs exactly as advertised.
 
 Serve protected-resource discovery at the origin, outside the storage mount.
@@ -1675,12 +1684,14 @@ For the storage root, use `/.well-known/oauth-protected-resource/alice/` with it
 trailing slash. The native health probes `/livez` and `/readyz` are also at the
 origin. Clients derive authorization-server discovery URLs by inserting the
 well-known path before the issuer path. Use the exact configured issuer path
-without its trailing slash in the two origin-level routes in the table. With a
-prefix-stripping proxy, configure those two exact rewrites alongside the storage
-mount and preserve any query. With a native mount, forward those requests unchanged.
+without its trailing slash in the two origin-level routes in the table. For a
+prefix-stripping proxy with distinct paths, configure those two exact rewrites
+alongside the storage mount and preserve any query. With a native mount, forward
+those requests unchanged.
 The metadata URLs under `/alice/.well-known/` also work through the storage mount,
 which serves the advertised JWKS and token endpoints. [RFC 8414 §3.1](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1)
-After stripping the mount prefix, paths starting with
+
+In native mount mode, after stripping the prefix, paths starting with
 `/.well-known/oauth-protected-resource` and paths containing literal or
 percent-encoded dot segments return `404`.
 
@@ -1691,7 +1702,9 @@ literal or percent-encoded dot segments. The native mount reserves `/livez`,
 `/readyz`, `/.well-known` and the `/.well-known/oauth-protected-resource` namespace
 at the origin. It also rejects a base if an origin-level issuer discovery URL would
 occupy a storage resource path. The binary validates mount bases before provisioning
-the LWS root and services.
+the LWS root and services. A Rust proxy can use the same validation by calling
+`lws::native_routing::prepare_lws_mount(base_url, true)` and discarding the
+returned mount function.
 
 The library router stays storage-relative; native integrations opt in through
 `lws::native_routing::mount_lws_router(app, base_url, enabled)`.
