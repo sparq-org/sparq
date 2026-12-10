@@ -52,6 +52,7 @@ class QueryProfiles(unittest.TestCase):
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
             "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
             "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
+            "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",
             "tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key",
             "tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits",
             "tests/authentication.rs::suite_constant_scan_preserves_literal_identity",

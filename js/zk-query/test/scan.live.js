@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { Noir } from '@noir-lang/noir_js';
-import { request, testIssuerKeygen } from '../index.js';
+import { prove, request, testIssuerKeygen } from '../index.js';
 import { sha256 } from '../internal/runtime.mjs';
 import { examplePolicy } from '../scripts/catalogue-example.mjs';
-import { issueFixture } from '../scripts/test-credentials.mjs';
+import { canonicalGraph, issueFixture } from '../scripts/test-credentials.mjs';
 
 test('the pinned SCAN program executes the package-generated witness offline', async () => {
   const assets = new URL('../assets/', import.meta.url);
@@ -41,4 +41,35 @@ test('the pinned SCAN program executes the package-generated witness offline', a
   ]);
   const { witness } = await new Noir(program).execute(prepared.witnessInputs.json);
   assert(witness.length > 0);
+});
+
+test('holder capacity refusals are uniform and diagnostics stay in the local callback', async () => {
+  const example = JSON.parse(readFileSync(new URL('./fixtures/n0.json', import.meta.url)))
+    .find(sample => sample.name === 'join-one-credential');
+  const issuer = testIssuerKeygen('00'.repeat(32));
+  const stored = request({
+    query: example.query,
+    policy: examplePolicy(example, issuer, 'urn:sparq:test:capacity'),
+    nonce: '09'.repeat(32),
+  });
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  await assert.rejects(prove({ request: stored, credentials: [], backend: 'wasm', onCapacityDiagnostic: 'remote' }),
+    { message: 'capacity diagnostic callback rejected' });
+  for (const [p, q, expected] of [[5, 1, 'operator output'], [3, 2, 'join output']]) {
+    const graph = [['p', p], ['q', q]].flatMap(([predicate, count]) =>
+      Array.from({ length: count }, (_, i) => `<urn:s> <urn:${predicate}> <urn:o${i}> .\n`)).join('');
+    const credentials = [issueFixture(issuer, canonicalGraph(graph), '01'.repeat(32))];
+    const input = { request: stored, credentials };
+    assert.throws(() => host.hostCall('prepareProof', JSON.stringify({ ...input, clock: stored.policy.notBefore })),
+      error => error === 'capacity refusal');
+    const options = { ...input, backend: 'wasm' };
+    const refused = { message: 'capacity refusal' };
+    await assert.rejects(prove(options), refused);
+    const diagnostics = [];
+    await assert.rejects(prove({ ...options, onCapacityDiagnostic(reason) {
+      diagnostics.push(reason);
+      throw new Error('diagnostic sink failed');
+    } }), refused);
+    assert.deepEqual(diagnostics, [expected]);
+  }
 });

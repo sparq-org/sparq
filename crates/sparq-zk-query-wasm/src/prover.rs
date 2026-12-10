@@ -30,7 +30,7 @@ struct Input {
     #[serde(default, rename = "statusLists")]
     status_lists: Vec<crate::envelope::StatusList>,
 }
-pub(crate) fn prepare(input: &str) -> Result<Value> {
+pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Value> {
     // Request/key checks precede decoding any private credential into suite cells.
     let envelope: Value = crate::codec::parse(input)?;
     let request_wire: RequestWire =
@@ -76,7 +76,8 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
         input.holder_secret_key_hex.as_deref(),
         &input.status_lists,
     )?;
-    let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).map_err(err)?;
+    let trace = interp::evaluate_for_holder(&plan, &dataset, &SuiteEncoder, on_capacity)
+        .map_err(err)?;
     let result = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).map_err(err)?;
     let salt = if let Some(salt) = input.presentation_salt_hex {
         crate::codec::word(&salt)?

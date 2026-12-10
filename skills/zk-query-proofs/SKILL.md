@@ -249,7 +249,10 @@ For a custom list, start with `capacity::BucketPolicy::default()`, call
 `Compiler::with_bucket_policy`. `Compiler::holder_plan(&request)` checks the
 request's plan hash and public row limit. `prove` and `prove_with_envelope`
 return `Error::RowBucketsNotAllowed` on a policy miss before compiling or
-generating a witness. Use the plan hash to identify generated source and include
+generating a witness. An interpreter capacity failure returns
+`Error::EvaluationCapacity` from both proving methods. To inspect the reason
+locally, configure `Compiler::with_capacity_diagnostics` with a callback. Use
+the plan hash to identify generated source and include
 the exact public row limit when approving requests. See the
 [query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
 

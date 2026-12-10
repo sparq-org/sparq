@@ -242,9 +242,9 @@ V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
 [V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
 
 Both the path's single-step relation and its reachability table fit within the
-request's table limits. A reachability table overflow gives the named
-`property path reachability table` capacity refusal, even when projection or
-endpoint filtering would make the final answer fit. Repetition has no separate
+request's table limits. A reachability table overflow refuses proving even when
+projection or endpoint filtering would make the final answer fit. The holder's
+local diagnostic is `property path reachability table`. Repetition has no separate
 depth parameter. A shortest derivation visits at most as many distinct pair rows as
 the table can hold, and the circuit checks that the table is closed under extension.
 Value comparisons over path endpoints use the same lexical read checks as other
@@ -436,8 +436,9 @@ failure records unavailable comparison rather than claiming byte or key identity
 Private scalar read admission applies the selected parser byte bound and supported
 value datatypes at the consumer. An identity-only source term does not inherit a
 scalar parser bound. Unsupported private value datatypes and oversized scalar
-lexicals return named refusals before native execution; exact public parameter
-matches retain their verifier-reconstructed key shortcut.
+lexicals refuse before native execution. Interpreter capacity failures follow
+the holder refusal contract below. Exact public parameter matches retain their
+verifier-reconstructed key shortcut.
 
 `table::assert_canonicalized(input, out)` verifies a stable canonical permutation
 with exact multiplicity and complete metadata. The occurrence ordinals are
@@ -513,6 +514,14 @@ points enforce the same check before compilation or witness generation. A miss
 returns `RowBucketsNotAllowed`. Verifier preparation and verification derive
 their plans from the verifier's stored request.
 
+Both native proving methods return `Error::EvaluationCapacity` on interpreter
+capacity failures. WebAssembly preparation and Node `prove` use the same
+`capacity refusal` message for every such failure. The holder can get the
+detailed reason through a local callback configured with
+`Compiler::with_capacity_diagnostics` or Node's `onCapacityDiagnostic` option.
+Keep callback output local. The callback is configured by the holder outside
+the stored request.
+
 In a proven evaluation, each table's active rows fit both its bucket and the
 public row limit. This includes intermediate scan and join outputs and the
 tables evaluated for each outer binding of a correlated `EXISTS`. For repeated
@@ -520,9 +529,12 @@ requests over the same private inputs and equivalent query evaluation, the
 smallest successful effective bound for a given table gives its tightest upper
 bound from those successes. When the same bound applies to several evaluations
 of a correlated table, it also bounds the largest cardinality across them.
-A refusal known to be due to a row overflow means at least one table exceeded
-its effective bound. If every other table is already known to fit, that refusal
-supplies a lower bound for the remaining table. A policy refusal gives no row
+A generic capacity refusal covers row counts and other interpreter limits.
+When a refusal is known to come from a plan table's row bound, at least one
+such table exceeded its effective bound. If successes or other knowledge
+establish that every other table fits, the overflow gives a lower bound for
+the remaining table. For a correlated table, the lower bound applies to its maximum
+cardinality over the evaluated outer bindings. A policy refusal gives no row
 count information because the holder makes that decision before evaluation.
 The released answer omits intermediate cardinalities as separate fields.
 Approved requests can still disclose these bounds.

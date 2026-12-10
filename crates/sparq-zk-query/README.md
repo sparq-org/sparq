@@ -5,7 +5,7 @@ Research grade Noir query compiler; not externally audited, unpublished and opt-
 ## ✨ Compiler contracts
 
 Public request bounds choose the smallest fitting credential, quad and table buckets.
-The key reveals capacities and query structure. Private counts cannot select another bucket; exceeding a bound yields a named refusal, never truncation.
+The key reveals capacities and query structure. Private counts cannot select another bucket. An exceeded bound stops proof preparation.
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers; the plan hash commits both.
@@ -23,7 +23,7 @@ Other projections and SELECT check stable permutations. DISTINCT collapses adjac
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.
 Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
 dateTime, boolean and string datatypes. Identity operations use the RDF term encoding.
-Unsupported value datatypes, excess bytes and value ranges receive named refusals.
+The interpreter rejects unsupported value datatypes, excess bytes and value ranges.
 
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph
@@ -35,7 +35,7 @@ Sequences and alternatives preserve route multiplicity. Sequence midpoints are l
 Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.
 Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
 The complete reachability table must fit even when the released answer is smaller.
-See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for named refusals and composition limits.
+See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
 path length before bounded padding. The public accepted-snapshot set depth is separate.
@@ -96,7 +96,6 @@ adds private holder signatures and status paths; `prove` uses empty private evid
 Both reconstruct public policy from the stored request. Each credential opens once;
 its named graph and the subject of its verified-issuer assertion share one fixed slot index.
 
-The Node package uses the native catalogue through WebAssembly bindings.
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
@@ -107,13 +106,14 @@ for native proof-test plans and measurements. Keep the output outside the reposi
 
 A complete answer covers the opened dataset. The holder chooses it unless the verifier supplies an agreed commitment.
 `Compiler::with_bucket_policy` replaces the Node catalogue default. A policy miss returns `Error::RowBucketsNotAllowed` before proving.
+Holder proof preparation returns `Error::EvaluationCapacity` for interpreter capacity failures. Use
+`Compiler::with_capacity_diagnostics` for the detailed reason in a holder-local callback.
 Successive answers can reveal additional information even with one approved bucket vector.
-See what [public row bounds disclose](../../skills/zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
+See the [holder row bucket policy](../../skills/zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
 
 ## 📚 Architecture
 
-See the [query compiler record](../../research/noir-query-compiler.md) and
-[usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
+See the [query compiler record](../../research/noir-query-compiler.md) and [usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
 
 ## License
 

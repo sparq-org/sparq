@@ -16,6 +16,10 @@ For a stored revealed-mode request, Rust also checks the disclosed issuer
 Schnorr signatures before invoking the proof verifier.
 The callbacks carry proof-system and storage operations; they do not evaluate queries.
 
+`hostCall('prepareProof', input)` reports interpreter capacity failures as
+`capacity refusal`. `prepareProofWithCapacityDiagnostics(input, callback)` adds
+a synchronous holder-local diagnostic callback and returns the same refusal.
+
 The native reference bridge accepts JSON on standard input:
 `cargo run -p sparq-zk-query-wasm --example host_json`.
 Witness outputs contain private credential material.

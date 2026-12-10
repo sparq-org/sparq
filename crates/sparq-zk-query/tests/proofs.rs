@@ -1614,6 +1614,84 @@ fn holder_defaults_to_the_catalogue_row_policy() {
 }
 
 #[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn holder_keeps_interpreter_capacity_details_local() {
+    use std::sync::Arc;
+
+    let Some(gate) = support::gate(
+        "holder_keeps_interpreter_capacity_details_local",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y }";
+    let buckets = [4, 2, 4, 4];
+    let prepared = compiler
+        .prepare_with_table_rows(
+            query,
+            B,
+            None,
+            Default::default(),
+            Default::default(),
+            Some(&buckets),
+        )
+        .unwrap();
+    let request = Request::new_authenticated_with_envelope_profile_and_table_rows(
+        authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None)),
+        B,
+        prepared.verification_key,
+        canonical_policy(),
+        None,
+        Default::default(),
+        Some(&buckets),
+    )
+    .unwrap();
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(policy);
+    let cases = [
+        (5, 0, "operator output"),
+        (1, 3, "per-table operator output"),
+        (3, 2, "join output"),
+    ];
+    let credentials = cases.map(|(p, q, _)| {
+        let graph: String = [("p", p), ("q", q)]
+            .into_iter()
+            .flat_map(|(predicate, count)| {
+                (0..count).map(move |i| format!("<urn:s> <urn:{predicate}> <urn:o{i}> .\n"))
+            })
+            .collect();
+        [authenticated::canonical_sign(&graph, 0)]
+    });
+    let check = |compiler: &Compiler| {
+        for data in &credentials {
+            let error = compiler
+                .prove(&request, data, &[], &FixtureEncoder, [3; 32], || NOW)
+                .unwrap_err();
+            assert_eq!(error, Error::EvaluationCapacity);
+            assert_eq!(error.to_string(), "capacity refusal");
+        }
+    };
+    check(&compiler);
+    let diagnostics = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&diagnostics);
+    let compiler = compiler.with_capacity_diagnostics(move |reason| {
+        captured.lock().unwrap().push(reason.to_owned());
+    });
+    check(&compiler);
+    assert_eq!(
+        *diagnostics.lock().unwrap(),
+        cases.map(|(_, _, detail)| detail)
+    );
+    support::complete(gate);
+}
+
+#[test]
 fn authenticated_request_admits_and_binds_typed_envelope_properties() {
     use sparq_zk_query::statement::EnvelopeInputs;
     let plan = sparq_zk_query::lower::lower("ASK {}", B)

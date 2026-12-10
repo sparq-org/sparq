@@ -79,5 +79,13 @@ export function statusSnapshot(list: StatusList): { digest: string; root: string
 export function issue(input: { issuer: ProductionIssuer | TestIssuer; graphNQuads: string; status?: ProofConfiguration }): Credential;
 export function testIssue(input: { issuer: TestIssuer; graphNQuads: string; status?: ProofConfiguration; seedHex: string }): Credential;
 export function request(input: { query: string; policy: Policy; nonce: string }): Request;
-export function prove(input: { request: Request; credentials: Credential[]; holder?: { secretKeyHex: string }; statusLists?: StatusList[]; backend?: Backend }): Promise<{ presentation: Presentation; result: QueryResult }>;
+export function prove(input: {
+  request: Request;
+  credentials: Credential[];
+  holder?: { secretKeyHex: string };
+  statusLists?: StatusList[];
+  backend?: Backend;
+  /** Synchronous holder-local reporting of interpreter capacity details. */
+  onCapacityDiagnostic?: (reason: string) => void;
+}): Promise<{ presentation: Presentation; result: QueryResult }>;
 export function verify(input: { request: Request; presentation: Presentation; seenNonces: ChallengeStore | Set<string> }): Promise<Verification>;

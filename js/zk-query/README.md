@@ -121,6 +121,9 @@ instants (`notBefore`, `notAfter`) stay in Unix seconds.
 `prove` returns `{ presentation, result }`. ASK results contain `boolean`; SELECT
 results contain `variables` and ordered `rows` of RDF term strings or `null` for
 unbound positions. Duplicate rows are retained when the query requires them.
+An interpreter capacity failure rejects `prove` with `capacity refusal`.
+Supply `onCapacityDiagnostic` as a synchronous function to receive the reason
+locally. Keep that callback's output on the holder's machine.
 `verify` returns `{ verified, released, reason?, report }`. Refusals contain no
 report. Successful reports contain `rule` with the exact query and plan hash,
 `issuers` with the whole trusted public-key set relied on for membership

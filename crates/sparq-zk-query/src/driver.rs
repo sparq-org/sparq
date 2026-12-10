@@ -38,6 +38,8 @@ struct CacheKey {
     library: [u8; 32],
 }
 
+type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync>;
+
 /// In-process key cache indexed by plan hash and trusted library source.
 /// Keys are derived locally.
 pub struct Compiler {
@@ -45,6 +47,7 @@ pub struct Compiler {
     zk: PathBuf,
     crs_path: Option<PathBuf>,
     bucket_policy: BucketPolicy,
+    capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
 
@@ -61,6 +64,7 @@ impl Compiler {
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
             bucket_policy: BucketPolicy::catalogue()?.clone(),
+            capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
     }
@@ -72,6 +76,15 @@ impl Compiler {
     /// Replace the catalogue defaults with the holder's locally configured allow-list.
     pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
         self.bucket_policy = policy;
+        self
+    }
+
+    /// Receive interpreter capacity details in a holder-local callback.
+    pub fn with_capacity_diagnostics(
+        mut self,
+        diagnostic: impl Fn(&str) + Send + Sync + 'static,
+    ) -> Self {
+        self.capacity_diagnostic = Some(Box::new(diagnostic));
         self
     }
 
@@ -259,7 +272,11 @@ impl Compiler {
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
         let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let trace = interp::evaluate_dataset(&plan, &dataset, encoder)?;
+        let trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
+            if let Some(diagnostic) = &self.capacity_diagnostic {
+                diagnostic(reason);
+            }
+        })?;
         let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
         let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;

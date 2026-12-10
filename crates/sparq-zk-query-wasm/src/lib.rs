@@ -75,7 +75,7 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
             request::freshness(&r, input["clock"].as_u64().ok_or("clock rejected")?)?;
             value!({"planHash":codec::hex(&p.hash())})
         }
-        "prepareProof" => prover::prepare(input)?,
+        "prepareProof" => prover::prepare(input, |_| {})?,
         "bindProof" => prover::bind(input)?,
         "statement" => {
             let input: verification::Input = codec::parse(input)?;
@@ -107,6 +107,18 @@ extern "C" {
         context: &JsValue,
         input: &str,
     ) -> std::result::Result<JsValue, JsValue>;
+}
+
+/// Prepare a proof with a synchronous holder-local interpreter diagnostic callback.
+#[wasm_bindgen(js_name=prepareProofWithCapacityDiagnostics)]
+pub fn prepare_proof_with_capacity_diagnostics(
+    input: &str,
+    diagnostic: &Callback,
+) -> std::result::Result<String, String> {
+    let prepared = prover::prepare(input, |reason| {
+        let _ = diagnostic.invoke(&JsValue::UNDEFINED, reason);
+    })?;
+    json(&prepared)
 }
 thread_local! {
     static CALLBACKS:RefCell<BTreeMap<u64,Callback>>=const{RefCell::new(BTreeMap::new())};
