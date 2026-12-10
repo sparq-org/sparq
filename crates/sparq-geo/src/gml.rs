@@ -76,6 +76,7 @@ use geo_types::{
 };
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
+use std::borrow::Cow;
 use std::fmt::Write;
 
 // quick-xml 0.40 removed `BytesText::unescape()` and deprecated
@@ -85,12 +86,15 @@ use std::fmt::Write;
 // (= `unescape_with(resolve_predefined_entity)`, the resolver the old methods
 // used), rather than 0.40's `normalized_value`/`xml_content` which would add
 // AVN whitespace folding / EOL normalization the old GML path never applied.
-fn unescape_attr_value(raw: &[u8]) -> Result<String, GeoError> {
+fn unescape_attr_value(raw: &[u8]) -> Result<Cow<'_, str>, GeoError> {
+    if raw.contains(&b'<') {
+        return Err(GeoError::Parse(
+            "GML: literal '<' in attribute value".to_string(),
+        ));
+    }
     let s =
         std::str::from_utf8(raw).map_err(|e| GeoError::Parse(format!("GML attr error: {e}")))?;
-    quick_xml::escape::unescape(s)
-        .map(|c| c.into_owned())
-        .map_err(|e| GeoError::Parse(format!("GML attr error: {e}")))
+    quick_xml::escape::unescape(s).map_err(|e| GeoError::Parse(format!("GML attr error: {e}")))
 }
 
 /// Parses a `geo:gmlLiteral` LEXICAL FORM (the literal's string value, without
@@ -106,6 +110,7 @@ fn unescape_attr_value(raw: &[u8]) -> Result<String, GeoError> {
 /// members (e.g. `<gml:MultiPoint/>`, `<gml:MultiGeometry/>`) is likewise empty.
 /// A `Point` or `LineString` containing only a blank `posList` without a
 /// `count` attribute is also empty. MultiPoint and MultiCurve omit empty members.
+/// An `srsDimension` declaration applies to its element and descendants.
 pub fn parse_gml_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     // R16: an empty/whitespace-only lexical form is the empty geometry.
     if lex.trim().is_empty() {
@@ -263,6 +268,8 @@ struct Node {
     text: String,
     /// Non-whitespace CDATA or references that the coordinate reader does not parse.
     has_unparsed_text: bool,
+    /// An entity outside the predefined XML set. Its text is unavailable to the geometry builder.
+    has_unresolved_entity: bool,
     has_position_count: bool,
     children: Vec<Node>,
 }
@@ -275,6 +282,16 @@ impl Node {
     /// All children whose local name equals `name`.
     fn children_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> {
         self.children.iter().filter(move |c| c.name == name)
+    }
+
+    fn resolved_text(&self) -> Result<&str, GeoError> {
+        if self.has_unresolved_entity {
+            return Err(GeoError::Parse(format!(
+                "GML <{}>: unresolved entity",
+                self.name
+            )));
+        }
+        Ok(&self.text)
     }
 }
 
@@ -306,34 +323,26 @@ fn crs_from_srs_name(srs: &str) -> Crs {
     }
 }
 
-/// Reads a start/empty element and its `srsName` (-> [`Crs`]) and
-/// `srsDimension` (-> coordinate dimension), updating the inherited values in
-/// place so they propagate to descendants. Both attributes are matched on their
-/// LOCAL name, exactly as element names are. sq-47vu
+/// Reads a start/empty element, inheriting CRS and coordinate dimension from its
+/// parent. `srsName` and `srsDimension` are matched on their local names. sq-47vu
 fn read_element(
     e: &quick_xml::events::BytesStart<'_>,
-    inherited_crs: &mut Crs,
-    inherited_dim: &mut usize,
+    parent: Option<&Node>,
 ) -> Result<Node, GeoError> {
-    let mut crs = inherited_crs.clone();
-    let mut dim = *inherited_dim;
+    let mut crs = parent.map_or(Crs::Crs84, |node| node.crs.clone());
+    let mut dim = parent.map_or(2, |node| node.dim);
     let mut has_position_count = false;
     for attr in e.attributes() {
         let attr = attr.map_err(|err| GeoError::Parse(format!("GML attr error: {err}")))?;
+        let val = unescape_attr_value(&attr.value)?;
         match local_name(attr.key.as_ref()).as_str() {
-            "srsname" => {
-                let val = unescape_attr_value(&attr.value)?;
-                crs = crs_from_srs_name(&val);
-                *inherited_crs = crs.clone();
-            }
+            "srsname" => crs = crs_from_srs_name(&val),
             "srsdimension" => {
-                let val = unescape_attr_value(&attr.value)?;
                 // A malformed srsDimension is ignored (defaults stay), never a
                 // hard error — the coordinate count is the real arbiter.
                 if let Ok(d) = val.trim().parse::<usize>() {
                     if d >= 2 {
                         dim = d;
-                        *inherited_dim = d;
                     }
                 }
             }
@@ -347,6 +356,7 @@ fn read_element(
         dim,
         text: String::new(),
         has_unparsed_text: false,
+        has_unresolved_entity: false,
         has_position_count,
         children: Vec::new(),
     })
@@ -362,22 +372,34 @@ fn is_xml_whitespace(c: char) -> bool {
 fn parse_root(lex: &str) -> Result<Node, GeoError> {
     let mut reader = Reader::from_str(lex);
     reader.config_mut().expand_empty_elements = true;
+    reader.config_mut().check_comments = true;
     let mut stack: Vec<Node> = Vec::new();
     let mut root: Option<Node> = None;
-    // The CRS / dimension in force: set by the first srsName / srsDimension seen,
-    // inherited downward (dimension defaults to 2-D when none is declared).
-    let mut inherited_crs = Crs::Crs84;
-    let mut inherited_dim = 2usize;
+    let mut seen_doctype = false;
 
     loop {
+        let at_document_start = reader.buffer_position() == 0;
         match reader.read_event() {
             Err(e) => return Err(GeoError::Parse(format!("GML XML error: {e}"))),
             Ok(Event::Eof) => break,
+            Ok(Event::Decl(_)) if !at_document_start => {
+                return Err(GeoError::Parse(
+                    "GML: XML declaration must come first".to_string(),
+                ));
+            }
+            Ok(Event::DocType(_)) => {
+                if seen_doctype || !stack.is_empty() || root.is_some() {
+                    return Err(GeoError::Parse(
+                        "GML: doctype allowed once before the root".to_string(),
+                    ));
+                }
+                seen_doctype = true;
+            }
             Ok(Event::Start(e)) => {
                 if stack.is_empty() && root.is_some() {
                     return Err(GeoError::Parse("GML: multiple root elements".to_string()));
                 }
-                stack.push(read_element(&e, &mut inherited_crs, &mut inherited_dim)?);
+                stack.push(read_element(&e, stack.last())?);
             }
             Ok(Event::Text(t)) => {
                 let decoded = t
@@ -409,23 +431,23 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
-                let is_whitespace = match reference
-                    .resolve_char_ref()
-                    .map_err(|err| GeoError::Parse(format!("GML reference error: {err}")))?
-                {
-                    Some(c) => is_xml_whitespace(c),
-                    None => {
-                        let name = reference.decode().map_err(|err| {
-                            GeoError::Parse(format!("GML reference error: {err}"))
-                        })?;
-                        if quick_xml::escape::resolve_xml_entity(&name).is_none() {
-                            return Err(GeoError::Parse(format!("GML: unknown entity &{name};")));
-                        }
-                        false
-                    }
-                };
                 if let Some(top) = stack.last_mut() {
-                    top.has_unparsed_text |= !is_whitespace;
+                    match reference
+                        .resolve_char_ref()
+                        .map_err(|err| GeoError::Parse(format!("GML reference error: {err}")))?
+                    {
+                        Some(c) => top.has_unparsed_text |= !is_xml_whitespace(c),
+                        None => {
+                            let name = reference.decode().map_err(|err| {
+                                GeoError::Parse(format!("GML reference error: {err}"))
+                            })?;
+                            // Metadata can carry entity references. Defer the error until a
+                            // geometry builder needs the text, and never count it as blank.
+                            top.has_unresolved_entity |=
+                                quick_xml::escape::resolve_xml_entity(&name).is_none();
+                            top.has_unparsed_text = true;
+                        }
+                    }
                 }
             }
             Ok(Event::End(_)) => {
@@ -450,6 +472,8 @@ fn parse_root(lex: &str) -> Result<Node, GeoError> {
 
 /// Dispatches the root element by local name to the matching geometry builder.
 fn build_geometry(node: &Node) -> Result<Geometry<f64>, GeoError> {
+    // An unresolved entity directly in the geometry could supply positions or members.
+    node.resolved_text()?;
     match node.name.as_str() {
         // Like WKT POINT EMPTY, an empty point uses geo-types' empty MultiPoint.
         "point" => Ok(match build_point(node)? {
@@ -506,8 +530,9 @@ fn has_empty_pos_list(node: &Node) -> bool {
 /// `dim == 3` the third ordinate (Z) is parsed then **dropped**: the crate's
 /// geometry model is 2-D, so 3-D coordinates are projected onto the XY plane
 /// (documented in the module header). sq-47vu
-fn parse_coords(text: &str, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
-    let nums: Vec<f64> = text
+fn parse_coords(node: &Node, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
+    let nums: Vec<f64> = node
+        .resolved_text()?
         .split([' ', '\t', '\n', '\r', ','])
         .filter(|t| !t.is_empty())
         .map(|t| {
@@ -536,23 +561,23 @@ fn parse_coords(text: &str, dim: usize) -> Result<Vec<Coord<f64>>, GeoError> {
 /// `gml:posList` may carry its own `srsDimension`) else the inherited one.
 fn coords_of(node: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     if let Some(pl) = node.child("poslist") {
-        return parse_coords(&pl.text, pl.dim);
+        return parse_coords(pl, pl.dim);
     }
     if let Some(c) = node.child("coordinates") {
         // The GML 2 gml:coordinates element predates srsDimension; it is 2-D.
-        return parse_coords(&c.text, 2);
+        return parse_coords(c, 2);
     }
     let pos: Vec<&Node> = node.children_named("pos").collect();
     if !pos.is_empty() {
         let mut out = Vec::new();
         for p in pos {
-            out.extend(parse_coords(&p.text, p.dim)?);
+            out.extend(parse_coords(p, p.dim)?);
         }
         return Ok(out);
     }
     // A bare element carrying inline text (some encoders put it directly).
     if !node.text.is_empty() {
-        return parse_coords(&node.text, node.dim);
+        return parse_coords(node, node.dim);
     }
     Err(GeoError::Parse(format!(
         "GML <{}>: no gml:pos / gml:posList / gml:coordinates",
@@ -626,12 +651,14 @@ fn build_multipoint(node: &Node) -> Result<MultiPoint<f64>, GeoError> {
     let mut points = Vec::new();
     // gml:pointMember (one Point each) and gml:pointMembers (many Points).
     for member in node.children_named("pointmember") {
+        member.resolved_text()?;
         let p = member.child("point").ok_or_else(|| {
             GeoError::Parse("GML gml:pointMember missing gml:Point".to_string())
         })?;
         points.extend(build_point(p)?);
     }
     for members in node.children_named("pointmembers") {
+        members.resolved_text()?;
         for p in members.children_named("point") {
             points.extend(build_point(p)?);
         }
@@ -648,6 +675,7 @@ fn build_multicurve(node: &Node) -> Result<MultiLineString<f64>, GeoError> {
         .children_named("curvemember")
         .chain(node.children_named("linestringmember"))
     {
+        member.resolved_text()?;
         let ls = member.child("linestring").ok_or_else(|| {
             GeoError::Unsupported(
                 "GML curve member is not a gml:LineString (only SF curves supported)".to_string(),
@@ -656,6 +684,7 @@ fn build_multicurve(node: &Node) -> Result<MultiLineString<f64>, GeoError> {
         lines.push(build_linestring(ls)?);
     }
     for members in node.children_named("curvemembers") {
+        members.resolved_text()?;
         for ls in members.children_named("linestring") {
             lines.push(build_linestring(ls)?);
         }
@@ -674,6 +703,7 @@ fn build_multisurface(node: &Node) -> Result<MultiPolygon<f64>, GeoError> {
         .children_named("surfacemember")
         .chain(node.children_named("polygonmember"))
     {
+        member.resolved_text()?;
         let poly = member.child("polygon").ok_or_else(|| {
             GeoError::Unsupported(
                 "GML surface member is not a gml:Polygon (only SF surfaces supported)".to_string(),
@@ -682,6 +712,7 @@ fn build_multisurface(node: &Node) -> Result<MultiPolygon<f64>, GeoError> {
         polys.push(build_polygon(poly)?);
     }
     for members in node.children_named("surfacemembers") {
+        members.resolved_text()?;
         for poly in members.children_named("polygon") {
             polys.push(build_polygon(poly)?);
         }
@@ -695,13 +726,12 @@ fn build_multisurface(node: &Node) -> Result<MultiPolygon<f64>, GeoError> {
 /// geometry (R16). sq-mzmh
 fn build_geometrycollection(node: &Node) -> Result<GeometryCollection<f64>, GeoError> {
     let mut geoms = Vec::new();
-    for member in node.children_named("geometrymember") {
+    for member in node
+        .children_named("geometrymember")
+        .chain(node.children_named("geometrymembers"))
+    {
+        member.resolved_text()?;
         for child in &member.children {
-            geoms.push(build_geometry(child)?);
-        }
-    }
-    for members in node.children_named("geometrymembers") {
-        for child in &members.children {
             geoms.push(build_geometry(child)?);
         }
     }
@@ -731,7 +761,7 @@ fn build_envelope(node: &Node) -> Result<Polygon<f64>, GeoError> {
     let corner = |which: &str| -> Result<Option<Coord<f64>>, GeoError> {
         match node.child(which) {
             Some(c) => {
-                let pts = parse_coords(&c.text, c.dim)?;
+                let pts = parse_coords(c, c.dim)?;
                 let p = pts.first().ok_or_else(|| {
                     GeoError::Parse(format!("GML gml:Envelope <{}> has no coordinate", which))
                 })?;
@@ -746,10 +776,10 @@ fn build_envelope(node: &Node) -> Result<Polygon<f64>, GeoError> {
             // Fallback: two gml:pos children (lower then upper).
             let pos: Vec<&Node> = node.children_named("pos").collect();
             if pos.len() == 2 {
-                let l = *parse_coords(&pos[0].text, pos[0].dim)?.first().ok_or_else(|| {
+                let l = *parse_coords(pos[0], pos[0].dim)?.first().ok_or_else(|| {
                     GeoError::Parse("GML gml:Envelope: empty gml:pos".to_string())
                 })?;
-                let u = *parse_coords(&pos[1].text, pos[1].dim)?.first().ok_or_else(|| {
+                let u = *parse_coords(pos[1], pos[1].dim)?.first().ok_or_else(|| {
                     GeoError::Parse("GML gml:Envelope: empty gml:pos".to_string())
                 })?;
                 (l, u)
@@ -930,17 +960,17 @@ fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     let center_node = seg
         .child("pos")
         .ok_or_else(|| GeoError::Parse("GML ArcByCenterPoint missing gml:pos centre".to_string()))?;
-    let center = *parse_coords(&center_node.text, center_node.dim)?
+    let center = *parse_coords(center_node, center_node.dim)?
         .first()
         .ok_or_else(|| GeoError::Parse("GML ArcByCenterPoint: empty centre".to_string()))?;
     let num = |name: &str| -> Result<f64, GeoError> {
-        seg.child(name)
-            .map(|n| n.text.trim().parse::<f64>())
-            .transpose()
-            .map_err(|_| {
-                GeoError::Parse(format!("GML ArcByCenterPoint: non-numeric gml:{}", name))
-            })?
-            .ok_or_else(|| GeoError::Parse(format!("GML ArcByCenterPoint missing gml:{}", name)))
+        let node = seg
+            .child(name)
+            .ok_or_else(|| GeoError::Parse(format!("GML ArcByCenterPoint missing gml:{}", name)))?;
+        node.resolved_text()?
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| GeoError::Parse(format!("GML ArcByCenterPoint: non-numeric gml:{}", name)))
     };
     let radius = num("radius")?;
     if !radius.is_finite() || radius <= 0.0 {
@@ -952,7 +982,7 @@ fn densify_arc_by_center(seg: &Node) -> Result<Vec<Coord<f64>>, GeoError> {
     // A missing endAngle, or endAngle == startAngle, is a full circle.
     let end = match seg.child("endangle") {
         Some(n) => n
-            .text
+            .resolved_text()?
             .trim()
             .parse::<f64>()
             .map_err(|_| GeoError::Parse("GML ArcByCenterPoint: non-numeric gml:endAngle".to_string()))?

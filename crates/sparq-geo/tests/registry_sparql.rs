@@ -118,9 +118,75 @@ fn sf_equals_rejects_malformed_empty_gml_attributes() {
     for invalid in [
         r#"'<gml:Point><gml:posList srsDimension="2" srsDimension="2"/></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList srsDimension=2/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:Point><gml:posList label="a<b"/></gml:Point>'^^geo:gmlLiteral"#,
     ] {
         assert_sf_equals(EMPTY_GML, invalid, None);
     }
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<gml:Point label="a&lt;b &amp; c"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_rejects_undeclared_entities_in_empty_gml_attributes() {
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<gml:Point label="&unknown;"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        None,
+    );
+}
+
+#[test]
+fn sf_equals_requires_xml_declaration_at_the_start() {
+    for invalid in [
+        r#"'<Point xmlns="http://www.opengis.net/gml"><posList/></Point><?xml version="1.0"?>'^^geo:gmlLiteral"#,
+        r#"' <?xml version="1.0"?><gml:Point><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<?xml version="1.0"?><?xml version="1.0"?><gml:Point><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
+}
+
+#[test]
+fn sf_equals_allows_one_doctype_in_the_prolog() {
+    for invalid in [
+        r#"'<Point xmlns="http://www.opengis.net/gml"><posList><!DOCTYPE Point></posList></Point>'^^geo:gmlLiteral"#,
+        r#"'<Point xmlns="http://www.opengis.net/gml"><posList/></Point><!DOCTYPE Point>'^^geo:gmlLiteral"#,
+        r#"'<!DOCTYPE Point><!DOCTYPE Point><Point xmlns="http://www.opengis.net/gml"><posList/></Point>'^^geo:gmlLiteral"#,
+    ] {
+        assert_sf_equals(EMPTY_GML, invalid, None);
+    }
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<?xml version="1.0"?><!-- before --><!DOCTYPE Point><Point xmlns="http://www.opengis.net/gml"><posList><!-- inside --></posList></Point><!-- after -->'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+}
+
+#[test]
+fn sf_equals_rejects_malformed_xml_comments() {
+    assert_sf_equals(
+        EMPTY_GML,
+        r#"'<gml:Point><gml:posList><!-- invalid -- comment --></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        None,
+    );
+}
+
+#[test]
+fn sf_equals_skips_entity_references_in_gml_metadata() {
+    let point = r#""POINT(1 2)"^^geo:wktLiteral"#;
+    assert_sf_equals(
+        point,
+        r#"'<!DOCTYPE Point [<!ENTITY label "sample">]><Point xmlns="http://www.opengis.net/gml"><description>&label;</description><pos>1 2</pos></Point>'^^geo:gmlLiteral"#,
+        Some(true),
+    );
+    assert_sf_equals(
+        point,
+        r#"'<!DOCTYPE Point [<!ENTITY label "sample">]><Point xmlns="http://www.opengis.net/gml"><pos>1 &label; 2</pos></Point>'^^geo:gmlLiteral"#,
+        None,
+    );
 }
 
 #[test]
@@ -196,6 +262,33 @@ fn gml_aggregates_with_empty_members_round_trip_through_wkt() {
 }
 
 #[test]
+fn sf_equals_multicurve_with_an_empty_member_using_a_different_dimension() {
+    let empty =
+        r#"<curveMember><LineString><posList srsDimension="3"/></LineString></curveMember>"#;
+    for sibling in ["", empty] {
+        let gml = format!(
+            r#"'<MultiCurve xmlns="http://www.opengis.net/gml" srsDimension="2">{sibling}<curveMember><LineString><posList>0 0 1 1 2 2</posList></LineString></curveMember></MultiCurve>'^^geo:gmlLiteral"#,
+        );
+        assert_sf_equals(
+            r#""LINESTRING(0 0,1 1,2 2)"^^geo:wktLiteral"#,
+            &gml,
+            Some(true),
+        );
+    }
+}
+
+#[test]
+fn sf_equals_multipoint_with_an_empty_member_using_a_different_dimension() {
+    let empty = r#"<pointMember><Point srsDimension="3"><posList/></Point></pointMember>"#;
+    for sibling in ["", empty] {
+        let gml = format!(
+            r#"'<MultiPoint xmlns="http://www.opengis.net/gml" srsDimension="2">{sibling}<pointMember><Point><pos>1 2</pos></Point></pointMember></MultiPoint>'^^geo:gmlLiteral"#,
+        );
+        assert_sf_equals(r#""POINT(1 2)"^^geo:wktLiteral"#, &gml, Some(true));
+    }
+}
+
+#[test]
 fn sf_equals_empty_geometries_across_serializations() {
     assert_sf_equals(
         r#""GEOMETRYCOLLECTION EMPTY"^^geo:wktLiteral"#,
@@ -228,6 +321,8 @@ fn sf_equals_rejects_malformed_or_incompatible_empty_operands() {
         r#"'<gml:Point><gml:posList><![CDATA[&#32;]]></gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList><![CDATA[1 2]]>&#32;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList>&unknown;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
+        r#"'<gml:MultiPoint>&unknown;</gml:MultiPoint>'^^geo:gmlLiteral"#,
+        r#"'<gml:MultiGeometry><gml:geometryMembers>&unknown;</gml:geometryMembers></gml:MultiGeometry>'^^geo:gmlLiteral"#,
         r#"'<gml:Point><gml:posList>&amp;</gml:posList></gml:Point>'^^geo:gmlLiteral"#,
         r#"'<gml:Point srsName="EPSG:3857"><gml:posList/></gml:Point>'^^geo:gmlLiteral"#,
     ] {

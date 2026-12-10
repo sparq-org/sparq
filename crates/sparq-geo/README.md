@@ -63,6 +63,7 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   CRS84. GML `Point` and `LineString` can use a blank `posList` without `count`.
   GML `MultiPoint` and `MultiCurve` omit empty members. Empty geometries have
   undefined dimensions and compare equal via `geof:sfEquals` in compatible CRSs.
+  A GML `srsDimension` declaration applies to its element and descendants.
   `GeoGeometry::to_gml_literal` emits GML 3 Simple Features and preserves CRS axis order.
   The parser also converts `gml:Envelope` to a bounding polygon, approximates arcs
   (`gml:Arc`, `gml:ArcString`, and `gml:CircularArcByCenterPoint`) in `gml:Curve` and

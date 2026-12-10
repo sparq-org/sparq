@@ -54,6 +54,8 @@ contain XML whitespace, including in CDATA or character references. GML
 `MultiPoint` and `MultiCurve` omit empty members when parsed. `geof:sfEquals`
 returns `true` for two empty geometries in compatible CRSs, including mixed WKT
 and GML operands. Dimensions are undefined for empty geometries.
+GML coordinate parsing inherits `srsDimension` from the nearest enclosing
+element that declares it, with an element's own declaration taking precedence.
 
 ## Key APIs
 
