@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::Router;
 use url::Url;
 
-use super::discovery;
+use super::{discovery, AS_METADATA_OAUTH_PATH, AS_METADATA_PATH};
 
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 
@@ -26,8 +26,9 @@ pub fn parse_mount_base_path(value: Option<&str>) -> Result<bool, String> {
 /// Opt in to native base-path mounting around a storage-relative LWS router.
 ///
 /// When enabled, the base must be an absolute HTTP(S) URL with its path in the
-/// form clients send. The origin's health and protected-resource discovery paths
-/// are reserved. Disabled mounts return the storage-relative router directly.
+/// form clients send. Origin-level discovery includes issuer-scoped authorization-server
+/// metadata. The origin's health and discovery paths are reserved where they overlap the
+/// mount. Disabled mounts return the storage-relative router directly.
 pub fn mount_lws_router(app: Router, base_url: &str, enabled: bool) -> Result<Router, String> {
     Ok(prepare_lws_mount(base_url, enabled)?(app))
 }
@@ -73,8 +74,13 @@ fn mount_prefix(base_url: &str) -> Result<Option<String>, String> {
                 .into(),
         );
     }
+    // Storage provisioning requires an IRI. The URL and HTTP parsers accept malformed escapes.
+    oxiri::Iri::parse(base_url).map_err(|e| format!("invalid LWS mount base URL: {e}"))?;
     let prefix = base.path().trim_end_matches('/');
-    if matches!(prefix, "/livez" | "/readyz") || is_origin_metadata(prefix) {
+    if matches!(prefix, "/livez" | "/readyz")
+        || is_origin_metadata(prefix)
+        || issuer_metadata_overlaps_mount(prefix)
+    {
         return Err("invalid LWS mount base URL: path is reserved at the origin".into());
     }
     Ok((!prefix.is_empty()).then(|| prefix.to_owned()))
@@ -85,29 +91,48 @@ fn is_origin_metadata(path: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
+fn issuer_metadata_overlaps_mount(prefix: &str) -> bool {
+    [AS_METADATA_PATH, AS_METADATA_OAUTH_PATH]
+        .into_iter()
+        .any(|metadata| {
+            // Mounting at /.well-known can shadow children with issuer aliases.
+            // An overlap is safe if both paths resolve to the same metadata handler.
+            format!("{metadata}{prefix}")
+                .strip_prefix(prefix)
+                .is_some_and(|suffix| suffix.starts_with('/') && suffix != metadata)
+        })
+}
+
 async fn strip_base_path(State(prefix): State<String>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path();
     // RFC 9728 metadata lives at the origin, before the storage path. Forward it verbatim.
     if is_origin_metadata(path) {
         return next.run(req).await;
     }
-    let Some(suffix) = path.strip_prefix(&prefix) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let suffix = match path.strip_suffix(&prefix) {
+        // RFC 8414 inserts the well-known path before the issuer path. Match this issuer exactly.
+        Some(metadata @ (AS_METADATA_PATH | AS_METADATA_OAUTH_PATH)) => metadata,
+        _ => {
+            let Some(suffix) = path.strip_prefix(&prefix) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if suffix.is_empty() {
+                let location = match req.uri().query() {
+                    Some(query) => format!("{prefix}/?{query}"),
+                    None => format!("{prefix}/"),
+                };
+                return Redirect::permanent(&location).into_response();
+            }
+            if !suffix.starts_with('/')
+                || suffix.starts_with(METADATA)
+                || discovery::has_dot_segments(suffix)
+            {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            suffix
+        }
     };
-    if suffix.is_empty() {
-        let location = match req.uri().query() {
-            Some(query) => format!("{prefix}/?{query}"),
-            None => format!("{prefix}/"),
-        };
-        return Redirect::permanent(&location).into_response();
-    }
-    if !suffix.starts_with('/')
-        || suffix.starts_with(METADATA)
-        || discovery::has_dot_segments(suffix)
-    {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    // Strip exactly once, preserving encoded octets, slash distinctions and the query.
+    // Preserve encoded octets, slash distinctions and the query.
     let path_and_query = match req.uri().query() {
         Some(query) => format!("{suffix}?{query}"),
         None => suffix.to_owned(),
@@ -184,10 +209,16 @@ mod tests {
             "https://storage.example//alice",
             "https://storage.example/team/../alice",
             "https://storage.example/team/%2e/alice/",
+            "https://storage.example/ali%ZZce",
+            "https://storage.example/alice%",
             "https://storage.example/livez/",
             "https://storage.example/readyz",
+            "https://storage.example/.well-known",
+            "https://storage.example/.well-known/",
             "https://storage.example/.well-known/oauth-protected-resource",
             "https://storage.example/.well-known/oauth-protected-resource/alice/",
+            "https://storage.example/.well-known/lws-configuration/.well-known",
+            "https://storage.example/.well-known/oauth-authorization-server/.well-known/",
         ] {
             let result = mount_lws_router(echo(), base, true);
             assert!(
@@ -272,6 +303,11 @@ mod tests {
                 "/team/alice/child",
                 "/child",
             ),
+            (
+                "https://storage.example/.well-known/lws-configuration",
+                "/.well-known/lws-configuration/child",
+                "/child",
+            ),
         ] {
             let response = call(base, true, path).await;
             assert_eq!(response.status(), StatusCode::OK, "{path}");
@@ -300,6 +336,11 @@ mod tests {
             "/alice/%2e./child",
             "/alice/%2E%2e/child",
             "/alice//../child?q=1",
+            "/.well-known/lws-configuration",
+            "/.well-known/lws-configuration/bob",
+            "/.well-known/lws-configuration/alice/",
+            "/.well-known/oauth-authorization-server/ali%63e",
+            "/.well-known/oauth-authorization-server/alice/child",
         ] {
             let response = call("https://storage.example/alice", true, path).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
@@ -321,6 +362,14 @@ mod tests {
             (
                 "/alice/.well-known/lws-configuration",
                 "/.well-known/lws-configuration",
+            ),
+            (
+                "/.well-known/lws-configuration/alice?x=a%2Fb",
+                "/.well-known/lws-configuration?x=a%2Fb",
+            ),
+            (
+                "/.well-known/oauth-authorization-server/alice",
+                "/.well-known/oauth-authorization-server",
             ),
         ] {
             let response = call("https://storage.example/alice", true, path).await;

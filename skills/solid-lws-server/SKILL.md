@@ -1095,8 +1095,10 @@ What the server exposes, all discoverable from the storage description
   `readyz` are never
   given to a member of the root container, because the probes answer those paths. Stored metadata that cannot be read
   makes a request fail with `500` rather than fall back to defaults.
-- **Authorization server**: metadata at `/.well-known/lws-configuration`, keys at
-  `/.well-known/lws/jwks`, and RFC 8693 token exchange at `/.well-known/lws/token`.
+- The authorization server serves metadata at `/.well-known/lws-configuration`, keys at
+  `/.well-known/lws/jwks`, and RFC 8693 token exchange at `/.well-known/lws/token`
+  for an origin-only base. For bases with a path, see
+  [native LWS request mapping](#native-lws-request-mapping).
   A Solid-OIDC ID Token is one carrying `webid` or addressed to `solid`. It must carry a
   `webid` that is an http(s) URL (that WebID is the agent), have an `aud` array holding
   both `solid` and its `azp`, be
@@ -1146,9 +1148,9 @@ What the server exposes, all discoverable from the storage description
   trailing slash), and `bearer_methods_supported: ["header"]`. It omits `resource_name`
   and DPoP algorithm metadata: storage access uses bearer tokens; a DPoP proof on the
   subject-token exchange is a separate operation. AS metadata is also available at
-  `/.well-known/oauth-authorization-server`. Both AS aliases and the protected resource
-  metadata support CORS fetches without credentials. The storage-description pointer
-  serves the existing CID with `Accept: application/lws+cid`.
+  `/.well-known/oauth-authorization-server` for an origin-only base. Both AS aliases
+  and the protected resource metadata support CORS fetches without credentials.
+  The storage-description pointer serves the existing CID with `Accept: application/lws+cid`.
   Every LWS challenge keeps the `Link` with `rel="https://www.w3.org/ns/lws#storage"`.
   The first auth parameter is `resource_metadata`; `realm` equals the storage root and
   access-token audience, and `as_uri` is retained for transitioning clients. An anonymous
@@ -1640,6 +1642,8 @@ one of these setups; both base spellings select the same storage root:
 | `/alice/child` | Proxy forwards `/child` | Native forwards `/child` to LWS |
 | `/alice/alice/child` | Proxy forwards `/alice/child` | Native forwards `/alice/child` to LWS |
 | `/alice/.lws/subscriptions/` | Proxy forwards `/.lws/subscriptions/` | Native forwards `/.lws/subscriptions/` to LWS |
+| `/.well-known/lws-configuration/alice` | Proxy rewrites to `/.well-known/lws-configuration` | Native forwards `/.well-known/lws-configuration` to LWS |
+| `/.well-known/oauth-authorization-server/alice` | Proxy rewrites to `/.well-known/oauth-authorization-server` | Native forwards `/.well-known/oauth-authorization-server` to LWS |
 | `/child` or `/alice-other/child` | Proxy should reject outside its mount | Native returns `404` |
 
 Native mount mode accepts `1`, `true`, `True`, or `TRUE` to enable it, and
@@ -1669,18 +1673,25 @@ Forward `/.well-known/oauth-protected-resource/alice/child` unchanged to the nat
 listener in either configuration. The LWS handler validates the storage scope.
 For the storage root, use `/.well-known/oauth-protected-resource/alice/` with its
 trailing slash. The native health probes `/livez` and `/readyz` are also at the
-origin. Serve the advertised authorization-server metadata, key and token URLs
-beneath `/alice/.well-known/` using the storage mapping.
+origin. Clients derive authorization-server discovery URLs by inserting the
+well-known path before the issuer path. Use the exact configured issuer path
+without its trailing slash in the two origin-level routes in the table. With a
+prefix-stripping proxy, configure those two exact rewrites alongside the storage
+mount and preserve any query. With a native mount, forward those requests unchanged.
+The metadata URLs under `/alice/.well-known/` also work through the storage mount,
+which serves the advertised JWKS and token endpoints. [RFC 8414 §3.1](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1)
 After stripping the mount prefix, paths starting with
 `/.well-known/oauth-protected-resource` and paths containing literal or
 percent-encoded dot segments return `404`.
 
 When enabling the native mount, use an absolute HTTP(S) base URL with a host and
-omit user information, query and fragment. The mount path may contain percent-encoded
-octets and inner slashes. Use a single leading slash and avoid literal or percent-encoded
-dot segments. The native mount reserves the exact paths `/livez` and `/readyz` and the
-`/.well-known/oauth-protected-resource` namespace at the origin. The binary rejects
-unsupported mount bases before provisioning the LWS root and services.
+omit user information, query and fragment. The mount path may contain valid
+percent-encoded octets and inner slashes. Use a single leading slash and avoid
+literal or percent-encoded dot segments. The native mount reserves `/livez`,
+`/readyz`, `/.well-known` and the `/.well-known/oauth-protected-resource` namespace
+at the origin. It also rejects a base if an origin-level issuer discovery URL would
+occupy a storage resource path. The binary validates mount bases before provisioning
+the LWS root and services.
 
 The library router stays storage-relative; native integrations opt in through
 `lws::native_routing::mount_lws_router(app, base_url, enabled)`.

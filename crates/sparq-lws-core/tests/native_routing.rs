@@ -7,6 +7,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::response::Response;
+use axum::routing::any;
 use axum::Router;
 use common::process::{Directory, Process};
 use serde_json::Value;
@@ -19,6 +20,8 @@ use tower::ServiceExt;
 
 const ORIGIN: &str = "https://storage.example";
 const OWNER: &str = "https://owner.example/#me";
+const LWS_METADATA: &str = "/.well-known/lws-configuration";
+const OAUTH_METADATA: &str = "/.well-known/oauth-authorization-server";
 const KEY: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/storage-description/test-key.json"
@@ -106,17 +109,33 @@ impl Routing {
         // nest_service strips precisely one prefix and accepts both root slash forms.
         let prefix = cfg.base_url.strip_prefix(ORIGIN).unwrap();
         let app = if proxy && !prefix.is_empty() {
-            Router::new()
+            let mut proxy = Router::new()
                 .nest_service(prefix, forward.clone())
-                // Origin-level discovery is forwarded unchanged, outside the storage mount.
+                // Protected-resource discovery retains the entire public path.
                 .route_service(
                     "/.well-known/oauth-protected-resource",
                     forward.clone().into_service(),
                 )
                 .route_service(
                     "/.well-known/oauth-protected-resource/{*path}",
-                    forward.into_service(),
-                )
+                    forward.clone().into_service(),
+                );
+            // Rewrite the origin-level issuer path to the upstream metadata route.
+            for metadata in [LWS_METADATA, OAUTH_METADATA] {
+                let upstream = forward.clone();
+                proxy = proxy.route(
+                    &format!("{metadata}{prefix}"),
+                    any(move |mut request: Request| async move {
+                        let target = match request.uri().query() {
+                            Some(query) => format!("{metadata}?{query}"),
+                            None => metadata.to_owned(),
+                        };
+                        *request.uri_mut() = target.parse().unwrap();
+                        upstream.oneshot(request).await.unwrap()
+                    }),
+                );
+            }
+            proxy
         } else {
             forward
         };
@@ -199,7 +218,11 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
     );
 
     // Follow Location from both a resource create and a container create.
-    for (slug, container) in [("child", false), ("alice", true)] {
+    for (slug, container) in [
+        ("child", false),
+        ("oauth-protected-resource", false),
+        ("alice", true),
+    ] {
         let mut headers = vec![
             ("authorization", auth.as_str()),
             ("slug", slug),
@@ -309,10 +332,11 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
             metadata,
             format!("{ORIGIN}/.well-known/oauth-protected-resource{suffix}")
         );
-        assert_eq!(
-            json(server.call("GET", metadata, &[], "").await).await["resource"],
-            resource
-        );
+        let protected = json(server.call("GET", metadata, &[], "").await).await;
+        assert_eq!(protected["resource"], resource);
+        if target == root {
+            exercise_issuer_discovery(server, &protected).await;
+        }
     }
     let body = serde_json::json!({"@context": ["https://www.w3.org/ns/lws/v1"], "type": "WebhookSubscription", "topic": [format!("{root}alice/")], "inbox": "https://inbox.example/in"}).to_string();
     let response = server
@@ -338,19 +362,34 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
             .status(),
         StatusCode::NO_CONTENT
     );
+}
 
-    let as_metadata = json(
-        server
-            .call(
-                "GET",
-                &format!("{}/.well-known/lws-configuration", server.base),
-                &[],
-                "",
-            )
-            .await,
-    )
-    .await;
-    assert_eq!(as_metadata["issuer"], server.base);
+async fn exercise_issuer_discovery(server: &Routing, protected: &Value) {
+    let issuer = protected["authorization_servers"][0].as_str().unwrap();
+    assert_eq!(issuer, server.base);
+    let issuer_url = url::Url::parse(issuer).unwrap();
+    let discover = |metadata_path| {
+        let mut url = issuer_url.clone();
+        url.set_path(&format!(
+            "{metadata_path}{}",
+            issuer_url.path().trim_end_matches('/')
+        ));
+        url
+    };
+    let url = discover(LWS_METADATA);
+    let response = server.call("GET", url.as_str(), &[], "").await;
+    assert_eq!(response.status(), StatusCode::OK, "{url}");
+    let as_metadata = json(response).await;
+    assert_eq!(as_metadata["issuer"], issuer);
+    for alias in [
+        discover(OAUTH_METADATA).to_string(),
+        format!("{issuer}{LWS_METADATA}"),
+        format!("{issuer}{OAUTH_METADATA}"),
+    ] {
+        let response = server.call("GET", &alias, &[], "").await;
+        assert_eq!(response.status(), StatusCode::OK, "{alias}");
+        assert_eq!(json(response).await, as_metadata, "{alias}");
+    }
     let jwks = json(
         server
             .call("GET", as_metadata["jwks_uri"].as_str().unwrap(), &[], "")
@@ -358,18 +397,18 @@ async fn exercise_advertised_urls(server: &Routing, native_mount: bool) {
     )
     .await;
     assert!(!jwks["keys"].as_array().unwrap().is_empty());
-    assert_eq!(
-        server
-            .call(
-                "GET",
-                as_metadata["token_endpoint"].as_str().unwrap(),
-                &[],
-                ""
-            )
-            .await
-            .status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
+    let response = server
+        .call(
+            "POST",
+            as_metadata["token_endpoint"].as_str().unwrap(),
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "grant_type=password",
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(error["error"], "unsupported_grant_type");
 }
 
 #[tokio::test]
@@ -379,6 +418,8 @@ async fn native_router_and_proxy_follow_advertised_urls_without_a_listener() {
         format!("{ORIGIN}/"),
         format!("{ORIGIN}/alice"),
         format!("{ORIGIN}/alice/"),
+        format!("{ORIGIN}/team/alice/"),
+        format!("{ORIGIN}/team/ali%63e/"),
     ] {
         for native_mount in [true, false] {
             let mount = native_routing::prepare_lws_mount(&base, native_mount).unwrap();
@@ -520,8 +561,13 @@ fn native_mount_rejects_unsupported_base_before_listening() {
     let directory = Directory::new();
     let key = directory.0.join("as-key.json");
     for (base, reason) in [
-        ("https://storage.example/livez/", "reserved"),
-        ("https://storage.example//", "single leading slash"),
+        ("https://storage.example/livez/", Some("reserved")),
+        ("https://storage.example//", Some("single leading slash")),
+        ("https://storage.example/.well-known", Some("reserved")),
+        ("https://storage.example/.well-known/", Some("reserved")),
+        ("https://storage.example/ali%ZZce", Some("percent encoding")),
+        ("https://storage.example/alice%", Some("percent encoding")),
+        ("https://storage.example/ali%63e/", None),
     ] {
         let output = Process::start(
             env!("CARGO_BIN_EXE_sparq-lws-core"),
@@ -531,16 +577,32 @@ fn native_mount_rejects_unsupported_base_before_listening() {
                 ("SOLID_SERVER_BASE_URL", base),
                 ("SOLID_SERVER_LWS_MOUNT_BASE_PATH", "1"),
                 ("SOLID_SERVER_LWS_AS_KEY_FILE", key.to_str().unwrap()),
+                (
+                    "PSS_SPARQ_BACKEND",
+                    if cfg!(feature = "embedded-sparq") {
+                        "embedded"
+                    } else {
+                        "memory"
+                    },
+                ),
             ],
         )
         .finish();
         assert!(!output.status.success());
         let message = String::from_utf8(output.stderr).unwrap();
-        assert!(message.contains("invalid LWS mount base URL"), "{message}");
-        assert!(message.contains(reason), "{message}");
-        assert!(
-            !key.exists(),
-            "startup provisioned a signing key for {base}"
-        );
+        if let Some(reason) = reason {
+            assert!(
+                message.contains("invalid LWS mount base URL"),
+                "{base}: {message}"
+            );
+            assert!(message.contains(reason), "{base}: {message}");
+            assert!(
+                !key.exists(),
+                "startup provisioned a signing key for {base}"
+            );
+        } else {
+            assert!(message.contains("invalid port value"), "{base}: {message}");
+            assert!(key.is_file(), "startup skipped provisioning for {base}");
+        }
     }
 }
