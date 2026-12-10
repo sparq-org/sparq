@@ -1467,12 +1467,12 @@ What the server exposes, all discoverable from the storage description
   create needs none: its metadata is written before its content and removed after it, so no
   stop leaves content without its metadata. A container listing never shows a change in
   flight to a member: quiet listings share the container lock and only try member locks.
-  A busy member or a generation change discards that attempt and redoes the listing once
-  under the exclusive container lock, taking no member locks. Acquiring that lock uses the
-  usual lock wait; a timeout answers `503` with `Retry-After`. Member changes hold that
-  container through commit or put-back; the fair queue lets the fallback finish while new
-  changes keep arriving. A resource set aside for recovery still answers `503`. A
-  container whose modification time has not yet been, or could not be, moved on after a
+  When a listing encounters a busy member or detects an overlapping change, the server
+  discards that attempt and redoes the listing once under the exclusive container lock.
+  The fallback skips member locks. Member changes hold the container through commit or
+  put-back. If acquiring the exclusive lock exceeds the usual lock wait, the server returns
+  `503` with `Retry-After`. A resource set aside for recovery still answers `503`.
+  A container whose modification time has not yet been, or could not be, moved on after a
   change has no `Last-Modified` until it is, so `If-Modified-Since` never answers `304`
   on a stale date. A listing's `Last-Modified` is the latest of the container's own time and
   every member's, so a change whose touch a stop lost still moves it on; a member whose time the
