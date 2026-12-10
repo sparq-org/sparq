@@ -11,7 +11,7 @@ use sparq_query_protocol::*;
 use sparq_zk_query::credential::SuiteEncoder as FixtureEncoder;
 use sparq_zk_query::{
     answer::Answer,
-    capacity::Bounds,
+    capacity::{Bounds, BucketPolicy},
     envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
     request::{Request, SignatureMode, PROFILE},
@@ -92,18 +92,21 @@ fn authenticated_request_with_policy(
     key: Vec<u8>,
     policy: PolicyInput,
 ) -> Result<Request, Error> {
-    let mut spec = request_spec(&stored);
-    let mut requirements = requirements_spec(&spec.requirements);
-    requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
-    requirements.accepted_suites = vec![id(sparq_zk_query::request::SUITE)];
-    spec.requirements = QueryRequirements::new(requirements).unwrap();
     Request::new_authenticated_with_envelope(
-        StoredRequest::new(spec).unwrap(),
+        authenticated_stored(&stored),
         bounds,
         key,
         policy,
         None,
     )
+}
+fn authenticated_stored(stored: &StoredRequest) -> StoredRequest {
+    let mut spec = request_spec(stored);
+    let mut requirements = requirements_spec(&spec.requirements);
+    requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
+    requirements.accepted_suites = vec![id(sparq_zk_query::request::SUITE)];
+    spec.requirements = QueryRequirements::new(requirements).unwrap();
+    StoredRequest::new(spec).unwrap()
 }
 
 #[derive(Default)]
@@ -278,6 +281,22 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
             entry["example"]["name"] == "join-two-credentials"
                 && entry["vkSha256"] == format!("{:x}", Sha256::digest(&prepared.verification_key))
         }));
+    let validity_query = "ASK {?s <urn:p> ?x}";
+    let validity_plan = compiler
+        .prepare_with_envelope_features(
+            validity_query,
+            B,
+            None,
+            OpeningProfile::Solid,
+            EnvelopeFeatures {
+                validity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut buckets = BucketPolicy::catalogue().unwrap().clone();
+    buckets.allow_plan(&validity_plan.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
     let second_key = sig::SecretKey::from_seed(21);
     let second_member = TrustMember {
         issuer: oxrdf::NamedNode::new("urn:issuer:2").unwrap(),
@@ -436,29 +455,15 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
     assert_eq!(verify(&root_only, &presentation).unwrap(), expected);
     assert_eq!(store.0.lock().unwrap().len(), 1);
 
-    let query = "ASK {?s <urn:p> ?x}";
-    let features = EnvelopeFeatures {
-        validity: true,
-        ..Default::default()
-    };
-    let prepared = compiler
-        .prepare_with_envelope_features(query, B, None, OpeningProfile::Solid, features)
-        .unwrap();
-    let mut spec = request_spec(&stored(&prepared, query, 8, audience.as_str(), None));
-    let mut requirements = requirements_spec(&spec.requirements);
-    requirements.source_evidence = Some(SourceEvidence::IssuerAuthenticated);
-    requirements.accepted_suites = vec![id(sparq_zk_query::request::SUITE)];
-    spec.requirements = QueryRequirements::new(requirements).unwrap();
     let policy = sparq_zk_query::envelope_policy::PolicyInput {
         validity_time: Some(NOW * 1000),
         ..canonical_policy()
     };
-    let request = Request::new_authenticated_with_envelope(
-        StoredRequest::new(spec).unwrap(),
+    let request = authenticated_request_with_policy(
+        stored(&validity_plan, validity_query, 8, audience.as_str(), None),
         B,
-        prepared.verification_key,
+        validity_plan.verification_key,
         policy,
-        None,
     )
     .unwrap()
     .with_signature_mode(SignatureMode::Revealed)
@@ -497,6 +502,9 @@ fn native_proof_reconstructs_inputs_and_consumes_only_after_acceptance() {
         .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
     let query = "SELECT ?s WHERE {?s <urn:p> ?x}";
     let prepared = compiler.prepare(query, B).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
     let prepared_again = compiler.prepare(query, B).unwrap();
     assert_eq!(prepared.verification_key, prepared_again.verification_key);
     let separate = tempfile::tempdir().unwrap();
@@ -798,23 +806,29 @@ fn n0_native_proof_profile_matches_the_engine_and_refuses_altered_answers() {
         Err(std::env::VarError::NotPresent) => None,
         Err(std::env::VarError::NotUnicode(_)) => panic!("invalid native proof profile"),
     };
+    let case_bounds = |case: &fixture_support::N0Case| Bounds {
+        credentials: case.sources.len() as u32,
+        rows_per_table: if matches!(case.name, "projection-bag" | "distinct") {
+            8
+        } else {
+            B.rows_per_table
+        },
+        ..B
+    };
     let cases =
         native_proof_cases(profile.as_deref()).expect("native proof profile is full or smoke");
+    let mut buckets = BucketPolicy::default();
+    for case in &cases {
+        buckets.allow_plan(&sparq_zk_query::lower::lower(case.query, case_bounds(case)).unwrap());
+    }
+    let compiler = compiler.with_bucket_policy(buckets);
     eprintln!(
         "Native proof profile: {}",
         profile.as_deref().unwrap_or("full")
     );
     let store = Store::default();
     for (index, case) in cases.into_iter().enumerate() {
-        let bounds = Bounds {
-            credentials: case.sources.len() as u32,
-            rows_per_table: if matches!(case.name, "projection-bag" | "distinct") {
-                8
-            } else {
-                B.rows_per_table
-            },
-            ..B
-        };
+        let bounds = case_bounds(&case);
         let start = std::time::Instant::now();
         let prepared = compiler.prepare(case.query, bounds).unwrap();
         let prepare_seconds = start.elapsed().as_secs_f64();
@@ -1219,10 +1233,28 @@ fn shape_cache_reuses_constants_and_invalidates_library_revisions() {
             .count()
     };
     let original = compiler.prepare("ASK {?s <urn:p> ?x}", B).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&original.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
     assert_eq!(entries(), 1);
     let other_constants = compiler.prepare("ASK {?v <urn:q> ?y}", B).unwrap();
     assert_eq!(original.verification_key, other_constants.verification_key);
     assert_eq!(entries(), 1);
+    let tighter = compiler
+        .prepare(
+            "ASK {?s <urn:p> ?x}",
+            Bounds {
+                rows_per_table: 3,
+                ..B
+            },
+        )
+        .unwrap();
+    assert_ne!(original.plan.hash(), tighter.plan.hash());
+    assert!(
+        original.artifact["bytecode"] != tighter.artifact["bytecode"],
+        "different bound checks generate different programs"
+    );
+    assert_eq!(entries(), 2);
     use std::io::Write;
     writeln!(
         std::fs::OpenOptions::new()
@@ -1248,7 +1280,7 @@ fn shape_cache_reuses_constants_and_invalidates_library_revisions() {
     std::fs::write(path, source.replace(old, new)).unwrap();
     let changed = compiler.prepare("ASK {?s <urn:p> ?x}", B).unwrap();
     assert_ne!(original.verification_key, changed.verification_key);
-    assert_eq!(entries(), 3);
+    assert_eq!(entries(), 4);
     assert_eq!(
         compiler
             .prove(
@@ -1434,6 +1466,236 @@ fn stored_request_reconstructs_per_table_row_bounds() {
         make(Some(&rows[1..])).unwrap_err(),
         Error::Capacity("per-table row bounds".into())
     );
+}
+
+#[test]
+fn holder_refuses_unlisted_row_buckets_before_proving() {
+    use sparq_zk_query::{lower::lower, plan_closed::with_row_bounds};
+
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?o }";
+    let make = |query: &str, bounds: Bounds, rows: &[u32]| {
+        let plan = with_row_bounds(lower(query, bounds).unwrap(), bounds, rows).unwrap();
+        let key = vec![41; 8];
+        let prepared = Prepared {
+            descriptor: sparq_zk_query::request::descriptor(&plan, &key).unwrap(),
+            plan,
+            verification_key: key.clone(),
+            artifact: serde_json::Value::Null,
+        };
+        Request::new_authenticated_with_envelope_profile_and_table_rows(
+            authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None)),
+            bounds,
+            key,
+            canonical_policy(),
+            None,
+            Default::default(),
+            Some(rows),
+        )
+        .unwrap()
+    };
+
+    let allowed = make(query, B, &[2, 4]);
+    let swapped = make(query, B, &[4, 2]);
+    let other_shape = make("SELECT ?s WHERE { ?s ?p ?o }", B, &[2, 4]);
+    let wider = make(
+        query,
+        Bounds {
+            rows_per_table: 5,
+            ..B
+        },
+        &[2, 4],
+    );
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&allowed.plan().unwrap());
+
+    // The empty library directory makes any attempt to compile a proving program fail.
+    let library = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let compiler = Compiler::new(work.path(), library.path()).unwrap();
+    assert_eq!(
+        compiler.holder_plan(&allowed).unwrap_err(),
+        Error::RowBucketsNotAllowed
+    );
+    let compiler = compiler.with_bucket_policy(buckets);
+    let approved_plan = compiler.holder_plan(&allowed).unwrap();
+    assert_eq!(
+        approved_plan
+            .nodes()
+            .iter()
+            .map(|node| node.output.capacity)
+            .collect::<Vec<_>>(),
+        [2, 4]
+    );
+    sparq_zk_query::codegen::generate(&approved_plan).unwrap();
+    assert_eq!(approved_plan.hash(), wider.plan().unwrap().hash());
+
+    let clock = || panic!("holder refusal must precede the proof clock");
+    for denied in [&swapped, &other_shape, &wider] {
+        assert_eq!(
+            compiler
+                .prove(denied, &[], &[], &FixtureEncoder, [3; 32], clock)
+                .unwrap_err(),
+            Error::RowBucketsNotAllowed
+        );
+        assert_eq!(
+            compiler
+                .prove_with_envelope(
+                    denied,
+                    &[],
+                    &[],
+                    [3; 32],
+                    &sparq_zk_query::witness::EnvelopeWitness::default(),
+                    clock,
+                )
+                .unwrap_err(),
+            Error::RowBucketsNotAllowed
+        );
+    }
+    assert_eq!(work.path().read_dir().unwrap().count(), 0);
+
+    assert!(matches!(
+        compiler.prove(&allowed, &[], &[], &FixtureEncoder, [3; 32], clock),
+        Err(Error::Infrastructure(_))
+    ));
+
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&approved_plan);
+    buckets.allow_plan(&swapped.plan().unwrap());
+    let compiler = compiler.with_bucket_policy(buckets);
+    assert_eq!(compiler.holder_plan(&allowed).unwrap(), approved_plan);
+    assert_eq!(
+        compiler.holder_plan(&swapped).unwrap(),
+        swapped.plan().unwrap()
+    );
+    assert_eq!(
+        compiler.holder_plan(&other_shape).unwrap_err(),
+        Error::RowBucketsNotAllowed
+    );
+}
+
+#[test]
+fn holder_defaults_to_the_catalogue_row_policy() {
+    let query = "ASK {}";
+    let make = |rows_per_table| {
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential: 2,
+            rows_per_table,
+        };
+        let plan = sparq_zk_query::lower::lower(query, bounds).unwrap();
+        let key = vec![41; 8];
+        let prepared = Prepared {
+            descriptor: sparq_zk_query::request::descriptor(&plan, &key).unwrap(),
+            plan,
+            verification_key: key.clone(),
+            artifact: serde_json::Value::Null,
+        };
+        authenticated_request(stored(&prepared, query, 9, "urn:verifier", None), bounds, key)
+            .unwrap()
+    };
+    let allowed = make(1);
+    let denied = make(2);
+    let allowed_plan = allowed.plan().unwrap();
+    assert_ne!(allowed_plan.hash(), denied.plan().unwrap().hash());
+    let work = tempfile::tempdir().unwrap();
+    let compiler = Compiler::new(work.path(), work.path()).unwrap();
+    assert_eq!(compiler.holder_plan(&allowed).unwrap(), allowed_plan);
+    assert_eq!(
+        compiler
+            .prove(&denied, &[], &[], &FixtureEncoder, [3; 32], || NOW)
+            .unwrap_err(),
+        Error::RowBucketsNotAllowed
+    );
+    let compiler = compiler.with_bucket_policy(BucketPolicy::default());
+    assert_eq!(
+        compiler.holder_plan(&allowed).unwrap_err(),
+        Error::RowBucketsNotAllowed
+    );
+}
+
+#[test]
+fn compiler_is_unwind_safe() {
+    fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+    assert_unwind_safe::<Compiler>();
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn holder_keeps_interpreter_capacity_details_local() {
+    use std::sync::Arc;
+
+    let Some(gate) = support::gate(
+        "holder_keeps_interpreter_capacity_details_local",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(work.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "SELECT ?s WHERE { ?s <urn:p> ?x . ?s <urn:q> ?y }";
+    let buckets = [4, 2, 4, 4];
+    let prepared = compiler
+        .prepare_with_table_rows(
+            query,
+            B,
+            None,
+            Default::default(),
+            Default::default(),
+            Some(&buckets),
+        )
+        .unwrap();
+    let request = Request::new_authenticated_with_envelope_profile_and_table_rows(
+        authenticated_stored(&stored(&prepared, query, 9, "urn:verifier", None)),
+        B,
+        prepared.verification_key,
+        canonical_policy(),
+        None,
+        Default::default(),
+        Some(&buckets),
+    )
+    .unwrap();
+    let mut policy = BucketPolicy::default();
+    policy.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(policy);
+    let cases = [
+        (5, 0, "operator output"),
+        (1, 3, "per-table operator output"),
+        (3, 2, "join output"),
+    ];
+    let credentials = cases.map(|(p, q, _)| {
+        let graph: String = [("p", p), ("q", q)]
+            .into_iter()
+            .flat_map(|(predicate, count)| {
+                (0..count).map(move |i| format!("<urn:s> <urn:{predicate}> <urn:o{i}> .\n"))
+            })
+            .collect();
+        [authenticated::canonical_sign(&graph, 0)]
+    });
+    let check = |compiler: &Compiler| {
+        for data in &credentials {
+            let error = compiler
+                .prove(&request, data, &[], &FixtureEncoder, [3; 32], || NOW)
+                .unwrap_err();
+            assert_eq!(error, Error::EvaluationCapacity);
+            assert_eq!(error.to_string(), "capacity refusal");
+        }
+    };
+    check(&compiler);
+    let diagnostics = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&diagnostics);
+    let compiler = compiler.with_capacity_diagnostics(move |reason| {
+        captured.lock().unwrap().push(reason.to_owned());
+    });
+    check(&compiler);
+    assert_eq!(
+        *diagnostics.lock().unwrap(),
+        cases.map(|(_, _, detail)| detail)
+    );
+    support::complete(gate);
 }
 
 #[test]

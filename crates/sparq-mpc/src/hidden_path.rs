@@ -182,11 +182,10 @@
 //! The chain / union stage draws every sharing through the
 //! [`crate::randomness::DistributedRandomness`] seam: each hop equality via the
 //! [`crate::compare`] `*_through` chain and each AND / OR via
-//! [`crate::shamir::degree_reduce_through`]. The single-dealer simulation's chain
-//! / union draws are unchanged from the pre-seam code (a seeded prefix pin test);
-//! a source that cannot share a holder's own input (PRSS today) makes every path
-//! fail closed. The final
-//! oblivious output stage draws from the SAME source
+//! [`crate::shamir::degree_reduce_through`]. Seeded tests pin the current
+//! full-width draw prefixes for both the chain and union. A source that cannot
+//! share a holder's own input (PRSS today) makes every path fail closed. The final
+//! oblivious output stage draws from the same source
 //! (`oblivious_join::oblivious_set_output_through`), so one continuous
 //! source covers the whole operator — and because that stage always shares the
 //! real-row tag and the payload limbs, even the shapes whose chain stage draws
@@ -888,21 +887,14 @@ pub fn eval_exact_k_chain_hidden_slots(
     )
 }
 
-/// [`eval_exact_k_chain_hidden_slots`] with the chain stage's randomness drawn
-/// through the [`DistributedRandomness`] seam (sq-yyro, issue #6117): every hop
-/// equality via the [`crate::compare`] `*_through` chain and every AND / OR via
-/// [`shamir::degree_reduce_through`]. Under the single-dealer simulation the
-/// REVEALED multiset and the modelled cost are unchanged from the pre-seam code,
-/// and the chain prefix of the draw transcript is pinned unchanged; the revealed
-/// slot ORDER moved, since the shuffle now samples a different point of one
-/// continuous keystream rather than a second dealer's fresh one. A source
-/// whose `(n, t)` differs from `backend`'s is refused
+/// [`eval_exact_k_chain_hidden_slots`] with one continuous [`DistributedRandomness`]
+/// source for full-width hop equality, AND / OR degree reduction, and oblivious
+/// output ([`oblivious_set_output_through`]). The shuffle draws from the same
+/// source after the chain stage.
+///
+/// A source whose `(n, t)` differs from `backend`'s is refused
 /// ([`require_source_matches`]); a source that cannot share a holder's own input
-/// (PRSS today) makes the evaluation fail closed with that source's error. The
-/// oblivious output stage draws from the SAME `source`
-/// ([`oblivious_set_output_through`]) — one continuous source for the whole
-/// operator, where it previously minted a second dealer from `backend` and
-/// restarted the keystream.
+/// (PRSS today) makes the evaluation fail closed with that source's error.
 pub(crate) fn eval_exact_k_chain_hidden_slots_through(
     source: &mut dyn DistributedRandomness,
     backend: &ShamirBackend,

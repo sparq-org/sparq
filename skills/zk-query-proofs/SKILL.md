@@ -243,6 +243,20 @@ Generate a supplied-cell operator program directly from the lowered plan with
 when a test needs an unauthenticated fixture request. Authenticated proofs require
 an authenticated request.
 
+Native holders start with the published Node catalogue's row bucket allow-list.
+For a custom list, start with `capacity::BucketPolicy::default()`, call
+`allow_plan(&plan)` for each independently selected plan and pass the policy to
+`Compiler::with_bucket_policy`. `Compiler::holder_plan(&request)` checks the
+request's plan hash and public row limit. `prove` and `prove_with_envelope`
+return `Error::RowBucketsNotAllowed` on a policy miss before compiling or
+generating a witness. An interpreter capacity failure returns
+`Error::EvaluationCapacity` from both proving methods. To inspect the reason
+locally, configure `Compiler::with_capacity_diagnostics` with a callback that
+implements `UnwindSafe` and `RefUnwindSafe`. These bounds let callers keep using
+`Compiler` with `catch_unwind`. Use the plan hash to identify generated source
+and include the exact public row limit when approving requests. See the
+[query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
+
 The query crate's `envelope_policy::{PolicyInput, derive, public_words}` helper
 prepares the agreed public policy extension from typed stored-policy input.
 `TrustMember` binds issuer, verification method, suite and key; `HolderBinding`

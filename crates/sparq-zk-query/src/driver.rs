@@ -3,7 +3,7 @@
 
 use crate::{
     answer::Answer,
-    capacity::{Bounds, OpeningProfile},
+    capacity::{Bounds, BucketPolicy, OpeningProfile},
     codegen,
     credential::{Credential, SuiteEncoder},
     interp::{self, EncodeTerm},
@@ -19,6 +19,7 @@ use sparq_zk_compose::driver::ProgramProver;
 use std::{
     collections::BTreeMap,
     fs,
+    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -38,12 +39,16 @@ struct CacheKey {
     library: [u8; 32],
 }
 
-/// In-process key cache indexed by shape hash and invalidated when trusted
-/// library source changes. Keys are derived locally, never loaded from a request.
+type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
+/// In-process key cache indexed by plan hash and trusted library source.
+/// Keys are derived locally.
 pub struct Compiler {
     root: PathBuf,
     zk: PathBuf,
     crs_path: Option<PathBuf>,
+    bucket_policy: BucketPolicy,
+    capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
 
@@ -51,6 +56,7 @@ impl Compiler {
     /// Both directories are local configuration. `zk` is the repository's trusted
     /// library tree; `root` holds private, isolated generated workspaces.
     /// Choose `root` outside any existing Nargo workspace.
+    /// The holder policy starts with the published catalogue.
     pub fn new(root: impl Into<PathBuf>, zk: impl Into<PathBuf>) -> Result<Self, Error> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(infrastructure)?;
@@ -58,6 +64,8 @@ impl Compiler {
             root,
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
+            bucket_policy: BucketPolicy::catalogue()?.clone(),
+            capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
     }
@@ -65,6 +73,28 @@ impl Compiler {
     pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.crs_path = Some(path.into());
         self
+    }
+    /// Replace the catalogue defaults with the holder's locally configured allow-list.
+    pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
+        self.bucket_policy = policy;
+        self
+    }
+
+    /// Receive interpreter capacity details in a holder-local callback.
+    /// The callback must be unwind-safe so the compiler can be used in `catch_unwind`.
+    pub fn with_capacity_diagnostics(
+        mut self,
+        diagnostic: impl Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.capacity_diagnostic = Some(Box::new(diagnostic));
+        self
+    }
+
+    /// Reconstruct and check the request's plan against the holder's row bucket policy.
+    pub fn holder_plan(&self, request: &Request) -> Result<Plan, Error> {
+        let plan = request.plan()?;
+        self.bucket_policy.check(&plan)?;
+        Ok(plan)
     }
     pub fn prepare(&self, query: &str, bounds: Bounds) -> Result<Prepared, Error> {
         let plan = lower(query, bounds)?;
@@ -221,7 +251,7 @@ impl Compiler {
         now: impl Fn() -> u64,
     ) -> Result<Presentation, Error> {
         let envelope = request.envelope_inputs()?;
-        let plan = request.plan()?;
+        let plan = self.holder_plan(request)?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
@@ -244,7 +274,11 @@ impl Compiler {
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
         let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let trace = interp::evaluate_dataset(&plan, &dataset, encoder)?;
+        let trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
+            if let Some(diagnostic) = &self.capacity_diagnostic {
+                diagnostic(reason);
+            }
+        })?;
         let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
         let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;

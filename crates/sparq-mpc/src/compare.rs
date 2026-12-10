@@ -88,7 +88,7 @@
 //! the per-bit products against it are LOCAL affine maps on the secret bit sharings
 //! (no extra multiplication round) — the cheaper path, and the headline £100k path.
 //!
-//! ## Range precondition (no field wraparound) — fail-closed
+//! ## Scalar comparison range precondition — fail-closed
 //!
 //! The comparison is over the INTEGERS, recovered from the field bits, so it is
 //! exact only while the values fit in the `L` bits we decompose and never wrap the
@@ -99,6 +99,8 @@
 //! "values fit the field, no wrap" assumption the secure sum already relies on
 //! (see [`crate::field`] doc), made explicit and checked here because a comparison
 //! — unlike a sum — is meaningless if a value silently wrapped.
+//! Key ordering and equality use all the bits of the canonical field
+//! representative. Their circuits compare individual bits in the field.
 //!
 //! ## Security model — honest-majority, semi-honest (NOT malicious)
 //!
@@ -121,20 +123,23 @@
 //! same future seam the rest of the backend defers
 //! (`research/mpc-security-models-and-benchmarks.md` §3, §8 steps 5–6).
 
-use crate::field::Fp;
+use crate::field::{Fp, P};
 use crate::partial::{HolderId, MpcError, PartialResult};
 use crate::randomness::{
     checked_shared_nonzero_mask, checked_vss_own_input, DistributedRandomness,
 };
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
 
-/// Bit-width the comparison decomposes operands into. `p = 2^61 − 1`, so a value
-/// `< 2^60` is canonical and the integer comparison recovered from its bits is
+/// Bit-width for scalar greater-than and threshold comparisons. `p = 2^61 − 1`,
+/// so a value `< 2^60` is canonical and the comparison recovered from its bits is
 /// exact (no modular wraparound). Operands `>= 2^60` are rejected fail-closed.
 pub const COMPARE_BITS: usize = 60;
 
-/// The exclusive upper bound an operand must respect: `2^60`.
+/// Scalar greater-than and threshold operands must be below `2^60`.
 pub const COMPARE_MAX_EXCLUSIVE: u64 = 1u64 << COMPARE_BITS;
+
+/// Width of the canonical field representatives used as keys.
+pub(crate) const KEY_BITS: usize = (P - 1).ilog2() as usize + 1;
 
 // =============================================================================
 // sq-g7t5 — in-MPC bit-decomposition of an EXISTING secret-shared sum
@@ -273,7 +278,8 @@ fn const_sharing(n: usize, c: Fp) -> Vec<Share> {
 
 /// Decompose a secret value (held in cleartext here ONLY because this routine
 /// plays ALL parties in one process, exactly like the dealer that shares it) into
-/// `COMPARE_BITS` secret-shared bits, LSB-first (`out[k]` = sharing of bit `k`).
+/// `width` secret-shared bits, LSB-first (`out[k]` = sharing of bit `k`).
+/// The caller supplies a width that covers the operand's range.
 /// Each bit is a fresh degree-`t` sharing of a 0/1. The cleartext value is used
 /// ONLY to deal the bit shares — it is never opened or returned, mirroring
 /// [`ShamirDealer::share`].
@@ -290,9 +296,10 @@ fn share_bits(
     source: &mut dyn DistributedRandomness,
     n: usize,
     v: Fp,
+    width: usize,
 ) -> Result<Vec<Vec<Share>>, MpcError> {
     let raw = v.value();
-    (0..COMPARE_BITS)
+    (0..width)
         .map(|k| {
             let bit = (raw >> k) & 1;
             checked_vss_own_input(source, n, Fp::new(bit))
@@ -353,14 +360,13 @@ fn greater_than_bits(
     a_bits: &[Vec<Share>],
     b_bits: &[Vec<Share>],
 ) -> Result<Vec<Share>, MpcError> {
+    debug_assert_eq!(a_bits.len(), b_bits.len());
     let n = source.parties();
     // gt accumulates the verdict; eq tracks "all higher bits equal so far".
     let mut gt = const_sharing(n, Fp::zero()); // [0]
     let mut eq = const_sharing(n, Fp::one()); // [1]
 
-    for k in (0..COMPARE_BITS).rev() {
-        let a_k = &a_bits[k];
-        let b_k = &b_bits[k];
+    for (a_k, b_k) in a_bits.iter().zip(b_bits).rev() {
         // term = eq · (a_k ∧ ¬b_k) : contributes 1 only at the first MSB-down bit
         // where a_k=1, b_k=0 while everything above was equal.
         let a_gt_b_here = secret_and_not(source, a_k, b_k)?;
@@ -1219,12 +1225,33 @@ pub(crate) fn secure_greater_than_through(
     a: Fp,
     b: Fp,
 ) -> Result<Vec<Share>, MpcError> {
-    let n = source.parties();
-    check_party_count(n, source.threshold())?;
+    check_party_count(source.parties(), source.threshold())?;
     check_in_range("a", a)?;
     check_in_range("b", b)?;
-    let a_bits = share_bits(source, n, a)?;
-    let b_bits = share_bits(source, n, b)?;
+    greater_than_with_width(source, a, b, COMPARE_BITS)
+}
+
+/// Secret-shared ordering of canonical `Fp` keys for oblivious sorting.
+/// The bit circuit orders the representatives directly, so a key difference
+/// never needs to fit in the field as a signed integer.
+pub(crate) fn secure_key_greater_than_through(
+    source: &mut dyn DistributedRandomness,
+    a: Fp,
+    b: Fp,
+) -> Result<Vec<Share>, MpcError> {
+    check_party_count(source.parties(), source.threshold())?;
+    greater_than_with_width(source, a, b, KEY_BITS)
+}
+
+fn greater_than_with_width(
+    source: &mut dyn DistributedRandomness,
+    a: Fp,
+    b: Fp,
+    width: usize,
+) -> Result<Vec<Share>, MpcError> {
+    let n = source.parties();
+    let a_bits = share_bits(source, n, a, width)?;
+    let b_bits = share_bits(source, n, b, width)?;
     greater_than_bits(source, &a_bits, &b_bits)
 }
 
@@ -1263,7 +1290,7 @@ pub(crate) fn secure_threshold_through(
     check_party_count(n, source.threshold())?;
     check_in_range("secret", secret)?;
     check_in_range("threshold", threshold)?;
-    let a_bits = share_bits(source, n, secret)?;
+    let a_bits = share_bits(source, n, secret, COMPARE_BITS)?;
     greater_than_public_bits(source, &a_bits, threshold.value())
 }
 
@@ -1287,9 +1314,8 @@ pub(crate) fn secure_threshold_through(
 ///
 /// ## How (bitwise equality, ANDed)
 ///
-/// Both operands are bit-decomposed into [`COMPARE_BITS`] secret-shared bits (as
-/// `secure_greater_than` does — the dealer holds the cleartext only to deal the
-/// bit shares, exactly like [`ShamirDealer::share`]). Then
+/// Both operands are decomposed across the full field width. The dealer holds
+/// the cleartext only to deal the bit shares, as in [`ShamirDealer::share`]. Then
 /// `[a == b] = ∏_k [a_k == b_k]`, where each `[a_k == b_k] = 1 − (a_k − b_k)^2` is
 /// one secure multiplication (`secret_bit_eq`) and the product is a balanced
 /// AND-tree of `secret_and` (each one mul + degree-reduce). The ONLY value this
@@ -1297,9 +1323,9 @@ pub(crate) fn secure_threshold_through(
 /// consume secret-shared (e.g. as an oblivious-select control bit). To learn the
 /// verdict (NOT what the oblivious join does) use [`open_verdict`].
 ///
-/// Both operands must be `< 2^`[`COMPARE_BITS`] (fail-closed, so the
-/// bit-decomposition is injective and equality in the recovered bits ⇔ equality of
-/// the field values). `n >= 2t+1` (fail-closed). Honest-majority, semi-honest —
+/// All canonical `Fp` operands in `[0, p)` are accepted. Their full bit vectors
+/// are equal exactly when their field values are equal. `n >= 2t+1` (fail-closed).
+/// Honest-majority, semi-honest —
 /// NOT malicious (module docs); the per-pair confidentiality (match bit never
 /// opened) it adds is orthogonal to malicious security (`sq-qhy4` external
 /// sign-off still pending).
@@ -1313,11 +1339,9 @@ pub fn secure_equal_to_bit(
 
 /// [`secure_equal_to_bit`] with every sharing and re-sharing drawn through the
 /// [`crate::randomness::DistributedRandomness`] seam (sq-yyro, issue #6117), so a
-/// dealer-less source can drive the equality chain behind the same trait. The
-/// single-dealer simulation draws exactly what `secure_equal_to_bit` always drew,
-/// so its output is unchanged; a source that refuses
-/// [`DistributedRandomness::vss_own_input`] — PRSS today — makes this fail closed
-/// with that source's error.
+/// dealer-less source can drive the equality chain behind the same trait. A
+/// source that refuses [`DistributedRandomness::vss_own_input`] — PRSS today —
+/// makes this fail closed with that source's error.
 pub(crate) fn secure_equal_to_bit_through(
     source: &mut dyn DistributedRandomness,
     a: Fp,
@@ -1325,10 +1349,8 @@ pub(crate) fn secure_equal_to_bit_through(
 ) -> Result<Vec<Share>, MpcError> {
     let n = source.parties();
     check_party_count(n, source.threshold())?;
-    check_in_range("a", a)?;
-    check_in_range("b", b)?;
-    let a_bits = share_bits(source, n, a)?;
-    let b_bits = share_bits(source, n, b)?;
+    let a_bits = share_bits(source, n, a, KEY_BITS)?;
+    let b_bits = share_bits(source, n, b, KEY_BITS)?;
     equal_to_bit_from_bits(source, &a_bits, &b_bits)
 }
 
@@ -1844,8 +1866,6 @@ mod tests {
             secure_greater_than(&mut dealer, Fp::new(0), Fp::new(DISTINCTIVE)),
             secure_threshold(&mut dealer, Fp::new(DISTINCTIVE), Fp::new(0)),
             secure_threshold(&mut dealer, Fp::new(0), Fp::new(DISTINCTIVE)),
-            secure_equal_to_bit(&mut dealer, Fp::new(DISTINCTIVE), Fp::new(0)),
-            secure_equal_to_bit(&mut dealer, Fp::new(0), Fp::new(DISTINCTIVE)),
         ];
         for refusal in refusals {
             let msg = match refusal.unwrap_err() {
@@ -2642,16 +2662,6 @@ mod tests {
         }
     }
 
-    /// Out-of-range operands fail closed (so the bit-decomposition stays injective).
-    #[test]
-    fn equal_to_bit_out_of_range_fails_closed() {
-        let backend = ShamirBackend::new_seeded(3, 1).unwrap();
-        let mut dealer = backend.dealer();
-        let err = secure_equal_to_bit(&mut dealer, Fp::new(COMPARE_MAX_EXCLUSIVE), Fp::new(0))
-            .unwrap_err();
-        assert!(matches!(err, MpcError::Protocol(m) if m.contains("out of range")));
-    }
-
     // =========================================================================
     // sq-mnv5 — DEPLOYMENT-GRADE shared random-bit sub-protocol (the
     // square-protocol). The masked-open bit-decomposition's solved-bits no longer
@@ -3075,10 +3085,8 @@ mod randomness_seam_tests {
     //! [`DistributedRandomness`] instead of the dealer's inherent methods. These
     //! tests pin two things:
     //!
-    //! 1. **Externally visible behaviour is unchanged.** The single-dealer
-    //!    simulation draws EXACTLY what it drew before the routing — same values,
-    //!    same order, same count — so every pinned sharing and every post-call
-    //!    witness draw is byte-identical to the pre-routing code.
+    //! 1. **Seeded execution is reproducible.** Pinned sharings, transcripts and
+    //!    post-call witness draws check the values, order and count of the draws.
     //! 2. **A PRSS source behaves honestly.** It drives the mask-only primitives
     //!    correctly (`shared_nonzero_mask` is real, dealer-less randomness) and
     //!    FAILS CLOSED the moment a path needs to share a holder's own input,
@@ -3093,16 +3101,10 @@ mod randomness_seam_tests {
         shares.iter().map(|s| s.y.value()).collect()
     }
 
-    /// Every number below was captured by running the SAME call on the
-    /// PRE-ROUTING code (inline `dealer.share` / `draw_nonzero_fp` /
-    /// `degree_reduce`) and printing it. The trailing `draw_fp()` is a WITNESS: it
-    /// pins how many draws the call consumed from the masking RNG, so an extra or
-    /// missing draw fails even when the returned sharing happens to agree, and the
-    /// returned sharing pins the reductions' re-sharing randomness. Swapping the
-    /// two operands' input sharings is not caught: a BGW reduction's output
-    /// depends only on the secret and the fresh re-sharing, not on the inputs.
+    /// The returned shares pin the final degree reduction. The next dealer draw
+    /// pins how far the call advanced the RNG, even if the returned shares agree.
     #[test]
-    fn seeded_entry_points_draw_exactly_what_the_dealer_drew_before_the_seam() {
+    fn seeded_comparison_entry_point_draws_are_pinned() {
         let mut dealer = ShamirBackend::new_seeded(5, 0x5EED1).unwrap().dealer();
         let gt = secure_greater_than(&mut dealer, Fp::new(12_345), Fp::new(999)).unwrap();
         assert_eq!(
@@ -3136,14 +3138,14 @@ mod randomness_seam_tests {
         assert_eq!(
             ys(&eq),
             [
-                1183736440118617399,
-                1462764251340989568,
-                837083433667116508,
-                1612536996310692170,
-                1483281930058022603
+                1930535712654423758,
+                1340402247138147875,
+                535442612664866303,
+                1821499818448272993,
+                586887846060980043
             ]
         );
-        assert_eq!(dealer.draw_fp().value(), 520081441683015349);
+        assert_eq!(dealer.draw_fp().value(), 1949082811853919459);
     }
 
     /// The COMPLETE draw sequence of one comparison, not just its length: every
@@ -3193,7 +3195,7 @@ mod randomness_seam_tests {
         assert_eq!(dealer.draw_fp().value(), 314803855971477989);
 
         let mut dealer = ShamirBackend::new_seeded(5, 0x5EED8).unwrap().dealer();
-        let bits = share_bits(&mut dealer, 5, Fp::new(0xABCD)).unwrap();
+        let bits = share_bits(&mut dealer, 5, Fp::new(0xABCD), COMPARE_BITS).unwrap();
         assert_eq!(bits.len(), COMPARE_BITS);
         assert_eq!(
             ys(&bits[0]),
@@ -3287,7 +3289,7 @@ mod randomness_seam_tests {
     fn prss_fails_closed_where_the_chain_must_share_a_holders_own_input() {
         let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
         assert!(matches!(
-            share_bits(&mut prss, 5, Fp::new(5)),
+            share_bits(&mut prss, 5, Fp::new(5), COMPARE_BITS),
             Err(MpcError::NotYetImplemented { .. })
         ));
         for outcome in [
@@ -3392,9 +3394,8 @@ mod randomness_seam_tests {
         type Site = fn(&mut MalformedSource) -> Result<(), MpcError>;
         let backend = ShamirBackend::new_seeded(3, 0xE9A4).unwrap();
         let v = backend.dealer().share(Fp::new(4));
-        // (label, targeted method, skip, call). For the two-operand entry points
-        // the first COMPARE_BITS own-input draws are `a`'s bits, the next
-        // COMPARE_BITS are `b`'s, and only then do the chain's re-sharings start.
+        // (label, targeted method, skip, call). Binary comparisons share each
+        // operand's bits in order before the chain's re-sharings start.
         let sites: Vec<(&str, SeamMethod, usize, Site)> = vec![
             ("gt: a's first bit", SeamMethod::VssOwnInput, 0, |s| {
                 secure_greater_than_through(s, Fp::new(41), Fp::new(17)).map(drop)
@@ -3414,7 +3415,7 @@ mod randomness_seam_tests {
             (
                 "eq: b's first bit",
                 SeamMethod::VssOwnInput,
-                COMPARE_BITS,
+                KEY_BITS,
                 |s| secure_equal_to_bit_through(s, Fp::new(41), Fp::new(41)).map(drop),
             ),
             (

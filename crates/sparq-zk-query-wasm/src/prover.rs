@@ -30,14 +30,14 @@ struct Input {
     #[serde(default, rename = "statusLists")]
     status_lists: Vec<crate::envelope::StatusList>,
 }
-pub(crate) fn prepare(input: &str) -> Result<Value> {
+pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Value> {
     // Request/key checks precede decoding any private credential into suite cells.
     let envelope: Value = crate::codec::parse(input)?;
     let request_wire: RequestWire =
         serde_json::from_value(envelope["request"].clone()).map_err(err)?;
     let request = request::restore(&request_wire)?;
     let plan = request.plan().map_err(err)?;
-    request::checked_key(&plan, request.key())?;
+    request::checked_holder_key(&plan, request.key())?;
     let input: Input = serde_json::from_value(envelope).map_err(err)?;
     request::freshness(&request, input.clock)?;
     let policy = request_wire.policy.envelope_policy()?;
@@ -76,7 +76,8 @@ pub(crate) fn prepare(input: &str) -> Result<Value> {
         input.holder_secret_key_hex.as_deref(),
         &input.status_lists,
     )?;
-    let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder).map_err(err)?;
+    let trace = interp::evaluate_for_holder(&plan, &dataset, &SuiteEncoder, on_capacity)
+        .map_err(err)?;
     let result = Answer::release(&trace.result, &plan, &vocabulary, &SuiteEncoder).map_err(err)?;
     let salt = if let Some(salt) = input.presentation_salt_hex {
         crate::codec::word(&salt)?

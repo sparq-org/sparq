@@ -5,15 +5,14 @@ Research grade Noir query compiler; not externally audited, unpublished and opt-
 ## ✨ Compiler contracts
 
 Public request bounds choose the smallest fitting credential, quad and table buckets.
-The key reveals capacities and query structure. Private counts cannot select another bucket; exceeding a bound yields a named refusal, never truncation.
+The key reveals capacities and query structure. Private counts cannot select another bucket. An exceeded bound stops proof preparation.
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers; the plan hash commits both.
 
-Constants are public parameters. Plan encodings include parameter kinds, wiring, schemas, orders,
-capacities, the generation mode and each expression constant's datatype class, but no values or
-variable names, so equal plan hashes generate identical programs. Constant membership lists use a
-fixed parameter block and public active length; values and list lengths preserve the shape.
+Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
+bound-check selection, the generation mode and expression constant datatype classes.
+Values, variable names and membership list lengths preserve the plan shape.
 Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
 `target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
 source payload. Default scans mask the reserved issuer slots. Closed graph scans match
@@ -24,7 +23,7 @@ Other projections and SELECT check stable permutations. DISTINCT collapses adjac
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.
 Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
 dateTime, boolean and string datatypes. Identity operations use the RDF term encoding.
-Unsupported value datatypes, excess bytes and value ranges receive named refusals.
+The interpreter rejects unsupported value datatypes, excess bytes and value ranges.
 
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph
@@ -36,7 +35,7 @@ Sequences and alternatives preserve route multiplicity. Sequence midpoints are l
 Nonempty negated property sets deduplicate endpoint pairs per direction. `+`, `*` and `?` return distinct pairs.
 Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
 The complete reachability table must fit even when the released answer is smaller.
-See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for named refusals and composition limits.
+See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
 Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
 path length before bounded padding. The public accepted-snapshot set depth is separate.
@@ -50,7 +49,7 @@ run it with `cargo test -p sparq-zk-query --features ordered-json`.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
 `with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
-Keys are cached by plan and trusted source; request-key comparison precedes reading private inputs.
+Keys are cached by plan hash and trusted source. The holder checks the key before reading private inputs.
 
 `Request::new_authenticated` stores the key, issuer-set root, protocol request and bounds.
 `prepare_with_credential_quad_bounds` and `Request::new_authenticated_with_quad_bounds`
@@ -97,8 +96,6 @@ adds private holder signatures and status paths; `prove` uses empty private evid
 Both reconstruct public policy from the stored request. Each credential opens once;
 its named graph and the subject of its verified-issuer assertion share one fixed slot index.
 
-Planning, interpretation, generation, layout, requests and presentations build for WebAssembly.
-Authenticated Node delivery uses the native catalogue. `method::Compiler` runs natively.
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
 `SPARQ_NOIR_QUERY_PROOF_PROFILE` selects `full` (default) or `smoke` for the
@@ -107,13 +104,16 @@ Workflow dispatch with `full_query_proofs` selects the complete core, corpus and
 `SPARQ_NOIR_QUERY_EVIDENCE`, unset by default, accepts an external JSONL output path
 for native proof-test plans and measurements. Keep the output outside the repository.
 
-A complete answer is relative to the opened dataset, which the holder chooses unless
-the verifier supplies an agreed commitment. Holder policy governs repeated queries.
+A complete answer covers the opened dataset. The holder chooses it unless the verifier supplies an agreed commitment.
+`Compiler::with_bucket_policy` replaces the Node catalogue default. A policy miss returns `Error::RowBucketsNotAllowed` before proving.
+Interpreter capacity failures return `Error::EvaluationCapacity`. For holder-local details, pass a callback to
+`Compiler::with_capacity_diagnostics`. It must implement `UnwindSafe` and `RefUnwindSafe` for `catch_unwind` compatibility.
+Successive answers can reveal additional information even with one approved bucket vector.
+See the [holder row bucket policy](../../skills/zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
 
 ## 📚 Architecture
 
-See the [query compiler record](../../research/noir-query-compiler.md) and
-[usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
+See the [query compiler record](../../research/noir-query-compiler.md) and [usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
 
 ## License
 

@@ -242,9 +242,9 @@ V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
 [V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
 
 Both the path's single-step relation and its reachability table fit within the
-request's table limits. A reachability table overflow gives the named
-`property path reachability table` capacity refusal, even when projection or
-endpoint filtering would make the final answer fit. Repetition has no separate
+request's table limits. A reachability table overflow refuses proving even when
+projection or endpoint filtering would make the final answer fit. The holder's
+local diagnostic is `property path reachability table`. Repetition has no separate
 depth parameter. A shortest derivation visits at most as many distinct pair rows as
 the table can hold, and the circuit checks that the table is closed under extension.
 Value comparisons over path endpoints use the same lexical read checks as other
@@ -262,7 +262,8 @@ Value reads carry a datatype profile per column. The compiler derives each
 profile from the hashed plan alone: the plan encoding carries the datatype class
 of every constant an expression reads (non-literal, numeric, date, dateTime,
 boolean, string, other literal) and the generation mode (operator fixture, suite
-fixture, canonical envelope), so equal plan hashes generate identical programs.
+fixture, canonical envelope). The encoding also commits to the row-bound check
+used by the program, so equal plan hashes generate identical programs.
 Values and list members stay outside the hash: a public membership list reads
 every supported datatype and compares at run time, so a member's class changes
 neither the mask nor the program.
@@ -435,8 +436,9 @@ failure records unavailable comparison rather than claiming byte or key identity
 Private scalar read admission applies the selected parser byte bound and supported
 value datatypes at the consumer. An identity-only source term does not inherit a
 scalar parser bound. Unsupported private value datatypes and oversized scalar
-lexicals return named refusals before native execution; exact public parameter
-matches retain their verifier-reconstructed key shortcut.
+lexicals refuse before native execution. Interpreter capacity failures follow
+the holder refusal contract below. Exact public parameter matches retain their
+verifier-reconstructed key shortcut.
 
 `table::assert_canonicalized(input, out)` verifies a stable canonical permutation
 with exact multiplicity and complete metadata. The occurrence ordinals are
@@ -496,6 +498,48 @@ bit-tree depth and must match the supplied sibling count before bounded padding.
 The shared bounded consumer binds that depth to the snapshot and path; active
 paths constrain unused siblings to zero. The public accepted-snapshot set depth
 is separate. Public policy, roots and signature mode come from the stored request.
+
+### Holder row bucket policy
+
+The public `tableRowBounds` vector gives one bucket per plan node in plan order.
+The plan hash commits to that ordered vector of compiled capacities. The holder
+policy matches the hash together with the request's exact `rows_per_table`
+limit. A request without `tableRowBounds` uses the uniform row limit. Both the
+native compiler and the Node package use the published catalogue by default.
+Native holders can replace it with `Compiler::with_bucket_policy`. Configure the
+policy independently of incoming requests and private inputs. Use
+`BucketPolicy::allow_plan` to register each approved plan with its row limit.
+`Compiler::holder_plan` checks a stored request, and both native proving entry
+points enforce the same check before compilation or witness generation. A miss
+returns `RowBucketsNotAllowed`. Verifier preparation and verification derive
+their plans from the verifier's stored request.
+
+Both native proving methods return `Error::EvaluationCapacity` on interpreter
+capacity failures. WebAssembly preparation and Node `prove` use the same
+`capacity refusal` message for every such failure. The holder can get the
+detailed reason through a local callback configured with
+`Compiler::with_capacity_diagnostics` or Node's `onCapacityDiagnostic` option.
+The Node callback can be async and may finish after `prove` rejects. Callback
+exceptions and promise rejections are discarded in the Node binding. Keep
+callback output local. The holder configures the callback outside the stored
+request.
+
+In a proven evaluation, each table's active rows fit both its bucket and the
+public row limit. This includes intermediate scan and join outputs and the
+tables evaluated for each outer binding of a correlated `EXISTS`. For repeated
+requests over the same private inputs and equivalent query evaluation, the
+smallest successful effective bound for a given table gives its tightest upper
+bound from those successes. When the same bound applies to several evaluations
+of a correlated table, it also bounds the largest cardinality across them.
+A generic capacity refusal covers row counts and other interpreter limits.
+When a refusal is known to come from a plan table's row bound, at least one
+such table exceeded its effective bound. If successes or other knowledge
+establish that every other table fits, the overflow gives a lower bound for
+the remaining table. For a correlated table, the lower bound applies to its maximum
+cardinality over the evaluated outer bindings. A policy refusal gives no row
+count information because the holder makes that decision before evaluation.
+The released answer omits intermediate cardinalities as separate fields.
+Approved requests can still disclose these bounds.
 
 ### Closed graph fixtures
 
