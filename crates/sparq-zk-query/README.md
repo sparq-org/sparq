@@ -106,8 +106,8 @@ for native proof-test plans and measurements. Keep the output outside the reposi
 
 A complete answer covers the opened dataset. The holder chooses it unless the verifier supplies an agreed commitment.
 `Compiler::with_bucket_policy` replaces the Node catalogue default. A policy miss returns `Error::RowBucketsNotAllowed` before proving.
-Holder proof preparation returns `Error::EvaluationCapacity` for interpreter capacity failures. Use
-`Compiler::with_capacity_diagnostics` for the detailed reason in a holder-local callback.
+Interpreter capacity failures return `Error::EvaluationCapacity`. For holder-local details, pass a callback to
+`Compiler::with_capacity_diagnostics`. It must implement `UnwindSafe` and `RefUnwindSafe` for `catch_unwind` compatibility.
 Successive answers can reveal additional information even with one approved bucket vector.
 See the [holder row bucket policy](../../skills/zk-query-proofs/references/query-method-contracts.md#holder-row-bucket-policy).
 

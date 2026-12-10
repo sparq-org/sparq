@@ -19,6 +19,7 @@ use sparq_zk_compose::driver::ProgramProver;
 use std::{
     collections::BTreeMap,
     fs,
+    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -38,7 +39,7 @@ struct CacheKey {
     library: [u8; 32],
 }
 
-type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync>;
+type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe>;
 
 /// In-process key cache indexed by plan hash and trusted library source.
 /// Keys are derived locally.
@@ -80,9 +81,10 @@ impl Compiler {
     }
 
     /// Receive interpreter capacity details in a holder-local callback.
+    /// The callback must be unwind-safe so the compiler can be used in `catch_unwind`.
     pub fn with_capacity_diagnostics(
         mut self,
-        diagnostic: impl Fn(&str) + Send + Sync + 'static,
+        diagnostic: impl Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
     ) -> Self {
         self.capacity_diagnostic = Some(Box::new(diagnostic));
         self

@@ -251,9 +251,10 @@ request's plan hash and public row limit. `prove` and `prove_with_envelope`
 return `Error::RowBucketsNotAllowed` on a policy miss before compiling or
 generating a witness. An interpreter capacity failure returns
 `Error::EvaluationCapacity` from both proving methods. To inspect the reason
-locally, configure `Compiler::with_capacity_diagnostics` with a callback. Use
-the plan hash to identify generated source and include
-the exact public row limit when approving requests. See the
+locally, configure `Compiler::with_capacity_diagnostics` with a callback that
+implements `UnwindSafe` and `RefUnwindSafe`. These bounds let callers keep using
+`Compiler` with `catch_unwind`. Use the plan hash to identify generated source
+and include the exact public row limit when approving requests. See the
 [query-method contracts](references/query-method-contracts.md#holder-row-bucket-policy).
 
 The query crate's `envelope_policy::{PolicyInput, derive, public_words}` helper

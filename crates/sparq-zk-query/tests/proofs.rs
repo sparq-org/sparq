@@ -1614,6 +1614,13 @@ fn holder_defaults_to_the_catalogue_row_policy() {
 }
 
 #[test]
+fn compiler_is_unwind_safe() {
+    fn assert_unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+
+    assert_unwind_safe::<Compiler>();
+}
+
+#[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn holder_keeps_interpreter_capacity_details_local() {
     use std::sync::Arc;
