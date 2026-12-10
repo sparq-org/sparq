@@ -76,8 +76,8 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
   generic `sparq-reason` closure. The **opt-in `geosparql_rewrite` feature** enables
   topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived
   triples once each. [The rewrite](src/rewrite.rs) reads WKT or GML directly or via
-  `geo:hasDefaultGeometry`, with `geo:hasGeometry` as a fallback when no default is
-  linked. This precedence also applies to prepared endpoint bindings. Standard
+  `geo:hasDefaultGeometry` or `geo:defaultGeometry`, with `geo:hasGeometry` as a fallback
+  when neither default is linked. Prepared bindings run before expansion. Standard
   `sparq_engine` entry points match topology predicates as ordinary RDF triples.
   The `ogc_query_rewrite_ratchet` test pins property-form behavior.
 - **R-tree `GeoIndex`** — packed-STR `rstar` build over all graphs, with antimeridian-safe windows,

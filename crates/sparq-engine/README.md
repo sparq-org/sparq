@@ -60,8 +60,8 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
   `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
   algebra rewriting, preventing bound data from altering query syntax. Unknown placeholders,
-  binder outputs and invalid term positions fail closed. The opt-in `templates` feature
-  adds named typed-JSON templates. [Query/update examples and restrictions](../../skills/sparql-query/SKILL.md).
+  binder outputs and invalid term positions fail closed. `PreparedQuery::parse_with_transform`
+  reapplies an algebra transform after binding. [Query and template guide](../../skills/sparql-query/SKILL.md).
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
   `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
   SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).

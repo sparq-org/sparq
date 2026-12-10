@@ -252,6 +252,9 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
+  `fn(Query) -> Query` and retains VERSION announcements. With `params` enabled,
+  each `bind` operates on the source algebra and reapplies the transform.
 - *(opt-in `params`)* **Parameterized prepared queries — safe value binding (SPARQL-injection
   mitigation, #901).** `PreparedQuery::bind(name, oxrdf::Term) -> Result<PreparedQuery, String>`
   and `PreparedUpdate::{parse, bind}` + `update_prepared` / `update_in_place_prepared`

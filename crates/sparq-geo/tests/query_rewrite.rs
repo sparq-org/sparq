@@ -142,6 +142,67 @@ fn default_geometry_takes_precedence_after_rdfs_materialization() {
 }
 
 #[test]
+fn either_default_geometry_predicate_takes_precedence() {
+    for default in ["defaultGeometry", "hasDefaultGeometry"] {
+        let (mut dict, mut triples) = Graph::parse_to_triples(
+            &format!(
+                r#"
+                @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+                @prefix ex: <http://example.org/> .
+                @prefix owl: <http://www.w3.org/2002/07/owl#> .
+                @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+                geo:defaultGeometry owl:equivalentProperty geo:hasDefaultGeometry ;
+                    rdfs:subPropertyOf geo:hasGeometry .
+                geo:hasDefaultGeometry rdfs:subPropertyOf geo:hasGeometry .
+                ex:feature geo:{default} ex:far ; geo:hasGeometry ex:near .
+                ex:incomplete geo:{default} ex:missing ; geo:hasGeometry ex:near .
+                ex:near geo:asWKT "POINT(1 1)"^^geo:wktLiteral .
+                ex:far geo:asWKT "POINT(9 9)"^^geo:wktLiteral .
+                "#
+            ),
+            "turtle",
+        )
+        .unwrap();
+        sparq_reason::materialize_rdfs(&mut dict, &mut triples);
+        let graph = Graph::from_parts(dict, triples);
+        let other = if default == "defaultGeometry" {
+            "hasDefaultGeometry"
+        } else {
+            "defaultGeometry"
+        };
+        assert!(!sparq_engine::ask(
+            &graph,
+            &format!("{PREFIXES} ASK {{ ex:feature geo:{other} ex:far }}")
+        )
+        .unwrap());
+        for pattern in ["?f geo:sfEquals ?g", "?g geo:sfEquals ?f"] {
+            let sparql = format!(
+                "{PREFIXES} SELECT ?g WHERE {{
+                    {pattern}
+                    VALUES ?f {{ ex:feature ex:incomplete }}
+                    VALUES ?g {{ ex:near ex:far }}
+                }} ORDER BY ?g"
+            );
+            assert_eq!(
+                run(&graph, &sparql),
+                ["<http://example.org/far>"],
+                "{default}: {pattern}"
+            );
+        }
+        let fixed = format!(
+            "{PREFIXES} SELECT ?g WHERE {{
+                ex:feature geo:sfEquals ?g VALUES ?g {{ ex:near ex:far }}
+            }} ORDER BY ?g"
+        );
+        assert_eq!(
+            run(&graph, &fixed),
+            ["<http://example.org/far>"],
+            "{default}"
+        );
+    }
+}
+
+#[test]
 fn geometry_nodes_support_wkt_and_gml_in_either_position() {
     let graph = Graph::load_str(
         r#"
@@ -340,6 +401,69 @@ fn prepared_endpoint_binding_preserves_default_geometry_precedence() {
     let expected = run_prepared(&graph, &prepare("ex:a"));
     assert_eq!(expected, ["<http://example.org/far>"]);
     assert_eq!(run_prepared(&graph, &bound), expected);
+}
+
+#[test]
+fn prepared_blank_node_binding_preserves_the_endpoint_join() {
+    let graph = Graph::load_str(
+        r#"
+        @prefix geo: <http://www.opengis.net/ont/geosparql#> .
+        @prefix ex: <http://example.org/> .
+        ex:bad geo:sfEquals ex:unmarked .
+        ex:good geo:sfEquals _:target .
+        _:target ex:mark ex:yes .
+        "#,
+        "turtle",
+    )
+    .unwrap();
+    let marked = sparq_engine::query(
+        &graph,
+        &format!("{PREFIXES} SELECT ?o WHERE {{ ?o ex:mark ex:yes }}"),
+    )
+    .unwrap();
+    let target = marked.rows[0][0].clone().unwrap();
+    assert!(matches!(target, oxrdf::Term::BlankNode(_)));
+
+    let sparql = format!(
+        "{PREFIXES} SELECT ?s WHERE {{
+            ?s geo:sfEquals ?o . ?o ex:mark ex:yes
+        }} ORDER BY ?s"
+    );
+    let standard = PreparedQuery::parse(&sparql)
+        .unwrap()
+        .bind("o", target.clone())
+        .unwrap();
+    let bind_first = standard.with_query(rewrite_query(standard.query().clone()));
+    let rewrite_first = geosparql_rewrite(&sparql)
+        .unwrap()
+        .bind("o", target)
+        .unwrap();
+    let expected = run_prepared(&graph, &standard);
+    assert_eq!(expected, ["<http://example.org/good>"]);
+    assert_eq!(run_prepared(&graph, &bind_first), expected);
+    assert_eq!(run_prepared(&graph, &rewrite_first), expected);
+}
+
+#[test]
+fn prepared_rewrite_recognizes_a_topology_predicate_after_binding() {
+    let graph = default_geometry_fixture();
+    let prepared = geosparql_rewrite(&format!(
+        "VERSION \"1.2\" {PREFIXES} SELECT ?o WHERE {{
+            ?s ?predicate ?o VALUES ?o {{ ex:near ex:far }}
+        }}"
+    ))
+    .unwrap();
+    let iri = |iri| oxrdf::NamedNode::new(iri).unwrap().into();
+    let bound = prepared
+        .bind("s", iri("http://example.org/a"))
+        .unwrap()
+        .bind(
+            "predicate",
+            iri("http://www.opengis.net/ont/geosparql#sfEquals"),
+        )
+        .unwrap();
+    assert_eq!(bound.versions(), ["1.2"]);
+    assert_eq!(run_prepared(&graph, &bound), ["<http://example.org/far>"]);
 }
 
 #[test]

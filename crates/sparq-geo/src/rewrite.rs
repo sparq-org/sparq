@@ -8,7 +8,8 @@
 //! using asserted triples and the corresponding `geof:` function. As in the
 //! GeoSPARQL rules, each operand can be a geometry node with its own serialization
 //! or a feature with a default geometry. The rewrite accepts `geo:asWKT` and
-//! `geo:asGML`, and falls back to `geo:hasGeometry` for features with no default link.
+//! `geo:asGML`, recognizes `geo:hasDefaultGeometry` and `geo:defaultGeometry`, and
+//! falls back to `geo:hasGeometry` for features with no default link.
 //! It uses ordinary SPARQL algebra and keeps one match per RDF triple before the
 //! rest of the query joins or projects the results.
 //!
@@ -184,24 +185,28 @@ impl Symbols {
 fn resolve_geometry(endpoint: &TermPattern, literal: Variable, other: Variable) -> GraphPattern {
     use PropertyPathExpression::{Alternative, NamedNode as Predicate, Sequence};
     let predicate = |iri| Predicate(NamedNode::new_unchecked(iri));
+    let default_geometry = Alternative(
+        Box::new(predicate(HAS_DEFAULT_GEOMETRY)),
+        Box::new(predicate(
+            "http://www.opengis.net/ont/geosparql#defaultGeometry",
+        )),
+    );
     let serialization = Alternative(Box::new(predicate(AS_WKT)), Box::new(predicate(AS_GML)));
-    let via = |iri| Sequence(Box::new(predicate(iri)), Box::new(serialization.clone()));
+    let via = |link| Sequence(Box::new(link), Box::new(serialization.clone()));
     let path = |path| GraphPattern::Path {
         subject: endpoint.clone(),
         path,
         object: TermPattern::Variable(literal.clone()),
     };
-    let fallback = path(via(HAS_GEOMETRY));
+    let fallback = path(via(predicate(HAS_GEOMETRY)));
     let primary = path(Alternative(
-        Box::new(via(HAS_DEFAULT_GEOMETRY)),
+        Box::new(via(default_geometry.clone())),
         Box::new(serialization),
     ));
-    let default_link = GraphPattern::Bgp {
-        patterns: vec![TriplePattern {
-            subject: endpoint.clone(),
-            predicate: NamedNode::new_unchecked(HAS_DEFAULT_GEOMETRY).into(),
-            object: TermPattern::Variable(other),
-        }],
+    let default_link = GraphPattern::Path {
+        subject: endpoint.clone(),
+        path: default_geometry,
+        object: TermPattern::Variable(other),
     };
     // The check must also work when prepared binding replaces an endpoint with an IRI.
     let fallback = GraphPattern::Filter {
@@ -591,6 +596,7 @@ pub fn rewrite_query(mut query: Query) -> Query {
 ///
 /// For each topology triple pattern (`?a geo:sfWithin ?b`, etc.), the rewrite
 /// combines asserted matches with matches from the corresponding `geof:` function.
+/// Prepared parameter binding runs on the original algebra before expansion.
 /// Execute the result with the `geof:` functions installed:
 ///
 /// ```ignore
@@ -599,8 +605,7 @@ pub fn rewrite_query(mut query: Query) -> Query {
 /// let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &prepared))?;
 /// ```
 pub fn geosparql_rewrite(sparql: &str) -> Result<sparq_engine::PreparedQuery, String> {
-    let prepared = sparq_engine::PreparedQuery::parse(sparql)?;
-    Ok(prepared.with_query(rewrite_query(prepared.query().clone())))
+    sparq_engine::PreparedQuery::parse_with_transform(sparql, rewrite_query)
 }
 
 #[cfg(test)]
