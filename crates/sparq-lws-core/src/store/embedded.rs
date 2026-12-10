@@ -785,7 +785,8 @@ impl EmbeddedSparqClient {
             .then(|| sparql::select_meta(child))
             .transpose()?;
         let nonce = next_nonce();
-        let create_u = sparql::update_create_child_meta(container, child, &meta, &nonce, None)?;
+        let create_u =
+            sparql::update_create_child_meta(container, child, &meta, &nonce, None, false)?;
         self.dispatch(move |graph| {
             // Container must exist (else 404). Checked inside the same job as the insert, so no
             // concurrent delete can race between this check and the insert.
@@ -1245,6 +1246,34 @@ impl SparqClient for EmbeddedSparqClient {
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
         self.commit_child(container, child, meta, true).await
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let parent_q = sparql::ask_exists(container)?;
+        let child_q = sparql::ask_exists(child)?;
+        let update =
+            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None, false)?;
+        self.dispatch(move |graph| {
+            if !sparq_engine::ask(graph, &parent_q)
+                .map_err(|e| engine_err("create_child_if_absent/parent", e))?
+            {
+                return Err(SparqError::NotFound);
+            }
+            if sparq_engine::ask(graph, &child_q)
+                .map_err(|e| engine_err("create_child_if_absent/child", e))?
+            {
+                return Ok(false);
+            }
+            commit(graph, &update, "create_child_if_absent")?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {

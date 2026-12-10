@@ -552,7 +552,7 @@ pub(crate) fn update_publish_append(
     ))
 }
 
-/// Create or replace a legacy metadata row with no stored append sequence.
+/// Create or replace metadata and write `appendSeq 0`.
 pub fn update_put_meta(
     resource: &str,
     content_type: &str,
@@ -623,7 +623,7 @@ pub(crate) fn update_put_meta_with_append_seq(
     ))
 }
 
-/// Upsert metadata in one modify, guarded by a nonce fence and the writer epoch.
+/// Upsert metadata with `appendSeq 0` in one modify, guarded by a nonce fence and the writer epoch.
 /// Only reserved record predicates are replaced; body triples are preserved.
 /// The completion marker survives later changes to the resource graph.
 pub fn update_put_meta_fenced(
@@ -733,6 +733,7 @@ pub fn update_create_child(
         nonce,
         None,
         0,
+        false,
     )
 }
 
@@ -761,6 +762,7 @@ pub fn update_create_child_fenced(
         nonce,
         Some(epoch),
         0,
+        false,
     )
 }
 
@@ -772,6 +774,7 @@ pub(crate) fn update_create_child_meta(
     meta: &super::ResourceMeta,
     nonce: &str,
     epoch: Option<u64>,
+    only_if_absent: bool,
 ) -> Result<String, BuildError> {
     let modified = meta
         .last_modified
@@ -786,6 +789,7 @@ pub(crate) fn update_create_child_meta(
         nonce,
         epoch,
         meta.append_seq,
+        only_if_absent,
     )
 }
 
@@ -800,13 +804,13 @@ fn create_child_guarded(
     nonce: &str,
     epoch: Option<u64>,
     append_seq: u64,
+    only_if_absent: bool,
 ) -> Result<String, BuildError> {
     let cg = iri(child)?;
     let crec = iri_const(&s_record());
     let pct = iri_const(&p_content_type());
     let pbk = iri_const(&p_blob_key());
     let pet = iri_const(&p_etag());
-    let pmark = iri_const(&p_create_marker());
     let pmod = iri_const(&p_modified());
     let pseq = iri_const(&p_append_seq());
     let pg = iri(container)?;
@@ -824,14 +828,29 @@ fn create_child_guarded(
         Some(m) => format!(" ; {pmod} {dt}", dt = datetime_literal(m)),
         None => String::new(),
     };
+    let (absence, marker) = if only_if_absent {
+        // Keep the conditional create's receipt through any subsequent child deletion.
+        (
+            format!("FILTER NOT EXISTS {{ GRAPH {cg} {{ {crec} {pct} ?childCt }} }} "),
+            completion_marker(child, nonce)?,
+        )
+    } else {
+        let pmark = iri_const(&p_create_marker());
+        let nce = literal(nonce);
+        (
+            String::new(),
+            format!("GRAPH {cg} {{ {crec} {pmark} {nce} }}"),
+        )
+    };
     Ok(format!(
         "DELETE {{ \
             GRAPH {cg} {{ {crec} {pct} ?oldCt ; {pbk} ?oldBk ; {pet} ?oldEt ; {pseq} ?oldSeq{mod_del} . }} \
          }} INSERT {{ \
-            GRAPH {cg} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_ins} ; {pmark} {nce} . }} \
+            GRAPH {cg} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_ins} . }} \
             GRAPH {pg} {{ {prec} {contains} {childi} . }} \
+            {marker} \
          }} WHERE {{ \
-            GRAPH {pg} {{ {prec} {pct} ?anyCt }} \
+            GRAPH {pg} {{ {prec} {pct} ?anyCt }} {absence}\
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pct} ?oldCt }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pbk} ?oldBk }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pet} ?oldEt }} }} \
@@ -850,8 +869,6 @@ fn create_child_guarded(
         bk = literal(blob_key),
         pet = pet,
         et = literal(etag),
-        pmark = pmark,
-        nce = literal(nonce),
         pg = pg,
         prec = prec,
         contains = contains,
@@ -2399,6 +2416,58 @@ mod tests {
             "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 2 } }").unwrap());
         assert!(!sparq_engine::ask(&graph,
             "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 1 } }").unwrap());
+    }
+
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn conditional_http_create_guards_the_child_and_keeps_its_receipt() {
+        let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let run = |graph: &mut sparq_core::Graph, update: &str| {
+            sparq_engine::update_in_place_atomic(graph, update).unwrap();
+        };
+        let ask =
+            |graph: &sparq_core::Graph, query: String| sparq_engine::ask(graph, &query).unwrap();
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        let create = |key: &str, nonce: &str, epoch| {
+            let meta = super::super::ResourceMeta {
+                content_type: "text/turtle".into(),
+                etag: "\"etag\"".into(),
+                blob_key: key.into(),
+                last_modified: None,
+                append_seq: 0,
+            };
+            update_create_child_meta(parent, child, &meta, nonce, Some(epoch), true).unwrap()
+        };
+
+        run(&mut graph, &create("orphan", "absent-parent", 0));
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert!(!ask(&graph, ask_contains_edge(parent, child).unwrap()));
+        run(
+            &mut graph,
+            &update_put_meta(parent, "text/turtle", "parent", "\"parent\"", None).unwrap(),
+        );
+        run(&mut graph, &update_begin_epoch(1, "writer"));
+        run(&mut graph, &create("stale", "stale-epoch", 0));
+        run(&mut graph, &update_fence("fenced"));
+        run(&mut graph, &create("fenced", "fenced", 1));
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert!(!ask(
+            &graph,
+            ask_delete_marker(child, "stale-epoch").unwrap()
+        ));
+        assert!(!ask(&graph, ask_delete_marker(child, "fenced").unwrap()));
+
+        run(&mut graph, &create("winner", "winner", 1));
+        run(&mut graph, &create("loser", "loser", 1));
+        assert!(ask(&graph, ask_blob_referenced("winner")));
+        assert!(!ask(&graph, ask_blob_referenced("loser")));
+        assert!(ask(&graph, ask_contains_edge(parent, child).unwrap()));
+        assert!(!ask(&graph, ask_delete_marker(child, "loser").unwrap()));
+
+        run(&mut graph, &update_delete_resource(child).unwrap());
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert!(ask(&graph, ask_delete_marker(child, "winner").unwrap()));
     }
 
     /// Issue #6836: the fenced create and delete do nothing once fenced, and as before otherwise,

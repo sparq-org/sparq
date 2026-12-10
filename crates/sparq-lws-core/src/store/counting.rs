@@ -653,6 +653,29 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         result
     }
 
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.create_child_if_absent");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        let result = self
+            .inner
+            .create_child_if_absent(container, child, meta)
+            .await;
+        if matches!(result, Ok(true)) {
+            self.counters.count_update();
+        } else if matches!(result, Ok(false) | Err(SparqError::NotFound)) {
+            self.counters.count_queries(2);
+        }
+        result
+    }
+
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.remove_child");

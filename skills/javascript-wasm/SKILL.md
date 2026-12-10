@@ -155,9 +155,11 @@ decorator. `snapshot()` returns the bytes to persist (`undefined` for a pod buil
 
 The Solid host's persistence journal also records `Store::append` insert lines without
 reading the target. Journal format version 2 replays these append records after their
-resource is created; the decoder still accepts version 1 snapshots. A replacement or
-delete folds away earlier append records when no retained container dependency prevents
-that fold. Insert-only PATCH without Read refuses every `If-Match` and
+resource is created; the decoder still accepts version 1 snapshots. Insert-only PATCH
+journals a child creation after it commits, or the append if another writer created
+the child first. A replacement or delete folds away earlier append records when
+no retained container dependency prevents that fold. Insert-only PATCH without Read
+refuses every `If-Match` and
 `If-None-Match` header, including `*`, before looking up the target. Reader-triggered
 folding and complete merged-body caching use the core store's snapshot rules
 (see [stored inserts](../solid-lws-server/SKILL.md#stored-inserts)); a layout-only

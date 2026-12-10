@@ -526,6 +526,53 @@ impl HttpSparqClient {
         Err(SparqError::Backend("fatal: writer epoch superseded".into()))
     }
 
+    async fn commit_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+        only_if_absent: bool,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let nonce = next_nonce()?;
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let update = sparql::update_create_child_meta(
+            container,
+            child,
+            &meta,
+            &nonce,
+            Some(epoch),
+            only_if_absent,
+        )?;
+        let query = if only_if_absent {
+            sparql::ask_delete_marker(child, &nonce)?
+        } else {
+            sparql::ask_create_marker(child, &nonce)?
+        };
+        // The nonce confirms this operation even when a later update changes containment.
+        let fenced = self
+            .update_fenced(&update, &nonce, &[container, child])
+            .await?;
+        let (body, _) = self
+            .query_raw(&query, ACCEPT_RESULTS_JSON)
+            .await
+            .map_err(SparqHttpError::into_sparq)?;
+        if parse_ask_json(&body).map_err(SparqHttpError::into_sparq)? {
+            self.clear_completion(child, &nonce).await;
+            return Ok(true);
+        }
+        self.require_epoch(epoch).await?;
+        if fenced {
+            return Err(SparqError::Backend(
+                "fatal: the create failed and did not commit".into(),
+            ));
+        }
+        if only_if_absent && self.exists(container).await? {
+            return Ok(false);
+        }
+        Err(SparqError::NotFound)
+    }
+
     async fn clear_completion(&self, iri: &str, nonce: &str) {
         if let Ok(update) = sparql::update_clear_completion(iri, nonce) {
             // Only this nonce is removed. Its write is final and any required receipt has been read.
@@ -895,48 +942,18 @@ impl SparqClient for HttpSparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
-        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
-        // A per-operation unique nonce written atomically with the guarded create, so the success
-        // confirm is RACE-RESISTANT: no concurrent remove_child / sibling create ever touches this
-        // marker, so a containment-edge mutation between the update and the confirm cannot flip the
-        // result (the round-4 finding — confirming on the mutable containment edge was racy).
-        let nonce = next_nonce()?;
-
-        // ONE atomic update: DELETE any stale child record + marker, INSERT the child record + the
-        // containment edge + THIS operation's marker, guarded by the container-record EXISTS in the
-        // WHERE clause. A missing container ⇒ the WHERE yields nothing ⇒ nothing inserted.
-        //
-        // An update that fails but may still commit is fenced ([`Self::update_fenced`]), so what
-        // the ASK below reads is final.
-        let epoch = self.epoch.load(Ordering::Acquire);
-        let u = sparql::update_create_child_meta(container, child, &meta, &nonce, Some(epoch))?;
-        let fenced = self.update_fenced(&u, &nonce, &[container, child]).await?;
-
-        // CONFIRM the guard matched by ASKing for OUR marker (not the shared containment edge):
-        // the marker is present iff the guarded INSERT ran (container existed) AND no later op removed
-        // it — and nothing else writes/removes this nonce, so the check is immune to a concurrent
-        // containment mutation. A missing marker ⇒ the container was absent ⇒ NotFound. Fail closed.
-        let q = sparql::ask_create_marker(child, &nonce)?;
-        let (body, _ct) = self
-            .query_raw(&q, ACCEPT_RESULTS_JSON)
+        self.commit_child(container, child, meta, false)
             .await
-            .map_err(SparqHttpError::into_sparq)?;
-        let created = parse_ask_json(&body).map_err(SparqHttpError::into_sparq)?;
-        if created {
-            self.clear_completion(child, &nonce).await;
-            Ok(())
-        } else {
-            self.require_epoch(epoch).await?;
-            if fenced {
-                // Fenced before it ran, or refused for a missing container: it did not commit, and
-                // never will.
-                Err(SparqError::Backend(
-                    "fatal: the create failed and did not commit".into(),
-                ))
-            } else {
-                Err(SparqError::NotFound)
-            }
-        }
+            .map(|_| ())
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        self.commit_child(container, child, meta, true).await
     }
 
     async fn fence(&self, fence: &super::sparq::Fence) -> Result<(), SparqError> {

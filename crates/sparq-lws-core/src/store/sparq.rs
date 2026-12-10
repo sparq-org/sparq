@@ -442,6 +442,19 @@ pub trait SparqClient: Send + Sync {
         meta: ResourceMeta,
     ) -> Result<(), SparqError>;
 
+    /// Commit a new child record and containment together only if the parent exists
+    /// and the child is absent. A present child returns `false` and a missing parent
+    /// returns [`SparqError::NotFound`]. The default refuses.
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        let _ = (container, child, meta);
+        Err(SparqError::Unsupported)
+    }
+
     /// Commit a child record and containment together, reporting the replaced record when supported.
     ///
     /// The default calls `create_child` and returns `None` without reading the previous record.
@@ -815,6 +828,36 @@ impl Index {
 }
 
 impl InMemorySparqClient {
+    fn commit_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+        only_if_absent: bool,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        // Keep both existence checks, the record, and containment under the same lock.
+        if !guard.meta.contains_key(container) {
+            return Err(SparqError::NotFound);
+        }
+        if only_if_absent {
+            if let Some(previous) = guard.meta.get(child) {
+                return Ok(Some(previous.clone()));
+            }
+        }
+        self.admit_resource(&guard, child)?;
+        let previous = guard.meta.insert(child.to_string(), meta);
+        let entry = guard.children.entry(container.to_string()).or_default();
+        if !entry.iter().any(|c| c == child) {
+            entry.push(child.to_string());
+        }
+        Ok(previous)
+    }
+
     /// Build with the bounded default limits.
     pub fn new() -> Self {
         Self::default()
@@ -1438,24 +1481,17 @@ impl SparqClient for InMemorySparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        // ONE atomic step under the single lock: verify the container exists, then commit BOTH the
-        // child's metadata AND the containment edge together. No window separates them, so there is
-        // nothing for a concurrent creator (or a failed-request compensation) to observe half-built.
-        if !guard.meta.contains_key(container) {
-            return Err(SparqError::NotFound);
-        }
-        self.admit_resource(&guard, child)?;
-        let previous = guard.meta.insert(child.to_string(), meta);
-        let entry = guard.children.entry(container.to_string()).or_default();
-        if !entry.iter().any(|c| c == child) {
-            entry.push(child.to_string());
-        }
-        Ok(previous)
+        self.commit_child(container, child, meta, false)
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        self.commit_child(container, child, meta, true)
+            .map(|previous| previous.is_none())
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
