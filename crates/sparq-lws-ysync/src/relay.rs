@@ -802,8 +802,12 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         }
         let (snapshot, folded) = {
             let guard = room.lock().await;
-            if !guard.pending.is_empty() || guard.needs_reload || guard.update_files == 0 {
+            if !guard.pending.is_empty() || guard.needs_reload {
                 return Ok(false);
+            }
+            if guard.update_files == 0 && guard.files.len() == 1 {
+                // A peer already consolidated the log, so reset compaction backoff.
+                return Ok(true);
             }
             let key = match guard.cutoff {
                 Some((ms, suffix)) => match suffix.checked_add(1) {
