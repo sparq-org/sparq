@@ -572,11 +572,15 @@ mod coverage_tests {
             assert_eq!(
                 create(&input(&policy)).err().as_deref(),
                 Some(refusal),
-                "{field}"
+                "creation must apply CoverageWire::check_document_size to {field}"
             );
             let mut wire = fixture.clone();
             wire.policy = serde_json::from_value(policy).unwrap();
-            assert_eq!(restore(&wire).err().as_deref(), Some(refusal), "{field}");
+            assert_eq!(
+                restore(&wire).err().as_deref(),
+                Some(refusal),
+                "restoration must apply CoverageWire::check_document_size to {field}"
+            );
         }
     }
 

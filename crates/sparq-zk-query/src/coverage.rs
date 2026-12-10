@@ -312,3 +312,71 @@ fn check_types(scope: &CoverageScope) -> Result<(), Error> {
 fn invalid(field: &str) -> Error {
     Error::Invalid(format!("coverage {field}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_refuses_each_oversized_coverage_document() {
+        let iri = |name| NamedNode::new(name).unwrap();
+        let claims = CoverageClaims {
+            issuer: iri("urn:authority"),
+            verification_method: iri("urn:authority:key"),
+            scope: CoverageScope {
+                registry: iri("urn:registry"),
+                subject: iri("urn:subject"),
+                claim_types: BTreeSet::from([iri("urn:claim")]),
+                period_start: 1,
+                period_end: 2,
+                method: iri("urn:method"),
+                profile: iri("urn:profile"),
+            },
+            as_of: 2,
+            expires_at: 6,
+            input_commitment: Digest32::new([8; 32]).unwrap(),
+        };
+        let key = suite::keypair_from_seed(&[1; 32]);
+        let authority = TrustMember {
+            issuer: claims.issuer.clone(),
+            verification_method: claims.verification_method.clone(),
+            key: key.public_key(),
+        };
+        let (document, proof_config) = claims.issuance_documents().unwrap();
+        let credential =
+            suite::issue_deterministic(&document, &proof_config, &key, &[3; 32]).unwrap();
+        let verify = |credential| {
+            Coverage::verify(
+                credential,
+                &authority,
+                &claims.scope,
+                claims.input_commitment,
+            )
+        };
+        assert_eq!(verify(credential.clone()).unwrap().claims(), &claims);
+
+        let oversize = format!("{}a", "é".repeat(32 * 1024));
+        for (field, credential) in [
+            (
+                "document",
+                suite::Credential {
+                    document: oversize.clone(),
+                    ..credential.clone()
+                },
+            ),
+            (
+                "proof configuration",
+                suite::Credential {
+                    proof_config: oversize,
+                    ..credential
+                },
+            ),
+        ] {
+            assert_eq!(
+                verify(credential).unwrap_err(),
+                Error::Invalid("coverage document size".into()),
+                "Coverage::verify must apply Coverage::check_document_size to the {field}"
+            );
+        }
+    }
+}

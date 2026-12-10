@@ -2318,7 +2318,7 @@ mod tests {
         assert!(public_key_from_hex(&h[..62]).is_none());
         assert!(public_key_from_hex(&format!("{h}00")).is_none());
         assert!(public_key_from_hex(&format!("0x{h}00")).is_none());
-        assert!(public_key_from_hex("zz").is_none());
+        assert!(public_key_from_hex(&h.replacen('0', "z", 1)).is_none());
         assert!(public_key_from_hex("abc").is_none()); // odd length
     }
 
@@ -2335,7 +2335,7 @@ mod tests {
         assert!(signature_from_hex(&h[..126]).is_none());
         assert!(signature_from_hex(&format!("{h}00")).is_none());
         assert!(signature_from_hex(&format!("0x{h}00")).is_none());
-        assert!(signature_from_hex("zz").is_none());
+        assert!(signature_from_hex(&h.replacen('0', "z", 1)).is_none());
         assert!(signature_from_hex("00").is_none()); // too short for R
     }
 
