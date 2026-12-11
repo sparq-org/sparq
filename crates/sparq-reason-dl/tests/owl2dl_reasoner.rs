@@ -4087,3 +4087,40 @@ fn justification_keeps_whole_rdf_axioms() {
         assert_eq!(replay(&record.source), Some(true));
     }
 }
+
+#[test]
+fn justification_checks_a_complemented_datatype_within_the_probe_limit() {
+    use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
+
+    let body = r#"
+        :p a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] .
+        :D a rdfs:Datatype ; owl:equivalentClass xsd:integer .
+        :a :p 42 .
+    "#;
+    let (d, triples) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let budget = Budget::default();
+    let report = check(&d, &onto, budget);
+    assert_eq!(report.consistency, Consistency::Inconsistent);
+
+    let explain = |checks| {
+        justify(
+            &d,
+            &triples,
+            &onto,
+            &report,
+            budget,
+            DatatypeMap::Owl2,
+            checks,
+        )
+    };
+    // Three single deletions, two interpretations of the datatype, and a final replay.
+    assert_eq!(explain(5).inconsistency, None);
+    let proof = explain(6).inconsistency.expect("replayed justification");
+    assert_eq!(proof.triples.len(), 5);
+    let definition = concat!(
+        "<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> ",
+        "<http://www.w3.org/2001/XMLSchema#integer> ."
+    );
+    assert!(proof.triples.iter().any(|line| line == definition));
+}

@@ -990,6 +990,8 @@ subset-minimal logical axiom set per explained verdict as N-Triples lines. Each
 include inferred entity kinds from extraction. Join the two lists with newlines and
 use the same datatype map to replay the explanation. The reasoner checks axiom deletions
 for minimality and verifies that the serialized explanation reproduces the verdict.
+For a deletion that leaves a named datatype undefined, the reasoner can test whether
+a concrete interpretation gives a countermodel. These checks count toward `max_checks`.
 
 From JavaScript the same pipeline (parse, `extract`, `check`) is `checkOwlDl(tbox, abox?,
 options?)` in `@sparq-org/sparq`, backed by the separate, lazily-loaded `crates/sparq-dl-wasm`

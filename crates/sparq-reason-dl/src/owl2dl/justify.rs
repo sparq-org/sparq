@@ -1,9 +1,9 @@
 //! Subset-minimal justifications by testing deletions of structural axioms.
 
 use super::datatypes::DatatypeMap;
-use super::dl_profile::collect_axiom;
+use super::dl_profile::{collect_axiom, for_each_range_in_axiom};
 use super::extract::extract_with_datatype_map;
-use super::model::{EntityKind, MapIds, Ontology};
+use super::model::{Axiom, AxiomRecord, DataRange, EntityKind, MapIds, Ontology};
 use super::reasoner::{Budget, Consistency, DlReport, Reasoner};
 use super::vocab::{iri_of, Vocab, OWL, RDF, RDFS};
 use rustc_hash::FxHashSet;
@@ -57,17 +57,15 @@ pub fn justify(
     // to the explanation and would obscure a satisfiable answer on a tested subset.
     subset.imports.clear();
     let explanation = |remaining: &mut usize, subset: &mut Ontology, class: Option<&str>| {
-        explain(dict, triples, subset, map, |dict, subset| {
-            *remaining = remaining.checked_sub(1)?;
-            let verdict = Reasoner::new_with_datatype_map(dict, subset, budget, map)
+        explain(dict, triples, subset, map, remaining, |dict, subset| {
+            Reasoner::new_with_datatype_map(dict, subset, budget, map)
                 .ok()
                 .and_then(|r| match (class, r.consistency()) {
                     (Some(iri), Consistency::Consistent) => r.is_satisfiable(iri).map(|sat| !sat),
                     (None, Consistency::Inconsistent) => Some(true),
                     (None, Consistency::Consistent) => Some(false),
                     _ => None,
-                });
-            Some(verdict)
+                })
         })
     };
     let mut out = Justifications::default();
@@ -98,9 +96,14 @@ fn explain(
     triples: &[[Id; 3]],
     subset: &mut Ontology,
     map: DatatypeMap,
-    mut probe: impl FnMut(&Dict, &Ontology) -> Option<Option<bool>>,
+    remaining: &mut usize,
+    probe: impl Fn(&Dict, &Ontology) -> Option<bool>,
 ) -> Option<Justification> {
-    minimize(subset, |subset| probe(dict, subset))?;
+    // Keep a check for replay, even if minimization uses its entire allowance.
+    let mut deletion_checks = remaining.checked_sub(1)?;
+    let minimized = minimize(subset, &mut deletion_checks, |subset| probe(dict, subset));
+    *remaining = deletion_checks + 1;
+    minimized?;
     let source: BTreeSet<_> = subset.logical_axioms().flat_map(|a| &a.source).collect();
     let proof = Justification {
         triples: source
@@ -129,7 +132,11 @@ fn explain(
         })
         .collect();
     let actual: FxHashSet<_> = replay.logical_axioms().map(|r| r.axiom.clone()).collect();
-    (expected == actual && probe(&replay_dict, &replay)? == Some(true)).then_some(proof)
+    if expected != actual {
+        return None;
+    }
+    (checked_probe(&replay, remaining, &|onto| probe(&replay_dict, onto))? == Some(true))
+        .then_some(proof)
 }
 
 fn declarations(dict: &Dict, subset: &Ontology, map: DatatypeMap) -> Vec<String> {
@@ -173,8 +180,10 @@ fn declarations(dict: &Dict, subset: &Ontology, map: DatatypeMap) -> Vec<String>
 
 fn minimize(
     subset: &mut Ontology,
-    mut probe: impl FnMut(&Ontology) -> Option<Option<bool>>,
+    remaining: &mut usize,
+    probe: impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<()> {
+    trim_groups(subset, remaining, &probe)?;
     // Work backwards so deletions leave every earlier index intact. A countermodel for
     // a deletion remains a countermodel after further deletions by monotonicity.
     let mut unresolved = Vec::new();
@@ -183,7 +192,7 @@ fn minimize(
             continue;
         }
         let axiom = subset.axioms.remove(i);
-        match probe(subset)? {
+        match probe_deletion(subset, &axiom.axiom, remaining, &probe)? {
             Some(true) => continue,
             Some(false) => {}
             None => unresolved.push(axiom.clone()),
@@ -198,7 +207,7 @@ fn minimize(
         for pending in unresolved {
             let i = subset.axioms.iter().position(|a| a == &pending)?;
             let axiom = subset.axioms.remove(i);
-            match probe(subset)? {
+            match probe_deletion(subset, &axiom.axiom, remaining, &probe)? {
                 Some(true) => {
                     removed = true;
                     continue;
@@ -214,4 +223,108 @@ fn minimize(
         unresolved = retry;
     }
     Some(())
+}
+
+fn checked_probe(
+    subset: &Ontology,
+    remaining: &mut usize,
+    probe: &impl Fn(&Ontology) -> Option<bool>,
+) -> Option<Option<bool>> {
+    *remaining = remaining.checked_sub(1)?;
+    Some(probe(subset))
+}
+
+fn trim_groups(
+    subset: &mut Ontology,
+    remaining: &mut usize,
+    probe: &impl Fn(&Ontology) -> Option<bool>,
+) -> Option<()> {
+    let mut logical = subset.logical_axioms().count();
+    if logical <= *remaining {
+        return Some(());
+    }
+    let mut width = subset.axioms.len().div_ceil(2);
+    // Try progressively smaller groups. Walk each round backwards to keep earlier
+    // ranges valid when a group is deleted.
+    while width > 1 {
+        for start in (0..subset.axioms.len()).step_by(width).rev() {
+            let end = (start + width).min(subset.axioms.len());
+            let count = subset.axioms[start..end]
+                .iter()
+                .filter(|a| a.axiom.is_logical())
+                .count();
+            if count < 2 {
+                continue;
+            }
+            let original = std::mem::take(&mut subset.axioms);
+            subset.axioms = original
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| !(start..end).contains(i) || !a.axiom.is_logical())
+                .map(|(_, a)| a.clone())
+                .collect();
+            match checked_probe(subset, remaining, probe) {
+                Some(Some(true)) => logical -= count,
+                Some(_) => subset.axioms = original,
+                None => {
+                    subset.axioms = original;
+                    return None;
+                }
+            }
+            if logical <= *remaining {
+                // Leave space for both possible countermodel probes per definition.
+                let definitions = subset
+                    .logical_axioms()
+                    .filter(|a| matches!(a.axiom, Axiom::DatatypeDefinition(..)))
+                    .count();
+                if definitions <= (*remaining - logical) / 2 {
+                    return Some(());
+                }
+            }
+        }
+        width = width.div_ceil(2);
+    }
+    (logical <= *remaining).then_some(())
+}
+
+fn probe_deletion(
+    subset: &mut Ontology,
+    removed: &Axiom,
+    remaining: &mut usize,
+    probe: &impl Fn(&Ontology) -> Option<bool>,
+) -> Option<Option<bool>> {
+    let verdict = checked_probe(subset, remaining, probe)?;
+    let (None, Axiom::DatatypeDefinition(dt, _)) = (verdict, removed) else {
+        return Some(verdict);
+    };
+    let mut referenced = false;
+    for record in subset.logical_axioms() {
+        if matches!(record.axiom, Axiom::DatatypeDefinition(id, _) if id == *dt) {
+            return Some(None);
+        }
+        for_each_range_in_axiom(&record.axiom, &mut |range| {
+            referenced |= matches!(range, DataRange::Datatype(id) if id == dt);
+        });
+    }
+    if !referenced {
+        return Some(None);
+    }
+    // An undefined datatype can denote any subset of the data domain (OWL 2 Direct
+    // Semantics §2.2). Try the whole domain and the empty set as concrete witnesses.
+    // Only a model witnesses the deletion. Both synthetic definitions stay out of replay.
+    for range in [
+        DataRange::TopLiteral,
+        DataRange::ComplementOf(Box::new(DataRange::TopLiteral)),
+    ] {
+        subset.axioms.push(AxiomRecord {
+            axiom: Axiom::DatatypeDefinition(*dt, range),
+            source: Vec::new(),
+        });
+        let witness = checked_probe(subset, remaining, probe);
+        subset.axioms.pop();
+        if witness? == Some(false) {
+            return Some(Some(false));
+        }
+    }
+    Some(None)
 }

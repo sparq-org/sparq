@@ -439,11 +439,71 @@ test('justifications explain each verdict with only the necessary logical axioms
   }
 });
 
+test('an inconsistency justification retains a necessary named datatype definition', async () => {
+  const declarations = `${PRE} :p a owl:DatatypeProperty . :D a rdfs:Datatype .`;
+  const axioms = [':p rdfs:range :D .', ':D owl:equivalentClass xsd:string .', ':a :p 42 .'];
+  const result = await checkOwlDl(`${declarations}\n${axioms.join('\n')}`, undefined, { justifications: true });
+  assert.equal(result.profile.dl, true);
+  assert.equal(result.consistent, false);
+  const proof = result.justifications.inconsistency;
+  assert.ok(proof);
+  assert.deepEqual(new Set(proof.triples), new Set([
+    '<http://ex/p> <http://www.w3.org/2000/01/rdf-schema#range> <http://ex/D> .',
+    '<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> <http://www.w3.org/2001/XMLSchema#string> .',
+    '<http://ex/a> <http://ex/p> "42"^^<http://www.w3.org/2001/XMLSchema#integer> .',
+  ]));
+  const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
+  assert.equal(replay.consistent, false);
+
+  for (const [index, axiom] of axioms.entries()) {
+    const smaller = axioms.filter((_, i) => i !== index);
+    if (index === 1) {
+      // This alternative interpretation witnesses a model after dropping the definition.
+      const undefinedRange = await checkOwlDl(`${declarations}\n${smaller.join('\n')}`);
+      assert.equal(undefinedRange.reason?.kind, 'OutOfFragment');
+      smaller.push(':D owl:equivalentClass xsd:integer .');
+    }
+    assert.equal((await checkOwlDl(`${declarations}\n${smaller.join('\n')}`)).consistent, true, axiom);
+  }
+});
+
+test('the default justification budget handles a clash among unrelated axioms', async () => {
+  const unrelated = Array.from({ length: 255 }, (_, i) => `:item${i} a :A .`).join('\n');
+  const clash = ':a a owl:Nothing .';
+  for (const body of [`${clash}\n${unrelated}`, `${unrelated}\n${clash}`]) {
+    const result = await checkOwlDl(`${PRE} :A a owl:Class .\n${body}`, undefined, { justifications: true });
+    assert.equal(result.consistent, false);
+    assert.deepEqual(result.justifications.inconsistency, {
+      triples: ['<http://ex/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#Nothing> .'],
+      declarations: [],
+    });
+  }
+});
+
+test('group deletion leaves room to check datatype definitions', async () => {
+  const unrelated = Array.from({ length: 1000 }, (_, i) => `:item${i} a :A .`).join('\n');
+  const input = `${PRE} :A a owl:Class .\n${unrelated}
+    :p a owl:DatatypeProperty ; rdfs:range :Y .
+    :Y a rdfs:Datatype ; owl:equivalentClass :D .
+    :D a rdfs:Datatype ; owl:equivalentClass xsd:string .
+    :a :p 42 .`;
+  const result = await checkOwlDl(input, undefined, { justifications: true });
+  assert.equal(result.consistent, false);
+  const proof = result.justifications.inconsistency;
+  assert.ok(proof);
+  assert.equal(proof.triples.length, 4);
+  assert.ok(proof.triples.every((line) => !line.includes('<http://ex/item')));
+  const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
+  assert.equal(replay.consistent, false);
+});
+
 test('new OWL DL options reject invalid values', async () => {
-  for (const options of [
-    { inferred: 'immediate' }, { datatypeMap: true }, { justifications: 'yes' },
-    { budget: { maxJustificationChecks: -1 } },
+  for (const [options, message] of [
+    [{ inferred: 'immediate' }, 'checkOwlDl: options.inferred must be all or direct'],
+    [{ datatypeMap: true }, 'checkOwlDl: options.datatypeMap must be owl2 or extended'],
+    [{ justifications: 'yes' }, 'checkOwlDl: options.justifications must be a boolean'],
+    [{ budget: { maxJustificationChecks: -1 } }, 'checkOwlDl: options.budget.maxJustificationChecks must be an integer from 0 to 4294967295'],
   ]) {
-    await assert.rejects(checkOwlDl(TBOX, undefined, options), TypeError);
+    await assert.rejects(checkOwlDl(TBOX, undefined, options), { name: 'TypeError', message });
   }
 });
