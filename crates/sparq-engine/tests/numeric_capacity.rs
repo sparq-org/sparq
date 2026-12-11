@@ -256,25 +256,34 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
 #[test]
 fn negated_filter_forms_keep_the_expected_subjects() {
     let graph = Graph::load_str(
-        "<urn:below> <urn:p> -498 . <urn:edge> <urn:p> -500 . <urn:above> <urn:p> -502 .",
+        "<urn:below> <urn:p> -498 . <urn:edge> <urn:p> -500 . <urn:above> <urn:p> -502 .
+         <urn:zero> <urn:ties> 0 . <urn:minus> <urn:ties> -1 . <urn:plus> <urn:ties> 1 .",
         "turtle",
     )
     .unwrap();
-    for (clause, subjects) in [
-        ("FILTER(-(+?v) > 500)", vec!["urn:above"]),
+    for (predicate, clause, subjects) in [
+        ("p", "FILTER(-(+?v) > 500)", vec!["urn:above"]),
         (
+            "p",
             "FILTER(-?v > -(\"-500.1\"^^xsd:decimal))",
             vec!["urn:above"],
         ),
         (
+            "p",
             "BIND(?v - 1 AS ?local) FILTER(-?local > 500)",
             vec!["urn:above", "urn:edge"],
         ),
-        ("FILTER(-(?v + 1) > 500)", vec!["urn:above"]),
+        ("p", "FILTER(-(?v + 1) > 500)", vec!["urn:above"]),
+        ("p", "FILTER(-?v = 500)", vec!["urn:edge"]),
+        ("p", "FILTER(-?v >= 500)", vec!["urn:above", "urn:edge"]),
+        ("p", "FILTER(-(-?v) < -500)", vec!["urn:above"]),
+        ("ties", "FILTER(-?v = 0)", vec!["urn:zero"]),
+        ("ties", "FILTER(-?v >= 0)", vec!["urn:minus", "urn:zero"]),
+        ("ties", "FILTER(-?v > 0)", vec!["urn:minus"]),
     ] {
         let query = format!(
             "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
-             SELECT ?s {{ ?s <urn:p> ?v {clause} }} ORDER BY ?s"
+             SELECT ?s {{ ?s <urn:{predicate}> ?v {clause} }} ORDER BY ?s"
         );
         let expected: Vec<_> = subjects
             .into_iter()
@@ -292,6 +301,47 @@ fn negated_filter_forms_keep_the_expected_subjects() {
             expected,
             "{query}",
         );
+    }
+}
+
+#[test]
+fn double_negation_keeps_promotion_after_overflow() {
+    for (lexical, datatype, adjacent) in [
+        ("-9223372036854775808", "integer", "-9223372036854775809"),
+        (
+            "-17014118346046923173168730371588410572.8",
+            "decimal",
+            "-17014118346046923173168730371588410572.7",
+        ),
+    ] {
+        let graph = Graph::load_str(
+            &format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> <urn:s> <urn:p> \"{lexical}\"^^xsd:{datatype} ."),
+            "turtle",
+        )
+        .unwrap();
+        for (graph, pattern) in [
+            (&graph, "<urn:s> <urn:p> ?v".to_owned()),
+            (
+                &Graph::new(),
+                format!("VALUES ?v {{ \"{lexical}\"^^xsd:{datatype} }}"),
+            ),
+        ] {
+            let select = format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+                 SELECT ?equal {{ {pattern} BIND(-(-?v) = {adjacent} AS ?equal) }}"
+            );
+            assert_eq!(
+                sparq_engine::query(graph, &select).unwrap().rows,
+                vec![vec![Some(oxrdf::Literal::from(true).into())]],
+                "{select}"
+            );
+            assert!(
+                sparq_engine::query_with_budget(graph, &select, &bounded())
+                    .unwrap_err()
+                    .contains("evaluation capacity exceeded"),
+                "{select}"
+            );
+        }
     }
 }
 

@@ -505,22 +505,44 @@ pub(super) fn eval_exists_inner(
     }))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumericSigns {
+    None,
+    Odd,
+    Even,
+}
+
+impl NumericSigns {
+    #[inline]
+    fn minus(self) -> Self {
+        match self {
+            Self::None | Self::Even => Self::Odd,
+            Self::Odd => Self::Even,
+        }
+    }
+}
+
 struct CachedNumeric {
     value: f64,
-    negated: bool,
+    signs: NumericSigns,
 }
 
 impl CachedNumeric {
     #[inline]
-    fn new(value: f64, negated: bool) -> Self {
+    fn new(value: f64, signs: NumericSigns) -> Self {
         Self {
-            value: if negated { -value } else { value },
-            negated,
+            // Negation commutes with rounding. Recheck ties for promotion and overflow.
+            value: if signs == NumericSigns::Odd {
+                -value
+            } else {
+                value
+            },
+            signs,
         }
     }
 
     #[inline]
-    fn of_id(graph: &Graph, local: &LocalVocab, id: Id, negated: bool) -> Option<Self> {
+    fn of_id(graph: &Graph, local: &LocalVocab, id: Id, signs: NumericSigns) -> Option<Self> {
         let value = if id == NO_ID {
             return None;
         } else if is_local(id) {
@@ -528,14 +550,12 @@ impl CachedNumeric {
         } else {
             graph.numeric_value(id)?
         };
-        // Negation commutes with rounding here, including when typed integer
-        // negation overflows to double. The comparison still rechecks possible ties.
-        Some(Self::new(value, negated))
+        Some(Self::new(value, signs))
     }
 
     #[inline]
-    fn of_literal(literal: &Literal, negated: bool) -> Option<Self> {
-        let value = if negated {
+    fn of_literal(literal: &Literal, signs: NumericSigns) -> Option<Self> {
+        let value = if signs != NumericSigns::None {
             match Num::of_literal(literal)? {
                 Num::Int(i64::MIN)
                 | Num::Dec(Dec {
@@ -546,27 +566,26 @@ impl CachedNumeric {
         } else {
             numeric_cache_f64(literal)?
         };
-        Some(Self::new(value, negated))
+        Some(Self::new(value, signs))
     }
 }
 
 /// Fast numeric evaluation from ids and literals without term materialisation.
-/// Unary plus preserves the probe, including under a single unary minus.
 fn eval_numeric(
     graph: &Graph,
     local: &LocalVocab,
     b: &Bindings,
     row: &[Id],
     e: &Expression,
-    negated: bool,
+    signs: NumericSigns,
 ) -> Option<CachedNumeric> {
     use Expression::*;
     match e {
         Variable(v) if local.correlation.contains_key(v) => None,
-        Variable(v) => CachedNumeric::of_id(graph, local, row[b.col(v)?], negated),
-        Literal(l) => CachedNumeric::of_literal(l, negated),
-        UnaryPlus(a) => eval_numeric(graph, local, b, row, a, negated),
-        UnaryMinus(a) if !negated => eval_numeric(graph, local, b, row, a, true),
+        Variable(v) => CachedNumeric::of_id(graph, local, row[b.col(v)?], signs),
+        Literal(l) => CachedNumeric::of_literal(l, signs),
+        UnaryPlus(a) => eval_numeric(graph, local, b, row, a, signs),
+        UnaryMinus(a) => eval_numeric(graph, local, b, row, a, signs.minus()),
         _ => None,
     }
 }
@@ -694,48 +713,14 @@ pub(super) fn eval_approx_temporal(graph: &Graph, local: &LocalVocab, b: &Bindin
     }
 }
 
-/// The lexical form of an expression IF it is an exact-valued numeric operand (an
-/// integer subtype or xsd:decimal — NOT float/double). Used to re-check comparisons that
-/// the f64 fast path collapsed (integers > 2^53, high-precision decimals). Only reached
-/// when the f64 comparison was equal, so the allocation is rare.
-pub(super) fn eval_exact_lexical(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<String> {
-    use Expression::*;
-    match e {
-        Variable(v) if local.correlation.contains_key(v) => None,
-        Variable(v) => {
-            let id = row[b.col(v)?];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id))
-            } else {
-                graph.exact_numeric_lexical(id)
-            }
-        }
-        Literal(_) => exact_lexical_of_term(&eval_expr(graph, local, b, row, e).ok().and_then(|v| match v {
-            Value::Term(t) => Some(t),
-            _ => None,
-        })?),
-        UnaryPlus(a) => eval_exact_lexical(graph, local, b, row, a),
-        _ => None,
-    }
-}
-
 // Every exact lexical shortcut validates the original RDF datatype first.
 pub(super) fn exact_lexical_of_literal(l: &Literal) -> Option<&str> {
     (l.language().is_none() && sparq_core::exact_numeric_literal_valid(l.value(), l.datatype().as_str()))
         .then_some(l.value())
 }
 
-pub(super) fn exact_lexical_of_term(t: &Term) -> Option<String> {
-    match t {
-        Term::Literal(l) => exact_lexical_of_literal(l).map(str::to_owned),
-        _ => None,
-    }
-}
-
 // ── Compiled-expression helpers (sq-7d3dj.4) ─────────────────────────────────────────────
-// Mirror of `eval_numeric` / `eval_temporal` / `eval_exact_numeric` / `eval_exact_lexical` for
+// Mirror of `eval_numeric` / `eval_temporal` / `eval_exact_numeric` for
 // [`CompiledExpr`]: no `Bindings` look-up per row — `Var(c)` uses `row[c]` directly.
 // sq-7d3dj.4
 
@@ -745,14 +730,14 @@ fn eval_compiled_numeric(
     local: &LocalVocab,
     row: &[Id],
     e: &CompiledExpr,
-    negated: bool,
+    signs: NumericSigns,
 ) -> Option<CachedNumeric> {
     use CompiledExpr::*;
     match e {
-        Var(col) => CachedNumeric::of_id(graph, local, row[(*col)?], negated),
-        Literal(l, _) => CachedNumeric::of_literal(l, negated),
-        UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a, negated),
-        UnaryMinus(a) if !negated => eval_compiled_numeric(graph, local, row, a, true),
+        Var(col) => CachedNumeric::of_id(graph, local, row[(*col)?], signs),
+        Literal(l, _) => CachedNumeric::of_literal(l, signs),
+        UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a, signs),
+        UnaryMinus(a) => eval_compiled_numeric(graph, local, row, a, signs.minus()),
         _ => None,
     }
 }
@@ -812,27 +797,6 @@ fn eval_compiled_exact_numeric(
         _ => return None,
     };
     (number.rank() < 2).then_some(number)
-}
-
-/// Exact lexical form for precise decimal/integer comparison. Mirrors [`eval_exact_lexical`]. sq-7d3dj.4.
-pub(super) fn eval_compiled_exact_lexical(graph: &Graph, local: &LocalVocab, row: &[Id], e: &CompiledExpr) -> Option<String> {
-    use CompiledExpr::*;
-    match e {
-        Var(col) => {
-            let c = (*col)?;
-            let id = row[c];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id))
-            } else {
-                graph.exact_numeric_lexical(id)
-            }
-        }
-        Literal(l, exact) => exact.then(|| l.value().to_owned()),
-        UnaryPlus(a) => eval_compiled_exact_lexical(graph, local, row, a),
-        _ => None,
-    }
 }
 
 // Keep existing callers on the substrate's single exact decimal comparator.
@@ -943,8 +907,8 @@ fn compare_exact_numeric(
     left?.to_dec()?.cmp(right()?.to_dec()?)
 }
 
-/// Rounding can collapse distinct values into a tie. Recheck ties lexically
-/// for direct operands, or send them to typed evaluation after negation.
+/// Rounding can collapse distinct values into a tie. Recheck exact operands
+/// from their numeric parts and defer ambiguous promotion to typed evaluation.
 /// An unequal pair that could tie after promotion to float also needs types.
 #[inline]
 fn compare_cached_numeric(
@@ -955,10 +919,13 @@ fn compare_cached_numeric(
 ) -> Option<bool> {
     let (x, y) = (left.value, right.value);
     if x == y {
-        if left.negated || right.negated {
-            return None;
-        }
-        return Some(test(exact_tie().unwrap_or(Ordering::Equal)));
+        // Without negation, an exact probe can only miss on a floating operand.
+        // Negation can itself promote, even when a second minus restores the sign.
+        let order = exact_tie().or_else(|| {
+            (left.signs == NumericSigns::None && right.signs == NumericSigns::None)
+                .then_some(Ordering::Equal)
+        });
+        return order.map(test);
     }
     if f32_promotion_may_tie(x, y) {
         return None;
@@ -1087,12 +1054,13 @@ fn compare_numeric_exprs(
     test: impl FnOnce(Ordering) -> bool,
 ) -> Option<bool> {
     compare_cached_numeric(
-        eval_numeric(graph, local, b, row, a, false)?,
-        eval_numeric(graph, local, b, row, c, false)?,
+        eval_numeric(graph, local, b, row, a, NumericSigns::None)?,
+        eval_numeric(graph, local, b, row, c, NumericSigns::None)?,
         || {
-            let left = eval_exact_lexical(graph, local, b, row, a)?;
-            let right = eval_exact_lexical(graph, local, b, row, c)?;
-            cmp_decimal_str(&left, &right)
+            comparison_num_cmp(
+                eval_exact_numeric(graph, local, b, row, a)?,
+                eval_exact_numeric(graph, local, b, row, c)?,
+            )
         },
         test,
     )
@@ -1265,6 +1233,9 @@ fn comparison_numeric(v: &Value) -> Option<Num> {
 }
 
 fn comparison_num_cmp(a: Num, b: Num) -> Option<Ordering> {
+    if let (Num::Int(x), Num::Int(y)) = (a, b) {
+        return Some(x.cmp(&y));
+    }
     if let (Some(x), Some(y)) = (a.to_dec(), b.to_dec()) {
         return x.cmp(y)
             .or_else(|| cmp_decimal_str(&a.lexical(), &b.lexical()));
@@ -2234,12 +2205,13 @@ fn compare_compiled_numerics(
     test: impl FnOnce(Ordering) -> bool,
 ) -> Option<bool> {
     compare_cached_numeric(
-        eval_compiled_numeric(graph, local, row, a, false)?,
-        eval_compiled_numeric(graph, local, row, c, false)?,
+        eval_compiled_numeric(graph, local, row, a, NumericSigns::None)?,
+        eval_compiled_numeric(graph, local, row, c, NumericSigns::None)?,
         || {
-            let left = eval_compiled_exact_lexical(graph, local, row, a)?;
-            let right = eval_compiled_exact_lexical(graph, local, row, c)?;
-            cmp_decimal_str(&left, &right)
+            comparison_num_cmp(
+                eval_compiled_exact_numeric(graph, local, row, a)?,
+                eval_compiled_exact_numeric(graph, local, row, c)?,
+            )
         },
         test,
     )
@@ -2407,6 +2379,18 @@ mod cached_numeric_tests {
             (local_id, var.clone(), integer, Some(true)),
             (
                 stored_id,
+                negate(var.clone()),
+                constant("-501", xsd::INTEGER),
+                Some(false),
+            ),
+            (
+                stored_id,
+                negate(negate(var.clone())),
+                constant("501", xsd::INTEGER),
+                Some(true),
+            ),
+            (
+                stored_id,
                 var.clone(),
                 negate(constant("-500.1", xsd::DECIMAL)),
                 Some(true),
@@ -2427,7 +2411,7 @@ mod cached_numeric_tests {
                 local_id,
                 var.clone(),
                 negate(constant("-503.000000000000000001", xsd::DECIMAL)),
-                None,
+                Some(false),
             ),
             (
                 stored_id,
@@ -2528,9 +2512,11 @@ mod cached_numeric_tests {
         for (integer, lexical, datatype, expected) in [
             (499, "500", xsd::INTEGER, Some(true)),
             (501, "500", xsd::INTEGER, Some(false)),
-            (500, "500", xsd::INTEGER, None),
+            (0, "0", xsd::INTEGER, Some(false)),
+            (500, "500", xsd::INTEGER, Some(false)),
             (500, "-9223372036854775808", xsd::INTEGER, None),
-            (500, "-500.00000000000000000001", xsd::DECIMAL, None),
+            (500, "-500.00000000000000000001", xsd::DECIMAL, Some(true)),
+            (500, "-500", xsd::DOUBLE, None),
             (16_777_217, "-16777216", xsd::FLOAT, None),
         ] {
             let row = [dict::inline_id_of_int(integer).unwrap()];
@@ -2569,6 +2555,7 @@ mod cached_numeric_tests {
 
         for (lexical, datatype, threshold, threshold_datatype, expected) in [
             ("-501", xsd::INTEGER, "500", xsd::INTEGER, Some(true)),
+            ("-0500", xsd::LONG, "500", xsd::INTEGER, Some(false)),
             ("-499.5", xsd::DECIMAL, "500", xsd::INTEGER, Some(false)),
             ("-500.5", xsd::FLOAT, "500", xsd::INTEGER, Some(true)),
             ("-500.5", xsd::DOUBLE, "500", xsd::INTEGER, Some(true)),
@@ -2576,6 +2563,14 @@ mod cached_numeric_tests {
                 "-500.00000000000000000001",
                 xsd::DECIMAL,
                 "500",
+                xsd::INTEGER,
+                Some(true),
+            ),
+            ("-500.000", xsd::DECIMAL, "500.0", xsd::DECIMAL, Some(false)),
+            (
+                "-9223372036854775808",
+                xsd::INTEGER,
+                "9223372036854775809",
                 xsd::INTEGER,
                 None,
             ),
