@@ -25,6 +25,222 @@ fn constraint(body: &str) -> Graph {
 }
 
 #[test]
+fn strict_entry_points_apply_their_severity_policy_to_nested_and_direct_results() {
+    let data = graph("ex:a ex:p ex:b .");
+    for (severity, shacl12_conforms) in [("ex:Custom", true), ("sh:Warning", false)] {
+        for check in [
+            "sh:node ex:Required",
+            "sh:property [ sh:path ex:p; sh:node ex:Required ]",
+            "sh:class ex:Class",
+        ] {
+            let shapes = graph(&format!(
+                "ex:S sh:targetNode ex:a; sh:severity {severity}; {check} .
+                 ex:Required sh:class ex:Class; sh:severity {severity} ."
+            ));
+            let report = validate_strict_shacl10(&data, &shapes).unwrap();
+            assert!(!report.conforms, "{severity} / {check}");
+            assert_eq!(report.results.len(), 1, "{severity} / {check}");
+            let component = if check.contains("sh:node") {
+                "#NodeConstraintComponent"
+            } else {
+                "#ClassConstraintComponent"
+            };
+            assert!(report.results[0].source_component.ends_with(component));
+
+            let report = validate_strict(&data, &shapes).unwrap();
+            assert_eq!(report.conforms, shacl12_conforms, "{severity} / {check}");
+            assert_eq!(
+                report.results.len(),
+                usize::from(!shacl12_conforms || component == "#ClassConstraintComponent"),
+                "{severity} / {check}",
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_nested_checks_emit_diagnostics_without_logical_results() {
+    let data = graph("ex:a ex:p ex:a .");
+    for (check, ordinary_component) in [
+        ("sh:not ex:Conditional", None),
+        (
+            "sh:and ([sh:hasValue ex:other] ex:Conditional)",
+            Some("And"),
+        ),
+        ("sh:or ([sh:hasValue ex:other] ex:Conditional)", Some("Or")),
+        ("sh:xone ([sh:hasValue ex:a] ex:Conditional)", None),
+        ("sh:node ex:Conditional", Some("Node")),
+        (
+            "sh:property [sh:path ex:p; sh:node ex:Conditional]",
+            Some("Node"),
+        ),
+    ] {
+        for (nested, filter, fails) in [
+            ("sh:condition ex:Bad", "", true),
+            ("sh:sparql ex:Check", "", true),
+            ("sh:condition ex:Bad", "FILTER(false)", false),
+        ] {
+            let shapes = graph(&format!(
+                r#"
+                ex:S sh:targetNode ex:a; {check} .
+                ex:Conditional sh:hasValue ex:other; {nested} .
+                ex:Bad sh:sparql ex:Check .
+                ex:Check sh:select "SELECT $this (true AS ?failure) WHERE {{ {filter} }}" .
+                "#,
+            ));
+            let report = validate(&data, &shapes);
+            if fails {
+                let failure = validate_strict(&data, &shapes).expect_err(check);
+                assert_eq!(failure.pre_binding.len(), 1, "{check}");
+                assert_eq!(failure.pre_binding[0].node, iri("Check"), "{check}");
+                assert_eq!(report.diagnostics.len(), 1, "{check}");
+                assert_eq!(report.diagnostics[0].source_shape, iri("Check"), "{check}");
+                assert!(report.diagnostics[0].source_component.ends_with("#failure"));
+                assert!(report.results.is_empty(), "{check} / {nested}");
+            } else {
+                assert!(report.diagnostics.is_empty(), "{check}");
+                assert_eq!(
+                    report.results.len(),
+                    usize::from(ordinary_component.is_some()),
+                    "{check}"
+                );
+                if let Some(component) = ordinary_component {
+                    assert!(report.results[0]
+                        .source_component
+                        .ends_with(&format!("#{component}ConstraintComponent")));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn where_targets_and_focus_counts_use_the_same_conformance_check() {
+    let data = graph("ex:a ex:p ex:b .");
+    for (projection, fails) in [("(true AS ?failure)", true), ("", false)] {
+        let shapes = graph(&format!(
+            r#"
+            ex:S a sh:NodeShape; sh:targetWhere ex:Conditional; sh:hasValue ex:b .
+            ex:Conditional sh:hasValue ex:other; sh:condition ex:Bad .
+            ex:Bad sh:sparql ex:Check .
+            ex:Check sh:select """SELECT $this {projection} WHERE {{
+                GRAPH $shapesGraph {{ <urn:ex:Conditional> ?p <urn:ex:Bad> }}
+                FILTER($this = <urn:ex:a>)
+            }}""" .
+            "#,
+        ));
+        let report = validate(&data, &shapes);
+        let count =
+            sparq_shacl::count_focus_nodes(&data, &sparq_shacl::ShapesModel::parse(&shapes));
+        if fails {
+            let failure = validate_strict(&data, &shapes).unwrap_err();
+            assert_eq!(failure.pre_binding.len(), 1);
+            assert_eq!(failure.pre_binding[0].node, iri("Check"));
+            assert_eq!(report.diagnostics.len(), 1);
+            assert_eq!(report.diagnostics[0].source_shape, iri("Check"));
+            assert!(report.results.is_empty());
+            assert_eq!(count, 0);
+        } else {
+            assert!(report.diagnostics.is_empty());
+            assert_eq!(report.results.len(), 1);
+            assert_eq!(report.results[0].focus_node, iri("a"));
+            assert!(report.results[0]
+                .source_component
+                .ends_with("#HasValueConstraintComponent"));
+            assert_eq!(count, 1);
+        }
+    }
+}
+
+#[test]
+fn nested_checks_see_the_failure_for_their_batched_sparql_focus() {
+    let shapes = graph(
+        r#"
+        ex:S sh:targetNode ex:a, ex:b; sh:node ex:Inner; sh:sparql ex:Check .
+        ex:Inner sh:not ex:S .
+        ex:Check sh:select """SELECT $this (true AS ?failure) WHERE {
+            FILTER($this = <urn:ex:a>)
+        }""" .
+        "#,
+    );
+    let before = sparq_shacl::sparql_constraint_executions();
+    let report = validate(&graph(""), &shapes);
+    assert_eq!(sparq_shacl::sparql_constraint_executions() - before, 1);
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].focus_node, iri("b"));
+    assert!(report.results[0]
+        .source_component
+        .ends_with("#NodeConstraintComponent"));
+    assert_eq!(report.diagnostics.len(), 2);
+    assert!(report
+        .diagnostics
+        .iter()
+        .all(|d| d.source_shape == iri("Check")));
+}
+
+#[test]
+fn failed_member_and_reifier_checks_suppress_their_aggregate_result() {
+    for (data, constraint, component) in [
+        (
+            "ex:a ex:p (ex:failed ex:other) .",
+            "sh:memberShape ex:Nested",
+            "MemberShapeConstraintComponent",
+        ),
+        (
+            "ex:a ex:p ex:b .
+             ex:failed rdf:reifies <<( ex:a ex:p ex:b )>> .
+             ex:other rdf:reifies <<( ex:a ex:p ex:b )>> .",
+            "sh:reifierShape ex:Nested",
+            "ReifierShapeConstraintComponent",
+        ),
+    ] {
+        for (projection, fails) in [("(true AS ?failure)", true), ("", false)] {
+            let shapes = graph(&format!(
+                r#"
+                ex:S sh:targetNode ex:a; sh:path ex:p; {constraint} .
+                ex:Nested sh:hasValue ex:required; sh:condition ex:Condition .
+                ex:Condition sh:sparql ex:Check .
+                ex:Check sh:select """SELECT $this {projection} WHERE {{
+                    FILTER($this = <urn:ex:failed>)
+                }}""" .
+                "#,
+            ));
+            let report = validate(&graph(data), &shapes);
+            assert_eq!(report.diagnostics.len(), usize::from(fails), "{component}");
+            assert_eq!(report.results.len(), usize::from(!fails), "{component}");
+            if fails {
+                assert_eq!(report.diagnostics[0].source_shape, iri("Check"));
+            } else {
+                assert!(report.results[0].source_component.ends_with(component));
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_property_validation_keeps_results_from_other_foci() {
+    let shapes = graph(
+        r#"
+        ex:S sh:targetNode ex:a, ex:b; sh:property ex:Property .
+        ex:Property sh:path ex:p; sh:hasValue ex:required; sh:sparql ex:Check .
+        ex:Check sh:select """SELECT $this (true AS ?failure) WHERE {
+            FILTER($this = <urn:ex:a>)
+        }""" .
+        "#,
+    );
+    let data = graph("");
+    let report = validate(&data, &shapes);
+    assert_eq!(report.diagnostics.len(), 1);
+    assert_eq!(report.diagnostics[0].source_shape, iri("Check"));
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].focus_node, iri("b"));
+    assert_eq!(report.results[0].source_shape, iri("Property"));
+    assert!(report.results[0]
+        .source_component
+        .ends_with("#HasValueConstraintComponent"));
+}
+
+#[test]
 fn conditions_check_the_focus_and_respect_the_conformance_severity() {
     let data = graph("ex:a ex:country \"US\" . ex:b ex:country \"CA\" .");
     let definition = r#"

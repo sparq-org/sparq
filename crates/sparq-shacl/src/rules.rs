@@ -520,8 +520,8 @@ fn scoped_working_graph(data: &Graph, scope: &GraphScope) -> (Graph, Vec<(Term, 
 
 /// True iff `focus` **conforms** to the shape identified by `shape_node` in the
 /// `shapes` graph — i.e. validating `focus` against that shape as a standalone
-/// focus node (ignoring the shape's own targets) yields no results. `false` if
-/// `shape_node` names no parsed shape. This surfaces the `sh:condition` /
+/// focus node (ignoring the shape's own targets) succeeds with no disallowed
+/// results. `false` if `shape_node` names no parsed shape. This surfaces the `sh:condition` /
 /// `sh:filterShape` conformance primitive for callers (the harness uses it).
 pub fn conforms<'a>(data: &'a Graph, shapes: &Graph, shape_node: &Term) -> ConformanceCheck<'a> {
     let mut model = ShapesModel::parse(shapes);
@@ -542,11 +542,15 @@ pub struct ConformanceCheck<'a> {
 }
 
 impl ConformanceCheck<'_> {
-    /// True iff `focus` conforms to the shape (always `false` if the shape was
-    /// not found in the shapes graph).
+    /// True iff `focus` conforms to the shape. Processing failures return `false`.
     pub fn holds(&self, focus: &Term) -> bool {
         match self.sid {
-            Some(sid) => crate::eval::conforms_node(self.data, &self.model, sid, focus),
+            Some(sid) => {
+                crate::functions::with_validation(self.data, &self.model.source, || {
+                    crate::eval::conforms_node(self.data, &self.model, sid, focus)
+                })
+                .0
+            }
             None => false,
         }
     }

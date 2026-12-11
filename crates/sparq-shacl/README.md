@@ -60,11 +60,10 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   per-constraint severity, messages and deactivation. See the SHACL validation skill
   for the full list and the [conformance gap map](../../research/shacl12-conformance-gap.md)
   for the Core, SPARQL and node-expression ratchets.
-- **Conditional shapes** use `sh:condition` to check the focus node, including nested
-  shapes and shape-class superclasses. Checks inherit `sh:conformanceDisallows`.
-  `validate_strict` propagates processing failures through `sh:and`, `sh:or` and
-  disjoint qualified cardinality. A conforming `sh:someValue` candidate resolves
-  the check even if another candidate failed.
+- **Conditional shapes** check focus nodes through `sh:condition`, including nested
+  shapes and shape-class superclasses. Failed checks surface as strict errors and
+  lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
+  A conforming `sh:someValue` candidate resolves the check even if another failed.
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
@@ -106,8 +105,9 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 `validate_strict` returns `Err(ShaclFailure)` for inadmissible SHACL-SPARQL
 pre-binding, malformed shapes, unsupported entailment regimes, and declared rule
 execution failures. Default validation follows SHACL 1.2 admission rules;
-`validate_strict_shacl10` retains SHACL 1.0 Appendix A admission. With `shacl-af`,
-SHACL 1.2 rule entailments are supported through `rules12`; without it those
+`validate_strict_shacl10` uses Appendix A admission and counts results at any
+severity, including nested results. With `shacl-af`, SHACL 1.2 rule entailments
+are supported through `rules12`; without it those
 regimes are unsupported. `validate` exposes processing-failure diagnostics.
 These checks are not a complete SHACL-of-SHACL validation pass.
 SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`.

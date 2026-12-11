@@ -5,18 +5,26 @@ mod support;
 use oxrdf::Term;
 use sparq_core::Graph;
 use sparq_shacl::view::GraphView;
+use std::path::PathBuf;
+use std::process::Command;
 use suite::*;
 use support::Outcome;
 
 #[test]
 fn w3c_inference_rules_shacl12() {
-    let root = root("inference-rules");
-    if !root.exists() {
-        eprintln!("SKIP: suite not fetched: {}", root.display());
-        return;
-    }
+    let manifest = match std::env::var_os("SPARQ_SHACL_INFERENCE_MANIFEST") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let root = root("inference-rules");
+            if !root.exists() {
+                eprintln!("SKIP: suite not fetched: {}", root.display());
+                return;
+            }
+            root.join("manifest.ttl")
+        }
+    };
     let mut score = Score::default();
-    score.walk(&root.join("manifest.ttl"), "inference-rules", run);
+    score.walk(&manifest, "inference-rules", run);
     score.finish(inference_ratchet(std::env::var_os("SPARQ_EARL_OUT").is_some()));
 }
 
@@ -32,13 +40,50 @@ fn inference_ratchet(reporting: bool) -> Option<[usize; 4]> {
 }
 
 #[test]
-fn report_census_accepts_other_manifest_sizes_and_failing_outcomes() {
-    for size in [47, 48] {
-        assert_eq!(
-            Score::check_census([size - 1, 1, 0], inference_ratchet(true)),
-            size
-        );
-    }
+fn inference_runner_reports_an_alternate_census_and_rejects_it_at_the_gate() {
+    let manifest =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/inference-earl.ttl");
+    let tsv = std::env::temp_dir().join(format!(
+        "sparq-inference-earl-{}.tsv",
+        oxrdf::BlankNode::default().as_str()
+    ));
+    let runner = std::env::current_exe().unwrap();
+    let run = |reporting| {
+        let mut command = Command::new(&runner);
+        command
+            .args(["--exact", "w3c_inference_rules_shacl12", "--nocapture"])
+            .env("SPARQ_SHACL_INFERENCE_MANIFEST", &manifest)
+            .env_remove("SPARQ_EARL_OUT");
+        if reporting {
+            command.env("SPARQ_EARL_OUT", &tsv);
+        }
+        command.output().unwrap()
+    };
+
+    std::fs::File::create_new(&tsv).unwrap();
+    let report = run(true);
+    let rows = std::fs::read_to_string(&tsv);
+    std::fs::remove_file(&tsv).unwrap();
+    let report_output = String::from_utf8(report.stdout).unwrap();
+    assert!(
+        report.status.success(),
+        "{report_output}\n{}",
+        String::from_utf8_lossy(&report.stderr)
+    );
+    assert!(report_output
+        .lines()
+        .any(|line| line == "CENSUS_COMPLETE 1"));
+    assert_eq!(rows.unwrap(), "urn:example:inference-earl\tfailed\n");
+
+    let gate = run(false);
+    let gate_output = String::from_utf8(gate.stdout).unwrap();
+    let gate_error = String::from_utf8(gate.stderr).unwrap();
+    assert!(!gate.status.success(), "{gate_output}");
+    assert!(
+        gate_error.contains("Manifest census changed"),
+        "{gate_error}"
+    );
+    assert!(!gate_output.contains("CENSUS_COMPLETE"), "{gate_output}");
 }
 
 fn run(graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {

@@ -215,6 +215,26 @@ fn conditions_include_superclasses_and_processing_failures() {
     assert!(rules12::apply_rules(&graph(""), &bad, None).is_err());
 }
 #[test]
+fn standalone_shape_checks_use_the_validation_context() {
+    let data = graph("");
+    let shapes = graph(
+        r#"
+        ex:S sh:condition ex:Condition; sh:in (ex:a ex:b) .
+        ex:Condition sh:sparql [ sh:select """
+            SELECT $this (true AS ?failure) WHERE {
+                GRAPH $shapesGraph { <urn:ex:S> ?p <urn:ex:Condition> }
+                FILTER($this = <urn:ex:a>)
+            }
+        """ ] .
+        "#,
+    );
+    let term = |local| Term::from(NamedNode::new(format!("urn:ex:{local}")).unwrap());
+    let check = sparq_shacl::conforms(&data, &shapes, &term("S"));
+    assert!(!check.holds(&term("a")));
+    assert!(check.holds(&term("b")));
+}
+
+#[test]
 fn syntax_runtime_and_iteration_failures_are_errors() {
     for query in [
         "not sparql",

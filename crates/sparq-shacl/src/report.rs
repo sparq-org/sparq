@@ -26,13 +26,19 @@ fn conforms_over(results: &[ValidationResult], disallowed: &[impl AsRef<str>]) -
         .any(|r| disallowed.iter().any(|d| r.severity == d.as_ref()))
 }
 
-pub(crate) fn conforms_with_severities(
-    results: &[ValidationResult],
-    disallowed: Option<&[String]>,
-) -> bool {
-    match disallowed {
-        Some(set) => conforms_over(results, set),
-        None => conforms_over(results, DEFAULT_CONFORMANCE_DISALLOWS),
+#[derive(Clone, Copy)]
+pub(crate) enum SeverityPolicy<'a> {
+    Shacl10,
+    Shacl12(Option<&'a [String]>),
+}
+
+impl SeverityPolicy<'_> {
+    pub(crate) fn conforms(self, results: &[ValidationResult]) -> bool {
+        match self {
+            Self::Shacl10 => results.is_empty(),
+            Self::Shacl12(Some(set)) => conforms_over(results, set),
+            Self::Shacl12(None) => conforms_over(results, DEFAULT_CONFORMANCE_DISALLOWS),
+        }
     }
 }
 
@@ -114,29 +120,23 @@ pub struct ValidationReport {
 impl ValidationReport {
     // (sq-lz99x) Test-only convenience: the report tests below build
     // reports from hand-rolled results (no diagnostics). Production code calls
-    // `with_diagnostics_and_disallows`, so gate this to `test` to avoid a
+    // `with_diagnostics`, so gate this to `test` to avoid a
     // dead-code warning in the plain lib build.
     #[cfg(test)]
     pub(crate) fn new(results: Vec<ValidationResult>) -> Self {
-        Self::with_diagnostics_and_disallows(results, Vec::new(), None)
+        Self::with_diagnostics(results, Vec::new(), SeverityPolicy::Shacl12(None))
     }
 
     /// (sq-lz99x / sq-5q76d) Build a report carrying validation results
     /// and skipped-constraint diagnostics (e.g. an uncompilable `sh:pattern`),
-    /// computing `conforms` against an EXPLICIT `sh:conformanceDisallows` set (the
-    /// shapes-graph-declared override, SHACL 1.2 Core §3.9) — falling back to the
-    /// default set ([`DEFAULT_CONFORMANCE_DISALLOWS`]: Violation / Warning / Info)
-    /// when `disallowed` is `None`. Results at `sh:Debug` / `sh:Trace` (and any
-    /// custom severity outside the active set) are reported but do not break
-    /// conformance. (A caller can still recompute against another set via
-    /// [`conforms_with_disallowed`](Self::conforms_with_disallowed).)
-    pub(crate) fn with_diagnostics_and_disallows(
+    /// computing `conforms` under the same severity policy as nested checks.
+    pub(crate) fn with_diagnostics(
         results: Vec<ValidationResult>,
         diagnostics: Vec<ShapeDiagnostic>,
-        disallowed: Option<&[String]>,
+        severity: SeverityPolicy<'_>,
     ) -> Self {
         ValidationReport {
-            conforms: conforms_with_severities(&results, disallowed),
+            conforms: severity.conforms(&results),
             results,
             diagnostics,
         }
@@ -146,10 +146,9 @@ impl ValidationReport {
     /// severity set (the SHACL 1.2 `sh:conformanceDisallows` of a results graph,
     /// SHACL Core §3.9): `true` iff no result carries a severity in `disallowed`.
     /// `disallowed` holds full severity IRIs (e.g.
-    /// `http://www.w3.org/ns/shacl#Violation`). The public [`conforms`](Self::conforms)
-    /// field uses the default set [`DEFAULT_CONFORMANCE_DISALLOWS`]; this lets a
-    /// caller that read an explicit `sh:conformanceDisallows` apply it instead
-    /// (e.g. a Warning result conforms when only `sh:Violation` is disallowed).
+    /// `http://www.w3.org/ns/shacl#Violation`). The [`conforms`](Self::conforms)
+    /// field uses the validation entry point's severity policy. Call this
+    /// method to compute conformance for a caller-supplied set.
     pub fn conforms_with_disallowed(&self, disallowed: &[&str]) -> bool {
         conforms_over(&self.results, disallowed)
     }

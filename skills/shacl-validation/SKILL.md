@@ -13,11 +13,14 @@ SHACL-SPARQL (`sh:sparql`, §5.2), and custom SPARQL-based constraint components
 
 Use `sh:condition` on a node or property shape to validate only focus nodes that
 conform to every condition shape. The check uses the same focus node and severity
-threshold as the enclosing validation. Condition checks contribute no result rows,
-and processing failures surface through `validate_strict`, including when another
-`sh:and` or `sh:or` member already determines the Boolean result. In disjoint
-qualified cardinality, a candidate that conforms to the qualified shape is checked
-against every sibling shape and any processing failure surfaces.
+policy as the enclosing validation. Failed checks surface through `validate_strict`
+and contribute only diagnostics in `validate`, including when another logical
+member already determines the Boolean result. Only conforming candidates qualify
+for `sh:targetWhere` in validation and focus counting. In disjoint qualified
+cardinality, a candidate that conforms to the qualified shape is checked against
+every sibling shape and any processing failure surfaces.
+With `shacl-af`, the standalone check from `sparq_shacl::conforms` uses the same
+validation context. Its `holds` method returns false for processing failures.
 
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the
@@ -143,7 +146,7 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
 pub fn validate_strict(data: &Graph, shapes: &Graph) -> Result<ValidationReport, ShaclFailure>;
 
 // SHACL 1.0 Appendix A admission: also reject local VALUES and subqueries
-// omitting a pre-bound name. validate_strict uses the SHACL 1.2 rules.
+// omitting a pre-bound name. Any result breaks conformance at any severity.
 pub fn validate_strict_shacl10(data: &Graph, shapes: &Graph) -> Result<ValidationReport, ShaclFailure>;
 // ShaclFailure.pre_binding carries admission failures and runtime solution-
 // declared failures; its historical field name is retained.
@@ -165,7 +168,9 @@ pub fn sparql_constraint_executions() -> u64;
 `ValidationReport::conforms` honours a shapes-graph `sh:conformanceDisallows`
 declaration (SHACL 1.2 Core §3.9, sq-5q76d) — e.g. a graph that disallows only
 `sh:Violation` conforms despite a `sh:Warning` result — falling back to the default
-{Violation, Warning, Info} set. `sh:reifierShape` / `sh:reificationRequired` validate
+{Violation, Warning, Info} set in SHACL 1.2. In `validate_strict_shacl10`, any
+result breaks conformance, including nested results with custom severity IRIs.
+`sh:reifierShape` / `sh:reificationRequired` validate
 the RDF-1.2 reifiers of a value's asserted triple, and `sh:uniqueLang` keys on the
 `rdf:dirLangString` base direction (`@ar`, `@ar--ltr`, `@ar--rtl` are distinct keys).
 
