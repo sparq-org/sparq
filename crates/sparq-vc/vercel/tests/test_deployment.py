@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,8 @@ import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO = ROOT.parents[2]
+CONTEXTS = Path('crates/sparq-vc/tests/api-fixtures/contexts')
 SUITES = ('vc-data-model-2.0-test-suite', 'vc-di-eddsa-test-suite')
 
 
@@ -18,42 +21,74 @@ def runner_python(marker):
     return script.split(marker + " <<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
 
 
-class DeploymentTests(unittest.TestCase):
-    def test_pinned_runner_passes_checked_in_contexts_to_service(self):
-        runner = ROOT / 'run-w3c-suites.sh'
-        contexts = ROOT.parent / 'tests' / 'api-fixtures' / 'contexts'
-        with tempfile.TemporaryDirectory() as directory:
-            directory = Path(directory)
-            suites, reports = directory / 'suites', directory / 'reports'
-            # Provide the requested revisions without cloning remote repositories.
-            for name, revision in re.findall(r'([\w.-]+):([a-f0-9]{40})', runner.read_text()):
-                (suites / name / '.git').mkdir(parents=True)
-                (suites / name / 'revision').write_text(revision + '\n')
-            result = subprocess.run(['bash', '-c', r'''
+def run_runner_to_build(directory, repo):
+    runner = ROOT / 'run-w3c-suites.sh'
+    suites, reports = directory / 'suites', directory / 'reports'
+    # Provide the requested revisions without cloning remote repositories.
+    for name, revision in re.findall(r'([\w.-]+):([a-f0-9]{40})', runner.read_text()):
+        (suites / name / '.git').mkdir(parents=True)
+        (suites / name / 'revision').write_text(revision + '\n')
+    return subprocess.run(['bash', '-c', r'''
+fixture_repo=$4
+fixture_contexts="$fixture_repo/$5"
 git() {
   if [[ $1 != -C || $3 != rev-parse ]]; then
     echo "Unexpected git command" >&2
     return 78
   fi
-  if [[ -f "$2/revision" ]]; then cat "$2/revision"; else command git "$@"; fi
+  if [[ $4 == --show-toplevel ]]; then
+    printf '%s\n' "$fixture_repo"
+  elif [[ -f "$2/revision" ]]; then
+    cat "$2/revision"
+  else
+    printf '%040d\n' 0
+  fi
 }
 curl() { return 7; }
 node() { return 0; }
-python3() { echo "Unexpected context preparation" >&2; exit 78; }
-# Capture the exported directory at build time and stop before starting the listener.
-cargo() { env | sed -n 's/^SPARQ_VC_CONTEXT_DIR=//p'; exit 17; }
+# Inspect the service input before the runner cleans it up.
+cargo() {
+  printf '%s\n' "$SPARQ_VC_CONTEXT_DIR"
+  diff -r -x manifest.json -x 'LICENSE-*' "$fixture_contexts" "$SPARQ_VC_CONTEXT_DIR" || exit 78
+  exit 17
+}
 export VC_SUITE_ROOT="$2" VC_REPORT_DIR="$3" SPARQ_VC_TEST_SEED=unused
-export SPARQ_VC_CONTEXT_DIR="$3/live-contexts"
+export SPARQ_VC_CONTEXT_DIR="$3/live-contexts" TMPDIR="$PWD"
 source "$1"
-''', 'test-runner', str(runner), str(suites), str(reports)],
-                cwd=directory, text=True, capture_output=True, timeout=10)
-            self.assertEqual(result.returncode, 17, result.stderr)
-            self.assertEqual(Path(result.stdout.strip()), contexts)
-            manifest = (reports / 'contexts.json').read_bytes()
-            self.assertEqual(manifest, (contexts / 'manifest.json').read_bytes())
+''', 'test-runner', str(runner), str(suites), str(reports), str(repo), str(CONTEXTS)],
+        cwd=directory, text=True, capture_output=True, timeout=10)
+
+
+class DeploymentTests(unittest.TestCase):
+    def test_pinned_runner_stages_checked_in_contexts_for_service(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            result = run_runner_to_build(directory, REPO)
+            self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+            staged = Path(result.stdout.strip())
+            self.assertEqual(staged.parent, directory)
+            self.assertFalse(staged.exists())
+            manifest = (directory / 'reports' / 'contexts.json').read_bytes()
+            self.assertEqual(manifest, (REPO / CONTEXTS / 'manifest.json').read_bytes())
             for filename, entry in json.loads(manifest).items():
-                self.assertEqual(hashlib.sha256((contexts / filename).read_bytes()).hexdigest(),
+                self.assertEqual(hashlib.sha256((REPO / CONTEXTS / filename).read_bytes()).hexdigest(),
                                  entry['sha256'])
+
+    def test_pinned_runner_rejects_whitespace_change_before_build(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            repo = directory / 'repo'
+            contexts = repo / CONTEXTS
+            shutil.copytree(REPO / CONTEXTS, contexts)
+            context = contexts / 'credentials-v2.jsonld'
+            with context.open('ab') as snapshot:
+                snapshot.write(b'\n')
+
+            result = run_runner_to_build(directory, repo)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn('SHA-256 mismatch for credentials-v2.jsonld', result.stderr)
+            self.assertEqual(result.stdout, '')
+            self.assertFalse((directory / 'reports' / 'contexts.json').exists())
 
     def test_runner_generates_presentation_verifier_for_both_suites(self):
         generator = runner_python('python3 - "$vc_report_dir/did.json" "$vc_suite_root"')

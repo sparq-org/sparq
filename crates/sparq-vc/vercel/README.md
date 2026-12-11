@@ -84,7 +84,8 @@ when their shape and digest encodings are valid; integrity of resources the
 service does not hold is **not checked**. IDs must be unique absolute IRIs;
 a digest is required. `digestSRI` and `digestMultibase` each accept a string or
 a nonempty array of strings. `digestSRI` accepts SHA-256/384/512 hash expressions
-with padded or unpadded standard base64. `digestMultibase` accepts SHA-256/384/512,
+with ASCII case-insensitive algorithm names and padded or unpadded standard
+base64. `digestMultibase` accepts SHA-256/384/512,
 SHA3-256 and SHA3-384 multihashes in unpadded base64url (`u`) or base58btc (`z`),
 and the pinned suite's bare SHA-256 digest with `u`. The optional `mediaType` is a
 nonempty string.
@@ -120,9 +121,12 @@ Enveloping operations are outside this service's scope.
 ## Run the W3C suites
 
 The `VC-API interoperability` workflow runs on review-ready PRs that change
-`sparq-vc`. It can also be dispatched for a specific revision. Download
-`vc-api-w3c-reports` from the run. The workflow uploads available reports and
-logs even when a suite fails.
+`sparq-vc`. Once the workflow file is on the default branch, it can also be
+dispatched for a specific branch or tag.
+[GitHub's manual dispatch requirements](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow#configuring-a-workflow-to-run-manually)
+
+Download `vc-api-w3c-reports` from the run. The workflow uploads available
+reports and logs even when a suite fails.
 
 For a direct run, use Node.js 24 or newer, npm, Rust, Python 3, curl, and git
 on a host with internet access and permission to bind `127.0.0.1:3000`.
@@ -134,8 +138,9 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
   bash crates/sparq-vc/vercel/run-w3c-suites.sh
 ```
 
-The script uses the inspected source revisions and the checked-in
-`crates/sparq-vc/tests/api-fixtures/contexts` snapshots for the service's cache.
+The script uses the inspected source revisions. Before building, it verifies
+the SHA-256 digests of the snapshots in `crates/sparq-vc/tests/api-fixtures/contexts`
+against the checked-in manifest and stages those exact bytes for the service.
 It generates an environment-only test seed, builds and starts the native service,
 and writes `localConfig.cjs` in each suite using the registry README's
 [Testing locally](https://github.com/w3c/vc-test-suite-implementations#testing-locally)

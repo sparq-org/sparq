@@ -905,7 +905,7 @@ async fn github_context_bytes_match_the_suite_digests_and_preserve_jsonld() {
 }
 
 #[tokio::test]
-async fn related_resource_sri_preserves_padded_and_unpadded_digests() {
+async fn related_resource_sri_preserves_algorithm_case_and_padding() {
     let app = app();
     let id = "https://www.w3.org/ns/credentials/v2";
     let documents = context_documents();
@@ -913,6 +913,9 @@ async fn related_resource_sri_preserves_padded_and_unpadded_digests() {
     for padded in [
         format!("sha256-{}", STANDARD.encode(Sha256::digest(bytes))),
         format!("sha512-{}", STANDARD.encode(Sha512::digest(bytes))),
+        format!("sHa256-{}", STANDARD.encode(Sha256::digest(bytes))),
+        format!("SHA384-{}", STANDARD.encode(Sha384::digest(bytes))),
+        format!("shA512-{}", STANDARD.encode(Sha512::digest(bytes))),
     ] {
         let unpadded = padded.trim_end_matches('=');
         let mut input = credential();

@@ -71,8 +71,9 @@ a mismatch returns a readable held-resource digest error. For unknown IDs,
 resource integrity is **not checked**: validly encoded descriptors are signed
 unchanged, without retrieving their contents. Each needs a unique absolute `id` and
 `digestSRI` or `digestMultibase`. Both accept a string or a nonempty array of
-strings. `digestSRI` accepts SHA-256/384/512 hash expressions with padded or
-unpadded standard base64. `digestMultibase` accepts SHA-256/384/512, SHA3-256 and
+strings. `digestSRI` accepts SHA-256/384/512 hash expressions with ASCII
+case-insensitive algorithm names and padded or unpadded standard base64.
+`digestMultibase` accepts SHA-256/384/512, SHA3-256 and
 SHA3-384 multihashes encoded as unpadded base64url (`u`) or base58btc (`z`), plus
 the pinned suite's bare SHA-256 digest encoded with `u`. The optional
 `mediaType` is a nonempty string. Contexts use only
@@ -108,8 +109,9 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
   bash crates/sparq-vc/vercel/run-w3c-suites.sh
 ```
 
-The runner uses the checked-in context snapshots and prepares local
-configurations with `vc2.0` and `eddsa-rdfc-2022` tags. It writes JSON reports,
+The runner verifies the snapshots against the checked-in context manifest
+before building and stages the verified bytes for the service. It prepares
+local configurations with `vc2.0` and `eddsa-rdfc-2022` tags and writes JSON reports,
 logs, source revisions, the snapshot manifest,
 and `counts.json`. See [the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
 requirements, status codes, data-model scope, cache preparation, and the

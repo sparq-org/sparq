@@ -38,9 +38,35 @@ for entry in \
   printf '%s\n' "$revision" >"$vc_report_dir/$name.revision"
 done
 git -C "$repo_dir" rev-parse HEAD >"$vc_report_dir/sparq.revision"
-# The pinned resource digests depend on the exact checked-in context bytes.
-export SPARQ_VC_CONTEXT_DIR="$repo_dir/crates/sparq-vc/tests/api-fixtures/contexts"
-cp "$SPARQ_VC_CONTEXT_DIR/manifest.json" "$vc_report_dir/contexts.json"
+# Stage the verified bytes so the service reads the same snapshots the report describes.
+vc_context_dir=$(mktemp -d)
+vc_service_pid=
+cleanup() {
+  if [[ -n $vc_service_pid ]]; then
+    kill "$vc_service_pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$vc_context_dir"
+}
+trap cleanup EXIT
+export SPARQ_VC_CONTEXT_DIR="$vc_context_dir"
+python3 - "$repo_dir/crates/sparq-vc/tests/api-fixtures/contexts" "$vc_context_dir" "$vc_report_dir" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+fixtures, staged, reports = map(Path, sys.argv[1:])
+manifest_bytes = (fixtures / 'manifest.json').read_bytes()
+manifest = json.loads(manifest_bytes)
+if not manifest or manifest.keys() != {path.name for path in fixtures.glob('*.jsonld')}:
+    raise SystemExit('Pinned context manifest does not match the fixture filenames.')
+for filename, entry in manifest.items():
+    snapshot = (fixtures / filename).read_bytes()
+    if hashlib.sha256(snapshot).hexdigest() != entry['sha256']:
+        raise SystemExit(f'Pinned context SHA-256 mismatch for {filename}.')
+    (staged / filename).write_bytes(snapshot)
+(reports / 'contexts.json').write_bytes(manifest_bytes)
+PY
 # Fresh test key, held only in the environment. Supply an existing test seed to
 # repeat a run with the same public DID. No seed is printed or written to disk.
 if [[ -z ${SPARQ_VC_TEST_SEED:-} ]]; then
@@ -53,7 +79,6 @@ cargo build --manifest-path "$repo_dir/Cargo.toml" -p sparq-vc --features vc-api
 vc_target_dir=$(cargo metadata --manifest-path "$repo_dir/Cargo.toml" --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 "$vc_target_dir/debug/sparq-vc-api" >"$vc_report_dir/service.log" 2>&1 &
 vc_service_pid=$!
-trap 'kill "$vc_service_pid" 2>/dev/null || true' EXIT
 vc_ready=false
 for attempt in {1..60}; do
   if ! kill -0 "$vc_service_pid" 2>/dev/null; then cat "$vc_report_dir/service.log"; exit 1; fi

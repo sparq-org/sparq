@@ -294,9 +294,9 @@ impl ResourceHash {
 fn decode_sri(value: &str) -> Option<(ResourceHash, Vec<u8>)> {
     let (algorithm, digest) = value.split_once('-')?;
     let hash = match algorithm {
-        "sha256" => ResourceHash::Sha256,
-        "sha384" => ResourceHash::Sha384,
-        "sha512" => ResourceHash::Sha512,
+        name if name.eq_ignore_ascii_case("sha256") => ResourceHash::Sha256,
+        name if name.eq_ignore_ascii_case("sha384") => ResourceHash::Sha384,
+        name if name.eq_ignore_ascii_case("sha512") => ResourceHash::Sha512,
         _ => return None,
     };
     if digest.len() > hash.size().div_ceil(3) * 4 {
