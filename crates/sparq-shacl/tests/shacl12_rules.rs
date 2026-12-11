@@ -214,6 +214,119 @@ fn conditions_include_superclasses_and_processing_failures() {
     let bad=graph("ex:S sh:targetNode ex:a ; sh:rule [a sh:TripleRule ; sh:condition [sh:sparql [sh:select 'SELECT $this ?failure WHERE {BIND(true AS ?failure)}']] ; sh:predicate ex:p ; sh:object ex:ok] .");
     assert!(rules12::apply_rules(&graph(""), &bad, None).is_err());
 }
+
+#[test]
+fn rule_conditions_apply_the_callers_severity_policy() {
+    let data = graph("ex:alice a ex:Approved .");
+    for (severity, declaration, includes_bob) in [
+        ("ex:Review", "", true),
+        ("sh:Warning", "", false),
+        (
+            "ex:Review",
+            "ex:Settings sh:conformanceDisallows ex:Review .",
+            false,
+        ),
+    ] {
+        let shapes = graph(&format!(
+            "ex:S sh:targetNode ex:alice, ex:bob ; sh:rule [ a sh:TripleRule ;
+                sh:condition ex:Condition ; sh:subject sh:this ;
+                sh:predicate ex:eligible ; sh:object ex:yes ] .
+             ex:Condition sh:node ex:ApprovedShape ; sh:severity {severity} .
+             ex:ApprovedShape sh:class ex:Approved ; sh:severity {severity} .
+             {declaration}"
+        ));
+        let legacy = sparq_shacl::apply_rules(&data, &shapes).triples;
+        assert_eq!(legacy.len(), 1, "{severity} / {declaration}: {legacy:?}");
+        assert!(has(&legacy, "alice", "eligible", "yes"));
+
+        let current = rules12::apply_rules(&data, &shapes, None).unwrap().triples;
+        assert_eq!(
+            current.len(),
+            1 + usize::from(includes_bob),
+            "{severity} / {declaration}: {current:?}"
+        );
+        assert!(has(&current, "alice", "eligible", "yes"));
+        assert_eq!(has(&current, "bob", "eligible", "yes"), includes_bob);
+    }
+}
+
+#[test]
+fn rule_filter_shapes_apply_the_callers_severity_policy() {
+    let data = graph("ex:catalog ex:item ex:draft, ex:published . ex:published a ex:Published .");
+    let shapes = graph(
+        "ex:S sh:targetNode ex:catalog ;
+            sh:property [ sh:path ex:visible ; sh:values _:filter ] ;
+            sh:rule [ a sh:TripleRule ; sh:subject sh:this ;
+                sh:predicate ex:listed ; sh:object _:filter ] .
+         _:filter sh:filterShape ex:PublishedShape ; sh:nodes [ sh:path ex:item ] .
+         ex:PublishedShape a sh:NodeShape ; sh:class ex:Published ; sh:severity ex:Review .",
+    );
+    let legacy = sparq_shacl::apply_rules(&data, &shapes).triples;
+    assert_eq!(legacy.len(), 2, "{legacy:?}");
+    assert!(has(&legacy, "catalog", "visible", "published"));
+    assert!(has(&legacy, "catalog", "listed", "published"));
+
+    let owner = NamedNode::new_unchecked("urn:ex:S").into();
+    let view = GraphView::new(&shapes);
+    let rule = view
+        .object(&owner, "http://www.w3.org/ns/shacl#rule")
+        .unwrap();
+    let expr = view
+        .object(&rule, "http://www.w3.org/ns/shacl#object")
+        .unwrap();
+    let focus = NamedNode::new_unchecked("urn:ex:catalog").into();
+    let current = sparq_shacl::eval_node_expression(&data, &shapes, &expr, &focus).unwrap();
+    assert_eq!(current.len(), 2, "{current:?}");
+    for iri in ["urn:ex:draft", "urn:ex:published"] {
+        assert!(current.contains(&NamedNode::new_unchecked(iri).into()));
+    }
+}
+
+#[test]
+fn rule_sparql_functions_inherit_the_callers_severity_policy() {
+    let data = graph("ex:alice a ex:Approved .");
+    let shapes = graph(
+        r#"
+        ex:S sh:targetNode ex:alice, ex:bob ; sh:rule [ a sh:SPARQLRule ;
+            sh:construct """
+                CONSTRUCT { $this <urn:ex:eligible> <urn:ex:yes> }
+                WHERE { FILTER(<urn:ex:eligibleForRule>($this)) }
+            """ ] .
+        ex:eligibleForRule a sh:ListParameterExpressionFunction ;
+            sh:bodyExpression [ shnex:conformsToShape ( [ shnex:arg 0 ] ex:ApprovedShape ) ] .
+        ex:ApprovedShape a sh:NodeShape ; sh:class ex:Approved ; sh:severity ex:Review .
+        "#,
+    );
+    let legacy = sparq_shacl::apply_rules(&data, &shapes).triples;
+    assert_eq!(legacy.len(), 1, "{legacy:?}");
+    assert!(has(&legacy, "alice", "eligible", "yes"));
+
+    let current = rules12::apply_rules(&data, &shapes, None).unwrap().triples;
+    assert_eq!(current.len(), 2, "{current:?}");
+    assert!(has(&current, "alice", "eligible", "yes"));
+    assert!(has(&current, "bob", "eligible", "yes"));
+}
+
+#[test]
+fn validation_node_expressions_inherit_the_callers_severity_policy() {
+    let data = graph("ex:alice a ex:Approved .");
+    let shapes = graph(
+        "ex:S sh:targetNode ex:alice, ex:bob ;
+            sh:expression [ shnex:conformsToShape (sh:this ex:ApprovedShape) ] .
+         ex:ApprovedShape a sh:NodeShape ; sh:class ex:Approved ; sh:severity ex:Review .",
+    );
+    let legacy = sparq_shacl::validate_strict_shacl10(&data, &shapes).unwrap();
+    assert!(!legacy.conforms);
+    assert_eq!(legacy.results.len(), 1);
+    assert_eq!(legacy.results[0].focus_node.to_string(), "<urn:ex:bob>");
+    assert!(legacy.results[0]
+        .source_component
+        .ends_with("#ExpressionConstraintComponent"));
+
+    let current = sparq_shacl::validate_strict(&data, &shapes).unwrap();
+    assert!(current.results.is_empty());
+}
+
 #[test]
 fn standalone_shape_checks_use_the_validation_context() {
     let data = graph("");

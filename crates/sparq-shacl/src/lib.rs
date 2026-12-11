@@ -108,17 +108,13 @@ pub fn validate(data: &Graph, shapes: &Graph) -> ValidationReport {
 /// `sh:conformanceDisallows` declaration ([`ShapesModel::conformance_disallows`])
 /// when present, falling back to the default {Violation, Warning, Info} set.
 pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationReport {
-    validate_with_policy(
-        data,
-        model,
-        report::SeverityPolicy::Shacl12(model.conformance_disallows()),
-    )
+    validate_with_policy(data, model, report::SeverityPolicy::Shacl12)
 }
 
 fn validate_with_policy(
     data: &Graph,
     model: &ShapesModel,
-    severity: report::SeverityPolicy<'_>,
+    severity: report::SeverityPolicy,
 ) -> ValidationReport {
     #[cfg(feature = "shacl-af")]
     if model.rule_entailment {
@@ -138,6 +134,7 @@ fn validate_with_policy(
                     message,
                 }],
                 severity,
+                model.conformance_disallows(),
             ),
         };
     }
@@ -147,10 +144,10 @@ fn validate_with_policy(
 fn validate_asserted_with_model(
     data: &Graph,
     model: &ShapesModel,
-    severity: report::SeverityPolicy<'_>,
+    severity: report::SeverityPolicy,
 ) -> ValidationReport {
     let ((results, mut diagnostics), failures) =
-        functions::with_validation(data, &model.source, || {
+        functions::with_validation(data, &model.source, severity, || {
             eval::validate_graph(data, model, severity)
         });
     diagnostics.extend(failures.into_iter().map(|node| ShapeDiagnostic {
@@ -168,7 +165,12 @@ fn validate_asserted_with_model(
         source_component: i.predicate.clone(),
         message: i.message.clone(),
     }));
-    ValidationReport::with_diagnostics(results, diagnostics, severity)
+    ValidationReport::with_diagnostics(
+        results,
+        diagnostics,
+        severity,
+        model.conformance_disallows(),
+    )
 }
 
 /// (sq-lsp7k.2.1) Validates over the selected [`FactDomain`].
@@ -285,17 +287,13 @@ pub fn validate_strict_with_model(
     data: &Graph,
     model: &ShapesModel,
 ) -> Result<ValidationReport, ShaclFailure> {
-    validate_strict_with_policy(
-        data,
-        model,
-        report::SeverityPolicy::Shacl12(model.conformance_disallows()),
-    )
+    validate_strict_with_policy(data, model, report::SeverityPolicy::Shacl12)
 }
 
 fn validate_strict_with_policy(
     data: &Graph,
     model: &ShapesModel,
-    severity: report::SeverityPolicy<'_>,
+    severity: report::SeverityPolicy,
 ) -> Result<ValidationReport, ShaclFailure> {
     let pre_binding = model.pre_binding_failures();
     let ill_formed = model.ill_formed();
@@ -361,7 +359,11 @@ pub fn graph_from_triples<I: IntoIterator<Item = Triple>>(triples: I) -> Graph {
 /// targets (`sh:targetWhere`, the SPARQL-valued `sh:targetNode`, and the
 /// `sh:shape` data-graph link) that a pure shapes-graph scan cannot express.
 pub fn count_focus_nodes(data: &Graph, model: &ShapesModel) -> usize {
-    functions::with_validation(data, &model.source, || eval::count_focus_nodes(data, model)).0
+    let severity = report::SeverityPolicy::Shacl12;
+    functions::with_validation(data, &model.source, severity, || {
+        eval::count_focus_nodes(data, model, severity)
+    })
+    .0
 }
 
 /// (sq-7d3dj.33.1) The calling thread's monotonically-increasing count of

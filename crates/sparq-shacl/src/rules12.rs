@@ -5,6 +5,7 @@
 //! returned rather than converted into empty inferences.
 
 use crate::model::{sh, ShapesModel};
+use crate::report::SeverityPolicy;
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
 use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
@@ -326,9 +327,10 @@ pub(crate) fn execute(
                 .partition_point(|r| cmp(&r.layer, &rules[start].layer) == Ordering::Equal);
         let layer = &rules[start..end];
         let snapshot = expand_graph(data, &inferred.iter().cloned().collect::<Vec<_>>());
-        let (derived, failures) = crate::functions::with_validation(&snapshot, shapes, || {
-            derive(data, shapes, &model, &inferred, layer)
-        });
+        let (derived, failures) =
+            crate::functions::with_validation(&snapshot, shapes, SeverityPolicy::Shacl12, || {
+                derive(data, shapes, &model, &inferred, layer)
+            });
         if !failures.is_empty() {
             return Err("Derived expression evaluation failed".into());
         }
@@ -369,6 +371,7 @@ fn iteration(
     rules: &[Rule],
     once: bool,
 ) -> Result<bool, String> {
+    let severity = SeverityPolicy::Shacl12;
     let mut changed = false;
     let mut start = 0;
     while start < rules.len() {
@@ -384,7 +387,7 @@ fn iteration(
                 .collect::<Vec<_>>(),
         );
         let view = GraphView::new(&snapshot);
-        let (output, failures) = crate::functions::with_validation(&snapshot, shapes, || {
+        let (output, failures) = crate::functions::with_validation(&snapshot, shapes, severity, || {
             let mut output = Vec::new();
             let mut sparql_dataset = None;
             for rule in &rules[start..end] {
@@ -406,7 +409,13 @@ fn iteration(
                 };
                 for focus in foci {
                     if focus.as_ref().is_some_and(|focus| {
-                        !crate::eval::conditions_met(&snapshot, model, &rule.conditions, focus)
+                        !crate::eval::conditions_met(
+                            &snapshot,
+                            model,
+                            &rule.conditions,
+                            focus,
+                            severity,
+                        )
                     }) {
                         continue;
                     }
@@ -545,7 +554,7 @@ fn derive(
 
 fn target_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
     crate::view::dedup(
-        crate::rules::focus_nodes(view, model, sid)
+        crate::rules::focus_nodes(view, model, sid, SeverityPolicy::Shacl12)
             .into_iter()
             .chain(view.subjects(&sh("shape"), &model.shapes[sid].node)),
     )

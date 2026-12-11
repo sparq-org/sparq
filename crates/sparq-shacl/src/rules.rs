@@ -69,6 +69,7 @@ use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
 
+use crate::report::SeverityPolicy;
 pub use crate::node_expr::{eval_node_expression, eval_node_expression_with_scope, Scope};
 pub(crate) use crate::node_expr::{eval_parsed_expr, is_true_result, parse_node_expr, NodeExpr};
 
@@ -309,6 +310,7 @@ fn run_rules(
 
     let mut iterations = 0;
     let mut capped = false;
+    let severity = SeverityPolicy::Shacl10;
     loop {
         iterations += 1;
         // Each pass runs over data ∪ inferred-so-far. Build the augmented graph
@@ -318,18 +320,18 @@ fn run_rules(
             .extend_named(named.iter().map(|(n, g)| (n.clone(), g.fork())))
             .expect("fresh in-memory graphs take in-memory named graphs");
         let view = GraphView::new(&augmented);
-        let pass_new = crate::functions::with_validation(&augmented, shapes, || {
+        let pass_new = crate::functions::with_validation(&augmented, shapes, severity, || {
             let mut pass_new = false;
 
             for (sid, rule) in &ruleset.scheduled {
                 if rule.deactivated {
                     continue;
                 }
-                for focus in focus_nodes(&view, model, *sid) {
-                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus) {
+                for focus in focus_nodes(&view, model, *sid, severity) {
+                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus, severity) {
                         continue;
                     }
-                    for triple in fire_rule(&augmented, &view, model, &focus, rule) {
+                    for triple in fire_rule(&augmented, &view, model, &focus, rule, severity) {
                         if inferred_set.insert(triple.clone()) {
                             inferred.push(triple);
                             pass_new = true;
@@ -546,8 +548,9 @@ impl ConformanceCheck<'_> {
     pub fn holds(&self, focus: &Term) -> bool {
         match self.sid {
             Some(sid) => {
-                crate::functions::with_validation(self.data, &self.model.source, || {
-                    crate::eval::conforms_node(self.data, &self.model, sid, focus)
+                let severity = SeverityPolicy::Shacl12;
+                crate::functions::with_validation(self.data, &self.model.source, severity, || {
+                    crate::eval::conforms_node(self.data, &self.model, sid, focus, severity)
                 })
                 .0
             }
@@ -563,6 +566,7 @@ fn fire_rule(
     model: &ShapesModel,
     focus: &Term,
     rule: &Rule,
+    severity: SeverityPolicy,
 ) -> Vec<Triple> {
     match &rule.kind {
         RuleKind::Triple {
@@ -571,9 +575,9 @@ fn fire_rule(
             object,
         } => {
             let scope = Scope::default();
-            let subjects = subject.eval(augmented, view, model, focus, &scope);
-            let predicates = predicate.eval(augmented, view, model, focus, &scope);
-            let objects = object.eval(augmented, view, model, focus, &scope);
+            let subjects = subject.eval(augmented, view, model, focus, &scope, severity);
+            let predicates = predicate.eval(augmented, view, model, focus, &scope, severity);
+            let objects = object.eval(augmented, view, model, focus, &scope, severity);
             let mut out = Vec::new();
             // The cartesian product S × P × O; only well-typed RDF triples are
             // emitted (subject IRI/blank, predicate IRI), the rest are dropped.
@@ -607,7 +611,7 @@ fn fire_rule(
                 return Vec::new();
             };
             values
-                .eval(augmented, view, model, focus, &Scope::default())
+                .eval(augmented, view, model, focus, &Scope::default(), severity)
                 .into_iter()
                 .map(|o| Triple {
                     subject: subj.clone(),
@@ -655,7 +659,12 @@ fn build_construct_with_this(construct: &str, focus: &Term) -> Option<String> {
 
 /// The focus nodes of shape `sid` (its target nodes) over `view`. Mirrors the
 /// validator's own target selection so rules and constraints agree on targets.
-pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
+pub(crate) fn focus_nodes(
+    view: &GraphView,
+    model: &ShapesModel,
+    sid: usize,
+    severity: SeverityPolicy,
+) -> Vec<Term> {
     use crate::model::Target;
     let mut out: Vec<Term> = Vec::new();
     for t in &model.shapes[sid].targets {
@@ -675,7 +684,7 @@ pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> 
                 for [s, _, o] in view.triples(None, None, None) {
                     for n in [s, o] {
                         if seen.insert(n.clone())
-                            && crate::eval::conforms_node(view.graph(), model, *inner, &n)
+                            && crate::eval::conforms_node(view.graph(), model, *inner, &n, severity)
                         {
                             out.push(n);
                         }
@@ -696,10 +705,11 @@ fn conforms_to_all(
     model: &ShapesModel,
     conditions: &[usize],
     focus: &Term,
+    severity: SeverityPolicy,
 ) -> bool {
     conditions
         .iter()
-        .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus))
+        .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus, severity))
 }
 
 /// `data` expanded with `extra` triples as a fresh `Graph`. Interns both the data

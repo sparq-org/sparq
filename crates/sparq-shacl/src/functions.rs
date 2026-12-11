@@ -1,5 +1,6 @@
 //! Query-local SHACL function definitions and processing failures.
 use crate::model::sh;
+use crate::report::SeverityPolicy;
 use crate::view::GraphView;
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
@@ -12,6 +13,7 @@ const SHNEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 
 struct Context {
     source: Arc<Graph>,
+    severity: SeverityPolicy,
     graph_name: Term,
     messages: rustc_hash::FxHashMap<Term, Vec<Term>>,
     data: Option<Arc<Graph>>,
@@ -67,6 +69,7 @@ fn with_context<T>(context: &Arc<Context>, f: impl FnOnce() -> T) -> T {
 pub(crate) fn with_validation<T>(
     data: &Graph,
     source: &Graph,
+    severity: SeverityPolicy,
     f: impl FnOnce() -> T,
 ) -> (T, Vec<Term>) {
     let source = Arc::new(source.fork());
@@ -78,6 +81,7 @@ pub(crate) fn with_validation<T>(
     }
     let context = Arc::new(Context {
         source,
+        severity,
         messages,
         graph_name: oxrdf::BlankNode::default().into(),
         data: (!functions.is_empty()).then(|| Arc::new(fork_data(data))),
@@ -280,8 +284,14 @@ fn build_registry(context: Option<&Arc<Context>>, functions: Vec<Term>) -> Funct
                         Arc::new(crate::ShapesModel::parse(&context.source))
                     });
                     let parsed = parsed_body.get_or_init(|| crate::node_expr::parse_node_expr(&shapes, model, &body));
-                    crate::node_expr::eval_function_body(model, context.data.as_ref().unwrap(),
-                        parsed.as_ref().ok_or("Invalid function body")?, &function, args)
+                    crate::node_expr::eval_function_body(
+                        model,
+                        context.data.as_ref().unwrap(),
+                        parsed.as_ref().ok_or("Invalid function body")?,
+                        &function,
+                        args,
+                        context.severity,
+                    )
                 })?;
                 match result.as_slice() {
                     [one] => Ok(one.clone()),
@@ -326,7 +336,7 @@ mod tests {
     fn nested_expression_failures_can_be_handled_without_changing_validation_failures() {
         let data = Graph::new();
         let node = NamedNode::new_unchecked("urn:failure").into();
-        let (_, failures) = with_validation(&data, &data, || {
+        let (_, failures) = with_validation(&data, &data, SeverityPolicy::Shacl12, || {
             record_failure(&node);
             assert_eq!(check_failures(|| 7).unwrap(), 7);
             assert!(check_failures(|| record_failure(&node)).is_err());

@@ -12,6 +12,8 @@ expression infers `(focus, predicate, v)` per evaluated `v`). Rules honour
 `sh:order` (ascending, a rule sees earlier groups' inferences), and
 `sh:deactivated`. The engine **iterates to a fixpoint** (bounded by
 `rules::MAX_ITERATIONS = 100`); the input graph is never mutated.
+Rule conditions and node-expression filters in `apply_rules` use SHACL 1.0
+conformance, where results at any severity prevent a shape from conforming.
 
 `Cargo.toml`: `sparq-shacl = { path = "...", features = ["shacl-af"] }`
 
@@ -209,7 +211,9 @@ With `shacl-af`, `sparq_shacl::rules12::apply_rules(data, shapes, rule_set)`
 returns `Result<Inference, String>`. `None` selects the default rule set (all
 rules); `Some(&rule_set_iri)` selects that set and its transitive
 `sh:includesRuleSet` members. The existing `apply_rules` and `expand` APIs retain
-SHACL-AF behavior, including its property value rules.
+SHACL-AF behavior, including its property value rules. The SHACL 1.2 executor
+uses the default disallowed severity set or the shapes graph's
+`sh:conformanceDisallows` declaration for conformance checks.
 
 Known follow-up under #7326: reduce the new executor's schedule and snapshot
 bookkeeping overhead. On a matched monotonic workload it is materially slower

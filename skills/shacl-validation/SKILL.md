@@ -20,7 +20,9 @@ for `sh:targetWhere` in validation and focus counting. In disjoint qualified
 cardinality, a candidate that conforms to the qualified shape is checked against
 every sibling shape and any processing failure surfaces.
 With `shacl-af`, the standalone check from `sparq_shacl::conforms` uses the same
-validation context. Its `holds` method returns false for processing failures.
+validation context and the SHACL 1.2 severity policy. Its `holds` method returns
+false for processing failures. Legacy `apply_rules` uses SHACL 1.0 conformance for
+rule conditions and node-expression filters, so any validation result blocks the check.
 
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the

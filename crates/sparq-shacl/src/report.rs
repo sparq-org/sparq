@@ -27,17 +27,23 @@ fn conforms_over(results: &[ValidationResult], disallowed: &[impl AsRef<str>]) -
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum SeverityPolicy<'a> {
+pub(crate) enum SeverityPolicy {
     Shacl10,
-    Shacl12(Option<&'a [String]>),
+    Shacl12,
 }
 
-impl SeverityPolicy<'_> {
-    pub(crate) fn conforms(self, results: &[ValidationResult]) -> bool {
+impl SeverityPolicy {
+    pub(crate) fn conforms(
+        self,
+        results: &[ValidationResult],
+        disallowed: Option<&[String]>,
+    ) -> bool {
         match self {
             Self::Shacl10 => results.is_empty(),
-            Self::Shacl12(Some(set)) => conforms_over(results, set),
-            Self::Shacl12(None) => conforms_over(results, DEFAULT_CONFORMANCE_DISALLOWS),
+            Self::Shacl12 => match disallowed {
+                Some(set) => conforms_over(results, set),
+                None => conforms_over(results, DEFAULT_CONFORMANCE_DISALLOWS),
+            },
         }
     }
 }
@@ -124,7 +130,7 @@ impl ValidationReport {
     // dead-code warning in the plain lib build.
     #[cfg(test)]
     pub(crate) fn new(results: Vec<ValidationResult>) -> Self {
-        Self::with_diagnostics(results, Vec::new(), SeverityPolicy::Shacl12(None))
+        Self::with_diagnostics(results, Vec::new(), SeverityPolicy::Shacl12, None)
     }
 
     /// (sq-lz99x / sq-5q76d) Build a report carrying validation results
@@ -133,10 +139,11 @@ impl ValidationReport {
     pub(crate) fn with_diagnostics(
         results: Vec<ValidationResult>,
         diagnostics: Vec<ShapeDiagnostic>,
-        severity: SeverityPolicy<'_>,
+        severity: SeverityPolicy,
+        disallowed: Option<&[String]>,
     ) -> Self {
         ValidationReport {
-            conforms: severity.conforms(&results),
+            conforms: severity.conforms(&results, disallowed),
             results,
             diagnostics,
         }

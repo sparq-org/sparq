@@ -109,7 +109,7 @@ pub(crate) fn with_id_fastpath_disabled<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn validate_graph(
     data: &Graph,
     shapes: &ShapesModel,
-    severity: SeverityPolicy<'_>,
+    severity: SeverityPolicy,
 ) -> (Vec<ValidationResult>, Vec<ShapeDiagnostic>) {
     let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
@@ -151,8 +151,11 @@ pub(crate) fn validate_graph(
 /// enumeration the real validation walk uses (plus the `sh:shape` data-graph
 /// targets), so it stays in lock-step with validation, including the SHACL-1.2
 /// data-dependent targets (`sh:targetWhere` / SPARQL-valued `sh:targetNode`).
-pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
-    let severity = SeverityPolicy::Shacl12(shapes.conformance_disallows());
+pub(crate) fn count_focus_nodes(
+    data: &Graph,
+    shapes: &ShapesModel,
+    severity: SeverityPolicy,
+) -> usize {
     let mut v = Validator::new(data, shapes, severity);
     let mut all: Vec<Term> = Vec::new();
     for &sid in &shapes.targeted {
@@ -175,8 +178,13 @@ pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
 /// fires for a focus node only when it conforms to every condition shape. Reuses
 /// the full constraint validator (Core + sh:sparql + nested shapes), so a
 /// condition may be any shape. Node expressions also use this validation primitive.
-pub(crate) fn conforms_node(data: &Graph, shapes: &ShapesModel, sid: usize, node: &Term) -> bool {
-    let severity = SeverityPolicy::Shacl12(shapes.conformance_disallows());
+pub(crate) fn conforms_node(
+    data: &Graph,
+    shapes: &ShapesModel,
+    sid: usize,
+    node: &Term,
+    severity: SeverityPolicy,
+) -> bool {
     Validator::new(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
 }
 
@@ -186,8 +194,8 @@ pub(crate) fn conditions_met(
     shapes: &ShapesModel,
     conditions: &[usize],
     focus: &Term,
+    severity: SeverityPolicy,
 ) -> bool {
-    let severity = SeverityPolicy::Shacl12(shapes.conformance_disallows());
     conditions.is_empty()
         || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
 }
@@ -255,7 +263,7 @@ struct ClassClosure {
 struct Validator<'a> {
     data: GraphView<'a>,
     shapes: &'a ShapesModel,
-    severity: SeverityPolicy<'a>,
+    severity: SeverityPolicy,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
     stack: Vec<(Term, usize)>,
@@ -343,7 +351,7 @@ impl<'a> Validator<'a> {
     /// `validate_graph` / `count_focus_nodes` / `conforms_node`): builds the empty
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
     /// (cheap — shapes graphs are small; the data graph never mutates under `'a`).
-    fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy<'a>) -> Self {
+    fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
         let view = GraphView::new(data);
         let compiled_paths = shapes
             .shapes
@@ -529,7 +537,10 @@ impl<'a> Validator<'a> {
         if crate::functions::failure_count() != failures_before {
             return Conformance::Failed;
         }
-        let outcome = if self.severity.conforms(&tmp) {
+        let outcome = if self
+            .severity
+            .conforms(&tmp, self.shapes.conformance_disallows())
+        {
             Conformance::Conforms
         } else {
             Conformance::Nonconforming
@@ -2038,7 +2049,10 @@ impl<'a> Validator<'a> {
                             .iter()
                             .filter_map(|m| {
                                 let results = self.member_details(m, *member);
-                                (!self.severity.conforms(&results)).then_some(results)
+                                (!self
+                                    .severity
+                                    .conforms(&results, self.shapes.conformance_disallows()))
+                                .then_some(results)
                             })
                             .flatten()
                             .collect(),
@@ -2188,6 +2202,7 @@ impl<'a> Validator<'a> {
                         &[("value".to_string(), vec![v.clone()])]
                             .into_iter()
                             .collect(),
+                        self.severity,
                     );
                     if !crate::rules::is_true_result(&result) {
                         out.push(self.result(
@@ -2215,8 +2230,13 @@ impl<'a> Validator<'a> {
                     let data = self.data.graph();
                     let expr = &self.shapes.expressions[*idx];
                     for v in values {
-                        let shape_terms =
-                            crate::rules::eval_parsed_expr(data, self.shapes, expr, v);
+                        let shape_terms = crate::rules::eval_parsed_expr(
+                            data,
+                            self.shapes,
+                            expr,
+                            v,
+                            self.severity,
+                        );
                         // Resolve each computed shape term to a parsed shape id. An
                         // unparsed term (no such shape) is skipped — lenient, per
                         // this crate's policy.
