@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
     Engine as _,
 };
 use chrono::{DateTime, FixedOffset};
 use oxrdf::NamedNode;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
+use tiny_keccak::{Hasher as _, Sha3};
 
 use super::{ApiError, OfflineContexts};
 
@@ -258,46 +259,59 @@ pub(super) fn validate(vc: &Value, cache: &OfflineContexts) -> Result<(), ApiErr
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Sha2 {
+enum ResourceHash {
     Sha256,
     Sha384,
     Sha512,
+    Sha3_256,
+    Sha3_384,
 }
 
-impl Sha2 {
+impl ResourceHash {
     fn size(self) -> usize {
         match self {
-            Self::Sha256 => 32,
-            Self::Sha384 => 48,
+            Self::Sha256 | Self::Sha3_256 => 32,
+            Self::Sha384 | Self::Sha3_384 => 48,
             Self::Sha512 => 64,
         }
     }
 
     fn digest(self, bytes: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Sha256 => Sha256::digest(bytes).to_vec(),
-            Self::Sha384 => Sha384::digest(bytes).to_vec(),
-            Self::Sha512 => Sha512::digest(bytes).to_vec(),
-        }
+        let mut sha3 = match self {
+            Self::Sha256 => return Sha256::digest(bytes).to_vec(),
+            Self::Sha384 => return Sha384::digest(bytes).to_vec(),
+            Self::Sha512 => return Sha512::digest(bytes).to_vec(),
+            Self::Sha3_256 => Sha3::v256(),
+            Self::Sha3_384 => Sha3::v384(),
+        };
+        let mut digest = vec![0; self.size()];
+        sha3.update(bytes);
+        sha3.finalize(&mut digest);
+        digest
     }
 }
 
-fn decode_sri(value: &str) -> Option<(Sha2, Vec<u8>)> {
+fn decode_sri(value: &str) -> Option<(ResourceHash, Vec<u8>)> {
     let (algorithm, digest) = value.split_once('-')?;
     let hash = match algorithm {
-        "sha256" => Sha2::Sha256,
-        "sha384" => Sha2::Sha384,
-        "sha512" => Sha2::Sha512,
+        "sha256" => ResourceHash::Sha256,
+        "sha384" => ResourceHash::Sha384,
+        "sha512" => ResourceHash::Sha512,
         _ => return None,
     };
-    if digest.len() != hash.size().div_ceil(3) * 4 {
+    if digest.len() > hash.size().div_ceil(3) * 4 {
         return None;
     }
-    let digest = STANDARD.decode(digest).ok()?;
+    let engine = if digest.ends_with('=') {
+        STANDARD
+    } else {
+        STANDARD_NO_PAD
+    };
+    let digest = engine.decode(digest).ok()?;
     (digest.len() == hash.size()).then_some((hash, digest))
 }
 
-fn decode_multibase(value: &str) -> Option<(Sha2, Vec<u8>)> {
+fn decode_multibase(value: &str) -> Option<(ResourceHash, Vec<u8>)> {
     let digest = if let Some(encoded) = value.strip_prefix('u') {
         // Up to 66 multihash bytes, encoded as unpadded base64url.
         if encoded.len() > 88 {
@@ -305,8 +319,8 @@ fn decode_multibase(value: &str) -> Option<(Sha2, Vec<u8>)> {
         }
         let digest = URL_SAFE_NO_PAD.decode(encoded).ok()?;
         // The pinned VC Data Model suite also uses a bare SHA-256 digest.
-        if digest.len() == Sha2::Sha256.size() {
-            return Some((Sha2::Sha256, digest));
+        if digest.len() == ResourceHash::Sha256.size() {
+            return Some((ResourceHash::Sha256, digest));
         }
         digest
     } else {
@@ -322,9 +336,11 @@ fn decode_multibase(value: &str) -> Option<(Sha2, Vec<u8>)> {
         return None;
     };
     let hash = match algorithm {
-        0x12 => Sha2::Sha256,
-        0x20 => Sha2::Sha384,
-        0x13 => Sha2::Sha512,
+        0x12 => ResourceHash::Sha256,
+        0x20 => ResourceHash::Sha384,
+        0x13 => ResourceHash::Sha512,
+        0x16 => ResourceHash::Sha3_256,
+        0x15 => ResourceHash::Sha3_384,
         _ => return None,
     };
     (*size as usize == hash.size() && bytes.len() == hash.size()).then(|| (hash, bytes.to_vec()))

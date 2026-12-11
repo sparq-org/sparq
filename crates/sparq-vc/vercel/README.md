@@ -83,10 +83,11 @@ additional trusted cached document is covered. Unknown IDs are accepted unchange
 when their shape and digest encodings are valid; integrity of resources the
 service does not hold is **not checked**. IDs must be unique absolute IRIs;
 a digest is required. `digestSRI` and `digestMultibase` each accept a string or
-a nonempty array of strings. `digestSRI` accepts SHA-256/384/512 standard base64
-hash expressions. `digestMultibase` accepts SHA-256/384/512 multihashes in
-unpadded base64url (`u`) or base58btc (`z`), and the pinned suite's bare SHA-256
-digest with `u`. The optional `mediaType` is a nonempty string.
+a nonempty array of strings. `digestSRI` accepts SHA-256/384/512 hash expressions
+with padded or unpadded standard base64. `digestMultibase` accepts SHA-256/384/512,
+SHA3-256 and SHA3-384 multihashes in unpadded base64url (`u`) or base58btc (`z`),
+and the pinned suite's bare SHA-256 digest with `u`. The optional `mediaType` is a
+nonempty string.
 Held-byte mismatches return `relatedResource digestSRI mismatch
 for held resource` or `relatedResource digestMultibase mismatch for held resource`
 in the problem's `detail` and `message`; these errors do not imply a remote fetch.
@@ -133,14 +134,15 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
   bash crates/sparq-vc/vercel/run-w3c-suites.sh
 ```
 
-The script uses the inspected source revisions, prepares the context cache,
-generates an environment-only test seed, builds and starts the native service,
+The script uses the inspected source revisions and the checked-in
+`crates/sparq-vc/tests/api-fixtures/contexts` snapshots for the service's cache.
+It generates an environment-only test seed, builds and starts the native service,
 and writes `localConfig.cjs` in each suite using the registry README's
 [Testing locally](https://github.com/w3c/vc-test-suite-implementations#testing-locally)
 format. Issuer, credential verifier, and `vpVerifiers` entries carry `vc2.0` and `eddsa-rdfc-2022` tags. It
 installs Node dependencies from the suite lockfiles, selects only sparq, runs
 both suites, and writes per-suite JSON reports, logs, source revisions, the
-context manifest, the public DID, and `counts.json`
+snapshot manifest, the public DID, and `counts.json`
 with tests/passes/failures/pending counts. It exits nonzero on suite failures,
 still attempting both suites. Existing local configurations and suite JSON reports are never overwritten.
 The runner also refuses an existing HTTP listener on its port.
@@ -186,7 +188,6 @@ cargo test -p sparq-vc --features vc-api
 cargo clippy -p sparq-vc --features vc-api --all-targets -- -D warnings
 ```
 
-Tests drive handlers through `tower::oneshot` without binding TCP. Their local
-context fixtures cover the vocabulary exercised by the credential tests; they
-are not replacements for the official cache prepared for the W3C run. Fixture
-provenance and license copies are in `crates/sparq-vc/tests/api-fixtures/`.
+Tests drive handlers through `tower::oneshot` without binding TCP. The pinned
+runner and W3C-shaped handler tests use the same official context snapshots.
+Fixture provenance and license copies are in `crates/sparq-vc/tests/api-fixtures/`.

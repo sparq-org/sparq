@@ -38,8 +38,8 @@ for entry in \
   printf '%s\n' "$revision" >"$vc_report_dir/$name.revision"
 done
 git -C "$repo_dir" rev-parse HEAD >"$vc_report_dir/sparq.revision"
-python3 "$vc_package_dir/prepare-contexts.py"
-export SPARQ_VC_CONTEXT_DIR="$vc_package_dir/contexts"
+# The pinned resource digests depend on the exact checked-in context bytes.
+export SPARQ_VC_CONTEXT_DIR="$repo_dir/crates/sparq-vc/tests/api-fixtures/contexts"
 cp "$SPARQ_VC_CONTEXT_DIR/manifest.json" "$vc_report_dir/contexts.json"
 # Fresh test key, held only in the environment. Supply an existing test seed to
 # repeat a run with the same public DID. No seed is printed or written to disk.

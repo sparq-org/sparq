@@ -39,9 +39,11 @@ and comes from `SPARQ_VC_TEST_SEED`; JSON-LD contexts are prepared before startu
 See [the runbook](vercel/README.md) and
 [usage skill](../../skills/vc-api/SKILL.md) for configuration, W3C suite runs,
 and the separate Vercel adapter. The service preserves single digests and digest
-lists in `relatedResource`, checking them against exact bytes when the resource
-is already in its offline cache. Verification compares supplied domain options
-as sets. The `VC-API interoperability` workflow collects live W3C suite reports.
+lists in `relatedResource`, including padded and unpadded SRI values and
+SHA3-256 and SHA3-384 multihashes. It checks digests against exact bytes when
+the resource is already in its offline cache. Verification compares supplied
+domain options as sets. The `VC-API interoperability` workflow collects W3C
+suite reports using the checked-in context snapshots.
 
 Problem types and the DID document's `testOnly` context term share the namespace
 `https://sparq.jeswr.org/ns/vc-api#`. Issuance and verification apply the same
