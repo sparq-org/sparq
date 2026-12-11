@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
     Engine as _,
 };
 use chrono::{DateTime, FixedOffset};
@@ -302,10 +302,11 @@ fn decode_sri(value: &str) -> Option<(ResourceHash, Vec<u8>)> {
     if digest.len() > hash.size().div_ceil(3) * 4 {
         return None;
     }
-    let engine = if digest.ends_with('=') {
-        STANDARD
-    } else {
-        STANDARD_NO_PAD
+    let engine = match (digest.contains(['-', '_']), digest.ends_with('=')) {
+        (true, true) => URL_SAFE,
+        (true, false) => URL_SAFE_NO_PAD,
+        (false, true) => STANDARD,
+        (false, false) => STANDARD_NO_PAD,
     };
     let digest = engine.decode(digest).ok()?;
     (digest.len() == hash.size()).then_some((hash, digest))

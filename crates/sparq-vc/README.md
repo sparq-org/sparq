@@ -40,7 +40,8 @@ See [the runbook](vercel/README.md) and
 [usage skill](../../skills/vc-api/SKILL.md) for configuration, W3C suite runs,
 and the separate Vercel adapter. The service preserves single digests and digest
 lists in `relatedResource`, including case-insensitive SRI algorithm names,
-padded and unpadded SRI digests, and SHA3-256 and SHA3-384 multihashes.
+SRI digests in standard or URL-safe base64 with or without padding, and
+SHA3-256 and SHA3-384 multihashes.
 It checks digests against exact bytes when the resource is already in its
 offline cache. Verification compares supplied
 domain options as sets. The `VC-API interoperability` workflow collects W3C

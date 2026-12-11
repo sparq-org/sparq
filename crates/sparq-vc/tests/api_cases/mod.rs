@@ -763,7 +763,8 @@ async fn held_resources_check_every_cached_document_and_digest() {
                     "sha384-{}",
                     STANDARD.encode(Sha384::digest(bytes.as_bytes()))
                 ),
-                format!("sha384-{}", STANDARD.encode([0; 48])),
+                // Wrong SHA-384 digest from the pinned VC Data Model suite.
+                "sha384-_rCVIV7fSXXTNIvpiq26jRDyj8JG8TDjij-tD0ewLk4JpnXEz6a5AeeY_1qQ0d0P".into(),
                 "relatedResource digestSRI mismatch for held resource",
             ),
             (
@@ -905,7 +906,9 @@ async fn github_context_bytes_match_the_suite_digests_and_preserve_jsonld() {
 }
 
 #[tokio::test]
-async fn related_resource_sri_preserves_algorithm_case_and_padding() {
+async fn related_resource_sri_preserves_algorithm_case_alphabet_and_padding() {
+    use base64::engine::general_purpose::URL_SAFE;
+
     let app = app();
     let id = "https://www.w3.org/ns/credentials/v2";
     let documents = context_documents();
@@ -916,6 +919,9 @@ async fn related_resource_sri_preserves_algorithm_case_and_padding() {
         format!("sHa256-{}", STANDARD.encode(Sha256::digest(bytes))),
         format!("SHA384-{}", STANDARD.encode(Sha384::digest(bytes))),
         format!("shA512-{}", STANDARD.encode(Sha512::digest(bytes))),
+        format!("sha256-{}", URL_SAFE.encode(Sha256::digest(bytes))),
+        format!("sha384-{}", URL_SAFE.encode(Sha384::digest(bytes))),
+        format!("sha512-{}", URL_SAFE.encode(Sha512::digest(bytes))),
     ] {
         let unpadded = padded.trim_end_matches('=');
         let mut input = credential();

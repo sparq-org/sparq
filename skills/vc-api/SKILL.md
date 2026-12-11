@@ -72,7 +72,8 @@ resource integrity is **not checked**: validly encoded descriptors are signed
 unchanged, without retrieving their contents. Each needs a unique absolute `id` and
 `digestSRI` or `digestMultibase`. Both accept a string or a nonempty array of
 strings. `digestSRI` accepts SHA-256/384/512 hash expressions with ASCII
-case-insensitive algorithm names and padded or unpadded standard base64.
+case-insensitive algorithm names and standard or URL-safe base64 with or without
+padding.
 `digestMultibase` accepts SHA-256/384/512, SHA3-256 and
 SHA3-384 multihashes encoded as unpadded base64url (`u`) or base58btc (`z`), plus
 the pinned suite's bare SHA-256 digest encoded with `u`. The optional

@@ -84,8 +84,8 @@ when their shape and digest encodings are valid; integrity of resources the
 service does not hold is **not checked**. IDs must be unique absolute IRIs;
 a digest is required. `digestSRI` and `digestMultibase` each accept a string or
 a nonempty array of strings. `digestSRI` accepts SHA-256/384/512 hash expressions
-with ASCII case-insensitive algorithm names and padded or unpadded standard
-base64. `digestMultibase` accepts SHA-256/384/512,
+with ASCII case-insensitive algorithm names and standard or URL-safe base64
+with or without padding. `digestMultibase` accepts SHA-256/384/512,
 SHA3-256 and SHA3-384 multihashes in unpadded base64url (`u`) or base58btc (`z`),
 and the pinned suite's bare SHA-256 digest with `u`. The optional `mediaType` is a
 nonempty string.
