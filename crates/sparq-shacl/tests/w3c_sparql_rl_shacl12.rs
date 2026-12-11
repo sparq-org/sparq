@@ -25,9 +25,7 @@ fn w3c_sparql_rl_shacl12() {
     if reporting {
         // Follow the report revision's manifest, including cases outside the pinned gate.
         score.walk(&root.join("manifest-sparql-rl.ttl"), "sparql-rl", run);
-        let count = score.report().iter().sum::<usize>();
-        assert!(count > 0, "Empty report census");
-        println!("CENSUS_COMPLETE {count}");
+        score.finish(None);
         return;
     }
     for group in [
@@ -56,7 +54,7 @@ fn w3c_sparql_rl_shacl12() {
             assert!(counts[1] <= fail, "{group} failure ceiling {fail}");
             assert_eq!(counts[2], 0, "{group} skip ceiling");
         }
-        score.finish(342, 339, 3, 0);
+        score.finish(Some([342, 339, 3, 0]));
     }
     #[cfg(not(feature = "sparql-rl"))]
     {
@@ -74,7 +72,7 @@ fn w3c_sparql_rl_shacl12() {
             assert!(counts[1] <= total, "{group} failure ceiling {total}");
             assert_eq!(counts[2], 0, "{group} skip ceiling");
         }
-        score.finish(342, 0, 342, 0);
+        score.finish(Some([342, 0, 342, 0]));
     }
 }
 fn run(_graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {

@@ -17,11 +17,27 @@ fn w3c_inference_rules_shacl12() {
     }
     let mut score = Score::default();
     score.walk(&root.join("manifest.ttl"), "inference-rules", run);
+    score.finish(inference_ratchet(std::env::var_os("SPARQ_EARL_OUT").is_some()));
+}
+
+fn inference_ratchet(reporting: bool) -> Option<[usize; 4]> {
     const ENTRIES: usize = 48;
-    if cfg!(feature = "shacl-af") {
-        score.finish(ENTRIES, ENTRIES, 0, 0);
+    if reporting {
+        None
+    } else if cfg!(feature = "shacl-af") {
+        Some([ENTRIES, ENTRIES, 0, 0])
     } else {
-        score.finish(ENTRIES, 0, 0, ENTRIES);
+        Some([ENTRIES, 0, 0, ENTRIES])
+    }
+}
+
+#[test]
+fn report_census_accepts_other_manifest_sizes_and_failing_outcomes() {
+    for size in [47, 48] {
+        assert_eq!(
+            Score::check_census([size - 1, 1, 0], inference_ratchet(true)),
+            size
+        );
     }
 }
 

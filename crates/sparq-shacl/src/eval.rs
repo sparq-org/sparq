@@ -1705,7 +1705,12 @@ impl<'a> Validator<'a> {
             }
             Component::And(ids) => {
                 for v in values {
-                    if !ids.iter().all(|&s| self.conforms(v, s)) {
+                    // A later check can still record a processing failure.
+                    let mut all_conform = true;
+                    for &shape in ids {
+                        all_conform &= self.conforms(v, shape);
+                    }
+                    if !all_conform {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1718,7 +1723,11 @@ impl<'a> Validator<'a> {
             }
             Component::Or(ids) => {
                 for v in values {
-                    if !ids.iter().any(|&s| self.conforms(v, s)) {
+                    let mut any_conforms = false;
+                    for &shape in ids {
+                        any_conforms |= self.conforms(v, shape);
+                    }
+                    if !any_conforms {
                         out.push(self.result(
                             sid,
                             focus,

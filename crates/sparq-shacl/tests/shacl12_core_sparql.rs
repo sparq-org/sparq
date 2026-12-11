@@ -71,6 +71,31 @@ fn conditions_gate_sparql_and_surface_nested_processing_failures() {
 }
 
 #[test]
+fn logical_constraints_check_conditions_in_both_member_orders() {
+    let data = graph("");
+    for (operator, value) in [("and", "other"), ("or", "a")] {
+        let decisive = format!("[sh:hasValue ex:{value}]");
+        for (first, second) in [
+            (decisive.as_str(), "ex:Conditional"),
+            ("ex:Conditional", decisive.as_str()),
+        ] {
+            let shapes = graph(&format!(
+                r#"
+                ex:S sh:targetNode ex:a; sh:{operator} ({first} {second}) .
+                ex:Conditional sh:condition ex:Bad .
+                ex:Bad sh:sparql ex:FailureConstraint .
+                ex:FailureConstraint sh:select "SELECT $this (true AS ?failure) WHERE {{}}" .
+                "#,
+            ));
+            let failure = validate_strict(&data, &shapes)
+                .expect_err(&format!("sh:{operator} with members {first}, {second}"));
+            assert_eq!(failure.pre_binding.len(), 1);
+            assert_eq!(failure.pre_binding[0].node, iri("FailureConstraint"));
+        }
+    }
+}
+
+#[test]
 fn condition_must_reference_a_shape() {
     let invalid = graph("ex:S sh:targetNode ex:a; sh:condition 3 .");
     let failure = validate_strict(&graph(""), &invalid).unwrap_err();

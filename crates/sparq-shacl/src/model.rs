@@ -572,6 +572,12 @@ impl ShapesModel {
         ] {
             roots.extend(g.subjects_of(&sh(pred)));
         }
+        // A condition is a shape even when its owner is an inference rule.
+        roots.extend(
+            g.objects_of(&sh("condition"))
+                .into_iter()
+                .filter(|condition| matches!(condition, Term::NamedNode(_) | Term::BlankNode(_))),
+        );
         // Implicit class shapes: a node that is an rdfs:Class with SHACL constraints is
         // itself a node shape (with an implicit class target) per the SHACL spec. Root discovery
         // previously only collected explicitly-typed shapes and shapes with sh:target* — so an
@@ -594,7 +600,6 @@ impl ShapesModel {
                 "and",
                 "class",
                 "closed",
-                "condition",
                 "datatype",
                 "disjoint",
                 "equals",

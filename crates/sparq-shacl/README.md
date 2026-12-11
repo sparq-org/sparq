@@ -56,21 +56,13 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 - **W3C core conformance — 98 / 98 (100%)** of the core `sht:Validate` entries of the
   official [w3c/data-shapes](https://github.com/w3c/data-shapes) SHACL 1.0 suite.
   Run `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
-- **SHACL 1.2 core constraints** — `sh:memberShape`/`sh:uniqueMembers`/
-  `sh:{min,max}ListLength`/`sh:uniqueValuesFor`/`sh:closed sh:ByTypes` (sq-vg3y),
-  disjunctive-list `sh:datatype`/`sh:nodeKind`/`sh:class`, path-valued comparands for
-  `sh:equals`/`sh:disjoint`/`sh:lessThan`/`sh:lessThanOrEquals`, `sh:subsetOf`/
-  `sh:someValue`/`sh:singleLine`/`sh:rootClass`, severity-threshold `conforms`
-  (shapes-graph `sh:conformanceDisallows` overrides the default {Violation,Warning,Info},
-  sq-5q76d), `sh:reifierShape`/`sh:reificationRequired` over RDF-1.2 reifiers, the
-  `rdf:dirLangString` `sh:uniqueLang` key (sq-0mjfd), and **per-constraint-statement
-  reified-annotation overrides** (`{| sh:deactivated/message/severity … |}` apply to ONLY that
-  occurrence, sq-pb0wm). The **full** vendored 1.2 suite is gated by a two-sided ratchet
-  (sq-6glcr): core / SPARQL (incl. `sht:Failure` rejection) / node-expr, in both feature
-  states — gap map in [`research/shacl12-conformance-gap.md`](../../research/shacl12-conformance-gap.md).
-- **Conditional shapes** — `sh:condition` uses conformance checks on the focus node of
-  a node or property shape, including nested shapes and shape-class superclasses.
-  Checks inherit the surrounding validation's `sh:conformanceDisallows` setting.
+- **SHACL 1.2 Core constraints** cover lists, path comparisons, reifiers and
+  per-constraint severity, messages and deactivation. See the SHACL validation skill
+  for the full list and the [conformance gap map](../../research/shacl12-conformance-gap.md)
+  for the Core, SPARQL and node-expression ratchets.
+- **Conditional shapes** use `sh:condition` to check the focus node, including nested
+  shapes and shape-class superclasses. Checks inherit `sh:conformanceDisallows`.
+  `validate_strict` propagates processing failures through `sh:and` and `sh:or`.
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint

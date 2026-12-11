@@ -14,7 +14,8 @@ SHACL-SPARQL (`sh:sparql`, §5.2), and custom SPARQL-based constraint components
 Use `sh:condition` on a node or property shape to validate only focus nodes that
 conform to every condition shape. The check uses the same focus node and severity
 threshold as the enclosing validation. Condition checks contribute no result rows,
-and processing failures surface through `validate_strict`.
+and processing failures surface through `validate_strict`, including when another
+`sh:and` or `sh:or` member already determines the Boolean result.
 
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the

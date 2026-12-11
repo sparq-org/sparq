@@ -196,6 +196,8 @@ SPARQL calls reuse the validation-scoped function registry and dataset.
 `shnex:conformsToShape` requires the evaluated shape argument to be an IRI.
 Named shape definitions can be untyped and selected by a computed IRI; their
 constraints are resolved from the supplied shapes graph before evaluation.
+The object of `sh:condition` is a shape reference. A rule can also be passed to
+`shnex:conformsToShape` if it independently meets the SHACL shape definition.
 Legacy SHACL-AF rule queries also see declared list-parameter expression
 functions, with one function context for each rule pass.
 The fixture-independent guards in `tests/shacl12_node_expr.rs` run in both

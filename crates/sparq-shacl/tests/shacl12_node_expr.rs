@@ -645,6 +645,28 @@ fn review_conformance_resolves_untyped_dynamic_shapes() {
 }
 
 #[test]
+fn conformance_resolves_condition_objects_and_rejects_rule_only_nodes() {
+    let shapes = graph(
+        r#"
+        ex:Rule a sh:SPARQLRule; sh:condition ex:Empty;
+            sh:construct "CONSTRUCT {} WHERE {}" .
+        ex:Explicit a sh:NodeShape .
+        ex:Decl ex:expr [shnex:conformsToShape (ex:a [shnex:var "shape"])] .
+        "#,
+    );
+    let data = graph("");
+    let check = |shape| {
+        let mut scope = Scope::default();
+        scope.insert("shape".into(), vec![iri(shape)]);
+        run(&data, &shapes, &scope)
+    };
+    let conforms = Ok(vec![Literal::from(true).into()]);
+    assert_eq!(check("Explicit"), conforms);
+    assert_eq!(check("Empty"), conforms);
+    assert_eq!(check("Rule"), Err("Unknown shape".into()));
+}
+
+#[test]
 fn review_conformance_requires_a_shape_iri() {
     let shapes = graph(
         r#"
