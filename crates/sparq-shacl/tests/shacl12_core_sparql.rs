@@ -96,6 +96,119 @@ fn logical_constraints_check_conditions_in_both_member_orders() {
 }
 
 #[test]
+fn some_value_prefers_a_conforming_candidate_in_either_order() {
+    let shapes = graph(
+        r#"
+        ex:S sh:targetNode ex:root; sh:path ex:p; sh:someValue ex:Candidate .
+        ex:Candidate sh:someValue ex:Conditional .
+        ex:Conditional sh:hasValue ex:good; sh:condition ex:Condition .
+        ex:Condition sh:sparql ex:FirstFailure, ex:SecondFailure .
+        ex:FirstFailure sh:select """
+            SELECT $this (true AS ?failure) WHERE { FILTER($this = <urn:ex:fail>) }
+        """ .
+        ex:SecondFailure sh:select """
+            SELECT $this (true AS ?failure) WHERE { FILTER($this = <urn:ex:alsoFail>) }
+        """ .
+        "#,
+    );
+    for values in ["ex:fail, ex:good", "ex:good, ex:fail", "ex:good"] {
+        let data = graph(&format!("ex:root ex:p {values} ."));
+        let report = validate_strict(&data, &shapes).unwrap();
+        assert!(report.conforms, "{values}");
+        assert!(report.results.is_empty(), "{values}");
+    }
+
+    for (values, expected) in [
+        ("ex:fail", vec![iri("FirstFailure")]),
+        (
+            "ex:fail, ex:other, ex:alsoFail",
+            vec![iri("FirstFailure"), iri("SecondFailure")],
+        ),
+    ] {
+        let data = graph(&format!("ex:root ex:p {values} ."));
+        let failure = validate_strict(&data, &shapes).unwrap_err();
+        assert_eq!(failure.pre_binding.len(), expected.len(), "{values}");
+        for source in expected {
+            assert!(
+                failure.pre_binding.iter().any(|f| f.node == source),
+                "{values}: {source}"
+            );
+        }
+        let report = validate(&data, &shapes);
+        assert!(report.results.is_empty(), "{values}");
+    }
+
+    let report = validate_strict(&graph("ex:root ex:p ex:other ."), &shapes).unwrap();
+    assert!(!report.conforms);
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(
+        report.results[0].source_component,
+        "http://www.w3.org/ns/shacl#SomeValueConstraintComponent"
+    );
+}
+
+#[test]
+fn qualified_disjoint_siblings_surface_failures_in_either_order() {
+    let definition = r#"
+        ex:Main sh:targetNode ex:root; sh:path ex:p; sh:qualifiedValueShape ex:Primary;
+            sh:qualifiedMinCount 1; sh:qualifiedValueShapesDisjoint true .
+        ex:Primary sh:hasValue ex:a .
+        ex:Accepting sh:path ex:p; sh:qualifiedValueShape [sh:hasValue ex:a];
+            sh:qualifiedMinCount 0 .
+        ex:Other sh:path ex:p; sh:qualifiedValueShape ex:Sibling; sh:qualifiedMinCount 0 .
+        ex:Condition sh:sparql ex:SiblingFailure .
+        ex:SiblingFailure sh:select "SELECT $this (true AS ?failure) WHERE {}" .
+    "#;
+    let data = graph("ex:root ex:p ex:a .");
+    // The parent supplies siblings without validating them as property shapes.
+    for siblings in [
+        "ex:Accepting, ex:Other",
+        "ex:Other, ex:Accepting",
+        "ex:Other",
+    ] {
+        let shapes = graph(&format!(
+            "{definition}\nex:Parent a sh:NodeShape; sh:property ex:Main, {siblings} .
+             ex:Sibling sh:condition ex:Condition ."
+        ));
+        let failure = validate_strict(&data, &shapes).expect_err(siblings);
+        assert_eq!(failure.pre_binding.len(), 1, "{siblings}");
+        assert_eq!(
+            failure.pre_binding[0].node,
+            iri("SiblingFailure"),
+            "{siblings}"
+        );
+        assert!(validate(&data, &shapes).results.is_empty(), "{siblings}");
+    }
+
+    for (value, siblings, check) in [
+        ("ex:a", "ex:Accepting, ex:Other", "sh:hasValue ex:other"),
+        ("ex:other", "ex:Other", "sh:condition ex:Condition"),
+    ] {
+        let shapes = graph(&format!(
+            "{definition}\nex:Parent a sh:NodeShape; sh:property ex:Main, {siblings} .
+             ex:Sibling {check} ."
+        ));
+        let report = validate_strict(&graph(&format!("ex:root ex:p {value} .")), &shapes).unwrap();
+        assert!(!report.conforms);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(
+            report.results[0].source_component,
+            "http://www.w3.org/ns/shacl#QualifiedMinCountConstraintComponent"
+        );
+    }
+
+    let primary_failure = graph(&format!(
+        "{definition}\nex:Parent a sh:NodeShape; sh:property ex:Main, ex:Other .
+         ex:Sibling sh:condition ex:Condition .
+         ex:Primary sh:condition [sh:sparql ex:PrimaryFailure] .
+         ex:PrimaryFailure sh:select \"SELECT $this (true AS ?failure) WHERE {{}}\" ."
+    ));
+    let failure = validate_strict(&data, &primary_failure).unwrap_err();
+    assert_eq!(failure.pre_binding.len(), 1);
+    assert_eq!(failure.pre_binding[0].node, iri("PrimaryFailure"));
+}
+
+#[test]
 fn condition_must_reference_a_shape() {
     let invalid = graph("ex:S sh:targetNode ex:a; sh:condition 3 .");
     let failure = validate_strict(&graph(""), &invalid).unwrap_err();

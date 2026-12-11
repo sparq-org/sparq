@@ -1632,11 +1632,19 @@ impl<'a> Validator<'a> {
                 }
             }
             // (sq-sx15d) `sh:someValue` (SHACL 1.2) — EXISTENTIAL: at
-            // least one value node must conform to the nested shape. One result on
-            // the focus/path (NO sh:value) when NONE conform. An empty value set
-            // also fails (no value can satisfy the existential).
+            // least one value node must conform to the nested shape. If none do,
+            // propagate processing failures or report a violation on the focus/path.
             Component::SomeValue(inner) => {
-                if !values.iter().any(|v| self.conforms(v, *inner)) {
+                let mut failures = Vec::new();
+                for v in values {
+                    let (conforms, mut candidate_failures) =
+                        crate::functions::capture_failures(|| self.conforms(v, *inner));
+                    if conforms && candidate_failures.is_empty() {
+                        return;
+                    }
+                    failures.append(&mut candidate_failures);
+                }
+                if failures.is_empty() {
                     out.push(self.result(
                         sid,
                         focus,
@@ -1644,6 +1652,10 @@ impl<'a> Validator<'a> {
                         "SomeValueConstraintComponent",
                         "No value node conforms to the sh:someValue shape".into(),
                     ));
+                } else {
+                    for failure in &failures {
+                        crate::functions::record_failure(failure);
+                    }
                 }
             }
             // (sq-sx15d) `sh:singleLine true` (SHACL 1.2) — each string
@@ -1828,13 +1840,27 @@ impl<'a> Validator<'a> {
                 disjoint,
                 siblings,
             } => {
+                let failures_before = crate::functions::failure_count();
                 let count = values
                     .iter()
                     .filter(|v| {
-                        self.conforms(v, *shape)
-                            && (!disjoint || !siblings.iter().any(|&s| self.conforms(v, s)))
+                        let before = crate::functions::failure_count();
+                        if !self.conforms(v, *shape) || crate::functions::failure_count() != before {
+                            return false;
+                        }
+                        let mut sibling_conforms = false;
+                        if *disjoint {
+                            // Even an excluded value can fail a later sibling check.
+                            for &sibling in siblings {
+                                sibling_conforms |= self.conforms(v, sibling);
+                            }
+                        }
+                        !sibling_conforms
                     })
                     .count() as u64;
+                if crate::functions::failure_count() != failures_before {
+                    return;
+                }
                 if let Some(min) = min {
                     if count < *min {
                         // (sq-7os4t) A Qualified component merges

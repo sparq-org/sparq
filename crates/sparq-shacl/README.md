@@ -62,7 +62,9 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   for the Core, SPARQL and node-expression ratchets.
 - **Conditional shapes** use `sh:condition` to check the focus node, including nested
   shapes and shape-class superclasses. Checks inherit `sh:conformanceDisallows`.
-  `validate_strict` propagates processing failures through `sh:and` and `sh:or`.
+  `validate_strict` propagates processing failures through `sh:and`, `sh:or` and
+  disjoint qualified cardinality. A conforming `sh:someValue` candidate resolves
+  the check even if another candidate failed.
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint

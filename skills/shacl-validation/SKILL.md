@@ -15,7 +15,9 @@ Use `sh:condition` on a node or property shape to validate only focus nodes that
 conform to every condition shape. The check uses the same focus node and severity
 threshold as the enclosing validation. Condition checks contribute no result rows,
 and processing failures surface through `validate_strict`, including when another
-`sh:and` or `sh:or` member already determines the Boolean result.
+`sh:and` or `sh:or` member already determines the Boolean result. In disjoint
+qualified cardinality, a candidate that conforms to the qualified shape is checked
+against every sibling shape and any processing failure surfaces.
 
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the
@@ -404,8 +406,11 @@ SHACL instance of ANY listed class, subclass-aware). The comparand of `sh:equals
 (path value set ⊆ comparand value set) — is a full SHACL property PATH (often an
 RDF-list sequence `( ex:p ex:q )`), not just a predicate IRI; a bare IRI parses to a
 trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:someValue [ shape ]`
-is EXISTENTIAL (at least one value node must conform to the nested shape; one result on
-the focus/path when none do). `sh:singleLine true` flags string values containing a
+checks whether any value node conforms to the nested shape. If one conforms, the
+constraint succeeds even when another candidate produces a processing failure. If none
+conform, processing failures surface through `validate_strict`, or an ordinary
+violation is reported on the focus and path when every check completed.
+`sh:singleLine true` flags string values containing a
 line break (LF/CR/FF/VT). `sh:rootClass C` requires each value node to be `C` or a
 transitive `rdfs:subClassOf`-descendant of it. A list-valued `sh:rootClass`
 accepts an IRI equal to or below any listed class. Each nonconforming reifier

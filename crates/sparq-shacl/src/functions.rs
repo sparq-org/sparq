@@ -24,7 +24,7 @@ thread_local! {
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
-    static FAILURE_SCOPES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static FAILURE_SCOPES: RefCell<Vec<Vec<Term>>> = const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static BUILD_COUNTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
 }
@@ -97,8 +97,8 @@ pub(crate) fn with_validation<T>(
 
 pub(crate) fn record_failure(node: &Term) {
     let captured = FAILURE_SCOPES.with(|scopes| {
-        if let Some(count) = scopes.borrow_mut().last_mut() {
-            *count += 1;
+        if let Some(failures) = scopes.borrow_mut().last_mut() {
+            failures.push(node.clone());
             true
         } else {
             false
@@ -117,7 +117,7 @@ pub(crate) fn record_failure(node: &Term) {
 // consume their failures before returning to the enclosing validation.
 pub(crate) fn failure_count() -> usize {
     FAILURE_SCOPES
-        .with(|scopes| scopes.borrow().last().copied())
+        .with(|scopes| scopes.borrow().last().map(Vec::len))
         .unwrap_or_else(|| {
             CONTEXT.with(|contexts| {
                 contexts
@@ -128,7 +128,7 @@ pub(crate) fn failure_count() -> usize {
         })
 }
 
-pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+pub(crate) fn capture_failures<T>(f: impl FnOnce() -> T) -> (T, Vec<Term>) {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -137,13 +137,20 @@ pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             });
         }
     }
-    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(0));
+    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(Vec::new()));
     let _guard = Guard;
     let result = f();
-    if failure_count() != 0 {
-        Err("Shape validation failed".into())
-    } else {
+    let failures =
+        FAILURE_SCOPES.with(|scopes| std::mem::take(scopes.borrow_mut().last_mut().unwrap()));
+    (result, failures)
+}
+
+pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    let (result, failures) = capture_failures(f);
+    if failures.is_empty() {
         Ok(result)
+    } else {
+        Err("Shape validation failed".into())
     }
 }
 
