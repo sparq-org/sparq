@@ -6,9 +6,12 @@
 //! operations refuse IMPORTS; syntax parsing retains it without loading anything.
 //!
 //! Evaluation uses one mutable default-graph working copy per inference call.
-//! Every rule publishes its additions before the next rule runs. Matching,
-//! expression evaluation, negation, grouping and template instantiation use the
-//! existing SPARQL engine, with one NOW value and each rule's original BASE.
+//! Every rule publishes its additions before the next rule runs. After the first
+//! pass, deterministic recursive rules use newly published triples to drive each
+//! positive recursive occurrence. Filters with volatile or custom functions keep
+//! their rules on full passes.
+//! Matching, expression evaluation, negation, grouping and template instantiation
+//! use the existing SPARQL engine, with one NOW value and each rule's original BASE.
 //!
 //! Default [`Limits`]: 256 rules, 1,000,000 dependency comparisons, 100 general
 //! passes per stratum (including the settling pass), 100,000 engine calls,

@@ -95,8 +95,19 @@ blank-node and nested-triple identity through engine calls. Its query-local
 binding registry is installed once per inference operation.
 
 SPARQL-RL run-once rules execute first in each stratum, then general rules run
-to a fixed point. Matching, FILTER, SET, correlated NOT, GROUP, aggregate
-functions, joins and template instantiation execute through `sparq-engine`.
+to a fixed point. The first pass matches against the full selected graph.
+Dependency analysis identifies positive body occurrences that can read a
+general rule's output in the same stratum. On subsequent passes each of these
+occurrences reads the slice of additions published since its rule last ran. The
+other positive occurrences read the full working graph. Per-rule cursors preserve
+immediate publication, including for later rules in the same pass. Each rule
+stages the union of its variants' new triples before publishing them together.
+Filters with volatile or custom functions keep full-pass evaluation because a
+previous match can change without a new triple. The operation-wide NOW value is
+stable across passes.
+
+Matching, FILTER, SET, correlated NOT, GROUP, aggregate functions, joins and
+template instantiation execute through `sparq-engine`.
 The driver stages binding tables; it does not implement a second join or
 expression executor. SET lowers to Extend plus a bound-result filter, so an
 expression error drops the solution. Separate engine calls preserve sequential
@@ -121,6 +132,6 @@ deadline. Exhaustion returns an error; the caller's graph remains unchanged and
 no successful partial inference is returned. Defaults live in the public module
 documentation and the private review companion.
 
-Naive re-evaluation remains the implementation. The measured corpus does not
-require a delta-driven evaluator to run its conformance checks. A separate
-semi-naive follow-up accompanies the owner handoff; it is not claimed here.
+The test-only full-pass evaluator is a differential oracle for the complete
+inferred triple set. Deterministic work-count tests track bindings passed from
+rule bodies to their templates.

@@ -45,7 +45,12 @@ closed. WHERE DATA has no inference dependencies; NOT DATA adds no edge.
 both preparation checks and returns only triples absent from the base graph.
 DATA seeds the working/inference graphs but never the immutable base graph.
 Rules publish additions immediately, run once where required, then saturate each
-stratum. SET expression errors drop solutions. NOT is correlated at its position
+stratum. Deterministic recursive rules match against the full working graph on
+the first pass. On later passes, each positive recursive body occurrence can
+drive a join using triples published since that rule last ran. Rules whose
+filters call volatile or custom functions evaluate against their selected graph
+each pass.
+SET expression errors drop solutions. NOT is correlated at its position
 in the sequence. GROUP runs per outer solution with only key bindings imported;
 without BY an empty pattern result still produces the empty-key group. Aggregate
 errors discard that group. Head blank nodes are fresh per solution and retain
