@@ -423,6 +423,19 @@ fn sum_preserves_exact_digits_and_distinguishes_capacity_from_failure() {
 }
 
 #[test]
+fn sum_rounds_a_decimal_once_when_promoting_to_float() {
+    let members = "4611686293305294848.1 \"-4611686018427387904\"^^xsd:float";
+    let total = eval(&format!("[shnex:sum ({members})]")).unwrap();
+    let [Term::Literal(total)] = total.as_slice() else {
+        panic!("expected one literal, got {total:?}");
+    };
+    assert_eq!(total.datatype(), oxrdf::vocab::xsd::FLOAT);
+    // The decimal is just above a float midpoint. The single rounding puts it
+    // one float step above the magnitude of the second addend.
+    assert_eq!(total.value().parse::<f32>().unwrap(), (1_u64 << 39) as f32);
+}
+
+#[test]
 fn sum_preserves_fine_scale_when_adding_zero() {
     let tiny = format!("0.{}1", "0".repeat(40));
     let expected = [Literal::new_typed_literal(&tiny, oxrdf::vocab::xsd::DECIMAL).into()];

@@ -175,6 +175,8 @@ Relational comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`) between well-formed
 integer/decimal values and `ORDER BY` use exact lexical comparison when the
 bounded numeric fast path cannot represent or align the values. They accept
 mantissas beyond `i128` in both capacity modes; this does not expand arithmetic.
+Comparison shortcuts defer unary negation to typed evaluation, including
+any arithmetic overflow fallback or strict capacity failure.
 Other scalar comparisons retain their checked numeric capacity failures.
 Direct RDF output, valid unary plus, `isNumeric` and `sameTerm` preserve large
 lexicals without asserting arithmetic support. Numeric EBV separately classifies

@@ -189,6 +189,47 @@ fn exact_comparisons_past_i128() {
     }
 }
 
+#[test]
+fn comparisons_use_the_typed_value_of_unary_negation() {
+    let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    for (operand, threshold, equal, greater) in [
+        (
+            "\"+0.123456789012345678\"^^xsd:decimal",
+            "-0.123456789012345679",
+            false,
+            true,
+        ),
+        (
+            "\"-9223372036854775808\"^^xsd:integer",
+            "9223372036854775809",
+            true,
+            false,
+        ),
+    ] {
+        let graph = Graph::load_str(&format!("{prefix} <urn:s> <urn:p> {operand} ."), "turtle")
+            .unwrap();
+        for negated in ["-?v", "-(?v + 0)"] {
+            for (op, expected) in [("=", equal), (">", greater)] {
+                let expression = format!("({negated} {op} {threshold})");
+                let filter = format!("{prefix} SELECT ?v {{ <urn:s> <urn:p> ?v FILTER{expression} }}");
+                let bind = format!(
+                    "{prefix} SELECT ?b {{ VALUES ?v {{ {operand} }} BIND({expression} AS ?b) }}"
+                );
+                assert_eq!(
+                    sparq_engine::query(&graph, &filter).unwrap().rows.len(),
+                    usize::from(expected),
+                    "{filter}",
+                );
+                assert_eq!(
+                    sparq_engine::query(&graph, &bind).unwrap().rows,
+                    vec![vec![Some(oxrdf::Literal::from(expected).into())]],
+                    "{bind}",
+                );
+            }
+        }
+    }
+}
+
 // Short constants must exercise the numeric scan eligibility decision, rather than
 // declining solely because the constant itself exceeds floating precision.
 #[test]

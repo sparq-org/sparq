@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ── Expression compilation (sq-7d3dj.4) ──────────────────────────────────────────────────
 //
@@ -506,9 +507,8 @@ pub(super) fn eval_exists_inner(
 
 /// Fast numeric evaluation that never materialises a term: a numeric variable
 /// resolves to its value via the dictionary cache, a numeric literal via one
-/// parse, and arithmetic recurses. Returns `None` for anything non-numeric, so
-/// the caller falls back to the full (identity-preserving) `eval_expr` path.
-/// Used only where the value — not the term — matters (comparison / arithmetic).
+/// parse, and unary plus recurses. Other expressions return `None` so the
+/// caller falls back to the full (identity-preserving) `eval_expr` path.
 pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<f64> {
     use Expression::*;
     match e {
@@ -530,12 +530,8 @@ pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row:
         // (`numeric_cache_f64`), so a datatype-ill-formed literal constant (`"1.5"^^xsd:integer`)
         // is a type error on this fast comparison path exactly as the graph-term side is.
         Literal(l) => numeric_cache_f64(l),
-        Add(a, c) => Some(eval_numeric(graph, local, b, row, a)? + eval_numeric(graph, local, b, row, c)?),
-        Subtract(a, c) => Some(eval_numeric(graph, local, b, row, a)? - eval_numeric(graph, local, b, row, c)?),
-        Multiply(a, c) => Some(eval_numeric(graph, local, b, row, a)? * eval_numeric(graph, local, b, row, c)?),
-        Divide(a, c) => Some(eval_numeric(graph, local, b, row, a)? / eval_numeric(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_numeric(graph, local, b, row, a),
-        UnaryMinus(a) => Some(-eval_numeric(graph, local, b, row, a)?),
+        // Negation can overflow the integer tier. Compare its typed result.
         _ => None,
     }
 }
@@ -686,10 +682,6 @@ pub(super) fn eval_exact_lexical(graph: &Graph, local: &LocalVocab, b: &Bindings
             _ => None,
         })?),
         UnaryPlus(a) => eval_exact_lexical(graph, local, b, row, a),
-        UnaryMinus(a) => eval_exact_lexical(graph, local, b, row, a).map(|s| match s.strip_prefix('-') {
-            Some(r) => r.to_string(),
-            None => format!("-{s}"),
-        }),
         _ => None,
     }
 }
@@ -723,18 +715,8 @@ pub(super) fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id
         }
         // sq-6b1lj: datatype-aware, verbatim-validated constant, matching `eval_numeric`.
         Literal(l, _) => numeric_cache_f64(l),
-        Add(a, d) => Some(eval_compiled_numeric(graph, local, row, a)? + eval_compiled_numeric(graph, local, row, d)?),
-        Subtract(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? - eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Multiply(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? * eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Divide(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? / eval_compiled_numeric(graph, local, row, d)?)
-        }
         UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
-        UnaryMinus(a) => Some(-eval_compiled_numeric(graph, local, row, a)?),
+        // As in eval_numeric, negation needs its typed result.
         _ => None,
     }
 }
@@ -798,10 +780,6 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
             eval_compiled_dec(graph, local, row, a)?.checked_mul(eval_compiled_dec(graph, local, row, d)?)
         }
         UnaryPlus(a) => eval_compiled_dec(graph, local, row, a),
-        UnaryMinus(a) => {
-            let d = eval_compiled_dec(graph, local, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
         _ => None,
     }
 }
@@ -823,10 +801,6 @@ pub(super) fn eval_compiled_exact_lexical(graph: &Graph, local: &LocalVocab, row
         }
         Literal(l, exact) => exact.then(|| l.value().to_owned()),
         UnaryPlus(a) => eval_compiled_exact_lexical(graph, local, row, a),
-        UnaryMinus(a) => eval_compiled_exact_lexical(graph, local, row, a).map(|s| match s.strip_prefix('-') {
-            Some(r) => r.to_string(),
-            None => format!("-{}", s),
-        }),
         _ => None,
     }
 }
@@ -852,9 +826,8 @@ pub(super) fn sig_digits(s: &str) -> usize {
 /// `true` if the expression performs arithmetic (`+ - * /`, possibly under a unary sign), so a
 /// comparison over it must not use the untyped f64 fast path: integer/decimal arithmetic is
 /// decided exactly, and float/double arithmetic in its promoted tier by the typed evaluator
-/// (value comparison is monotonic; arithmetic introduces rounding the tier determines). The
-/// unary sign alone is exact in every tier, and numeric functions are not evaluated by the
-/// fast path at all.
+/// (value comparison is monotonic; arithmetic introduces rounding the tier determines).
+/// The untyped numeric path separately declines unary minus and numeric functions.
 pub(super) fn expr_has_arith(e: &Expression) -> bool {
     use Expression::*;
     match e {
@@ -865,8 +838,7 @@ pub(super) fn expr_has_arith(e: &Expression) -> bool {
 }
 
 /// Evaluates an expression EXACTLY as a fixed-point decimal, for integer/decimal operands
-/// and `+ - *`. `None` for anything not exactly representable this way (division, doubles,
-/// non-numeric operands, overflow) — the caller then uses the f64 path.
+/// and binary `+ - *`. Other cases, including unary minus, use the typed evaluator.
 pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<Dec> {
     use Expression::*;
     match e {
@@ -886,10 +858,6 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
         Subtract(a, c) => eval_dec(graph, local, b, row, a)?.checked_sub(eval_dec(graph, local, b, row, c)?),
         Multiply(a, c) => eval_dec(graph, local, b, row, a)?.checked_mul(eval_dec(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_dec(graph, local, b, row, a),
-        UnaryMinus(a) => {
-            let d = eval_dec(graph, local, b, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
         _ => None,
     }
 }
@@ -918,10 +886,7 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     // Fast path: both sides numeric -> compare f64 directly, no term materialised.
     // Reaching here means BOTH operands are numeric, so a `None` partial_cmp is a
     // NaN value (op:numeric ordering of NaN is false) — NOT a cross-type error.
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
+    // Arithmetic the exact path did not decide takes the typed evaluator.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // f64 rounding is monotonic — it only ever COLLAPSES distinct values to equal,
@@ -998,10 +963,7 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
         }
     }
     // Fast path: both numeric (NaN == NaN is false, matching op:numeric-equal).
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
+    // Arithmetic the exact path did not decide takes the typed evaluator.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers > 2^53
@@ -1221,9 +1183,10 @@ fn check_comparison_capacity(x: &Value, y: &Value) {
     if !budget::strict_numeric() {
         return;
     }
-    let exact = |v: &Value| match comparison_numeric(v) {
-        Some(n) => n.to_dec().is_some(),
-        None => beyond_tower_lexical(v).is_some(),
+    let exact = |v: &Value| match v {
+        Value::Num(n) => n.to_dec().is_some(),
+        Value::Term(Term::Literal(l)) => exact_lexical_of_literal(l).is_some(),
+        _ => false,
     };
     if !(exact(x) && exact(y)) {
         let _ = (as_numeric(x), as_numeric(y));
@@ -1351,14 +1314,14 @@ pub(super) fn beyond_tower_lexical(v: &Value) -> Option<&str> {
         .then_some(lex)
 }
 
-/// An exact decimal lexical for a numeric `Value`: an integer/decimal (in or beyond the
-/// tower). `None` for float/double, whose exact value is its `f64`.
+/// Borrow a valid integer or decimal literal regardless of arithmetic capacity.
+/// A computed exact value has no existing lexical to borrow.
 #[cold]
-pub(super) fn exact_decimal_lexical(v: &Value) -> Option<String> {
-    match comparison_numeric(v) {
-        Some(n) if n.to_dec().is_some() => Some(n.lexical()),
-        Some(_) => None,
-        None => beyond_tower_lexical(v).map(str::to_string),
+fn exact_decimal_lexical(v: &Value) -> Option<Cow<'_, str>> {
+    match v {
+        Value::Term(Term::Literal(l)) => exact_lexical_of_literal(l).map(Cow::Borrowed),
+        Value::Num(n) if n.to_dec().is_some() => Some(Cow::Owned(n.lexical())),
+        _ => None,
     }
 }
 
@@ -2040,10 +2003,7 @@ pub(super) fn cmp_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
+    // Arithmetic the exact path did not decide takes the typed evaluator.
     let fast = if arith {
         None
     } else {
@@ -2163,10 +2123,7 @@ pub(super) fn equal_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
+    // Arithmetic the exact path did not decide takes the typed evaluator.
     let fast = if arith {
         None
     } else {
