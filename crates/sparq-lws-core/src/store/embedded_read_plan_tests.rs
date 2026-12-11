@@ -283,31 +283,45 @@ async fn read_plan_evaluates_only_distinct_requested_graphs() {
 }
 
 #[tokio::test]
-async fn read_plan_long_paths_match_legacy_query() {
+async fn read_plan_long_paths_match_legacy_query_with_linear_name_probes() {
+    use crate::authz::wac::WacAuthorizer;
+    use crate::store::{CompositeStore, InMemoryBlobStore};
+
+    const ROOT: &str = "https://pod.example/mount/";
     let boundary = sparql::READ_PLAN_CONSTANT_CANDIDATES;
-    for count in [boundary - 1, boundary, boundary + 1, 4096] {
-        let mut path = String::from("https://pod.example/");
-        let mut candidates = Vec::new();
-        for _ in 0..count {
+    for count in [boundary - 1, boundary, boundary + 1, 512, 4096] {
+        let mut path = String::from(ROOT);
+        let mut expected_order = vec![format!("{ROOT}.acl")];
+        // One candidate for the root, one per intermediate container, and one for the document.
+        for _ in 0..count - 2 {
             path.push_str("a/");
-            candidates.push(format!("{path}.acl"));
+            expected_order.push(format!("{path}.acl"));
         }
-        candidates.reverse();
         let target = format!("{path}doc");
+        expected_order.push(format!("{target}.acl"));
+        expected_order.reverse();
+
         let client = EmbeddedSparqClient::in_memory().unwrap();
-        if count != 4096 {
+        let store = CompositeStore::new(client.clone(), InMemoryBlobStore::new());
+        let candidates: Vec<_> = WacAuthorizer::new(&store, ROOT)
+            .read_plan_candidates(&target)
+            .into_iter()
+            .map(|candidate| candidate.acl)
+            .collect();
+        assert_eq!(candidates, expected_order);
+        for (name, tag) in [
+            (&target, "target-tag"),
+            (&candidates[count / 2], "middle-tag"),
+            (candidates.last().unwrap(), "root-tag"),
+        ] {
             let metadata = ResourceMeta {
                 content_type: "text/turtle".into(),
-                blob_key: "target-blob".into(),
-                etag: "target-tag".into(),
+                blob_key: format!("blob-{tag}"),
+                etag: tag.into(),
                 last_modified: None,
                 append_seq: 0,
             };
-            client.put_meta(&target, metadata.clone()).await.unwrap();
-            client
-                .put_meta(candidates.last().unwrap(), metadata)
-                .await
-                .unwrap();
+            client.put_meta(name, metadata).await.unwrap();
         }
         let old_target = target.clone();
         let old_candidates = candidates.clone();
@@ -315,15 +329,24 @@ async fn read_plan_long_paths_match_legacy_query() {
             .actor
             .call(move |g| Ok(legacy_plan(g, &old_target, &old_candidates)))
             .await
+            .unwrap()
             .unwrap();
+        assert_eq!(expected.target.as_ref().unwrap().etag, "target-tag");
+        assert_eq!(expected.acls[0].1, None);
+        assert_eq!(expected.acls[count / 2].1.as_deref(), Some("middle-tag"));
+        assert_eq!(expected.acls[count - 1].1.as_deref(), Some("root-tag"));
         let before = client.engine_round_trips();
+        sparql::READ_PLAN_NAME_PROBES.set(0);
         assert_eq!(
-            client
-                .read_plan(&target, &candidates)
-                .await
-                .map_err(|e| e.to_string()),
+            client.read_plan(&target, &candidates).await.unwrap(),
             expected,
             "long-path legacy parity at candidate count {count}"
+        );
+        let probes = sparql::READ_PLAN_NAME_PROBES.get();
+        let names = count + 1;
+        assert!(
+            (names..=4 * names).contains(&probes),
+            "work to deduplicate {names} graph names was {probes} probes"
         );
         assert_eq!(client.engine_round_trips() - before, 1, "one snapshot job");
         let used_values = client
