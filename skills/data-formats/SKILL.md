@@ -125,11 +125,13 @@ checkpoint on an older manifest writes a version-3 image. Later layout checkpoin
 append slot changes and fold history once the manifest grows beyond a bounded share of the
 live image. Compaction folds manifest history on rewrite and packs eligible small named
 graphs while preserving their dictionary IDs. When the outside lock is held, compaction
-can also migrate full bases in a clean image. For downgrade,
+can also migrate full bases in a clean image and preserve the permutation encoding of
+bases that stay full. For downgrade,
 open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
-writable open requires write access on existing logs and checkpoints after ordered replay.
-Missing logs for compact child bases are created on first append. Switching between parent and child
+writable open checks access to existing logs, checks that missing logs can be created,
+and checkpoints after ordered replay. Missing logs for compact child bases are retained
+from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;
 clean drop attempts the same checkpoint. A refused

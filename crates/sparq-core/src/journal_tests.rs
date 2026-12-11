@@ -685,10 +685,105 @@ fn compact_child_logs_require_write_access_at_writable_open() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn missing_compact_child_logs_require_a_writable_directory() {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::os::unix::fs::PermissionsExt;
+
+    for base in [ChildBase::Wal, ChildBase::Packed] {
+        let tmp = TempDir::new();
+        let dir = &tmp.0;
+        Graph::new().save(dir).unwrap();
+        let mut graph = Graph::open(dir).unwrap();
+        if base == ChildBase::Wal {
+            commit(&mut graph, &[TxnOp::Create(name(1))]);
+        } else {
+            commit(
+                &mut graph,
+                &[TxnOp::Insert {
+                    slot: Some(name(1)),
+                    triple: triple(0),
+                }],
+            );
+            graph.compact().unwrap();
+        }
+        let before = state(&graph);
+        graph.close().unwrap();
+
+        let child_dir = dir.join(NAMED_SUBDIR).join("0");
+        assert_eq!(read_marker(&child_dir).unwrap().unwrap().base, base);
+        let logs = [Wal::path(&child_dir), TxnJournal::path(&child_dir)];
+        assert!(logs.iter().all(|path| !path.exists()));
+        assert_eq!(state(&Graph::open(dir).unwrap()), before);
+        assert!(logs.iter().all(|path| !path.exists()));
+
+        for (absent, present) in [(&logs[0], &logs[1]), (&logs[1], &logs[0])] {
+            std::fs::File::create(present).unwrap();
+            let mode = |bits| {
+                std::fs::set_permissions(&child_dir, std::fs::Permissions::from_mode(bits))
+                    .unwrap();
+            };
+            mode(0o500);
+            assert_eq!(state(&Graph::open_read_only(dir).unwrap()), before);
+            let real_denial = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(absent)
+            {
+                Ok(file) => {
+                    drop(file);
+                    std::fs::remove_file(absent).unwrap();
+                    false
+                }
+                Err(e) if e.kind() == PermissionDenied => true,
+                Err(e) => panic!("unexpected error probing {absent:?}: {e}"),
+            };
+            let path = absent.clone();
+            fault::deny_when(move |step, p| step == "replay-log-create-probe" && p == path);
+            let injected = Graph::open(dir);
+            let fired = fault::disarm();
+            let actual = real_denial.then(|| Graph::open(dir));
+            mode(0o700);
+            assert!(
+                matches!(injected, Err(e) if e.kind() == PermissionDenied),
+                "{base:?}: {absent:?}"
+            );
+            assert_eq!(fired, 1);
+            if let Some(actual) = actual {
+                assert!(matches!(actual, Err(e) if e.kind() == PermissionDenied));
+            }
+            assert!(!absent.exists());
+            assert!(std::fs::read(present).unwrap().is_empty());
+            assert!(std::fs::read(TxnJournal::path(dir)).unwrap().is_empty());
+            std::fs::remove_file(present).unwrap();
+        }
+
+        let mut graph = Graph::open(dir).unwrap();
+        assert!(logs.iter().all(|path| !path.exists()));
+        commit(
+            &mut graph,
+            &[TxnOp::Insert {
+                slot: Some(name(1)),
+                triple: triple(1),
+            }],
+        );
+        graph.close().unwrap();
+        let mut after = before;
+        after
+            .get_mut(&name(1).to_string())
+            .unwrap()
+            .insert(triple(1).map(|term| term.to_string()).join(" "));
+        assert_eq!(state(&Graph::open(dir).unwrap()), after);
+    }
+}
+
 #[test]
 fn clean_full_image_compacts_eligible_descendants() {
     let tmp = TempDir::new();
     let mut source = Graph::new();
+    let root_triples: Vec<_> = (0..64).map(triple).collect();
+    source.apply_delta_mem(&root_triples, &[]);
     let index = source.ensure_named(&name(1)).unwrap();
     let child = &mut source.named[index].1;
     let large = [
@@ -699,7 +794,7 @@ fn clean_full_image_compacts_eligible_descendants() {
     child.apply_delta_mem(&[large], &[]);
     let index = child.ensure_named(&name(2)).unwrap();
     child.named[index].1.apply_delta_mem(&[triple(0)], &[]);
-    source.save(&tmp.0).unwrap();
+    source.save_compressed(&tmp.0).unwrap();
 
     let full = tmp.0.join(NAMED_SUBDIR).join("0");
     let nested = full.join(NAMED_SUBDIR).join("0");
@@ -708,17 +803,35 @@ fn clean_full_image_compacts_eligible_descendants() {
         assert_eq!(manifest[4..8], 2u32.to_le_bytes());
     }
     assert!(full.join("dict-meta.bin").is_file() && nested.join("dict-meta.bin").is_file());
+    let original_perms: Vec<_> = [&tmp.0, &full]
+        .into_iter()
+        .flat_map(|dir| (0..6).map(move |i| dir.join(format!("perm{i}.bin"))))
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                bytes.is_empty()
+                    || bytes.starts_with(&compress::FILE_MAGIC)
+                    || bytes.starts_with(&compress::FILE_MAGIC_V2)
+            );
+            (path, bytes)
+        })
+        .collect();
     let mut graph = Graph::open(&tmp.0).unwrap();
     assert!(!graph.tree_has_overlay() && !graph.tree_has_sparse_slots());
     let original_id = graph.named[0].1.named[0].1.id_of(&name(10)).unwrap();
+    graph.decompress_indexes();
     graph.compact().unwrap();
     assert!(full.join("dict-meta.bin").is_file());
     assert_eq!(read_marker(&nested).unwrap().unwrap().base, ChildBase::Packed);
     assert!(!nested.join("dict-meta.bin").exists());
+    for (path, before) in original_perms {
+        assert!(std::fs::read(&path).unwrap() == before, "{path:?} was re-encoded");
+    }
 
     graph.close().unwrap();
     let mut reopened = Graph::open(&tmp.0).unwrap();
     let child = &reopened.named[0].1;
+    assert_eq!(state(&reopened), state(&source));
     assert_eq!(state(child), state(&source.named[0].1));
     assert_eq!(child.named[0].1.id_of(&name(10)), Some(original_id));
     fault::fail_when(|step, _| step == "create");

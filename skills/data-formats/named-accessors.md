@@ -61,7 +61,8 @@ open validates the stable manifest prefix and the recorded redo range before res
 that prefix and replaying the journal. Read-only open applies the same recovery in memory.
 Named manifest versions 1 and 2 remain readable. Re-save a legacy single-file dictionary
 before atomic UPDATE journaling. Compaction packs eligible small named graphs. With
-the outside lock held, it also migrates full bases from a clean version-2 image.
+the outside lock held, it also migrates eligible full bases in a clean image and
+copies the existing permutation indexes for bases that stay full.
 For downgrade, use `Graph::open(current)?.save(fresh)?` with this build to create
 a fresh image with a version-2 manifest and full child bases. `Graph::adopt_legacy_staging(path)` explicitly
 adopts stem-based staging for a known store; use it only after confirming that staging belongs
