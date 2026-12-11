@@ -10,10 +10,9 @@ Source: <https://github.com/w3c/vc-data-model-2.0-test-suite>.
 Copyright 2022–2024 Digital Bazaar, Inc. Distributed under the
 [W3C 3-clause BSD License](LICENSE-W3C.txt), one of the suite's offered licenses.
 
-`base.jsonld` and `examples.jsonld` are local test vocabulary definitions,
-covering these credential and proof fields. They are not downloaded snapshots
-of the official contexts. The service's external W3C runner prepares official
-context documents separately before starting the service.
+`base.jsonld` and `examples.jsonld` are local test vocabulary definitions
+covering these credential and proof fields. The pinned W3C runner uses the
+official snapshots in `contexts/`.
 
 `reference-credential.json` is a local public credential signed independently
 with Python's `cryptography` Ed25519 implementation and `hashlib` SHA-256 over
@@ -32,7 +31,7 @@ suite report dated 2026-11-13, at suite revision
 URL mappings, npm/GitHub provenance and SHA-256 hashes in `contexts/manifest.json`.
 They come from the packages and source listed in that manifest. The package
 license notices are retained in `contexts/LICENSE-*`; credential, DID and examples
-context data use the W3C Software and Document License. New suite replays use these contexts; older
+context data use the W3C Software and Document License. Pinned suite runs use these contexts; older
 credential tests retain the local vocabulary fixtures described above.
 
 The credentials-v2 snapshot now uses the exact GitHub document from

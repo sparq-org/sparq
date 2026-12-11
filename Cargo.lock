@@ -6164,6 +6164,7 @@ dependencies = [
  "sparq-canon",
  "sparq-core",
  "sparq-jsonld",
+ "tiny-keccak",
  "tokio",
  "tower",
 ]
