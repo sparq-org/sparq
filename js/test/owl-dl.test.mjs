@@ -467,6 +467,46 @@ test('an inconsistency justification retains a necessary named datatype definiti
   }
 });
 
+for (const [subclass, classIri] of [['owl:Thing', null], [':Required', 'http://ex/Required']]) {
+  test(`a justification can witness a proper datatype range for ${subclass}`, async () => {
+    const declarations = `${PRE} :p a owl:DatatypeProperty . :D a rdfs:Datatype . :Required a owl:Class .`;
+    const definition = ':D owl:equivalentClass rdfs:Literal .';
+    const requirement = `${subclass} rdfs:subClassOf [ a owl:Class ; owl:intersectionOf (
+      [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :D ]
+      [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom
+        [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] ]
+    ) ] .`;
+    for (const deletion of [definition, `${requirement} :D owl:equivalentClass xsd:string .`]) {
+      const control = await checkOwlDl(`${declarations} ${deletion}`);
+      assert.equal(control.consistent, true);
+      assert.deepEqual(control.unsatisfiable, []);
+    }
+
+    const explain = (maxJustificationChecks) => checkOwlDl(`${declarations} ${definition} ${requirement}`, undefined, {
+      justifications: true,
+      budget: { maxJustificationChecks },
+    });
+    const limited = await explain(5);
+    assert.deepEqual(limited.justifications, { inconsistency: null, unsatisfiable: [] });
+
+    // Two deletions, three candidate interpretations and one replay.
+    const result = await explain(6);
+    const unsatisfiable = classIri ? [classIri] : [];
+    assert.equal(result.profile.dl, true);
+    assert.equal(result.consistent, classIri !== null);
+    assert.deepEqual(result.unsatisfiable, unsatisfiable);
+    const proof = classIri ? result.justifications.unsatisfiable[0] : result.justifications.inconsistency;
+    assert.ok(proof);
+    assert.equal(proof.classIri, classIri ?? undefined);
+    assert.ok(proof.triples.includes(
+      '<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> <http://www.w3.org/2000/01/rdf-schema#Literal> .',
+    ));
+    const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
+    assert.equal(replay.consistent, classIri !== null);
+    assert.deepEqual(replay.unsatisfiable, unsatisfiable);
+  });
+}
+
 test('the default justification budget handles a clash among unrelated axioms', async () => {
   const unrelated = Array.from({ length: 255 }, (_, i) => `:item${i} a :A .`).join('\n');
   const clash = ':a a owl:Nothing .';
@@ -480,22 +520,29 @@ test('the default justification budget handles a clash among unrelated axioms', 
   }
 });
 
-test('group deletion leaves room to check datatype definitions', async () => {
-  const unrelated = Array.from({ length: 1000 }, (_, i) => `:item${i} a :A .`).join('\n');
-  const input = `${PRE} :A a owl:Class .\n${unrelated}
-    :p a owl:DatatypeProperty ; rdfs:range :Y .
-    :Y a rdfs:Datatype ; owl:equivalentClass :D .
-    :D a rdfs:Datatype ; owl:equivalentClass xsd:string .
-    :a :p 42 .`;
-  const result = await checkOwlDl(input, undefined, { justifications: true });
-  assert.equal(result.consistent, false);
-  const proof = result.justifications.inconsistency;
-  assert.ok(proof);
-  assert.equal(proof.triples.length, 4);
-  assert.ok(proof.triples.every((line) => !line.includes('<http://ex/item')));
-  const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
-  assert.equal(replay.consistent, false);
-});
+for (const [count, range, aliasDefinition] of [
+  [251, ':D', ''],
+  [252, ':D', ''],
+  [253, ':D', ''],
+  [1000, ':Y', ':Y a rdfs:Datatype ; owl:equivalentClass :D .'],
+]) {
+  test(`group deletion leaves room for datatype probes with ${count} unrelated axioms`, async () => {
+    const unrelated = Array.from({ length: count }, (_, i) => `:item${i} a :A .`).join('\n');
+    const input = `${PRE} :A a owl:Class .\n${unrelated}
+      :p a owl:DatatypeProperty ; rdfs:range ${range} .
+      ${aliasDefinition}
+      :D a rdfs:Datatype ; owl:equivalentClass xsd:string .
+      :a :p 42 .`;
+    const result = await checkOwlDl(input, undefined, { justifications: true });
+    assert.equal(result.consistent, false);
+    const proof = result.justifications.inconsistency;
+    assert.ok(proof);
+    assert.equal(proof.triples.length, aliasDefinition ? 4 : 3);
+    assert.ok(proof.triples.every((line) => !line.includes('<http://ex/item')));
+    const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
+    assert.equal(replay.consistent, false);
+  });
+}
 
 test('new OWL DL options reject invalid values', async () => {
   for (const [options, message] of [

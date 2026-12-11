@@ -3,13 +3,15 @@
 use super::datatypes::DatatypeMap;
 use super::dl_profile::{collect_axiom, for_each_range_in_axiom};
 use super::extract::extract_with_datatype_map;
-use super::model::{Axiom, AxiomRecord, DataRange, EntityKind, MapIds, Ontology};
+use super::model::{Axiom, AxiomRecord, DataRange, EntityKind, Literal, MapIds, Ontology};
 use super::reasoner::{Budget, Consistency, DlReport, Reasoner};
-use super::vocab::{iri_of, Vocab, OWL, RDF, RDFS};
+use super::vocab::{iri_of, Vocab, OWL, RDF, RDFS, XSD};
 use rustc_hash::FxHashSet;
 use sparq_core::dict::{Dict, Id};
 use sparq_core::Graph;
 use std::collections::BTreeSet;
+
+const DATATYPE_WITNESS_CHECKS: usize = 3;
 
 /// A subset-minimal set of logical axioms and its RDF typing context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,8 +241,17 @@ fn trim_groups(
     remaining: &mut usize,
     probe: &impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<()> {
+    let deletions_fit = |subset: &Ontology, logical, remaining| {
+        // A deleted datatype definition can need extra probes to find a countermodel.
+        logical <= remaining
+            && subset
+                .logical_axioms()
+                .filter(|a| matches!(a.axiom, Axiom::DatatypeDefinition(..)))
+                .count()
+                <= (remaining - logical) / DATATYPE_WITNESS_CHECKS
+    };
     let mut logical = subset.logical_axioms().count();
-    if logical <= *remaining {
+    if deletions_fit(subset, logical, *remaining) {
         return Some(());
     }
     let mut width = subset.axioms.len().div_ceil(2);
@@ -253,7 +264,10 @@ fn trim_groups(
                 .iter()
                 .filter(|a| a.axiom.is_logical())
                 .count();
-            if count < 2 {
+            // A group that removes every logical axiom cannot preserve the verdict.
+            // When there is room for a witness, keep it instead of spending a check
+            // on a pair that could save just one.
+            if count < 2 || count == logical || (count == 2 && logical < *remaining) {
                 continue;
             }
             let original = std::mem::take(&mut subset.axioms);
@@ -271,15 +285,8 @@ fn trim_groups(
                     return None;
                 }
             }
-            if logical <= *remaining {
-                // Leave space for both possible countermodel probes per definition.
-                let definitions = subset
-                    .logical_axioms()
-                    .filter(|a| matches!(a.axiom, Axiom::DatatypeDefinition(..)))
-                    .count();
-                if definitions <= (*remaining - logical) / 2 {
-                    return Some(());
-                }
+            if deletions_fit(subset, logical, *remaining) {
+                return Some(());
             }
         }
         width = width.div_ceil(2);
@@ -310,17 +317,24 @@ fn probe_deletion(
         return Some(None);
     }
     // An undefined datatype can denote any subset of the data domain (OWL 2 Direct
-    // Semantics §2.2). Try the whole domain and the empty set as concrete witnesses.
-    // Only a model witnesses the deletion. Both synthetic definitions stay out of replay.
-    for range in [
+    // Semantics §2.2). Try the whole domain, the empty set, and a singleton that leaves
+    // both the datatype and its complement nonempty. Only a model witnesses the deletion.
+    let witnesses: [DataRange; DATATYPE_WITNESS_CHECKS] = [
         DataRange::TopLiteral,
         DataRange::ComplementOf(Box::new(DataRange::TopLiteral)),
-    ] {
+        DataRange::OneOf(vec![Literal {
+            lexical: String::new(),
+            datatype: format!("{XSD}string"),
+            lang: None,
+        }]),
+    ];
+    for range in witnesses {
         subset.axioms.push(AxiomRecord {
             axiom: Axiom::DatatypeDefinition(*dt, range),
             source: Vec::new(),
         });
         let witness = checked_probe(subset, remaining, probe);
+        // The synthetic definition is only part of the deletion probe.
         subset.axioms.pop();
         if witness? == Some(false) {
             return Some(Some(false));

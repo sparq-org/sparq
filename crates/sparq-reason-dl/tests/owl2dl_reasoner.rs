@@ -4093,8 +4093,9 @@ fn justification_checks_a_complemented_datatype_within_the_probe_limit() {
     use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
 
     let body = r#"
-        :p a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] .
-        :D a rdfs:Datatype ; owl:equivalentClass xsd:integer .
+        :p a owl:DatatypeProperty . :D a rdfs:Datatype . :a a owl:NamedIndividual .
+        :p rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] .
+        :D owl:equivalentClass xsd:integer .
         :a :p 42 .
     "#;
     let (d, triples) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
