@@ -12,8 +12,7 @@ fragment-dispatch checker + entailment-by-refutation, behind the opt-in `dispatc
 It is a **separate crate** — `sparq-core`, `sparq-engine`, and the wasm build carry zero
 Direct-Semantics code, deps, or cost by default; DL is engaged only by depending on this crate.
 
-> **Honest scope.** This crate does **not** implement OWL 2 DL. The tableau is sound and
-> complete **only for the exact ALCH fragment** (named classes, ⊤/⊥, ⊓/⊔/¬, ∃/∀ over named
+> **ALCH scope.** The layered ALCH tableau decides the exact ALCH fragment (named classes, ⊤/⊥, ⊓/⊔/¬, ∃/∀ over named
 > object properties, GCIs, `rdfs:subPropertyOf`, ground ABox) — anything else is refused
 > fail-closed as `Unknown(OutOfFragment)` BEFORE reasoning, and deterministic count-budget
 > exhaustion is `Unknown(ResourceBudget)`, never a verdict. The L4 dispatch narrows its RL/EL
@@ -94,6 +93,15 @@ via the tableau's ∀₊-rule, argued in the `tableau` docs §5a. Transitivity-b
 also supply the already-established role kind for declaration-free conclusion assertions;
 unknown conclusion predicates still fail closed. **Deferred** (each rejected, never
 mis-mapped): inverses, cardinality, nominals, `sameAs`, datatypes, keys — see the design record.
+
+**OWL 2 DL hypertableau (`owl2dl`).** Use `extract` and `check` for consistency,
+classification and a strict OWL 2 DL profile report with `annotation_only` diagnostics.
+`Classification::direct_inferred` selects strict covers beyond the asserted named hierarchy.
+Pass `DatatypeMap::Extended` to `extract_with_datatype_map` and `check_with_datatype_map`
+for XSD dates, times, years, year-months and durations in logical axioms. The extension
+supports named ranges and literals. Extended datatype facet restrictions remain undecided.
+`justify` uses bounded rechecks to find subset-minimal sets of logical axioms and returns
+their input RDF triples by index.
 
 ## 📚 Learn more
 

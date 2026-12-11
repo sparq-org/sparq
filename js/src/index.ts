@@ -38,6 +38,7 @@ export {
   type OwlDlSessionResult,
   type OwlDlReuse,
   type OwlDlResult,
+  type OwlDlJustifications,
   type OwlDlOptions,
   type OwlDlBudget,
   type OwlDlFormat,

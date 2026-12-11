@@ -31,8 +31,9 @@ use oxrdf::{BlankNode, NamedOrBlankNode, Term, Triple};
 use sparq_core::dict::{Dict, Id, NO_ID};
 use sparq_core::Graph;
 use sparq_reason_dl::owl2dl::{
-    check, extract, Budget, Consistency, DlProfileReport, DlReport, ExtractError, ExtractErrorKind,
-    IncrementalChecker, Ontology, Reuse, UnknownReason, Violation, ViolationKind,
+    check_with_datatype_map, extract_with_datatype_map, justify, Consistency, DlProfileReport,
+    DlReport, ExtractError, ExtractErrorKind, IncrementalChecker, Justifications, Ontology, Reuse,
+    UnknownReason, Violation, ViolationKind,
 };
 use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
@@ -226,6 +227,9 @@ impl Writer<'_> {
         self.key("detail");
         self.str(&v.message);
         self.raw(",");
+        self.key("annotationOnly");
+        self.raw(if v.annotation_only { "true" } else { "false" });
+        self.raw(",");
         self.key("triples");
         self.triples(&v.source);
         self.raw("}");
@@ -320,11 +324,15 @@ impl Writer<'_> {
     }
 
     /// The whole result object, for a checked ontology (`Ok`) or an extraction refusal.
-    fn result(&mut self, outcome: Result<&DlReport, &ExtractError>) {
+    fn result(
+        &mut self,
+        outcome: Result<(&DlReport, &Ontology), &ExtractError>,
+        options: &json::Options,
+    ) {
         self.raw("{");
         self.key("consistent");
         match outcome {
-            Ok(r) => match &r.consistency {
+            Ok((r, _)) => match &r.consistency {
                 Consistency::Consistent => self.raw("true,\"reason\":null"),
                 Consistency::Inconsistent => self.raw("false,\"reason\":null"),
                 Consistency::Unknown(reason) => {
@@ -343,9 +351,9 @@ impl Writer<'_> {
         }
         self.raw(",");
         self.key("profile");
-        self.profile(outcome.ok().map(|r| &r.profile));
+        self.profile(outcome.ok().map(|(r, _)| &r.profile));
 
-        let classification = outcome.ok().and_then(|r| r.classification.as_ref());
+        let classification = outcome.ok().and_then(|(r, _)| r.classification.as_ref());
         let mut unsat: Vec<String> = classification
             .map(|c| {
                 c.unsatisfiable
@@ -355,12 +363,23 @@ impl Writer<'_> {
             })
             .unwrap_or_default();
         unsat.sort_unstable();
-        let mut inferred: Vec<(String, String)> = classification
-            .map(|c| {
-                c.inferred
-                    .iter()
-                    .map(|&(a, b)| (plain(self.dict, a), plain(self.dict, b)))
-                    .collect()
+        let mut inferred: Vec<(String, String)> = outcome
+            .ok()
+            .and_then(|(r, onto)| {
+                let c = r.classification.as_ref()?;
+                let direct;
+                let pairs = if options.direct {
+                    direct = c.direct_inferred(self.dict, onto);
+                    &direct
+                } else {
+                    &c.inferred
+                };
+                Some(
+                    pairs
+                        .iter()
+                        .map(|&(a, b)| (plain(self.dict, a), plain(self.dict, b)))
+                        .collect(),
+                )
             })
             .unwrap_or_default();
         inferred.sort_unstable();
@@ -379,12 +398,12 @@ impl Writer<'_> {
         self.raw("]");
         self.raw(",");
         self.key("classification");
-        match outcome {
-            Ok(DlReport {
+        match outcome.ok().map(|(r, _)| r) {
+            Some(DlReport {
                 classification: Some(_),
                 ..
             }) => self.str("complete"),
-            Ok(DlReport {
+            Some(DlReport {
                 classification_unknown: Some(reason),
                 ..
             }) => {
@@ -395,7 +414,50 @@ impl Writer<'_> {
             }
             _ => self.raw("null"),
         }
+        if options.justifications {
+            let proofs = outcome.map_or_else(
+                |_| Justifications::default(),
+                |(r, onto)| {
+                    justify(
+                        self.dict,
+                        onto,
+                        r,
+                        options.budget,
+                        options.datatype_map,
+                        options.max_justification_checks,
+                    )
+                },
+            );
+            self.raw(",");
+            self.key("justifications");
+            self.justifications(&proofs);
+        }
         self.raw("}");
+    }
+
+    fn justifications(&mut self, proofs: &Justifications) {
+        self.raw("{");
+        self.key("inconsistency");
+        match &proofs.inconsistency {
+            Some(source) => self.triples(source),
+            None => self.raw("null"),
+        }
+        self.raw(",");
+        self.key("unsatisfiable");
+        self.raw("[");
+        for (i, (class, source)) in proofs.unsatisfiable.iter().enumerate() {
+            if i > 0 {
+                self.raw(",");
+            }
+            self.raw("{");
+            self.key("classIri");
+            self.str(&plain(self.dict, *class));
+            self.raw(",");
+            self.key("triples");
+            self.triples(source);
+            self.raw("}");
+        }
+        self.raw("]}");
     }
 }
 
@@ -405,7 +467,7 @@ impl Writer<'_> {
 /// `tbox` and the optional `abox` are parsed in `format` (`"turtle"` when empty; any format
 /// `sparq_core::Graph::parse_to_triples` accepts in this build: `"turtle"`, `"ntriples"`,
 /// `"nquads"`, `"trig"` — named graphs are folded into the default graph) and merged into
-/// one graph. `options` is `null`/absent or `{"budget":{"maxSteps":N,"maxNodes":N}}`.
+/// one graph. For the optional JSON object, see the crate README.
 ///
 /// # Errors
 /// A parse error in either document, or malformed options. An ontology the reverse mapping
@@ -416,8 +478,11 @@ pub fn check_owl_dl_json(
     format: &str,
     options: Option<&str>,
 ) -> Result<String, String> {
-    check_with(tbox, abox, format, options, false, |dict, onto, budget| {
-        (check(dict, onto, budget), None)
+    check_with(tbox, abox, format, options, false, |dict, onto, options| {
+        (
+            check_with_datatype_map(dict, onto, options.budget, options.datatype_map),
+            None,
+        )
     })
 }
 
@@ -429,9 +494,9 @@ fn check_with(
     format: &str,
     options: Option<&str>,
     session: bool,
-    run: impl FnOnce(&Dict, &Ontology, Budget) -> (DlReport, Option<Reuse>),
+    run: impl FnOnce(&Dict, &Ontology, &json::Options) -> (DlReport, Option<Reuse>),
 ) -> Result<String, String> {
-    let budget = json::budget_from_options(options)?;
+    let options = json::parse_options(options)?;
     let format = if format.is_empty() { "turtle" } else { format };
     let (dict, triples) = parse_input(tbox, abox, format)?;
     let mut w = Writer {
@@ -439,14 +504,14 @@ fn check_with(
         triples: &triples,
         out: String::new(),
     };
-    let reuse = match extract(&dict, &triples) {
+    let reuse = match extract_with_datatype_map(&dict, &triples, options.datatype_map) {
         Ok(onto) => {
-            let (report, reuse) = run(&dict, &onto, budget);
-            w.result(Ok(&report));
+            let (report, reuse) = run(&dict, &onto, &options);
+            w.result(Ok((&report, &onto)), &options);
             reuse
         }
         Err(e) => {
-            w.result(Err(&e));
+            w.result(Err(&e), &options);
             session.then_some(Reuse::None)
         }
     };
@@ -487,8 +552,9 @@ impl OwlDlSessionCore {
         options: Option<&str>,
     ) -> Result<String, String> {
         let checker = &mut self.checker;
-        check_with(tbox, abox, format, options, true, |dict, onto, budget| {
-            let (report, reuse) = checker.check(dict, onto, budget);
+        check_with(tbox, abox, format, options, true, |dict, onto, options| {
+            let (report, reuse) =
+                checker.check_with_datatype_map(dict, onto, options.budget, options.datatype_map);
             (report, Some(reuse))
         })
     }

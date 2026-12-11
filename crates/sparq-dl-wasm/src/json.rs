@@ -1,7 +1,7 @@
 //! Hand-written JSON, so the bundle carries no serde: a string escaper for the report and a
 //! small strict parser for the options object.
 
-use sparq_reason_dl::owl2dl::Budget;
+use sparq_reason_dl::owl2dl::{Budget, DatatypeMap};
 use std::fmt::Write as _;
 
 /// Appends `s` to `out` as a JSON string literal: `"` and `\` are escaped, and every
@@ -277,17 +277,34 @@ fn limit(name: &str, v: &Value) -> Result<Option<u64>, String> {
     }
 }
 
-/// The reasoner budget the options ask for. `options` is `null`/absent or an object whose
-/// only member is `budget`, itself an object with the optional members `maxSteps` and
-/// `maxNodes` (non-negative integers). Unknown members are an error, so a misspelt limit
-/// is never silently ignored.
-pub(crate) fn budget_from_options(options: Option<&str>) -> Result<Budget, String> {
-    let mut budget = Budget::default();
-    let Some(text) = options else {
-        return Ok(budget);
+pub(crate) struct Options {
+    pub budget: Budget,
+    pub direct: bool,
+    pub datatype_map: DatatypeMap,
+    pub justifications: bool,
+    pub max_justification_checks: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            budget: Budget::default(),
+            direct: false,
+            datatype_map: DatatypeMap::Owl2,
+            justifications: false,
+            max_justification_checks: 256,
+        }
+    }
+}
+
+/// Parses reasoning and presentation options, rejecting unknown keys and invalid values.
+pub(crate) fn parse_options(input: Option<&str>) -> Result<Options, String> {
+    let mut options = Options::default();
+    let Some(text) = input else {
+        return Ok(options);
     };
     let members = match parse(text)? {
-        Value::Null => return Ok(budget),
+        Value::Null => return Ok(options),
         Value::Object(m) => m,
         _ => return Err("options must be a JSON object".into()),
     };
@@ -299,28 +316,42 @@ pub(crate) fn budget_from_options(options: Option<&str>) -> Result<Budget, Strin
                     match name.as_str() {
                         "maxSteps" => {
                             if let Some(n) = limit(name, v)? {
-                                budget.max_steps = n;
+                                options.budget.max_steps = n;
                             }
                         }
                         "maxNodes" => {
                             if let Some(n) = limit(name, v)? {
-                                budget.max_nodes = usize::try_from(n)
+                                options.budget.max_nodes = usize::try_from(n)
                                     .map_err(|_| "options.budget.maxNodes is too large")?;
+                            }
+                        }
+                        "maxJustificationChecks" => {
+                            if let Some(n) = limit(name, v)? {
+                                options.max_justification_checks = u32::try_from(n)
+                                    .map_err(|_| "options.budget.maxJustificationChecks is too large")? as usize;
                             }
                         }
                         other => {
                             return Err(format!(
-                                "unknown option budget.{other} (expected maxSteps or maxNodes)"
+                                "unknown option budget.{other} (expected maxSteps, maxNodes or maxJustificationChecks)"
                             ))
                         }
                     }
                 }
             }
             ("budget", _) => return Err("options.budget must be an object".into()),
-            (other, _) => return Err(format!("unknown option {other:?} (expected budget)")),
+            ("inferred", Value::Str(mode)) if mode == "all" => options.direct = false,
+            ("inferred", Value::Str(mode)) if mode == "direct" => options.direct = true,
+            ("inferred", _) => return Err("options.inferred must be all or direct".into()),
+            ("datatypeMap", Value::Str(map)) if map == "owl2" => options.datatype_map = DatatypeMap::Owl2,
+            ("datatypeMap", Value::Str(map)) if map == "extended" => options.datatype_map = DatatypeMap::Extended,
+            ("datatypeMap", _) => return Err("options.datatypeMap must be owl2 or extended".into()),
+            ("justifications", Value::Bool(enabled)) => options.justifications = *enabled,
+            ("justifications", _) => return Err("options.justifications must be a boolean".into()),
+            (other, _) => return Err(format!("unknown option {other:?} (expected budget, inferred, datatypeMap or justifications)")),
         }
     }
-    Ok(budget)
+    Ok(options)
 }
 
 #[cfg(test)]
@@ -401,13 +432,17 @@ mod tests {
     #[test]
     fn budget_options() {
         let d = Budget::default();
-        assert_eq!(budget_from_options(None).unwrap(), d);
-        assert_eq!(budget_from_options(Some("null")).unwrap(), d);
-        assert_eq!(budget_from_options(Some("{}")).unwrap(), d);
-        assert_eq!(budget_from_options(Some(r#"{"budget":null}"#)).unwrap(), d);
-        let b = budget_from_options(Some(r#"{"budget":{"maxSteps":10,"maxNodes":7}}"#)).unwrap();
+        assert_eq!(parse_options(None).unwrap().budget, d);
+        assert_eq!(parse_options(Some("null")).unwrap().budget, d);
+        assert_eq!(parse_options(Some("{}")).unwrap().budget, d);
+        assert_eq!(parse_options(Some(r#"{"budget":null}"#)).unwrap().budget, d);
+        let b = parse_options(Some(r#"{"budget":{"maxSteps":10,"maxNodes":7}}"#))
+            .unwrap()
+            .budget;
         assert_eq!((b.max_steps, b.max_nodes), (10, 7));
-        let b = budget_from_options(Some(r#"{"budget":{"maxSteps":5,"maxNodes":null}}"#)).unwrap();
+        let b = parse_options(Some(r#"{"budget":{"maxSteps":5,"maxNodes":null}}"#))
+            .unwrap()
+            .budget;
         assert_eq!((b.max_steps, b.max_nodes), (5, d.max_nodes));
         for bad in [
             "[]",
@@ -421,7 +456,7 @@ mod tests {
             r#"{"budget":{"maxSteps":99999999999999999999999}}"#,
             r#"{"budget":3}"#,
         ] {
-            assert!(budget_from_options(Some(bad)).is_err(), "accepted {bad}");
+            assert!(parse_options(Some(bad)).is_err(), "accepted {bad}");
         }
     }
 }

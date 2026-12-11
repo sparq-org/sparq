@@ -89,7 +89,7 @@ validate(data: string, shapes: string, format?: RdfFormat): ValidationReport  //
 // (store-backed validation — the store's OWN triples — is on the raw wasm Store: validateStore(shapes, format))
 
 // OWL 2 DL check: the default graph is the TBox; lazily loads the separate DL bundle (references/owl-dl.md)
-checkOwlDl(abox?: string, opts?: { budget?: { maxSteps?, maxNodes? } }): Promise<OwlDlResult>
+checkOwlDl(abox?: string, opts?: Omit<OwlDlOptions, 'format'>): Promise<OwlDlResult>
 
 // RDF/JS quad lookup (null/undefined/Variable = wildcard; generated SELECT under the hood)
 match(s?, p?, o?, g?): Quad[]
@@ -110,7 +110,22 @@ free(): void                                         // also Symbol.dispose
 
 `SparqSource` (named export, also `store.asSource()` — the RDF/JS [Stream spec](https://rdf.js.org/stream-spec/)'s `Source`/`Sink`/`Store` over a `SparqStore`): `match(s?, p?, o?, g?)` returns an event-based quad `Stream` that PULLS from `matchStream` (never materialised whole); `import(stream, opts?)` / `remove(stream, opts?)` consume a quad `Stream` and apply it as O(batch) deltas of `opts.chunkSize` quads (default 1024, so the JS heap holds at most one chunk; `0` buffers the whole stream and applies ONE all-or-nothing delta on `end` — with chunking, quads applied before a later `error` stay applied, as in N3.js); `removeMatches(s?, p?, o?, g?)` and `deleteGraph(graph)` mutate by pattern. Every mutation returns a stream that emits `end` only once the delta is actually applied. `deleteGraph` takes a `NamedNode`/`BlankNode`/`DefaultGraph` term or a string — `''` is the default graph, any other string a named-graph IRI (N3.js's convention, except that sparq reads a leading `_:` as an IRI rather than a blank-node graph name). An argument that cannot NAME a graph (a `Variable`, a `Literal`, nothing at all) emits `error` and deletes nothing — in particular a `Variable` no longer falls through to `match`'s "every graph" wildcard and deletes the entire dataset. `new SparqSource(store, { chunkSize })` sets the default for that adapter.
 
-`checkOwlDl(tbox, abox?, { format?, budget? }) -> Promise<OwlDlResult>` (named export) — OWL 2 DL consistency, profile check, unsatisfiable classes and inferred subsumptions, three-valued (`"unknown"` + reason + offending triples); the reasoner is a separate wasm bundle loaded on the first call only. `openOwlDlSession() -> Promise<OwlDlSession>` (named export) rechecks successive versions of a draft: `session.check(tbox, abox?, options?)` is synchronous, answers as `checkOwlDl` plus `reuse` (`'none' | 'identical' | 'extension'`), reusing the last decided answer when the axioms are the same or a superset; `session.free()` releases it. Result shape, scope and loading: [`references/owl-dl.md`](references/owl-dl.md).
+`checkOwlDl(tbox, abox?, options?: OwlDlOptions)` returns a promise with the OWL 2 DL
+profile, consistency, unsatisfiable classes and inferred subsumptions. An undecided answer
+includes its reason and the triples involved when available. The reasoner loads a separate
+WASM bundle on first use.
+
+`openOwlDlSession()` returns a session for successive draft checks. Call
+`session.check(tbox, abox?, options?)` synchronously to get the same result plus `reuse`
+(`'none' | 'identical' | 'extension'`). Reuse applies when the datatype map matches and
+the next check has the same axioms or adds to them. Call `session.free()` to release
+the session. See the [OWL 2 DL reference](references/owl-dl.md).
+
+Use `{ inferred: 'direct' }` for inferred strict covers beyond the asserted named hierarchy.
+`{ datatypeMap: 'extended' }` enables five additional XSD temporal datatypes for
+reasoning. `{ justifications: true }` adds subset-minimal logical explanations when
+verified within budget. Profile violations expose `annotationOnly`. These options
+also apply to sessions and store checks.
 
 Other named exports from `@sparq-org/sparq`: `DataFactory` (RDF/JS factory: `namedNode`, `blankNode`, `literal`, `variable`, `quad`, ...) and term classes `NamedNode/BlankNode/Literal/Variable/DefaultGraph/Quad`; `init` (idempotent wasm bootstrap); compression helpers `decompress / decompressToString / sniffCodec`; SPARQL helpers `termFromSparqlJson / termToNT / quadsToNQuads / detectQueryForm / SparqlJsonRowsParser`; and the `SparqDictionaryClient` (server dictionary-fetch protocol). `termFromSparqlJson` accepts the SPARQL 1.2 JSON directional-literal shape — `{ type: 'literal', value: 'x', 'xml:lang': 'en', 'its:dir': 'ltr' }` yields a `Literal` with `.language === 'en'`, `.direction === 'ltr'`, and datatype `rdf:dirLangString` (round-tripped by `termToNT` as `"x"@en--ltr`); without `its:dir` the literal stays plain `rdf:langString`. `termToNT` (and so `quadsToNQuads`, `fromQuads`, `addQuads`, `applyDelta`, `match`, `countQuads`) throws on a blank-node label that is not an N-Triples `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than `ltr`/`rtl`, or a lone UTF-16 surrogate; IRIs are percent-encoded and literal values escaped.
 

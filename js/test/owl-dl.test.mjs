@@ -280,3 +280,134 @@ test('a session reuses identical and extended versions and answers as checkOwlDl
   session.free();
   assert.throws(() => session.check(TBOX), /after free/);
 });
+
+test('direct inference uses strict covers and subtracts the asserted named closure', async () => {
+  const ttl = `${PRE}
+    :Volunteer rdfs:subClassOf :Person . :Person rdfs:subClassOf :Agent .
+    :Agent rdfs:subClassOf :Living .
+    :Intern rdfs:subClassOf :Worker . :Worker owl:equivalentClass :Employee .
+    :Staff owl:equivalentClass [ owl:intersectionOf ( :Worker owl:Thing ) ] .
+    :worksFor a owl:ObjectProperty ; rdfs:domain :Person .
+    :Worker rdfs:subClassOf :Agent, [
+      a owl:Restriction ; owl:onProperty :worksFor ; owl:someValuesFrom :Organisation
+    ] .`;
+  const options = { inferred: 'direct' };
+  const direct = [
+    ['http://ex/Employee', 'http://ex/Person'],
+    ['http://ex/Intern', 'http://ex/Staff'],
+    ['http://ex/Staff', 'http://ex/Person'],
+    ['http://ex/Worker', 'http://ex/Person'],
+  ];
+  const session = await openOwlDlSession();
+  const store = await SparqStore.fromString(ttl);
+  try {
+    const all = session.check(ttl);
+    assert.equal(all.classification, 'complete');
+    assert.ok(all.inferredSubClassOf.some(([a, b]) => a === 'http://ex/Volunteer' && b === 'http://ex/Agent'));
+    const reused = session.check(ttl, undefined, options);
+    assert.equal(reused.reuse, 'identical');
+    assert.deepEqual(reused.inferredSubClassOf, direct);
+    assert.deepEqual(session.check(ttl).inferredSubClassOf, all.inferredSubClassOf);
+    assert.deepEqual((await checkOwlDl(ttl, undefined, options)).inferredSubClassOf, direct);
+    assert.deepEqual((await store.checkOwlDl(undefined, options)).inferredSubClassOf, direct);
+    const edited = session.check(`${ttl} :Worker rdfs:subClassOf :Person .`, undefined, options);
+    assert.equal(edited.reuse, 'extension');
+    assert.deepEqual(edited.inferredSubClassOf, [
+      ['http://ex/Intern', 'http://ex/Staff'],
+      ['http://ex/Staff', 'http://ex/Person'],
+    ]);
+  } finally {
+    session.free();
+    store.free();
+  }
+});
+
+test('the extended datatype map checks dates and is scoped to each session check', async () => {
+  const tbox = `${PRE} :born a owl:DatatypeProperty ; rdfs:range xsd:date .`;
+  const abox = `${PRE} :alice :born "2000-02-29"^^xsd:date .`;
+  const extended = { datatypeMap: 'extended' };
+  const session = await openOwlDlSession();
+  try {
+    assert.equal(session.check(tbox, abox).reason.kind, 'OutOfFragment');
+    const enabled = session.check(tbox, abox, extended);
+    assert.equal(enabled.consistent, true);
+    assert.equal(enabled.profile.dl, false);
+    assert.equal(enabled.reuse, 'none');
+    assert.equal(session.check(tbox, abox, extended).reuse, 'identical');
+    assert.equal(session.check(tbox, abox).reason.kind, 'OutOfFragment');
+    const bad = await checkOwlDl(tbox, `${PRE} :bob :born "yesterday"^^xsd:date .`, {
+      ...extended, justifications: true,
+    });
+    assert.equal(bad.consistent, false);
+    assert.deepEqual(bad.justifications.inconsistency, [
+      '<http://ex/bob> <http://ex/born> "yesterday"^^<http://www.w3.org/2001/XMLSchema#date> .',
+    ]);
+  } finally {
+    session.free();
+  }
+});
+
+test('profile violations distinguish annotation values from logical uses', async () => {
+  const annotation = `${PRE} :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
+    :Person rdfs:label "nonsense"^^xsd:integer .
+    :age a owl:DatatypeProperty .`;
+  const metadata = await checkOwlDl(annotation);
+  assert.equal(metadata.consistent, true);
+  assert.equal(metadata.profile.dl, false);
+  assert.ok(metadata.profile.violations.some((v) => v.kind === 'ExtractionNote'));
+  assert.ok(metadata.profile.violations.some((v) => v.kind === 'IllTypedLiteral'));
+  assert.ok(metadata.profile.violations.some((v) => v.kind === 'UnknownDatatype'));
+  assert.ok(metadata.profile.violations.every((v) => v.annotationOnly));
+  const mixed = await checkOwlDl(annotation, `${PRE} :alice :age "2026-10-14"^^xsd:date .`);
+  assert.equal(mixed.reason.kind, 'OutOfFragment');
+  const datatype = mixed.profile.violations.filter((v) => v.kind === 'UnknownDatatype');
+  assert.deepEqual(datatype.map((v) => v.annotationOnly), [true, false]);
+});
+
+test('justifications explain each verdict with only the necessary logical axioms', async () => {
+  const ttl = `${PRE} :A rdfs:subClassOf :B, :C . :B owl:disjointWith :C .
+    :D rdfs:subClassOf :A . :Other rdfs:subClassOf :B .`;
+  const without = await checkOwlDl(ttl);
+  assert.equal(without.justifications, undefined);
+  const options = { justifications: true };
+  const session = await openOwlDlSession();
+  try {
+    session.check(ttl);
+    const explained = session.check(ttl, undefined, options);
+    assert.equal(explained.reuse, 'identical');
+    assert.equal(explained.justifications.inconsistency, null);
+    assert.deepEqual(explained.justifications.unsatisfiable.map((p) => p.classIri), ['http://ex/A', 'http://ex/D']);
+    const proofs = explained.justifications.unsatisfiable;
+    assert.deepEqual(proofs.map((p) => p.triples.length), [3, 4]);
+    const abox = `${PRE} :x a :A .`;
+    const bad = session.check(ttl, abox, options);
+    assert.equal(bad.consistent, false);
+    assert.deepEqual(bad.justifications.unsatisfiable, []);
+    assert.equal(bad.justifications.inconsistency.length, 4);
+    const ntriples = { format: 'ntriples' };
+    for (const { classIri, triples } of [...proofs, { triples: bad.justifications.inconsistency }]) {
+      const proves = async (lines) => {
+        const checked = await checkOwlDl(lines.join('\n'), undefined, ntriples);
+        return classIri ? checked.unsatisfiable.includes(classIri) : checked.consistent === false;
+      };
+      assert.equal(await proves(triples), true);
+      for (const line of triples) {
+        assert.equal(await proves(triples.filter((t) => t !== line)), false, line);
+      }
+    }
+    const limited = session.check(ttl, abox, { ...options, budget: { maxJustificationChecks: 0 } });
+    assert.equal(limited.consistent, false);
+    assert.deepEqual(limited.justifications, { inconsistency: null, unsatisfiable: [] });
+  } finally {
+    session.free();
+  }
+});
+
+test('new OWL DL options reject invalid values', async () => {
+  for (const options of [
+    { inferred: 'immediate' }, { datatypeMap: true }, { justifications: 'yes' },
+    { budget: { maxJustificationChecks: -1 } },
+  ]) {
+    await assert.rejects(checkOwlDl(TBOX, undefined, options), TypeError);
+  }
+});

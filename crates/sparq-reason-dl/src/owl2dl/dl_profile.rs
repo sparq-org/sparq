@@ -64,6 +64,8 @@ pub struct Violation {
     pub message: String,
     /// The input triples the violation is about.
     pub source: Vec<usize>,
+    /// The violation concerns only annotation axioms, annotation properties or annotation values.
+    pub annotation_only: bool,
 }
 
 impl Violation {
@@ -140,6 +142,7 @@ pub fn check_dl(dict: &Dict, onto: &Ontology) -> DlProfileReport {
             kind: ViolationKind::ExtractionNote,
             message: note.message.clone(),
             source: note.source.clone(),
+            annotation_only: true,
         });
     }
     for note in &onto.unrepresented {
@@ -231,12 +234,14 @@ impl<'a> Checker<'a> {
         });
     }
 
-    fn report(&mut self, kind: ViolationKind, message: String, source: &[usize]) {
+    fn report(&mut self, kind: ViolationKind, message: String, source: &[usize]) -> &mut Violation {
         self.out.push(Violation {
             kind,
             message,
             source: source.to_vec(),
+            annotation_only: false,
         });
+        self.out.last_mut().expect("violation just appended")
     }
 
     // ---------------------------------------------------------------------------------
@@ -279,7 +284,8 @@ impl<'a> Checker<'a> {
                         kind_name(kind)
                     ),
                     &src,
-                );
+                )
+                .annotation_only = kind == EntityKind::AnnotationProperty;
                 // Not declared either (a declaration of it is a violation of its own).
             }
             let has_decl = declared
@@ -295,7 +301,8 @@ impl<'a> Checker<'a> {
                         kind_name(kind)
                     ),
                     &src,
-                );
+                )
+                .annotation_only = kind == EntityKind::AnnotationProperty;
             }
         }
         let mut decl_ids: Vec<Id> = declared.keys().copied().collect();
@@ -315,7 +322,8 @@ impl<'a> Checker<'a> {
                             kind_name(k)
                         ),
                         &src,
-                    );
+                    )
+                    .annotation_only = k == EntityKind::AnnotationProperty;
                 }
             }
         }
@@ -329,6 +337,7 @@ impl<'a> Checker<'a> {
                         self.name(id)
                     ),
                     source: self.onto.header_source.clone(),
+                    annotation_only: false,
                 });
             }
         }
@@ -350,6 +359,7 @@ impl<'a> Checker<'a> {
                         self.name(id)
                     ),
                     source: ann.source.clone(),
+                    annotation_only: true,
                 });
             }
             if !has_decl {
@@ -360,6 +370,7 @@ impl<'a> Checker<'a> {
                         self.name(id)
                     ),
                     source: ann.source.clone(),
+                    annotation_only: true,
                 });
             }
         }
@@ -418,6 +429,7 @@ impl<'a> Checker<'a> {
                     kind: ViolationKind::TopDataPropertyMisuse,
                     message: "owl:topDataProperty may only appear as the super-property of SubDataPropertyOf".into(),
                     source: rec.source.clone(),
+                    annotation_only: false,
                 });
             }
         }
@@ -471,6 +483,7 @@ impl<'a> Checker<'a> {
                     kind: ViolationKind::InsufficientOperands,
                     message: "the axiom needs at least two distinct operands".into(),
                     source: rec.source.clone(),
+                    annotation_only: false,
                 });
             }
         }
@@ -884,53 +897,15 @@ impl<'a> Checker<'a> {
         }
         // The flag marks a violation an unloaded import could repair.
         let mut found: Vec<(ViolationKind, String, Vec<usize>, bool)> = Vec::new();
-        let xml_literal = format!("{RDF}XMLLiteral");
-        // Every literal of the ontology, with the triples it came from.
-        let mut literals: Vec<(Literal, &[usize])> = Vec::new();
-        for rec in &self.onto.axioms {
-            for_each_literal_in_axiom(&rec.axiom, &mut |l| literals.push((l.clone(), &rec.source)));
+        let onto = self.onto;
+        for rec in &onto.axioms {
+            for_each_literal_in_axiom(&rec.axiom, &mut |l| {
+                self.check_literal(l, &rec.source, !rec.axiom.is_logical());
+            });
         }
-        for ann in &self.onto.annotations {
+        for ann in &onto.annotations {
             if let AnnotationValue::Literal(l) = &ann.value {
-                literals.push((l.clone(), &ann.source));
-            }
-        }
-        for (l, source) in &literals {
-            if l.datatype == xml_literal {
-                not_checked.push(("rdf:XMLLiteral content", source.to_vec()));
-                continue;
-            }
-            match datatypes::parse_value(&l.lexical, &l.datatype, l.lang.as_deref()) {
-                Ok(_) => {}
-                // The lexical form may be valid, but its value is beyond what is represented,
-                // so its validity is not established.
-                Err(datatypes::ValueError::Unsupported) => {
-                    not_checked.push((
-                        "literal values beyond the represented range",
-                        source.to_vec(),
-                    ));
-                }
-                Err(datatypes::ValueError::IllTyped) => found.push((
-                    ViolationKind::IllTypedLiteral,
-                    format!(
-                        "{} is not a valid {} literal",
-                        super::vocab::render_literal(l),
-                        l.datatype
-                    ),
-                    source.to_vec(),
-                    false,
-                )),
-                // §5.7 / §9.4: only datatype-map datatypes have lexical forms; a declared or
-                // defined datatype has an empty lexical space.
-                Err(datatypes::ValueError::UnknownDatatype) => found.push((
-                    ViolationKind::UnknownDatatype,
-                    format!(
-                        "{} is not in the OWL 2 datatype map, so no literal can use it",
-                        l.datatype
-                    ),
-                    source.to_vec(),
-                    false,
-                )),
+                self.check_literal(l, &ann.source, true);
             }
         }
         for rec in &self.onto.axioms {
@@ -1083,6 +1058,38 @@ impl<'a> Checker<'a> {
         for (rule, s) in not_checked {
             self.unchecked(rule, &s);
         }
+    }
+
+    fn check_literal(&mut self, l: &Literal, source: &[usize], annotation_only: bool) {
+        if l.datatype.strip_prefix(RDF) == Some("XMLLiteral") {
+            self.unchecked("rdf:XMLLiteral content", source);
+            return;
+        }
+        let (kind, message) =
+            match datatypes::parse_value(&l.lexical, &l.datatype, l.lang.as_deref()) {
+                Ok(_) => return,
+                Err(datatypes::ValueError::Unsupported) => {
+                    self.unchecked("literal values beyond the represented range", source);
+                    return;
+                }
+                Err(datatypes::ValueError::IllTyped) => (
+                    ViolationKind::IllTypedLiteral,
+                    format!(
+                        "{} is not a valid {} literal",
+                        super::vocab::render_literal(l),
+                        l.datatype
+                    ),
+                ),
+                // §5.7 / §9.4: only datatype-map datatypes have lexical forms.
+                Err(datatypes::ValueError::UnknownDatatype) => (
+                    ViolationKind::UnknownDatatype,
+                    format!(
+                        "{} is not in the OWL 2 datatype map, so no literal can use it",
+                        l.datatype
+                    ),
+                ),
+            };
+        self.report(kind, message, source).annotation_only = annotation_only;
     }
 }
 

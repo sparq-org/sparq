@@ -38,6 +38,8 @@ export interface OwlDlViolation {
   /** A human-readable explanation naming the entities involved. */
   detail: string;
   triples: OwlDlTriple[];
+  /** The violation concerns only annotations or their properties. */
+  annotationOnly: boolean;
 }
 
 /** A global restriction the profile check did not verify (so `profile.dl` is not `true`). */
@@ -95,10 +97,18 @@ export interface OwlDlResult {
   profile: OwlDlProfile;
   /** The unsatisfiable named classes (IRIs), sorted. Empty unless `classification` is `"complete"`. */
   unsatisfiable: string[];
-  /** Entailed `[sub, super]` named-class subsumptions that are not asserted, sorted. Empty unless `classification` is `"complete"`. */
+  /** Sorted inferred named-class pairs, filtered by `options.inferred`. Empty unless classification is complete. */
   inferredSubClassOf: [string, string][];
   /** `"complete"` when classified; `{ unknown }` when consistent but not classified; `null` when not consistent. */
   classification: 'complete' | { unknown: OwlDlUnknownKind } | null;
+  /** Present when requested. Results are omitted where minimality could not be proved. */
+  justifications?: OwlDlJustifications;
+}
+
+/** One subset-minimal logical axiom set per explained verdict, rendered as input triples. */
+export interface OwlDlJustifications {
+  inconsistency: OwlDlTriple[] | null;
+  unsatisfiable: { classIri: string; triples: OwlDlTriple[] }[];
 }
 
 /** Deterministic work bounds of the reasoner (non-negative integers; omitted = default). */
@@ -107,16 +117,24 @@ export interface OwlDlBudget {
   maxSteps?: number;
   /** Nodes of the completion graph (at most 2^32 - 1). */
   maxNodes?: number;
+  /** Additional reasoning checks shared by all requested justifications (default 256). */
+  maxJustificationChecks?: number;
 }
 
-/** Options for {@link checkOwlDl}. */
 /** The RDF syntaxes {@link checkOwlDl} reads. */
 export type OwlDlFormat = 'turtle' | 'ntriples' | 'nquads' | 'trig';
 
+/** Options for {@link checkOwlDl}. */
 export interface OwlDlOptions {
   /** The syntax of both documents (default `'turtle'`). Named graphs are folded into the default graph. */
   format?: OwlDlFormat;
   budget?: OwlDlBudget;
+  /** `direct` returns strict covers after removing pairs reachable through the asserted named hierarchy. Default `all`. */
+  inferred?: 'all' | 'direct';
+  /** Enable five additional temporal XSD datatypes for reasoning. Default `owl2`. */
+  datatypeMap?: 'owl2' | 'extended';
+  /** Compute subset-minimal explanations for an inconsistency or unsatisfiable classes. Default false. */
+  justifications?: boolean;
 }
 
 type DlModule = typeof import('../wasm-dl/sparq_dl_wasm.js');
@@ -192,24 +210,40 @@ function plainObject(value: unknown, allowed: readonly string[], what: string): 
  */
 export function normaliseOwlDlOptions(
   options: unknown,
-  allowed: readonly string[] = ['format', 'budget'],
-): { format: OwlDlFormat; budget: OwlDlBudget | undefined; optionsJson: string | undefined } {
-  if (options === undefined) return { format: 'turtle', budget: undefined, optionsJson: undefined };
+  withFormat = true,
+): { options: OwlDlOptions & { format: OwlDlFormat }; optionsJson: string | undefined } {
+  if (options === undefined) return { options: { format: 'turtle' }, optionsJson: undefined };
+  const allowed = ['budget', 'inferred', 'datatypeMap', 'justifications'];
+  if (withFormat) allowed.unshift('format');
   const opts = plainObject(options, allowed, 'options');
-  const rawFormat = opts.format;
-  const format = rawFormat === undefined ? 'turtle' : rawFormat;
+  const format = opts.format === undefined ? 'turtle' : opts.format;
   if (typeof format !== 'string' || !FORMATS.includes(format)) {
     throw new TypeError(`checkOwlDl: options.format must be one of ${FORMATS.join(', ')}`);
   }
-  const rawBudget = opts.budget;
-  if (rawBudget === undefined) return { format: format as OwlDlFormat, budget: undefined, optionsJson: undefined };
-  const b = plainObject(rawBudget, ['maxSteps', 'maxNodes'], 'options.budget');
-  const budget: OwlDlBudget = {};
-  const maxSteps = budgetLimit('maxSteps', b.maxSteps);
-  const maxNodes = budgetLimit('maxNodes', b.maxNodes, MAX_NODES);
-  if (maxSteps !== undefined) budget.maxSteps = maxSteps;
-  if (maxNodes !== undefined) budget.maxNodes = maxNodes;
-  return { format: format as OwlDlFormat, budget, optionsJson: JSON.stringify({ budget }) };
+  const { inferred, datatypeMap, justifications } = opts;
+  if (inferred !== undefined && inferred !== 'all' && inferred !== 'direct') {
+    throw new TypeError('checkOwlDl: options.inferred must be all or direct');
+  }
+  if (datatypeMap !== undefined && datatypeMap !== 'owl2' && datatypeMap !== 'extended') {
+    throw new TypeError('checkOwlDl: options.datatypeMap must be owl2 or extended');
+  }
+  if (justifications !== undefined && typeof justifications !== 'boolean') {
+    throw new TypeError('checkOwlDl: options.justifications must be a boolean');
+  }
+  let budget: OwlDlBudget | undefined;
+  if (opts.budget !== undefined) {
+    const b = plainObject(opts.budget, ['maxSteps', 'maxNodes', 'maxJustificationChecks'], 'options.budget');
+    budget = {
+      maxSteps: budgetLimit('maxSteps', b.maxSteps),
+      maxNodes: budgetLimit('maxNodes', b.maxNodes, MAX_NODES),
+      maxJustificationChecks: budgetLimit('maxJustificationChecks', b.maxJustificationChecks, MAX_NODES),
+    };
+  }
+  const bundleOptions: Omit<OwlDlOptions, 'format'> = { budget, inferred, datatypeMap, justifications };
+  return {
+    options: { format: format as OwlDlFormat, ...bundleOptions },
+    optionsJson: JSON.stringify(bundleOptions),
+  };
 }
 
 /**
@@ -226,6 +260,8 @@ export function normaliseOwlDlOptions(
  * properties, datatypes outside the map and object/data property punning answer
  * `consistent: "unknown"` with reason `OutOfFragment` and the triples; an undecided datatype
  * question answers `DatatypeUnknown`, and an unconfirmed model with nominals `Unconfirmed`.
+ * The extended datatype map enables additional temporal ranges and literals for reasoning.
+ * Profile validation always uses the standard OWL 2 datatype map.
  * Options must be plain objects of this realm.
  *
  * Rejects on a parse error, on malformed options, or if the DL bundle cannot be loaded. A graph
@@ -236,7 +272,7 @@ export async function checkOwlDl(tbox: string, abox?: string, options?: OwlDlOpt
   if (abox !== undefined && abox !== null && typeof abox !== 'string') {
     throw new TypeError('checkOwlDl: abox must be a string when given');
   }
-  const { format, optionsJson } = normaliseOwlDlOptions(options);
+  const { options: { format }, optionsJson } = normaliseOwlDlOptions(options);
   const mod = await loadDl();
   return JSON.parse(mod.checkOwlDl(tbox, abox ?? undefined, format, optionsJson)) as OwlDlResult;
 }
@@ -250,7 +286,7 @@ export interface OwlDlSessionResult extends OwlDlResult {
    * `"identical"`: the same axioms as the last decided check, answered from it without
    * reasoning. `"extension"`: those axioms and more, so the last inconsistency, unsatisfiable
    * classes and subsumptions carry over (OWL 2 is monotone) and only the rest is tested.
-   * `"none"`: a full check (the first, an axiom removed or changed, or nothing decided kept).
+   * `"none"`: a full check (the first, an axiom removed or changed, a different datatype map, or nothing decided kept).
    */
   reuse: OwlDlReuse;
 }
@@ -284,7 +320,7 @@ export async function openOwlDlSession(): Promise<OwlDlSession> {
       if (abox !== undefined && abox !== null && typeof abox !== 'string') {
         throw new TypeError('OwlDlSession.check: abox must be a string when given');
       }
-      const { format, optionsJson } = normaliseOwlDlOptions(options);
+      const { options: { format }, optionsJson } = normaliseOwlDlOptions(options);
       return JSON.parse(inner.check(tbox, abox ?? undefined, format, optionsJson)) as OwlDlSessionResult;
     },
     free(): void {

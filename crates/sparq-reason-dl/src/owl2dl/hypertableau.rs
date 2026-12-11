@@ -2860,7 +2860,7 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         let index = ClauseIndex::new(&c);
         let id = |frag: &str| {
             d.lookup(&Term::NamedNode(NamedNode::new_unchecked(format!(
@@ -2914,7 +2914,7 @@ mod tests {
         "#;
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         let index = ClauseIndex::new(&c);
         let mut t = Tableau::new(&c, &index, Budget::default());
         let s = Role { idx: 0, inv: false };
@@ -2934,7 +2934,7 @@ mod tests {
     fn setup(body: &str) -> (sparq_core::dict::Dict, Clauses) {
         let (d, triples) = Graph::parse_to_triples(body, "turtle").unwrap();
         let onto = extract(&d, &triples).unwrap();
-        let c = clausify(&d, &onto, Budget::default().max_steps).unwrap();
+        let c = clausify(&d, &onto, Budget::default().max_steps, Default::default()).unwrap();
         (d, c)
     }
 

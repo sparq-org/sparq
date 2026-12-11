@@ -967,6 +967,28 @@ values (their XML content is not checked), a facet outside the datatype's facet 
 (including an order bound outside its value space), a value no literal has, data ranges nested more than 64 deep, an XSD pattern this implementation does
 not support (block escapes such as `\p{IsBasicLatin}`, or groups nested more than 64 deep),
 and string searches over a fixed automaton budget (states, edges and automaton bytes).
+Use `classification.direct_inferred(&dict, &onto)` for strict covers of the
+classified hierarchy after grouping equivalent classes and excluding pairs reachable
+through asserted named subclass and equivalence axioms. A profile violation with
+`annotation_only` concerns annotations or their properties. It still counts toward the
+standard profile verdict.
+
+To add `xsd:date`, `xsd:time`, `xsd:gYear`, `xsd:gYearMonth` and `xsd:duration` for
+reasoning, use `extract_with_datatype_map(&dict, &triples, DatatypeMap::Extended)` and
+`check_with_datatype_map(&dict, &onto, budget, DatatypeMap::Extended)`. The single-query
+reasoner and incremental checker expose `new_with_datatype_map` and
+`check_with_datatype_map` respectively. Changing the map requires a fresh incremental
+check. The extension handles named ranges and literal values. A facet on an added
+datatype gives `DatatypeUnknown`. `check_dl` and the profile in each report always check
+the standard OWL 2 map. For standalone datatype queries, `DatatypeMap::builtin` and
+`DatatypeMap::parse_value` also accept the extension.
+
+`justify(&dict, &onto, &report, budget, datatype_map, max_checks)` returns one
+subset-minimal logical axiom set per explained verdict as input triple indices.
+It proves minimality by rechecking axiom deletions. A missing explanation means a proof
+of minimality was unavailable within the limits. The ontology's declarations provide
+typing context when interpreting the RDF encoding of the selected axioms.
+
 From JavaScript the same pipeline (parse, `extract`, `check`) is `checkOwlDl(tbox, abox?,
 options?)` in `@sparq-org/sparq`, backed by the separate, lazily-loaded `crates/sparq-dl-wasm`
 bundle; it returns the report as JSON with the offending triples as N-Triples lines — see

@@ -428,3 +428,49 @@ fn a_session_reuses_identical_and_extended_versions() {
     assert_eq!(s(get(&r, "reuse")), "none");
     assert_eq!(s(get(&next(&base), "reuse")), "identical");
 }
+
+#[test]
+fn direct_inference_filters_told_and_indirect_pairs() {
+    let ontology = r#"
+        :B rdfs:subClassOf :C . :C rdfs:subClassOf :D .
+        :p a owl:ObjectProperty ; rdfs:domain :B .
+        :A rdfs:subClassOf :C, [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :E ] .
+    "#;
+    let all = run(ontology);
+    assert!(pairs(get(&all, "inferredSubClassOf")).contains(&("http://ex/B", "http://ex/D")));
+    let direct = run_with(ontology, None, Some(r#"{"inferred":"direct"}"#));
+    assert_eq!(
+        pairs(get(&direct, "inferredSubClassOf")),
+        [("http://ex/A", "http://ex/B")]
+    );
+}
+
+#[test]
+fn reports_annotation_scope_and_explains_extended_literal_clashes() {
+    let tbox = r#"
+        :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
+        :p a owl:DatatypeProperty ; rdfs:range xsd:date .
+    "#;
+    let abox = r#":x :p "yesterday"^^xsd:date ."#;
+    let r = run_with(
+        tbox,
+        Some(abox),
+        Some(r#"{"datatypeMap":"extended","justifications":true}"#),
+    );
+    assert_eq!(*get(&r, "consistent"), Value::Bool(false));
+    let p = get(&r, "profile");
+    assert_eq!(*get(p, "dl"), Value::Bool(false));
+    let unknowns: Vec<_> = arr(get(p, "violations"))
+        .iter()
+        .filter(|v| s(get(v, "kind")) == "UnknownDatatype")
+        .map(|v| get(v, "annotationOnly"))
+        .collect();
+    assert_eq!(
+        unknowns,
+        [&Value::Bool(true), &Value::Bool(false), &Value::Bool(false)]
+    );
+    assert_eq!(
+        strs(get(get(&r, "justifications"), "inconsistency")),
+        [r#"<http://ex/x> <http://ex/p> "yesterday"^^<http://www.w3.org/2001/XMLSchema#date> ."#],
+    );
+}
