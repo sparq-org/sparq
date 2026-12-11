@@ -392,7 +392,7 @@ fn default_geometry_fixture() -> Graph {
         r#"
         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
         @prefix ex: <http://example.org/> .
-        ex:a geo:hasDefaultGeometry ex:far ; geo:hasGeometry ex:near .
+        ex:a geo:hasDefaultGeometry ex:far ; geo:hasGeometry ex:near ; ex:tag ex:tagged .
         ex:near geo:asWKT "POINT(1 2)"^^geo:wktLiteral .
         ex:far geo:asWKT "POINT(3 4)"^^geo:wktLiteral .
         "#,
@@ -423,6 +423,26 @@ fn exists_does_not_capture_an_outer_value_in_the_default_link_check() {
         }}"
     );
     assert_eq!(run(&graph, &sparql), ["<http://example.org/far>"]);
+}
+
+#[test]
+fn exists_subquery_resolves_default_geometry_in_its_own_scope() {
+    let graph = default_geometry_fixture();
+    for (outer, target, expected) in [
+        ("local", "near", &[][..]),
+        ("renamed", "near", &[][..]),
+        ("local", "far", &["<http://example.org/unrelated>"][..]),
+    ] {
+        let sparql = format!(
+            "{PREFIXES} SELECT ?{outer} WHERE {{
+              VALUES ?{outer} {{ ex:unrelated }}
+              FILTER EXISTS {{
+                SELECT ?tag WHERE {{ ?local geo:sfEquals ex:{target} ; ex:tag ?tag }}
+              }}
+            }}"
+        );
+        assert_eq!(run(&graph, &sparql), expected, "{sparql}");
+    }
 }
 
 #[test]
@@ -586,6 +606,7 @@ fn service_request_round_trips_blank_node_witnesses() {
         @prefix geo: <http://www.opengis.net/ont/geosparql#> .
         ex:keep geo:sfEquals ex:tagged .
         ex:discard geo:sfEquals ex:untagged .
+        ex:a geo:sfEquals ex:a, ex:b .
         ex:tagged ex:tag ex:yes ; ex:kind ex:valid .
         ex:untagged ex:kind ex:valid .
         "#,
@@ -597,6 +618,14 @@ fn service_request_round_trips_blank_node_witnesses() {
         let result = sparq_engine::query(&remote, request.query())?;
         Ok(LocalServiceRows::new(result.vars, result.rows))
     });
+    let reg = geof_registry();
+    let run_service = |sparql: &str| {
+        let prepared = geosparql_rewrite(sparql).unwrap();
+        with_local_services(&services, || {
+            with_functions(&reg, || query_prepared(&Graph::new(), &prepared))
+        })
+        .unwrap_or_else(|error| panic!("{sparql}: {error}"))
+    };
     let sparql = format!(
         "{PREFIXES} SELECT * WHERE {{
           SERVICE <http://example.org/sparql> {{
@@ -606,14 +635,40 @@ fn service_request_round_trips_blank_node_witnesses() {
           }}
         }}"
     );
-    let prepared = geosparql_rewrite(&sparql).unwrap();
-    let reg = geof_registry();
-    let result = with_local_services(&services, || {
-        with_functions(&reg, || query_prepared(&Graph::new(), &prepared))
-    })
-    .expect("reparse and execute the SERVICE request");
+    let result = run_service(&sparql);
     assert_eq!(result.vars, [oxrdf::Variable::new("s").unwrap()]);
     assert_eq!(first_column(&result), ["<http://example.org/keep>"]);
+
+    for (subquery, count) in [
+        ("SELECT DISTINCT * WHERE { ex:a geo:sfEquals _:target }", 1),
+        ("SELECT * WHERE { ex:a geo:sfEquals _:target }", 2),
+        (
+            "SELECT DISTINCT * WHERE { ex:missing geo:sfEquals _:target }",
+            0,
+        ),
+        ("SELECT ?s WHERE { ?s geo:sfEquals _:target }", 4),
+    ] {
+        let sparql = format!(
+            "{PREFIXES} SELECT (COUNT(*) AS ?n) WHERE {{
+              SERVICE ex:sparql {{ {{ {subquery} }} }}
+            }}"
+        );
+        let result = run_service(&sparql);
+        assert_eq!(result.vars, [oxrdf::Variable::new("n").unwrap()]);
+        assert_eq!(
+            result.rows,
+            [vec![Some(oxrdf::Literal::from(count).into())]],
+            "{subquery}"
+        );
+    }
+
+    let result = run_service(&format!(
+        "{PREFIXES} SELECT * WHERE {{
+          SERVICE ex:sparql {{ {{ SELECT DISTINCT * WHERE {{ ex:a geo:sfEquals _:target }} }} }}
+        }}"
+    ));
+    assert!(result.vars.is_empty());
+    assert_eq!(result.rows, [Vec::new()]);
 }
 
 #[test]

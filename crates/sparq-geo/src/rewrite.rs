@@ -135,6 +135,7 @@ struct Symbols {
     used: FxHashSet<Variable>,
     next: usize,
     witnesses: FxHashMap<BlankNode, Variable>,
+    in_service: bool,
 }
 
 impl Symbols {
@@ -168,15 +169,18 @@ impl Symbols {
                 variables.push(self.fresh());
             }
             **inner = GraphPattern::Project {
-                // Keep the inner DISTINCT in its own SELECT when serialized.
-                // Lifting it over this projection would collapse witness rows.
-                inner: Box::new(GraphPattern::Join {
-                    left: std::mem::take(inner),
-                    right: Box::default(),
-                }),
+                inner: Box::new(keep_subquery_scope(std::mem::take(inner))),
                 variables,
             };
         }
+    }
+}
+
+// The unit join keeps the input's SELECT modifiers in their own scope when rendered.
+fn keep_subquery_scope(inner: Box<GraphPattern>) -> GraphPattern {
+    GraphPattern::Join {
+        left: inner,
+        right: Box::default(),
     }
 }
 
@@ -208,10 +212,18 @@ fn resolve_geometry(endpoint: &TermPattern, literal: Variable, other: Variable) 
         path: default_geometry,
         object: TermPattern::Variable(other),
     };
-    // The check must also work when prepared binding replaces an endpoint with an IRI.
-    let fallback = GraphPattern::Filter {
-        expr: Expression::Not(Box::new(Expression::Exists(Box::new(default_link)))),
-        inner: Box::new(fallback),
+    let fallback = match endpoint {
+        // The two paths share only the endpoint. MINUS uses the path's binding
+        // even when an enclosing EXISTS has a same-named variable.
+        TermPattern::Variable(_) => GraphPattern::Minus {
+            left: Box::new(fallback),
+            right: Box::new(default_link),
+        },
+        // A constant endpoint has no shared binding for MINUS.
+        _ => GraphPattern::Filter {
+            expr: Expression::Not(Box::new(Expression::Exists(Box::new(default_link)))),
+            inner: Box::new(fallback),
+        },
     };
     GraphPattern::Union {
         left: Box::new(primary),
@@ -286,11 +298,16 @@ fn expand_topology_triple(
     }
     // Remove geometry witnesses before deduplicating. The outer query can still
     // project different matched triples to the same row or introduce its own duplicates.
-    GraphPattern::Distinct {
+    let relation = GraphPattern::Distinct {
         inner: Box::new(GraphPattern::Project {
             variables,
             inner: matches,
         }),
+    };
+    if symbols.in_service {
+        keep_subquery_scope(Box::new(relation))
+    } else {
+        relation
     }
 }
 
@@ -458,9 +475,20 @@ impl Rewrite<'_> {
                 self.pattern(inner);
                 self.expression(expr);
             }
-            G::Graph { name, inner } | G::Service { name, inner, .. } => {
+            G::Graph { name, inner } => {
                 self.name(name);
                 self.pattern(inner);
+            }
+            G::Service { name, inner, .. } => {
+                self.name(name);
+                let was_in_service = match self {
+                    Self::Expand(symbols) => std::mem::replace(&mut symbols.in_service, true),
+                    Self::Collect { .. } => false,
+                };
+                self.pattern(inner);
+                if let Self::Expand(symbols) = self {
+                    symbols.in_service = was_in_service;
+                }
             }
             G::Extend {
                 inner,
@@ -499,8 +527,19 @@ impl Rewrite<'_> {
             }
             G::Project { inner, variables } => {
                 self.pattern(inner);
-                for variable in variables {
+                for variable in variables.iter() {
                     self.variable(variable);
+                }
+                if let Self::Expand(symbols) = self {
+                    if symbols.in_service && variables.is_empty() && !symbols.witnesses.is_empty() {
+                        let mut has_visible_column = false;
+                        inner.on_in_scope_variable(|_| has_visible_column = true);
+                        if has_visible_column {
+                            // An empty projection renders as SELECT *. Use an unbound
+                            // column so rewritten witnesses stay private across SERVICE.
+                            variables.push(symbols.fresh());
+                        }
+                    }
                 }
             }
             G::Values { variables, .. } => {
