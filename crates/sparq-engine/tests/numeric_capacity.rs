@@ -193,6 +193,14 @@ fn exact_comparisons_past_i128() {
 fn comparisons_use_the_typed_value_of_unary_negation() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
     for (operand, threshold, equal, greater) in [
+        ("499", "-500", false, true),
+        (
+            "500",
+            "\"-500.00000000000000000001\"^^xsd:decimal",
+            false,
+            true,
+        ),
+        ("16777217", "\"-16777216\"^^xsd:float", true, false),
         (
             "\"+0.123456789012345678\"^^xsd:decimal",
             "-0.123456789012345679",
@@ -215,16 +223,25 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
                 let bind = format!(
                     "{prefix} SELECT ?b {{ VALUES ?v {{ {operand} }} BIND({expression} AS ?b) }}"
                 );
+                let filter_rows = sparq_engine::query(&graph, &filter).unwrap().rows;
+                let bind_rows = sparq_engine::query(&graph, &bind).unwrap().rows;
+                assert_eq!(filter_rows.len(), usize::from(expected), "{filter}");
                 assert_eq!(
-                    sparq_engine::query(&graph, &filter).unwrap().rows.len(),
-                    usize::from(expected),
-                    "{filter}",
-                );
-                assert_eq!(
-                    sparq_engine::query(&graph, &bind).unwrap().rows,
+                    bind_rows,
                     vec![vec![Some(oxrdf::Literal::from(expected).into())]],
                     "{bind}",
                 );
+                for (q, rows) in [(&filter, filter_rows), (&bind, bind_rows)] {
+                    let strict = sparq_engine::query_with_budget(&graph, q, &bounded());
+                    if operand == "\"-9223372036854775808\"^^xsd:integer" {
+                        assert!(
+                            strict.unwrap_err().contains("evaluation capacity exceeded"),
+                            "{q}",
+                        );
+                    } else {
+                        assert_eq!(strict.unwrap().rows, rows, "{q}");
+                    }
+                }
             }
         }
     }
