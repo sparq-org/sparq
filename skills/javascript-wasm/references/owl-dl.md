@@ -50,12 +50,14 @@ is **not** a rejection: it resolves with `consistent: "unknown"` and the refusal
   Facet restrictions on the added datatypes return `DatatypeUnknown`. The default
   `'owl2'` uses the standard OWL 2 map. Profile validation always uses the standard map.
 - `justifications: true` adds one subset-minimal logical axiom set for an inconsistency
-  or for each unsatisfiable named class the reasoner can explain. The N-Triples include
-  the RDF encoding of each chosen axiom. Use the ontology's declarations for typing
-  context when replaying those triples. Each check for minimality uses the supplied
-  reasoning budget. `budget.maxJustificationChecks` limits the number of additional
-  checks across the whole report (default 256). Missing explanations have a null
-  `inconsistency` or no entry for that class. The original verdict still applies.
+  or for each unsatisfiable named class the reasoner can explain. Each explanation
+  contains the chosen axioms as N-Triples in `triples` and separate RDF typing context
+  in `declarations`, including any declarations synthesized from inferred entity kinds.
+  Replay `[...proof.declarations, ...proof.triples].join('\n')` with
+  `format: 'ntriples'` and the original `datatypeMap`. The reasoner verifies the
+  serialized explanation through reverse mapping. `budget.maxJustificationChecks`
+  limits the additional checks across the whole report (default 256). Missing
+  explanations have a null `inconsistency` or no entry for that class.
 
 The same options work on a session or a store. A store always uses Turtle as its input format.
 
@@ -115,8 +117,8 @@ kept version's terms. The raw glue class is `OwlDlSession`
   inferredSubClassOf: [string, string][],    // filtered by inferred, sorted
   classification: 'complete' | { unknown: 'ResourceBudget' | 'DatatypeUnknown' | 'Unconfirmed' } | null,  // null unless consistent
   justifications?: {
-    inconsistency: string[] | null,
-    unsatisfiable: { classIri: string, triples: string[] }[],
+    inconsistency: { triples: string[], declarations: string[] } | null,
+    unsatisfiable: { classIri: string, triples: string[], declarations: string[] }[],
   },
 }
 ```
@@ -139,9 +141,11 @@ kept version's terms. The raw glue class is `OwlDlSession`
   ontology as the OWL 2 RDF mapping reads it: an assertion with an undeclared (e.g. misspelt)
   property is read as an annotation and plays no part in consistency, so check
   `profile.violations` for `Undeclared` / `ExtractionNote` when you pass a separate ABox.
-- `annotationOnly: true` identifies diagnostics about annotations and annotation properties,
-  including out-of-map metadata literals. Consumers can filter these for a logical-axiom
-  policy. They still contribute to the strict `profile.dl` verdict.
+- `annotationOnly: true` covers established annotation uses, including ontology header
+  metadata, reified annotations and uses of known annotation properties. These diagnostics
+  still count toward the strict `profile.dl` verdict. An unresolved ordinary assertion
+  predicate stays visible after filtering by `annotationOnly`, even if the extractor
+  reads the assertion as an annotation.
 - `unsatisfiable` and `inferredSubClassOf` are empty unless `classification` is
   `'complete'`. An inconsistent ontology has `classification: null` (it entails everything).
   A consistent one whose classification could not finish has `{ unknown: kind }`:

@@ -64,7 +64,7 @@ pub struct Violation {
     pub message: String,
     /// The input triples the violation is about.
     pub source: Vec<usize>,
-    /// The violation concerns only annotation axioms, annotation properties or annotation values.
+    /// The violation concerns only established annotation uses or their properties.
     pub annotation_only: bool,
 }
 
@@ -138,11 +138,12 @@ pub fn check_dl(dict: &Dict, onto: &Ontology) -> DlProfileReport {
     c.datatypes();
     c.operand_sets();
     for note in &onto.notes {
+        let annotation_only = c.annotation_scope(&note.source);
         c.out.push(Violation {
             kind: ViolationKind::ExtractionNote,
             message: note.message.clone(),
             source: note.source.clone(),
-            annotation_only: true,
+            annotation_only,
         });
     }
     for note in &onto.unrepresented {
@@ -201,6 +202,8 @@ struct Checker<'a> {
     dict: &'a Dict,
     onto: &'a Ontology,
     v: Vocab,
+    /// Ordinary assertions whose predicates were guessed to be annotation properties.
+    guessed_annotations: FxHashSet<usize>,
     out: Vec<Violation>,
     /// Indices into `out` of violations an unloaded import could repair (a missing
     /// declaration or datatype definition the import might supply).
@@ -213,14 +216,29 @@ type Uses = BTreeMap<(Id, EntityKind), Vec<usize>>;
 
 impl<'a> Checker<'a> {
     fn new(dict: &'a Dict, onto: &'a Ontology) -> Checker<'a> {
+        let mut guessed_annotations: FxHashSet<_> = onto
+            .notes
+            .iter()
+            .flat_map(|n| n.source.iter().copied())
+            .collect();
+        // Headers and reification nodes establish annotation scope independently of
+        // the predicate kind. An ordinary assertion with a guessed kind stays unresolved.
+        for source in onto.annotations.iter().flat_map(|a| &a.source) {
+            guessed_annotations.remove(source);
+        }
         Checker {
             dict,
             onto,
             v: Vocab::intern(dict),
+            guessed_annotations,
             out: Vec::new(),
             repairable: FxHashSet::default(),
             unchecked: Vec::new(),
         }
+    }
+
+    fn annotation_scope(&self, source: &[usize]) -> bool {
+        !source.iter().any(|i| self.guessed_annotations.contains(i))
     }
 
     fn name(&self, id: Id) -> String {
@@ -268,6 +286,8 @@ impl<'a> Checker<'a> {
                 continue;
             }
             let src = self.sources(axioms);
+            let annotation_only =
+                kind == EntityKind::AnnotationProperty && self.annotation_scope(&src);
             // A reserved IRI cannot be defined as a datatype. Merely using one outside the
             // datatype map (`xsd:date`) is reported once, by the datatype pass.
             let reserved = self.is_reserved(id)
@@ -285,7 +305,7 @@ impl<'a> Checker<'a> {
                     ),
                     &src,
                 )
-                .annotation_only = kind == EntityKind::AnnotationProperty;
+                .annotation_only = annotation_only;
                 // Not declared either (a declaration of it is a violation of its own).
             }
             let has_decl = declared
@@ -302,7 +322,7 @@ impl<'a> Checker<'a> {
                     ),
                     &src,
                 )
-                .annotation_only = kind == EntityKind::AnnotationProperty;
+                .annotation_only = annotation_only;
             }
         }
         let mut decl_ids: Vec<Id> = declared.keys().copied().collect();
@@ -899,8 +919,9 @@ impl<'a> Checker<'a> {
         let mut found: Vec<(ViolationKind, String, Vec<usize>, bool)> = Vec::new();
         let onto = self.onto;
         for rec in &onto.axioms {
+            let annotation_only = !rec.axiom.is_logical() && self.annotation_scope(&rec.source);
             for_each_literal_in_axiom(&rec.axiom, &mut |l| {
-                self.check_literal(l, &rec.source, !rec.axiom.is_logical());
+                self.check_literal(l, &rec.source, annotation_only);
             });
         }
         for ann in &onto.annotations {

@@ -4002,13 +4002,41 @@ fn extended_temporal_dataranges_reason_by_value() {
 }
 
 #[test]
+fn extended_duration_second_spellings_share_values() {
+    let body = ":p a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:range xsd:duration .";
+    for (short, ordinary) in [("PT.5S", "PT0.5S"), ("PT5.S", "PT5.0S")] {
+        let equivalent =
+            format!(r#"{body} :a :p "{short}"^^xsd:duration, "{ordinary}"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&equivalent).1.consistency,
+            Consistency::Consistent,
+            "{short}"
+        );
+        let distinct = format!(r#"{equivalent} :a :p "PT6S"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&distinct).1.consistency,
+            Consistency::Inconsistent,
+            "{short}"
+        );
+    }
+    for invalid in ["PT.S", "P1.D", "PT.5.0S"] {
+        let input = format!(r#"{body} :a :p "{invalid}"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&input).1.consistency,
+            Consistency::Inconsistent,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn justification_keeps_whole_rdf_axioms() {
     use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
 
     let body = r#"
-        :p a owl:ObjectProperty . :q a owl:ObjectProperty .
-        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ],
-                           [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :C ],
+        :A a owl:Class, owl:ObjectProperty . :q a owl:ObjectProperty .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :A ; owl:someValuesFrom :B ],
+                           [ a owl:Restriction ; owl:onProperty :A ; owl:allValuesFrom :C ],
                            [ a owl:Restriction ; owl:onProperty :q ; owl:allValuesFrom :B ] .
         :B owl:disjointWith :C .
     "#;
@@ -4016,40 +4044,46 @@ fn justification_keeps_whole_rdf_axioms() {
     let onto = extract(&d, &triples).unwrap();
     let budget = Budget::default();
     let report = check(&d, &onto, budget);
-    let proofs = justify(&d, &onto, &report, budget, DatatypeMap::Owl2, 32);
-    let [(class, indices)] = proofs.unsatisfiable.as_slice() else {
+    let proofs = justify(&d, &triples, &onto, &report, budget, DatatypeMap::Owl2, 32);
+    let [(class, proof)] = proofs.unsatisfiable.as_slice() else {
         panic!("expected one justification, got {proofs:?}");
     };
     assert_eq!(*class, ex(&d, "A"));
-    let logical: Vec<_> = onto.logical_axioms().collect();
-    let used: Vec<_> = logical
+    assert_eq!(proof.declarations.len(), 2);
+    let lines: Vec<_> = triples
         .iter()
-        .filter(|a| a.source.iter().all(|i| indices.contains(i)))
+        .map(|&[s, p, o]| format!("{} {} {} .", d.term(s), d.term(p), d.term(o)))
+        .collect();
+    let used: Vec<_> = onto
+        .logical_axioms()
+        .filter(|a| a.source.iter().all(|&i| proof.triples.contains(&lines[i])))
         .collect();
     assert_eq!(used.len(), 3);
-    assert_eq!(indices.len(), 9);
+    assert_eq!(proof.triples.len(), 9);
     assert_eq!(
         used.iter().flat_map(|a| a.source.iter()).count(),
-        indices.len()
+        proof.triples.len()
     );
-    let mut subset = onto.clone();
-    subset
-        .axioms
-        .retain(|a| !a.axiom.is_logical() || a.source.iter().all(|i| indices.contains(i)));
-    assert_eq!(
-        Reasoner::new(&d, &subset, budget)
-            .unwrap()
-            .is_satisfiable("http://ex/A"),
-        Some(false)
-    );
+    let replay = |removed: &[usize]| {
+        let kept = proof
+            .triples
+            .iter()
+            .filter(|line| !removed.iter().any(|&i| &lines[i] == *line));
+        let document = proof
+            .declarations
+            .iter()
+            .chain(kept)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (d, triples) = Graph::parse_to_triples(&document, "ntriples").unwrap();
+        let onto = extract(&d, &triples).unwrap();
+        let reasoner = Reasoner::new(&d, &onto, budget).unwrap();
+        assert_eq!(reasoner.consistency(), Consistency::Consistent);
+        reasoner.is_satisfiable("http://ex/A")
+    };
+    assert_eq!(replay(&[]), Some(false));
     for record in used {
-        let mut smaller = subset.clone();
-        smaller.axioms.retain(|a| a != *record);
-        assert_eq!(
-            Reasoner::new(&d, &smaller, budget)
-                .unwrap()
-                .is_satisfiable("http://ex/A"),
-            Some(true)
-        );
+        assert_eq!(replay(&record.source), Some(true));
     }
 }

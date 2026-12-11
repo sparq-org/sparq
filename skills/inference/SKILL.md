@@ -970,8 +970,9 @@ and string searches over a fixed automaton budget (states, edges and automaton b
 Use `classification.direct_inferred(&dict, &onto)` for strict covers of the
 classified hierarchy after grouping equivalent classes and excluding pairs reachable
 through asserted named subclass and equivalence axioms. A profile violation with
-`annotation_only` concerns annotations or their properties. It still counts toward the
-standard profile verdict.
+`annotation_only` concerns established annotation uses or their properties. It still counts
+toward the standard profile verdict. Diagnostics on ordinary assertions whose predicates
+were guessed to be annotations remain visible when filtering by this flag.
 
 To add `xsd:date`, `xsd:time`, `xsd:gYear`, `xsd:gYearMonth` and `xsd:duration` for
 reasoning, use `extract_with_datatype_map(&dict, &triples, DatatypeMap::Extended)` and
@@ -983,11 +984,12 @@ datatype gives `DatatypeUnknown`. `check_dl` and the profile in each report alwa
 the standard OWL 2 map. For standalone datatype queries, `DatatypeMap::builtin` and
 `DatatypeMap::parse_value` also accept the extension.
 
-`justify(&dict, &onto, &report, budget, datatype_map, max_checks)` returns one
-subset-minimal logical axiom set per explained verdict as input triple indices.
-It proves minimality by rechecking axiom deletions. A missing explanation means a proof
-of minimality was unavailable within the limits. The ontology's declarations provide
-typing context when interpreting the RDF encoding of the selected axioms.
+`justify(&dict, &triples, &onto, &report, budget, datatype_map, max_checks)` returns one
+subset-minimal logical axiom set per explained verdict as N-Triples lines. Each
+`Justification` has logical `triples` and separate typing `declarations`, which can
+include inferred entity kinds from extraction. Join the two lists with newlines and
+use the same datatype map to replay the explanation. The reasoner checks axiom deletions
+for minimality and verifies that the serialized explanation reproduces the verdict.
 
 From JavaScript the same pipeline (parse, `extract`, `check`) is `checkOwlDl(tbox, abox?,
 options?)` in `@sparq-org/sparq`, backed by the separate, lazily-loaded `crates/sparq-dl-wasm`

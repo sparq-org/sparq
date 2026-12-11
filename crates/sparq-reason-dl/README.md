@@ -96,12 +96,14 @@ mis-mapped): inverses, cardinality, nominals, `sameAs`, datatypes, keys — see 
 
 **OWL 2 DL hypertableau (`owl2dl`).** Use `extract` and `check` for consistency,
 classification and a strict OWL 2 DL profile report with `annotation_only` diagnostics.
+Unresolved ordinary assertion predicates stay visible when filtering those diagnostics.
 `Classification::direct_inferred` selects strict covers beyond the asserted named hierarchy.
 Pass `DatatypeMap::Extended` to `extract_with_datatype_map` and `check_with_datatype_map`
 for XSD dates, times, years, year-months and durations in logical axioms. The extension
 supports named ranges and literals. Extended datatype facet restrictions remain undecided.
-`justify` uses bounded rechecks to find subset-minimal sets of logical axioms and returns
-their input RDF triples by index.
+`justify` uses bounded rechecks to find subset-minimal sets of logical axioms. It returns
+their N-Triples and separate typing declarations, including inferred entity kinds. Replay
+both lists together with the original datatype map.
 
 ## 📚 Learn more
 

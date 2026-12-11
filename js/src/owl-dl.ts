@@ -13,7 +13,7 @@
  * says `"unknown"` with the reason and, where there are any, the offending input triples.
  */
 
-/** An input triple, rendered as one N-Triples line (`<s> <p> <o> .`). */
+/** An RDF triple rendered as one N-Triples line (`<s> <p> <o> .`). */
 export type OwlDlTriple = string;
 
 /** The kind of an OWL 2 DL profile violation (OWL 2 Structural Specification §5.8.1, §11, §4, §9.4). */
@@ -38,7 +38,7 @@ export interface OwlDlViolation {
   /** A human-readable explanation naming the entities involved. */
   detail: string;
   triples: OwlDlTriple[];
-  /** The violation concerns only annotations or their properties. */
+  /** The violation concerns only established annotation uses or their properties. */
   annotationOnly: boolean;
 }
 
@@ -101,14 +101,22 @@ export interface OwlDlResult {
   inferredSubClassOf: [string, string][];
   /** `"complete"` when classified; `{ unknown }` when consistent but not classified; `null` when not consistent. */
   classification: 'complete' | { unknown: OwlDlUnknownKind } | null;
-  /** Present when requested. Results are omitted where minimality could not be proved. */
+  /** Present when requested. Each explanation has verified minimality and replay. */
   justifications?: OwlDlJustifications;
 }
 
-/** One subset-minimal logical axiom set per explained verdict, rendered as input triples. */
+/** A subset-minimal logical axiom set and the declarations needed to replay it. */
+export interface OwlDlJustification {
+  /** N-Triples lines encoding the selected logical axioms. */
+  triples: OwlDlTriple[];
+  /** N-Triples declarations, including inferred entity kinds. Replay together with triples. */
+  declarations: OwlDlTriple[];
+}
+
+/** One replayable justification per explained verdict. */
 export interface OwlDlJustifications {
-  inconsistency: OwlDlTriple[] | null;
-  unsatisfiable: { classIri: string; triples: OwlDlTriple[] }[];
+  inconsistency: OwlDlJustification | null;
+  unsatisfiable: (OwlDlJustification & { classIri: string })[];
 }
 
 /** Deterministic work bounds of the reasoner (non-negative integers; omitted = default). */

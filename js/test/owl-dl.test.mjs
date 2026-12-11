@@ -323,7 +323,7 @@ test('direct inference uses strict covers and subtracts the asserted named closu
 });
 
 test('the extended datatype map checks dates and is scoped to each session check', async () => {
-  const tbox = `${PRE} :born a owl:DatatypeProperty ; rdfs:range xsd:date .`;
+  const tbox = `${PRE} :born rdfs:range xsd:date .`;
   const abox = `${PRE} :alice :born "2000-02-29"^^xsd:date .`;
   const extended = { datatypeMap: 'extended' };
   const session = await openOwlDlSession();
@@ -335,13 +335,25 @@ test('the extended datatype map checks dates and is scoped to each session check
     assert.equal(enabled.reuse, 'none');
     assert.equal(session.check(tbox, abox, extended).reuse, 'identical');
     assert.equal(session.check(tbox, abox).reason.kind, 'OutOfFragment');
-    const bad = await checkOwlDl(tbox, `${PRE} :bob :born "yesterday"^^xsd:date .`, {
-      ...extended, justifications: true,
-    });
+    const invalid = `${PRE} :bob :born "yesterday"^^xsd:date .`;
+    const options = { ...extended, justifications: true };
+    const bad = await checkOwlDl(tbox, invalid, options);
     assert.equal(bad.consistent, false);
-    assert.deepEqual(bad.justifications.inconsistency, [
+    const { triples, declarations } = bad.justifications.inconsistency;
+    assert.deepEqual(triples, [
       '<http://ex/bob> <http://ex/born> "yesterday"^^<http://www.w3.org/2001/XMLSchema#date> .',
     ]);
+    const replay = async (lines) => (await checkOwlDl(lines.join('\n'), undefined, {
+      ...extended, format: 'ntriples',
+    })).consistent;
+    assert.equal(await replay([...declarations, ...triples]), false);
+    assert.equal(await replay(declarations), true);
+    assert.equal(await replay(triples), true);
+
+    session.check(tbox, invalid, extended);
+    const reused = session.check(tbox, invalid, options);
+    assert.equal(reused.reuse, 'identical');
+    assert.deepEqual(reused.justifications, bad.justifications);
   } finally {
     session.free();
   }
@@ -350,6 +362,8 @@ test('the extended datatype map checks dates and is scoped to each session check
 test('profile violations distinguish annotation values from logical uses', async () => {
   const annotation = `${PRE} :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
     :Person rdfs:label "nonsense"^^xsd:integer .
+    [ a owl:Annotation ; owl:annotatedSource :onto ; owl:annotatedProperty :created ;
+      owl:annotatedTarget "2026-10-14"^^xsd:date ; :checked "2026-10-15"^^xsd:date ] .
     :age a owl:DatatypeProperty .`;
   const metadata = await checkOwlDl(annotation);
   assert.equal(metadata.consistent, true);
@@ -361,7 +375,22 @@ test('profile violations distinguish annotation values from logical uses', async
   const mixed = await checkOwlDl(annotation, `${PRE} :alice :age "2026-10-14"^^xsd:date .`);
   assert.equal(mixed.reason.kind, 'OutOfFragment');
   const datatype = mixed.profile.violations.filter((v) => v.kind === 'UnknownDatatype');
-  assert.deepEqual(datatype.map((v) => v.annotationOnly), [true, false]);
+  assert.deepEqual(datatype.map((v) => v.annotationOnly), [true, true, false]);
+
+  const extended = { datatypeMap: 'extended' };
+  for (const predicate of ['agge', 'created']) {
+    const unresolved = await checkOwlDl(annotation, `${PRE} :alice :${predicate} "yesterday"^^xsd:date .`, extended);
+    assert.equal(unresolved.consistent, true);
+    const { violations } = unresolved.profile;
+    assert.ok(violations.some((v) => v.annotationOnly && v.triples.some((t) => t.includes('<http://ex/onto>'))));
+    assert.ok(violations.some((v) => v.annotationOnly && v.triples.some((t) => t.includes('<http://ex/checked>'))));
+    const logicalPolicy = violations.filter((v) => !v.annotationOnly);
+    assert.deepEqual(logicalPolicy.map((v) => v.kind).sort(), ['ExtractionNote', 'Undeclared', 'UnknownDatatype']);
+    assert.ok(logicalPolicy.every((v) => v.triples.some((t) => t.includes(`<http://ex/alice> <http://ex/${predicate}>`))));
+  }
+  const corrected = await checkOwlDl(annotation, `${PRE} :alice :age "yesterday"^^xsd:date .`, extended);
+  assert.equal(corrected.consistent, false);
+  assert.ok(corrected.profile.violations.some((v) => v.kind === 'UnknownDatatype' && !v.annotationOnly));
 });
 
 test('justifications explain each verdict with only the necessary logical axioms', async () => {
@@ -383,16 +412,23 @@ test('justifications explain each verdict with only the necessary logical axioms
     const bad = session.check(ttl, abox, options);
     assert.equal(bad.consistent, false);
     assert.deepEqual(bad.justifications.unsatisfiable, []);
-    assert.equal(bad.justifications.inconsistency.length, 4);
+    assert.equal(bad.justifications.inconsistency.triples.length, 4);
     const ntriples = { format: 'ntriples' };
-    for (const { classIri, triples } of [...proofs, { triples: bad.justifications.inconsistency }]) {
-      const proves = async (lines) => {
-        const checked = await checkOwlDl(lines.join('\n'), undefined, ntriples);
-        return classIri ? checked.unsatisfiable.includes(classIri) : checked.consistent === false;
-      };
-      assert.equal(await proves(triples), true);
+    for (const { classIri, triples, declarations } of [...proofs, bad.justifications.inconsistency]) {
+      const replay = (lines) => checkOwlDl([...declarations, ...lines].join('\n'), undefined, ntriples);
+      const full = await replay(triples);
+      assert.equal(full.consistent, classIri !== undefined);
+      if (classIri) {
+        assert.equal(full.classification, 'complete');
+        assert.ok(full.unsatisfiable.includes(classIri));
+      }
       for (const line of triples) {
-        assert.equal(await proves(triples.filter((t) => t !== line)), false, line);
+        const smaller = await replay(triples.filter((t) => t !== line));
+        assert.equal(smaller.consistent, true, line);
+        if (classIri) {
+          assert.equal(smaller.classification, 'complete', line);
+          assert.ok(!smaller.unsatisfiable.includes(classIri), line);
+        }
       }
     }
     const limited = session.check(ttl, abox, { ...options, budget: { maxJustificationChecks: 0 } });

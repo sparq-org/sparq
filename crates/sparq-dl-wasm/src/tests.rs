@@ -449,7 +449,7 @@ fn direct_inference_filters_told_and_indirect_pairs() {
 fn reports_annotation_scope_and_explains_extended_literal_clashes() {
     let tbox = r#"
         :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
-        :p a owl:DatatypeProperty ; rdfs:range xsd:date .
+        :p rdfs:range xsd:date .
     "#;
     let abox = r#":x :p "yesterday"^^xsd:date ."#;
     let r = run_with(
@@ -469,8 +469,42 @@ fn reports_annotation_scope_and_explains_extended_literal_clashes() {
         unknowns,
         [&Value::Bool(true), &Value::Bool(false), &Value::Bool(false)]
     );
+    let proof = get(get(&r, "justifications"), "inconsistency");
+    assert_ne!(
+        *proof,
+        Value::Null,
+        "the inferred data-property kind must replay"
+    );
     assert_eq!(
-        strs(get(get(&r, "justifications"), "inconsistency")),
+        strs(get(proof, "triples")),
         [r#"<http://ex/x> <http://ex/p> "yesterday"^^<http://www.w3.org/2001/XMLSchema#date> ."#],
     );
+    assert_eq!(
+        strs(get(proof, "declarations")),
+        ["<http://ex/p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> ."],
+    );
+}
+
+#[test]
+fn unresolved_assertion_predicates_survive_annotation_filtering() {
+    let result = run_with(
+        r#":onto a owl:Ontology ; :created "2026-10-14"^^xsd:date . :age a owl:DatatypeProperty ."#,
+        Some(r#":alice :agge "yesterday"^^xsd:date ."#),
+        Some(r#"{"datatypeMap":"extended"}"#),
+    );
+    assert_eq!(*get(&result, "consistent"), Value::Bool(true));
+    let mut visible = Vec::new();
+    let mut annotation = Vec::new();
+    for violation in arr(get(get(&result, "profile"), "violations")) {
+        let diagnostics = match get(violation, "annotationOnly") {
+            Value::Bool(true) => &mut annotation,
+            Value::Bool(false) => &mut visible,
+            other => panic!("expected an annotation flag, got {other:?}"),
+        };
+        diagnostics.push(s(get(violation, "kind")));
+    }
+    visible.sort_unstable();
+    annotation.sort_unstable();
+    assert_eq!(visible, ["ExtractionNote", "Undeclared", "UnknownDatatype"]);
+    assert_eq!(annotation, ["ExtractionNote", "Undeclared", "UnknownDatatype"]);
 }

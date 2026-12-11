@@ -353,8 +353,10 @@ dynamically on its first call, so importing `@sparq-org/sparq` never loads it.
 `store.checkOwlDl(abox?, options)` uses a store's default graph as the TBox.
 Direct inference returns strict covers beyond the asserted named hierarchy. The extended
 map adds five XSD temporal datatypes for reasoning. The profile remains strict OWL 2 DL,
-with annotation-only violations marked by `annotationOnly`. Requested justifications
-identify a subset-minimal set of logical axioms when the checks finish within budget.
+with annotation-only violations marked by `annotationOnly`. Diagnostics for unresolved
+ordinary assertion predicates remain visible after filtering those violations. Requested
+justifications contain subset-minimal logical `triples` and separate typing `declarations`.
+Join both arrays as N-Triples and use the same datatype map to replay an explanation.
 To recheck a draft as it is edited, `const s = await openOwlDlSession()` and call
 `s.check(tbox, abox?, options?)` per version: the same result plus `reuse`
 (`'none' | 'identical' | 'extension'`), reusing the last decided answer when the new

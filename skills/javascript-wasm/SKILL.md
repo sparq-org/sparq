@@ -124,8 +124,10 @@ the session. See the [OWL 2 DL reference](references/owl-dl.md).
 Use `{ inferred: 'direct' }` for inferred strict covers beyond the asserted named hierarchy.
 `{ datatypeMap: 'extended' }` enables five additional XSD temporal datatypes for
 reasoning. `{ justifications: true }` adds subset-minimal logical explanations when
-verified within budget. Profile violations expose `annotationOnly`. These options
-also apply to sessions and store checks.
+verified within budget. Replay an explanation's `triples` and `declarations` together
+as N-Triples with the same datatype map. Filtering profile violations by `annotationOnly`
+keeps diagnostics for unresolved ordinary assertion predicates. These options also
+apply to sessions and store checks.
 
 Other named exports from `@sparq-org/sparq`: `DataFactory` (RDF/JS factory: `namedNode`, `blankNode`, `literal`, `variable`, `quad`, ...) and term classes `NamedNode/BlankNode/Literal/Variable/DefaultGraph/Quad`; `init` (idempotent wasm bootstrap); compression helpers `decompress / decompressToString / sniffCodec`; SPARQL helpers `termFromSparqlJson / termToNT / quadsToNQuads / detectQueryForm / SparqlJsonRowsParser`; and the `SparqDictionaryClient` (server dictionary-fetch protocol). `termFromSparqlJson` accepts the SPARQL 1.2 JSON directional-literal shape — `{ type: 'literal', value: 'x', 'xml:lang': 'en', 'its:dir': 'ltr' }` yields a `Literal` with `.language === 'en'`, `.direction === 'ltr'`, and datatype `rdf:dirLangString` (round-tripped by `termToNT` as `"x"@en--ltr`); without `its:dir` the literal stays plain `rdf:langString`. `termToNT` (and so `quadsToNQuads`, `fromQuads`, `addQuads`, `applyDelta`, `match`, `countQuads`) throws on a blank-node label that is not an N-Triples `BLANK_NODE_LABEL`, a language tag that is not a `LANGTAG`, a direction other than `ltr`/`rtl`, or a lone UTF-16 surrogate; IRIs are percent-encoded and literal values escaped.
 

@@ -32,8 +32,8 @@ use sparq_core::dict::{Dict, Id, NO_ID};
 use sparq_core::Graph;
 use sparq_reason_dl::owl2dl::{
     check_with_datatype_map, extract_with_datatype_map, justify, Consistency, DlProfileReport,
-    DlReport, ExtractError, ExtractErrorKind, IncrementalChecker, Justifications, Ontology, Reuse,
-    UnknownReason, Violation, ViolationKind,
+    DlReport, ExtractError, ExtractErrorKind, IncrementalChecker, Justification, Justifications,
+    Ontology, Reuse, UnknownReason, Violation, ViolationKind,
 };
 use std::collections::HashMap;
 use wasm_bindgen::prelude::*;
@@ -420,6 +420,7 @@ impl Writer<'_> {
                 |(r, onto)| {
                     justify(
                         self.dict,
+                        self.triples,
                         onto,
                         r,
                         options.budget,
@@ -439,13 +440,17 @@ impl Writer<'_> {
         self.raw("{");
         self.key("inconsistency");
         match &proofs.inconsistency {
-            Some(source) => self.triples(source),
+            Some(proof) => {
+                self.raw("{");
+                self.justification_fields(proof);
+                self.raw("}");
+            }
             None => self.raw("null"),
         }
         self.raw(",");
         self.key("unsatisfiable");
         self.raw("[");
-        for (i, (class, source)) in proofs.unsatisfiable.iter().enumerate() {
+        for (i, (class, proof)) in proofs.unsatisfiable.iter().enumerate() {
             if i > 0 {
                 self.raw(",");
             }
@@ -453,11 +458,18 @@ impl Writer<'_> {
             self.key("classIri");
             self.str(&plain(self.dict, *class));
             self.raw(",");
-            self.key("triples");
-            self.triples(source);
+            self.justification_fields(proof);
             self.raw("}");
         }
         self.raw("]}");
+    }
+
+    fn justification_fields(&mut self, proof: &Justification) {
+        self.key("triples");
+        json::push_str_array(&mut self.out, proof.triples.iter().map(String::as_str));
+        self.raw(",");
+        self.key("declarations");
+        json::push_str_array(&mut self.out, proof.declarations.iter().map(String::as_str));
     }
 }
 

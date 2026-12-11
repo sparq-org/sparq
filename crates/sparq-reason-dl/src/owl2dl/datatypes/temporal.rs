@@ -127,10 +127,13 @@ fn duration_fields<'a>(
             continue;
         }
         let (whole, fraction) = match text[..end].split_once('.') {
+            // XSD 1.1 productions [11] and [49] allow digits on either side of the point.
             Some((w, f))
-                if unit == b'S' && !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) =>
+                if unit == b'S'
+                    && !(w.is_empty() && f.is_empty())
+                    && f.bytes().all(|b| b.is_ascii_digit()) =>
             {
-                (w, f.trim_end_matches('0'))
+                (if w.is_empty() { "0" } else { w }, f.trim_end_matches('0'))
             }
             Some(_) => return None,
             None => (&text[..end], ""),

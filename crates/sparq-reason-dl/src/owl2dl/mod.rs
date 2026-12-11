@@ -29,7 +29,7 @@ pub use datatypes::DatatypeMap;
 pub use dl_profile::{check_dl, DlProfileReport, Unchecked, Violation, ViolationKind};
 pub use extract::{extract, extract_with_datatype_map, ExtractError, ExtractErrorKind};
 pub use incremental::{IncrementalChecker, Reuse};
-pub use justify::{justify, Justifications};
+pub use justify::{justify, Justification, Justifications};
 pub use model::Ontology;
 pub use reasoner::{
     check, check_with_datatype_map, Budget, Classification, Consistency, DlReport, Reasoner,
