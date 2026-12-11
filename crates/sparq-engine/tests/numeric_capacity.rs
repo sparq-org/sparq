@@ -197,6 +197,15 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
         ("-501", "500", false, true),
         ("-499.5", "500", false, false),
         ("\"-500.5\"^^xsd:float", "500", false, true),
+        ("\"-0\"^^xsd:float", "\"0\"^^xsd:float", true, false),
+        ("\"-0\"^^xsd:double", "\"0\"^^xsd:double", true, false),
+        (
+            "\"-500.5\"^^xsd:float",
+            "500.50000000000000000001",
+            true,
+            false,
+        ),
+        ("\"-500.1\"^^xsd:double", "500.1", true, false),
         ("-500.00000000000000000001", "500", false, true),
         ("-16777217", "\"16777216\"^^xsd:float", true, false),
         (
@@ -254,10 +263,13 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
 }
 
 #[test]
-fn negated_filter_forms_keep_the_expected_subjects() {
+fn cached_comparisons_keep_the_expected_subjects() {
     let graph = Graph::load_str(
         "<urn:below> <urn:p> -498 . <urn:edge> <urn:p> -500 . <urn:above> <urn:p> -502 .
-         <urn:zero> <urn:ties> 0 . <urn:minus> <urn:ties> -1 . <urn:plus> <urn:ties> 1 .",
+         <urn:zero> <urn:ties> 0 . <urn:minus> <urn:ties> -1 . <urn:plus> <urn:ties> 1 .
+         <urn:below> <urn:decimal> 500.00000000000000000000 .
+         <urn:edge> <urn:decimal> 500.00000000000000000001 .
+         <urn:above> <urn:decimal> 500.00000000000000000002 .",
         "turtle",
     )
     .unwrap();
@@ -280,6 +292,16 @@ fn negated_filter_forms_keep_the_expected_subjects() {
         ("ties", "FILTER(-?v = 0)", vec!["urn:zero"]),
         ("ties", "FILTER(-?v >= 0)", vec!["urn:minus", "urn:zero"]),
         ("ties", "FILTER(-?v > 0)", vec!["urn:minus"]),
+        (
+            "decimal",
+            "FILTER(?v = 500.00000000000000000001)",
+            vec!["urn:edge"],
+        ),
+        (
+            "decimal",
+            "FILTER(?v >= 500.00000000000000000001)",
+            vec!["urn:above", "urn:edge"],
+        ),
     ] {
         let query = format!(
             "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
