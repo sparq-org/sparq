@@ -38,9 +38,10 @@ HTTP runner, presentation verification at `POST /presentations/verify`, and `spa
 and comes from `SPARQ_VC_TEST_SEED`; JSON-LD contexts are prepared before startup.
 See [the runbook](vercel/README.md) and
 [usage skill](../../skills/vc-api/SKILL.md) for configuration, W3C suite runs,
-and the separate Vercel adapter. Related-resource digests are checked against
-exact bytes of any document already held in its offline cache; unknown resource
-IDs are signed unchanged and their resource integrity is not checked.
+and the separate Vercel adapter. The service preserves single digests and digest
+lists in `relatedResource`, checking them against exact bytes when the resource
+is already in its offline cache. Verification compares supplied domain options
+as sets. The `VC-API interoperability` workflow collects live W3C suite reports.
 
 Problem types and the DID document's `testOnly` context term share the namespace
 `https://sparq.jeswr.org/ns/vc-api#`. Issuance and verification apply the same

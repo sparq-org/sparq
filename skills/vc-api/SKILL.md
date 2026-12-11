@@ -43,7 +43,9 @@ Issue options: `type`, `cryptosuite`, `proofPurpose`, `verificationMethod`,
 `checks: ["proof"]`, `domain`, and `challenge`. Defaults select a proof check;
 current-time credential validity is outside this endpoint's scope. Presentation
 proofs use `authentication`; supplied challenge/domain options bind the
-presentation's proofs. Embedded credentials use assertion proofs and the existing
+presentation's proofs. A domain can be a string or a nonempty array of strings.
+Verification compares the full domain sets, ignoring order. Challenge is an
+exact string match. Embedded credentials use assertion proofs and the existing
 credential verifier's default proof check. A supplied holder must match the
 terminal presentation proof's `did:key` controller; holder omission is supported.
 Unsupported proof kinds and unsigned documents are errors.
@@ -68,8 +70,11 @@ This covers every context URL and any additional trusted cached document;
 a mismatch returns a readable held-resource digest error. For unknown IDs,
 resource integrity is **not checked**: validly encoded descriptors are signed
 unchanged, without retrieving their contents. Each needs a unique absolute `id` and
-`digestSRI` (SHA-256/384/512, standard base64) or `digestMultibase` (`u`, unpadded
-base64url SHA-256); optional `mediaType` is a nonempty string. Contexts use only
+`digestSRI` or `digestMultibase`. Both accept a string or a nonempty array of
+strings. `digestSRI` accepts standard base64 SHA-256/384/512 hash expressions.
+`digestMultibase` accepts SHA-256/384/512 multihashes encoded as unpadded
+base64url (`u`) or base58btc (`z`), plus the pinned suite's bare SHA-256 digest
+encoded with `u`. The optional `mediaType` is a nonempty string. Contexts use only
 the startup cache. The staged credentials-v2 fixture uses the GitHub context's
 exact bytes; the npm copy has identical JSON-LD content but different digest bytes.
 
@@ -92,7 +97,9 @@ constructs state; `Service::from_env()` reads the native configuration.
 an axum router suitable for `tower::ServiceExt::oneshot`. Startup and request
 validation errors use `ApiError`.
 
-Run both W3C suites outside restricted environments:
+Run both W3C suites from the `VC-API interoperability` GitHub Actions workflow
+and download its `vc-api-w3c-reports` artifact. To run the same suites on a host
+that can bind a loopback listener, use this command.
 
 ```sh
 VC_SUITE_ROOT="$HOME/tmp/sparq-vc-suites" \
@@ -101,7 +108,7 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
 ```
 
 The runner prepares local configurations with `vc2.0` and `eddsa-rdfc-2022`
-tags and writes `counts.json`. Suite pass/fail counts remain pending until
-that run. See [the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
+tags and writes JSON reports, logs, source revisions, the context manifest,
+and `counts.json`. See [the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
 requirements, status codes, data-model scope, cache preparation, and the
 separate Vercel packaging workspace.

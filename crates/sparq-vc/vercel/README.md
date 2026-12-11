@@ -82,10 +82,12 @@ all supplied digests against its exact held bytes. Every cached context and any
 additional trusted cached document is covered. Unknown IDs are accepted unchanged
 when their shape and digest encodings are valid; integrity of resources the
 service does not hold is **not checked**. IDs must be unique absolute IRIs;
-a digest is required. `digestSRI`
-accepts SHA-256/384/512 standard base64 digests; `digestMultibase` accepts
-`u`-prefixed unpadded base64url SHA-256 digests; optional `mediaType` must be a
-nonempty string. Held-byte mismatches return `relatedResource digestSRI mismatch
+a digest is required. `digestSRI` and `digestMultibase` each accept a string or
+a nonempty array of strings. `digestSRI` accepts SHA-256/384/512 standard base64
+hash expressions. `digestMultibase` accepts SHA-256/384/512 multihashes in
+unpadded base64url (`u`) or base58btc (`z`), and the pinned suite's bare SHA-256
+digest with `u`. The optional `mediaType` is a nonempty string.
+Held-byte mismatches return `relatedResource digestSRI mismatch
 for held resource` or `relatedResource digestMultibase mismatch for held resource`
 in the problem's `detail` and `message`; these errors do not imply a remote fetch.
 The staged credentials-v2 fixture and cache use the GitHub document's exact bytes,
@@ -95,7 +97,9 @@ with different formatting and therefore different resource digests.
 Presentation verification checks its context order, type, optional ID/holder,
 every embedded credential through the credential verifier, and every presentation
 proof with purpose `authentication`. Request challenge/domain options bind the
-presentation proofs; credential assertion proofs use the credential verifier's
+presentation proofs. Domain accepts a string or a nonempty array of strings.
+Verification compares the full domain sets regardless of order, and matches the
+challenge string exactly. Credential assertion proofs use the credential verifier's
 default proof check. An omitted holder is supported; when present, it must match
 the terminal proof's `did:key` controller. A missing proof, unsupported kind, or
 failed proof returns an error. Binding applies to every terminal proof, so this
@@ -112,10 +116,16 @@ and scoped contexts and documents loaded from the offline cache. Hashing uses th
 processed contexts; the issued document retains the submitted context spelling.
 Enveloping operations are outside this service's scope.
 
-## Run the W3C suites on the maintainer's Mac
+## Run the W3C suites
 
-Requirements: Node.js 24 or newer, npm, Rust, Python 3, curl, git, internet access
-for preparation, and permission to bind `127.0.0.1:3000`. Run from this checkout:
+The `VC-API interoperability` workflow runs on review-ready PRs that change
+`sparq-vc`. It can also be dispatched for a specific revision. Download
+`vc-api-w3c-reports` from the run. The workflow uploads available reports and
+logs even when a suite fails.
+
+For a direct run, use Node.js 24 or newer, npm, Rust, Python 3, curl, and git
+on a host with internet access and permission to bind `127.0.0.1:3000`.
+Git must be able to resolve the GitHub dependencies in the upstream lockfiles.
 
 ```sh
 VC_SUITE_ROOT="$HOME/tmp/sparq-vc-suites" \
@@ -128,8 +138,9 @@ generates an environment-only test seed, builds and starts the native service,
 and writes `localConfig.cjs` in each suite using the registry README's
 [Testing locally](https://github.com/w3c/vc-test-suite-implementations#testing-locally)
 format. Issuer, credential verifier, and `vpVerifiers` entries carry `vc2.0` and `eddsa-rdfc-2022` tags. It
-installs Node dependencies, selects only sparq, runs both suites, and writes
-per-suite JSON reports, logs, source revisions, the public DID, and `counts.json`
+installs Node dependencies from the suite lockfiles, selects only sparq, runs
+both suites, and writes per-suite JSON reports, logs, source revisions, the
+context manifest, the public DID, and `counts.json`
 with tests/passes/failures/pending counts. It exits nonzero on suite failures,
 still attempting both suites. Existing local configurations and suite JSON reports are never overwritten.
 The runner also refuses an existing HTTP listener on its port.
@@ -140,9 +151,8 @@ script in existing clones. `VC_SUITE_ROOT` defaults to
 `${TMPDIR:-/tmp}/sparq-vc-reports`. The script pins the local registry package
 and invokes Mocha directly to avoid `pretest` fetching a moving registry branch.
 
-**Suite counts are pending the external run.** Rust fixtures and handler tests
-are separate evidence. The runner advertises `/presentations/verify` with the same cryptosuite tags.
-Keep handler test evidence distinct from the external suite results.
+Rust fixtures and handler tests exercise the pinned request shapes in-process.
+Use the reports from the hosted or direct run for live suite results.
 
 ## Vercel packaging
 

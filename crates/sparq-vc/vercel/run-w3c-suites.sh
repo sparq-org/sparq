@@ -7,6 +7,8 @@ repo_dir=$(git -C "$vc_package_dir" rev-parse --show-toplevel)
 vc_suite_root=${VC_SUITE_ROOT:-"${TMPDIR:-/tmp}/sparq-vc-suites"}
 vc_report_dir=${VC_REPORT_DIR:-"${TMPDIR:-/tmp}/sparq-vc-reports"}
 mkdir -p "$vc_suite_root" "$vc_report_dir"
+vc_suite_root=$(cd -- "$vc_suite_root" && pwd -P)
+vc_report_dir=$(cd -- "$vc_report_dir" && pwd -P)
 for suite in vc-data-model-2.0-test-suite vc-di-eddsa-test-suite; do
   [[ ! -e "$vc_report_dir/$suite.json" ]] || {
     echo "Refusing to reuse $vc_report_dir/$suite.json; use a fresh VC_REPORT_DIR." >&2
@@ -33,9 +35,12 @@ for entry in \
     echo "Expected $name at $revision; use a fresh VC_SUITE_ROOT or check out that revision." >&2
     exit 1
   }
+  printf '%s\n' "$revision" >"$vc_report_dir/$name.revision"
 done
+git -C "$repo_dir" rev-parse HEAD >"$vc_report_dir/sparq.revision"
 python3 "$vc_package_dir/prepare-contexts.py"
 export SPARQ_VC_CONTEXT_DIR="$vc_package_dir/contexts"
+cp "$SPARQ_VC_CONTEXT_DIR/manifest.json" "$vc_report_dir/contexts.json"
 # Fresh test key, held only in the environment. Supply an existing test seed to
 # repeat a run with the same public DID. No seed is printed or written to disk.
 if [[ -z ${SPARQ_VC_TEST_SEED:-} ]]; then
@@ -72,31 +77,36 @@ for name in ['vc-data-model-2.0-test-suite','vc-di-eddsa-test-suite']:
  if path.exists(): raise SystemExit(f'Refusing to overwrite {path}; use a fresh VC_SUITE_ROOT')
  path.write_text('module.exports = '+json.dumps(config,indent=2)+';\n')
 PY
-# Install outside the container. Pin the inspected registry checkout after npm
-# install, and bypass npm test's pretest hook which otherwise fetches moving main.
-(cd "$vc_suite_root/vc-test-suite-implementations" && npm install)
+# Install the locked dependencies and link the inspected registry checkout.
+# Bypass npm test's pretest hook, which otherwise fetches moving main.
+(cd "$vc_suite_root/vc-test-suite-implementations" && npm ci --omit=dev --ignore-scripts)
 vc_failed=0
 for suite in vc-data-model-2.0-test-suite vc-di-eddsa-test-suite; do
   (
     cd "$vc_suite_root/$suite"
-    npm install || exit
-    npm install --no-save "$vc_suite_root/vc-test-suite-implementations" || exit
-    git rev-parse HEAD >"$vc_report_dir/$suite.revision"
+    npm ci --omit=dev --ignore-scripts || exit
+    npm install --no-save --omit=dev --ignore-scripts "$vc_suite_root/vc-test-suite-implementations" || exit
     # JSON reporter is the unambiguous source of passing/failing/pending counts.
     # Direct mocha invocation avoids pretest and package-level reporter options.
-    ./node_modules/.bin/mocha --no-config --no-package tests/ --reporter json \
+    ./node_modules/.bin/mocha --no-config --no-package tests/ --fail-zero --reporter json \
       --reporter-options "output=$vc_report_dir/$suite.json" \
-      --timeout 15000 --preserve-symlinks >"$vc_report_dir/$suite.log" 2>&1
-  ) || vc_failed=1
+      --timeout 15000 --preserve-symlinks
+  ) >"$vc_report_dir/$suite.log" 2>&1 || vc_failed=1
 done
 python3 - "$vc_report_dir" <<'PY'
 import json,pathlib,sys
-root=pathlib.Path(sys.argv[1]); counts={}
+root=pathlib.Path(sys.argv[1]); counts={}; missing=[]
 for name in ['vc-data-model-2.0-test-suite','vc-di-eddsa-test-suite']:
- report=json.loads((root/(name+'.json')).read_text())
+ path=root/(name+'.json')
+ if not path.is_file():
+  missing.append(name)
+  continue
+ report=json.loads(path.read_text())
  stats=report['stats']
  counts[name]={k:stats[k] for k in ['tests','passes','failures','pending']}
  print(name, json.dumps(counts[name]))
 (root/'counts.json').write_text(json.dumps(counts,indent=2)+'\n')
+if missing:
+ raise SystemExit(f'Missing suite reports: {", ".join(missing)}. See suite logs in {root}.')
 PY
 exit "$vc_failed"

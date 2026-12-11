@@ -191,6 +191,68 @@ async fn suite_presentation_requests_verify_all_proofs() {
 }
 
 #[tokio::test]
+async fn presentation_domain_options_match_the_signed_set() {
+    let app = app();
+    let signer = TestSigner::new();
+    let mut vp = presentation();
+    let mut proof = signer.proof("authentication");
+    proof["challenge"] = CHALLENGE.into();
+    proof["domain"] = json!([DOMAIN, "other.example"]);
+    vp["proof"] = signer.sign(&vp, proof);
+    for (domain, error) in [
+        (json!(["other.example", DOMAIN]), None),
+        (
+            json!(DOMAIN),
+            Some("proof does not match requested options"),
+        ),
+        (
+            json!([DOMAIN, "extra.example"]),
+            Some("proof does not match requested options"),
+        ),
+        (
+            json!([]),
+            Some("domain must be a string or a nonempty set of strings"),
+        ),
+        (
+            json!([DOMAIN, false]),
+            Some("domain must be a string or a nonempty set of strings"),
+        ),
+    ] {
+        let (status, body) = post(
+            &app,
+            "/presentations/verify",
+            json!({"verifiablePresentation":vp,"options":{"domain":domain,"challenge":CHALLENGE}}),
+        )
+        .await;
+        if let Some(error) = error {
+            rejected(status, &body);
+            assert_eq!(body["message"], error);
+        } else {
+            accepted(status, &body);
+        }
+    }
+
+    let mut single = signer.presentation(presentation());
+    let (status, body) = post(
+        &app,
+        "/presentations/verify",
+        json!({"verifiablePresentation":single,"options":{"domain":[DOMAIN],"challenge":CHALLENGE}}),
+    )
+    .await;
+    accepted(status, &body);
+
+    single["proof"]["domain"] = json!([DOMAIN, "extra.example"]);
+    let (status, body) = post(
+        &app,
+        "/presentations/verify",
+        json!({"verifiablePresentation":single,"options":{"domain":[DOMAIN,"extra.example"],"challenge":CHALLENGE}}),
+    )
+    .await;
+    rejected(status, &body);
+    assert_eq!(body["message"], "proof verification failed");
+}
+
+#[tokio::test]
 async fn suite_presentation_model_inputs() {
     let app = app();
     let signer = TestSigner::new();
@@ -840,6 +902,80 @@ async fn github_context_bytes_match_the_suite_digests_and_preserve_jsonld() {
     vp["verifiableCredential"] = json!([vc]);
     let (status, body) = verify_vp(&reformatted_app, signer.presentation(vp)).await;
     accepted(status, &body);
+}
+
+#[tokio::test]
+async fn related_resource_digest_sets_and_multihashes_are_preserved() {
+    let app = app();
+    let id = "https://www.w3.org/ns/credentials/v2";
+    let documents = context_documents();
+    let bytes = documents[id].as_bytes();
+    let mut sha384_multihash = vec![0x20, 48];
+    sha384_multihash.extend(Sha384::digest(bytes));
+    let mut sha512_multihash = vec![0x13, 64];
+    sha512_multihash.extend(Sha512::digest(bytes));
+    let descriptor = json!({
+        "id": id,
+        "mediaType": "application/ld+json",
+        "digestSRI": [
+            format!("sha256-{}", STANDARD.encode(Sha256::digest(bytes))),
+            format!("sha384-{}", STANDARD.encode(Sha384::digest(bytes)))
+        ],
+        "digestMultibase": [
+            "uEiBZlVztZpfWHgPyslVv6-UwirFoQoRvW1htfx963sknNA",
+            format!("z{}", bs58::encode(&sha384_multihash).into_string()),
+            format!("u{}", URL_SAFE_NO_PAD.encode(&sha512_multihash))
+        ]
+    });
+    for id in [id, "https://unavailable.example/resource"] {
+        let mut input = credential();
+        input["relatedResource"] = descriptor.clone();
+        input["relatedResource"]["id"] = id.into();
+        let signed = issue(&app, input.clone()).await;
+        assert_eq!(signed["relatedResource"], input["relatedResource"]);
+        let (status, body) = post(
+            &app,
+            "/credentials/verify",
+            json!({"verifiableCredential":signed}),
+        )
+        .await;
+        accepted(status, &body);
+    }
+
+    let mut input = credential();
+    input["relatedResource"] = descriptor;
+    let issued = issue(&app, input.clone()).await;
+    sha512_multihash[2] ^= 1;
+    let wrong_hash = format!("u{}", URL_SAFE_NO_PAD.encode(&sha512_multihash));
+    for (path, field, mut document) in [
+        ("/credentials/issue", "credential", input.clone()),
+        ("/credentials/verify", "verifiableCredential", issued),
+    ] {
+        document["relatedResource"]["digestMultibase"][2] = wrong_hash.clone().into();
+        let (status, body) = post(&app, path, json!({field:document})).await;
+        rejected(status, &body);
+        assert_eq!(
+            body["message"],
+            "relatedResource digestMultibase mismatch for held resource"
+        );
+    }
+
+    for (index, invalid) in [(0, 0x11), (1, 63)] {
+        let mut malformed = sha512_multihash.clone();
+        malformed[index] = invalid;
+        input["relatedResource"]["digestMultibase"][2] =
+            format!("u{}", URL_SAFE_NO_PAD.encode(malformed)).into();
+        let (status, body) = post(&app, "/credentials/issue", json!({"credential":input})).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], "invalid relatedResource digestMultibase");
+    }
+
+    for invalid in [json!([]), json!(["z".to_owned() + &"1".repeat(92)])] {
+        input["relatedResource"]["digestMultibase"] = invalid;
+        let (status, body) = post(&app, "/credentials/issue", json!({"credential":input})).await;
+        rejected(status, &body);
+        assert_eq!(body["message"], "invalid relatedResource digestMultibase");
+    }
 }
 
 #[tokio::test]

@@ -1,0 +1,41 @@
+name: VC-API interoperability
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - '.github/workflows/vc-api-interop.yml'
+      - 'crates/sparq-vc/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  w3c-suites:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+      - name: Run the pinned W3C suites
+        env:
+          VC_SUITE_ROOT: ${{ runner.temp }}/sparq-vc-suites
+          VC_REPORT_DIR: ${{ runner.temp }}/sparq-vc-reports
+        run: |
+          git config --global url.https://github.com/.insteadOf ssh://git@github.com/
+          bash crates/sparq-vc/vercel/run-w3c-suites.sh
+      - name: Upload W3C suite evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: vc-api-w3c-reports
+          path: ${{ runner.temp }}/sparq-vc-reports/
+          if-no-files-found: error
