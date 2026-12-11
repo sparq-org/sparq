@@ -382,6 +382,104 @@ fn replay_drop_create_over_a_later_slot_wal() {
 }
 
 #[test]
+fn checkpoints_append_layout_changes_and_reopen_wal_only_slots() {
+    let tmp = TempDir::new();
+    let (mut graph, mut model) = seed(&tmp.0);
+    let path = tmp.0.join(NAMED_MANIFEST);
+    commit(&mut graph, &resolve(&mut model, &[(0, 4, 1)]));
+    graph.clear_txn().unwrap();
+    let original = std::fs::read(&path).unwrap();
+    commit(&mut graph, &resolve(&mut model, &[(5, 4, 2), (4, 5, 0)]));
+    graph.clear_txn().unwrap();
+    let appended = std::fs::read(&path).unwrap();
+    assert!(appended.len() > original.len() && appended.starts_with(&original));
+    assert!(!tmp.0.join("named/3").exists(), "the first incarnation was dropped");
+    let files = |slot: &str| {
+        std::fs::read_dir(tmp.0.join(NAMED_SUBDIR).join(slot))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(files("4"), BTreeSet::from([STORE_MARKER.into(), "wal.log".into()]));
+    assert_eq!(files("5"), BTreeSet::from([STORE_MARKER.into()]));
+    graph.close().unwrap();
+
+    let reader = Graph::open_read_only(&tmp.0).unwrap();
+    assert_eq!(state(&reader), expected(&model));
+    assert_eq!(Graph::open(&tmp.0).err().unwrap().kind(), std::io::ErrorKind::WouldBlock);
+    drop(reader);
+    let mut reopened = Graph::open(&tmp.0).unwrap();
+    assert_eq!(state(&reopened), expected(&model));
+    assert_eq!(files("5"), BTreeSet::from([STORE_MARKER.into()]));
+
+    // A WAL-only child can subsequently own an independent transaction.
+    let index = reopened.named_graph_index(&name(5)).unwrap();
+    commit(&mut reopened.named[index].1, &[TxnOp::Insert {
+        slot: None,
+        triple: triple(3),
+    }]);
+    model.get_mut(&5).unwrap().insert(3);
+    reopened.compact().unwrap();
+    reopened.close().unwrap();
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn replay_recovers_before_during_and_after_manifest_append() {
+    for publication in ["old", "torn", "published"] {
+        let tmp = TempDir::new();
+        let (mut graph, mut model) = seed(&tmp.0);
+        commit(&mut graph, &resolve(&mut model, &[(0, 4, 1)]));
+        graph.clear_txn().unwrap();
+        let path = tmp.0.join(NAMED_MANIFEST);
+        let previous = std::fs::metadata(&path).unwrap().len();
+        commit(&mut graph, &resolve(&mut model, &[(2, 1, 0), (5, 4, 2), (0, 5, 3)]));
+        let cut = if publication == "published" { TxnJournal::path(&tmp.0) } else { path.clone() };
+        fault::fail_when(move |step, path| step == "sync-data" && path == cut);
+        assert!(graph.clear_txn().is_err());
+        assert_eq!(fault::disarm(), 1);
+        drop(graph);
+
+        // The retained redo still covers these updates. Model the original
+        // manifest, a prefix of the append, or the fully synced publication.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let complete = file.metadata().unwrap().len();
+        assert!(complete > previous + 12);
+        let length = match publication {
+            "old" => previous,
+            "torn" => complete - 1,
+            _ => complete,
+        };
+        file.set_len(length).unwrap();
+        drop(file);
+        let reader = Graph::open_read_only(&tmp.0).unwrap();
+        assert_eq!(state(&reader), expected(&model));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), length);
+        drop(reader);
+        assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+        assert_eq!(TxnJournal::path(&tmp.0).metadata().unwrap().len(), 0);
+        assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn append_does_not_change_a_hard_linked_manifest() {
+    let tmp = TempDir::new();
+    let (mut graph, mut model) = seed(&tmp.0);
+    commit(&mut graph, &resolve(&mut model, &[(0, 4, 1)]));
+    graph.clear_txn().unwrap();
+    let path = tmp.0.join(NAMED_MANIFEST);
+    let copy = tmp.0.join("checkpoint-copy");
+    let previous = std::fs::read(&path).unwrap();
+    std::fs::hard_link(&path, &copy).unwrap();
+    commit(&mut graph, &resolve(&mut model, &[(5, 4, 2)]));
+    graph.close().unwrap();
+    assert_eq!(std::fs::read(copy).unwrap(), previous);
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
 fn switching_between_parent_and_child_journals_preserves_order() {
     let tmp = TempDir::new();
     let (mut graph, _) = seed(&tmp.0);

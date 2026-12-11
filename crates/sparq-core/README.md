@@ -45,7 +45,7 @@ Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
 still applies. A directory has one writable holder (`dir_lock`); read-only opens share it among
-readers. A second conflicting holder gets `WouldBlock`. Named graphs use manifest-recorded slots; create and drop change only their own entries. Removing a child from memory keeps its persisted entry. Writable opens validate the layout before cleaning undeclared slots; read-only opens leave them alone. Saves, builds and manifest publication sync root files and caches.
+readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes and store new slots with an empty-base marker and a WAL. Removing a child from memory keeps its persisted entry. Writable opens validate the layout before cleaning undeclared slots. Read-only opens leave them alone. Full saves and builds sync their index files and caches.
 Ownership checks are advisory; concurrently creating nested stores or racing filesystem changes is unsupported. See the [data-formats guide](../../skills/data-formats/SKILL.md).
 
 ## ✨ Features

@@ -13,7 +13,7 @@ pub(crate) const JOURNAL_CHECKPOINT_BYTES: u64 = 128 * 1024;
 pub(super) struct Pending {
     wals: BTreeMap<PathBuf, DirtyWal>,
     journals: BTreeSet<PathBuf>,
-    manifests: BTreeMap<PathBuf, NamedManifest>,
+    manifests: BTreeMap<PathBuf, named_append::Changes>,
     created: BTreeSet<PathBuf>,
     removed: BTreeSet<PathBuf>,
 }
@@ -65,30 +65,23 @@ impl TreeState {
         pending.journals.insert(TxnJournal::path(&journal.dir));
     }
 
-    pub(super) fn defer_create(
-        &self,
-        dir: &Path,
-        slot: u32,
-        name: &Term,
-        next_slot: u32,
-    ) -> std::io::Result<()> {
+    pub(super) fn defer_create(&self, dir: &Path, slot: u32, name: &Term) -> std::io::Result<()> {
         let mut pending = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        let manifest = pending.manifest(dir)?;
-        manifest.entries.push((slot, name.clone()));
-        manifest.next_slot = next_slot;
+        pending
+            .layout_changes(dir)?
+            .added
+            .push((slot, name.clone()));
         pending
             .created
             .insert(dir.join(NAMED_SUBDIR).join(slot.to_string()));
         Ok(())
     }
 
-    pub(super) fn defer_drop(&self, dir: &Path, slot: u32, next_slot: u32) -> std::io::Result<()> {
+    pub(super) fn defer_drop(&self, dir: &Path, slot: u32) -> std::io::Result<()> {
         let path = dir.join(NAMED_SUBDIR).join(slot.to_string());
         check_dir_tree_removable(&path)?;
         let mut pending = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        let manifest = pending.manifest(dir)?;
-        manifest.entries.retain(|(id, _)| *id != slot);
-        manifest.next_slot = next_slot;
+        pending.layout_changes(dir)?.dropped.push(slot);
         pending.removed.insert(path.clone());
         self.record_replacement(&path);
         Ok(())
@@ -102,7 +95,9 @@ impl TreeState {
             .journals
             .iter()
             .try_fold(false, |due, path| {
-                Ok::<_, std::io::Error>(due || std::fs::metadata(path)?.len() >= JOURNAL_CHECKPOINT_BYTES)
+                Ok::<_, std::io::Error>(
+                    due || std::fs::metadata(path)?.len() >= JOURNAL_CHECKPOINT_BYTES,
+                )
             })?;
         if due {
             self.checkpoint()?;
@@ -138,7 +133,7 @@ impl TreeState {
 }
 
 impl Pending {
-    fn manifest(&mut self, dir: &Path) -> std::io::Result<&mut NamedManifest> {
+    fn layout_changes(&mut self, dir: &Path) -> std::io::Result<&mut named_append::Changes> {
         // FreshFile cannot publish through a directory at its temporary path. Detect
         // that obstruction while materializing, preserving the caller's fail-closed
         // response even though the actual manifest publication is deferred.
@@ -153,33 +148,25 @@ impl Pending {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        if !self.manifests.contains_key(dir) {
-            self.manifests.insert(
-                dir.to_path_buf(),
-                read_named_manifest(dir)?.unwrap_or(NamedManifest {
-                    entries: Vec::new(),
-                    next_slot: 0,
-                }),
-            );
-        }
-        Ok(self.manifests.get_mut(dir).expect("inserted manifest"))
+        Ok(self.manifests.entry(dir.to_path_buf()).or_default())
+    }
+
+    fn retired(&self, dir: &Path) -> bool {
+        dir.ancestors().any(|path| self.removed.contains(path))
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         if self.journals.is_empty() {
             return Ok(());
         }
-        // New slots have WALs but no published base yet. The empty base plus the WAL
-        // represents the complete slot; never save the live overlay into that base.
+        // Publish the empty-base marker before the slot is declared. Its WAL
+        // represents the slot's contents until a compaction saves a full base.
         for dir in &self.created {
-            if !self.removed.iter().any(|removed| dir.starts_with(removed)) {
-                let empty = Graph::new();
-                write_store_marker(dir, Role::Child)?;
-                empty.store.save(dir)?;
-                empty.dict.save_mmap(dir)?;
-                stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), 0, &empty.numerics)?;
-                stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), 0, &empty.temporals)?;
-                fsync_files_in(dir)?;
+            if !self.retired(dir) {
+                write_fresh(
+                    &dir.join(STORE_MARKER),
+                    format!("child-wal {}\n", random_id()).as_bytes(),
+                )?;
             }
         }
         for (path, wal) in &self.wals {
@@ -191,7 +178,11 @@ impl Pending {
         let mut manifests: Vec<_> = self.manifests.iter().collect();
         manifests.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.components().count()));
         for (dir, manifest) in manifests {
-            publish_named_manifest(dir, &[], &manifest.entries, manifest.next_slot)?;
+            if !self.retired(dir) {
+                fsync_dir(&dir.join(NAMED_SUBDIR))?;
+                fsync_dir(dir)?;
+                manifest.publish(dir)?;
+            }
         }
         // WAL synchronization is complete before removing slots.
         self.wals.clear();

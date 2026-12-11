@@ -230,6 +230,9 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+Journal checkpoints can upgrade the index's named-graph manifest. Keep a pre-upgrade
+backup or prepare a full index image before running an older binary against the data
+directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
 
 ### How to run the P0-9 measurement
 

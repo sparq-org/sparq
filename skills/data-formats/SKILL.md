@@ -118,8 +118,11 @@ A failed sync can leave a prefix of unacknowledged frames for recovery.
 A group failure freezes the tree: discard the handle and reopen. Dropping an
 unfinished group does not checkpoint its uncommitted memory. In-memory groups are no-ops.
 
-`clear_txn()` requests an immediate checkpoint: dirty WALs, new slot bases, manifest
-and directory entries become durable before the journal is truncated and synced.
+`clear_txn()` requests an immediate checkpoint. New slots created within a transaction
+use an empty-base marker and a log for their triples. Checkpoint syncs the affected WALs,
+slot directories and manifest changes before truncating the journal. The first layout
+checkpoint on an older manifest writes a version-3 image. Subsequent layout checkpoints
+append only the slot changes. Compaction writes a fresh full image.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
 writable open checkpoints after ordered replay. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
