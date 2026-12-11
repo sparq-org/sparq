@@ -29,6 +29,8 @@ mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
+mod child_base;
+#[cfg(feature = "mmap")]
 mod named_append;
 #[cfg(feature = "mmap")]
 mod group;
@@ -2218,7 +2220,20 @@ impl Graph {
     /// graph or its root). The store marker is written first.
     #[cfg(feature = "mmap")]
     fn save_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, false)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_image(
+        &self,
+        dir: &std::path::Path,
+        role: Role,
+        pack_children: bool,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        if pack_children && role == Role::Child && child_base::try_save(self, dir)? {
+            return self.save_named(dir, false, pack_children);
+        }
         write_store_marker(dir, role)?;
         self.store.save(dir)?; // folds any delta-overlay into the persisted permutations
         self.dict.save_mmap(dir)?; // includes appended (delta-overlay) terms
@@ -2229,7 +2244,7 @@ impl Graph {
         let n = self.dict.len();
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        self.save_named(dir, false)
+        self.save_named(dir, false, pack_children)
     }
 
     /// Like [`save`](Self::save) but persists the permutation indexes BLOCK-COMPRESSED
@@ -2294,7 +2309,7 @@ impl Graph {
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
         // (sq-3ui0) Named graphs are persisted block-compressed too.
-        self.save_named(dir, true)
+        self.save_named(dir, true, false)
     }
 
     /// (sq-3ui0, gh-45) Persists every named graph under `dir/named/<i>/` and
@@ -2309,7 +2324,7 @@ impl Graph {
     /// sub-graphs behind; when there are none we remove both the subtree and the manifest
     /// so a graph that lost all its named graphs persists as a clean default-only directory.
     #[cfg(feature = "mmap")]
-    fn save_named(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
+    fn save_named(&self, dir: &std::path::Path, compressed: bool, pack_children: bool) -> std::io::Result<()> {
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
@@ -2327,7 +2342,7 @@ impl Graph {
             if compressed {
                 sub.save_compressed_unlocked(&sub_dir, Role::Child)?;
             } else {
-                sub.save_unlocked(&sub_dir, Role::Child)?;
+                sub.save_image(&sub_dir, Role::Child, pack_children)?;
             }
         }
         // Publish the manifest after syncing the complete fresh image. Fresh slot ids use
@@ -2521,16 +2536,25 @@ impl Graph {
         if writable && marker.is_none() && holds_store_files(dir) {
             write_store_marker(dir, role)?;
         }
-        let wal_base = role == Role::Child && marker.is_some_and(|m| m.wal_base);
-        let (dict, store, numerics, temporals) = if wal_base {
-            (
+        let base = if role == Role::Child {
+            marker.map_or(ChildBase::Full, |m| m.base)
+        } else {
+            ChildBase::Full
+        };
+        let (dict, store, numerics, temporals) = match base {
+            ChildBase::Wal => (
                 Dict::new(),
                 TripleStore::from_triples(Vec::new()),
                 NumData::Owned(Vec::new()),
                 TempData::Owned(Vec::new()),
-            )
-        } else {
-            Self::open_base(dir, &lock)?
+            ),
+            ChildBase::Packed => {
+                let (dict, store) = child_base::open(dir)?;
+                let numerics = NumData::Owned(numerics_of(&dict));
+                let temporals = TempData::Owned(temporals_of(&dict));
+                (dict, store, numerics, temporals)
+            }
+            ChildBase::Full => Self::open_base(dir, &lock)?,
         };
         // Each named graph has its own base and WAL. A legacy default-only graph has no manifest.
         let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
@@ -2568,14 +2592,15 @@ impl Graph {
                 g.apply_delta_mem(&[], &[t]);
             }
         }
-        g.wal = WriteState::Durable(if wal_base { Wal::new(dir) } else { Wal::open(dir)? });
-        g.txn = Some(if wal_base { TxnJournal::new(dir, true) } else { TxnJournal::open(dir)? });
+        let lazy_logs = base != ChildBase::Full;
+        g.wal = WriteState::Durable(if lazy_logs { Wal::new(dir) } else { Wal::open(dir)? });
+        g.txn = Some(if lazy_logs { TxnJournal::new(dir, true) } else { TxnJournal::open(dir)? });
         g.share_tree();
         // WALs may contain prefixes of materialization. Redo the retained journal in order.
         let txn_ops = TxnJournal::replay(dir)?;
         let retained = match std::fs::metadata(TxnJournal::path(dir)) {
             Ok(meta) => meta.len() != 0,
-            Err(e) if wal_base && e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) if lazy_logs && e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
         if retained {
@@ -4256,7 +4281,9 @@ impl Graph {
             let child = &self.named[idx].1;
             let named_dir = dir.join(NAMED_SUBDIR);
             let slot = child.named_slot_in(&named_dir).ok_or("named graph has no durable slot")?;
-            self.tree.defer_drop(dir, slot).map_err(|e| e.to_string())?;
+            let live_bytes = self.named_index.manifest_entry_bytes
+                - named_append::entry_bytes(&self.named[idx].0);
+            self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
             self.remove_named_at(idx);
             return Ok(true);
         }
@@ -4576,7 +4603,9 @@ impl Graph {
                 g.tree = std::sync::Arc::clone(&self.tree);
                 g.generation = self.tree.generation();
                 g.lock = self.lock.clone();
-                let created = self.tree.defer_create(&dir, slot, name);
+                let live_bytes =
+                    self.named_index.manifest_entry_bytes + named_append::entry_bytes(name);
+                let created = self.tree.defer_create(&dir, slot, name, live_bytes);
                 self.freeze_on_err(created.map_err(|e| e.to_string()), "creating a named graph")?;
                 self.push_named(name.clone(), g);
                 return Ok(self.named.len() - 1);
@@ -4653,8 +4682,9 @@ impl Graph {
     /// terms only referenced by deleted triples linger until a full reload (cheap, and
     /// it keeps compaction O(triples) with no re-interning). For a directory-backed
     /// graph the new base is persisted ATOMICALLY (written to a fresh sibling directory,
-    /// then swapped in via rename) and the write-ahead log truncated; the graph re-opens
-    /// memory-mapped from the new base. Staging refusals retain the overlay and log for retry.
+    /// then swapped in via rename) and the write-ahead log truncated. Small named graphs
+    /// can reopen from a packed base with the same dictionary IDs.
+    /// Staging refusals retain the overlay and log for retry.
     /// Refused while the txn journal is poisoned
     /// ([`Graph::poison_txn`]), as the new base would start a journal without its frame.
     pub fn compact(&mut self) -> Result<(), String> {
@@ -4827,13 +4857,13 @@ impl Graph {
     ///
     /// If a crash interrupts the swap, [`recover_compaction`] (run on every [`open`](Self::open))
     /// deterministically completes or rolls it back from the surviving sibling. The graph is then
-    /// re-opened memory-mapped from the new base with a fresh, empty WAL.
+    /// re-opened from the new base with a fresh, empty WAL.
     #[cfg(feature = "mmap")]
     fn persist_swap(&mut self, dir: &std::path::Path) -> Result<(), String> {
         // The shared crash-safe swap, writing `self`'s CURRENT image as the new base, then
         // adopting the re-opened directory-backed graph in place. (sq-ft7u)
         debug_assert_eq!(self.persist_dir().as_deref(), Some(dir));
-        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_unlocked(new_dir, role))
+        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_image(new_dir, role, true))
             .map_err(|e| e.to_string())
     }
 
@@ -5755,11 +5785,19 @@ const STORE_MARKER: &str = "sparq-store";
 
 /// What a store marker records.
 #[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChildBase {
+    Full,
+    Wal,
+    Packed,
+}
+
+#[cfg(feature = "mmap")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Marker {
     role: Role,
     id: Option<String>,
-    wal_base: bool,
+    base: ChildBase,
 }
 
 #[cfg(feature = "mmap")]
@@ -5785,7 +5823,7 @@ fn write_store_marker(dir: &std::path::Path, role: Role) -> std::io::Result<Stri
         Some(Marker {
             role: r,
             id: Some(id),
-            wal_base: false,
+            base: ChildBase::Full,
         }) if r == role => return Ok(id),
         Some(Marker { id: Some(id), .. }) => id,
         _ => random_id(),
@@ -5841,13 +5879,14 @@ fn read_marker(dir: &std::path::Path) -> std::io::Result<Option<Marker>> {
         Some(_) => return Err(invalid()),
         None => (text, None),
     };
-    let (role, wal_base) = match role {
-        "root" => (Role::Root, false),
-        "child" => (Role::Child, false),
-        "child-wal" if id.is_some() => (Role::Child, true),
+    let (role, base) = match role {
+        "root" => (Role::Root, ChildBase::Full),
+        "child" => (Role::Child, ChildBase::Full),
+        "child-wal" if id.is_some() => (Role::Child, ChildBase::Wal),
+        "child-packed" if id.is_some() => (Role::Child, ChildBase::Packed),
         _ => return Err(invalid()),
     };
-    Ok(Some(Marker { role, id, wal_base }))
+    Ok(Some(Marker { role, id, base }))
 }
 
 /// The [`Role`] the marker in `dir` records ([`read_marker`]).
@@ -7714,6 +7753,14 @@ fn read_named_manifest_inner(
         return Err(bad("bad magic (not a named-graph manifest)"));
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let stable = if version == named_append::VERSION
+        && path.file_name().is_some_and(|n| n == NAMED_MANIFEST)
+    {
+        named_append::stable_boundary(path, bytes.len(), repair_tail)?
+    } else {
+        None
+    };
+    let prefix = &bytes[..stable.unwrap_or(bytes.len())];
     let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
     let (header_len, entry_bytes, versioned) = match version {
         NAMED_FORMAT_VERSION | named_append::VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
@@ -7727,7 +7774,7 @@ fn read_named_manifest_inner(
     if bytes.len() < header_len {
         return Err(bad("manifest too short for header"));
     }
-    let remaining = bytes.len() - header_len;
+    let remaining = prefix.len() - header_len;
     let mut entries: Vec<(u32, Term)> = Vec::new();
     entries
         .try_reserve(count.min(remaining / entry_bytes))
@@ -7736,7 +7783,7 @@ fn read_named_manifest_inner(
     let mut pos = header_len;
     for i in 0..count {
         let slot = if versioned {
-            if pos + 4 > bytes.len() {
+            if pos + 4 > prefix.len() {
                 return Err(bad("an entry's slot id runs past the manifest"));
             }
             let slot = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes"));
@@ -7746,7 +7793,7 @@ fn read_named_manifest_inner(
             // Version 1: the slot IS the position, which its contiguous layout guarantees.
             u32::try_from(i).map_err(|_| bad("more entries than a slot id can hold"))?
         };
-        let (name, next) = decode_graph_name(&bytes, pos).map_err(|m| bad(&m))?;
+        let (name, next) = decode_graph_name(prefix, pos).map_err(|m| bad(&m))?;
         pos = next;
         // Require unique slots in the decoded manifest.
         if !seen_slots.insert(slot) {
@@ -7775,8 +7822,11 @@ fn read_named_manifest_inner(
         _ => next_slot,
     };
     if version == named_append::VERSION {
-        return named_append::read_tail(path, &bytes[pos..], pos, entries, next_slot, repair_tail)
-            .map(Some);
+        let manifest = named_append::read_tail(path, &prefix[pos..], entries, next_slot)?;
+        if repair_tail && stable.is_some() {
+            named_append::repair(path, prefix)?;
+        }
+        return Ok(Some(manifest));
     }
     Ok(Some(NamedManifest { entries, next_slot }))
 }
@@ -8118,7 +8168,12 @@ impl Wal {
     /// Empties the log (after a compaction persisted the folded base).
     fn truncate(&mut self) -> std::io::Result<()> {
         fault_point("wal-truncate", &self.dir)?;
-        truncate_log(&mut open_log(&Self::path(&self.dir))?)
+        let path = Self::path(&self.dir);
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(mut file) => truncate_log(&mut file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads `dir`'s log into `(is_insert, triple)` ops in append order, batch by batch.
@@ -8857,9 +8912,17 @@ impl TxnJournal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),
         };
-        let (ops, good) = scan_committed_frames(
-            &path,
-            &bytes,
+        let (ops, good) = Self::scan(&path, &bytes)?;
+        if truncate {
+            truncate_torn_tail(&path, bytes.len(), good)?;
+        }
+        Ok(ops)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<TxnOp>, usize)> {
+        scan_committed_frames(
+            path,
+            bytes,
             2,
             |magic| {
                 if magic == Self::TXN_MAGIC || magic == Self::TXN_MAGIC_V1 {
@@ -8881,19 +8944,19 @@ impl TxnJournal {
                 let existence_ops_allowed = magic == Self::TXN_MAGIC;
                 if *pos >= body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record header runs past the body",
                     ));
                 }
                 let op = body[*pos];
                 let (slot, after_slot) =
-                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(&path, &m))?;
+                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(path, &m))?;
                 *pos = after_slot;
                 // Existence records require a named slot and the current frame format.
                 if op == Self::CREATE || op == Self::DROP {
                     let Some(name) = slot.filter(|_| existence_ops_allowed) else {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             "a graph-existence record has no named graph, or appears in a frame format without existence records",
                         ));
                     };
@@ -8908,7 +8971,7 @@ impl TxnJournal {
                     Self::DELETE => false,
                     other => {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             &format!(
                                 "record opcode {} is not insert, delete, create or drop",
                                 other
@@ -8918,7 +8981,7 @@ impl TxnJournal {
                 };
                 if *pos + 4 > body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record length runs past the body",
                     ));
                 }
@@ -8926,11 +8989,11 @@ impl TxnJournal {
                     u32::from_le_bytes(body[*pos..*pos + 4].try_into().expect("4 bytes")) as usize;
                 let start = *pos + 4;
                 let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    return Err(committed_body_error(&path, "a record runs past the body"));
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
                 let Some(triple) = parse_nt_record(&body[start..end]) else {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record is not one readable N-Triples statement",
                     ));
                 };
@@ -8941,11 +9004,7 @@ impl TxnJournal {
                     TxnOp::Delete { slot, triple }
                 })
             },
-        )?;
-        if truncate {
-            truncate_torn_tail(&path, bytes.len(), good)?;
-        }
-        Ok(ops)
+        )
     }
 }
 

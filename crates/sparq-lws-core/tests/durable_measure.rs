@@ -3,12 +3,14 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::process::{Directory, Process};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
+use sparq_lws_core::ldp::content::{parse_to_triples, RdfFormat};
 use sparq_lws_core::store::{blob_fs::FsBlobStore, CompositeStore, EmbeddedSparqClient, Store};
 
 struct Fixture {
@@ -137,6 +139,45 @@ fn body(id: usize) -> Vec<u8> {
     format!("{id:016x}{}", "x".repeat(112)).into_bytes()
 }
 
+async fn verify_recovery(fixture: &Fixture, count: usize) {
+    // Check acknowledged bytes through the reopened index and filesystem blob store.
+    for id in [0, count / 2, count - 1] {
+        let response = fixture
+            .request(Method::GET, &format!("/resource-{id:06}.bin"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "recovered {id}");
+        assert_eq!(response.bytes().await.unwrap().as_ref(), body(id));
+    }
+    let container = format!("{}/", fixture.base);
+    let response = fixture
+        .request(Method::GET, "/")
+        .header("Accept", "text/turtle")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "recovered container");
+    let triples = parse_to_triples(
+        RdfFormat::Turtle,
+        &response.bytes().await.unwrap(),
+        &container,
+    )
+    .unwrap();
+    let members: HashSet<_> = triples
+        .into_iter()
+        .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/ldp#contains")
+        .map(|t| t.object)
+        .collect();
+    for id in 0..count {
+        let iri = oxrdf::NamedNode::new(format!("{container}resource-{id:06}.bin")).unwrap();
+        assert!(
+            members.contains(&iri.into()),
+            "missing membership for resource {id}"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "manual disk measurement; see solid-lws-server skill P0-9 instructions"]
 async fn durable_resource_measurement() {
@@ -180,16 +221,13 @@ async fn durable_resource_measurement() {
     let files = file_count(&index);
     assert!(files > 0 && index.join("sparq.lock").is_file());
     let (server, restart) = boot(&fixture).await;
-    // Check acknowledged bytes through the reopened index and filesystem blob store.
-    for id in [0, count / 2, count - 1] {
-        let response = fixture
-            .request(Method::GET, &format!("/resource-{id:06}.bin"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "recovered {id}");
-        assert_eq!(response.bytes().await.unwrap().as_ref(), body(id));
-    }
+    verify_recovery(&fixture, count).await;
+    // Exercise the same compaction used in a normal native shutdown, on the
+    // populated index. Keep the shutdown and the verification outside restart timing.
+    server.stop_with_timeout(Duration::from_secs(300));
+    let compacted_files = file_count(&index);
+    let (server, compacted_restart) = boot(&fixture).await;
+    verify_recovery(&fixture, count).await;
     samples.sort_unstable();
     println!(
         "{}",
@@ -211,6 +249,8 @@ async fn durable_resource_measurement() {
             "restart_metric": "spawn-to-readyz after SIGKILL; warm OS page cache",
             "post_sigkill_open_ms": restart.as_secs_f64() * 1000.0,
             "kill_signal": 9,
+            "compacted_index_file_count": compacted_files,
+            "post_compaction_open_ms": compacted_restart.as_secs_f64() * 1000.0,
             "recovered_samples_checked": 3,
         })
     );

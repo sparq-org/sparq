@@ -230,9 +230,9 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
-Journal checkpoints can upgrade the index's named-graph manifest. Keep a pre-upgrade
-backup or prepare a full index image before running an older binary against the data
-directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
+Journal checkpoints can upgrade the index's named-graph manifest, and graceful shutdown
+can write packed bases for small named graphs. Keep a pre-upgrade backup or save a fresh
+index image with the current build before running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
 
 ### How to run the P0-9 measurement
 
@@ -256,10 +256,11 @@ removed data root. Default features supply `embedded-sparq` and `blob-fs`; no
 additional features are needed. The ignored test is manual and has no CI entry.
 Measured binary resources are root siblings. The JSON summary reports sequential
 PUT latency (nearest-rank percentiles, including the complete response), recursive regular-file
-count under the actual `index/` after SIGKILL, and replacement-process spawn to
-`/readyz`. Restart includes index recovery with a warm OS page cache, excludes
-post-readiness byte checks, and has a generous failure timeout. Setup is untimed;
-first, middle and last resource bytes are checked after restart. Repeat invocations
+count under the actual `index/`, and replacement-process spawn to
+`/readyz`. The harness measures restart after SIGKILL and again after SIGTERM compacts
+the populated index. Both restart timings include index recovery with a warm OS page cache.
+Setup, shutdown and verification are untimed. The harness checks every created resource's
+containment and checks the first, middle and last resource bodies after each restart. Repeat invocations
 for independent samples and retain JSON and machine details outside the repository.
 Check the process descriptor limit for large runs. A failed create aborts rather than reporting partial percentiles.
 

@@ -27,6 +27,8 @@ type Pred = Box<dyn FnMut(&str, &Path) -> bool>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Once,
+    #[cfg(unix)]
+    Permission,
     Every,
     Crash,
     FailThenCrash(usize),
@@ -60,6 +62,12 @@ fn arm(mode: Mode, pred: impl FnMut(&str, &Path) -> bool + 'static) {
 /// The first step matching `pred` fails; the rest run.
 pub(crate) fn fail_when(pred: impl FnMut(&str, &Path) -> bool + 'static) {
     arm(Mode::Once, pred);
+}
+
+/// The first matching step returns PermissionDenied.
+#[cfg(unix)]
+pub(crate) fn deny_when(pred: impl FnMut(&str, &Path) -> bool + 'static) {
+    arm(Mode::Permission, pred);
 }
 
 /// Every step matching `pred` fails.

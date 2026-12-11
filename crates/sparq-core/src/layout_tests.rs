@@ -120,10 +120,17 @@ fn log_entries_are_synced_before_first_append_returns() {
             _ => {
                 root.compact().unwrap();
                 drop(root);
-                if replacement == "fresh" {
-                    for slot in [path.clone(), path.join("named/0")] {
-                        for log in ["wal.log", "txn.log"] {
-                            std::fs::remove_file(slot.join(log)).unwrap();
+                for slot in [path.clone(), path.join("named/0")] {
+                    for log in ["wal.log", "txn.log"] {
+                        let log = slot.join(log);
+                        if replacement == "fresh" {
+                            if let Err(e) = std::fs::remove_file(log) {
+                                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                            }
+                        } else {
+                            // Packed children open their logs lazily. Exercise
+                            // reopening when empty log entries already exist too.
+                            std::fs::write(log, []).unwrap();
                         }
                     }
                 }

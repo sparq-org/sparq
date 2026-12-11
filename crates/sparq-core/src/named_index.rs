@@ -21,6 +21,8 @@ pub(super) struct Positions {
 pub(super) struct NamedIndex {
     table: HashTable<Positions>,
     hashes: NameHashes,
+    #[cfg(feature = "mmap")]
+    pub(super) manifest_entry_bytes: u64,
 }
 
 impl NamedIndex {
@@ -42,6 +44,10 @@ impl NamedIndex {
 
     pub fn append(&mut self, named: &[(Term, Graph)]) {
         let i = named.len() - 1;
+        #[cfg(feature = "mmap")]
+        {
+            self.manifest_entry_bytes += crate::named_append::entry_bytes(&named[i].0);
+        }
         let hash = self.hashes.hash_one(&named[i].0);
         if let Some(p) = self
             .table
@@ -64,6 +70,10 @@ impl NamedIndex {
     // Changing a position does not change its name's hash, so buckets can stay in place.
     pub fn remove(&mut self, named: &[(Term, Graph)], i: usize) {
         let name = &named[i].0;
+        #[cfg(feature = "mmap")]
+        {
+            self.manifest_entry_bytes -= crate::named_append::entry_bytes(name);
+        }
         let mut entry = self
             .table
             .find_entry(self.hashes.hash_one(name), |p| named[p.first].0 == *name)

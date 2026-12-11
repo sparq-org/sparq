@@ -65,23 +65,24 @@ impl TreeState {
         pending.journals.insert(TxnJournal::path(&journal.dir));
     }
 
-    pub(super) fn defer_create(&self, dir: &Path, slot: u32, name: &Term) -> std::io::Result<()> {
+    pub(super) fn defer_create(&self, dir: &Path, slot: u32, name: &Term, live_bytes: u64) -> std::io::Result<()> {
         let mut pending = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        pending
-            .layout_changes(dir)?
-            .added
-            .push((slot, name.clone()));
+        let changes = pending.layout_changes(dir)?;
+        changes.added.push((slot, name.clone()));
+        changes.live_bytes = live_bytes;
         pending
             .created
             .insert(dir.join(NAMED_SUBDIR).join(slot.to_string()));
         Ok(())
     }
 
-    pub(super) fn defer_drop(&self, dir: &Path, slot: u32) -> std::io::Result<()> {
+    pub(super) fn defer_drop(&self, dir: &Path, slot: u32, live_bytes: u64) -> std::io::Result<()> {
         let path = dir.join(NAMED_SUBDIR).join(slot.to_string());
         check_dir_tree_removable(&path)?;
         let mut pending = self.checkpoint.lock().unwrap_or_else(|e| e.into_inner());
-        pending.layout_changes(dir)?.dropped.push(slot);
+        let changes = pending.layout_changes(dir)?;
+        changes.dropped.push(slot);
+        changes.live_bytes = live_bytes;
         pending.removed.insert(path.clone());
         self.record_replacement(&path);
         Ok(())
@@ -160,7 +161,7 @@ impl Pending {
             return Ok(());
         }
         // Publish the empty-base marker before the slot is declared. Its WAL
-        // represents the slot's contents until a compaction saves a full base.
+        // represents the slot's contents until a base rewrite.
         for dir in &self.created {
             if !self.retired(dir) {
                 write_fresh(
@@ -177,11 +178,15 @@ impl Pending {
         // Children first: no parent manifest may publish an incomplete child tree.
         let mut manifests: Vec<_> = self.manifests.iter().collect();
         manifests.sort_by_key(|(dir, _)| std::cmp::Reverse(dir.components().count()));
+        // prepare_journal checkpoints before switching writers within the tree.
+        let journal = self.journals.first().expect("pending journal");
+        debug_assert_eq!(self.journals.len(), 1);
+        let mut redo = None;
         for (dir, manifest) in manifests {
             if !self.retired(dir) {
                 fsync_dir(&dir.join(NAMED_SUBDIR))?;
                 fsync_dir(dir)?;
-                manifest.publish(dir)?;
+                manifest.publish(dir, journal, &mut redo)?;
             }
         }
         // WAL synchronization is complete before removing slots.

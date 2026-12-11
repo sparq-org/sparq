@@ -121,8 +121,11 @@ unfinished group does not checkpoint its uncommitted memory. In-memory groups ar
 `clear_txn()` requests an immediate checkpoint. New slots created within a transaction
 use an empty-base marker and a log for their triples. Checkpoint syncs the affected WALs,
 slot directories and manifest changes before truncating the journal. The first layout
-checkpoint on an older manifest writes a version-3 image. Subsequent layout checkpoints
-append only the slot changes. Compaction writes a fresh full image.
+checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
+append slot changes and fold history once the manifest grows beyond a bounded share of the
+live image. When compaction rewrites the base, it folds manifest history and writes small
+named graphs in a packed base that preserves their dictionary IDs. For downgrade,
+open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
 writable open checkpoints after ordered replay. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.

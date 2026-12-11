@@ -108,8 +108,13 @@ impl Process {
 
     #[cfg(unix)]
     pub fn stop(self) {
+        self.stop_with_timeout(Duration::from_secs(20));
+    }
+
+    #[cfg(unix)]
+    pub fn stop_with_timeout(self, timeout: Duration) {
         self.signal("-TERM");
-        let output = self.finish();
+        let output = self.finish_with_timeout(timeout);
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -129,8 +134,12 @@ impl Process {
         );
     }
 
-    pub fn finish(mut self) -> Output {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    pub fn finish(self) -> Output {
+        self.finish_with_timeout(Duration::from_secs(20))
+    }
+
+    fn finish_with_timeout(mut self, timeout: Duration) -> Output {
+        let deadline = Instant::now() + timeout;
         while self.child.as_mut().unwrap().try_wait().unwrap().is_none() {
             assert!(
                 Instant::now() < deadline,
