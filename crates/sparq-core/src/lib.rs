@@ -29,6 +29,10 @@ mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
+mod child_base;
+#[cfg(feature = "mmap")]
+mod named_append;
+#[cfg(feature = "mmap")]
 mod group;
 #[cfg(all(test, feature = "mmap"))]
 mod crash;
@@ -2216,9 +2220,30 @@ impl Graph {
     /// graph or its root). The store marker is written first.
     #[cfg(feature = "mmap")]
     fn save_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Full)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_image(
+        &self,
+        dir: &std::path::Path,
+        role: Role,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
+        if matches!(layout, ImageLayout::Compact | ImageLayout::Migrate)
+            && role == Role::Child
+            && child_base::try_save(self, dir)?
+        {
+            return self.save_named(dir, layout);
+        }
         write_store_marker(dir, role)?;
-        self.store.save(dir)?; // folds any delta-overlay into the persisted permutations
+        let full_base = self.wal.log().filter(|wal| role == Role::Root || wal.full_child);
+        match (layout, full_base) {
+            (ImageLayout::Compressed, _) => self.store.save_compressed(dir)?,
+            (ImageLayout::Migrate, Some(wal)) => self.store.copy_base_permutations(&wal.dir, dir)?,
+            _ => self.store.save(dir)?, // folds any delta-overlay into the persisted permutations
+        }
         self.dict.save_mmap(dir)?; // includes appended (delta-overlay) terms
         // (sq-7ph8) STREAM the numeric/temporal caches block-by-block straight from
         // the in-RAM cache instead of materialising a whole-dictionary dense intermediate
@@ -2227,7 +2252,7 @@ impl Graph {
         let n = self.dict.len();
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        self.save_named(dir, false)
+        self.save_named(dir, layout)
     }
 
     /// Like [`save`](Self::save) but persists the permutation indexes BLOCK-COMPRESSED
@@ -2240,6 +2265,11 @@ impl Graph {
         let owned = self.lock_to_write(dir)?;
         self.tree.checkpoint()?;
         self.save_compressed_unlocked(&owned.dir, Role::Root)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_compressed_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Compressed)
     }
 
     /// The lock to hold while writing into `dir`, taken now. Refused when it is the lock this
@@ -2280,21 +2310,6 @@ impl Graph {
             .is_some_and(|own| dir_lock::same_file(&own, dir))
     }
 
-    /// [`save_compressed`](Self::save_compressed), the directory's lock already held.
-    #[cfg(feature = "mmap")]
-    fn save_compressed_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        write_store_marker(dir, role)?;
-        self.store.save_compressed(dir)?; // folds any delta-overlay, like `save`
-        self.dict.save_mmap(dir)?;
-        // (sq-7ph8) Stream the caches block-by-block — see `save` for the rationale.
-        let n = self.dict.len();
-        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
-        stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        // (sq-3ui0) Named graphs are persisted block-compressed too.
-        self.save_named(dir, true)
-    }
-
     /// (sq-3ui0, gh-45) Persists every named graph under `dir/named/<i>/` and
     /// writes the manifest `dir/named.bin` (slot ids and graph-name terms). Each
     /// sub-graph goes through the SAME [`save`](Self::save) / [`save_compressed`] machinery
@@ -2307,7 +2322,11 @@ impl Graph {
     /// sub-graphs behind; when there are none we remove both the subtree and the manifest
     /// so a graph that lost all its named graphs persists as a clean default-only directory.
     #[cfg(feature = "mmap")]
-    fn save_named(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
+    fn save_named(
+        &self,
+        dir: &std::path::Path,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
@@ -2322,11 +2341,7 @@ impl Graph {
         std::fs::create_dir_all(&named_dir)?;
         for (i, (_, sub)) in self.named.iter().enumerate() {
             let sub_dir = named_dir.join(i.to_string());
-            if compressed {
-                sub.save_compressed_unlocked(&sub_dir, Role::Child)?;
-            } else {
-                sub.save_unlocked(&sub_dir, Role::Child)?;
-            }
+            sub.save_image(&sub_dir, Role::Child, layout)?;
         }
         // Publish the manifest after syncing the complete fresh image. Fresh slot ids use
         // the saved graph order, with the next id following the last slot.
@@ -2353,42 +2368,10 @@ impl Graph {
     ) -> std::io::Result<(Vec<(Term, Graph)>, u32)> {
         let named_dir = dir.join(NAMED_SUBDIR);
         check_named_container(&named_dir)?;
-        let manifest = read_named_manifest(dir)?.unwrap_or(NamedManifest {
-            entries: Vec::new(),
-            next_slot: 0,
-        });
-        // Check every declared slot before recovering recorded child swaps or sweeping.
-        for (slot, _) in &manifest.entries {
-            let sub_dir = named_dir.join(slot.to_string());
-            match check_named_slot(&sub_dir) {
-                Ok(()) => {}
-                Err(e) if writable && e.kind() == std::io::ErrorKind::NotFound => {
-                    let mut recorded_child = false;
-                    for kind in ["compact-new", "compact-old"] {
-                        let staged = staging_path(&sub_dir, kind);
-                        if let Ok(Some(marker)) = read_marker(&staged) {
-                            if marker.role == Role::Child && marker.id.is_some() {
-                                if let Some((record_kind, owner)) = read_staging_record(&staged)? {
-                                    recorded_child |=
-                                        record_kind == kind && marker.id.as_ref() == Some(&owner);
-                                }
-                            }
-                        }
-                    }
-                    if !recorded_child {
-                        return Err(e);
-                    }
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        if writable {
-            for (slot, _) in &manifest.entries {
-                let sub_dir = named_dir.join(slot.to_string());
-                recover_compaction(&sub_dir)?;
-                check_named_slot(&sub_dir)?;
-            }
-        }
+        let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?
+            .unwrap_or(NamedManifest { entries: Vec::new(), next_slot: 0 });
+        // open_dir validated the declared tree before recovery. Each child's
+        // open recovers its swap and checks the restored directory.
         let mut out = Vec::new();
         out.try_reserve(manifest.entries.len())
             .map_err(std::io::Error::other)?;
@@ -2423,6 +2406,8 @@ impl Graph {
     /// link is an error) and that one path is used for the lock, the log, crash recovery and
     /// later swaps. The directory of a named graph inside another graph (`<root>/named/<i>`) is
     /// refused (`InvalidInput`): open its root.
+    /// Writable open checks that existing logs can be written and that missing logs can be
+    /// created. Missing logs in compact children remain absent until their first append.
     #[cfg(feature = "mmap")]
     pub fn open(dir: &std::path::Path) -> std::io::Result<Graph> {
         let owned = claim_store(dir, Claim::Open, |_, _| Ok(()))?;
@@ -2487,7 +2472,7 @@ impl Graph {
 
     /// Opens the store of `role` in the resolved `dir`, under `lock`, held by the caller (from
     /// [`claim_store`], or the root's for a named graph). Writable: crash residue is recovered,
-    /// the logs replayed and kept open for appends, and a legacy store without a marker gets
+    /// the logs replayed and attached for appends, and a legacy store without a marker gets
     /// one. Read-only: the base is opened without writing into `dir`, and the graph and its
     /// named graphs refuse writes. The caller replays logs in memory afterward. Either
     /// way the store's internals are checked first: no symbolic link among them, and no other
@@ -2537,6 +2522,9 @@ impl Graph {
             // (review 1593) Finish or roll back any compaction directory swap that a
             // crash interrupted, so `dir` is always present (never lost in the rename window).
             let recovered = recover_compaction(dir)? != Recovered::Nothing;
+            if recovered && role == Role::Child {
+                check_named_slot(dir)?;
+            }
             // (sq-glw2) Finish or roll back any named-graph DROP sub-tree swap a crash
             // interrupted, so `named/` is always consistent with the manifest before `open_named`.
             let recovered = recover_named_drop(dir)? || recovered;
@@ -2544,9 +2532,97 @@ impl Graph {
                 check_store_internals(dir)?;
             }
         }
-        if writable && read_store_marker(dir)?.is_none() && holds_store_files(dir) {
+        let marker = read_marker(dir)?;
+        if writable && marker.is_none() && holds_store_files(dir) {
             write_store_marker(dir, role)?;
         }
+        let base = if role == Role::Child {
+            marker.map_or(ChildBase::Full, |m| m.base)
+        } else {
+            ChildBase::Full
+        };
+        let (dict, store, numerics, temporals) = match base {
+            ChildBase::Wal => (
+                Dict::new(),
+                TripleStore::from_triples(Vec::new()),
+                NumData::Owned(Vec::new()),
+                TempData::Owned(Vec::new()),
+            ),
+            ChildBase::Packed => {
+                let (dict, store) = child_base::open(dir)?;
+                let numerics = NumData::Owned(numerics_of(&dict));
+                let temporals = TempData::Owned(temporals_of(&dict));
+                (dict, store, numerics, temporals)
+            }
+            ChildBase::Full => Self::open_base(dir, &lock)?,
+        };
+        // Each named graph has its own base and WAL. A legacy default-only graph has no manifest.
+        let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
+        let mut g = Graph {
+            dict,
+            store,
+            numerics,
+            temporals,
+            exact_temporals: std::sync::OnceLock::new(),
+            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
+            float_literal: std::sync::atomic::AtomicU8::new(0),
+            named_index: named_index::NamedIndex::from_named(&named),
+            named,
+            graph_prefix_index: std::sync::Mutex::new(None),
+            wal: WriteState::Ephemeral,
+            txn: None,
+            tree: TreeState::detached(),
+            generation: 0,
+            next_slot,
+            lock,
+            detached: None,
+        };
+        if !writable {
+            g.detached = Some(Detached {
+                why: "it was opened read-only".to_owned(),
+                frozen: false,
+            });
+            return Ok(g);
+        }
+        // Compact children validate log creation once per directory and leave missing
+        // logs absent until their first append.
+        let checked_creation = std::cell::Cell::new(false);
+        let replay = match base {
+            ChildBase::Full => LogReplay::Writable,
+            ChildBase::Wal | ChildBase::Packed => LogReplay::WritableLazy(&checked_creation),
+        };
+        for (insert, t) in Wal::read(dir, replay)? {
+            if insert {
+                g.apply_delta_mem(&[t], &[]);
+            } else {
+                g.apply_delta_mem(&[], &[t]);
+            }
+        }
+        let (txn_ops, retained) = TxnJournal::read(dir, replay)?;
+        let full_child = role == Role::Child && base == ChildBase::Full;
+        g.wal = WriteState::Durable(Wal::new(dir, full_child));
+        g.txn = Some(TxnJournal::new(dir, base != ChildBase::Full));
+        g.share_tree();
+        // WALs may contain prefixes of materialization. Redo the retained journal in order.
+        if retained {
+            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
+            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
+            for op in txn_ops {
+                if let Err(e) = g.redo_txn_op(op) {
+                    g.poison_txn();
+                    return Err(std::io::Error::other(e));
+                }
+            }
+            g.clear_txn().map_err(std::io::Error::other)?;
+        }
+        Ok(g)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn open_base(
+        dir: &std::path::Path,
+        lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
+    ) -> std::io::Result<(Dict, TripleStore, NumData, TempData)> {
         let store = TripleStore::open(dir, lock.clone())?;
         // (review 1325, sub-finding 2) Prefer the mmap dictionary format
         // (`dict-meta.bin`, written by `save_mmap`); fall back to the LEGACY single-file
@@ -2604,68 +2680,7 @@ impl Graph {
             // backward compatible, like the numerics cache.
             _ => TempData::Owned(temporals_of(&dict)),
         };
-        // (sq-3ui0, gh-45) Restore the named graphs (each opened memory-mapped
-        // with its own per-graph WAL) so a save→open round-trip is lossless for the whole
-        // dataset. Empty for a default-graph-only / pre-named-graph directory.
-        let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
-        let mut g = Graph {
-            dict,
-            store,
-            numerics,
-            temporals,
-            exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
-            named_index: named_index::NamedIndex::from_named(&named),
-            named,
-            graph_prefix_index: std::sync::Mutex::new(None),
-            // Not writable yet: the log is attached below, after the replay.
-            wal: WriteState::Ephemeral,
-            txn: None,
-            tree: TreeState::detached(),
-            #[cfg(feature = "mmap")]
-            generation: 0,
-            // Restore the allocation cursor from the manifest.
-            #[cfg(feature = "mmap")]
-            next_slot,
-            lock,
-            detached: None,
-        };
-        if !writable {
-            g.detached = Some(Detached {
-                why: "it was opened read-only".to_owned(),
-                frozen: false,
-            });
-            return Ok(g);
-        }
-        // Replay any write-ahead log into the delta-overlay (recovery after a crash or a
-        // plain not-yet-compacted close), stopping cleanly at the first torn record and
-        // truncating the log there, ready for further appends.
-        for (insert, t) in Wal::replay(dir)? {
-            if insert {
-                g.apply_delta_mem(&[t], &[]);
-            } else {
-                g.apply_delta_mem(&[], &[t]);
-            }
-        }
-        g.wal = WriteState::Durable(Wal::open(dir)?);
-        // WALs can independently contain prefixes of materialization. Replay the entire
-        // retained journal in order, then make all materialization durable together.
-        g.txn = Some(TxnJournal::open(dir)?);
-        g.share_tree();
-        let txn_ops = TxnJournal::replay(dir)?;
-        if std::fs::metadata(TxnJournal::path(dir))?.len() != 0 {
-            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
-            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
-            for op in txn_ops {
-                if let Err(e) = g.redo_txn_op(op) {
-                    g.poison_txn();
-                    return Err(std::io::Error::other(e));
-                }
-            }
-            g.clear_txn().map_err(std::io::Error::other)?;
-        }
-        Ok(g)
+        Ok((dict, store, numerics, temporals))
     }
 
     /// Replays ordered journal operations through the deferred durable helpers. The
@@ -4267,7 +4282,9 @@ impl Graph {
             let child = &self.named[idx].1;
             let named_dir = dir.join(NAMED_SUBDIR);
             let slot = child.named_slot_in(&named_dir).ok_or("named graph has no durable slot")?;
-            self.tree.defer_drop(dir, slot, self.next_slot).map_err(|e| e.to_string())?;
+            let live_bytes = self.named_index.manifest_entry_bytes
+                - named_append::entry_bytes(&self.named[idx].0);
+            self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
             self.remove_named_at(idx);
             return Ok(true);
         }
@@ -4581,12 +4598,15 @@ impl Graph {
                 let slot = self.claim_named_slot(&named_dir)?;
                 let sub_dir = named_dir.join(slot.to_string());
                 let mut g = Graph::new();
-                g.wal = WriteState::Durable(Wal::open(&sub_dir).map_err(|e| e.to_string())?);
-                g.txn = Some(TxnJournal::open(&sub_dir).map_err(|e| e.to_string())?);
+                g.wal = WriteState::Durable(Wal::new(&sub_dir, false));
+                // The WAL-only marker already makes older readers refuse this slot.
+                g.txn = Some(TxnJournal::new(&sub_dir, true));
                 g.tree = std::sync::Arc::clone(&self.tree);
                 g.generation = self.tree.generation();
                 g.lock = self.lock.clone();
-                let created = self.tree.defer_create(&dir, slot, name, self.next_slot);
+                let live_bytes =
+                    self.named_index.manifest_entry_bytes + named_append::entry_bytes(name);
+                let created = self.tree.defer_create(&dir, slot, name, live_bytes);
                 self.freeze_on_err(created.map_err(|e| e.to_string()), "creating a named graph")?;
                 self.push_named(name.clone(), g);
                 return Ok(self.named.len() - 1);
@@ -4663,8 +4683,11 @@ impl Graph {
     /// terms only referenced by deleted triples linger until a full reload (cheap, and
     /// it keeps compaction O(triples) with no re-interning). For a directory-backed
     /// graph the new base is persisted ATOMICALLY (written to a fresh sibling directory,
-    /// then swapped in via rename) and the write-ahead log truncated; the graph re-opens
-    /// memory-mapped from the new base. Staging refusals retain the overlay and log for retry.
+    /// then swapped in via rename) and the write-ahead log truncated. Small named graphs
+    /// can reopen from a packed base with the same dictionary IDs. Explicit compaction
+    /// also migrates eligible full child bases in a clean image when the outside
+    /// lock is held, preserving the index encoding of bases that remain full.
+    /// Staging refusals retain the overlay and log for retry.
     /// Refused while the txn journal is poisoned
     /// ([`Graph::poison_txn`]), as the new base would start a journal without its frame.
     pub fn compact(&mut self) -> Result<(), String> {
@@ -4678,18 +4701,31 @@ impl Graph {
         self.wal.refuse_if_poisoned("a compaction")?;
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
-        #[cfg(feature = "mmap")]
-        if self.tree_has_overlay() || self.tree_has_sparse_slots() {
-            self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
-        } else {
-            self.tree.checkpoint().map_err(|e| e.to_string())?;
-        }
         // A directory-backed graph compacts its complete tree in one image swap.
         #[cfg(feature = "mmap")]
         if self.wal.is_durable() {
+            let can_migrate_layout = self
+                .lock
+                .as_deref()
+                .is_some_and(dir_lock::DirLock::holds_outside);
+            let layout = if self.tree_has_overlay() || self.tree_has_sparse_slots() {
+                Some(ImageLayout::Compact)
+            } else if can_migrate_layout && self.tree_has_packable_full_child()? {
+                Some(ImageLayout::Migrate)
+            } else {
+                None
+            };
+            if layout.is_some() {
+                self.checkpoint_before_base_rewrite()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.tree.checkpoint().map_err(|e| e.to_string())?;
+            }
             self.fold_forked_layers();
-            return self.compact_tree_in_one_swap();
+            return self.compact_tree_in_one_swap(layout);
         }
+        #[cfg(feature = "mmap")]
+        self.tree.checkpoint().map_err(|e| e.to_string())?;
         // Fold the structural-fork layers first (ids unchanged throughout): named
         // graphs recursively, then this graph's dictionary extension into a fresh
         // frozen base (so the NEXT fork is O(1) again) and the forked caches flat.
@@ -4737,7 +4773,7 @@ impl Graph {
         #[cfg(feature = "mmap")]
         if self.store.has_overlay() {
             if let Some(dir) = self.persist_dir() {
-                return self.persist_swap(&dir);
+                return self.persist_swap(&dir, ImageLayout::Compact);
             }
         }
         if self.store.has_overlay() {
@@ -4765,8 +4801,8 @@ impl Graph {
 
     /// Compacts a directory-backed graph tree with one base-image swap.
     #[cfg(feature = "mmap")]
-    fn compact_tree_in_one_swap(&mut self) -> Result<(), String> {
-        if !self.tree_has_overlay() && !self.tree_has_sparse_slots() {
+    fn compact_tree_in_one_swap(&mut self, layout: Option<ImageLayout>) -> Result<(), String> {
+        let Some(layout) = layout else {
             if let Some(w) = self.wal.log_mut() {
                 let result = w.truncate().map_err(|e| e.to_string());
                 self.freeze_on_err(result, "a WAL truncate")?;
@@ -4781,8 +4817,8 @@ impl Graph {
                 }
             }
             return Ok(());
-        }
-        self.persist_swap(&self.persist_dir().expect("durable graph"))
+        };
+        self.persist_swap(&self.persist_dir().expect("durable graph"), layout)
     }
 
     /// Fold this graph's structural-fork layers — the dictionary extension into a fresh frozen
@@ -4820,6 +4856,21 @@ impl Graph {
             || self.named.iter().any(|(_, sub)| sub.tree_has_sparse_slots())
     }
 
+    #[cfg(feature = "mmap")]
+    fn tree_has_packable_full_child(&self) -> Result<bool, String> {
+        if self.wal.log().is_some_and(|w| w.full_child)
+            && child_base::can_pack(self).map_err(|e| e.to_string())?
+        {
+            return Ok(true);
+        }
+        for (_, sub) in &self.named {
+            if sub.tree_has_packable_full_child()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// (sq-x32t) ROLLBACK-SAFE on-disk swap shared by [`compact`](Self::compact) and
     /// [`vacuum`](Self::vacuum): persist `self`'s CURRENT in-memory image as the new durable base
     /// at `dir`, atomically, truncating the old WAL. Factored out of `compact` (review 1593) so
@@ -4837,13 +4888,13 @@ impl Graph {
     ///
     /// If a crash interrupts the swap, [`recover_compaction`] (run on every [`open`](Self::open))
     /// deterministically completes or rolls it back from the surviving sibling. The graph is then
-    /// re-opened memory-mapped from the new base with a fresh, empty WAL.
+    /// re-opened from the new base with a fresh, empty WAL.
     #[cfg(feature = "mmap")]
-    fn persist_swap(&mut self, dir: &std::path::Path) -> Result<(), String> {
+    fn persist_swap(&mut self, dir: &std::path::Path, layout: ImageLayout) -> Result<(), String> {
         // The shared crash-safe swap, writing `self`'s CURRENT image as the new base, then
         // adopting the re-opened directory-backed graph in place. (sq-ft7u)
         debug_assert_eq!(self.persist_dir().as_deref(), Some(dir));
-        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_unlocked(new_dir, role))
+        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_image(new_dir, role, layout))
             .map_err(|e| e.to_string())
     }
 
@@ -5072,7 +5123,7 @@ impl Graph {
                 sub.replay_logs_in_memory(&dir.join(NAMED_SUBDIR).join(slot.to_string()))?;
             }
         }
-        for op in TxnJournal::read(dir, false)? {
+        for op in TxnJournal::read(dir, LogReplay::ReadOnly)?.0 {
             let (insert, slot, triple) = match op {
                 TxnOp::Insert { slot, triple } => (true, slot, Some(triple)),
                 TxnOp::Delete { slot, triple } => (false, slot, Some(triple)),
@@ -5110,7 +5161,7 @@ impl Graph {
     /// The per-graph half of [`replay_logs_in_memory`](Self::replay_logs_in_memory).
     #[cfg(feature = "mmap")]
     fn replay_wal_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
-        for (insert, t) in Wal::read(dir, false)? {
+        for (insert, t) in Wal::read(dir, LogReplay::ReadOnly)? {
             if insert {
                 self.apply_delta_mem(&[t], &[]);
             } else {
@@ -5755,6 +5806,16 @@ enum Role {
     Child,
 }
 
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy)]
+enum ImageLayout {
+    Full,
+    Compressed,
+    Compact,
+    /// Pack eligible children in a clean tree and copy the remaining full indexes as-is.
+    Migrate,
+}
+
 /// The file that marks a directory as a graph store, and says its [`Role`] and its identity (a
 /// [`random_id`], kept for the life of the store: `root <id>` or `child <id>`). Written first,
 /// before anything else, when a store is saved, built or created; a legacy store without one
@@ -5765,10 +5826,19 @@ const STORE_MARKER: &str = "sparq-store";
 
 /// What a store marker records.
 #[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChildBase {
+    Full,
+    Wal,
+    Packed,
+}
+
+#[cfg(feature = "mmap")]
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct Marker {
     role: Role,
     id: Option<String>,
+    base: ChildBase,
 }
 
 #[cfg(feature = "mmap")]
@@ -5794,6 +5864,7 @@ fn write_store_marker(dir: &std::path::Path, role: Role) -> std::io::Result<Stri
         Some(Marker {
             role: r,
             id: Some(id),
+            base: ChildBase::Full,
         }) if r == role => return Ok(id),
         Some(Marker { id: Some(id), .. }) => id,
         _ => random_id(),
@@ -5849,12 +5920,14 @@ fn read_marker(dir: &std::path::Path) -> std::io::Result<Option<Marker>> {
         Some(_) => return Err(invalid()),
         None => (text, None),
     };
-    let role = match role {
-        "root" => Role::Root,
-        "child" => Role::Child,
+    let (role, base) = match role {
+        "root" => (Role::Root, ChildBase::Full),
+        "child" => (Role::Child, ChildBase::Full),
+        "child-wal" if id.is_some() => (Role::Child, ChildBase::Wal),
+        "child-packed" if id.is_some() => (Role::Child, ChildBase::Packed),
         _ => return Err(invalid()),
     };
-    Ok(Some(Marker { role, id }))
+    Ok(Some(Marker { role, id, base }))
 }
 
 /// The [`Role`] the marker in `dir` records ([`read_marker`]).
@@ -6827,14 +6900,13 @@ fn check_store_internals(dir: &std::path::Path) -> std::io::Result<()> {
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            let meta = std::fs::symlink_metadata(&path)?;
-            let name = dir_lock::comparable_name(&entry.file_name().to_string_lossy());
-            if meta.file_type().is_symlink() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
                 return refused(&path, "is a symbolic link");
             }
-            if meta.is_file()
-                && IN_PLACE_FILES.contains(&name.as_str())
-                && hard_links(&path, &meta)? > 1
+            if kind.is_file()
+                && IN_PLACE_FILES.contains(&dir_lock::comparable_name(&entry.file_name().to_string_lossy()).as_str())
+                && hard_links(&path, &entry.metadata()?)? > 1
             {
                 return refused(&path, "is written in place and has another hard link");
             }
@@ -7376,12 +7448,12 @@ fn plan_named_drop(dir: &std::path::Path) -> std::io::Result<Option<NamedDropPla
     check_named_container(&named_dir)?;
     let new_dir = staging_path(&named_dir, "drop-new");
     let old_dir = staging_path(&named_dir, "drop-old");
-    let id = read_marker(dir)?.and_then(|m| m.id);
     let has_new = something_at(&new_dir)?;
     let has_old = something_at(&old_dir)?;
     if !has_new && !has_old {
         return Ok(None);
     }
+    let id = read_marker(dir)?.and_then(|m| m.id);
     let new_mark = if has_new {
         staging_mark(&new_dir, "drop-new", &named_dir)?
     } else {
@@ -7635,6 +7707,16 @@ fn write_named_manifest(
     entries: &[(u32, Term)],
     next_slot: u32,
 ) -> std::io::Result<()> {
+    write_named_manifest_version(dir, entries, next_slot, NAMED_FORMAT_VERSION)
+}
+
+#[cfg(feature = "mmap")]
+fn write_named_manifest_version(
+    dir: &std::path::Path,
+    entries: &[(u32, Term)],
+    next_slot: u32,
+    version: u32,
+) -> std::io::Result<()> {
     use std::io::Write;
     // Require unique slots in the manifest.
     let mut seen = std::collections::HashSet::new();
@@ -7654,7 +7736,7 @@ fn write_named_manifest(
         .map_err(|_| std::io::Error::other("more named graphs than a slot id can hold"))?;
     let mut buf = Vec::with_capacity(16 + entries.len() * 36);
     buf.extend_from_slice(&NAMED_MANIFEST_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&NAMED_FORMAT_VERSION.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes());
     // Persist the allocation cursor even when the declared set is empty.
     buf.extend_from_slice(&next_slot.to_le_bytes());
@@ -7681,11 +7763,19 @@ struct NamedManifest {
 /// Reads `dir/named.bin`, returning `None` when no manifest is present.
 #[cfg(feature = "mmap")]
 fn read_named_manifest(dir: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
-    read_named_manifest_path(&dir.join(NAMED_MANIFEST))
+    read_named_manifest_inner(&dir.join(NAMED_MANIFEST), false)
 }
 
 #[cfg(feature = "mmap")]
 fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
+    read_named_manifest_inner(path, false)
+}
+
+#[cfg(feature = "mmap")]
+fn read_named_manifest_inner(
+    path: &std::path::Path,
+    repair_tail: bool,
+) -> std::io::Result<Option<NamedManifest>> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -7704,21 +7794,28 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         return Err(bad("bad magic (not a named-graph manifest)"));
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let stable = if version == named_append::VERSION
+        && path.file_name().is_some_and(|n| n == NAMED_MANIFEST)
+    {
+        named_append::stable_boundary(path, bytes.len(), repair_tail)?
+    } else {
+        None
+    };
+    let prefix = &bytes[..stable.unwrap_or(bytes.len())];
     let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
     let (header_len, entry_bytes, versioned) = match version {
-        NAMED_FORMAT_VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
+        NAMED_FORMAT_VERSION | named_append::VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
         NAMED_FORMAT_VERSION_V1 => (12usize, MIN_MANIFEST_ENTRY_BYTES, false),
         other => {
             return Err(bad(&format!(
-                "unsupported format version {} (this build writes {} and reads {} and {})",
-                other, NAMED_FORMAT_VERSION, NAMED_FORMAT_VERSION_V1, NAMED_FORMAT_VERSION
+                "unsupported named-graph manifest format version {other}"
             )))
         }
     };
     if bytes.len() < header_len {
         return Err(bad("manifest too short for header"));
     }
-    let remaining = bytes.len() - header_len;
+    let remaining = prefix.len() - header_len;
     let mut entries: Vec<(u32, Term)> = Vec::new();
     entries
         .try_reserve(count.min(remaining / entry_bytes))
@@ -7727,7 +7824,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
     let mut pos = header_len;
     for i in 0..count {
         let slot = if versioned {
-            if pos + 4 > bytes.len() {
+            if pos + 4 > prefix.len() {
                 return Err(bad("an entry's slot id runs past the manifest"));
             }
             let slot = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes"));
@@ -7737,7 +7834,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
             // Version 1: the slot IS the position, which its contiguous layout guarantees.
             u32::try_from(i).map_err(|_| bad("more entries than a slot id can hold"))?
         };
-        let (name, next) = decode_graph_name(&bytes, pos).map_err(|m| bad(&m))?;
+        let (name, next) = decode_graph_name(prefix, pos).map_err(|m| bad(&m))?;
         pos = next;
         // Require unique slots in the decoded manifest.
         if !seen_slots.insert(slot) {
@@ -7746,7 +7843,7 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         entries.push((slot, name));
     }
     // The manifest must end at the last declared entry.
-    if pos != bytes.len() {
+    if version != named_append::VERSION && pos != bytes.len() {
         return Err(bad(&format!(
             "{} bytes follow the last of the {} declared entries",
             bytes.len() - pos,
@@ -7765,6 +7862,13 @@ fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<Na
         Some(highest) if next_slot <= highest => highest.saturating_add(1),
         _ => next_slot,
     };
+    if version == named_append::VERSION {
+        let manifest = named_append::read_tail(path, &prefix[pos..], entries, next_slot)?;
+        if repair_tail && stable.is_some() {
+            named_append::repair(path, prefix)?;
+        }
+        return Ok(Some(manifest));
+    }
     Ok(Some(NamedManifest { entries, next_slot }))
 }
 
@@ -7816,7 +7920,7 @@ fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> 
     let len_end = lo + 4;
     let len_bytes = bytes.get(lo..len_end).ok_or("truncated manifest (missing length)")?;
     let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
-    let val_end = len_end + len;
+    let val_end = len_end.checked_add(len).ok_or("graph name length overflows")?;
     let val_bytes = bytes.get(len_end..val_end).ok_or("truncated manifest (length exceeds buffer)")?;
     let val = std::str::from_utf8(val_bytes).map_err(|_| "non-UTF-8 graph name in manifest".to_string())?;
     let term = match kind {
@@ -7907,7 +8011,12 @@ fn truncate_log(file: &mut std::fs::File) -> std::io::Result<()> {
 struct Wal {
     dir: std::path::PathBuf,
     needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This is a named graph with a full base, which compaction may be able to pack.
+    full_child: bool,
 }
+
+#[cfg(feature = "mmap")]
+type WalRecord = (bool, [Term; 3]);
 
 /// Test-only thread-local append faults and path-scoped file-sync faults.
 #[cfg(all(test, feature = "mmap"))]
@@ -7987,13 +8096,19 @@ impl Wal {
         dir.join("wal.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<Wal> {
         open_log(&Self::path(dir))?;
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, full_child: bool) -> Wal {
         // Even an existing entry may come from an interrupted open, so the first append syncs it.
-        Ok(Wal {
+        Wal {
             dir: dir.to_path_buf(),
             needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        })
+            full_child,
+        }
     }
 
     /// FNV-1a 64-bit checksum (no extra deps; deterministic across runs/platforms).
@@ -8101,38 +8216,39 @@ impl Wal {
     /// Empties the log (after a compaction persisted the folded base).
     fn truncate(&mut self) -> std::io::Result<()> {
         fault_point("wal-truncate", &self.dir)?;
-        truncate_log(&mut open_log(&Self::path(&self.dir))?)
+        let path = Self::path(&self.dir);
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(mut file) => truncate_log(&mut file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads `dir`'s log into `(is_insert, triple)` ops in append order, batch by batch.
     /// Only fully-committed batches (intact header + body + matching checksum + commit
-    /// marker) are applied; the file is TRUNCATED at the start of the first incomplete or
-    /// corrupt batch — the torn tail of an interrupted append — so the partial batch is
-    /// NEVER partially applied and subsequent appends start at a clean batch boundary.
-    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<(bool, [Term; 3])>> {
-        Self::read(dir, true)
+    /// marker) are applied. Writable replay truncates incomplete batches so subsequent
+    /// appends start at a clean batch boundary.
+    #[cfg(test)]
+    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<WalRecord>> {
+        Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))
     }
 
-    /// [`replay`](Self::replay), truncating the torn tail only when `truncate` (with it false
-    /// the log is only read: a frozen graph's in-memory view).
-    fn read(dir: &std::path::Path, truncate: bool) -> std::io::Result<Vec<(bool, [Term; 3])>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<Vec<WalRecord>> {
+        Ok(read_log(&Self::path(dir), replay, Self::scan)?.0)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<WalRecord>, usize)> {
         // One record: `[op u8][len u32][N-Triples line]` — at least five bytes, which is what
         // bounds the untrusted header count in the shared scanner.
-        let (ops, good) = scan_committed_frames(
-            &path,
-            &bytes,
+        scan_committed_frames(
+            path,
+            bytes,
             5,
             |magic| Ok(magic == Self::BATCH_MAGIC),
             |_, body, pos| {
                 if *pos + 5 > body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record header runs past the body",
                     ));
                 }
@@ -8141,7 +8257,7 @@ impl Wal {
                     as usize;
                 let start = *pos + 5;
                 let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    return Err(committed_body_error(&path, "a record runs past the body"));
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
                 // Accept only the defined WAL opcodes.
                 let insert = match op {
@@ -8149,25 +8265,21 @@ impl Wal {
                     Self::DELETE => false,
                     other => {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             &format!("record opcode {} is not insert or delete", other),
                         ));
                     }
                 };
                 let Some(t) = parse_nt_record(&body[start..end]) else {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record is not one readable N-Triples statement",
                     ));
                 };
                 *pos = end;
                 Ok((insert, t))
             },
-        )?;
-        if truncate {
-            truncate_torn_tail(&path, bytes.len(), good)?;
-        }
-        Ok(ops)
+        )
     }
 }
 
@@ -8268,17 +8380,59 @@ fn committed_body_error(path: &std::path::Path, why: &str) -> std::io::Error {
     ))
 }
 
-/// (sq-ycle) Truncate a log at the end of its last fully-committed frame, discarding the
-/// torn tail of an interrupted append so the next append starts at a frame boundary. A no-op
-/// when nothing follows the last commit.
+/// How log replay handles an absent file and whether it may truncate a torn tail.
 #[cfg(feature = "mmap")]
-fn truncate_torn_tail(path: &std::path::Path, len: usize, good: usize) -> std::io::Result<()> {
-    if good >= len {
-        return Ok(());
+#[derive(Clone, Copy)]
+enum LogReplay<'a> {
+    ReadOnly,
+    Writable,
+    /// The cell records a successful create probe for the containing directory.
+    WritableLazy(&'a std::cell::Cell<bool>),
+}
+
+/// Reads committed records and reports whether any committed bytes remain. Writable replay
+/// checks write access before reading and truncates a torn tail using the same descriptor.
+#[cfg(feature = "mmap")]
+fn read_log<T>(
+    path: &std::path::Path,
+    replay: LogReplay<'_>,
+    scan: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<(Vec<T>, usize)>,
+) -> std::io::Result<(Vec<T>, bool)> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let writable = !matches!(replay, LogReplay::ReadOnly);
+    let create = matches!(replay, LogReplay::Writable);
+    if writable {
+        fault_point("replay-log-open-write", path)?;
+        options.write(true).create(create).truncate(false);
     }
-    let f = std::fs::OpenOptions::new().write(true).open(path)?;
-    f.set_len(good as u64)?;
-    f.sync_data()
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+            if let LogReplay::WritableLazy(checked) = replay {
+                if !checked.get() {
+                    fault_point("replay-log-create-probe", path)?;
+                    // An interruption can leave only an empty, valid log.
+                    let probe = options.create_new(true).open(path)?;
+                    drop(probe);
+                    std::fs::remove_file(path)?;
+                    checked.set(true);
+                }
+            }
+            return Ok((Vec::new(), false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let (ops, good) = scan(path, &bytes)?;
+    if writable && good < bytes.len() {
+        file.set_len(good as u64)?;
+        file.sync_data()?;
+    }
+    Ok((ops, good != 0))
 }
 
 /// Durable, refused, or ephemeral write state of a graph.
@@ -8619,9 +8773,9 @@ fn decode_slot(bytes: &[u8], pos: usize) -> Result<(Option<Term>, usize), String
 /// where a record's SLOT is [`encode_slot`]'s `[kind u8]( [len u32][value] )?` and the triple is
 /// the N-Triples line + `u32` length, exactly as [`Wal::push_record`] frames it (so the same
 /// [`parse_nt_record`] decodes it). The FNV-1a [`Wal::checksum`] over header+body plus the trailing
-/// [`Wal::COMMIT_MARKER`] form the commit point: [`replay`](TxnJournal::replay) applies only frames
-/// whose trailer is present AND whose checksum matches, and truncates at the first torn/corrupt
-/// frame — so a torn frame is discarded WHOLE, never partially applied.
+/// [`Wal::COMMIT_MARKER`] form the commit point: [`read`](TxnJournal::read) applies only frames
+/// whose trailer is present AND whose checksum matches. Writable replay truncates at the first
+/// torn frame, so a partial frame is never applied.
 #[cfg(feature = "mmap")]
 struct TxnJournal {
     needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -8655,14 +8809,19 @@ impl TxnJournal {
         dir.join("txn.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<TxnJournal> {
         open_log(&Self::path(dir))?;
-        Ok(TxnJournal {
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, format_marked: bool) -> TxnJournal {
+        TxnJournal {
             needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             dir: dir.to_path_buf(),
             poisoned: false,
-            format_marked: false,
-        })
+            format_marked,
+        }
     }
 
     /// Updates store metadata before this handle writes its first current-format frame.
@@ -8703,7 +8862,7 @@ impl TxnJournal {
 
     /// Frames `records` (each `(is_insert, slot, triple)`) into ONE checksummed frame and fsyncs —
     /// the commit point for one `apply_effects` body, including entry sync on the first append.
-    /// A crash mid-append leaves an uncommitted tail that [`replay`](Self::replay) discards
+    /// A crash mid-append leaves an uncommitted tail that [`read`](Self::read) discards
     /// entirely. An empty record set is a no-op (an UPDATE that resolves to no data change
     /// carries no atomicity obligation).
     fn append(&mut self, records: &[TxnOp]) -> std::io::Result<()> {
@@ -8819,26 +8978,21 @@ impl TxnJournal {
         fault_point("journal-truncated", &self.dir)
     }
 
-    /// Reads `dir`'s journal into `(is_insert, slot, triple)` records in append order, frame by
-    /// frame. Only fully-COMMITTED frames (intact header + body + matching checksum + commit
-    /// marker) are returned; the file is TRUNCATED at the start of the first incomplete/corrupt
-    /// frame — the torn tail of an interrupted append — so a partial frame is NEVER partially
-    /// applied. EXACT clone of [`Wal::replay`]'s torn-tail logic, extended with the per-record slot.
+    #[cfg(test)]
     fn replay(dir: &std::path::Path) -> std::io::Result<Vec<TxnOp>> {
-        Self::read(dir, true)
+        Ok(Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))?.0)
     }
 
-    /// [`replay`](Self::replay), truncating the torn tail only when `truncate`.
-    fn read(dir: &std::path::Path, truncate: bool) -> std::io::Result<Vec<TxnOp>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let (ops, good) = scan_committed_frames(
-            &path,
-            &bytes,
+    /// Reads committed journal operations in append order. Writable replay truncates the
+    /// torn tail of an interrupted append.
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<(Vec<TxnOp>, bool)> {
+        read_log(&Self::path(dir), replay, Self::scan)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<TxnOp>, usize)> {
+        scan_committed_frames(
+            path,
+            bytes,
             2,
             |magic| {
                 if magic == Self::TXN_MAGIC || magic == Self::TXN_MAGIC_V1 {
@@ -8860,19 +9014,19 @@ impl TxnJournal {
                 let existence_ops_allowed = magic == Self::TXN_MAGIC;
                 if *pos >= body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record header runs past the body",
                     ));
                 }
                 let op = body[*pos];
                 let (slot, after_slot) =
-                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(&path, &m))?;
+                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(path, &m))?;
                 *pos = after_slot;
                 // Existence records require a named slot and the current frame format.
                 if op == Self::CREATE || op == Self::DROP {
                     let Some(name) = slot.filter(|_| existence_ops_allowed) else {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             "a graph-existence record has no named graph, or appears in a frame format without existence records",
                         ));
                     };
@@ -8887,7 +9041,7 @@ impl TxnJournal {
                     Self::DELETE => false,
                     other => {
                         return Err(committed_body_error(
-                            &path,
+                            path,
                             &format!(
                                 "record opcode {} is not insert, delete, create or drop",
                                 other
@@ -8897,7 +9051,7 @@ impl TxnJournal {
                 };
                 if *pos + 4 > body.len() {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record length runs past the body",
                     ));
                 }
@@ -8905,11 +9059,11 @@ impl TxnJournal {
                     u32::from_le_bytes(body[*pos..*pos + 4].try_into().expect("4 bytes")) as usize;
                 let start = *pos + 4;
                 let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
-                    return Err(committed_body_error(&path, "a record runs past the body"));
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
                 let Some(triple) = parse_nt_record(&body[start..end]) else {
                     return Err(committed_body_error(
-                        &path,
+                        path,
                         "a record is not one readable N-Triples statement",
                     ));
                 };
@@ -8920,11 +9074,7 @@ impl TxnJournal {
                     TxnOp::Delete { slot, triple }
                 })
             },
-        )?;
-        if truncate {
-            truncate_torn_tail(&path, bytes.len(), good)?;
-        }
-        Ok(ops)
+        )
     }
 }
 
@@ -19646,28 +19796,30 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn replay_readers_report_io_results() {
-        type Reader = fn(&std::path::Path, bool) -> std::io::Result<usize>;
+        type Reader = fn(&std::path::Path, LogReplay<'_>) -> std::io::Result<usize>;
         let readers: [(&str, Reader); 2] = [
-            ("wal.log", |dir, truncate| {
-                Wal::read(dir, truncate).map(|records| records.len())
+            ("wal.log", |dir, replay| {
+                Wal::read(dir, replay).map(|records| records.len())
             }),
-            ("txn.log", |dir, truncate| {
-                TxnJournal::read(dir, truncate).map(|records| records.len())
+            ("txn.log", |dir, replay| {
+                TxnJournal::read(dir, replay).map(|(records, _)| records.len())
             }),
         ];
         for (filename, read) in readers {
             let dir = txn_tmp_dir("replay-reader-results");
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(filename);
-            for truncate in [false, true] {
-                assert_eq!(read(&dir, truncate).unwrap(), 0);
+            let checked = std::cell::Cell::new(false);
+            let modes = [LogReplay::ReadOnly, LogReplay::WritableLazy(&checked)];
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap(), 0);
                 assert!(!path.exists());
             }
             std::fs::create_dir(&path).unwrap();
             let expected = std::fs::read(&path).unwrap_err().kind();
             assert_ne!(expected, std::io::ErrorKind::NotFound);
-            for truncate in [false, true] {
-                assert_eq!(read(&dir, truncate).unwrap_err().kind(), expected);
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap_err().kind(), expected);
                 assert!(path.is_dir());
             }
             std::fs::remove_dir_all(&dir).unwrap();

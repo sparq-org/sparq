@@ -27,6 +27,8 @@ type Pred = Box<dyn FnMut(&str, &Path) -> bool>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Once,
+    #[cfg(unix)]
+    Permission,
     Every,
     Crash,
     FailThenCrash(usize),
@@ -60,6 +62,12 @@ fn arm(mode: Mode, pred: impl FnMut(&str, &Path) -> bool + 'static) {
 /// The first step matching `pred` fails; the rest run.
 pub(crate) fn fail_when(pred: impl FnMut(&str, &Path) -> bool + 'static) {
     arm(Mode::Once, pred);
+}
+
+/// The first matching step returns PermissionDenied.
+#[cfg(unix)]
+pub(crate) fn deny_when(pred: impl FnMut(&str, &Path) -> bool + 'static) {
+    arm(Mode::Permission, pred);
 }
 
 /// Every step matching `pred` fails.
@@ -105,10 +113,15 @@ pub(crate) fn point(step: &str, path: &Path) -> std::io::Result<()> {
         };
         let fail = |plan: &mut Plan| {
             plan.fired += 1;
-            Err(std::io::Error::other(format!(
-                "injected failure at {step} {}",
-                path.display()
-            )))
+            let kind = match plan.mode {
+                #[cfg(unix)]
+                Mode::Permission => std::io::ErrorKind::PermissionDenied,
+                _ => std::io::ErrorKind::Other,
+            };
+            Err(std::io::Error::new(
+                kind,
+                format!("injected failure at {step} {}", path.display()),
+            ))
         };
         match plan.mode {
             Mode::Crash if plan.fired > 0 => return fail(plan),

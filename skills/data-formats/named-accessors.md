@@ -49,14 +49,21 @@ With `mmap`, `TxnOp::Insert { slot, triple }`, `Delete { slot, triple }`, `Creat
 `commit_txn_ops_checked(&ops)` reports errors as `(possibly_written, message)`. The caller
 materializes those operations through the durable graph methods, then calls `finish_txn()`.
 Call `clear_txn()` for an immediate checkpoint instead. Named layout changes within a
-frame are published at checkpoint, after dirty WALs and new slot bases are synced.
+frame are published at checkpoint, after dirty WALs and new slot markers are synced.
 If materialization fails, call `poison_txn()` and reopen the store before accepting more writes.
 The existing tuple-based `commit_txn` methods remain available for triple-only operations.
 Recovery reads the previous journal format as well as the operation format.
 
-Dictionary metadata and named manifests written by this build use version 2; version 1 remains
-readable. Journal format upgrades use the same durable file publication as saves.
-Re-save a legacy single-file dictionary before atomic UPDATE journaling. Keep a backup
-when an older executable must remain usable. `Graph::adopt_legacy_staging(path)` explicitly
+Named manifests from full saves use version 2. Journal checkpoints use version 3,
+which adds checksummed slot changes to a full manifest image and folds accumulated
+history in proportion to the live image. To recover an interrupted append, writable
+open validates the stable manifest prefix and the recorded redo range before restoring
+that prefix and replaying the journal. Read-only open applies the same recovery in memory.
+Named manifest versions 1 and 2 remain readable. Re-save a legacy single-file dictionary
+before atomic UPDATE journaling. Compaction packs eligible small named graphs. With
+the outside lock held, it also migrates eligible full bases in a clean image and
+copies the existing permutation indexes for bases that stay full.
+For downgrade, use `Graph::open(current)?.save(fresh)?` with this build to create
+a fresh image with a version-2 manifest and full child bases. `Graph::adopt_legacy_staging(path)` explicitly
 adopts stem-based staging for a known store; use it only after confirming that staging belongs
 to that store. Ordinary opens require recorded staging provenance for automatic recovery.

@@ -2026,47 +2026,31 @@ impl Dict {
         use std::io::Write;
         assert_eq!(self.base, 0, "Dict::save is arena-mode only; use save_mmap for blob/mmap'd (or grown) dicts");
         let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+        self.write_compact(&mut w)?;
+        w.flush()
+    }
+
+    #[cfg(any(test, feature = "mmap"))]
+    pub(super) fn write_compact(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        self.write_symbols(w)?;
+        w.write_all(&(self.len() as u32).to_le_bytes())?;
+        for id in 1..=self.len() as Id {
+            write_record(w, &self.record(id))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "mmap"))]
+    fn write_symbols(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         w.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
         for p in &self.prefixes {
-            write_str(&mut w, p)?;
+            write_str(w, p)?;
         }
         w.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
         for d in &self.datatypes {
-            write_str(&mut w, d.as_str())?;
+            write_str(w, d.as_str())?;
         }
-        w.write_all(&(self.terms.len() as u32).to_le_bytes())?;
-        for t in &self.terms {
-            match t {
-                Stored::Iri { prefix, suffix } => {
-                    w.write_all(&[0])?;
-                    w.write_all(&prefix.to_le_bytes())?;
-                    write_str(&mut w, suffix)?;
-                }
-                Stored::Lit { value, datatype, lang } => {
-                    w.write_all(&[1])?;
-                    write_str(&mut w, value)?;
-                    w.write_all(&datatype.to_le_bytes())?;
-                    match lang {
-                        Some(l) => {
-                            w.write_all(&[1])?;
-                            write_str(&mut w, l)?;
-                        }
-                        None => w.write_all(&[0])?,
-                    }
-                }
-                Stored::Blank(b) => {
-                    w.write_all(&[2])?;
-                    write_str(&mut w, b)?;
-                }
-                Stored::Triple(ids) => {
-                    w.write_all(&[3])?;
-                    for id in ids {
-                        w.write_all(&id.to_le_bytes())?;
-                    }
-                }
-            }
-        }
-        w.flush()
+        Ok(())
     }
 
     /// Loads a dictionary written in the legacy single-file format, rebuilding the hash table.
@@ -2083,40 +2067,56 @@ impl Dict {
         // `read_str` to it; the per-entry `read_exact`s still error cleanly if the file
         // actually ends early. Mirrors the `open_mmap` hardening.
         let file_len = file.metadata()?.len() as usize;
-        let mut r = std::io::BufReader::new(file);
-        let np = read_u32(&mut r)? as usize;
+        Self::read_compact(&mut std::io::BufReader::new(file), file_len)
+    }
+
+    pub(super) fn read_compact(r: &mut impl std::io::Read, file_len: usize) -> std::io::Result<Dict> {
+        let np = read_u32(r)? as usize;
         let mut prefixes = Vec::with_capacity(np.min(file_len));
         let mut prefix_ids = FxHashMap::default();
         for i in 0..np {
-            let p = read_str_bounded_io(&mut r, file_len)?;
+            let p = read_str_bounded_io(r, file_len)?;
             prefix_ids.insert(p.clone(), i as u32);
             prefixes.push(p);
         }
-        let nd = read_u32(&mut r)? as usize;
+        let nd = read_u32(r)? as usize;
         let mut datatypes = Vec::with_capacity(nd.min(file_len));
         let mut datatype_ids = FxHashMap::default();
         for i in 0..nd {
-            let d = read_str_bounded_io(&mut r, file_len)?;
+            let d = read_str_bounded_io(r, file_len)?;
             datatype_ids.insert(d.clone(), i as u32);
             datatypes.push(NamedNode::new_unchecked(String::from(d)));
         }
         let timing = std::env::var("SPARQ_DICT_TIMING").is_ok();
         let t0 = std::time::Instant::now();
-        let nt = read_u32(&mut r)? as usize;
+        let nt = read_u32(r)? as usize;
         let mut terms = Vec::with_capacity(nt.min(file_len));
-        for _ in 0..nt {
-            terms.push(match read_u8(&mut r)? {
-                0 => Stored::Iri { prefix: read_u32(&mut r)?, suffix: read_str_bounded_io(&mut r, file_len)? },
+        for i in 0..nt {
+            let term = match read_u8(r)? {
+                0 => Stored::Iri { prefix: read_u32(r)?, suffix: read_str_bounded_io(r, file_len)? },
                 1 => {
-                    let value = read_str_bounded_io(&mut r, file_len)?;
-                    let datatype = read_u32(&mut r)?;
-                    let lang = if read_u8(&mut r)? == 1 { Some(read_str_bounded_io(&mut r, file_len)?) } else { None };
+                    let value = read_str_bounded_io(r, file_len)?;
+                    let datatype = read_u32(r)?;
+                    let lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
                     Stored::Lit { value, datatype, lang }
                 }
-                2 => Stored::Blank(read_str_bounded_io(&mut r, file_len)?),
-                3 => Stored::Triple([read_u32(&mut r)?, read_u32(&mut r)?, read_u32(&mut r)?]),
+                2 => Stored::Blank(read_str_bounded_io(r, file_len)?),
+                3 => Stored::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
                 other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad term tag {other}"))),
-            });
+            };
+            let valid = match &term {
+                Stored::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
+                Stored::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
+                Stored::Blank(_) => true,
+                Stored::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
+            };
+            if !valid {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid dictionary term reference",
+                ));
+            }
+            terms.push(term);
         }
         let t_parse = t0.elapsed();
         // Rebuild the hash table from the arena.
@@ -2170,14 +2170,7 @@ impl Dict {
         meta.write_all(&DICT_META_MAGIC.to_le_bytes())?;
         meta.write_all(&DICT_META_VERSION.to_le_bytes())?;
         meta.write_all(&INLINE_BASE.to_le_bytes())?; // the id-space partition this file encodes
-        meta.write_all(&(self.prefixes.len() as u32).to_le_bytes())?;
-        for p in &self.prefixes {
-            write_str(&mut meta, p)?;
-        }
-        meta.write_all(&(self.datatypes.len() as u32).to_le_bytes())?;
-        for d in &self.datatypes {
-            write_str(&mut meta, d.as_str())?;
-        }
+        self.write_symbols(&mut meta)?;
         meta.write_all(&(n as u64).to_le_bytes())?;
         crate::commit_fresh(meta)?;
 

@@ -772,6 +772,24 @@ impl TripleStore {
         self.save_pred_stats(dir)
     }
 
+    /// Copies the unchanged indexes into a staged base without decoding them.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn copy_base_permutations(
+        &self,
+        base: &std::path::Path,
+        staged: &std::path::Path,
+    ) -> std::io::Result<()> {
+        debug_assert!(self.overlay.is_none());
+        for i in 0..Perm::ALL.len() {
+            let name = format!("perm{i}.bin");
+            let mut source = std::fs::File::open(base.join(&name))?;
+            let mut target = crate::FreshFile::create(&staged.join(name))?;
+            std::io::copy(&mut source, &mut target)?;
+            target.commit()?;
+        }
+        self.save_pred_stats(staged)
+    }
+
     /// Persists per-predicate statistics in ascending predicate-ID order.
     ///
     /// This lets `open` avoid re-scanning the POS/PSO indexes

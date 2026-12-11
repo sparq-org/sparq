@@ -648,18 +648,21 @@ fn commit(graph: &mut ActorGraph, sparql: &str, op: &str) -> Result<(), SparqErr
     }
     let budget = sparq_engine::QueryBudget::unlimited();
     let update = sparq_engine::parse_update_rec2013(sparql).map_err(|e| engine_err(op, e))?;
-    let mut working = match sparq_engine::update_graph_scope(&update) {
-        Some(names) => graph.graph.fork_scoped(&names),
-        None => graph.graph.fork(),
+    let effects = match sparq_engine::where_update_effects(&graph.graph, &update, None, &budget)
+        .map_err(|e| engine_err(op, e))?
+    {
+        Some(effects) => effects,
+        None => {
+            let mut working = match sparq_engine::update_graph_scope(&update) {
+                Some(names) => graph.graph.fork_scoped(&names),
+                None => graph.graph.fork(),
+            };
+            #[cfg(test)]
+            NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
+            sparq_engine::update_in_place_algebra_capturing(&mut working, &update, None, None, &budget)
+                .map_err(|e| engine_err(op, e))?
+        }
     };
-    // Each member of the working dataset was forked once. Count the resulting
-    // named slots, rather than the requested names (which may include absent slots).
-    #[cfg(test)]
-    NAMED_GRAPH_FORKS.with(|count| count.set(count.get() + working.named().len()));
-    let effects = sparq_engine::update_in_place_algebra_capturing(
-        &mut working, &update, None, None, &budget,
-    ).map_err(|e| engine_err(op, e))?;
-    drop(working);
     #[cfg(test)]
     let result = match graph.apply_failure.take() {
         Some(error) => Err(error),
