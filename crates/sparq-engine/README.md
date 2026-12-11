@@ -38,7 +38,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   Nullable paths preserve constant seeds and variable node domains. Substitution admits
   only positive shapes with locally bound FILTERs; scope-sensitive shapes and triple-term endpoints use potentially more expensive ordinary evaluation. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
-  arithmetic capacity. Comparisons can use cached numeric graph values and bounded integer constants for unary negation.
+  arithmetic capacity. Negated comparisons can use cached graph and query-local numerics or validated constants.
   Integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
   one-based interval. Date accessors validate calendars/offsets and normalize next-day midnight; `MIN`/`MAX` retain input terms. Raw numeric/boolean lexical

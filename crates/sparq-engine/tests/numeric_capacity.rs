@@ -222,7 +222,7 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
     ] {
         let graph = Graph::load_str(&format!("{prefix} <urn:s> <urn:p> {operand} ."), "turtle")
             .unwrap();
-        for negated in ["-?v", "-(?v + 0)"] {
+        for negated in ["-?v", "-(+?v)", "-(?v + 0)"] {
             for (op, expected) in [("=", equal), (">", greater)] {
                 let expression = format!("({negated} {op} {threshold})");
                 let filter = format!("{prefix} SELECT ?v {{ <urn:s> <urn:p> ?v FILTER{expression} }}");
@@ -249,6 +249,83 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn negated_filter_forms_keep_the_expected_subjects() {
+    let graph = Graph::load_str(
+        "<urn:below> <urn:p> -498 . <urn:edge> <urn:p> -500 . <urn:above> <urn:p> -502 .",
+        "turtle",
+    )
+    .unwrap();
+    for (clause, subjects) in [
+        ("FILTER(-(+?v) > 500)", vec!["urn:above"]),
+        (
+            "FILTER(-?v > -(\"-500.1\"^^xsd:decimal))",
+            vec!["urn:above"],
+        ),
+        (
+            "BIND(?v - 1 AS ?local) FILTER(-?local > 500)",
+            vec!["urn:above", "urn:edge"],
+        ),
+        ("FILTER(-(?v + 1) > 500)", vec!["urn:above"]),
+    ] {
+        let query = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+             SELECT ?s {{ ?s <urn:p> ?v {clause} }} ORDER BY ?s"
+        );
+        let expected: Vec<_> = subjects
+            .into_iter()
+            .map(|iri| vec![Some(oxrdf::NamedNode::new_unchecked(iri).into())])
+            .collect();
+        assert_eq!(
+            sparq_engine::query(&graph, &query).unwrap().rows,
+            expected,
+            "{query}"
+        );
+        assert_eq!(
+            sparq_engine::query_with_budget(&graph, &query, &bounded())
+                .unwrap()
+                .rows,
+            expected,
+            "{query}",
+        );
+    }
+}
+
+#[test]
+fn arithmetic_comparisons_keep_intermediate_numeric_overflow() {
+    let graph = Graph::new();
+    for expression in [
+        "-((?v + 2) - ?v) = 0",
+        "((?v + 2) - ?v) = 0",
+        "-((?v - -2) - ?v) = 0",
+        "-((?v * 2) - (?v + (?v - 1))) = 0",
+        "-((?scaled + 1.0) - ?scaled) = 0",
+        "-((?unscaled + 0.0) - (?unscaled - 1)) = 0",
+    ] {
+        let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+        let values = "VALUES (?v ?scaled ?unscaled) { \
+                      (9223372036854775807 17014118346046923173168730371588410572.7 \
+                       \"170141183460469231731687303715884105727\"^^xsd:decimal) }";
+        let bind = format!("{prefix} SELECT ?b {{ {values} BIND(({expression}) AS ?b) }}");
+        let filter = format!("{prefix} SELECT ?v {{ {values} FILTER({expression}) }}");
+        assert_eq!(
+            sparq_engine::query(&graph, &bind).unwrap().rows,
+            vec![vec![Some(oxrdf::Literal::from(true).into())]],
+            "{bind}",
+        );
+        assert_eq!(
+            sparq_engine::query(&graph, &filter).unwrap().rows.len(),
+            1,
+            "{filter}"
+        );
+        for query in [&bind, &filter] {
+            assert!(sparq_engine::query_with_budget(&graph, query, &bounded())
+                .unwrap_err()
+                .contains("evaluation capacity exceeded"));
         }
     }
 }

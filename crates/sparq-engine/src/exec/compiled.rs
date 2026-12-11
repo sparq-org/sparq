@@ -512,63 +512,61 @@ struct CachedNumeric {
 
 impl CachedNumeric {
     #[inline]
-    fn direct(value: f64) -> Self {
-        Self { value, negated: false }
+    fn new(value: f64, negated: bool) -> Self {
+        Self {
+            value: if negated { -value } else { value },
+            negated,
+        }
     }
 
     #[inline]
-    fn negated_graph_value(graph: &Graph, id: Id) -> Option<Self> {
-        if id == NO_ID || is_local(id) {
+    fn of_id(graph: &Graph, local: &LocalVocab, id: Id, negated: bool) -> Option<Self> {
+        let value = if id == NO_ID {
             return None;
-        }
+        } else if is_local(id) {
+            local.numeric(id)?
+        } else {
+            graph.numeric_value(id)?
+        };
         // Negation commutes with rounding here, including when typed integer
         // negation overflows to double. The comparison still rechecks possible ties.
-        let value = graph.numeric_value(id)?;
-        Some(Self { value: -value, negated: true })
+        Some(Self::new(value, negated))
     }
 
     #[inline]
-    fn negated_integer_literal(literal: &Literal) -> Option<Self> {
-        let Num::Int(value) = Num::of_literal(literal)? else {
-            return None;
+    fn of_literal(literal: &Literal, negated: bool) -> Option<Self> {
+        let value = if negated {
+            match Num::of_literal(literal)? {
+                Num::Int(i64::MIN)
+                | Num::Dec(Dec {
+                    mant: i128::MIN, ..
+                }) => return None,
+                number => number.f64(),
+            }
+        } else {
+            numeric_cache_f64(literal)?
         };
-        Some(Self { value: value.checked_neg()? as f64, negated: true })
+        Some(Self::new(value, negated))
     }
 }
 
 /// Fast numeric evaluation from ids and literals without term materialisation.
-/// Unary plus recurses. Unary minus probes graph values and integer constants
-/// whose negation stays within the integer tier.
-fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<CachedNumeric> {
+/// Unary plus preserves the probe, including under a single unary minus.
+fn eval_numeric(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &Expression,
+    negated: bool,
+) -> Option<CachedNumeric> {
     use Expression::*;
     match e {
         Variable(v) if local.correlation.contains_key(v) => None,
-        Variable(v) => {
-            let c = b.col(v)?;
-            let id = row[c];
-            let value = if id == NO_ID {
-                None
-            } else if is_local(id) {
-                // Computed values resolve through the local vocab's numeric cache
-                // (no term clone, no per-row lexical re-parse).
-                local.numeric(id)
-            } else {
-                graph.numeric_value(id)
-            };
-            value.map(CachedNumeric::direct)
-        }
-        // sq-6b1lj: the CONSTANT operand is datatype-aware and validated verbatim too
-        // (`numeric_cache_f64`), so a datatype-ill-formed literal constant (`"1.5"^^xsd:integer`)
-        // is a type error on this fast comparison path exactly as the graph-term side is.
-        Literal(l) => numeric_cache_f64(l).map(CachedNumeric::direct),
-        UnaryPlus(a) => eval_numeric(graph, local, b, row, a),
-        UnaryMinus(a) => match a.as_ref() {
-            Variable(v) if !local.correlation.contains_key(v) => {
-                CachedNumeric::negated_graph_value(graph, row[b.col(v)?])
-            }
-            Literal(l) => CachedNumeric::negated_integer_literal(l),
-            _ => None,
-        },
+        Variable(v) => CachedNumeric::of_id(graph, local, row[b.col(v)?], negated),
+        Literal(l) => CachedNumeric::of_literal(l, negated),
+        UnaryPlus(a) => eval_numeric(graph, local, b, row, a, negated),
+        UnaryMinus(a) if !negated => eval_numeric(graph, local, b, row, a, true),
         _ => None,
     }
 }
@@ -737,34 +735,24 @@ pub(super) fn exact_lexical_of_term(t: &Term) -> Option<String> {
 }
 
 // ── Compiled-expression helpers (sq-7d3dj.4) ─────────────────────────────────────────────
-// Mirror of `eval_numeric` / `eval_temporal` / `eval_dec` / `eval_exact_lexical` for
+// Mirror of `eval_numeric` / `eval_temporal` / `eval_exact_numeric` / `eval_exact_lexical` for
 // [`CompiledExpr`]: no `Bindings` look-up per row — `Var(c)` uses `row[c]` directly.
 // sq-7d3dj.4
 
 /// Fast numeric evaluation on a pre-compiled expression. Mirrors [`eval_numeric`]. sq-7d3dj.4.
-fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id], e: &CompiledExpr) -> Option<CachedNumeric> {
+fn eval_compiled_numeric(
+    graph: &Graph,
+    local: &LocalVocab,
+    row: &[Id],
+    e: &CompiledExpr,
+    negated: bool,
+) -> Option<CachedNumeric> {
     use CompiledExpr::*;
     match e {
-        Var(col) => {
-            let c = (*col)?;
-            let id = row[c];
-            let value = if id == NO_ID {
-                None
-            } else if is_local(id) {
-                local.numeric(id)
-            } else {
-                graph.numeric_value(id)
-            };
-            value.map(CachedNumeric::direct)
-        }
-        // sq-6b1lj: datatype-aware, verbatim-validated constant, matching `eval_numeric`.
-        Literal(l, _) => numeric_cache_f64(l).map(CachedNumeric::direct),
-        UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
-        UnaryMinus(a) => match a.as_ref() {
-            Var(Some(c)) => CachedNumeric::negated_graph_value(graph, row[*c]),
-            Literal(l, _) => CachedNumeric::negated_integer_literal(l),
-            _ => None,
-        },
+        Var(col) => CachedNumeric::of_id(graph, local, row[(*col)?], negated),
+        Literal(l, _) => CachedNumeric::of_literal(l, negated),
+        UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a, negated),
+        UnaryMinus(a) if !negated => eval_compiled_numeric(graph, local, row, a, true),
         _ => None,
     }
 }
@@ -804,32 +792,26 @@ pub(super) fn eval_compiled_approx_temporal(graph: &Graph, row: &[Id], e: &Compi
     }
 }
 
-/// Exact decimal evaluation on a pre-compiled expression. Mirrors [`eval_dec`]. sq-7d3dj.4.
-pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e: &CompiledExpr) -> Option<Dec> {
+/// Exact arithmetic on a pre-compiled expression. Mirrors [`eval_exact_numeric`].
+fn eval_compiled_exact_numeric(
+    graph: &Graph,
+    local: &LocalVocab,
+    row: &[Id],
+    e: &CompiledExpr,
+) -> Option<Num> {
     use CompiledExpr::*;
-    match e {
-        Var(col) => {
-            let c = (*col)?;
-            let id = row[c];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id)).and_then(|s| Dec::parse(&s))
-            } else {
-                Dec::parse(&graph.exact_numeric_lexical(id)?)
-            }
-        }
-        Literal(l, exact) => if *exact { Dec::parse(l.value()) } else { None },
-        Add(a, d) => eval_compiled_dec(graph, local, row, a)?.checked_add(eval_compiled_dec(graph, local, row, d)?),
-        Subtract(a, d) => {
-            eval_compiled_dec(graph, local, row, a)?.checked_sub(eval_compiled_dec(graph, local, row, d)?)
-        }
-        Multiply(a, d) => {
-            eval_compiled_dec(graph, local, row, a)?.checked_mul(eval_compiled_dec(graph, local, row, d)?)
-        }
-        UnaryPlus(a) => eval_compiled_dec(graph, local, row, a),
-        _ => None,
-    }
+    let eval = |operand: &CompiledExpr| eval_compiled_exact_numeric(graph, local, row, operand);
+    let number = match e {
+        Var(col) => exact_numeric_of_id(graph, local, row[(*col)?])?,
+        Literal(l, true) => Num::of_literal(l)?,
+        Add(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Add)?,
+        Subtract(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Sub)?,
+        Multiply(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Mul)?,
+        UnaryPlus(a) => return eval(a),
+        UnaryMinus(a) => eval(a)?.neg(),
+        _ => return None,
+    };
+    (number.rank() < 2).then_some(number)
 }
 
 /// Exact lexical form for precise decimal/integer comparison. Mirrors [`eval_exact_lexical`]. sq-7d3dj.4.
@@ -885,29 +867,80 @@ pub(super) fn expr_has_arith(e: &Expression) -> bool {
     }
 }
 
-/// Evaluates an expression EXACTLY as a fixed-point decimal, for integer/decimal operands
-/// and binary `+ - *`. Other cases, including unary minus, use the typed evaluator.
-pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<Dec> {
-    use Expression::*;
-    match e {
-        Variable(v) if local.correlation.contains_key(v) => None,
-        Variable(v) => {
-            let id = row[b.col(v)?];
-            if id == NO_ID {
-                None
-            } else if is_local(id) {
-                exact_lexical_of_term(local.term(id)).and_then(|s| Dec::parse(&s))
-            } else {
-                Dec::parse(&graph.exact_numeric_lexical(id)?)
-            }
-        }
-        Literal(l) => Dec::parse(exact_lexical_of_literal(l)?),
-        Add(a, c) => eval_dec(graph, local, b, row, a)?.checked_add(eval_dec(graph, local, b, row, c)?),
-        Subtract(a, c) => eval_dec(graph, local, b, row, a)?.checked_sub(eval_dec(graph, local, b, row, c)?),
-        Multiply(a, c) => eval_dec(graph, local, b, row, a)?.checked_mul(eval_dec(graph, local, b, row, c)?),
-        UnaryPlus(a) => eval_dec(graph, local, b, row, a),
-        _ => None,
+#[inline]
+fn exact_numeric_of_parts(value: &str, datatype: &str) -> Option<Num> {
+    if datatype == xsd::DECIMAL.as_str() || sparq_core::is_integer_datatype(datatype) {
+        Num::of_parts(value, datatype)
+    } else {
+        None
     }
+}
+
+#[inline]
+fn exact_numeric_of_literal(literal: &Literal) -> Option<Num> {
+    if literal.language().is_some() {
+        return None;
+    }
+    exact_numeric_of_parts(literal.value(), literal.datatype().as_str())
+}
+
+/// Reads an exact numeric operand without materialising a graph term.
+#[inline]
+fn exact_numeric_of_id(graph: &Graph, local: &LocalVocab, id: Id) -> Option<Num> {
+    if id == NO_ID {
+        None
+    } else if dict::is_inline(id) {
+        Some(Num::Int(i64::from(id - dict::INLINE_BASE)))
+    } else if is_local(id) {
+        match local.term(id) {
+            Term::Literal(l) => exact_numeric_of_literal(l),
+            _ => None,
+        }
+    } else {
+        match graph.dict().term_parts(id) {
+            dict::TermParts::Lit {
+                value,
+                datatype,
+                lang: None,
+            } => exact_numeric_of_parts(value, datatype),
+            _ => None,
+        }
+    }
+}
+
+/// Evaluates `+ - *` and unary signs while every intermediate stays in the
+/// integer or decimal tier. Preserve the operand type and written decimal scale
+/// so capacity checks agree with typed arithmetic, including across nested operations.
+fn eval_exact_numeric(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
+    row: &[Id],
+    e: &Expression,
+) -> Option<Num> {
+    use Expression::*;
+    let eval = |operand: &Expression| eval_exact_numeric(graph, local, b, row, operand);
+    let number = match e {
+        Variable(v) if !local.correlation.contains_key(v) => {
+            exact_numeric_of_id(graph, local, row[b.col(v)?])?
+        }
+        Literal(l) => exact_numeric_of_literal(l)?,
+        Add(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Add)?,
+        Subtract(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Sub)?,
+        Multiply(a, b) => eval(a)?.binop(eval(b)?, ArithOp::Mul)?,
+        UnaryPlus(a) => return eval(a),
+        UnaryMinus(a) => eval(a)?.neg(),
+        _ => return None,
+    };
+    (number.rank() < 2).then_some(number)
+}
+
+#[inline]
+fn compare_exact_numeric(
+    left: Option<Num>,
+    right: impl FnOnce() -> Option<Num>,
+) -> Option<Ordering> {
+    left?.to_dec()?.cmp(right()?.to_dec()?)
 }
 
 /// Rounding can collapse distinct values into a tie. Recheck ties lexically
@@ -949,10 +982,10 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     // present (the common, arithmetic-free comparison keeps the f64 fast path below).
     let arith = expr_has_arith(a) || expr_has_arith(c);
     if arith {
-        if let (Some(da), Some(db)) = (eval_dec(graph, local, b, row, a), eval_dec(graph, local, b, row, c)) {
-            if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(f(o)));
-            }
+        if let Some(order) = compare_exact_numeric(eval_exact_numeric(graph, local, b, row, a), || {
+            eval_exact_numeric(graph, local, b, row, c)
+        }) {
+            return Ok(Value::Bool(f(order)));
         }
     }
     // Arithmetic the exact path did not decide takes the typed evaluator.
@@ -1013,10 +1046,10 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
     // EXACT integer/decimal arithmetic equality (see `cmp_expr`) — `0.1 + 0.2 = 0.3`.
     let arith = expr_has_arith(a) || expr_has_arith(c);
     if arith {
-        if let (Some(da), Some(db)) = (eval_dec(graph, local, b, row, a), eval_dec(graph, local, b, row, c)) {
-            if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(o == Ordering::Equal));
-            }
+        if let Some(order) = compare_exact_numeric(eval_exact_numeric(graph, local, b, row, a), || {
+            eval_exact_numeric(graph, local, b, row, c)
+        }) {
+            return Ok(Value::Bool(order.is_eq()));
         }
     }
     if !arith {
@@ -1054,8 +1087,8 @@ fn compare_numeric_exprs(
     test: impl FnOnce(Ordering) -> bool,
 ) -> Option<bool> {
     compare_cached_numeric(
-        eval_numeric(graph, local, b, row, a)?,
-        eval_numeric(graph, local, b, row, c)?,
+        eval_numeric(graph, local, b, row, a, false)?,
+        eval_numeric(graph, local, b, row, c, false)?,
         || {
             let left = eval_exact_lexical(graph, local, b, row, a)?;
             let right = eval_exact_lexical(graph, local, b, row, c)?;
@@ -2061,12 +2094,10 @@ pub(super) fn cmp_compiled(
     }
     let arith = compiled_expr_has_arith(a) || compiled_expr_has_arith(c);
     if arith {
-        if let (Some(da), Some(db)) =
-            (eval_compiled_dec(graph, local, row, a), eval_compiled_dec(graph, local, row, c))
-        {
-            if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(f(o)));
-            }
+        if let Some(order) = compare_exact_numeric(eval_compiled_exact_numeric(graph, local, row, a), || {
+            eval_compiled_exact_numeric(graph, local, row, c)
+        }) {
+            return Ok(Value::Bool(f(order)));
         }
     }
     if !arith {
@@ -2164,12 +2195,10 @@ pub(super) fn equal_compiled(
     }
     let arith = compiled_expr_has_arith(a) || compiled_expr_has_arith(c);
     if arith {
-        if let (Some(da), Some(db)) =
-            (eval_compiled_dec(graph, local, row, a), eval_compiled_dec(graph, local, row, c))
-        {
-            if let Some(o) = da.cmp(db) {
-                return Ok(Value::Bool(o == Ordering::Equal));
-            }
+        if let Some(order) = compare_exact_numeric(eval_compiled_exact_numeric(graph, local, row, a), || {
+            eval_compiled_exact_numeric(graph, local, row, c)
+        }) {
+            return Ok(Value::Bool(order.is_eq()));
         }
     }
     if !arith {
@@ -2205,8 +2234,8 @@ fn compare_compiled_numerics(
     test: impl FnOnce(Ordering) -> bool,
 ) -> Option<bool> {
     compare_cached_numeric(
-        eval_compiled_numeric(graph, local, row, a)?,
-        eval_compiled_numeric(graph, local, row, c)?,
+        eval_compiled_numeric(graph, local, row, a, false)?,
+        eval_compiled_numeric(graph, local, row, c, false)?,
         || {
             let left = eval_compiled_exact_lexical(graph, local, row, a)?;
             let right = eval_compiled_exact_lexical(graph, local, row, c)?;
@@ -2354,6 +2383,138 @@ fn trim_decimal_fraction(mut lexical: String) -> String {
 #[cfg(test)]
 mod cached_numeric_tests {
     use super::*;
+
+    #[test]
+    fn cached_negation_reuses_operand_probes() {
+        let graph = Graph::load_str("<urn:s> <urn:p> -502 .", "turtle").unwrap();
+        let mut local = LocalVocab::default();
+        let stored_id = graph.id_of(&Literal::from(-502i64).into()).unwrap();
+        let local_id = local.intern(Literal::from(-503i64).into());
+        let variable = Variable::new_unchecked("v");
+        let bindings = Bindings::unsorted(vec![variable.clone()], Vec::new());
+        let var = Expression::Variable(variable);
+        let negate = |operand| Expression::UnaryMinus(Box::new(operand));
+        let constant =
+            |lexical, datatype| Expression::Literal(Literal::new_typed_literal(lexical, datatype));
+        let integer = constant("500", xsd::INTEGER);
+        for (id, operand, threshold, expected) in [
+            (
+                stored_id,
+                Expression::UnaryPlus(Box::new(var.clone())),
+                integer.clone(),
+                Some(true),
+            ),
+            (local_id, var.clone(), integer, Some(true)),
+            (
+                stored_id,
+                var.clone(),
+                negate(constant("-500.1", xsd::DECIMAL)),
+                Some(true),
+            ),
+            (
+                stored_id,
+                var.clone(),
+                negate(constant("-503.5", xsd::FLOAT)),
+                Some(false),
+            ),
+            (
+                stored_id,
+                var.clone(),
+                negate(constant("-500.1", xsd::DOUBLE)),
+                Some(true),
+            ),
+            (
+                local_id,
+                var.clone(),
+                negate(constant("-503.000000000000000001", xsd::DECIMAL)),
+                None,
+            ),
+            (
+                stored_id,
+                var.clone(),
+                negate(constant("-500.1", xsd::INTEGER)),
+                None,
+            ),
+            (NO_ID, var, constant("500", xsd::INTEGER), None),
+        ] {
+            let operand = negate(operand);
+            let compiled_operand = compile_expr(&operand, &bindings, &local);
+            let compiled_threshold = compile_expr(&threshold, &bindings, &local);
+            let row = [id];
+            assert_eq!(
+                [
+                    compare_numeric_exprs(
+                        &graph,
+                        &local,
+                        &bindings,
+                        &row,
+                        &operand,
+                        &threshold,
+                        Ordering::is_gt
+                    ),
+                    compare_compiled_numerics(
+                        &graph,
+                        &local,
+                        &row,
+                        &compiled_operand,
+                        &compiled_threshold,
+                        Ordering::is_gt
+                    ),
+                ],
+                [expected; 2],
+                "{operand:?} against {threshold:?}, id {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_point_admits_negated_arithmetic_within_its_tier() {
+        let graph = Graph::new();
+        let mut local = LocalVocab::default();
+        let variable = Variable::new_unchecked("v");
+        let bindings = Bindings::unsorted(vec![variable.clone()], Vec::new());
+        for (literal, addend, expected) in [
+            (Literal::from(-502i64), 1, true),
+            (
+                Literal::new_typed_literal("-502.125", xsd::DECIMAL),
+                1,
+                true,
+            ),
+            (Literal::new_typed_literal("-502.125", xsd::FLOAT), 1, false),
+            (Literal::from(i64::MAX), 1, false),
+            (Literal::from(i64::MIN + 1), -1, false),
+            (
+                Literal::new_typed_literal("170141183460469231731687303715884105727", xsd::DECIMAL),
+                1,
+                false,
+            ),
+            (
+                Literal::new_typed_literal(
+                    "-170141183460469231731687303715884105728",
+                    xsd::DECIMAL,
+                ),
+                0,
+                false,
+            ),
+        ] {
+            let add = Expression::Add(
+                Box::new(Expression::Variable(variable.clone())),
+                Box::new(Expression::Literal(Literal::from(addend))),
+            );
+            let negation = Expression::UnaryMinus(Box::new(add));
+            let compiled = compile_expr(&negation, &bindings, &local);
+            let row = [local.intern(literal.into())];
+            assert_eq!(
+                [
+                    eval_exact_numeric(&graph, &local, &bindings, &row, &negation).is_some(),
+                    eval_compiled_exact_numeric(&graph, &local, &row, &compiled).is_some(),
+                ],
+                [expected; 2],
+                "{:?} with addend {addend}",
+                local.term(row[0])
+            );
+        }
+    }
 
     #[test]
     fn cached_inline_negation_decides_only_unambiguous_pairs() {
