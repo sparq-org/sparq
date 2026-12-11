@@ -2,16 +2,18 @@
 #![cfg(all(unix, feature = "embedded-sparq", feature = "blob-fs"))]
 
 mod common;
+#[path = "common/containment.rs"]
+mod containment;
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::process::{Directory, Process};
 use reqwest::{Method, StatusCode};
 use serde_json::json;
-use sparq_lws_core::ldp::content::{parse_to_triples, RdfFormat};
 use sparq_lws_core::store::{blob_fs::FsBlobStore, CompositeStore, EmbeddedSparqClient, Store};
+
+const LARGEST_TIER: usize = 100_000;
 
 struct Fixture {
     directory: Directory,
@@ -158,24 +160,53 @@ async fn verify_recovery(fixture: &Fixture, count: usize) {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK, "recovered container");
-    let triples = parse_to_triples(
-        RdfFormat::Turtle,
-        &response.bytes().await.unwrap(),
-        &container,
-    )
-    .unwrap();
-    let members: HashSet<_> = triples
-        .into_iter()
-        .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/ldp#contains")
-        .map(|t| t.object)
-        .collect();
+    verify_membership(&container, &response.bytes().await.unwrap(), count);
+}
+
+fn verify_membership(container: &str, body: &[u8], count: usize) {
+    let members = containment::solid_members(container, body);
     for id in 0..count {
-        let iri = oxrdf::NamedNode::new(format!("{container}resource-{id:06}.bin")).unwrap();
         assert!(
-            members.contains(&iri.into()),
+            members.contains(&format!("{container}resource-{id:06}.bin")),
             "missing membership for resource {id}"
         );
     }
+}
+
+async fn measure_restored_restart(
+    fixture: &Fixture,
+    index: &Path,
+    count: usize,
+) -> serde_json::Value {
+    // A full save writes the version-2 manifest and full child bases used by backups.
+    // Restore only the index. The fixture's blobs already match the saved RDF.
+    let full = fixture.data().join("index-full");
+    sparq_core::Graph::open_read_only(index)
+        .unwrap()
+        .save(&full)
+        .unwrap();
+    std::fs::rename(index, fixture.data().join("index-packed")).unwrap();
+    std::fs::rename(full, index).unwrap();
+    let full_files = file_count(index);
+    let (server, restored_restart) = boot(fixture).await;
+    verify_recovery(fixture, count).await;
+    // Removing the old full image is part of graceful shutdown and is untimed.
+    server.stop_with_timeout(Duration::from_secs(900));
+
+    let migrated_files = file_count(index);
+    assert!(
+        migrated_files < full_files,
+        "clean restore should pack small children"
+    );
+    let (server, migrated_restart) = boot(fixture).await;
+    verify_recovery(fixture, count).await;
+    server.kill();
+    json!({
+        "index_file_count": full_files,
+        "restored_open_ms": restored_restart.as_secs_f64() * 1000.0,
+        "compacted_index_file_count": migrated_files,
+        "post_compaction_open_ms": migrated_restart.as_secs_f64() * 1000.0,
+    })
 }
 
 #[tokio::test]
@@ -228,6 +259,12 @@ async fn durable_resource_measurement() {
     let compacted_files = file_count(&index);
     let (server, compacted_restart) = boot(&fixture).await;
     verify_recovery(&fixture, count).await;
+    server.kill();
+    let restored = if count == LARGEST_TIER {
+        Some(measure_restored_restart(&fixture, &index, count).await)
+    } else {
+        None
+    };
     samples.sort_unstable();
     println!(
         "{}",
@@ -252,9 +289,19 @@ async fn durable_resource_measurement() {
             "compacted_index_file_count": compacted_files,
             "post_compaction_open_ms": compacted_restart.as_secs_f64() * 1000.0,
             "recovered_samples_checked": 3,
+            "restored_full_image": restored,
         })
     );
-    server.kill();
+}
+
+#[test]
+#[should_panic(expected = "containment subject")]
+fn recovery_rejects_membership_under_another_parent() {
+    verify_membership(
+        "http://pod.example/",
+        b"<urn:another-container> <http://www.w3.org/ns/ldp#contains> <http://pod.example/resource-000000.bin> .",
+        1,
+    );
 }
 
 #[test]

@@ -1052,11 +1052,14 @@ fn wal_truncation_error_freezes_root_and_children() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("store");
         let mut root = store(&path, children);
+        // Migrate any full child first so the next compaction only truncates logs.
+        root.compact().unwrap();
         let target = if child {
             path.join("named/0")
         } else {
             path.clone()
         };
+        std::fs::write(target.join("wal.log"), []).unwrap();
         fault::fail_when(move |step, p| step == "wal-truncate" && p == target);
         assert!(root.compact().is_err());
         assert_eq!(fault::disarm(), 1);

@@ -598,13 +598,15 @@ fn unwritable_manifest_can_be_replaced_on_checkpoint_and_repair() {
 
     commit(&mut graph, &resolve(&mut model, &[(0, 4, 1)]));
     graph.clear_txn().unwrap();
-    let injected = deny_write();
+    // Exercise the injected fallback even when ordinary permissions allow append.
+    mode(0o600);
+    let cut = path.clone();
+    fault::deny_when(move |step, p| step == "manifest-open-write" && p == cut);
     commit(&mut graph, &resolve(&mut model, &[(0, 5, 2)]));
     graph.clear_txn().unwrap();
-    assert_eq!(fault::disarm(), usize::from(injected));
-    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o420);
+    assert_eq!(fault::disarm(), 1);
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
 
-    mode(0o600);
     commit(&mut graph, &resolve(&mut model, &[(0, 6, 3)]));
     let cut = path.clone();
     fault::fail_when(move |step, p| step == "sync-data" && p == cut);
@@ -618,6 +620,110 @@ fn unwritable_manifest_can_be_replaced_on_checkpoint_and_repair() {
     assert_eq!(state(&Graph::open(dir).unwrap()), expected(&model));
     assert_eq!(fault::disarm(), usize::from(injected));
     assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o420);
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_child_logs_require_write_access_at_writable_open() {
+    use std::io::ErrorKind::PermissionDenied;
+    use std::os::unix::fs::PermissionsExt;
+
+    for base in [ChildBase::Wal, ChildBase::Packed] {
+        let tmp = TempDir::new();
+        let dir = &tmp.0;
+        Graph::new().save(dir).unwrap();
+        let mut graph = Graph::open(dir).unwrap();
+        commit(
+            &mut graph,
+            &[TxnOp::Insert {
+                slot: Some(name(1)),
+                triple: triple(0),
+            }],
+        );
+        if base == ChildBase::Packed {
+            graph.compact().unwrap();
+        }
+        let child = &mut graph.named[0].1;
+        commit(
+            child,
+            &[TxnOp::Insert {
+                slot: None,
+                triple: triple(1),
+            }],
+        );
+        let before = state(&graph);
+        graph.close().unwrap();
+
+        let child_dir = dir.join(NAMED_SUBDIR).join("0");
+        assert_eq!(read_marker(&child_dir).unwrap().unwrap().base, base);
+        let redo = std::fs::read(TxnJournal::path(dir)).unwrap();
+        assert!(redo.is_empty());
+        for path in [Wal::path(&child_dir), TxnJournal::path(&child_dir)] {
+            let contents = std::fs::read(&path).unwrap();
+            let mode = |bits| {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
+            };
+            mode(0o400);
+            let cut = path.clone();
+            fault::deny_when(move |step, p| step == "replay-log-open-write" && p == cut);
+            assert_eq!(state(&Graph::open_read_only(dir).unwrap()), before);
+            let result = Graph::open(dir);
+            assert_eq!(
+                fault::disarm(),
+                1,
+                "writable replay must open {path:?} for writing"
+            );
+            assert!(matches!(result, Err(e) if e.kind() == PermissionDenied), "{path:?}");
+            if std::fs::OpenOptions::new().write(true).open(&path).is_err() {
+                assert!(matches!(Graph::open(dir), Err(e) if e.kind() == PermissionDenied));
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+            assert_eq!(std::fs::read(TxnJournal::path(dir)).unwrap(), redo);
+            mode(0o600);
+        }
+        assert_eq!(state(&Graph::open(dir).unwrap()), before);
+    }
+}
+
+#[test]
+fn clean_full_image_compacts_eligible_descendants() {
+    let tmp = TempDir::new();
+    let mut source = Graph::new();
+    let index = source.ensure_named(&name(1)).unwrap();
+    let child = &mut source.named[index].1;
+    let large = [
+        name(10),
+        name(100),
+        oxrdf::Literal::new_simple_literal("x".repeat(10_000)).into(),
+    ];
+    child.apply_delta_mem(&[large], &[]);
+    let index = child.ensure_named(&name(2)).unwrap();
+    child.named[index].1.apply_delta_mem(&[triple(0)], &[]);
+    source.save(&tmp.0).unwrap();
+
+    let full = tmp.0.join(NAMED_SUBDIR).join("0");
+    let nested = full.join(NAMED_SUBDIR).join("0");
+    for dir in [&tmp.0, &full] {
+        let manifest = std::fs::read(dir.join(NAMED_MANIFEST)).unwrap();
+        assert_eq!(manifest[4..8], 2u32.to_le_bytes());
+    }
+    assert!(full.join("dict-meta.bin").is_file() && nested.join("dict-meta.bin").is_file());
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    assert!(!graph.tree_has_overlay() && !graph.tree_has_sparse_slots());
+    let original_id = graph.named[0].1.named[0].1.id_of(&name(10)).unwrap();
+    graph.compact().unwrap();
+    assert!(full.join("dict-meta.bin").is_file());
+    assert_eq!(read_marker(&nested).unwrap().unwrap().base, ChildBase::Packed);
+    assert!(!nested.join("dict-meta.bin").exists());
+
+    graph.close().unwrap();
+    let mut reopened = Graph::open(&tmp.0).unwrap();
+    let child = &reopened.named[0].1;
+    assert_eq!(state(child), state(&source.named[0].1));
+    assert_eq!(child.named[0].1.id_of(&name(10)), Some(original_id));
+    fault::fail_when(|step, _| step == "create");
+    reopened.compact().unwrap();
+    assert_eq!(fault::disarm(), 0, "a second clean compaction should skip the swap");
 }
 
 #[test]

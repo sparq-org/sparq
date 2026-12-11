@@ -230,9 +230,10 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
-Journal checkpoints can upgrade the index's named-graph manifest, and graceful shutdown
-can write packed bases for small named graphs. Keep a pre-upgrade backup or save a fresh
-index image with the current build before running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
+Journal checkpoints can upgrade the index's named-graph manifest. With the outside
+lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
+Keep a pre-upgrade backup or save a fresh index image with the current build before
+running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
 
 ### How to run the P0-9 measurement
 
@@ -260,8 +261,12 @@ count under the actual `index/`, and replacement-process spawn to
 `/readyz`. The harness measures restart after SIGKILL and again after SIGTERM compacts
 the populated index. Both restart timings include index recovery with a warm OS page cache.
 Setup, shutdown and verification are untimed. The harness checks every created resource's
-containment and checks the first, middle and last resource bodies after each restart. Repeat invocations
-for independent samples and retain JSON and machine details outside the repository.
+containment under the fixture's root IRI and checks the first, middle and last resource
+bodies after each restart. The largest tier also restores a clean full index, measures
+its restart before and after graceful shutdown migrates its layout, and checks the
+same bodies and containment. The additional results are in `restored_full_image`.
+Repeat invocations for independent samples and retain JSON and machine details
+outside the repository.
 Check the process descriptor limit for large runs. A failed create aborts rather than reporting partial percentiles.
 
 ### Object-store blob plane

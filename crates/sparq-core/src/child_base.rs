@@ -8,13 +8,16 @@ const FILE: &str = "child-base.bin";
 const MAGIC: &[u8; 4] = b"SCB1";
 const MAX_PAYLOAD: usize = 8192;
 
-pub(super) fn try_save(graph: &Graph, dir: &Path) -> std::io::Result<bool> {
+pub(super) fn can_pack(graph: &Graph) -> std::io::Result<bool> {
+    Ok(encode(graph, &mut [0; MAX_PAYLOAD])?.is_some())
+}
+
+fn encode(graph: &Graph, bytes: &mut [u8]) -> std::io::Result<Option<usize>> {
     if graph.len() > MAX_PAYLOAD / 12 || graph.dict.len() > MAX_PAYLOAD / 5 {
-        return Ok(false);
+        return Ok(None);
     }
     // Bound encoding work even if a term has a very large lexical value.
-    let mut bytes = [0; MAX_PAYLOAD + 8];
-    let mut payload = Cursor::new(&mut bytes[..MAX_PAYLOAD]);
+    let mut payload = Cursor::new(bytes);
     let encoded = (|| {
         payload.write_all(MAGIC)?;
         payload.write_all(&dict::INLINE_BASE.to_le_bytes())?;
@@ -28,11 +31,18 @@ pub(super) fn try_save(graph: &Graph, dir: &Path) -> std::io::Result<bool> {
     })();
     if let Err(e) = encoded {
         if e.kind() == std::io::ErrorKind::WriteZero {
-            return Ok(false);
+            return Ok(None);
         }
         return Err(e);
     }
-    let end = payload.position() as usize;
+    Ok(Some(payload.position() as usize))
+}
+
+pub(super) fn try_save(graph: &Graph, dir: &Path) -> std::io::Result<bool> {
+    let mut bytes = [0; MAX_PAYLOAD + 8];
+    let Some(end) = encode(graph, &mut bytes[..MAX_PAYLOAD])? else {
+        return Ok(false);
+    };
     let checksum = Wal::checksum(&bytes[..end]);
     bytes[end..end + 8].copy_from_slice(&checksum.to_le_bytes());
     write_fresh(&dir.join(FILE), &bytes[..end + 8])?;

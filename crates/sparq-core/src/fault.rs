@@ -113,10 +113,15 @@ pub(crate) fn point(step: &str, path: &Path) -> std::io::Result<()> {
         };
         let fail = |plan: &mut Plan| {
             plan.fired += 1;
-            Err(std::io::Error::other(format!(
-                "injected failure at {step} {}",
-                path.display()
-            )))
+            let kind = match plan.mode {
+                #[cfg(unix)]
+                Mode::Permission => std::io::ErrorKind::PermissionDenied,
+                _ => std::io::ErrorKind::Other,
+            };
+            Err(std::io::Error::new(
+                kind,
+                format!("injected failure at {step} {}", path.display()),
+            ))
         };
         match plan.mode {
             Mode::Crash if plan.fired > 0 => return fail(plan),

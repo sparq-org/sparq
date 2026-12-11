@@ -45,7 +45,7 @@ Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
 still applies. A directory has one writable holder (`dir_lock`); read-only opens share it among
-readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction can pack small child bases while preserving dictionary IDs. Removing a child from memory keeps its persisted entry. Writable opens validate the layout before cleaning undeclared slots. Read-only opens leave them alone. Full saves and builds sync their index files and caches.
+readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates full bases in a clean image. Removing a child from memory keeps its persisted entry. Writable opens check write access on existing logs and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches.
 Ownership checks are advisory; concurrently creating nested stores or racing filesystem changes is unsupported. See the [data-formats guide](../../skills/data-formats/SKILL.md).
 
 ## ✨ Features

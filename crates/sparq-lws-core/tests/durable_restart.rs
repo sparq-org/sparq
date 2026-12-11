@@ -2,6 +2,8 @@
 #![cfg(all(unix, feature = "embedded-sparq", feature = "blob-fs"))]
 
 mod common;
+#[path = "common/containment.rs"]
+mod containment;
 #[path = "common/durable.rs"]
 mod durable;
 
@@ -218,23 +220,7 @@ fn listing_members(mode: Mode, parent: &str, snapshot: &Snapshot) -> BTreeSet<St
             .map(|m| m["id"].as_str().unwrap().to_string())
             .collect()
     } else {
-        use sparq_lws_core::ldp::content::{parse_to_triples, RdfFormat};
-        parse_to_triples(RdfFormat::Turtle, &snapshot.body, parent)
-            .unwrap()
-            .into_iter()
-            .filter(|t| t.predicate.as_str() == "http://www.w3.org/ns/ldp#contains")
-            .map(|t| {
-                assert_eq!(
-                    t.subject.to_string(),
-                    format!("<{parent}>"),
-                    "containment subject"
-                );
-                match t.object {
-                    oxrdf::Term::NamedNode(n) => n.into_string(),
-                    other => panic!("containment member is not an IRI: {other}"),
-                }
-            })
-            .collect()
+        containment::solid_members(parent, &snapshot.body)
     }
 }
 
