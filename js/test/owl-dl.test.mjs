@@ -359,6 +359,26 @@ test('the extended datatype map checks dates and is scoped to each session check
   }
 });
 
+test('a session rechecks a decided ontology when the datatype map changes', async () => {
+  const ttl = `${PRE} :age a owl:DatatypeProperty ; rdfs:range xsd:integer . :alice :age 42 .`;
+  const session = await openOwlDlSession();
+  try {
+    for (const [datatypeMap, reuse] of [
+      ['owl2', 'none'],
+      ['extended', 'none'],
+      ['extended', 'identical'],
+      ['owl2', 'none'],
+    ]) {
+      const result = session.check(ttl, undefined, { datatypeMap });
+      assert.equal(result.consistent, true);
+      assert.equal(result.classification, 'complete');
+      assert.equal(result.reuse, reuse, datatypeMap);
+    }
+  } finally {
+    session.free();
+  }
+});
+
 test('profile violations distinguish annotation values from logical uses', async () => {
   const annotation = `${PRE} :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
     :Person rdfs:label "nonsense"^^xsd:integer .
@@ -544,6 +564,60 @@ test('the default justification budget handles a clash among unrelated axioms', 
       declarations: [],
     });
   }
+});
+
+test('the shared justification budget covers two classes among unrelated axioms', async () => {
+  const unrelated = Array.from({ length: 253 }, (_, i) => `:x${i} a :U .`).join('\n');
+  const ttl = `${PRE}
+    :A a owl:Class ; rdfs:subClassOf owl:Nothing .
+    :B a owl:Class ; rdfs:subClassOf owl:Nothing .
+    :U a owl:Class .
+    ${unrelated}`;
+  const classes = ['http://ex/A', 'http://ex/B'];
+  const session = await openOwlDlSession();
+  try {
+    session.check(ttl);
+    for (const budget of [undefined, { maxJustificationChecks: 32 }]) {
+      const options = { justifications: true, budget };
+      const result = await checkOwlDl(ttl, undefined, options);
+      const { reuse, ...reused } = session.check(ttl, undefined, options);
+      assert.equal(reuse, 'identical');
+      assert.deepEqual(reused, result);
+      assert.equal(result.consistent, true);
+      assert.equal(result.classification, 'complete');
+      assert.deepEqual(result.unsatisfiable, classes);
+      const proofs = result.justifications.unsatisfiable;
+      assert.deepEqual(proofs.map(({ classIri }) => classIri), classes);
+      for (const { classIri, declarations, triples } of proofs) {
+        assert.deepEqual(triples, [
+          `<${classIri}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .`,
+        ]);
+        const replay = (lines) => checkOwlDl([...declarations, ...lines].join('\n'), undefined, { format: 'ntriples' });
+        const full = await replay(triples);
+        assert.equal(full.consistent, true);
+        assert.equal(full.classification, 'complete');
+        assert.deepEqual(full.unsatisfiable, [classIri]);
+        const smaller = await replay([]);
+        assert.equal(smaller.consistent, true);
+        assert.equal(smaller.classification, 'complete');
+        assert.deepEqual(smaller.unsatisfiable, []);
+      }
+    }
+  } finally {
+    session.free();
+  }
+});
+
+test('a tight shared justification budget can complete the first proof', async () => {
+  const ttl = `${PRE}
+    :A rdfs:subClassOf :P, :Q . :P owl:disjointWith :Q . :B rdfs:subClassOf :A .`;
+  const options = { justifications: true, budget: { maxJustificationChecks: 5 } };
+  const result = await checkOwlDl(ttl, undefined, options);
+  assert.equal(result.classification, 'complete');
+  assert.deepEqual(result.unsatisfiable, ['http://ex/A', 'http://ex/B']);
+  assert.deepEqual(result.justifications.unsatisfiable.map(({ classIri, triples }) => [classIri, triples.length]), [
+    ['http://ex/A', 3],
+  ]);
 });
 
 for (const [count, range, aliasDefinition] of [

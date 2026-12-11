@@ -57,28 +57,27 @@ pub fn justify(
         return Justifications::default();
     }
     let mut probe_dict = Cow::Borrowed(dict);
-    let mut string_datatype = lookup_iri(dict, xsd::STRING.as_str());
-    if string_datatype == NO_ID
+    if lookup_iri(dict, xsd::STRING.as_str()) == NO_ID
         && onto
             .logical_axioms()
             .any(|record| matches!(record.axiom, Axiom::DatatypeDefinition(..)))
     {
         // The probe may need an IRI absent from the source. Extending this copy
         // preserves all input IDs and leaves the caller's dictionary untouched.
-        string_datatype = probe_dict.to_mut().intern_iri(xsd::STRING.as_str());
+        probe_dict.to_mut().intern_iri(xsd::STRING.as_str());
     }
     let mut subset = onto.clone();
     // An inconsistency of local axioms also holds after imports. Imports are irrelevant
     // to the explanation and would obscure a satisfiable answer on a tested subset.
     subset.imports.clear();
-    let explanation = |remaining: &mut usize, subset: &mut Ontology, class: Option<&str>| {
+    let explanation = |remaining: &mut usize, subset: &mut Ontology, class: Option<&str>, goals| {
         explain(
             &probe_dict,
             triples,
             subset,
             map,
             remaining,
-            string_datatype,
+            goals,
             |dict, subset| {
                 Reasoner::new_with_datatype_map(dict, subset, budget, map)
                     .ok()
@@ -95,7 +94,7 @@ pub fn justify(
     };
     let mut out = Justifications::default();
     if inconsistent {
-        out.inconsistency = explanation(&mut max_checks, &mut subset, None);
+        out.inconsistency = explanation(&mut max_checks, &mut subset, None, 1);
     } else {
         // Order by IRI so the shared limit is independent of dictionary IDs.
         let mut classes: Vec<_> = unsatisfiable
@@ -103,13 +102,14 @@ pub fn justify(
             .filter_map(|&id| iri_of(dict, id).map(|iri| (iri, id)))
             .collect();
         classes.sort_unstable();
-        for (iri, id) in classes {
+        for (index, (iri, id)) in classes.iter().enumerate() {
             if max_checks == 0 {
                 break;
             }
             subset.axioms.clone_from(&onto.axioms);
-            if let Some(proof) = explanation(&mut max_checks, &mut subset, Some(&iri)) {
-                out.unsatisfiable.push((id, proof));
+            let goals = classes.len() - index;
+            if let Some(proof) = explanation(&mut max_checks, &mut subset, Some(iri), goals) {
+                out.unsatisfiable.push((*id, proof));
             }
         }
     }
@@ -122,14 +122,19 @@ fn explain(
     subset: &mut Ontology,
     map: DatatypeMap,
     remaining: &mut usize,
-    string_datatype: Id,
+    goals: usize,
     probe: impl Fn(&Dict, &Ontology) -> Option<bool>,
 ) -> Option<Justification> {
     // Keep a check for replay, even if minimization uses its entire allowance.
     let mut deletion_checks = remaining.checked_sub(1)?;
-    let minimized = minimize(subset, &mut deletion_checks, string_datatype, |subset| {
-        probe(dict, subset)
-    });
+    let string_datatype = lookup_iri(dict, xsd::STRING.as_str());
+    let minimized = minimize(
+        subset,
+        &mut deletion_checks,
+        goals,
+        string_datatype,
+        |subset| probe(dict, subset),
+    );
     *remaining = deletion_checks + 1;
     minimized?;
     let source: BTreeSet<_> = subset.logical_axioms().flat_map(|a| &a.source).collect();
@@ -209,10 +214,11 @@ fn declarations(dict: &Dict, subset: &Ontology, map: DatatypeMap) -> Vec<String>
 fn minimize(
     subset: &mut Ontology,
     remaining: &mut usize,
+    goals: usize,
     string_datatype: Id,
     probe: impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<()> {
-    trim_groups(subset, remaining, &probe)?;
+    trim_groups(subset, remaining, goals, &probe)?;
     // Work backwards so deletions leave every earlier index intact. A countermodel for
     // a deletion remains a countermodel after further deletions by monotonicity.
     let mut unresolved = Vec::new();
@@ -266,16 +272,22 @@ fn checked_probe(
 fn trim_groups(
     subset: &mut Ontology,
     remaining: &mut usize,
+    goals: usize,
     probe: &impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<()> {
-    let deletions_fit = |subset: &Ontology, logical, remaining| {
+    let deletions_fit = |subset: &Ontology, logical, remaining: usize| {
+        // Aim for an equal share among the remaining goals, with one replay per goal.
+        // The current replay was set aside by the caller. If the share cannot cover
+        // a group probe and a single deletion, give the current goal the full allowance.
+        let share = ((remaining + 1) / goals).saturating_sub(1);
+        let available = if share < 2 { remaining } else { share };
         // A deleted datatype definition can need extra probes to find a countermodel.
-        logical <= remaining
+        logical <= available
             && subset
                 .logical_axioms()
                 .filter(|a| matches!(a.axiom, Axiom::DatatypeDefinition(..)))
                 .count()
-                <= (remaining - logical) / DATATYPE_WITNESS_CHECKS
+                <= (available - logical) / DATATYPE_WITNESS_CHECKS
     };
     let mut logical = subset.logical_axioms().count();
     if deletions_fit(subset, logical, *remaining) {
