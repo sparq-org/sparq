@@ -11,6 +11,11 @@ JSON, W3C-vocabulary Turtle, or plain text). Covers the full SHACL Core componen
 SHACL-SPARQL (`sh:sparql`, §5.2), and custom SPARQL-based constraint components
 (`sh:ConstraintComponent`, §6).
 
+Use `sh:condition` on a node or property shape to validate only focus nodes that
+conform to every condition shape. The check uses the same focus node and severity
+threshold as the enclosing validation. Condition checks contribute no result rows,
+and processing failures surface through `validate_strict`.
+
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the
 default wasm bundle carry zero SHACL code/cost unless you pull it in. The browser/JS
@@ -515,7 +520,8 @@ The node-expression evaluation APIs are available in both feature states.
 preserve order and duplicates where the operator does; they are not universally
 deduplicated. Custom expression bodies and SPARQL function calls use the same
 evaluator during validation and rule execution. Evaluated list arguments retain
-their RDF values; named arguments remain expressions.
+their RDF values; named arguments remain expressions. Use `sparql:encode-for-uri`
+for SPARQL `ENCODE_FOR_URI`. Shapes using `sparql:encode` remain supported.
 
 See [Advanced Features](references/advanced-features.md) for SHACL-AF rules,
 SHACL 1.2 inference rules and declared rule entailment, node-expression APIs and graph scopes, and [validation details](references/validation-details.md)

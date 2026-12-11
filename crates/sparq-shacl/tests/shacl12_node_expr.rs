@@ -41,6 +41,16 @@ fn strings(values: &[&str]) -> Vec<Term> {
 }
 
 #[test]
+fn encode_for_uri_supports_the_current_and_legacy_operator_names() {
+    for name in ["encode-for-uri", "encode"] {
+        assert_eq!(
+            eval(&format!(r#"[sparql:{name} ("café? a")]"#)).unwrap(),
+            strings(&["caf%C3%A9%3F%20a"])
+        );
+    }
+}
+
+#[test]
 fn failures_are_distinct_from_empty_and_propagate_through_named_operators() {
     assert_eq!(eval("[]").unwrap(), vec![]);
     for expr in [

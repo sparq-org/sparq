@@ -20,10 +20,20 @@ pub const DEFAULT_CONFORMANCE_DISALLOWS: &[&str] = &[
 
 /// (sq-sx15d) `true` iff none of `results` carries a severity in the
 /// `disallowed` set — the SHACL 1.2 conformance test (default or custom set).
-fn conforms_over(results: &[ValidationResult], disallowed: &[&str]) -> bool {
+fn conforms_over(results: &[ValidationResult], disallowed: &[impl AsRef<str>]) -> bool {
     !results
         .iter()
-        .any(|r| disallowed.iter().any(|d| r.severity == *d))
+        .any(|r| disallowed.iter().any(|d| r.severity == d.as_ref()))
+}
+
+pub(crate) fn conforms_with_severities(
+    results: &[ValidationResult],
+    disallowed: Option<&[String]>,
+) -> bool {
+    match disallowed {
+        Some(set) => conforms_over(results, set),
+        None => conforms_over(results, DEFAULT_CONFORMANCE_DISALLOWS),
+    }
 }
 
 /// One validation result (one constraint violation/warning/info).
@@ -125,15 +135,8 @@ impl ValidationReport {
         diagnostics: Vec<ShapeDiagnostic>,
         disallowed: Option<&[String]>,
     ) -> Self {
-        let conforms = match disallowed {
-            Some(set) => {
-                let refs: Vec<&str> = set.iter().map(String::as_str).collect();
-                conforms_over(&results, &refs)
-            }
-            None => conforms_over(&results, DEFAULT_CONFORMANCE_DISALLOWS),
-        };
         ValidationReport {
-            conforms,
+            conforms: conforms_with_severities(&results, disallowed),
             results,
             diagnostics,
         }

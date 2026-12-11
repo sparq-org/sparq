@@ -6,7 +6,7 @@
 
 use crate::model::{sh, ShapesModel};
 use crate::rules::{expand_graph, Inference, MAX_ITERATIONS};
-use crate::view::{GraphView, RDFS_SUBCLASS_OF};
+use crate::view::GraphView;
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
@@ -16,6 +16,7 @@ use crate::rule_schedule::{clock, saturate};
 
 const NEX: &str = "http://www.w3.org/ns/shacl-node-expr#";
 const SPARQL: &str = "http://www.w3.org/ns/sparql#";
+const BASE_GRAPH: &str = "urn:graph:base";
 
 fn iri(s: &str) -> Term {
     NamedNode::new_unchecked(s).into()
@@ -182,33 +183,7 @@ fn parse(shapes: &Graph, model: &mut ShapesModel, nodes: Vec<Term>) -> Result<Ve
             .filter_map(|owner| model.ensure_shape(shapes, owner))
             .collect();
         let global = g.subjects(&sh("rule"), &node).is_empty();
-        let mut conditions = Vec::new();
-        for condition in g.objects(&node, &sh("condition")) {
-            let mut stack = vec![condition];
-            let mut seen = FxHashSet::default();
-            while let Some(c) = stack.pop() {
-                if !seen.insert(c.clone()) {
-                    continue;
-                }
-                let shape_class = |n: &Term| {
-                    typed(&g, n, "ShapeClass")
-                        || (typed(&g, n, "NodeShape")
-                            && g.is_instance_of(
-                                n,
-                                &iri("http://www.w3.org/2000/01/rdf-schema#Class"),
-                            ))
-                };
-                if seen.len() == 1 || shape_class(&c) {
-                    let id = model
-                        .ensure_shape(shapes, &c)
-                        .ok_or("Invalid condition shape")?;
-                    conditions.push(id);
-                }
-                if seen.len() > 1 || shape_class(&c) {
-                    stack.extend(g.objects(&c, RDFS_SUBCLASS_OF));
-                }
-            }
-        }
+        let conditions = model.condition_ids(&g, &node);
         let kind = if typed(&g, &node, "SPARQLRule") {
             sparql_kind(&g, &node, &node, global, false)?
         } else if typed(&g, &node, "TripleRule") {
@@ -411,6 +386,7 @@ fn iteration(
         let view = GraphView::new(&snapshot);
         let (output, failures) = crate::functions::with_validation(&snapshot, shapes, || {
             let mut output = Vec::new();
+            let mut sparql_dataset = None;
             for rule in &rules[start..end] {
                 if rule.once != once {
                     continue;
@@ -429,17 +405,22 @@ fn iteration(
                     .collect()
                 };
                 for focus in foci {
-                    if let Some(focus) = &focus {
-                        if !rule
-                            .conditions
-                            .iter()
-                            .filter(|&&sid| !model.shapes[sid].deactivated)
-                            .all(|&sid| crate::eval::conforms_node(&snapshot, model, sid, focus))
-                        {
-                            continue;
-                        }
+                    if focus.as_ref().is_some_and(|focus| {
+                        !crate::eval::conditions_met(&snapshot, model, &rule.conditions, focus)
+                    }) {
+                        continue;
                     }
-                    output.extend(fire(&snapshot, shapes, rule, focus.as_ref())?);
+                    let rule_data = if matches!(rule.kind, Kind::Sparql { .. }) {
+                        if sparql_dataset.is_none() {
+                            let mut dataset = snapshot.fork();
+                            dataset.add_named(iri(BASE_GRAPH), data.fork())?;
+                            sparql_dataset = Some(dataset);
+                        }
+                        sparql_dataset.as_ref().unwrap()
+                    } else {
+                        &snapshot
+                    };
+                    output.extend(fire(rule_data, shapes, rule, focus.as_ref())?);
                 }
             }
             Ok::<_, String>(output)

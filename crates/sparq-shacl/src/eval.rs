@@ -120,15 +120,15 @@ pub(crate) fn validate_graph(
         // drains the primed per-focus results; a non-batchable constraint or a
         // nested/data-graph focus falls back to the per-focus path unchanged.
         let foci = v.focus_nodes(sid);
-        v.prime_sparql_batch(sid, &foci);
-        // (sq-7d3dj.33.5) If the shape has a SPARQL node expression
-        // (`sh:values [ sh:select … ]` / `[ sh:sparqlExpr … ]`), batch-evaluate it
-        // over ALL focus nodes in one query execution and cache the result map so
-        // `validate_shape` drains it per focus instead of re-running per focus node.
-        if let Some(idx) = v.shapes.shapes[sid].value_expr {
-            let data = v.data.graph();
-            let map = v.shapes.select_exprs[idx].eval_batch(data, &foci);
-            v.node_expr_cache = Some((sid, map));
+        let shape = &shapes.shapes[sid];
+        if shape.conditions.is_empty() {
+            v.prime_sparql_batch(sid, &foci);
+            // Batch SPARQL value expressions over the same unconditional focus set.
+            if let Some(idx) = shape.value_expr {
+                let data = v.data.graph();
+                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+                v.node_expr_cache = Some((sid, map));
+            }
         }
         for focus in &foci {
             v.validate_shape(sid, focus, &mut out);
@@ -168,14 +168,24 @@ pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
 
 /// (sq-d1dw, `shacl-af`) True iff `node` conforms to the shape `sid`
 /// over `data` — i.e. validating `node` against that shape (as a standalone
-/// focus node, ignoring the shape's own targets) produces no results. The
-/// SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
+/// focus node, ignoring the shape's own targets) produces no disallowed results.
+/// The SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
 /// fires for a focus node only when it conforms to every condition shape. Reuses
 /// the full constraint validator (Core + sh:sparql + nested shapes), so a
 /// condition may be any shape. Node expressions also use this validation primitive.
 pub(crate) fn conforms_node(data: &Graph, shapes: &ShapesModel, sid: usize, node: &Term) -> bool {
     let mut v = Validator::new(data, shapes);
     v.conforms(node, sid)
+}
+
+#[cfg(feature = "shacl-af")]
+pub(crate) fn conditions_met(
+    data: &Graph,
+    shapes: &ShapesModel,
+    conditions: &[usize],
+    focus: &Term,
+) -> bool {
+    conditions.is_empty() || Validator::new(data, shapes).meets_conditions(conditions, focus, None)
 }
 
 /// (sq-7d3dj.33.4) The value nodes of one (shape, focus) validation, in
@@ -453,6 +463,21 @@ impl<'a> Validator<'a> {
         self.conforms_at(node, None, sid)
     }
 
+    fn meets_conditions(
+        &mut self,
+        conditions: &[usize],
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+    ) -> bool {
+        let failures_before = crate::functions::failure_count();
+        let mut applies = true;
+        for &condition in conditions {
+            // A processing failure must surface even after a condition rejects the focus.
+            applies &= self.conforms_at(focus, focus_id, condition);
+        }
+        applies && crate::functions::failure_count() == failures_before
+    }
+
     /// (sq-7d3dj.33.4) [`Self::conforms`] with an optional focus-id hint
     /// forwarded to [`Self::validate_shape_at`] (see there); the recursion-guard /
     /// memo logic is unchanged.
@@ -470,11 +495,12 @@ impl<'a> Validator<'a> {
         let saved = std::mem::replace(&mut self.min_reentry, usize::MAX);
         self.stack.push((node.clone(), sid));
         let mut tmp = Vec::new();
+        let failures_before = crate::functions::failure_count();
         self.validate_shape_at(sid, node, node_id, &mut tmp);
         self.stack.pop();
-        let ok = tmp.is_empty();
-        if self.min_reentry >= depth {
-            // No re-entry escaped below this frame: the result is context-free.
+        let ok = crate::report::conforms_with_severities(&tmp, self.shapes.conformance_disallows());
+        if self.min_reentry >= depth && crate::functions::failure_count() == failures_before {
+            // Cache completed checks whose results do not depend on an enclosing frame.
             self.memo[sid].insert(node.clone(), ok);
         }
         // Propagate cycle reach to the enclosing frame.
@@ -761,6 +787,12 @@ impl<'a> Validator<'a> {
                 self.active_meta = caller_meta;
                 return;
             }
+        }
+        if !shape.conditions.is_empty()
+            && !self.meets_conditions(&shape.conditions, focus, Some(fid))
+        {
+            self.active_meta = caller_meta;
+            return;
         }
         let mut values = match &shape.path {
             Some(path) => match (&self.compiled_paths[sid], fid) {
@@ -1945,11 +1977,19 @@ impl<'a> Validator<'a> {
                         None => Vec::new(), // not a SHACL list — no members
                         Some(ms) => ms
                             .iter()
-                            .flat_map(|m| self.member_details(m, *member))
+                            .filter_map(|m| {
+                                let results = self.member_details(m, *member);
+                                let conforms = crate::report::conforms_with_severities(
+                                    &results,
+                                    self.shapes.conformance_disallows(),
+                                );
+                                (!conforms).then_some(results)
+                            })
+                            .flatten()
                             .collect(),
                     };
                     // Violation iff the value is not a well-formed list, or any
-                    // member produced a (detail) result.
+                    // member produced a disallowed result.
                     if members.is_none() || !details.is_empty() {
                         let mut r = self.result(
                             sid,

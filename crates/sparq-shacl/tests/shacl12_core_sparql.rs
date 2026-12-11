@@ -25,6 +25,81 @@ fn constraint(body: &str) -> Graph {
 }
 
 #[test]
+fn conditions_check_the_focus_and_respect_the_conformance_severity() {
+    let data = graph("ex:a ex:country \"US\" . ex:b ex:country \"CA\" .");
+    let definition = r#"
+        ex:S sh:targetNode ex:a, ex:b; sh:property ex:Postal .
+        ex:Postal sh:path ex:postalCode; sh:minCount 1;
+            sh:condition [ sh:property [ sh:path ex:country; sh:hasValue "US";
+                sh:severity sh:Warning ] ] .
+    "#;
+    let report = validate_strict(&data, &graph(definition)).unwrap();
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].focus_node, iri("a"));
+    assert_eq!(report.results[0].source_shape, iri("Postal"));
+
+    let shapes = graph(&format!(
+        "{definition}\nex:Report a sh:ValidationReport; sh:conformanceDisallows sh:Violation ."
+    ));
+    let report = validate_strict(&data, &shapes).unwrap();
+    assert_eq!(report.results.len(), 2);
+    assert!(report.results.iter().any(|r| r.focus_node == iri("b")));
+    assert!(report
+        .results
+        .iter()
+        .all(|r| r.source_shape == iri("Postal")));
+}
+
+#[test]
+fn conditions_gate_sparql_and_surface_nested_processing_failures() {
+    let query = r#"sh:sparql [ sh:select """SELECT $this (true AS ?failure) WHERE {
+        FILTER($this = <urn:ex:b>) }""" ]"#;
+    let shapes = graph(&format!(
+        "ex:S sh:targetNode ex:a, ex:b; sh:condition [sh:hasValue ex:a]; {query} ."
+    ));
+    let data = graph("ex:a ex:child ex:b .");
+    assert!(validate_strict(&data, &shapes).unwrap().conforms);
+
+    let shapes = graph(&format!(
+        "ex:S sh:targetNode ex:a; sh:property [ sh:path ex:child; sh:node [
+            sh:condition ex:Blocked, ex:WouldFail; sh:class ex:Person ] ] .
+         ex:Blocked sh:hasValue ex:other .
+         ex:WouldFail {query} ."
+    ));
+    let failure = validate_strict(&data, &shapes).unwrap_err();
+    assert!(!failure.pre_binding.is_empty());
+}
+
+#[test]
+fn condition_must_reference_a_shape() {
+    let invalid = graph("ex:S sh:targetNode ex:a; sh:condition 3 .");
+    let failure = validate_strict(&graph(""), &invalid).unwrap_err();
+    assert_eq!(failure.ill_formed.len(), 1);
+    assert!(failure.ill_formed[0].predicate.ends_with("#condition"));
+}
+
+#[test]
+fn member_shape_uses_the_condition_severity_threshold() {
+    let data = graph("ex:a ex:roles (ex:employee) .");
+    let definition = r#"
+        ex:S sh:targetNode ex:a; sh:class ex:Active; sh:condition [ sh:property [
+            sh:path ex:roles; sh:memberShape [ sh:hasValue ex:manager; sh:severity sh:Warning ]
+        ] ] .
+    "#;
+    assert!(validate_strict(&data, &graph(definition)).unwrap().conforms);
+
+    let shapes = graph(&format!(
+        "{definition}\nex:Report a sh:ValidationReport; sh:conformanceDisallows sh:Violation ."
+    ));
+    let report = validate_strict(&data, &shapes).unwrap();
+    assert_eq!(report.results.len(), 1);
+    assert_eq!(report.results[0].source_shape, iri("S"));
+    assert!(report.results[0]
+        .source_component
+        .ends_with("#ClassConstraintComponent"));
+}
+
+#[test]
 fn root_class_lists_are_disjunctive_and_require_iris() {
     let g = graph(
         r#"

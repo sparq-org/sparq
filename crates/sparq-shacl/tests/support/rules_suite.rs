@@ -62,7 +62,11 @@ impl Score {
         );
         assert!(!manifests.is_empty(), "No manifest in {}", file.display());
         for manifest in manifests {
-            for include in view.objects(&manifest, &format!("{MF}include")) {
+            let includes = view.objects(&manifest, &format!("{MF}include"));
+            for include in includes
+                .into_iter()
+                .flat_map(|term| view.list_strict(&term).unwrap_or_else(|| vec![term]))
+            {
                 let next = path(&include).expect("local include");
                 let subgroup = if next.file_name().is_some_and(|n| n == "manifest.ttl")
                     && next.parent() != file.parent()
@@ -114,13 +118,7 @@ impl Score {
             }
         }
     }
-    pub fn finish(
-        &self,
-        expected_total: usize,
-        pass_floor: usize,
-        fail_ceiling: usize,
-        skip_ceiling: usize,
-    ) {
+    pub fn report(&self) -> [usize; 3] {
         let mut total = [0; 3];
         for (group, counts) in &self.counts {
             println!(
@@ -135,6 +133,17 @@ impl Score {
             "TOTAL: pass={} fail={} skip={}",
             total[0], total[1], total[2]
         );
+        total
+    }
+
+    pub fn finish(
+        &self,
+        expected_total: usize,
+        pass_floor: usize,
+        fail_ceiling: usize,
+        skip_ceiling: usize,
+    ) {
+        let total = self.report();
         assert_eq!(
             total.iter().sum::<usize>(),
             expected_total,

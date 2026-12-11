@@ -10,12 +10,26 @@ use support::Outcome;
 
 #[test]
 fn w3c_sparql_rl_shacl12() {
-    let root = root("sparql-rl");
+    let reporting = std::env::var_os("SPARQ_EARL_OUT").is_some();
+    let root = if reporting {
+        root("sparql-rl")
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl")
+    };
     if !root.exists() {
         eprintln!("SKIP: suite not fetched: {}", root.display());
         return;
     }
     let mut score = Score::default();
+    if reporting {
+        // Follow the report revision's manifest, including cases outside the pinned gate.
+        score.walk(&root.join("manifest-sparql-rl.ttl"), "sparql-rl", run);
+        let count = score.report().iter().sum::<usize>();
+        assert!(count > 0, "Empty report census");
+        println!("CENSUS_COMPLETE {count}");
+        return;
+    }
     for group in [
         "eval",
         "eval2",

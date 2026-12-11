@@ -13,7 +13,7 @@ ABSOLUTE = "https://w3c.github.io/rdf-tests/shacl/shacl12/absolute-rule"
 
 
 class ShaclEarlRunnerTests(unittest.TestCase):
-    def run_fixture(self, truncate=False, omit_feature=False):
+    def run_fixture(self, truncate=False, omit_feature=False, dirty=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "crates/sparq-shacl/earl-report.sh"
@@ -33,7 +33,9 @@ class ShaclEarlRunnerTests(unittest.TestCase):
             # Every git invocation is intercepted. Unexpected operations (including
             # any network access) fail rather than falling back to the real program.
             git = binary / "git"
-            git.write_text("#!/usr/bin/env python3\nimport sys\n"
+            git.write_text("#!/usr/bin/env python3\nimport os,sys\n"
+                           "if sys.argv[-4:] == ['diff','--quiet','HEAD','--']:\n"
+                           "    sys.exit(int(os.environ['FIXTURE_DIRTY']))\n"
                            "assert sys.argv[-2:] == ['rev-parse','HEAD'], sys.argv\n"
                            f"print({PIN!r})\n")
             git.chmod(0o755)
@@ -62,7 +64,8 @@ print(f'CENSUS_COMPLETE {count}')
             cargo.chmod(0o755)
             env = dict(os.environ, PATH=f"{binary}:{os.environ['PATH']}",
                        SHACL_TESTS_PIN=PIN, FIXTURE_SUITE=str(suite),
-                       FIXTURE_TRUNCATE="1" if truncate else "0")
+                       FIXTURE_TRUNCATE="1" if truncate else "0",
+                       FIXTURE_DIRTY="1" if dirty else "0")
             output = root / "out"
             process = subprocess.run(["bash", str(script), str(output)], env=env,
                                      capture_output=True, text=True, check=False)
@@ -79,6 +82,14 @@ print(f'CENSUS_COMPLETE {count}')
         self.assertNotIn(ABSOLUTE, files["sparq-shacl-earl.ttl"])
         self.assertEqual(len(files["w3c_sparql_rl_shacl12.tsv"].splitlines()), 342)
         self.assertEqual(len(files["shacl12-test-suite.tsv"].splitlines()), 393)
+        self.assertIn(f'doap:revision "{PIN}"', report)
+
+    def test_worktree_results_are_marked_dirty(self):
+        process, files = self.run_fixture(dirty=True)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+        report = files["sparq-shacl12-earl.ttl"]
+        self.assertIn(f'doap:revision "{PIN}-dirty"', report)
+        self.assertIn("uncommitted worktree", report)
 
     def test_truncated_processor_census_is_rejected(self):
         process, _ = self.run_fixture(truncate=True)

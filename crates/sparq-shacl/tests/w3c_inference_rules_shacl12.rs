@@ -17,10 +17,11 @@ fn w3c_inference_rules_shacl12() {
     }
     let mut score = Score::default();
     score.walk(&root.join("manifest.ttl"), "inference-rules", run);
+    const ENTRIES: usize = 48;
     if cfg!(feature = "shacl-af") {
-        score.finish(47, 47, 0, 0);
+        score.finish(ENTRIES, ENTRIES, 0, 0);
     } else {
-        score.finish(47, 0, 0, 47);
+        score.finish(ENTRIES, 0, 0, ENTRIES);
     }
 }
 

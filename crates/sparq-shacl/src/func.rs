@@ -366,7 +366,7 @@ fn builtin_expression(name: &str, arity: usize) -> Option<String> {
         return (arity == 1).then(|| format!("{op}{}", vars[0]));
     }
     let function = match name {
-        "encode" => "ENCODE_FOR_URI",
+        "encode" | "encode-for-uri" => "ENCODE_FOR_URI",
         other => other,
     };
     Some(format!("{function}({})", vars.join(",")))

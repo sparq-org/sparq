@@ -24,7 +24,7 @@ thread_local! {
     static BINDING_TOKEN: String = oxrdf::BlankNode::default().as_str().to_string();
     static FUNCTION_DEPTH: Cell<usize> = const { Cell::new(0) };
     static CONTEXT: RefCell<Vec<Arc<Context>>> = const { RefCell::new(Vec::new()) };
-    static FAILURE_SCOPES: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    static FAILURE_SCOPES: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     #[cfg(test)]
     static BUILD_COUNTS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
 }
@@ -97,8 +97,8 @@ pub(crate) fn with_validation<T>(
 
 pub(crate) fn record_failure(node: &Term) {
     let captured = FAILURE_SCOPES.with(|scopes| {
-        if let Some(failed) = scopes.borrow_mut().last_mut() {
-            *failed = true;
+        if let Some(count) = scopes.borrow_mut().last_mut() {
+            *count += 1;
             true
         } else {
             false
@@ -113,6 +113,21 @@ pub(crate) fn record_failure(node: &Term) {
     }
 }
 
+// Count only failures visible to this evaluator. Nested expression scopes may
+// consume their failures before returning to the enclosing validation.
+pub(crate) fn failure_count() -> usize {
+    FAILURE_SCOPES
+        .with(|scopes| scopes.borrow().last().copied())
+        .unwrap_or_else(|| {
+            CONTEXT.with(|contexts| {
+                contexts
+                    .borrow()
+                    .last()
+                    .map_or(0, |ctx| ctx.failures.lock().unwrap().len())
+            })
+        })
+}
+
 pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     struct Guard;
     impl Drop for Guard {
@@ -122,10 +137,10 @@ pub(crate) fn check_failures<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             });
         }
     }
-    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(false));
+    FAILURE_SCOPES.with(|scopes| scopes.borrow_mut().push(0));
     let _guard = Guard;
     let result = f();
-    if FAILURE_SCOPES.with(|scopes| *scopes.borrow().last().unwrap()) {
+    if failure_count() != 0 {
         Err("Shape validation failed".into())
     } else {
         Ok(result)

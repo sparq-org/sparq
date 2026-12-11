@@ -27,6 +27,35 @@ fn global_rules_and_base_subtraction() {
     assert_eq!(out.len(), 1);
     assert!(has(&out, "b", "p", "a"));
 }
+
+#[test]
+fn sparql_rules_can_join_asserted_base_with_current_inferences() {
+    let out = run(
+        "_:a ex:asserted ex:value .",
+        r#"
+        ex:First a sh:SPARQLRule; sh:runOnce true; sh:construct """
+          CONSTRUCT { ?a <urn:ex:inferred> ?o } WHERE { ?a <urn:ex:asserted> ?o }
+        """ .
+        ex:Second a sh:SPARQLRule; sh:layer 1; sh:construct """
+          CONSTRUCT { ?a <urn:ex:joined> ?o } WHERE {
+            GRAPH <urn:graph:base> { ?a <urn:ex:asserted> ?o }
+            ?a <urn:ex:inferred> ?o
+            FILTER NOT EXISTS { GRAPH <urn:graph:base> { ?a <urn:ex:inferred> ?o } }
+          }
+        """ .
+        "#,
+    );
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].predicate.as_str(), "urn:ex:inferred");
+    assert_eq!(out[1].predicate.as_str(), "urn:ex:joined");
+    assert!(matches!(
+        out[0].subject,
+        oxrdf::NamedOrBlankNode::BlankNode(_)
+    ));
+    assert_eq!(out[0].subject, out[1].subject);
+    assert_eq!(out[0].object, out[1].object);
+}
+
 #[test]
 fn lower_order_visible_but_same_order_uses_snapshot() {
     let shapes="ex:R1 a sh:SPARQLRule ; sh:order 1 ; sh:construct 'CONSTRUCT {<urn:ex:a> <urn:ex:p> <urn:ex:b>} WHERE {}' . ex:R2 a sh:SPARQLRule ; sh:order 2 ; sh:construct 'CONSTRUCT {<urn:ex:a> <urn:ex:q> <urn:ex:b>} WHERE {FILTER NOT EXISTS {<urn:ex:a> <urn:ex:p> <urn:ex:b>}}' .";

@@ -2,7 +2,7 @@
 //! targets, paths and constraint components.
 
 use crate::path::Path;
-use crate::view::{GraphView, RDF_TYPE};
+use crate::view::{GraphView, RDFS_SUBCLASS_OF, RDF_TYPE};
 use oxrdf::Term;
 use rustc_hash::FxHashMap;
 use sparq_core::Graph;
@@ -398,6 +398,7 @@ pub struct Shape {
     /// sh:message literals, copied into results.
     pub messages: Vec<Term>,
     pub deactivated: bool,
+    pub(crate) conditions: Vec<usize>,
     /// Child property shapes (sh:property) — also feeds sh:closed.
     pub property_children: Vec<usize>,
     /// (sq-rnkdh) SHACL 1.2 `sh:values [ sh:select … ]` /
@@ -593,6 +594,7 @@ impl ShapesModel {
                 "and",
                 "class",
                 "closed",
+                "condition",
                 "datatype",
                 "disjoint",
                 "equals",
@@ -832,6 +834,39 @@ impl ShapesModel {
         }
     }
 
+    /// Intern a shape or rule's conditions and their shape-class superclasses.
+    pub(crate) fn condition_ids(&mut self, g: &GraphView, owner: &Term) -> Vec<usize> {
+        let mut conditions = Vec::new();
+        let is_shape_class = |node: &Term| {
+            g.is_instance_of(node, &iri(&sh("ShapeClass")))
+                || (g.is_instance_of(node, &iri(&sh("NodeShape")))
+                    && g.is_instance_of(node, &iri(RDFS_CLASS)))
+        };
+        let mut visited = rustc_hash::FxHashSet::default();
+        for condition in g.objects(owner, &sh("condition")) {
+            if !matches!(condition, Term::NamedNode(_) | Term::BlankNode(_)) {
+                self.record_ill_formed(owner, "condition", "expected a shape".into());
+                continue;
+            }
+            if is_shape_class(&condition) {
+                let mut pending = g.objects(&condition, RDFS_SUBCLASS_OF);
+                while let Some(class) = pending.pop() {
+                    if visited.insert(class.clone()) {
+                        if is_shape_class(&class) {
+                            conditions.push(class.clone());
+                        }
+                        pending.extend(g.objects(&class, RDFS_SUBCLASS_OF));
+                    }
+                }
+            }
+            conditions.push(condition);
+        }
+        crate::view::dedup(conditions)
+            .iter()
+            .map(|condition| self.shape_id(g, condition))
+            .collect()
+    }
+
     /// (sq-5q76d) The shapes-graph-declared `sh:conformanceDisallows`
     /// severity set (full IRIs), or `None` when the graph declares none (the
     /// default {Violation, Warning, Info} then applies). Used by
@@ -997,6 +1032,7 @@ impl ShapesModel {
             severity: sh("Violation"),
             messages: Vec::new(),
             deactivated: false,
+            conditions: Vec::new(),
             property_children: Vec::new(),
             value_expr: None,
             value_constant: None,
@@ -1158,6 +1194,7 @@ impl ShapesModel {
                 g.object(node, &sh("deactivated")),
                 Some(Term::Literal(l)) if l.value() == "true"
             ),
+            conditions: self.condition_ids(g, node),
             property_children: Vec::new(),
             value_expr: None,
             value_constant: None,

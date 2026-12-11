@@ -54,8 +54,8 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 ## ✨ Features
 
 - **W3C core conformance — 98 / 98 (100%)** of the core `sht:Validate` entries of the
-  official [w3c/data-shapes](https://github.com/w3c/data-shapes) suite (pinned
-  `b6e73695`); `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
+  official [w3c/data-shapes](https://github.com/w3c/data-shapes) SHACL 1.0 suite.
+  Run `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
 - **SHACL 1.2 core constraints** — `sh:memberShape`/`sh:uniqueMembers`/
   `sh:{min,max}ListLength`/`sh:uniqueValuesFor`/`sh:closed sh:ByTypes` (sq-vg3y),
   disjunctive-list `sh:datatype`/`sh:nodeKind`/`sh:class`, path-valued comparands for
@@ -68,6 +68,9 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   occurrence, sq-pb0wm). The **full** vendored 1.2 suite is gated by a two-sided ratchet
   (sq-6glcr): core / SPARQL (incl. `sht:Failure` rejection) / node-expr, in both feature
   states — gap map in [`research/shacl12-conformance-gap.md`](../../research/shacl12-conformance-gap.md).
+- **Conditional shapes** — `sh:condition` uses conformance checks on the focus node of
+  a node or property shape, including nested shapes and shape-class superclasses.
+  Checks inherit the surrounding validation's `sh:conformanceDisallows` setting.
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
@@ -76,6 +79,7 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 - **SHACL 1.2 node expressions** — in both feature states,
   `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
   from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
+  `sparql:encode-for-uri` and its earlier name `sparql:encode` both use `ENCODE_FOR_URI`.
 - **SHACL Advanced Features (opt-in `shacl-af`)** — a rule **inference** step (`sh:rule` / `sh:values`, not part of
   `validate`): `sh:TripleRule`, `sh:SPARQLRule`, value rules, `sh:expression` / `sh:nodeByExpression`;
   `validate_with_domain` (and its model variant) selects asserted facts or `data ∪ inferred`. `apply_rules_in_scope` /
@@ -112,7 +116,9 @@ execution failures. Default validation follows SHACL 1.2 admission rules;
 SHACL 1.2 rule entailments are supported through `rules12`; without it those
 regimes are unsupported. `validate` exposes processing-failure diagnostics.
 These checks are not a complete SHACL-of-SHACL validation pass.
-`$shapesGraph` remains out of scope. Results are not deduplicated across traversal
+SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`.
+SHACL 1.2 SPARQL rules may query the asserted base graph as `<urn:graph:base>`.
+Results are not deduplicated across traversal
 routes (a nested shape reports once per parent route); re-entrant recursion conforms.
 
 ## License

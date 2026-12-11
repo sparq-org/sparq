@@ -4,25 +4,32 @@
 # skips itself when the suite is absent, so this is opt-in.
 set -euo pipefail
 
-# Pinned 2026-11-12 (main). Bump deliberately; the scoreboard baseline in
-# tests/w3c_core.rs is calibrated against this revision.
-PIN=04ecbb4a5b930f4fa9df6c399ac5c98ccec672c9
+# SHACL Core, SPARQL, node expressions and inference rules.
+PIN=f59986dc7a6ce02fa4d22ada8749f74a622316b5
 # SHACL_TESTS_PIN overrides the pin for one run (earl-report.sh uses it to report
-# against the current suite). The runners' ratchets hold only at PIN.
+# against the current suite). The SHACL ratchets are calibrated at PIN.
 PIN="${SHACL_TESTS_PIN:-$PIN}"
+# SPARQL-RL has an independent language revision and ratchets.
+SRL_PIN=04ecbb4a5b930f4fa9df6c399ac5c98ccec672c9
 
 dir="$(cd "$(dirname "$0")" && pwd)/tests/shacl"
-repo="$dir/data-shapes"
 
-if [ -d "$repo/.git" ]; then
-  if [ "$(git -C "$repo" rev-parse HEAD)" = "$PIN" ]; then
-    echo "SHACL test suite already present at $PIN"
-    exit 0
+fetch_suite() {
+  local repo="$1" pin="$2"
+  if [ ! -d "$repo/.git" ]; then
+    mkdir -p "$dir"
+    git clone --no-checkout https://github.com/w3c/data-shapes "$repo"
+  elif [ -f "$repo/shacl12-test-suite/tests/manifest.ttl" ] &&
+       [ "$(git -C "$repo" rev-parse HEAD)" = "$pin" ]; then
+    echo "SHACL test suite already present: $repo @ $pin"
+    return
   fi
-  git -C "$repo" fetch origin "$PIN"
-else
-  mkdir -p "$dir"
-  git clone https://github.com/w3c/data-shapes "$repo"
-fi
-git -C "$repo" checkout --detach "$PIN"
-echo "SHACL test suite ready: $repo @ $PIN"
+  if ! git -C "$repo" cat-file -e "$pin^{commit}" 2>/dev/null; then
+    git -C "$repo" fetch origin "$pin"
+  fi
+  git -C "$repo" checkout --detach "$pin"
+  echo "SHACL test suite ready: $repo @ $pin"
+}
+
+fetch_suite "$dir/data-shapes" "$PIN"
+fetch_suite "$dir/data-shapes-sparql-rl" "$SRL_PIN"

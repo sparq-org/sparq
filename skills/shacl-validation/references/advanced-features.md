@@ -221,7 +221,10 @@ comparison. Each order group reads one snapshot; its results become visible
 to higher orders. Run-once rules execute before iterating rules in each layer,
 with overlapping shape targets deduplicated per rule. Each layer reaches a
 fixpoint before the next layer starts. A rule set's SPARQL rules share one
-`NOW()` value. Only triples absent from the base graph are returned.
+`NOW()` value. In SPARQL rules and rule templates, `GRAPH <urn:graph:base>` sees
+the original asserted triples. The query's default graph also includes the current
+inferences and the layer's derived values. Only triples absent from the base graph
+are returned.
 
 `sh:expectedPredicate` materializes property `sh:values`/`sh:defaultValue`
 triples once at the start of each layer. They remain visible within that layer
