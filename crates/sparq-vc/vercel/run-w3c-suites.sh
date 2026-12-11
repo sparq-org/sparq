@@ -113,15 +113,37 @@ for name in ['vc-data-model-2.0-test-suite','vc-di-eddsa-test-suite']:
  if path.exists(): raise SystemExit(f'Refusing to overwrite {path}.')
  path.write_text('module.exports = '+json.dumps(config,indent=2)+';\n')
 PY
-# Install the locked dependencies and link the inspected registry checkout.
+# Install the locked dependencies and link the pinned registry export.
 # Bypass npm test's pretest hook, which otherwise fetches moving main.
-(cd "$vc_run_dir/vc-test-suite-implementations" && npm ci --omit=dev --ignore-scripts)
+vc_registry_dir="$vc_run_dir/vc-test-suite-implementations"
+(cd "$vc_registry_dir" && npm ci --omit=dev --ignore-scripts)
 vc_failed=0
 for suite in vc-data-model-2.0-test-suite vc-di-eddsa-test-suite; do
   (
-    cd "$vc_run_dir/$suite"
+    cd "$vc_run_dir/$suite" || exit
+    # npm can resolve the manifest's Git branch before installing from the lockfile.
+    python3 - "${vc_registry_dir##*/}" <<'PY' || exit
+import json
+from pathlib import Path
+import sys
+
+registry = sys.argv[1]
+manifest_path = Path('package.json')
+lock_path = Path('package-lock.json')
+manifest = json.loads(manifest_path.read_text())
+lock = json.loads(lock_path.read_text())
+del manifest['dependencies'][registry]
+packages = lock['packages']
+del packages['']['dependencies'][registry]
+registry_path = f'node_modules/{registry}'
+for path in list(packages):
+    if path == registry_path or path.startswith(f'{registry_path}/'):
+        del packages[path]
+manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+lock_path.write_text(json.dumps(lock, indent=2) + '\n')
+PY
     npm ci --omit=dev --ignore-scripts || exit
-    npm install --no-save --omit=dev --ignore-scripts "$vc_run_dir/vc-test-suite-implementations" || exit
+    ln -s "$vc_registry_dir" node_modules/ || exit
     # JSON reporter is the unambiguous source of passing/failing/pending counts.
     # Direct mocha invocation avoids pretest and package-level reporter options.
     ./node_modules/.bin/mocha --no-config --no-package tests/ --fail-zero --reporter json \

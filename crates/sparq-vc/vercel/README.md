@@ -130,8 +130,8 @@ reports and logs even when a suite fails.
 
 For a direct run, use a clean sparq checkout and a host with Node.js 24 or
 newer, npm, Rust, Python 3, curl, git, tar, internet access, and permission to
-bind `127.0.0.1:3000`.
-Git must be able to resolve the GitHub dependencies in the upstream lockfiles.
+bind `127.0.0.1:3000`. Git access is still needed for other dependencies in
+the upstream lockfiles.
 
 ```sh
 VC_SUITE_ROOT="$HOME/tmp/sparq-vc-suites" \
@@ -147,21 +147,23 @@ and stages those exact bytes for the service.
 It generates an environment-only test seed, builds and starts the native service,
 and writes `localConfig.cjs` in each temporary suite using the registry README's
 [Testing locally](https://github.com/w3c/vc-test-suite-implementations#testing-locally)
-format. Issuer, credential verifier, and `vpVerifiers` entries carry `vc2.0` and `eddsa-rdfc-2022` tags. It
-installs Node dependencies from the suite lockfiles, selects only sparq, runs
-both suites, and writes per-suite JSON reports, logs, source revisions, the
-snapshot manifest, the public DID, and `counts.json`
-with tests/passes/failures/pending counts. It exits nonzero on suite failures,
-still attempting both suites. Cached checkouts and existing suite JSON reports
-are left intact.
+format. Issuer, credential verifier, and `vpVerifiers` entries carry `vc2.0`
+and `eddsa-rdfc-2022` tags. The runner removes the Git registry dependency from
+each temporary suite's manifest and lockfile before running `npm ci` for the
+remaining dependencies. It links the pinned registry export into each suite's
+`node_modules`, runs both suites with sparq selected, and writes per-suite JSON
+reports, logs, source revisions, the snapshot manifest, the public DID, and
+`counts.json` with tests/passes/failures/pending counts. It exits nonzero on
+suite failures, still attempting both suites. Cached checkouts and existing
+suite JSON reports are left intact.
 The runner also refuses an existing HTTP listener on its port.
 
 `VC_SUITE_ROOT` holds the Git clones, which must have the exact revisions
 printed by the script checked out. Local edits, extra files, and existing Node
 dependencies in those clones are excluded from the exports. `VC_SUITE_ROOT`
 defaults to `${TMPDIR:-/tmp}/sparq-vc-suites`; `VC_REPORT_DIR` defaults to
-`${TMPDIR:-/tmp}/sparq-vc-reports`. The script pins the local registry package
-and invokes Mocha directly to avoid `pretest` fetching a moving registry branch.
+`${TMPDIR:-/tmp}/sparq-vc-reports`. The script invokes Mocha directly to avoid
+`pretest` fetching a moving registry branch.
 
 Rust fixtures and handler tests exercise the pinned request shapes in-process.
 Use the reports from the hosted or direct run for live suite results.
@@ -191,6 +193,9 @@ Set `SPARQ_VC_TEST_SEED` (64 hex digits, a test-only key) in the project's
 environment settings; never commit or print it.
 
 ## Local checks
+
+The Python deployment tests use Node.js 24 or newer and npm for a local install
+fixture with Git network access disabled.
 
 ```sh
 python3 -B -m unittest discover -s crates/sparq-vc/vercel/tests -v

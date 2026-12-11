@@ -112,8 +112,10 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
 The runner requires a clean sparq checkout to record its source revision. It
 exports the pinned suites and registry into a temporary directory and stages
 the context snapshots after verifying their digests against the checked-in
-manifest. It prepares local configurations with `vc2.0` and `eddsa-rdfc-2022`
-tags and writes JSON reports, logs, source revisions, the snapshot manifest,
-and `counts.json`. See [the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
+manifest. It links the pinned registry into each suite after installing the
+other dependencies from that suite's lockfile. It prepares local configurations
+with `vc2.0` and `eddsa-rdfc-2022` tags and writes JSON reports, logs, source
+revisions, the snapshot manifest, and `counts.json`. See
+[the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
 requirements, status codes, data-model scope, cache preparation, and the
 separate Vercel packaging workspace.

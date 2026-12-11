@@ -16,6 +16,24 @@ CONTEXTS = Path('crates/sparq-vc/tests/api-fixtures/contexts')
 SUITES = ('vc-data-model-2.0-test-suite', 'vc-di-eddsa-test-suite')
 REGISTRY = 'vc-test-suite-implementations'
 RUNNER = Path('crates/sparq-vc/vercel/run-w3c-suites.sh')
+FIXTURE_MOCHA = '''#!/usr/bin/env node
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const registry = 'vc-test-suite-implementations';
+assert(fs.lstatSync(`node_modules/${registry}`).isSymbolicLink());
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+assert(!Object.hasOwn(lock.packages, `node_modules/${registry}`));
+assert(!Object.hasOwn(lock.packages, `node_modules/${registry}/node_modules/registry-helper`));
+for (const fixture of ['tests/fixture.js', require.resolve(registry)]) {
+  console.log(fs.readFileSync(fixture, 'utf8').trim());
+  for (const extra of ['extra.js', 'ignored.js']) {
+    assert(!fs.existsSync(path.join(path.dirname(fixture), extra)));
+  }
+}
+const output = process.argv.find(arg => arg.startsWith('output=')).slice('output='.length);
+fs.writeFileSync(output, JSON.stringify({stats: {tests: 1, passes: 1, failures: 0, pending: 0}}));
+'''
 
 
 def runner_python(marker):
@@ -37,6 +55,35 @@ def make_fixture_revision(repo, *paths):
     return revision
 
 
+def write_fixture_packages(checkout, name):
+    manifest = {'name': name, 'version': '1.0.0'}
+    packages = {'': manifest}
+    if name == REGISTRY:
+        manifest['main'] = 'tests/fixture.js'
+    else:
+        # Mirror the pinned suites' branch spec and lockfile's Git commit spec.
+        remote = f'github:w3c/{REGISTRY}'
+        dependencies = {'mocha': 'file:tests', REGISTRY: f'{remote}#main'}
+        manifest['dependencies'] = dependencies
+        packages[''] = {**manifest, 'dependencies': {**dependencies, REGISTRY: remote}}
+        packages[f'node_modules/{REGISTRY}'] = {
+            'version': '1.0.0',
+            'resolved': f'git+ssh://git@github.com/w3c/{REGISTRY}.git#' + 'a' * 40,
+            'dependencies': {'registry-helper': '1.0.0'},
+        }
+        packages[f'node_modules/{REGISTRY}/node_modules/registry-helper'] = {'version': '1.0.0'}
+        mocha = {'name': 'mocha', 'version': '1.0.0', 'bin': {'mocha': 'mocha.cjs'}}
+        (checkout / 'tests' / 'package.json').write_text(json.dumps(mocha))
+        executable = checkout / 'tests' / 'mocha.cjs'
+        executable.write_text(FIXTURE_MOCHA)
+        executable.chmod(0o755)
+        packages['tests'] = {'version': mocha['version'], 'bin': mocha['bin']}
+        packages['node_modules/mocha'] = {'resolved': 'tests', 'link': True}
+    (checkout / 'package.json').write_text(json.dumps(manifest))
+    lock = {'name': name, 'version': '1.0.0', 'lockfileVersion': 3, 'packages': packages}
+    (checkout / 'package-lock.json').write_text(json.dumps(lock))
+
+
 def prepare_runner(directory, *, corrupt_context=False):
     repo = directory / 'repo'
     shutil.copytree(REPO / CONTEXTS, repo / CONTEXTS)
@@ -51,7 +98,8 @@ def prepare_runner(directory, *, corrupt_context=False):
         (checkout / 'tests').mkdir(parents=True)
         (checkout / 'tests' / 'fixture.js').write_text(f'// pinned {name}\n')
         (checkout / '.gitignore').write_text('tests/ignored.js\n')
-        pin = make_fixture_revision(checkout, '.gitignore', 'tests/fixture.js')
+        write_fixture_packages(checkout, name)
+        pin = make_fixture_revision(checkout, '.gitignore', 'package.json', 'package-lock.json', 'tests')
         script = script.replace(upstream_pins[name], pin)
 
     (repo / RUNNER).parent.mkdir(parents=True)
@@ -60,9 +108,9 @@ def prepare_runner(directory, *, corrupt_context=False):
     return repo
 
 
-def run_runner(directory, repo, *, probe_suite_inputs=False):
+def run_runner(directory, repo, *, install_suites=False):
     suites, reports = directory / 'suites', directory / 'reports'
-    if probe_suite_inputs:
+    if install_suites:
         service = directory / 'target' / 'debug' / 'sparq-vc-api'
         service.parent.mkdir(parents=True)
         service.write_text('#!/bin/sh\nexec sleep 10\n')
@@ -70,12 +118,11 @@ def run_runner(directory, repo, *, probe_suite_inputs=False):
     return subprocess.run(['bash', '-c', r'''
 fixture_repo=$4
 fixture_contexts="$fixture_repo/$5"
-probe_suite_inputs=$6
+install_suites=$6
 curl() {
-  [[ $1 == --fail && $probe_suite_inputs == yes ]] || return 7
+  [[ $1 == --fail && $install_suites == yes ]] || return 7
   printf '%s\n' '{"id":"did:key:test-issuer"}'
 }
-node() { return 0; }
 # Inspect the service input before the runner cleans it up.
 cargo() {
   if [[ $1 == metadata ]]; then
@@ -84,23 +131,16 @@ cargo() {
   fi
   diff -r -x manifest.json -x 'LICENSE-*' "$fixture_contexts" "$SPARQ_VC_CONTEXT_DIR" || exit 78
   printf '%s\n' "$SPARQ_VC_CONTEXT_DIR"
-  [[ $probe_suite_inputs == yes ]] || exit 17
-}
-npm() {
-  cat tests/fixture.js
-  for extra in tests/{extra,ignored}.js; do
-    if [[ -e $extra ]]; then printf '%s\n' "$extra"; fi
-  done
-  # Stop each suite after inspecting its working directory without installing packages.
-  [[ ${PWD##*/} == vc-test-suite-implementations ]]
+  [[ $install_suites == yes ]] || exit 17
 }
 export VC_SUITE_ROOT="$2" VC_REPORT_DIR="$3" SPARQ_VC_TEST_SEED=unused
 export SPARQ_VC_CONTEXT_DIR="$3/live-contexts" TMPDIR="$PWD"
 export GIT_ALLOW_PROTOCOL=file
+export npm_config_offline=true npm_config_audit=false npm_config_cache="$PWD/npm-cache"
 source "$1"
 ''', 'test-runner', str(repo / RUNNER), str(suites), str(reports), str(repo), str(CONTEXTS),
-        'yes' if probe_suite_inputs else 'no'],
-        cwd=directory, text=True, capture_output=True, timeout=10)
+        'yes' if install_suites else 'no'],
+        cwd=directory, text=True, capture_output=True, timeout=30)
 
 
 class DeploymentTests(unittest.TestCase):
@@ -131,7 +171,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(result.stdout, '')
             self.assertFalse((directory / 'reports' / 'contexts.json').exists())
 
-    def test_pinned_runner_uses_committed_suite_and_registry_files(self):
+    def test_pinned_runner_installs_committed_exports_without_registry_lookup(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             repo = prepare_runner(directory)
@@ -143,18 +183,20 @@ class DeploymentTests(unittest.TestCase):
                 (checkout / 'tests' / 'extra.js').touch()
                 (checkout / 'tests' / 'ignored.js').touch()
 
-            result = run_runner(directory, repo, probe_suite_inputs=True)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn('Missing suite reports', result.stderr)
-            self.assertEqual(result.stdout.splitlines()[1:], [f'// pinned {REGISTRY}'])
+            result = run_runner(directory, repo, install_suites=True)
+            reports = directory / 'reports'
+            suite_logs = {suite: (reports / f'{suite}.log').read_text() for suite in SUITES}
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr + str(suite_logs))
             self.assertFalse(Path(result.stdout.splitlines()[0]).parent.exists())
             for suite in SUITES:
-                self.assertEqual((directory / 'reports' / f'{suite}.log').read_text(), f'// pinned {suite}\n')
+                self.assertEqual(suite_logs[suite].splitlines()[-2:],
+                                 [f'// pinned {suite}', f'// pinned {REGISTRY}'])
             for name, pin in revisions.items():
-                self.assertEqual((directory / 'reports' / f'{name}.revision').read_text().strip(), pin)
+                self.assertEqual((reports / f'{name}.revision').read_text().strip(), pin)
                 checkout = directory / 'suites' / name
                 self.assertEqual(git(checkout, 'rev-parse', 'HEAD'), pin)
                 self.assertEqual((checkout / 'tests' / 'fixture.js').read_text(), '// edited after pinning\n')
+                self.assertEqual(git(checkout, 'diff', '--', 'package.json', 'package-lock.json'), '')
                 self.assertFalse((checkout / 'localConfig.cjs').exists())
 
     def test_pinned_runner_refuses_dirty_sparq_revision(self):
