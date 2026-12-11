@@ -109,10 +109,11 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
   bash crates/sparq-vc/vercel/run-w3c-suites.sh
 ```
 
-The runner verifies the snapshots against the checked-in context manifest
-before building and stages the verified bytes for the service. It prepares
-local configurations with `vc2.0` and `eddsa-rdfc-2022` tags and writes JSON reports,
-logs, source revisions, the snapshot manifest,
+The runner requires a clean sparq checkout to record its source revision. It
+exports the pinned suites and registry into a temporary directory and stages
+the context snapshots after verifying their digests against the checked-in
+manifest. It prepares local configurations with `vc2.0` and `eddsa-rdfc-2022`
+tags and writes JSON reports, logs, source revisions, the snapshot manifest,
 and `counts.json`. See [the deployment runbook](../../crates/sparq-vc/vercel/README.md) for exact
 requirements, status codes, data-model scope, cache preparation, and the
 separate Vercel packaging workspace.

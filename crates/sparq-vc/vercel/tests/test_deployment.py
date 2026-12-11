@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[2]
 CONTEXTS = Path('crates/sparq-vc/tests/api-fixtures/contexts')
 SUITES = ('vc-data-model-2.0-test-suite', 'vc-di-eddsa-test-suite')
+REGISTRY = 'vc-test-suite-implementations'
+RUNNER = Path('crates/sparq-vc/vercel/run-w3c-suites.sh')
 
 
 def runner_python(marker):
@@ -21,41 +23,83 @@ def runner_python(marker):
     return script.split(marker + " <<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
 
 
-def run_runner_to_build(directory, repo):
-    runner = ROOT / 'run-w3c-suites.sh'
+def git(repo, *args):
+    return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+
+
+def make_fixture_revision(repo, *paths):
+    git(repo, 'init', '--quiet', '--template=')
+    git(repo, 'add', '--', *map(str, paths))
+    tree = git(repo, 'write-tree')
+    revision = git(repo, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+                   'commit-tree', tree, '-m', 'Runner test fixture')
+    git(repo, 'update-ref', 'HEAD', revision)
+    return revision
+
+
+def prepare_runner(directory, *, corrupt_context=False):
+    repo = directory / 'repo'
+    shutil.copytree(REPO / CONTEXTS, repo / CONTEXTS)
+    if corrupt_context:
+        with (repo / CONTEXTS / 'credentials-v2.jsonld').open('ab') as snapshot:
+            snapshot.write(b'\n')
+
+    script = (REPO / RUNNER).read_text()
+    upstream_pins = dict(re.findall(r'([\w.-]+):([a-f0-9]{40})', script))
+    for name in (*SUITES, REGISTRY):
+        checkout = directory / 'suites' / name
+        (checkout / 'tests').mkdir(parents=True)
+        (checkout / 'tests' / 'fixture.js').write_text(f'// pinned {name}\n')
+        (checkout / '.gitignore').write_text('tests/ignored.js\n')
+        pin = make_fixture_revision(checkout, '.gitignore', 'tests/fixture.js')
+        script = script.replace(upstream_pins[name], pin)
+
+    (repo / RUNNER).parent.mkdir(parents=True)
+    (repo / RUNNER).write_text(script)
+    make_fixture_revision(repo, RUNNER, CONTEXTS)
+    return repo
+
+
+def run_runner(directory, repo, *, probe_suite_inputs=False):
     suites, reports = directory / 'suites', directory / 'reports'
-    # Provide the requested revisions without cloning remote repositories.
-    for name, revision in re.findall(r'([\w.-]+):([a-f0-9]{40})', runner.read_text()):
-        (suites / name / '.git').mkdir(parents=True)
-        (suites / name / 'revision').write_text(revision + '\n')
+    if probe_suite_inputs:
+        service = directory / 'target' / 'debug' / 'sparq-vc-api'
+        service.parent.mkdir(parents=True)
+        service.write_text('#!/bin/sh\nexec sleep 10\n')
+        service.chmod(0o755)
     return subprocess.run(['bash', '-c', r'''
 fixture_repo=$4
 fixture_contexts="$fixture_repo/$5"
-git() {
-  if [[ $1 != -C || $3 != rev-parse ]]; then
-    echo "Unexpected git command" >&2
-    return 78
-  fi
-  if [[ $4 == --show-toplevel ]]; then
-    printf '%s\n' "$fixture_repo"
-  elif [[ -f "$2/revision" ]]; then
-    cat "$2/revision"
-  else
-    printf '%040d\n' 0
-  fi
+probe_suite_inputs=$6
+curl() {
+  [[ $1 == --fail && $probe_suite_inputs == yes ]] || return 7
+  printf '%s\n' '{"id":"did:key:test-issuer"}'
 }
-curl() { return 7; }
 node() { return 0; }
 # Inspect the service input before the runner cleans it up.
 cargo() {
-  printf '%s\n' "$SPARQ_VC_CONTEXT_DIR"
+  if [[ $1 == metadata ]]; then
+    printf '{"target_directory":"%s/target"}\n' "$TMPDIR"
+    return
+  fi
   diff -r -x manifest.json -x 'LICENSE-*' "$fixture_contexts" "$SPARQ_VC_CONTEXT_DIR" || exit 78
-  exit 17
+  printf '%s\n' "$SPARQ_VC_CONTEXT_DIR"
+  [[ $probe_suite_inputs == yes ]] || exit 17
+}
+npm() {
+  cat tests/fixture.js
+  for extra in tests/{extra,ignored}.js; do
+    if [[ -e $extra ]]; then printf '%s\n' "$extra"; fi
+  done
+  # Stop each suite after inspecting its working directory without installing packages.
+  [[ ${PWD##*/} == vc-test-suite-implementations ]]
 }
 export VC_SUITE_ROOT="$2" VC_REPORT_DIR="$3" SPARQ_VC_TEST_SEED=unused
 export SPARQ_VC_CONTEXT_DIR="$3/live-contexts" TMPDIR="$PWD"
+export GIT_ALLOW_PROTOCOL=file
 source "$1"
-''', 'test-runner', str(runner), str(suites), str(reports), str(repo), str(CONTEXTS)],
+''', 'test-runner', str(repo / RUNNER), str(suites), str(reports), str(repo), str(CONTEXTS),
+        'yes' if probe_suite_inputs else 'no'],
         cwd=directory, text=True, capture_output=True, timeout=10)
 
 
@@ -63,11 +107,14 @@ class DeploymentTests(unittest.TestCase):
     def test_pinned_runner_stages_checked_in_contexts_for_service(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            result = run_runner_to_build(directory, REPO)
+            repo = prepare_runner(directory)
+            result = run_runner(directory, repo)
             self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
-            staged = Path(result.stdout.strip())
-            self.assertEqual(staged.parent, directory)
+            staged = Path(result.stdout.splitlines()[0])
+            self.assertTrue(staged.is_relative_to(directory))
             self.assertFalse(staged.exists())
+            self.assertEqual((directory / 'reports' / 'sparq.revision').read_text(),
+                             git(repo, 'rev-parse', 'HEAD') + '\n')
             manifest = (directory / 'reports' / 'contexts.json').read_bytes()
             self.assertEqual(manifest, (REPO / CONTEXTS / 'manifest.json').read_bytes())
             for filename, entry in json.loads(manifest).items():
@@ -77,21 +124,57 @@ class DeploymentTests(unittest.TestCase):
     def test_pinned_runner_rejects_whitespace_change_before_build(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            repo = directory / 'repo'
-            contexts = repo / CONTEXTS
-            shutil.copytree(REPO / CONTEXTS, contexts)
-            context = contexts / 'credentials-v2.jsonld'
-            with context.open('ab') as snapshot:
-                snapshot.write(b'\n')
-
-            result = run_runner_to_build(directory, repo)
+            repo = prepare_runner(directory, corrupt_context=True)
+            result = run_runner(directory, repo)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn('SHA-256 mismatch for credentials-v2.jsonld', result.stderr)
             self.assertEqual(result.stdout, '')
             self.assertFalse((directory / 'reports' / 'contexts.json').exists())
 
+    def test_pinned_runner_uses_committed_suite_and_registry_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            repo = prepare_runner(directory)
+            revisions = {}
+            for name in (*SUITES, REGISTRY):
+                checkout = directory / 'suites' / name
+                revisions[name] = git(checkout, 'rev-parse', 'HEAD')
+                (checkout / 'tests' / 'fixture.js').write_text('// edited after pinning\n')
+                (checkout / 'tests' / 'extra.js').touch()
+                (checkout / 'tests' / 'ignored.js').touch()
+
+            result = run_runner(directory, repo, probe_suite_inputs=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn('Missing suite reports', result.stderr)
+            self.assertEqual(result.stdout.splitlines()[1:], [f'// pinned {REGISTRY}'])
+            self.assertFalse(Path(result.stdout.splitlines()[0]).parent.exists())
+            for suite in SUITES:
+                self.assertEqual((directory / 'reports' / f'{suite}.log').read_text(), f'// pinned {suite}\n')
+            for name, pin in revisions.items():
+                self.assertEqual((directory / 'reports' / f'{name}.revision').read_text().strip(), pin)
+                checkout = directory / 'suites' / name
+                self.assertEqual(git(checkout, 'rev-parse', 'HEAD'), pin)
+                self.assertEqual((checkout / 'tests' / 'fixture.js').read_text(), '// edited after pinning\n')
+                self.assertFalse((checkout / 'localConfig.cjs').exists())
+
+    def test_pinned_runner_refuses_dirty_sparq_revision(self):
+        for change in ('tracked', 'untracked'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                repo = prepare_runner(directory)
+                if change == 'tracked':
+                    with (repo / RUNNER).open('a') as runner:
+                        runner.write('\n# local change\n')
+                else:
+                    (repo / 'local.rs').touch()
+
+                result = run_runner(directory, repo)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn('clean sparq checkout', result.stderr)
+                self.assertFalse((directory / 'reports' / 'sparq.revision').exists())
+
     def test_runner_generates_presentation_verifier_for_both_suites(self):
-        generator = runner_python('python3 - "$vc_report_dir/did.json" "$vc_suite_root"')
+        generator = runner_python('python3 - "$vc_report_dir/did.json" "$vc_run_dir"')
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
             did = directory / 'did.json'

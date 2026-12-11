@@ -128,8 +128,9 @@ dispatched for a specific branch or tag.
 Download `vc-api-w3c-reports` from the run. The workflow uploads available
 reports and logs even when a suite fails.
 
-For a direct run, use Node.js 24 or newer, npm, Rust, Python 3, curl, and git
-on a host with internet access and permission to bind `127.0.0.1:3000`.
+For a direct run, use a clean sparq checkout and a host with Node.js 24 or
+newer, npm, Rust, Python 3, curl, git, tar, internet access, and permission to
+bind `127.0.0.1:3000`.
 Git must be able to resolve the GitHub dependencies in the upstream lockfiles.
 
 ```sh
@@ -138,23 +139,27 @@ VC_REPORT_DIR="$HOME/tmp/sparq-vc-reports" \
   bash crates/sparq-vc/vercel/run-w3c-suites.sh
 ```
 
-The script uses the inspected source revisions. Before building, it verifies
-the SHA-256 digests of the snapshots in `crates/sparq-vc/tests/api-fixtures/contexts`
-against the checked-in manifest and stages those exact bytes for the service.
+The script records the sparq commit after checking for tracked and untracked
+changes. It exports each pinned suite and registry commit into a temporary run
+directory. Before building, it verifies the SHA-256 digests of the context
+snapshots against the manifest in `crates/sparq-vc/tests/api-fixtures/contexts`
+and stages those exact bytes for the service.
 It generates an environment-only test seed, builds and starts the native service,
-and writes `localConfig.cjs` in each suite using the registry README's
+and writes `localConfig.cjs` in each temporary suite using the registry README's
 [Testing locally](https://github.com/w3c/vc-test-suite-implementations#testing-locally)
 format. Issuer, credential verifier, and `vpVerifiers` entries carry `vc2.0` and `eddsa-rdfc-2022` tags. It
 installs Node dependencies from the suite lockfiles, selects only sparq, runs
 both suites, and writes per-suite JSON reports, logs, source revisions, the
 snapshot manifest, the public DID, and `counts.json`
 with tests/passes/failures/pending counts. It exits nonzero on suite failures,
-still attempting both suites. Existing local configurations and suite JSON reports are never overwritten.
+still attempting both suites. Cached checkouts and existing suite JSON reports
+are left intact.
 The runner also refuses an existing HTTP listener on its port.
 
-Use a fresh suite directory, or check out the exact revisions printed by the
-script in existing clones. `VC_SUITE_ROOT` defaults to
-`${TMPDIR:-/tmp}/sparq-vc-suites`; `VC_REPORT_DIR` defaults to
+`VC_SUITE_ROOT` holds the Git clones, which must have the exact revisions
+printed by the script checked out. Local edits, extra files, and existing Node
+dependencies in those clones are excluded from the exports. `VC_SUITE_ROOT`
+defaults to `${TMPDIR:-/tmp}/sparq-vc-suites`; `VC_REPORT_DIR` defaults to
 `${TMPDIR:-/tmp}/sparq-vc-reports`. The script pins the local registry package
 and invokes Mocha directly to avoid `pretest` fetching a moving registry branch.
 
