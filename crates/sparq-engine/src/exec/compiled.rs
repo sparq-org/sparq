@@ -517,12 +517,14 @@ impl CachedNumeric {
     }
 
     #[inline]
-    fn negated_inline(id: Id) -> Option<Self> {
-        // Inline integers fit in i64 even after negation and convert exactly to f64.
-        dict::is_inline(id).then(|| Self {
-            value: -f64::from(id - dict::INLINE_BASE),
-            negated: true,
-        })
+    fn negated_graph_value(graph: &Graph, id: Id) -> Option<Self> {
+        if id == NO_ID || is_local(id) {
+            return None;
+        }
+        // Negation commutes with rounding here, including when typed integer
+        // negation overflows to double. The comparison still rechecks possible ties.
+        let value = graph.numeric_value(id)?;
+        Some(Self { value: -value, negated: true })
     }
 
     #[inline]
@@ -535,7 +537,7 @@ impl CachedNumeric {
 }
 
 /// Fast numeric evaluation from ids and literals without term materialisation.
-/// Unary plus recurses. Unary minus accepts inline integers and integer constants
+/// Unary plus recurses. Unary minus probes graph values and integer constants
 /// whose negation stays within the integer tier.
 fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<CachedNumeric> {
     use Expression::*;
@@ -562,7 +564,7 @@ fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: 
         UnaryPlus(a) => eval_numeric(graph, local, b, row, a),
         UnaryMinus(a) => match a.as_ref() {
             Variable(v) if !local.correlation.contains_key(v) => {
-                CachedNumeric::negated_inline(row[b.col(v)?])
+                CachedNumeric::negated_graph_value(graph, row[b.col(v)?])
             }
             Literal(l) => CachedNumeric::negated_integer_literal(l),
             _ => None,
@@ -759,7 +761,7 @@ fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id], e: &Comp
         Literal(l, _) => numeric_cache_f64(l).map(CachedNumeric::direct),
         UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
         UnaryMinus(a) => match a.as_ref() {
-            Var(Some(c)) => CachedNumeric::negated_inline(row[*c]),
+            Var(Some(c)) => CachedNumeric::negated_graph_value(graph, row[*c]),
             Literal(l, _) => CachedNumeric::negated_integer_literal(l),
             _ => None,
         },
@@ -873,7 +875,7 @@ pub(super) fn sig_digits(s: &str) -> usize {
 /// comparison over it must not use the untyped f64 fast path: integer/decimal arithmetic is
 /// decided exactly, and float/double arithmetic in its promoted tier by the typed evaluator
 /// (value comparison is monotonic; arithmetic introduces rounding the tier determines).
-/// The cached numeric path separately checks that negation stays in the integer tier.
+/// The cached numeric path handles eligible unary negations and defers possible ties.
 pub(super) fn expr_has_arith(e: &Expression) -> bool {
     use Expression::*;
     match e {
@@ -2392,6 +2394,71 @@ mod cached_numeric_tests {
                 ),
                 expected,
                 "{integer} against {threshold:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn cached_dictionary_negation_decides_only_unambiguous_pairs() {
+        let local = LocalVocab::default();
+        let variable = Variable::new_unchecked("v");
+        let bindings = Bindings::unsorted(vec![variable.clone()], Vec::new());
+        let negation = Expression::UnaryMinus(Box::new(Expression::Variable(variable)));
+        let compiled_negation = compile_expr(&negation, &bindings, &local);
+
+        for (lexical, datatype, threshold, threshold_datatype, expected) in [
+            ("-501", xsd::INTEGER, "500", xsd::INTEGER, Some(true)),
+            ("-499.5", xsd::DECIMAL, "500", xsd::INTEGER, Some(false)),
+            ("-500.5", xsd::FLOAT, "500", xsd::INTEGER, Some(true)),
+            ("-500.5", xsd::DOUBLE, "500", xsd::INTEGER, Some(true)),
+            (
+                "-500.00000000000000000001",
+                xsd::DECIMAL,
+                "500",
+                xsd::INTEGER,
+                None,
+            ),
+            ("-16777217", xsd::INTEGER, "16777216", xsd::FLOAT, None),
+            ("-500.5", xsd::INTEGER, "500", xsd::INTEGER, None),
+            (
+                "-340282366920938463463374607431768211456001",
+                xsd::INTEGER,
+                "500",
+                xsd::INTEGER,
+                None,
+            ),
+        ] {
+            let operand = Literal::new_typed_literal(lexical, datatype);
+            let graph =
+                Graph::load_str(&format!("<urn:s> <urn:p> {operand} ."), "ntriples").unwrap();
+            let id = graph.id_of(&Term::Literal(operand)).unwrap();
+            assert!(!dict::is_inline(id));
+            let row = [id];
+            let threshold =
+                Expression::Literal(Literal::new_typed_literal(threshold, threshold_datatype));
+            let compiled_threshold = compile_expr(&threshold, &bindings, &local);
+
+            let interpreted = compare_numeric_exprs(
+                &graph,
+                &local,
+                &bindings,
+                &row,
+                &negation,
+                &threshold,
+                Ordering::is_gt,
+            );
+            let compiled = compare_compiled_numerics(
+                &graph,
+                &local,
+                &row,
+                &compiled_threshold,
+                &compiled_negation,
+                Ordering::is_lt,
+            );
+            assert_eq!(
+                [interpreted, compiled],
+                [expected; 2],
+                "{lexical} ({datatype}) against {threshold:?}",
             );
         }
     }

@@ -194,6 +194,11 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
     let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
     for (operand, threshold, equal, greater) in [
         ("499", "-500", false, true),
+        ("-501", "500", false, true),
+        ("-499.5", "500", false, false),
+        ("\"-500.5\"^^xsd:float", "500", false, true),
+        ("-500.00000000000000000001", "500", false, true),
+        ("-16777217", "\"16777216\"^^xsd:float", true, false),
         (
             "500",
             "\"-500.00000000000000000001\"^^xsd:decimal",
@@ -213,6 +218,7 @@ fn comparisons_use_the_typed_value_of_unary_negation() {
             true,
             false,
         ),
+        ("\"-9223372036854775808\"^^xsd:integer", "500", false, true),
     ] {
         let graph = Graph::load_str(&format!("{prefix} <urn:s> <urn:p> {operand} ."), "turtle")
             .unwrap();
