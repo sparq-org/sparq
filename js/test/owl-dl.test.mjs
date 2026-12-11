@@ -467,43 +467,69 @@ test('an inconsistency justification retains a necessary named datatype definiti
   }
 });
 
-for (const [subclass, classIri] of [['owl:Thing', null], [':Required', 'http://ex/Required']]) {
-  test(`a justification can witness a proper datatype range for ${subclass}`, async () => {
+for (const { name, subclass = ':Required', minimum = 1, checks, abox } of [
+  { name: 'a global clash', subclass: 'owl:Thing', checks: 6 },
+  { name: 'a named class requiring one value', checks: 6 },
+  { name: 'a named class requiring two values', minimum: 2, checks: 7 },
+  {
+    name: 'an instance requiring two values', minimum: 2, checks: 8,
+    abox: `${PRE} :item a owl:NamedIndividual, :Required .`,
+  },
+]) {
+  test(`a justification can witness a proper datatype range for ${name}`, async () => {
     const declarations = `${PRE} :p a owl:DatatypeProperty . :D a rdfs:Datatype . :Required a owl:Class .`;
     const definition = ':D owl:equivalentClass rdfs:Literal .';
+    const inside = minimum === 1 ? 'owl:someValuesFrom :D' :
+      `owl:minQualifiedCardinality "${minimum}"^^xsd:nonNegativeInteger ; owl:onDataRange :D`;
     const requirement = `${subclass} rdfs:subClassOf [ a owl:Class ; owl:intersectionOf (
-      [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :D ]
+      [ a owl:Restriction ; owl:onProperty :p ; ${inside} ]
       [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom
         [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] ]
     ) ] .`;
     for (const deletion of [definition, `${requirement} :D owl:equivalentClass xsd:string .`]) {
-      const control = await checkOwlDl(`${declarations} ${deletion}`);
+      const control = await checkOwlDl(`${declarations} ${deletion}`, abox);
       assert.equal(control.consistent, true);
+      assert.equal(control.classification, 'complete');
       assert.deepEqual(control.unsatisfiable, []);
     }
 
-    const explain = (maxJustificationChecks) => checkOwlDl(`${declarations} ${definition} ${requirement}`, undefined, {
+    const tbox = `${declarations} ${definition} ${requirement}`;
+    const options = (maxJustificationChecks) => ({
       justifications: true,
       budget: { maxJustificationChecks },
     });
-    const limited = await explain(5);
+    const limited = await checkOwlDl(tbox, abox, options(checks - 1));
     assert.deepEqual(limited.justifications, { inconsistency: null, unsatisfiable: [] });
 
-    // Two deletions, three candidate interpretations and one replay.
-    const result = await explain(6);
-    const unsatisfiable = classIri ? [classIri] : [];
-    assert.equal(result.profile.dl, true);
-    assert.equal(result.consistent, classIri !== null);
-    assert.deepEqual(result.unsatisfiable, unsatisfiable);
-    const proof = classIri ? result.justifications.unsatisfiable[0] : result.justifications.inconsistency;
-    assert.ok(proof);
-    assert.equal(proof.classIri, classIri ?? undefined);
-    assert.ok(proof.triples.includes(
-      '<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> <http://www.w3.org/2000/01/rdf-schema#Literal> .',
-    ));
-    const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
-    assert.equal(replay.consistent, classIri !== null);
-    assert.deepEqual(replay.unsatisfiable, unsatisfiable);
+    const result = await checkOwlDl(tbox, abox, options(checks));
+    const session = await openOwlDlSession();
+    let reused;
+    try {
+      session.check(tbox, abox);
+      reused = session.check(tbox, abox, options(checks));
+    } finally {
+      session.free();
+    }
+    assert.equal(reused.reuse, 'identical');
+
+    const consistent = subclass === ':Required' && abox === undefined;
+    const unsatisfiable = consistent ? ['http://ex/Required'] : [];
+    for (const answer of [result, reused]) {
+      assert.equal(answer.profile.dl, true);
+      assert.equal(answer.consistent, consistent);
+      assert.equal(answer.classification, consistent ? 'complete' : null);
+      assert.deepEqual(answer.unsatisfiable, unsatisfiable);
+      assert.deepEqual(answer.justifications.unsatisfiable.map(({ classIri }) => classIri), unsatisfiable);
+      const proof = consistent ? answer.justifications.unsatisfiable[0] : answer.justifications.inconsistency;
+      assert.ok(proof);
+      assert.deepEqual(proof.triples.filter((line) => line.includes('<http://www.w3.org/2002/07/owl#equivalentClass>')), [
+        '<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> <http://www.w3.org/2000/01/rdf-schema#Literal> .',
+      ]);
+      const replay = await checkOwlDl([...proof.declarations, ...proof.triples].join('\n'), undefined, { format: 'ntriples' });
+      assert.equal(replay.consistent, consistent);
+      assert.equal(replay.classification, answer.classification);
+      assert.deepEqual(replay.unsatisfiable, unsatisfiable);
+    }
   });
 }
 

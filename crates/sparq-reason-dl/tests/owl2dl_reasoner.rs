@@ -4125,3 +4125,79 @@ fn justification_checks_a_complemented_datatype_within_the_probe_limit() {
     );
     assert!(proof.triples.iter().any(|line| line == definition));
 }
+
+#[test]
+fn justification_witness_supplies_multiple_values_on_both_sides_of_a_datatype() {
+    use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
+
+    let body = r#"
+        :p a owl:DatatypeProperty . :D a rdfs:Datatype .
+        :Required a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:intersectionOf (
+            [ a owl:Restriction ; owl:onProperty :p ; owl:minQualifiedCardinality
+              "2"^^xsd:nonNegativeInteger ; owl:onDataRange :D ]
+            [ a owl:Restriction ; owl:onProperty :p ; owl:minQualifiedCardinality
+              "2"^^xsd:nonNegativeInteger ; owl:onDataRange
+              [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] ]
+        ) ] .
+    "#;
+    let (d, control) = run(&format!("{body} :D owl:equivalentClass xsd:string ."));
+    assert_eq!(control.consistency, Consistency::Consistent);
+    assert!(!control
+        .classification
+        .unwrap()
+        .unsatisfiable
+        .contains(&ex(&d, "Required")));
+
+    let document = format!("{PRE}{body} :D owl:equivalentClass rdfs:Literal .");
+    let (d, triples) = Graph::parse_to_triples(&document, "turtle").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let budget = Budget::default();
+    let report = check(&d, &onto, budget);
+    assert_eq!(report.consistency, Consistency::Consistent);
+    let class_id = ex(&d, "Required");
+    assert_eq!(
+        report.classification.as_ref().unwrap().unsatisfiable,
+        [class_id]
+    );
+
+    // Two axiom deletions, four candidate interpretations and one replay.
+    let explain = |checks| {
+        justify(
+            &d,
+            &triples,
+            &onto,
+            &report,
+            budget,
+            DatatypeMap::Owl2,
+            checks,
+        )
+    };
+    assert!(explain(6).unsatisfiable.is_empty());
+    let proofs = explain(7);
+    let [(class, proof)] = proofs.unsatisfiable.as_slice() else {
+        panic!("expected one justification, got {proofs:?}");
+    };
+    assert_eq!(*class, class_id);
+    let mut expected: Vec<_> = onto
+        .logical_axioms()
+        .flat_map(|record| record.source.iter())
+        .map(|&i| {
+            let [s, p, o] = triples[i];
+            format!("{} {} {} .", d.term(s), d.term(p), d.term(o))
+        })
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    let mut actual = proof.triples.clone();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    let replay = [&proof.declarations[..], &proof.triples[..]]
+        .concat()
+        .join("\n");
+    let (d, triples) = Graph::parse_to_triples(&replay, "ntriples").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let reasoner = Reasoner::new(&d, &onto, budget).unwrap();
+    assert_eq!(reasoner.consistency(), Consistency::Consistent);
+    assert_eq!(reasoner.is_satisfiable("http://ex/Required"), Some(false));
+}

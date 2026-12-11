@@ -5,13 +5,15 @@ use super::dl_profile::{collect_axiom, for_each_range_in_axiom};
 use super::extract::extract_with_datatype_map;
 use super::model::{Axiom, AxiomRecord, DataRange, EntityKind, Literal, MapIds, Ontology};
 use super::reasoner::{Budget, Consistency, DlReport, Reasoner};
-use super::vocab::{iri_of, Vocab, OWL, RDF, RDFS, XSD};
+use super::vocab::{iri_of, lookup_iri, Vocab, OWL, RDF, RDFS};
+use oxrdf::vocab::xsd;
 use rustc_hash::FxHashSet;
-use sparq_core::dict::{Dict, Id};
+use sparq_core::dict::{Dict, Id, NO_ID};
 use sparq_core::Graph;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-const DATATYPE_WITNESS_CHECKS: usize = 3;
+const DATATYPE_WITNESS_CHECKS: usize = 4;
 
 /// A subset-minimal set of logical axioms and its RDF typing context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,21 +56,42 @@ pub fn justify(
     if max_checks == 0 || (!inconsistent && unsatisfiable.is_empty()) {
         return Justifications::default();
     }
+    let mut probe_dict = Cow::Borrowed(dict);
+    let mut string_datatype = lookup_iri(dict, xsd::STRING.as_str());
+    if string_datatype == NO_ID
+        && onto
+            .logical_axioms()
+            .any(|record| matches!(record.axiom, Axiom::DatatypeDefinition(..)))
+    {
+        // The probe may need an IRI absent from the source. Extending this copy
+        // preserves all input IDs and leaves the caller's dictionary untouched.
+        string_datatype = probe_dict.to_mut().intern_iri(xsd::STRING.as_str());
+    }
     let mut subset = onto.clone();
     // An inconsistency of local axioms also holds after imports. Imports are irrelevant
     // to the explanation and would obscure a satisfiable answer on a tested subset.
     subset.imports.clear();
     let explanation = |remaining: &mut usize, subset: &mut Ontology, class: Option<&str>| {
-        explain(dict, triples, subset, map, remaining, |dict, subset| {
-            Reasoner::new_with_datatype_map(dict, subset, budget, map)
-                .ok()
-                .and_then(|r| match (class, r.consistency()) {
-                    (Some(iri), Consistency::Consistent) => r.is_satisfiable(iri).map(|sat| !sat),
-                    (None, Consistency::Inconsistent) => Some(true),
-                    (None, Consistency::Consistent) => Some(false),
-                    _ => None,
-                })
-        })
+        explain(
+            &probe_dict,
+            triples,
+            subset,
+            map,
+            remaining,
+            string_datatype,
+            |dict, subset| {
+                Reasoner::new_with_datatype_map(dict, subset, budget, map)
+                    .ok()
+                    .and_then(|r| match (class, r.consistency()) {
+                        (Some(iri), Consistency::Consistent) => {
+                            r.is_satisfiable(iri).map(|sat| !sat)
+                        }
+                        (None, Consistency::Inconsistent) => Some(true),
+                        (None, Consistency::Consistent) => Some(false),
+                        _ => None,
+                    })
+            },
+        )
     };
     let mut out = Justifications::default();
     if inconsistent {
@@ -99,11 +122,14 @@ fn explain(
     subset: &mut Ontology,
     map: DatatypeMap,
     remaining: &mut usize,
+    string_datatype: Id,
     probe: impl Fn(&Dict, &Ontology) -> Option<bool>,
 ) -> Option<Justification> {
     // Keep a check for replay, even if minimization uses its entire allowance.
     let mut deletion_checks = remaining.checked_sub(1)?;
-    let minimized = minimize(subset, &mut deletion_checks, |subset| probe(dict, subset));
+    let minimized = minimize(subset, &mut deletion_checks, string_datatype, |subset| {
+        probe(dict, subset)
+    });
     *remaining = deletion_checks + 1;
     minimized?;
     let source: BTreeSet<_> = subset.logical_axioms().flat_map(|a| &a.source).collect();
@@ -183,6 +209,7 @@ fn declarations(dict: &Dict, subset: &Ontology, map: DatatypeMap) -> Vec<String>
 fn minimize(
     subset: &mut Ontology,
     remaining: &mut usize,
+    string_datatype: Id,
     probe: impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<()> {
     trim_groups(subset, remaining, &probe)?;
@@ -194,7 +221,7 @@ fn minimize(
             continue;
         }
         let axiom = subset.axioms.remove(i);
-        match probe_deletion(subset, &axiom.axiom, remaining, &probe)? {
+        match probe_deletion(subset, &axiom.axiom, remaining, string_datatype, &probe)? {
             Some(true) => continue,
             Some(false) => {}
             None => unresolved.push(axiom.clone()),
@@ -209,7 +236,7 @@ fn minimize(
         for pending in unresolved {
             let i = subset.axioms.iter().position(|a| a == &pending)?;
             let axiom = subset.axioms.remove(i);
-            match probe_deletion(subset, &axiom.axiom, remaining, &probe)? {
+            match probe_deletion(subset, &axiom.axiom, remaining, string_datatype, &probe)? {
                 Some(true) => {
                     removed = true;
                     continue;
@@ -298,6 +325,7 @@ fn probe_deletion(
     subset: &mut Ontology,
     removed: &Axiom,
     remaining: &mut usize,
+    string_datatype: Id,
     probe: &impl Fn(&Ontology) -> Option<bool>,
 ) -> Option<Option<bool>> {
     let verdict = checked_probe(subset, remaining, probe)?;
@@ -317,16 +345,18 @@ fn probe_deletion(
         return Some(None);
     }
     // An undefined datatype can denote any subset of the data domain (OWL 2 Direct
-    // Semantics §2.2). Try the whole domain, the empty set, and a singleton that leaves
-    // both the datatype and its complement nonempty. Only a model witnesses the deletion.
+    // Semantics §2.2). Try both extremes, a singleton, and xsd:string so a witness
+    // can supply multiple distinct values in both the datatype and its complement.
+    // Only a model witnesses the deletion.
     let witnesses: [DataRange; DATATYPE_WITNESS_CHECKS] = [
         DataRange::TopLiteral,
         DataRange::ComplementOf(Box::new(DataRange::TopLiteral)),
         DataRange::OneOf(vec![Literal {
             lexical: String::new(),
-            datatype: format!("{XSD}string"),
+            datatype: xsd::STRING.as_str().to_owned(),
             lang: None,
         }]),
+        DataRange::Datatype(string_datatype),
     ];
     for range in witnesses {
         subset.axioms.push(AxiomRecord {
