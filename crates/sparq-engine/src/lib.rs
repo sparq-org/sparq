@@ -889,10 +889,19 @@ pub(crate) fn view_scope(active: &Option<Graph>) -> Option<exec::view::Guard> {
 pub struct PreparedQuery {
     query: Query,
     versions: Vec<String>,
+    #[cfg(feature = "params")]
+    binding_transform: Option<Box<BindingTransform>>,
     // Bag-equivalent rewrites can skip checked operands. Keep the input plan
     // when it changed so semantic capacity limits still observe those operands.
     #[cfg(feature = "algebra-rewrite")]
     unrewritten: Option<Box<Query>>,
+}
+
+#[cfg(feature = "params")]
+#[derive(Debug, Clone)]
+struct BindingTransform {
+    source: PreparedQuery,
+    apply: fn(Query) -> Query,
 }
 
 impl PreparedQuery {
@@ -909,16 +918,54 @@ impl PreparedQuery {
     /// Numeric or temporal capacity limits use the original algebra, retained
     /// when rewriting changed it, so rewrites cannot hide checked operands.
     pub fn parse(sparql: &str) -> Result<PreparedQuery, String> {
+        Ok(Self::parse_source(sparql)?.optimize())
+    }
+
+    fn parse_source(sparql: &str) -> Result<Self, String> {
         let (query, version) = parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-        #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
-        let mut prepared = Self::from_query_with_versions(query, version)?;
+        Self::from_query_with_versions(query, version)
+    }
+
+    #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
+    fn optimize(mut self) -> Self {
         #[cfg(feature = "algebra-rewrite")]
-        {
-            if let Some(rewritten) = rewrite::rewrite_query_ref(&prepared.query) {
-                prepared.unrewritten = Some(Box::new(std::mem::replace(&mut prepared.query, rewritten)));
-            }
+        if let Some(rewritten) = rewrite::rewrite_query_ref(&self.query) {
+            self.unrewritten = Some(Box::new(std::mem::replace(&mut self.query, rewritten)));
         }
-        Ok(prepared)
+        self
+    }
+
+    /// Parses a query and applies an algebra transform while retaining VERSION announcements.
+    ///
+    /// The transform runs on the parsed algebra before the opt-in `algebra-rewrite`
+    /// pass. Numeric and temporal capacity limits use the transformed algebra
+    /// before that pass.
+    ///
+    /// With the opt-in `params` feature, each `bind` substitutes into the source
+    /// algebra and reapplies the transform. Generated variables and projections
+    /// are outside the parameter binding scope.
+    pub fn parse_with_transform(
+        sparql: &str,
+        transform: fn(Query) -> Query,
+    ) -> Result<Self, String> {
+        Ok(Self::parse_source(sparql)?.apply_transform(transform))
+    }
+
+    fn apply_transform(self, transform: fn(Query) -> Query) -> Self {
+        #[cfg(feature = "params")]
+        let binding_transform = Some(Box::new(BindingTransform {
+            source: self.clone(),
+            apply: transform,
+        }));
+        Self {
+            query: transform(self.query),
+            versions: self.versions,
+            #[cfg(feature = "params")]
+            binding_transform,
+            #[cfg(feature = "algebra-rewrite")]
+            unrewritten: None,
+        }
+        .optimize()
     }
 
     /// Retains parser metadata when callers rewrite an algebra's dataset.
@@ -930,6 +977,8 @@ impl PreparedQuery {
         let prepared = Self {
             query,
             versions,
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         };
@@ -1000,10 +1049,13 @@ impl PreparedQuery {
     /// Use after structural rewrites of this query. Unlike `From<Query>`,
     /// this preserves the source query's EBV contract without re-parsing text.
     /// The replacement is evaluated as supplied, including under capacity limits.
+    /// A later parameter binding uses the replacement algebra.
     pub fn with_query(&self, query: Query) -> Self {
         Self {
             query,
             versions: self.versions.clone(),
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         }
@@ -1049,6 +1101,12 @@ impl PreparedQuery {
     /// constructors ([`params::value`]).
     #[cfg(feature = "params")]
     pub fn bind(&self, name: &str, value: oxrdf::Term) -> Result<PreparedQuery, String> {
+        if let Some(transform) = &self.binding_transform {
+            return Ok(transform
+                .source
+                .bind(name, value)?
+                .apply_transform(transform.apply));
+        }
         let mut bound = params::bind_query(&self.query, name, value.clone()).map_err(|e| e.to_string())?;
         #[cfg(feature = "algebra-rewrite")]
         if let Some(query) = &self.unrewritten {
@@ -1066,6 +1124,8 @@ impl From<Query> for PreparedQuery {
         PreparedQuery {
             query,
             versions: Vec::new(),
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         }

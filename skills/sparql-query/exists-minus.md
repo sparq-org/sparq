@@ -2,7 +2,8 @@
 
 <!-- Scoped shared engine correction; broader correlation is unfinished. -->
 
-For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER and MINUS,
+For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER, MINUS and
+supported projected sets,
 the engine applies captured IRI/literal bindings before MINUS observes the child
 solution domains. It checks exact RDF term identity and removes the captured
 columns. Thus, given `ex:a ex:p 1`, this query retains `ex:a`:
@@ -31,13 +32,18 @@ subtraction. Duplicate outer mappings and zero-column inner mappings retain thei
 multiplicity. Reused integer literals are compared as RDF terms, not by numeric
 value (for example, `10` and `"010"^^xsd:integer` differ as terms).
 
-The repair does not cross subquery projections, VALUES, BIND, OPTIONAL, GRAPH,
-path operators, nested EXISTS or triple-term patterns inside the body. Captured
-blank terms and captured BOUND positions are also outside this rule. Those shapes
-retain existing native practical behavior, which is not a complete published-2013
-semantics claim. The proof profile must enforce its own narrower supported shapes;
-in particular it must not interpret the native fallback as explicit support.
-EXISTS running inside an outer GRAPH continues to use that active named graph.
+A `SELECT DISTINCT` projection whose captured columns are always bound can
+participate as a relation, as in the GeoSPARQL topology rewrite. The engine
+evaluates its subquery in its own scope and applies the captures to the exposed
+columns before MINUS. An EXISTS filter over the empty BGP supplies a zero-column
+test and evaluates its own correlation.
+
+Plain subquery projections, projected sets with potentially unbound captured
+columns, VALUES, BIND, OPTIONAL, GRAPH, paths, other nested EXISTS positions, and
+triple-term patterns retain the native fallback when they appear directly in the
+correlated body. Captured blank terms and captured BOUND positions use that
+fallback as well. The proof evaluator has its own supported profile. EXISTS
+running inside an outer GRAPH uses that active named graph.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

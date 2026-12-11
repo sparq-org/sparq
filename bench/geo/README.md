@@ -144,9 +144,8 @@ cargo run --release -p sparq-geo --features geosparql_rewrite,geof_accessors \
   the `geof:` registry with `geof_accessors`, and a query entry point. The last two are
   runtime toggles — `GSB_RDFS=0` and `GSB_REWRITE=0` — because **both change the score
   materially**, and a compliance number without its configuration is meaningless. The
-  measured 2×2 matrix, and the finding that the opt-in `geosparql_rewrite` entry point
-  currently *lowers* the score, are in `research/gap-conformance-cross-engine-2026-07.md`
-  §3.7.
+  historical 2×2 matrix is in `research/gap-conformance-cross-engine-2026-07.md` §3.7.
+  The rewrite now includes asserted triples and resolves feature and geometry-node operands.
 - **Scoring** — reproduces the benchmark's own weighting (each requirement `1/30`, split
   over its query groups, a 4-query serialisation group splitting `1/3, 1/3, 1/6, 1/6`) and
   its own comparator, shared with the ratchet: ordered variables and rows; WKT

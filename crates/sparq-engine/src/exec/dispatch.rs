@@ -2461,10 +2461,14 @@ pub(super) fn trace_label(p: &GraphPattern) -> String {
 
 
 pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    let bindings = eval_graph_pattern_unsubstituted(graph, local, p)?;
     if !local.substitute_exists_domains {
-        return Ok(bindings);
+        return eval_graph_pattern_unsubstituted(graph, local, p);
     }
+    let bindings = if matches!(p, GraphPattern::Distinct { .. }) {
+        exists_domain::eval_projected_set(graph, local, p)?
+    } else {
+        eval_graph_pattern_unsubstituted(graph, local, p)?
+    };
     // Charge the materialized intermediate before capture filtering and
     // projection reduce it. Tracing then sees the actual substituted output.
     budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;

@@ -27,8 +27,8 @@ SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
 plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
-[Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
-solution-domain correction and the remaining native practical fallbacks.
+[Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
+affect solution domains, including those of eligible `SELECT DISTINCT` projections.
 
 Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
 12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
@@ -252,6 +252,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
+  `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
+  pass and retains VERSION announcements. With `params` enabled, each `bind`
+  substitutes into the source algebra and reapplies the transform. Numeric
+  and temporal capacity limits use the transformed algebra before optimization.
 - *(opt-in `params`)* **Parameterized prepared queries — safe value binding (SPARQL-injection
   mitigation, #901).** `PreparedQuery::bind(name, oxrdf::Term) -> Result<PreparedQuery, String>`
   and `PreparedUpdate::{parse, bind}` + `update_prepared` / `update_in_place_prepared`
