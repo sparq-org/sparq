@@ -20,7 +20,7 @@
 //! 2. **True engine round-trips** — the round-trip-reduction WIN, now landed (76ea):
 //!    - `embedded_read_plan_override_is_one_engine_round_trip` measures the REAL engine round-trips
 //!      of `EmbeddedSparqClient::read_plan` via its own `engine_round_trips()` counter (one increment
-//!      per blocking engine dispatch): the combined `VALUES ?g { … } GRAPH ?g { … }` SELECT answers
+//!      per blocking engine dispatch): the combined SELECT over constant GRAPH branches answers
 //!      the whole plan in **ONE** round-trip (down from `1 + N`), and returns the byte-identical
 //!      `ReadPlan` the sequential loop would — a round-trip reduction, not a behaviour change.
 //!    - `embedded_read_plan_default_loop_would_fan_out_to_one_plus_n` keeps the BASELINE pinned: the
@@ -379,6 +379,72 @@ impl<S: SparqClient> RawSeamCounter<S> {
 
 #[async_trait]
 impl<S: SparqClient> SparqClient for RawSeamCounter<S> {
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        self.inner.fold_appends(iri, expected, blob_key).await
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.publish_append(iri, key, blob_key).await
+    }
+
+    fn lifecycle(&self) -> std::sync::Arc<sparq_lws_core::store::Lifecycle> {
+        self.inner.lifecycle()
+    }
+
+    async fn replace_meta(
+        &self,
+        iri: &str,
+        meta: ResourceMeta,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        self.inner.replace_meta(iri, meta).await
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        self.inner.call_timeout()
+    }
+
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        self.inner.begin_reclaim(blob_key).await
+    }
+
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.end_reclaim(blob_key).await
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        self.inner.reclaiming().await
+    }
+
+    async fn list_children_within(
+        &self,
+        container: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<String>>, SparqError> {
+        self.inner.list_children_within(container, max_bytes).await
+    }
+
+    fn exclusive(&self) -> Result<(), SparqError> {
+        self.inner.exclusive()
+    }
+    fn raises_markers(&self) -> bool {
+        self.inner.raises_markers()
+    }
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        self.inner.raise_marker(iri, value).await
+    }
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &sparq_lws_core::store::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        self.inner.reset_marker(iri, value, lease).await
+    }
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         self.get_meta_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.get_meta(iri).await
@@ -391,6 +457,13 @@ impl<S: SparqClient> SparqClient for RawSeamCounter<S> {
     }
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
         self.inner.delete_meta(iri).await
+    }
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        self.inner.delete_resource(iri, parent).await
     }
     async fn delete_meta_if_empty(
         &self,
@@ -422,12 +495,27 @@ impl<S: SparqClient> SparqClient for RawSeamCounter<S> {
     // NB: no `read_plan` override — the trait default fans out counted `get_meta` calls.
 }
 
+#[tokio::test]
+async fn raw_seam_counter_forwards_a_marker_reset_at_service_start() {
+    let (raw, _) = RawSeamCounter::new(EmbeddedSparqClient::in_memory().unwrap());
+    let store = CompositeStore::new(raw, InMemoryBlobStore::new());
+    let mut cfg = sparq_lws_core::lws::LwsConfig::new("https://pod.example");
+    cfg.open = true;
+    cfg.reset_subscription_clock = true;
+    let state = sparq_lws_core::lws::LwsState::new(store, cfg)
+        .await
+        .unwrap();
+    let marker = "https://pod.example/.lws/subscriptions/#high-water";
+    assert!(state.store.read_marker(marker).await.unwrap().is_some());
+}
+
 fn meta(bk: &str) -> ResourceMeta {
     ResourceMeta {
         content_type: "text/turtle".into(),
         blob_key: bk.into(),
         etag: "\"e1\"".into(),
         last_modified: None,
+        append_seq: 0,
     }
 }
 
@@ -494,7 +582,7 @@ async fn embedded_read_plan_default_loop_would_fan_out_to_one_plus_n() {
 }
 
 /// **The round-trip-reduction WIN (76ea), measured on the REAL engine.** `EmbeddedSparqClient` now
-/// overrides `read_plan` with ONE combined `VALUES ?g { … } GRAPH ?g { … }` SELECT. Its
+/// overrides `read_plan` with ONE combined SELECT over constant GRAPH branches. Its
 /// `engine_round_trips()` counter (one increment per blocking engine dispatch — the embedded analogue
 /// of a network round-trip) proves the whole plan over a target + `N = 4` ACL candidates costs
 /// exactly **1** round-trip, down from the `1 + N = 5` the trait default (pinned above) would spend.

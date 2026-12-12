@@ -48,9 +48,10 @@ permissions:
 # One run per ref; a newer run cancels an older one. A pull_request event that will NOT run
 # the bench (PR without the `bench` label, or a different label being added) gets a unique
 # group, so it can never cancel an in-flight labelled bench run.
+# The event is in the key so a scheduled run and a push to main never cancel each other.
 concurrency:
   group: >-
-    bench-${{ github.ref }}${{ github.event_name == 'pull_request'
+    bench-${{ github.event_name }}-${{ github.ref }}${{ github.event_name == 'pull_request'
     && !(contains(github.event.pull_request.labels.*.name, 'bench')
     && (github.event.action != 'labeled' || github.event.label.name == 'bench'))
     && format('-noop-{0}', github.run_id) || '' }}
@@ -69,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Validate metric-labels.json

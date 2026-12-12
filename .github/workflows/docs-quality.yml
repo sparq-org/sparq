@@ -172,10 +172,10 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install PyYAML
@@ -184,13 +184,13 @@ jobs:
         # sha256 against .github/requirements/docs-quality.txt before use. PyYAML has no
         # runtime deps, so that file is the full closure. See its header to bump/regenerate.
         # Consumers here: skill-frontmatter + the ci-scripts selection-wiring inspection.
-        run: pip install --require-hashes -r .github/requirements/docs-quality.txt
+        run: python3 -m pip install --require-hashes -r .github/requirements/docs-quality.txt
       - name: Install typos
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: typos@1.47.2
       - name: Install lychee (for the site-links self-test)
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: lychee@0.23.0
 
@@ -353,6 +353,13 @@ jobs:
       - name: no-dyn-dispatch (substrate) — GATING
         run: python3 scripts/check-no-dyn-dispatch.py
 
+      # Issuance hardening: audit every crate's non-test raw signer calls on
+      # every PR, independently of the path-filtered ZK toolchain workflow.
+      - name: Raw commitment signer inventory — GATING
+        run: python3 scripts/check-raw-commitment-signers.py
+      - name: Self-test raw commitment signer inventory
+        run: python3 scripts/tests/test_raw_commitment_signers.py
+
       # ---- former job: readme-template (template) ----
       # sq-8ic6 (deferred half): PROMOTED to a HARD gate. The README-overhaul epic
       # (sq-9jw5) cleared the backlog — sq-inzv (#751) brought 20 publish=true crate READMEs to
@@ -396,6 +403,24 @@ jobs:
         run: python3 scripts/preflight.py --self-test
       - name: preflight — checker tests + worker-brief block consistency — GATING
         run: python3 scripts/tests/test_preflight.py
+
+      # ---- zk-toolchain live-gate checks ----
+      # scripts/check-zk-toolchain-gate.py keeps two properties true by construction:
+      # `crates/sparq-zk*/tests/support/mod.rs` is the only way a ZK test obtains
+      # nargo/bb, and the zk-toolchain lane runs every package whose tests use that
+      # gate. Those checks are invoked in the zk-toolchain lane, which only triggers on
+      # zk paths — so an edit to the CHECKER itself would not revalidate them. Both
+      # legs run here, where a scripts/ edit does trigger: `--self-test` drives one
+      # negative fixture per evasion class, and the unittest suite plants each class
+      # into a COPY of the real tree and asserts the check goes red. Both must stay
+      # BARE COMMANDS on their own line — appending `|| true` leaves the step green
+      # while the check can no longer fail.
+      - name: Self-test the zk-toolchain live-gate checks (pure logic)
+        run: python3 scripts/check-zk-toolchain-gate.py --self-test
+      - name: zk-toolchain live-gate — checker tests — GATING
+        run: python3 scripts/tests/test_zk_toolchain_gate.py
+      - name: Query package execution contracts
+        run: python3 scripts/tests/test_zk_query_package_ci.py
 
       # ---- inference-conformance report drift (sq-t099c + sq-1d528 / issue #3171) ----
       # Two beads landed this gate independently; the script unifies them and
@@ -443,6 +468,8 @@ jobs:
       # link that 404s under the book mount. The lowercase-root-doc case is the defect #5021
       # reports; narrowing `_ROOT_MD` back to `[A-Z]` reds exactly that case here.
       # Hermetic: no network, no files, no subprocess (same pattern as the lints above).
+      - name: Self-test SHACL EARL runner census and report membership
+        run: python3 scripts/tests/test_shacl_earl_runner.py
       - name: Self-test mdbook-rewrite-links.py (which link targets get rewritten)
         run: python3 scripts/mdbook-rewrite-links.py --self-test
 
@@ -537,16 +564,10 @@ jobs:
       # write-only + prefix-scoped, and that the launchers stay wired to the library.
       - name: Self-test durable S3 result egress (inert by default, half-config fails fast)
         run: bash scripts/tests/test_bench_result_egress.sh
-      # PR #3990 review: bench/geo/gsb.sh advertises a HARD sha256 pin on the
-      # GeoSPARQL Compliance Benchmark, but a CACHED extraction was accepted on file COUNTS
-      # alone — a stale or locally edited corpus would have been scored silently, making the
-      # recorded compliance number irreproducible. The cache is now gated on a recorded proof
-      # (pinned tarball digest + a content digest of the extracted tree); this hermetic
-      # self-test pins that a count-preserving edit, an absent proof, and a proof naming a
-      # different tarball digest are all rejected. No network, no corpus: it fabricates a
-      # correctly-shaped tree in a scratch dir and drives the real script with GSB_FETCH=0.
-      - name: Self-test gsb.sh cache pin (count-preserving edit never scored)
-        run: bash bench/geo/gsb.sh --self-test
+      # One Git-pinned recipe serves the example and ratchet. These local fixtures
+      # guard checkout provenance, cache edits, pin changes and complete reports.
+      - name: Test GeoSPARQL benchmark fetch and reporting (offline fixtures)
+        run: python3 scripts/tests/test_geosparql_benchmark_report.py
       # sq-neq8: hermetic self-test of the coverage-ratchet gate's PURE logic
       # (max-remeasure aggregation sq-x4jy + floor-monotonicity sq-neq8) so a regression in
       # the gate ITSELF is caught here, before the gate is trusted to guard real coverage.
@@ -840,6 +861,8 @@ jobs:
       # `sparq-kb --features validate --test yamlld_write_path`.)
       - name: Self-test PKG write-path YAML-LD compiler (sq-mztg8.2)
         run: python3 scripts/tests/test_yamlld_compile.py
+      - name: Self-test Solid, LDP and ODRL EARL report drivers
+        run: python3 scripts/tests/test_earl_frozen_specs.py
       # sq-lhwo.4 (epic sq-lhwo): the firm ast-grep+outline token A/B harness
       # (scripts/agent-telemetry/ast-grep-outline/) under the shared §5 protocol. Its
       # statistics + §5.6 verdict-object emitter (Wilcoxon signed-rank + bootstrap CI +
@@ -899,6 +922,8 @@ jobs:
       # Hermetic + stdlib-only (no PyYAML needed).
       - name: Cache/artifact posture (save-if + shared-key + archive diet — sq-6vshe.15)
         run: python3 scripts/tests/test_mergequeue_cache_posture.py
+      - name: Heavy workflow label-event posture
+        run: python3 scripts/tests/test_heavy_workflow_labels.py
       # Hosted PR previews: the publisher extracts PR-built archives into a public site, so
       # its archive confinement (atomic, budgeted) and build selection are pinned by tests.
       - name: Site-preview publisher (archive confinement + build selection)
@@ -1050,7 +1075,7 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 

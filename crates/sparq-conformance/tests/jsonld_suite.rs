@@ -8,7 +8,7 @@
 //! in `tests/jsonld_suite/{common,to_rdf,from_rdf,expand,compact,flatten,frame}.rs`
 //! as SUBMODULES of this one test binary (the CI invocation
 //! `cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite`
-//! and the compile cost are unchanged), and the six ratchet FLOORS live LIB-SIDE
+//! is unchanged), and the API and ingest ratchet FLOORS live LIB-SIDE
 //! in `sparq_conformance::floors::<lane>` so the runner's `assert!(pass >= FLOOR)`
 //! and `scoreboard::SUITES`' `ratchet_floor` read the SAME compile-time const (no
 //! textual drift — the #1463 floor-drift class is killed structurally). The
@@ -16,7 +16,9 @@
 //!
 //! ## What is gated (v1) — only what sparq runs TODAY
 //!
-//! * **toRdf** (JSON-LD → RDF) — see `jsonld_suite/to_rdf.rs`.
+//! * **toRdf** (native JSON-LD → RDF; legacy 1.0 compatibility via oxjsonld).
+//! * **toRdf-ingest** (Graph / oxjsonld over the same manifest, excluded from EARL).
+//!   Both use `jsonld_suite/to_rdf.rs`.
 //! * **fromRdf** (RDF → JSON-LD, round-trip) — see `jsonld_suite/from_rdf.rs`.
 //! * **compact** (native document-level `sparq_jsonld::compact::compact()` oracle
 //!   against the W3C expected document — sq-oy1f.27) — see
@@ -25,34 +27,37 @@
 //!   suite) — see `jsonld_suite/frame.rs`.
 //! * **expand** (native document-level `sparq_jsonld::expand()` oracle) — see
 //!   `jsonld_suite/expand.rs`.
-//! * **flatten** (RDF → flattened JSON-LD via the shipping writer) — see
+//! * **flatten** (native document-level flattened JSON-LD) — see
 //!   `jsonld_suite/flatten.rs`.
 //!
 //! Each submodule's own doc-comment carries its oracle, its honest SKIP buckets,
 //! and its measured-count caveat; the ratchet floor each asserts lives on the
 //! matching `sparq_conformance::floors::<lane>::FLOOR` const with its own
-//! documentation. `expand`, `flatten`, `html`, and `remote-doc` were the algorithm
-//! categories sparq did not gate historically; `expand`/`flatten` graduated,
-//! `html`/`remote-doc` remain the documented NOT-IMPLEMENTED buckets the runner
-//! reports separately (never failed).
+//! documentation. HTML and remote documents run through native document operations and
+//! manifest-driven local responses. EARL includes every entry except those with
+//! specVersion or processingMode json-ld-1.0 (not applicable); unexecuted entries fail.
 //!
 //! ## Feature gating (both states)
 //!
 //! The whole lane is behind this crate's opt-in `jsonld-suite` feature
-//! (forwards to `sparq-core/jsonld` + `sparq-engine/serialize-rdf`). With the
-//! feature OFF this file compiles to a single self-SKIP `#[test]` (no oxjsonld /
-//! writer code links), so the default `cargo test -p sparq-conformance` and the
-//! `--workspace` shards stay green and lean. With it ON the runner executes and
+//! (forwards to `sparq-core/jsonld`). With the
+//! feature OFF this file compiles to a single self-SKIP `#[test]`.
+//! With it ON the runner executes and
 //! asserts the pinned floors. The toRdf/fromRdf/compact fixtures are fetched by
 //! `scripts/fetch-jsonld-tests.sh` into the gitignored `tests/w3c/json-ld-api/`,
 //! and the frame fixtures by `scripts/fetch-jsonld-framing-tests.sh` into
 //! `tests/w3c/json-ld-framing/`; when either is absent the runner SKIPS that lane
 //! so a fresh offline checkout stays green.
 
-// When the lane feature is OFF the runner is a single self-SKIP test
-// so the default + `--workspace` builds neither link oxjsonld/the writer nor go
-// red on a fresh checkout. (cfg gate, not a runtime branch, so zero JSON-LD code
-// compiles in the default state — the lean-core invariant.)
+#[cfg(feature = "jsonld-suite")]
+#[path = "support/earl.rs"]
+mod earl;
+#[cfg(feature = "jsonld-suite")]
+#[path = "support/earl_fixture.rs"]
+mod earl_fixture;
+
+// When the lane feature is OFF this test binary contains only a self-SKIP test.
+// The RDF writers are enabled independently for syntax C14N and Eval.
 #[cfg(not(feature = "jsonld-suite"))]
 #[test]
 fn jsonld_suite_skipped_without_feature() {
@@ -88,12 +93,15 @@ mod from_rdf;
 #[cfg(feature = "jsonld-suite")]
 #[path = "jsonld_suite/to_rdf.rs"]
 mod to_rdf;
+#[cfg(feature = "jsonld-suite")]
+#[path = "jsonld_suite/remote.rs"]
+mod remote;
 
 #[cfg(feature = "jsonld-suite")]
 mod gated {
     use crate::common::{
-        frame_suite_root, not_implemented_counts, suite_root, COMPACT_FLOOR, EXPAND_FLOOR,
-        FLATTEN_FLOOR, FRAME_FLOOR, FROMRDF_FLOOR, NOT_IMPLEMENTED_CATS, TORDF_FLOOR,
+        frame_suite_root, suite_root, COMPACT_FLOOR, EXPAND_FLOOR,
+        FLATTEN_FLOOR, FRAME_FLOOR, FROMRDF_FLOOR, TORDF_FLOOR,
     };
     use crate::{compact, expand, flatten, frame, from_rdf, to_rdf};
 
@@ -101,6 +109,11 @@ mod gated {
     fn jsonld_conformance_ratchet() {
         let root = suite_root();
         if !root.exists() {
+            assert!(
+                std::env::var_os("SPARQ_JSONLD_ROOT").is_none()
+                    && std::env::var_os("SPARQ_EARL_OUT").is_none(),
+                "configured JSON-LD suite missing"
+            );
             eprintln!(
                 "SKIP: W3C JSON-LD suite not present at {} — run scripts/fetch-jsonld-tests.sh",
                 root.display()
@@ -109,6 +122,8 @@ mod gated {
         }
 
         let tordf = to_rdf::run_tordf(&root);
+        // Deliberately excluded from common::report and therefore EARL.
+        let tordf_ingest = to_rdf::run_tordf_ingest(&root);
         let fromrdf = from_rdf::run_fromrdf(&root);
         let compact_scores = compact::run_compact(&root);
         let compact = compact_scores.semantic;
@@ -124,7 +139,16 @@ mod gated {
         // flatten::run_flatten_native() and the flatten floor doc for the old-vs-new
         // re-pin.
         let flatten = flatten::run_flatten_native(&root);
-        let not_impl = not_implemented_counts(&root);
+        let html = crate::remote::run(&root, "html");
+        let remote_doc = crate::remote::run(&root, "remote-doc");
+        for (cat, score, floor) in [
+            ("html", &html, sparq_conformance::floors::html::FLOOR),
+            ("remote-doc", &remote_doc, sparq_conformance::floors::remote_doc::FLOOR),
+        ] {
+            crate::common::report(&root, cat, score);
+            println!("TOTAL {cat} {} {} {} (floor {floor})", score.pass, score.fail, score.skip);
+            for (id, why) in &score.failures { println!("{cat} {id}: {why}"); }
+        }
 
         // sq-oy1f.19 — framing lives in the SEPARATE w3c/json-ld-framing
         // suite (scripts/fetch-jsonld-framing-tests.sh), which a checkout may have
@@ -134,7 +158,29 @@ mod gated {
         // ratchet is asserted below.
         let frame_root = frame_suite_root();
         let frame = frame_root.exists().then(|| frame::run_frame(&frame_root));
+        // Emit before ratchet assertions, including local skips and unsupported buckets.
+        for (cat, score) in [
+            ("toRdf", &tordf),
+            ("fromRdf", &fromrdf),
+            ("compact", &compact),
+            ("expand", &expand),
+            ("flatten", &flatten),
+        ] {
+            crate::common::report(&root, cat, score);
+        }
+        if let Some(score) = &frame {
+            crate::common::report(&frame_root, "frame", score);
+        } else {
+            assert!(
+                std::env::var_os("SPARQ_JSONLD_FRAME_ROOT").is_none()
+                    && std::env::var_os("SPARQ_EARL_OUT").is_none(),
+                "configured JSON-LD framing suite missing"
+            );
+        }
 
+        if std::env::var_os("SPARQ_EARL_OUT").is_some() {
+            println!("EARL complete jsonld");
+        }
         println!(
             "\nW3C JSON-LD 1.1 conformance scoreboard (pinned w3c/json-ld-api + json-ld-framing)"
         );
@@ -147,6 +193,14 @@ mod gated {
             "TOTAL toRdf {} {} {} (floor {})",
             tordf.pass, tordf.fail, tordf.skip, TORDF_FLOOR
         );
+        println!(
+            "TOTAL toRdf-ingest {} {} {} (floor {})",
+            tordf_ingest.pass, tordf_ingest.fail, tordf_ingest.skip,
+            sparq_conformance::floors::to_rdf_ingest::FLOOR
+        );
+        for (id, why) in &tordf_ingest.failures {
+            println!("toRdf-ingest {id}: {why}");
+        }
         println!(
             "TOTAL fromRdf {} {} {} (floor {})",
             fromrdf.pass, fromrdf.fail, fromrdf.skip, FROMRDF_FLOOR
@@ -189,16 +243,6 @@ mod gated {
                 FRAME_FLOOR
             );
         }
-        println!("\nknown-gap (NOT-IMPLEMENTED — not gated, grows the ratchet as they land):");
-        for (cat, why) in NOT_IMPLEMENTED_CATS {
-            println!(
-                "  {:<10} {:>4} tests — {}",
-                cat,
-                not_impl.get(cat).copied().unwrap_or(0),
-                why
-            );
-        }
-
         if !tordf.failures.is_empty() {
             println!("\ntoRdf failures (first 40):");
             for (id, why) in tordf.failures.iter().take(40) {
@@ -243,6 +287,24 @@ mod gated {
                 }
             }
         }
+
+        assert!(html.pass >= sparq_conformance::floors::html::FLOOR, "HTML pass count regressed");
+        assert!(html.fail <= sparq_conformance::floors::html::FAIL_CEILING, "HTML failure ceiling exceeded");
+        assert!(remote_doc.pass >= sparq_conformance::floors::remote_doc::FLOOR, "remote-document pass count regressed");
+        assert_eq!(remote_doc.fail, sparq_conformance::floors::remote_doc::FAIL_CEILING, "remote-document failure ceiling exceeded");
+
+        assert!(
+            tordf_ingest.pass >= sparq_conformance::floors::to_rdf_ingest::FLOOR,
+            "JSON-LD toRdf-ingest pass count regressed: {} < floor {}",
+            tordf_ingest.pass, sparq_conformance::floors::to_rdf_ingest::FLOOR
+        );
+        assert!(
+            tordf_ingest.fail <= sparq_conformance::floors::to_rdf_ingest::FAIL_CEILING,
+            "JSON-LD toRdf-ingest failure ceiling exceeded: {} > {}",
+            tordf_ingest.fail, sparq_conformance::floors::to_rdf_ingest::FAIL_CEILING
+        );
+
+        assert_eq!(tordf_ingest.skip, 0, "Graph ingest must execute every toRdf entry");
 
         // The ratchet: pass counts may only RISE. A regression below the pinned
         // floor fails the build.

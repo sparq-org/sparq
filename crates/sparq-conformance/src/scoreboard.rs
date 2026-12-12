@@ -275,6 +275,159 @@ pub struct Suite {
 ///   FunctionalProperty enforcement) are reported separately, never summed in).
 pub const SUITES: &[Suite] = &[
     Suite {
+        label: "W3C RDF 1.2 Turtle syntax",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[0].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 Turtle eval",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[1].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 TriG syntax",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[2].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 TriG eval",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[3].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 N-Triples syntax",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[4].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 N-Triples C14N",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[5].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N compares shipping triples_to_ntriples bytes, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 N-Quads syntax",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[6].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 N-Quads C14N",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "rdf12_syntax" },
+        ci_job: "conformance",
+        ratchet_floor: crate::floors::rdf12::LANES[7].2,
+        floor_basis: "pass",
+        note: "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N compares shipping graph_to_nquads bytes, not RDFC-1.0",
+    },
+    Suite {
+        label: "W3C RDF 1.2 RDF/XML",
+        family: "W3C RDF syntax",
+        runner: Runner::FeatureGatedCrateTest { krate: "sparq-conformance", target: "earl_suites", feature: "rdfxml" },
+        ci_job: "conformance",
+        ratchet_floor: 29,
+        floor_basis: "pass",
+        note: "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets; feature-off XML floor is zero",
+    },
+    Suite {
+        label: "W3C RDF 1.1 RDF/XML",
+        family: "W3C RDF syntax",
+        runner: Runner::FeatureGatedCrateTest { krate: "sparq-conformance", target: "earl_suites", feature: "rdfxml" },
+        ci_job: "conformance",
+        ratchet_floor: 164,
+        floor_basis: "pass",
+        note: "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets and rdf11_ratchets; feature-off XML floor is zero",
+    },
+    Suite {
+        label: "W3C RDF 1.2 Semantics",
+        family: "W3C RDF Semantics",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 14,
+        floor_basis: "pass",
+        note: "SPARQ_RDF_TESTS_ROOT; semantics_ratchet; unsupported kinds and regimes fail",
+    },
+    Suite {
+        label: "W3C RDF 1.1 Turtle (EARL)",
+        family: "W3C RDF syntax",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 313,
+        floor_basis: "pass",
+        note: "SPARQ_RDF_TESTS_ROOT; rdf11_ratchets; existing RDF 1.1 floor",
+    },
+    Suite {
+        label: "W3C RDF 1.1 Semantics (EARL)",
+        family: "W3C RDF Semantics",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 48,
+        floor_basis: "pass",
+        note: "SPARQ_RDF_TESTS_ROOT; rdf11_ratchets; existing RDF 1.1 floor",
+    },
+    Suite {
+        label: "N3 reasoner (EARL)",
+        family: "W3C N3 community group",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 83,
+        floor_basis: "pass",
+        note: "SPARQ_N3_ROOT; n3_ratchets; all non-pass outcomes fail EARL",
+    },
+    Suite {
+        label: "N3 parser (EARL)",
+        family: "W3C N3 community group",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 212,
+        floor_basis: "pass",
+        note: "SPARQ_N3_ROOT; n3_ratchets; rejected and withdrawn entries omitted",
+    },
+    Suite {
+        label: "N3 extended (EARL)",
+        family: "W3C N3 community group",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 871,
+        floor_basis: "pass",
+        note: "SPARQ_N3_ROOT; n3_ratchets; rejected and withdrawn entries omitted",
+    },
+    Suite {
+        label: "N3 TurtleTests (EARL)",
+        family: "W3C N3 community group",
+        runner: Runner::CrateTest { krate: "sparq-conformance", target: "earl_suites" },
+        ci_job: "conformance",
+        ratchet_floor: 297,
+        floor_basis: "pass",
+        note: "SPARQ_N3_ROOT; n3_ratchets; strict Turtle mode",
+    },
+    Suite {
         label: "W3C SPARQL (1.0 / 1.1 / 1.2, query+update+syntax)",
         family: "W3C SPARQL",
         runner: Runner::SparqlBinary,
@@ -309,6 +462,20 @@ pub const SUITES: &[Suite] = &[
         ratchet_floor: sparq_conformance_floors::shacl::SPARQL_FLOOR,
         floor_basis: "pass",
         note: "sh:sparql node + property constraint sub-suites",
+    },
+    Suite {
+        label: "GeoSPARQL Compliance Benchmark",
+        family: "OGC GeoSPARQL",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-geo",
+            target: "geosparql_benchmark",
+            feature: "geosparql_rewrite,geof_accessors",
+        },
+        ci_job: "geo-conformance",
+        ratchet_floor: sparq_conformance_floors::geo::GEOSPARQL_BENCHMARK_FLOOR,
+        floor_basis: "pass",
+        note: "external 206-query community corpus, not an official OGC ETS; fixture-gated; \
+               RDFS materialization, accessor functions and query rewrite enabled",
     },
     Suite {
         label: "OGC GeoSPARQL topology compliance",
@@ -422,20 +589,17 @@ pub const SUITES: &[Suite] = &[
     },
     // sq-oy1f.2 / sq-3uos5 / sq-oy1f.19 / sq-oy1f — the W3C JSON-LD 1.1
     // conformance ratchets. The runner is crate-local here (`tests/jsonld_suite.rs`)
-    // but behind the OPT-IN `jsonld-suite` feature (forwards to sparq-core/jsonld +
-    // sparq-engine/serialize-rdf) so the default + `--workspace` builds neither link
-    // oxjsonld nor go red — the lean-core posture. Six gated categories: toRdf
-    // (JSON-LD → RDF through the real oxjsonld parse path), fromRdf (RDF → JSON-LD
-    // through the native serialize-rdf writer, re-parse round-trip), compact (RDF →
-    // compacted JSON-LD via the native Compaction Algorithm, lossless round-trip),
-    // frame (RDF → framed JSON-LD via the native Framing Algorithm over the SEPARATE
-    // w3c/json-ld-framing suite, RDF-equivalence to the normative expected output),
-    // and expand + flatten (RDF → expanded/flattened JSON-LD via the shipping
-    // `graph_to_jsonld` writer, RDF-equivalence to the normative expected document).
+    // but behind the OPT-IN `jsonld-suite` feature. The RDF writers are enabled
+    // independently for syntax C14N/Eval. Six gated categories: toRdf, fromRdf,
+    // compact, frame, expand and flatten. Each runner documents its comparison:
+    // toRdf checks dataset isomorphism; the other five compare normative JSON-LD
+    // documents produced by their native algorithms. Framing uses the separate
+    // w3c/json-ld-framing suite.
     // The floors are the MEASURED pass counts at the pinned suite revisions (NOT
     // 100% — remote-context/option/writer-shape divergences are honest, recorded
     // gaps); they may only RISE. html + remote-doc remain the documented
-    // NOT-IMPLEMENTED buckets the runner reports separately (never failed). Floors
+    // NOT-IMPLEMENTED buckets in local runs. EARL reports them as failed, omitting
+    // JSON-LD 1.0-only entries across all categories as not applicable. Floors
     // kept in lock-step
     // by `tests/scoreboard_floors.rs`.
     Suite {
@@ -451,9 +615,20 @@ pub const SUITES: &[Suite] = &[
         // registry and the runner's `assert!` read ONE number (no textual drift).
         ratchet_floor: crate::floors::to_rdf::FLOOR,
         floor_basis: "pass",
-        note: "JSON-LD → RDF through the real oxjsonld parse path (jsonld feature); \
-               compact + frame + expand + flatten are all now gated lanes (html + \
-               remote-doc remain the not-implemented buckets)",
+        note: "JSON-LD 1.1 → RDF through the native sparq-jsonld processor; legacy 1.0-only entries retain the oxjsonld path; HTML and remote documents have separate ratchets",
+    },
+    Suite {
+        label: "W3C JSON-LD toRdf-ingest (Graph / oxjsonld)",
+        family: "W3C JSON-LD",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-conformance",
+            target: "jsonld_suite",
+            feature: "jsonld-suite",
+        },
+        ci_job: "jsonld-conformance",
+        ratchet_floor: crate::floors::to_rdf_ingest::FLOOR,
+        floor_basis: "pass",
+        note: "Separate non-EARL Graph ingest ratchet over all toRdf entries via parse_jsonld_dataset; oxjsonld, base only, rejection-only negatives; failure ceiling in floors::to_rdf_ingest",
     },
     Suite {
         label: "W3C JSON-LD 1.1 fromRdf",
@@ -595,6 +770,32 @@ pub const SUITES: &[Suite] = &[
                node-map ∘ named-graph fold) + json_ld_equal document-level comparator \
                (sq-oy1f.26; re-pin 50→46 from the RDF-writer oracle — the 4 drop is \
                inherited native-expand gaps owned by sq-oy1f.37, not flatten bugs)",
+    },
+    Suite {
+        label: "W3C JSON-LD 1.1 html",
+        family: "W3C JSON-LD",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-conformance",
+            target: "jsonld_suite",
+            feature: "jsonld-suite",
+        },
+        ci_job: "jsonld-conformance",
+        ratchet_floor: crate::floors::html::FLOOR,
+        floor_basis: "pass",
+        note: "native HTML/XHTML script extraction; HTML toRdf uses sparq-jsonld; one pinned expected-success entry contradicts the no-script loading error",
+    },
+    Suite {
+        label: "W3C JSON-LD 1.1 remote-doc",
+        family: "W3C JSON-LD",
+        runner: Runner::FeatureGatedCrateTest {
+            krate: "sparq-conformance",
+            target: "jsonld_suite",
+            feature: "jsonld-suite",
+        },
+        ci_job: "jsonld-conformance",
+        ratchet_floor: crate::floors::remote_doc::FLOOR,
+        floor_basis: "pass",
+        note: "native URL expansion through manifest-driven local responses, including redirects, media types, and context links",
     },
     // sq-tmsd6 — the SolidLab ODRL Test Suite, wired as a crate-local
     // decision-parity ratchet in sparq-policy (mirrors the Solid WAC/ACP pattern:

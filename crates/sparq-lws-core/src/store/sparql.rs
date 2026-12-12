@@ -53,16 +53,15 @@ pub const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 pub fn p_create_marker() -> String {
     format!("{PSS_NS}createMarker")
 }
-/// Predicate: a per-operation **delete** marker (a unique-nonce literal), written atomically with the
-/// guarded empty-container delete into a SEPARATE scratch graph so the "did the empty+exists guard
-/// match?" confirm is race-resistant (no other op writes or removes THIS nonce).
+/// Predicate: a per-operation completion marker (a unique-nonce literal), written atomically
+/// with a guarded index write into a separate scratch graph. Each operation confirms its own nonce.
 pub fn p_delete_marker() -> String {
     format!("{PSS_NS}deleteMarker")
 }
 /// The reserved scratch graph that per-operation delete markers are written into. It is a DISTINCT
 /// graph from any resource's own graph, so dropping a resource's graph never touches a marker, and a
-/// marker can confirm a delete whose own graph is gone. (Markers are operation-scoped + pruned by the
-/// reconciler — M3-next.)
+/// marker can confirm a delete whose own graph is gone. The HTTP client attempts to remove the
+/// marker after confirmation and any required receipt read succeed.
 pub fn g_delete_markers() -> String {
     format!("{PSS_NS}deleteMarkers")
 }
@@ -189,6 +188,76 @@ fn iri_const(value: &str) -> String {
     iri(value).expect("reserved-vocab IRI must be a valid IRIREF (build-time invariant)")
 }
 
+/// The graph, and its subject, where the blob keys whose bytes are being reclaimed are named
+/// ([`update_begin_reclaim`]): outside every storage, so no request can name it.
+pub const RECLAIMING: &str = "urn:x-sparq-lws:reclaiming";
+
+/// Predicate: a blob key whose bytes are being reclaimed (a literal, on [`RECLAIMING`]).
+pub fn p_reclaiming() -> String {
+    format!("{PSS_NS}reclaiming")
+}
+
+/// UPDATE: name `blob_key` as being reclaimed, only while no record in any graph names it as its
+/// bytes (`pss:blobKey`, a hold's record included): one atomic `INSERT … WHERE`, so no record
+/// that names it can commit in between (the caller reads [`ask_reclaiming`] back to tell
+/// whether it did).
+pub fn update_begin_reclaim(blob_key: &str) -> String {
+    format!(
+        "INSERT {{ GRAPH {r} {{ {r} {pr} {k} }} }} \
+         WHERE {{ FILTER NOT EXISTS {{ GRAPH ?g {{ ?s {pbk} {k} }} }} }}",
+        r = iri_const(RECLAIMING),
+        pr = iri_const(&p_reclaiming()),
+        pbk = iri_const(&p_blob_key()),
+        k = literal(blob_key),
+    )
+}
+
+/// ASK whether any record in any graph names `blob_key` as its bytes.
+pub fn ask_blob_referenced(blob_key: &str) -> String {
+    format!(
+        "ASK {{ GRAPH ?g {{ ?s {pbk} {k} }} }}",
+        pbk = iri_const(&p_blob_key()),
+        k = literal(blob_key),
+    )
+}
+
+/// ASK whether `blob_key` is named as being reclaimed.
+pub fn ask_reclaiming(blob_key: &str) -> String {
+    format!(
+        "ASK {{ GRAPH {r} {{ {r} {pr} {k} }} }}",
+        r = iri_const(RECLAIMING),
+        pr = iri_const(&p_reclaiming()),
+        k = literal(blob_key),
+    )
+}
+
+/// Confirm a reclaim and observe its append directory in the same query. No row
+/// means the claim was refused; an unbound `?hasAppends` means no directory exists.
+pub fn select_reclaim_with_appends(blob_key: &str) -> String {
+    format!("SELECT ?hasAppends WHERE {{ GRAPH {r} {{ {r} {pr} {key} }} OPTIONAL {{ GRAPH {dir} {{ {s} {pct} ?ct }} BIND(true AS ?hasAppends) }} }}",
+        r = iri_const(RECLAIMING), pr = iri_const(&p_reclaiming()), key = literal(blob_key),
+        dir = iri_const(&super::append_dir(blob_key)), s = iri_const(&s_record()), pct = iri_const(&p_content_type()))
+}
+
+/// UPDATE: stop naming `blob_key` as being reclaimed (its bytes are gone).
+pub fn update_end_reclaim(blob_key: &str) -> String {
+    format!(
+        "DELETE DATA {{ GRAPH {r} {{ {r} {pr} {k} }} }}",
+        r = iri_const(RECLAIMING),
+        pr = iri_const(&p_reclaiming()),
+        k = literal(blob_key),
+    )
+}
+
+/// SELECT every blob key named as being reclaimed (`?k`).
+pub fn select_reclaiming() -> String {
+    format!(
+        "SELECT ?k WHERE {{ GRAPH {r} {{ {r} {pr} ?k }} }}",
+        r = iri_const(RECLAIMING),
+        pr = iri_const(&p_reclaiming()),
+    )
+}
+
 /// ASK whether a resource is indexed: its graph holds the reserved index record.
 pub fn ask_exists(resource: &str) -> Result<String, BuildError> {
     Ok(format!(
@@ -243,53 +312,127 @@ pub fn ask_create_marker(child: &str, nonce: &str) -> Result<String, BuildError>
 /// `If-Modified-Since`, never a spurious 304.
 pub fn select_meta(resource: &str) -> Result<String, BuildError> {
     Ok(format!(
-        "SELECT ?ct ?bk ?etag ?mod WHERE {{ GRAPH {g} {{ \
+        "SELECT ?ct ?bk ?etag ?mod ?appendSeq WHERE {{ GRAPH {g} {{ \
             {s} {pct} ?ct ; {pbk} ?bk ; {pet} ?etag . \
-            OPTIONAL {{ {s} {pmod} ?mod }} }} }} LIMIT 1",
+            OPTIONAL {{ {s} {pmod} ?mod }} OPTIONAL {{ {s} {pseq} ?appendSeq }} }} }} LIMIT 1",
         g = iri(resource)?,
         s = iri_const(&s_record()),
         pct = iri_const(&p_content_type()),
         pbk = iri_const(&p_blob_key()),
         pet = iri_const(&p_etag()),
         pmod = iri_const(&p_modified()),
+        pseq = iri_const(&p_append_seq()),
     ))
 }
 
-/// SELECT the COMBINED read plan (read-2 — the §3.1 combined query): the index-record metadata of
-/// the target AND of every ACL candidate on its resolution chain, in ONE query — `VALUES ?g { … }`
-/// over the graph IRIs, matching each graph's reserved record. A graph with no record simply
-/// yields no row (authoritatively absent — the query consulted SPARQ, not a cache).
+// Comparative measurements favor a conservative boundary beyond ordinary pod walks.
+// Larger walks retain VALUES rather than repeating graph-name lookups for every candidate.
+pub(super) const READ_PLAN_CONSTANT_CANDIDATES: usize = 64;
+
+/// SELECT the target and ACL candidates in one query. Short walks use balanced
+/// constant GRAPH branches; longer walks retain the VALUES plan.
+/// Absent records yield no row in either form.
 ///
-/// The SPARQL 1.1 Protocol permits exactly ONE query string per request, so batching the walk
-/// means one richer query — this one. Every IRI (the target + each server-derived candidate) flows
-/// through the injection-safe fallible [`iri`] builder: an IRIREF-invalid value REJECTS the whole
-/// build (fail-closed, never escaped-and-aliased). Duplicate IRIs (a `.acl` target is its own
-/// first candidate) are emitted once — the response is keyed by graph IRI, so de-duplication in
-/// the `VALUES` list cannot change the result.
+/// Every name passes through the fallible [`iri`] builder before dispatch. Duplicate
+/// names are evaluated once; the reader restores the caller's candidate order and roles.
 pub fn select_read_plan(target: &str, acl_candidates: &[String]) -> Result<String, BuildError> {
-    let mut values = String::new();
-    let mut seen: Vec<&str> = Vec::with_capacity(1 + acl_candidates.len());
-    for raw in std::iter::once(target).chain(acl_candidates.iter().map(String::as_str)) {
-        if seen.contains(&raw) {
-            continue;
+    let names = read_plan_names(target, acl_candidates);
+    if acl_candidates.len() > READ_PLAN_CONSTANT_CANDIDATES {
+        let mut values = String::new();
+        for name in names {
+            let name = name?;
+            if !values.is_empty() {
+                values.push(' ');
+            }
+            values.push_str(&name);
         }
-        seen.push(raw);
-        if !values.is_empty() {
-            values.push(' ');
-        }
-        values.push_str(&iri(raw)?);
+        return Ok(format!(
+            "SELECT ?g ?ct ?bk ?etag ?mod ?appendSeq WHERE {{ VALUES ?g {{ {values} }} {record} }}",
+            record = read_plan_record("?g"),
+        ));
     }
-    Ok(format!(
-        "SELECT ?g ?ct ?bk ?etag ?mod WHERE {{ VALUES ?g {{ {values} }} \
-            GRAPH ?g {{ {s} {pct} ?ct ; {pbk} ?bk ; {pet} ?etag . \
-            OPTIONAL {{ {s} {pmod} ?mod }} }} }}",
-        values = values,
+    let names = names.collect::<Result<Vec<_>, _>>()?;
+    let mut query = String::from("SELECT ?g ?ct ?bk ?etag ?mod ?appendSeq WHERE { ");
+    read_plan_union(&names, &mut query);
+    query.push_str(" }");
+    Ok(query)
+}
+
+fn read_plan_names<'a>(
+    target: &'a str,
+    candidates: &'a [String],
+) -> impl Iterator<Item = Result<String, BuildError>> + 'a {
+    #[cfg(not(test))]
+    let mut seen = std::collections::HashSet::with_capacity(1 + candidates.len());
+    // Fix the seed in tests so the number of collision comparisons is reproducible.
+    #[cfg(test)]
+    let mut seen = std::collections::HashSet::with_capacity_and_hasher(
+        1 + candidates.len(),
+        std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+    );
+    // Filtering in input order keeps the first occurrence of each name.
+    std::iter::once(target)
+        .chain(candidates.iter().map(String::as_str))
+        .filter(move |&raw| seen.insert(ReadPlanName(raw)))
+        .map(iri)
+}
+
+#[cfg_attr(not(test), derive(PartialEq, Hash))]
+#[derive(Eq)]
+struct ReadPlanName<'a>(&'a str);
+
+#[cfg(test)]
+thread_local! {
+    // Count both hashing and comparisons so a pairwise name scan also shows up.
+    pub(super) static READ_PLAN_NAME_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl PartialEq for ReadPlanName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        READ_PLAN_NAME_PROBES.set(READ_PLAN_NAME_PROBES.get() + 1);
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+impl std::hash::Hash for ReadPlanName<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        READ_PLAN_NAME_PROBES.set(READ_PLAN_NAME_PROBES.get() + 1);
+        self.0.hash(state);
+    }
+}
+
+fn read_plan_union(names: &[String], output: &mut String) {
+    if let [graph] = names {
+        output.push_str("{ BIND(");
+        output.push_str(graph);
+        output.push_str(" AS ?g) ");
+        output.push_str(&read_plan_record(graph));
+        output.push_str(" }");
+        return;
+    }
+    let (left, right) = names.split_at(names.len() / 2);
+    output.push_str("{ ");
+    read_plan_union(left, output);
+    output.push_str(" UNION ");
+    read_plan_union(right, output);
+    output.push_str(" }");
+}
+
+// Keep all rows of a multi-valued record: the reader validates every row before
+// choosing the first per graph. Do not add LIMIT to individual graph branches.
+fn read_plan_record(graph: &str) -> String {
+    format!(
+        "GRAPH {graph} {{ {s} {pct} ?ct ; {pbk} ?bk ; {pet} ?etag . \
+            OPTIONAL {{ {s} {pmod} ?mod }} OPTIONAL {{ {s} {pseq} ?appendSeq }} }}",
         s = iri_const(&s_record()),
         pct = iri_const(&p_content_type()),
         pbk = iri_const(&p_blob_key()),
         pet = iri_const(&p_etag()),
         pmod = iri_const(&p_modified()),
-    ))
+        pseq = iri_const(&p_append_seq()),
+    )
 }
 
 /// CONSTRUCT the resource's own RDF (everything in its graph EXCEPT the reserved index record).
@@ -333,10 +476,119 @@ pub fn select_children_limited(container: &str, limit: usize) -> Result<String, 
 /// be an injection vector and is infallible-by-construction (returned as `String`, not a `Result`).
 pub fn select_referenced_blob_keys() -> String {
     format!(
-        "SELECT DISTINCT ?bk WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} }}",
+        "SELECT DISTINCT ?bk WHERE {{ GRAPH ?g {{ {s} {p} ?bk }} FILTER(?bk != \"\") }}",
         s = iri_const(&s_record()),
         p = iri_const(&p_blob_key()),
     )
+}
+
+/// The append sequence attached to a document's current byte pointer.
+pub fn p_append_seq() -> String {
+    format!("{PSS_NS}appendSeq")
+}
+
+/// Read an append's own result; another operation cannot overwrite its receipt.
+pub fn select_append_receipt(receipt: &str) -> Result<String, BuildError> {
+    Ok(format!(
+        "SELECT ?bk ?seq WHERE {{ GRAPH {} {{ {} <urn:pss:index#appendBlobKey> ?bk ; {} ?seq }} }}",
+        iri(receipt)?,
+        iri_const(&s_record()),
+        iri_const(&p_append_seq())
+    ))
+}
+
+/// Switch an exactly matching append snapshot to merged bytes without changing
+/// its representation validators. The receipt is in the same atomic update.
+#[cfg(feature = "http-sparq")]
+pub(crate) fn update_fold_appends(
+    resource: &str,
+    expected: &super::sparq::ResourceMeta,
+    blob_key: &str,
+    receipt: &str,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    let modified = match expected
+        .last_modified
+        .and_then(super::timestamp::to_xsd_datetime)
+    {
+        Some(value) => format!("FILTER (?modified = {})", datetime_literal(&value)),
+        None => "FILTER (!BOUND(?modified))".into(),
+    };
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ {s} {pbk} ?bk ; {pseq} ?seq }} }} \
+         INSERT {{ GRAPH {g} {{ {s} {pbk} {new_key} ; {pseq} 0 }} \
+                   GRAPH {receipt} {{ {s} <urn:pss:index#appendBlobKey> {new_key} ; {pseq} 0 }} }} \
+         WHERE {{ GRAPH {g} {{ {s} {pbk} ?bk ; {pseq} ?seq ; {pet} {tag} ; {pct} {ct} . \
+                   OPTIONAL {{ {s} {pmod} ?modified }} }} \
+                   FILTER (?bk = {old_key} && ?seq = {seq}) {modified} {fence} }}",
+        g = iri(resource)?,
+        s = iri_const(&s_record()),
+        pbk = iri_const(&p_blob_key()),
+        pseq = iri_const(&p_append_seq()),
+        pet = iri_const(&p_etag()),
+        pct = iri_const(&p_content_type()),
+        pmod = iri_const(&p_modified()),
+        new_key = literal(blob_key),
+        old_key = literal(&expected.blob_key),
+        tag = literal(&expected.etag),
+        ct = literal(&expected.content_type),
+        seq = expected.append_seq,
+        receipt = iri(receipt)?,
+        fence = fence_guard(Some(epoch), nonce),
+    ))
+}
+
+/// Atomically publish an insert and advance its target only while the original
+/// byte pointer is current. Allocate the visible sequence at publication time.
+#[cfg(any(feature = "http-sparq", feature = "embedded-sparq"))]
+pub(crate) fn update_publish_append(
+    resource: &str,
+    key: &str,
+    blob_key: &str,
+    nonce: &str,
+    modified: &str,
+    epoch: Option<u64>,
+) -> Result<String, BuildError> {
+    let dir = super::append_dir(key);
+    let receipt = format!("urn:x-sparq-lws:append-results/{nonce}");
+    let type_essence = format!(
+        "LCASE(REPLACE(STRBEFORE(CONCAT(?ct, \";\"), \";\"), {}, \"\"))",
+        literal(r"^\s+|\s+$")
+    );
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ {s} {pseq} ?oldSeq ; {pet} ?oldTag ; {pmod} ?oldMod }} \
+                   GRAPH {dir} {{ {s} {pseq} ?dirSeq }} }} \
+         INSERT {{ GRAPH {g} {{ {s} {pseq} ?next ; {pet} {tag} ; {pmod} {modified} }} \
+                   GRAPH {dir} {{ {s} {pct} \"application/n-triples\" ; {pbk} \"\" ; {pet} \"\" ; {pseq} ?next ; {contains} ?record }} \
+                   GRAPH ?record {{ {s} {pct} \"application/n-triples\" ; {pbk} {blob_key} ; {pet} \"\" ; {pseq} ?parent ; {pmod} {modified} }} \
+                   GRAPH {receipt} {{ {s} <urn:pss:index#appendBlobKey> {blob_key} ; {pseq} ?next }} }} \
+         WHERE {{ GRAPH {g} {{ {s} {pct} ?ct ; {pbk} {key} ; {pet} ?oldTag . \
+                   OPTIONAL {{ {s} {pseq} ?oldSeq }} OPTIONAL {{ {s} {pmod} ?oldMod }} }} \
+                   FILTER ({type_essence} IN (\"text/turtle\", \"application/n-triples\", \"application/n-quads\")) \
+                   OPTIONAL {{ GRAPH {dir} {{ {s} {pseq} ?dirSeq }} }} \
+                   BIND(COALESCE(?oldSeq, 0) AS ?parent) \
+                   BIND(IF(COALESCE(?dirSeq, 0) > ?parent, ?dirSeq, ?parent) + 1 AS ?next) FILTER (?next <= 18446744073709551615) \
+                   BIND(IRI(CONCAT({dir_text}, SUBSTR(CONCAT(\"00000000000000000000\", STR(?next)), STRLEN(STR(?next)) + 1), \"-\", {nonce_text})) AS ?record) {fence} }}",
+        g = iri(resource)?, s = iri_const(&s_record()), pseq = iri_const(&p_append_seq()),
+        pet = iri_const(&p_etag()), pmod = iri_const(&p_modified()),
+        pct = iri_const(&p_content_type()), pbk = iri_const(&p_blob_key()),
+        dir = iri(&dir)?, dir_text = literal(&dir), contains = iri_const(LDP_CONTAINS),
+        receipt = iri(&receipt)?, key = literal(key), blob_key = literal(blob_key),
+        tag = literal(&format!("\"append-{nonce}\"")), modified = datetime_literal(modified),
+        nonce_text = literal(nonce), fence = fence_guard(epoch, nonce),
+    ))
+}
+
+/// Create or replace a legacy metadata row with no stored append sequence.
+pub fn update_put_meta(
+    resource: &str,
+    content_type: &str,
+    blob_key: &str,
+    etag: &str,
+    modified: Option<&str>,
+) -> Result<String, BuildError> {
+    update_put_meta_with_append_seq(resource, content_type, blob_key, etag, modified, 0)
 }
 
 /// UPDATE: create-or-replace ONLY a resource's reserved index-record triples (content type, blob-key,
@@ -355,12 +607,13 @@ pub fn select_referenced_blob_keys() -> String {
 /// cleared (so writing `last_modified: None` faithfully leaves NO modification time — a later read
 /// returns `None`, never a stale `Some(...)` that could drive a wrong 304); the fresh value is
 /// INSERTed only when `modified` is `Some`.
-pub fn update_put_meta(
+pub(crate) fn update_put_meta_with_append_seq(
     resource: &str,
     content_type: &str,
     blob_key: &str,
     etag: &str,
     modified: Option<&str>,
+    append_seq: u64,
 ) -> Result<String, BuildError> {
     let g = iri(resource)?;
     let s = iri_const(&s_record());
@@ -368,6 +621,7 @@ pub fn update_put_meta(
     let pbk = iri_const(&p_blob_key());
     let pet = iri_const(&p_etag());
     let pmod = iri_const(&p_modified());
+    let pseq = iri_const(&p_append_seq());
     // `pss:modified` is single-valued exactly like the other record predicates, so its stale value is
     // ALWAYS DELETE-cleared — even when `modified` is `None`. This makes the written state faithful to
     // the `ResourceMeta`: writing `last_modified: None` genuinely clears any prior timestamp, so a
@@ -378,11 +632,12 @@ pub fn update_put_meta(
         None => String::new(),
     };
     Ok(format!(
-        "DELETE WHERE {{ GRAPH {g} {{ {s} {pmod} ?oldMod }} }} ; \
+        "DELETE WHERE {{ GRAPH {g} {{ {s} {pseq} ?oldSeq }} }} ; \
+         DELETE WHERE {{ GRAPH {g} {{ {s} {pmod} ?oldMod }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pct} ?oldCt }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pbk} ?oldBk }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pet} ?oldEt }} }} ; \
-         INSERT DATA {{ GRAPH {g} {{ {s} {pct} {ct} ; {pbk} {bk} ; {pet} {et}{mod_insert} . }} }}",
+         INSERT DATA {{ GRAPH {g} {{ {s} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_insert} . }} }}",
         g = g,
         s = s,
         pmod = pmod,
@@ -393,6 +648,70 @@ pub fn update_put_meta(
         pet = pet,
         et = literal(etag),
         mod_insert = mod_insert,
+    ))
+}
+
+/// Upsert metadata in one modify, guarded by a nonce fence and the writer epoch.
+/// Only reserved record predicates are replaced; body triples are preserved.
+/// The completion marker survives later changes to the resource graph.
+pub fn update_put_meta_fenced(
+    resource: &str,
+    content_type: &str,
+    blob_key: &str,
+    etag: &str,
+    modified: Option<&str>,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    update_put_meta_snapshot_fenced(
+        resource,
+        content_type,
+        blob_key,
+        etag,
+        modified,
+        nonce,
+        epoch,
+        0,
+    )
+}
+
+/// Fenced metadata upsert preserving a complete append snapshot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_put_meta_snapshot_fenced(
+    resource: &str,
+    content_type: &str,
+    blob_key: &str,
+    etag: &str,
+    modified: Option<&str>,
+    nonce: &str,
+    epoch: u64,
+    append_seq: u64,
+) -> Result<String, BuildError> {
+    let g = iri(resource)?;
+    let rec = iri_const(&s_record());
+    let predicates = [
+        p_content_type(),
+        p_blob_key(),
+        p_etag(),
+        p_modified(),
+        p_append_seq(),
+    ]
+    .iter()
+    .map(|p| iri_const(p))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let modified = modified
+        .map(|m| format!(" ; {} {}", iri_const(&p_modified()), datetime_literal(m)))
+        .unwrap_or_default();
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ {rec} ?oldP ?oldO }} }} \
+         INSERT {{ GRAPH {g} {{ {rec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{modified} }} {marker} }} \
+         WHERE {{ OPTIONAL {{ GRAPH {g} {{ {rec} ?oldP ?oldO }} FILTER (?oldP IN ({predicates})) }} {guard} }}",
+        pct = iri_const(&p_content_type()), ct = literal(content_type),
+        pbk = iri_const(&p_blob_key()), bk = literal(blob_key),
+        pet = iri_const(&p_etag()), et = literal(etag),
+        pseq = iri_const(&p_append_seq()),
+        marker = completion_marker(resource, nonce)?, guard = fence_guard(Some(epoch), nonce),
     ))
 }
 
@@ -420,13 +739,9 @@ pub fn update_put_meta(
 /// [`ask_create_marker`]) — a signal no concurrent `remove_child`/sibling create ever touches — so the
 /// confirm is immune to a containment-edge race between the update and the check.
 ///
-/// The marker is **APPEND-ONLY**: it is NOT in the DELETE/OPTIONAL clause, so a concurrent same-child
-/// create can never remove an earlier operation's marker (the round-5 finding — deleting all markers
-/// let operation B clear operation A's nonce before A confirmed, giving A a false `NotFound`). Each
-/// operation only ever ASKs for its OWN unique nonce, so leftover markers from other operations are
-/// harmless; pruning them is a reconciler-GC concern (M3-next). Only the single-valued record
-/// predicates (`contentType`/`blobKey`/`etag`) are DELETE-replaced (so `select_meta(... LIMIT 1)`
-/// stays deterministic — the round-3 finding); the marker is purely additive.
+/// Concurrent creates retain each other's markers. After confirming its own nonce, a client may
+/// remove that nonce alone; markers for operations still awaiting confirmation remain available.
+/// Only the single-valued record predicates are DELETE-replaced by this update.
 pub fn update_create_child(
     container: &str,
     child: &str,
@@ -444,13 +759,16 @@ pub fn update_create_child(
         etag,
         modified,
         nonce,
-        false,
+        None,
+        0,
     )
 }
 
 /// [`update_create_child`], which does nothing once its `nonce` is fenced ([`update_fence`]): the
 /// form a client sends when a failed update can still commit after it has answered (an HTTP
 /// update that timed out), so that a fence can make its outcome final.
+/// The writer epoch must also match; zero permits an index with no epoch record yet.
+#[allow(clippy::too_many_arguments)]
 pub fn update_create_child_fenced(
     container: &str,
     child: &str,
@@ -459,6 +777,7 @@ pub fn update_create_child_fenced(
     etag: &str,
     modified: Option<&str>,
     nonce: &str,
+    epoch: u64,
 ) -> Result<String, BuildError> {
     create_child_guarded(
         container,
@@ -468,7 +787,33 @@ pub fn update_create_child_fenced(
         etag,
         modified,
         nonce,
-        true,
+        Some(epoch),
+        0,
+    )
+}
+
+/// Build a child transaction from a complete stored metadata snapshot.
+#[cfg(any(feature = "http-sparq", feature = "embedded-sparq"))]
+pub(crate) fn update_create_child_meta(
+    container: &str,
+    child: &str,
+    meta: &super::ResourceMeta,
+    nonce: &str,
+    epoch: Option<u64>,
+) -> Result<String, BuildError> {
+    let modified = meta
+        .last_modified
+        .and_then(super::timestamp::to_xsd_datetime);
+    create_child_guarded(
+        container,
+        child,
+        &meta.content_type,
+        &meta.blob_key,
+        &meta.etag,
+        modified.as_deref(),
+        nonce,
+        epoch,
+        meta.append_seq,
     )
 }
 
@@ -481,7 +826,8 @@ fn create_child_guarded(
     etag: &str,
     modified: Option<&str>,
     nonce: &str,
-    fenced: bool,
+    epoch: Option<u64>,
+    append_seq: u64,
 ) -> Result<String, BuildError> {
     let cg = iri(child)?;
     let crec = iri_const(&s_record());
@@ -490,6 +836,7 @@ fn create_child_guarded(
     let pet = iri_const(&p_etag());
     let pmark = iri_const(&p_create_marker());
     let pmod = iri_const(&p_modified());
+    let pseq = iri_const(&p_append_seq());
     let pg = iri(container)?;
     let prec = iri_const(&s_record());
     let contains = iri_const(LDP_CONTAINS);
@@ -507,18 +854,19 @@ fn create_child_guarded(
     };
     Ok(format!(
         "DELETE {{ \
-            GRAPH {cg} {{ {crec} {pct} ?oldCt ; {pbk} ?oldBk ; {pet} ?oldEt{mod_del} . }} \
+            GRAPH {cg} {{ {crec} {pct} ?oldCt ; {pbk} ?oldBk ; {pet} ?oldEt ; {pseq} ?oldSeq{mod_del} . }} \
          }} INSERT {{ \
-            GRAPH {cg} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et}{mod_ins} ; {pmark} {nce} . }} \
+            GRAPH {cg} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_ins} ; {pmark} {nce} . }} \
             GRAPH {pg} {{ {prec} {contains} {childi} . }} \
          }} WHERE {{ \
             GRAPH {pg} {{ {prec} {pct} ?anyCt }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pct} ?oldCt }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pbk} ?oldBk }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pet} ?oldEt }} }} \
+            OPTIONAL {{ GRAPH {cg} {{ {crec} {pseq} ?oldSeq }} }} \
             {mod_opt}{fence}\
          }}",
-        fence = fence_guard(fenced, nonce),
+        fence = fence_guard(epoch, nonce),
         mod_del = mod_del,
         mod_ins = mod_ins,
         mod_opt = mod_opt,
@@ -593,6 +941,168 @@ pub fn update_delete_resource(resource: &str) -> Result<String, BuildError> {
     Ok(format!("DROP SILENT GRAPH {g}", g = iri(resource)?))
 }
 
+/// Build a resource deletion and parent detach for one captured transaction.
+///
+/// The embedded client captures the entire request and commits its effects once.
+///
+/// # Errors
+///
+/// Rejects invalid resource or parent IRIs before any mutation.
+#[cfg(any(all(feature = "embedded-sparq", not(target_arch = "wasm32")), test))]
+pub(super) fn update_delete_resource_with_parent(
+    resource: &str,
+    parent: Option<&str>,
+) -> Result<String, BuildError> {
+    let delete = update_delete_resource(resource)?;
+    match parent {
+        Some(parent) => Ok(format!(
+            "{}; {delete}",
+            update_remove_child(parent, resource)?
+        )),
+        None => Ok(delete),
+    }
+}
+
+/// Delete a resource graph in one modify under its nonce fence and writer epoch.
+/// An absent resource still records completion (the operation is idempotent).
+pub fn update_delete_resource_fenced(
+    resource: &str,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    update_delete_resource_with_parent_fenced(resource, None, nonce, epoch)
+}
+
+/// Delete a resource graph and detach its parent edge in the same fenced modify.
+/// The completion marker is independent of the resource and parent graphs.
+pub fn update_delete_resource_with_parent_fenced(
+    resource: &str,
+    parent: Option<&str>,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    let g = iri(resource)?;
+    let parent = parent
+        .map(|p| -> Result<String, BuildError> {
+            Ok(format!(
+                "GRAPH {} {{ {} {} {g} }}",
+                iri(p)?,
+                iri_const(&s_record()),
+                iri_const(LDP_CONTAINS)
+            ))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ ?s ?p ?o }} {parent} }} INSERT {{ {marker} \
+         GRAPH {mg} {{ {receipt} <{PSS_NS}deletedBlobKey> ?oldKey }} }} \
+         WHERE {{ OPTIONAL {{ GRAPH {g} {{ ?s ?p ?o }} }} \
+         OPTIONAL {{ GRAPH {g} {{ {rec} {pbk} ?oldKey }} }} {guard} }}",
+        mg = iri_const(&g_delete_markers()),
+        receipt = delete_receipt(nonce)?,
+        rec = iri_const(&s_record()),
+        pbk = iri_const(&p_blob_key()),
+        marker = completion_marker(resource, nonce)?,
+        guard = fence_guard(Some(epoch), nonce),
+    ))
+}
+
+/// Read the blob key captured atomically by a fenced resource delete.
+/// No row means the resource had no metadata pointer when the delete committed.
+pub fn select_deleted_blob_key(nonce: &str) -> Result<String, BuildError> {
+    Ok(format!(
+        "SELECT ?bk WHERE {{ GRAPH {} {{ {} {} ?bk }} }}",
+        iri_const(&g_delete_markers()),
+        delete_receipt(nonce)?,
+        iri_const(&format!("{PSS_NS}deletedBlobKey"))
+    ))
+}
+
+fn delete_receipt(nonce: &str) -> Result<String, BuildError> {
+    iri(&format!("{PSS_NS}deleted/{nonce}"))
+}
+
+/// Detach one containment edge under its nonce fence and writer epoch.
+/// An absent edge still records completion.
+pub fn update_remove_child_fenced(
+    container: &str,
+    child: &str,
+    nonce: &str,
+    epoch: u64,
+) -> Result<String, BuildError> {
+    Ok(format!(
+        "DELETE {{ GRAPH {g} {{ {rec} {contains} {child} }} }} INSERT {{ {marker} }} WHERE {{ {guard} }}",
+        g = iri(container)?, rec = iri_const(&s_record()), contains = iri_const(LDP_CONTAINS),
+        child = iri(child)?, marker = completion_marker(child, nonce)?, guard = fence_guard(Some(epoch), nonce),
+    ))
+}
+
+fn completion_marker(resource: &str, nonce: &str) -> Result<String, BuildError> {
+    Ok(format!(
+        "GRAPH {} {{ {} {} {} }}",
+        iri_const(&g_delete_markers()),
+        iri(resource)?,
+        iri_const(&p_delete_marker()),
+        literal(nonce)
+    ))
+}
+
+/// Remove only this operation's completion evidence after its confirmation and receipt reads.
+/// A failed cleanup may be left for later; it does not change the completed write's outcome.
+#[cfg(feature = "http-sparq")]
+pub(super) fn update_clear_completion(resource: &str, nonce: &str) -> Result<String, BuildError> {
+    Ok(format!(
+        "DELETE {{ GRAPH {mg} {{ {resource} {deleted} {nonce_literal} . {receipt} {key} ?key }} \
+         GRAPH {resource} {{ {record} {created} {nonce_literal} }} }} \
+         WHERE {{ OPTIONAL {{ GRAPH {mg} {{ {receipt} {key} ?key }} }} }}",
+        mg = iri_const(&g_delete_markers()),
+        resource = iri(resource)?,
+        deleted = iri_const(&p_delete_marker()),
+        nonce_literal = literal(nonce),
+        receipt = delete_receipt(nonce)?,
+        key = iri_const(&format!("{PSS_NS}deletedBlobKey")),
+        record = iri_const(&s_record()),
+        created = iri_const(&p_create_marker()),
+    ))
+}
+
+/// The reserved graph holding the storage index's writer epoch.
+/// Generic resource mutations refuse this IRI; only a lifecycle start raises it.
+pub const WRITER_EPOCH: &str = "urn:x-sparq-lws:writer-epoch";
+
+/// Read the writer epoch. No row means that no lifecycle start has raised it yet.
+pub fn select_writer_epoch() -> String {
+    format!("SELECT ?epoch WHERE {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> ?epoch }} }}")
+}
+
+/// Raise the writer epoch to `epoch` in one atomic modify, recording this start's `owner` nonce.
+/// A delayed raise cannot lower a subsequent epoch or claim another start's equal epoch.
+pub fn update_begin_epoch(epoch: u64, owner: &str) -> String {
+    format!(
+        "DELETE {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> ?old ; <{PSS_NS}epochOwner> ?owner }} }} \
+        INSERT {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> {epoch} ; <{PSS_NS}epochOwner> {owner} }} }} \
+        WHERE {{ OPTIONAL {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> ?old }} }} \
+        OPTIONAL {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epochOwner> ?owner }} }} \
+        FILTER (!BOUND(?old) || ?old < {epoch}) }}",
+        owner = literal(owner),
+    )
+}
+
+/// Confirm the start that established this epoch, including its unique owner nonce.
+#[cfg(feature = "http-sparq")]
+pub(super) fn ask_writer_epoch_owner(epoch: u64, owner: &str) -> String {
+    format!("ASK {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> {epoch} ; <{PSS_NS}epochOwner> {} }} }}", literal(owner))
+}
+
+fn epoch_guard(epoch: u64) -> String {
+    if epoch == 0 {
+        // Clients used without a lifecycle start retain ordinary LDP semantics until a start.
+        format!("FILTER NOT EXISTS {{ GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> ?epoch }} FILTER (?epoch != 0) }} ")
+    } else {
+        format!("GRAPH <{WRITER_EPOCH}> {{ <{WRITER_EPOCH}> <{PSS_NS}epoch> {epoch} }} ")
+    }
+}
+
 /// UPDATE: ATOMICALLY delete a container's whole graph ONLY IF it exists AND is empty (no
 /// `ldp:contains` member), AND detach it from its parent's containment, AND write a per-operation
 /// **delete marker** — ALL in ONE operation so the caller can confirm the outcome race-free.
@@ -637,7 +1147,7 @@ pub fn update_delete_container_if_empty(
     parent: Option<&str>,
     nonce: &str,
 ) -> Result<String, BuildError> {
-    delete_container_guarded(container, parent, nonce, false)
+    delete_container_guarded(container, parent, nonce, None)
 }
 
 /// [`update_delete_container_if_empty`], which does nothing once its `nonce` is fenced
@@ -646,15 +1156,16 @@ pub fn update_delete_container_if_empty_fenced(
     container: &str,
     parent: Option<&str>,
     nonce: &str,
+    epoch: u64,
 ) -> Result<String, BuildError> {
-    delete_container_guarded(container, parent, nonce, true)
+    delete_container_guarded(container, parent, nonce, Some(epoch))
 }
 
 fn delete_container_guarded(
     container: &str,
     parent: Option<&str>,
     nonce: &str,
-    fenced: bool,
+    epoch: Option<u64>,
 ) -> Result<String, BuildError> {
     let g = iri(container)?;
     let rec = iri_const(&s_record());
@@ -691,7 +1202,7 @@ fn delete_container_guarded(
             FILTER NOT EXISTS {{ GRAPH {g} {{ {rec} {contains} ?anyChild }} }} \
             {fence}\
          }}",
-        fence = fence_guard(fenced, nonce),
+        fence = fence_guard(epoch, nonce),
         g = g,
         rec = rec,
         pct = pct,
@@ -704,14 +1215,15 @@ fn delete_container_guarded(
 }
 
 /// The `WHERE` clause that makes a fenced update ([`update_create_child_fenced`],
-/// [`update_delete_container_if_empty_fenced`]) do nothing once its `nonce` is fenced; empty for
-/// an unfenced one.
-fn fence_guard(fenced: bool, nonce: &str) -> String {
-    if !fenced {
+/// [`update_delete_container_if_empty_fenced`]) require their writer epoch and do nothing once
+/// their `nonce` is fenced; empty for an unfenced one.
+fn fence_guard(epoch: Option<u64>, nonce: &str) -> String {
+    let Some(epoch) = epoch else {
         return String::new();
-    }
+    };
     format!(
-        "FILTER NOT EXISTS {{ GRAPH {fg} {{ {rec} {p} {n} }} }} ",
+        "{epoch_guard}FILTER NOT EXISTS {{ GRAPH {fg} {{ {rec} {p} {n} }} }} ",
+        epoch_guard = epoch_guard(epoch),
         fg = iri_const(&g_fences()),
         rec = iri_const(&s_record()),
         p = iri_const(&p_fenced()),
@@ -746,10 +1258,9 @@ pub fn update_fence(nonce: &str) -> String {
     )
 }
 
-/// ASK whether a per-operation delete marker for `container` with `nonce` is present in the reserved
-/// scratch graph — the race-resistant "the empty+exists guard matched, so the delete ran" confirm.
-/// No other operation ever writes or removes THIS nonce, so a concurrent containment mutation cannot
-/// flip the result. Fail-closed.
+/// ASK whether the completion marker for `container` and `nonce` is present in the reserved
+/// scratch graph. Used by conditional deletes and other guarded index writes to confirm that
+/// their modify ran. No other operation writes or removes this nonce.
 pub fn ask_delete_marker(container: &str, nonce: &str) -> Result<String, BuildError> {
     Ok(format!(
         "ASK {{ GRAPH {mg} {{ {g} {p} {n} }} }}",
@@ -870,6 +1381,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delete_with_parent_validates_both_iris_and_reuses_the_delete_builders() {
+        let child = "https://pod.example/c/item";
+        let parent = "https://pod.example/c/";
+        assert_eq!(
+            update_delete_resource_with_parent(child, None).unwrap(),
+            update_delete_resource(child).unwrap()
+        );
+        assert_eq!(
+            update_delete_resource_with_parent(child, Some(parent)).unwrap(),
+            format!(
+                "{}; {}",
+                update_remove_child(parent, child).unwrap(),
+                update_delete_resource(child).unwrap()
+            )
+        );
+        assert_eq!(
+            update_delete_resource_with_parent("bad>iri", None),
+            Err(BuildError::InvalidIri)
+        );
+        assert_eq!(
+            update_delete_resource_with_parent(child, Some("bad>iri")),
+            Err(BuildError::InvalidIri)
+        );
+    }
+
+    #[test]
     fn iri_rejects_injection_delimiters() {
         // A crafted IRI trying to break out of the `<...>` term must be REJECTED (not escaped), so it
         // can never alias another IRI nor inject.
@@ -958,12 +1495,12 @@ mod tests {
         // whole graph (which would erase containment edges + user RDF — the roborev finding).
         let q = update_put_meta("http://pod/c/", "text/turtle", "bk", "\"e\"", None).unwrap();
         assert!(!q.contains("DROP"), "must not DROP the graph: {q}");
-        // It targets exactly the four single-valued reserved predicates for deletion (modified is
+        // It targets exactly the five single-valued reserved predicates for deletion (modified is
         // ALWAYS cleared, even with None), then re-inserts.
         assert_eq!(
             q.matches("DELETE WHERE").count(),
-            4,
-            "four targeted deletes (incl. modified): {q}"
+            5,
+            "five targeted deletes (incl. modified and appendSeq): {q}"
         );
         assert!(q.contains("INSERT DATA"));
         assert!(q.contains(&iri_const(&p_content_type())));
@@ -998,11 +1535,11 @@ mod tests {
             Some("2026-07-05T12:34:56Z"),
         )
         .unwrap();
-        // Four targeted deletes now: the three record predicates + the old modified.
+        // Five targeted deletes: the record predicates, modified and appendSeq.
         assert_eq!(
             q.matches("DELETE WHERE").count(),
-            4,
-            "three record deletes + one modified delete: {q}"
+            5,
+            "three record deletes + modified and appendSeq deletes: {q}"
         );
         assert!(
             q.contains(&iri_const(&p_modified())),
@@ -1364,9 +1901,87 @@ mod tests {
         assert!(q.contains("\"op-abc\""), "nonce as a literal: {q}");
     }
 
+    // Require explicit binary groups before counting their UNION depth: adjacent
+    // UNION tokens in a group would otherwise associate implicitly.
+    fn read_plan_union_depth(query: &str) -> usize {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
+        let mut depth = 0;
+        let bytes = query.as_bytes();
+        for (i, byte) in bytes.iter().enumerate() {
+            match byte {
+                b'{' => groups.push((0, 0)),
+                b'}' => {
+                    let (unions, children) = groups.pop().unwrap();
+                    assert!(unions <= 1, "read-plan UNION groups must be binary");
+                    let nested = children + usize::from(unions == 1);
+                    if let Some((_, maximum)) = groups.last_mut() {
+                        *maximum = (*maximum).max(nested);
+                    } else {
+                        depth = depth.max(nested);
+                    }
+                }
+                _ if bytes[i..].starts_with(b"UNION ") => groups.last_mut().unwrap().0 += 1,
+                _ => {}
+            }
+        }
+        assert!(groups.is_empty(), "read-plan groups must be balanced");
+        depth
+    }
+
+    #[test]
+    fn select_read_plan_bounds_union_nesting_and_retains_values() {
+        let boundary = READ_PLAN_CONSTANT_CANDIDATES;
+        for count in (0..=boundary + 1).chain([4096]) {
+            let candidates: Vec<_> = (0..count)
+                .map(|i| format!("https://pod.example/acl-{i}"))
+                .collect();
+            let query = select_read_plan("https://pod.example/doc", &candidates).unwrap();
+            let depth = read_plan_union_depth(&query);
+            if count <= boundary {
+                let names = count + 1;
+                let expected_depth = (usize::BITS - (names - 1).leading_zeros()) as usize;
+                assert_eq!(
+                    depth, expected_depth,
+                    "logarithmic UNION nesting at candidate count {count}"
+                );
+                assert_eq!(
+                    query.matches("GRAPH <").count(),
+                    names,
+                    "constant branches below the boundary"
+                );
+                assert!(
+                    !query.contains("VALUES ?g"),
+                    "constant form below the boundary"
+                );
+            } else {
+                assert!(
+                    query.contains("VALUES ?g {"),
+                    "VALUES form above the boundary"
+                );
+                assert!(
+                    query.contains("GRAPH ?g {"),
+                    "variable graph in the VALUES form"
+                );
+                assert_eq!(depth, 0, "VALUES form has no UNION nesting");
+            }
+        }
+        let target = "https://pod.example/.acl";
+        let duplicates = vec![target.to_string(); boundary + 1];
+        let query = select_read_plan(target, &duplicates).unwrap();
+        assert!(
+            query.contains("VALUES ?g {"),
+            "walk length selects the query form"
+        );
+        assert_eq!(
+            query.matches(&iri_const(target)).count(),
+            1,
+            "VALUES names remain deduplicated"
+        );
+    }
+
     #[test]
     fn select_read_plan_is_one_query_over_all_candidates() {
-        // ONE SELECT carrying the target + every ACL candidate as VALUES rows — the whole per-read
+        // ONE SELECT carrying constant GRAPH branches for the whole per-read
         // metadata chain in one protocol request (§3.1).
         let candidates = vec![
             "http://pod/a/b/doc.acl".to_string(),
@@ -1376,12 +1991,17 @@ mod tests {
         ];
         let q = select_read_plan("http://pod/a/b/doc", &candidates).unwrap();
         assert!(q.starts_with("SELECT ?g ?ct ?bk ?etag"), "{q}");
-        assert_eq!(q.matches("VALUES").count(), 1, "one VALUES block: {q}");
+        assert!(!q.contains("GRAPH ?g"), "only constant graph branches: {q}");
+        assert_eq!(
+            q.matches("GRAPH <").count(),
+            1 + candidates.len(),
+            "one branch per name: {q}"
+        );
         assert!(q.contains(&iri_const("http://pod/a/b/doc")), "target: {q}");
         for c in &candidates {
             assert!(q.contains(&iri_const(c)), "candidate {c}: {q}");
         }
-        // The record match binds the three reserved predicates once each.
+        // Every branch binds the required reserved predicates.
         assert!(q.contains(&iri_const(&p_content_type())));
         assert!(q.contains(&iri_const(&p_blob_key())));
         assert!(q.contains(&iri_const(&p_etag())));
@@ -1389,15 +2009,14 @@ mod tests {
 
     #[test]
     fn select_read_plan_dedups_a_target_that_is_its_own_candidate() {
-        // A `.acl` target IS its own first candidate (protected-resource derivation): the VALUES
-        // list carries it ONCE — dedup cannot change the (graph-keyed) result.
+        // A `.acl` target IS its own first candidate: evaluate its graph only once.
         let acl = "http://pod/a/doc.acl";
         let candidates = vec![acl.to_string(), "http://pod/a/.acl".to_string()];
         let q = select_read_plan(acl, &candidates).unwrap();
         assert_eq!(
-            q.matches(&iri_const(acl)).count(),
+            q.matches(&format!("GRAPH {}", iri_const(acl))).count(),
             1,
-            "the duplicate IRI appears once in VALUES: {q}"
+            "the duplicate graph is evaluated once: {q}"
         );
     }
 
@@ -1496,6 +2115,320 @@ mod tests {
         assert_eq!(validate_lang("-en"), Err(BuildError::InvalidLangTag));
     }
 
+    /// A reclaim is named only while no record names the bytes, a hold's record included, on the
+    /// engine `sparq-server` runs.
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_reclaim_begins_only_on_unreferenced_bytes_on_the_engine() {
+        let mut g = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let run = |g: &mut sparq_core::Graph, u: &str| sparq_engine::update_in_place_atomic(g, u);
+        let ask = |g: &sparq_core::Graph, q: &str| sparq_engine::ask(g, q).unwrap();
+        run(
+            &mut g,
+            &update_put_meta("urn:x-sparq-lws:held/a/b", "x", "k1", "\"h\"", None).unwrap(),
+        )
+        .unwrap();
+        assert!(ask(&g, &ask_blob_referenced("k1")));
+        run(&mut g, &update_begin_reclaim("k1")).unwrap();
+        assert!(!ask(&g, &ask_reclaiming("k1")), "held bytes");
+        run(&mut g, &update_begin_reclaim("k2")).unwrap();
+        assert!(ask(&g, &ask_reclaiming("k2")));
+        let rows = sparq_engine::query(&g, &select_reclaiming())
+            .unwrap()
+            .rows
+            .len();
+        assert_eq!(rows, 1);
+        run(&mut g, &update_end_reclaim("k2")).unwrap();
+        assert!(!ask(&g, &ask_reclaiming("k2")));
+    }
+
+    #[cfg(all(
+        feature = "http-sparq",
+        feature = "embedded-sparq",
+        not(target_arch = "wasm32")
+    ))]
+    #[test]
+    fn append_and_fold_builders_observe_nonce_fences_and_writer_epochs() {
+        let child = "https://pod.example/c/d";
+        let expected = super::super::ResourceMeta {
+            content_type: "application/n-triples".into(),
+            blob_key: "original".into(),
+            etag: "old".into(),
+            last_modified: None,
+            append_seq: 3,
+        };
+        let receipt = "urn:x-sparq-lws:append-results/op-table";
+        for protection in ["nonce", "epoch", "pre-start", "active"] {
+            let epoch = if protection == "pre-start" { 0 } else { 1 };
+            let writes = [
+                (
+                    "append",
+                    update_publish_append(
+                        child,
+                        "original",
+                        "insert",
+                        "op-table",
+                        "2020-01-01T00:00:00Z",
+                        Some(epoch),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "fold",
+                    update_fold_appends(child, &expected, "folded", receipt, "op-table", epoch)
+                        .unwrap(),
+                ),
+            ];
+            for (name, update) in writes {
+                let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+                let run = |g: &mut sparq_core::Graph, u: &str| {
+                    sparq_engine::update_in_place_atomic(g, u).unwrap()
+                };
+                run(
+                    &mut graph,
+                    &update_put_meta_with_append_seq(
+                        child,
+                        &expected.content_type,
+                        "original",
+                        "old",
+                        None,
+                        3,
+                    )
+                    .unwrap(),
+                );
+                if epoch > 0 {
+                    run(&mut graph, &update_begin_epoch(epoch, "start"));
+                }
+                match protection {
+                    "nonce" => run(&mut graph, &update_fence("op-table")),
+                    "epoch" | "pre-start" => run(&mut graph, &update_begin_epoch(2, "later-start")),
+                    _ => {}
+                }
+                let snapshot = |g: &sparq_core::Graph| {
+                    sparq_engine::query_json(
+                        g,
+                        "SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g ?s ?p ?o",
+                    )
+                    .unwrap()
+                };
+                let before = snapshot(&graph);
+                run(&mut graph, &update);
+                let result =
+                    sparq_engine::query(&graph, &select_append_receipt(receipt).unwrap()).unwrap();
+                if protection == "active" {
+                    assert_eq!(result.rows.len(), 1, "{name}: active publication receipt");
+                    assert_ne!(snapshot(&graph), before, "{name}: active publication");
+                } else {
+                    assert!(result.rows.is_empty(), "{name}: {protection}");
+                    assert_eq!(snapshot(&graph), before, "{name}: {protection}");
+                }
+            }
+        }
+    }
+
+    fn fenced_writes(epoch: u64) -> Vec<(&'static str, String)> {
+        let (parent, child, nonce) = (
+            "https://pod.example/c/",
+            "https://pod.example/c/d",
+            "op-table",
+        );
+        vec![
+            (
+                "put",
+                update_put_meta_fenced(child, "text/plain", "candidate", "new", None, nonce, epoch)
+                    .unwrap(),
+            ),
+            (
+                "delete",
+                update_delete_resource_fenced(child, nonce, epoch).unwrap(),
+            ),
+            (
+                "delete_parent",
+                update_delete_resource_with_parent_fenced(child, Some(parent), nonce, epoch)
+                    .unwrap(),
+            ),
+            (
+                "detach",
+                update_remove_child_fenced(parent, child, nonce, epoch).unwrap(),
+            ),
+            (
+                "create",
+                update_create_child_fenced(
+                    parent,
+                    child,
+                    "text/plain",
+                    "candidate",
+                    "new",
+                    None,
+                    nonce,
+                    epoch,
+                )
+                .unwrap(),
+            ),
+            (
+                "empty_delete",
+                update_delete_container_if_empty_fenced(child, Some(parent), nonce, epoch).unwrap(),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_fenced_builder_carries_the_epoch_and_nonce_guards() {
+        for (name, update) in fenced_writes(7) {
+            let guard = update.split("WHERE {").last().unwrap();
+            assert!(guard.contains("GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 7 }"), "{name}: {update}");
+            assert!(
+                guard.contains("FILTER NOT EXISTS { GRAPH <urn:pss:index#fences>"),
+                "{name}: {update}"
+            );
+            assert!(
+                guard.contains("<urn:pss:index#fenced> \"op-table\""),
+                "{name}: {update}"
+            );
+        }
+    }
+
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn every_fenced_write_is_final_after_a_nonce_fence_or_a_new_epoch() {
+        let (parent, child) = ("https://pod.example/c/", "https://pod.example/c/d");
+        for protection in ["nonce", "epoch", "pre-start", "active"] {
+            let epoch = if protection == "pre-start" { 0 } else { 1 };
+            for (name, update) in fenced_writes(epoch) {
+                let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+                let run = |g: &mut sparq_core::Graph, u: &str| {
+                    sparq_engine::update_in_place_atomic(g, u).unwrap()
+                };
+                let ask = |g: &sparq_core::Graph, q: &str| sparq_engine::ask(g, q).unwrap();
+                run(
+                    &mut graph,
+                    &update_put_meta(parent, "text/plain", "parent", "p", None).unwrap(),
+                );
+                run(
+                    &mut graph,
+                    &update_create_child(
+                        parent,
+                        child,
+                        "text/plain",
+                        "original",
+                        "old",
+                        Some("2020-01-01T00:00:00Z"),
+                        "op-initial",
+                    )
+                    .unwrap(),
+                );
+                run(
+                    &mut graph,
+                    &format!("INSERT DATA {{ GRAPH <{child}> {{ <urn:s> <urn:p> \"body\" }} }}"),
+                );
+                if epoch > 0 {
+                    run(&mut graph, &update_begin_epoch(1, "start-one"));
+                }
+                match protection {
+                    "nonce" => run(&mut graph, &update_fence("op-table")),
+                    "epoch" | "pre-start" => run(&mut graph, &update_begin_epoch(2, "start-two")),
+                    _ => {}
+                }
+                run(&mut graph, &update);
+                let marker = match name {
+                    "create" => ask_create_marker(child, "op-table").unwrap(),
+                    _ => ask_delete_marker(child, "op-table").unwrap(),
+                };
+                if protection == "active" {
+                    assert!(ask(&graph, &marker), "{name}: active write did not commit");
+                    match name {
+                        "put" | "create" => {
+                            let q = format!(
+                                "ASK {{ GRAPH <{child}> {{ <{}> <{}> \"candidate\" }} }}",
+                                s_record(),
+                                p_blob_key()
+                            );
+                            assert!(ask(&graph, &q), "{name}");
+                            assert!(
+                                ask(
+                                    &graph,
+                                    &format!(
+                                        "ASK {{ GRAPH <{child}> {{ <urn:s> <urn:p> \"body\" }} }}"
+                                    )
+                                ),
+                                "body preserved"
+                            );
+                            assert!(
+                                !ask(
+                                    &graph,
+                                    &format!(
+                                        "ASK {{ GRAPH <{child}> {{ <{}> <{}> ?modified }} }}",
+                                        s_record(),
+                                        p_modified()
+                                    )
+                                ),
+                                "stale timestamp cleared"
+                            );
+                        }
+                        "detach" => {
+                            assert!(ask(&graph, &ask_exists(child).unwrap()));
+                            assert!(!ask(&graph, &ask_contains_edge(parent, child).unwrap()));
+                        }
+                        _ => {
+                            assert!(!ask(&graph, &ask_exists(child).unwrap()), "{name}");
+                            if name != "delete" {
+                                assert!(!ask(&graph, &ask_contains_edge(parent, child).unwrap()));
+                            }
+                        }
+                    }
+                    if matches!(name, "delete" | "delete_parent") {
+                        let result = sparq_engine::query(
+                            &graph,
+                            &select_deleted_blob_key("op-table").unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            result.rows,
+                            vec![vec![Some(
+                                oxrdf::Literal::new_simple_literal("original").into()
+                            )]],
+                            "{name}: receipt captures the deleted record's exact key"
+                        );
+                        assert!(
+                            !ask(&graph, &ask_blob_referenced("original")),
+                            "receipt is not a live pointer"
+                        );
+                    }
+                } else {
+                    assert!(!ask(&graph, &marker), "{protection} {name}: marker");
+                    assert!(
+                        ask(&graph, &ask_exists(child).unwrap()),
+                        "{protection} {name}: record"
+                    );
+                    assert!(
+                        ask(&graph, &ask_contains_edge(parent, child).unwrap()),
+                        "{protection} {name}: edge"
+                    );
+                    let q = format!(
+                        "ASK {{ GRAPH <{child}> {{ <{}> <{}> \"original\" }} }}",
+                        s_record(),
+                        p_blob_key()
+                    );
+                    assert!(ask(&graph, &q), "{protection} {name}: original key");
+                }
+            }
+        }
+    }
+
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn epoch_raises_do_not_lower_a_later_start() {
+        let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        for epoch in [1, 2, 2, 1] {
+            sparq_engine::update_in_place_atomic(&mut graph, &update_begin_epoch(epoch, "start"))
+                .unwrap();
+        }
+        assert!(sparq_engine::ask(&graph,
+            "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 2 } }").unwrap());
+        assert!(!sparq_engine::ask(&graph,
+            "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 1 } }").unwrap());
+    }
+
     /// Issue #6836: the fenced create and delete do nothing once fenced, and as before otherwise,
     /// on the engine `sparq-server` runs (so the endpoint parses and applies them as written).
     #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
@@ -1515,7 +2448,8 @@ mod tests {
         )
         .unwrap();
         let create = |child: &str, nonce: &str| {
-            update_create_child_fenced(c, child, "text/turtle", "bk", "\"e\"", None, nonce).unwrap()
+            update_create_child_fenced(c, child, "text/turtle", "bk", "\"e\"", None, nonce, 0)
+                .unwrap()
         };
         // Not fenced: applied as the unfenced form is.
         run(&mut g, &create(a, "op-a")).unwrap();
@@ -1535,14 +2469,14 @@ mod tests {
         run(&mut g, &update_fence("op-d")).unwrap();
         run(
             &mut g,
-            &update_delete_container_if_empty_fenced(a, Some(c), "op-d").unwrap(),
+            &update_delete_container_if_empty_fenced(a, Some(c), "op-d", 0).unwrap(),
         )
         .unwrap();
         assert!(ask(&g, &ask_exists(a).unwrap()));
         assert!(!ask(&g, &ask_delete_marker(a, "op-d").unwrap()));
         run(
             &mut g,
-            &update_delete_container_if_empty_fenced(a, Some(c), "op-e").unwrap(),
+            &update_delete_container_if_empty_fenced(a, Some(c), "op-e", 0).unwrap(),
         )
         .unwrap();
         assert!(!ask(&g, &ask_exists(a).unwrap()));

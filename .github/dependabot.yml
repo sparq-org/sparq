@@ -38,6 +38,9 @@ updates:
       # holds uuid at 1.26.x (#6824). Drop this entry when the floor moves to 1.89.
       - dependency-name: "uuid"
         versions: [">= 1.27"]
+      # yrs >=0.27 uses if-let guards requiring Rust 1.95; keep the Rust 1.88 MSRV.
+      - dependency-name: "yrs"
+        versions: [">= 0.27.0"]
 
   # ---- GitHub Actions ----
   - package-ecosystem: github-actions
@@ -134,10 +137,10 @@ updates:
           - minor
           - patch
     ignore:
-      # eslint 10 breaks `next lint` in site/ and gui/app: eslint-config-next 15 fails
-      # to load ("Failed to patch ESLint because the calling module was not
-      # recognized"). Hold the major until both apps move to Next 16 and the ESLint
-      # CLI. Only version updates are held; security updates still come through.
+      # Both site/ and gui/app are on Next 16 and the ESLint CLI. The major hold stays
+      # until gui/app's React Compiler lint overrides are removed too (#6986), so an
+      # eslint major lands on two apps that lint clean.
+      # Only version updates are held; security updates still come through.
       - dependency-name: "eslint"
         update-types:
           - version-update:semver-major

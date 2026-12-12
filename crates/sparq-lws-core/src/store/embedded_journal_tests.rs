@@ -1,0 +1,1950 @@
+use super::*;
+use crate::store::{
+    BackendCounters, BlobStore, CompositeStore, CountingSparqClient, InMemoryBlobStore,
+    InMemorySparqClient, Store,
+};
+
+const PARENT: &str = "https://pod.example/c/";
+const CHILD: &str = "https://pod.example/c/item";
+
+fn meta(key: &str) -> ResourceMeta {
+    ResourceMeta {
+        content_type: "text/plain".into(),
+        blob_key: key.into(),
+        etag: format!("\"{key}\""),
+        last_modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(123)),
+        append_seq: 0,
+    }
+}
+
+struct Directory(std::path::PathBuf);
+
+impl Directory {
+    fn empty() -> Self {
+        let dir = Self(std::env::temp_dir().join(format!(
+            "lws-journal-{}-{}",
+            std::process::id(),
+            next_nonce()
+        )));
+        Graph::load_str("", "ntriples")
+            .unwrap()
+            .save(&dir.0)
+            .unwrap();
+        dir
+    }
+
+    fn open(&self) -> EmbeddedSparqClient {
+        EmbeddedSparqClient::open(&self.0)
+            .unwrap_or_else(|error| panic!("graph reopen({}) failed: {error}", self.0.display()))
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn drop_then_reopen_loop(dir: Directory) {
+    for i in 0..500 {
+        let open = |phase| {
+            EmbeddedSparqClient::open(&dir.0).unwrap_or_else(|error| {
+                panic!("iteration {i}, {phase}({}) failed: {error}", dir.0.display())
+            })
+        };
+        let c = open("open before write");
+        c.put_meta(CHILD, meta(&format!("record-{i}")))
+            .await
+            .unwrap();
+        assert_eq!(Arc::strong_count(&c.actor), 1);
+        let actor = Arc::downgrade(&c.actor);
+        drop(c);
+        assert!(
+            actor.upgrade().is_none(),
+            "the actor must not outlive its last client"
+        );
+        let reopened = open("reopen after drop");
+        assert_eq!(
+            reopened.get_meta(CHILD).await.unwrap(),
+            meta(&format!("record-{i}"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn drop_then_reopen_without_child_processes() {
+    drop_then_reopen_loop(Directory::empty()).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn drop_then_reopen_while_spawning_child_processes() {
+    // Keep the fork stress in its own process: it must not inject inherited lock handles
+    // into unrelated tests of Graph's intentionally immediate lock-refusal contract.
+    const STRESS_CHILD: &str = "SPARQ_REOPEN_STRESS_CHILD";
+    if std::env::var_os(STRESS_CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::embedded::journal_tests::drop_then_reopen_while_spawning_child_processes",
+                "--nocapture",
+            ])
+            .env(STRESS_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Finish creating the empty store before any fork can inherit its save's locks.
+    let dir = Directory::empty();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = stop.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+    let child_thread = std::thread::spawn(move || {
+        let mut spawned = 0;
+        while !stopped.load(Ordering::Relaxed) {
+            assert!(std::process::Command::new("true")
+                .status()
+                .unwrap()
+                .success());
+            spawned += 1;
+            if spawned == 1 {
+                ready_tx.send(()).unwrap();
+            }
+        }
+        spawned
+    });
+    // Establish that child spawning has started before the first directory open.
+    ready_rx.recv().unwrap();
+    let result = tokio::spawn(drop_then_reopen_loop(dir)).await;
+    stop.store(true, Ordering::Relaxed);
+    assert!(child_thread.join().unwrap() > 0);
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn directory_open_refuses_both_live_lock_files_and_reopens_after_drop() {
+    use sparq_core::dir_lock::{DirLock, LockLocation};
+
+    for inside in [false, true] {
+        let dir = Directory::empty();
+        // The sibling of the dummy path `sparq` is the store's inside `sparq.lock`.
+        let target = if inside {
+            dir.0.join("sparq")
+        } else {
+            dir.0.clone()
+        };
+        let held = DirLock::acquire(LockLocation::sibling_of(&target).unwrap()).unwrap();
+        let error = EmbeddedSparqClient::open(&dir.0)
+            .err()
+            .expect("a live lock holder must be refused");
+        assert!(
+            matches!(error, SparqError::Backend(ref message) if message.contains("is locked:")),
+            "{error}"
+        );
+        drop(held);
+        let c = dir.open();
+        c.put_meta(CHILD, meta("after-contention")).await.unwrap();
+        drop(c);
+        assert_eq!(
+            dir.open().get_meta(CHILD).await.unwrap(),
+            meta("after-contention")
+        );
+    }
+}
+
+const HOLDER_DIRECTORY: &str = "SPARQ_REOPEN_HOLDER_DIRECTORY";
+
+#[test]
+fn embedded_lock_holder_process() {
+    use std::io::{Read, Write};
+
+    let Some(dir) = std::env::var_os(HOLDER_DIRECTORY) else {
+        return;
+    };
+    let _held = Graph::open(std::path::Path::new(&dir)).unwrap();
+    println!("store lock ready");
+    std::io::stdout().flush().unwrap();
+    let mut release = [0];
+    // EOF also releases the holder if the parent test panics or is terminated.
+    let _ = std::io::stdin().read(&mut release).unwrap();
+}
+
+#[test]
+fn a_live_process_holder_is_refused() {
+    use std::io::{BufRead, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct Holder(Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            if let Some(mut stdin) = self.0.stdin.take() {
+                let _ = stdin.write_all(b"x");
+            }
+            self.0.wait().unwrap();
+        }
+    }
+
+    let dir = Directory::empty();
+    let mut holder = Holder(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::embedded::journal_tests::embedded_lock_holder_process",
+                "--nocapture",
+            ])
+            .env(HOLDER_DIRECTORY, &dir.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdout = std::io::BufReader::new(holder.0.stdout.take().unwrap());
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            stdout.read_line(&mut line).unwrap(),
+            0,
+            "holder exited before locking"
+        );
+        if line.trim() == "store lock ready" {
+            break;
+        }
+    }
+    let started = Instant::now();
+    let error = EmbeddedSparqClient::open(&dir.0)
+        .err()
+        .expect("a live holder must be refused");
+    assert!(
+        matches!(error, SparqError::Backend(ref message) if message.contains("is locked:")),
+        "{error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "open must return while the holder is still alive"
+    );
+    assert!(
+        holder.0.try_wait().unwrap().is_none(),
+        "the holder must still be alive"
+    );
+    drop(holder);
+    drop(dir.open());
+}
+
+#[test]
+fn every_embedded_update_uses_the_commit_helper() {
+    let source = include_str!("embedded.rs");
+    let calls: Vec<_> = source
+        .lines()
+        .filter(|line| line.contains("sparq_engine::update_in_place"))
+        .collect();
+    assert_eq!(calls.len(), 2, "only the commit helper may execute updates");
+    assert!(calls[0].contains("sparq_engine::update_in_place_atomic("));
+    assert!(calls[1].contains("sparq_engine::update_in_place_algebra_capturing("));
+    let helper = source
+        .split("fn commit(")
+        .nth(1)
+        .unwrap()
+        .split("#[path")
+        .next()
+        .unwrap();
+    assert!(calls.iter().all(|call| helper.contains(call.trim())));
+}
+
+#[tokio::test]
+async fn save_compacts_the_open_directory_and_aliases_without_losing_later_writes() {
+    let spellings = [
+        "direct",
+        "dot",
+        "missing-parent",
+        #[cfg(unix)]
+        "symlink",
+    ];
+    for spelling in spellings {
+        let dir = Directory::empty();
+        let c = dir.open();
+        c.put_meta(PARENT, meta("parent")).await.unwrap();
+        c.create_child(PARENT, CHILD, meta("before")).await.unwrap();
+        #[cfg(unix)]
+        let alias = Directory(dir.0.with_extension("alias"));
+        let destination = match spelling {
+            "direct" => dir.0.clone(),
+            "dot" => dir.0.join("."),
+            "missing-parent" => {
+                assert!(!dir.0.join("new").exists());
+                dir.0.join("new/..")
+            }
+            #[cfg(unix)]
+            "symlink" => {
+                std::os::unix::fs::symlink(&dir.0, &alias.0).unwrap();
+                alias.0.clone()
+            }
+            _ => unreachable!(),
+        };
+        c.save(&destination).await.expect(spelling);
+        assert!(!dir.0.join("new").exists());
+        assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("before"));
+        assert_eq!(c.list_children(PARENT).await.unwrap(), [CHILD]);
+        // Compaction folds each named graph's overlay into its base and reopens its log.
+        c.dispatch(|graph| {
+            assert!(graph.is_directory_backed());
+            assert!(graph.named().iter().all(|(_, sub)| sub.is_directory_backed()));
+            assert_eq!(graph.pending_delta_len(), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let snapshot = Directory(dir.0.with_extension("snapshot"));
+        c.save(&snapshot.0).await.unwrap();
+        c.put_meta(CHILD, meta("after")).await.unwrap();
+        let later = "https://pod.example/c/later";
+        c.create_child(PARENT, later, meta("later")).await.unwrap();
+        drop(c);
+        let reopened = dir.open();
+        assert_eq!(reopened.get_meta(PARENT).await.unwrap(), meta("parent"));
+        assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("after"));
+        assert_eq!(reopened.get_meta(later).await.unwrap(), meta("later"));
+        let mut children = reopened.list_children(PARENT).await.unwrap();
+        children.sort();
+        assert_eq!(children, [CHILD, later]);
+
+        let independent = snapshot.open();
+        assert_eq!(independent.get_meta(CHILD).await.unwrap(), meta("before"));
+        assert!(!independent.exists(later).await.unwrap());
+        assert_eq!(independent.list_children(PARENT).await.unwrap(), [CHILD]);
+        independent.put_meta(CHILD, meta("snapshot-only")).await.unwrap();
+        assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("after"));
+    }
+}
+
+// Match the M5 upgrade case: the store has an inside lock but cannot create an outside lock.
+#[cfg(unix)]
+#[tokio::test]
+async fn refused_inside_only_compaction_keeps_reads_and_writes_available() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePermissions(std::path::PathBuf, std::fs::Permissions);
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            std::fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    let parent = Directory(std::env::temp_dir().join(format!(
+        "lws-inside-only-{}-{}",
+        std::process::id(),
+        next_nonce()
+    )));
+    std::fs::create_dir(&parent.0).unwrap();
+    let dir = Directory(parent.0.join("store"));
+    Graph::load_str("", "ntriples").unwrap().save(&dir.0).unwrap();
+    // A pending default-graph delta requires the root directory swap, which needs the
+    // outside lock. Named-only compaction can finish without renaming the root.
+    let mut seed = Graph::open(&dir.0).unwrap();
+    let triple = ["urn:m5:s", "urn:m5:p", "urn:m5:o"]
+        .map(|iri| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri)));
+    seed.apply_delta(&[triple], &[]).unwrap();
+    drop(seed);
+    std::fs::remove_file(parent.0.join("store.lock")).unwrap();
+    let permissions = RestorePermissions(
+        parent.0.clone(),
+        std::fs::metadata(&parent.0).unwrap().permissions(),
+    );
+    std::fs::set_permissions(&parent.0, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(parent.0.join("probe"), b"").is_ok() {
+        std::fs::remove_file(parent.0.join("probe")).unwrap();
+        eprintln!("skipped: parent permissions are not enforced");
+        return;
+    }
+
+    let c = dir.open();
+    assert!(dir.0.join("sparq.lock").is_file());
+    assert!(!parent.0.join("store.lock").exists());
+    c.put_meta(PARENT, meta("before")).await.unwrap();
+    for _ in 0..2 {
+        let error = c.save(&dir.0.join("new/..")).await.unwrap_err();
+        assert!(
+            matches!(error, SparqError::Backend(ref message)
+                if message.contains(&parent.0.display().to_string())),
+            "{error}"
+        );
+        assert!(!dir.0.join("new").exists());
+    }
+    assert_eq!(c.get_meta(PARENT).await.unwrap(), meta("before"));
+    c.create_child(PARENT, CHILD, meta("after")).await.unwrap();
+    drop(c);
+    let read_only = Graph::open_read_only(&dir.0).unwrap();
+    assert!(sparq_engine::ask(&read_only, "ASK { <urn:m5:s> <urn:m5:p> <urn:m5:o> }").unwrap());
+    drop(read_only);
+    let reopened = dir.open();
+    assert_eq!(reopened.get_meta(PARENT).await.unwrap(), meta("before"));
+    assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("after"));
+    assert_eq!(reopened.list_children(PARENT).await.unwrap(), [CHILD]);
+    reopened
+        .dispatch(|g| {
+            assert!(sparq_engine::ask(g, "ASK { <urn:m5:s> <urn:m5:p> <urn:m5:o> }").unwrap());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(!parent.0.join("store.lock").exists());
+    drop(reopened);
+    drop(permissions);
+}
+
+#[tokio::test]
+async fn acknowledged_writes_survive_repeated_recovery() {
+    let dir = Directory::empty();
+    for batch in 0..3 {
+        let c = dir.open();
+        for i in batch * 12..(batch + 1) * 12 {
+            c.put_meta(
+                &format!("https://pod.example/r{i}"),
+                meta(&format!("key{i}")),
+            )
+            .await
+            .unwrap();
+        }
+        drop(c);
+        let c = dir.open();
+        for i in 0..(batch + 1) * 12 {
+            assert_eq!(
+                c.get_meta(&format!("https://pod.example/r{i}"))
+                    .await
+                    .unwrap(),
+                meta(&format!("key{i}")),
+                "every acknowledged write remains after recovery"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_index_mutator_survives_a_reopen() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    let replaced = "https://pod.example/replaced";
+    c.put_meta(replaced, meta("old")).await.unwrap();
+    assert_eq!(
+        c.replace_meta(replaced, meta("new")).await.unwrap(),
+        Some(meta("old"))
+    );
+    c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    c.remove_child(PARENT, CHILD).await.unwrap();
+    let ordinary = "https://pod.example/c/ordinary";
+    c.create_child(PARENT, ordinary, meta("ordinary"))
+        .await
+        .unwrap();
+    assert_eq!(
+        c.delete_resource(ordinary, Some(PARENT)).await.unwrap(),
+        Some("ordinary".into())
+    );
+    let removed = "https://pod.example/removed";
+    c.put_meta(removed, meta("removed")).await.unwrap();
+    c.delete_meta(removed).await.unwrap();
+    let empty = "https://pod.example/c/empty/";
+    c.create_child(PARENT, empty, meta("empty")).await.unwrap();
+    assert_eq!(
+        c.delete_meta_if_empty(empty, Some(PARENT)).await.unwrap(),
+        DeleteOutcome::Deleted
+    );
+    assert!(c.begin_reclaim("garbage").await.unwrap());
+    assert!(c.begin_reclaim("finished").await.unwrap());
+    c.end_reclaim("finished").await.unwrap();
+    assert!(!c.begin_reclaim("child").await.unwrap());
+    let marker = "https://pod.example/.lws/subscriptions/#high-water";
+    assert_eq!(c.raise_marker(marker, 42).await.unwrap(), 42);
+    assert_eq!(c.raise_marker(marker, 10).await.unwrap(), 42);
+    drop(c);
+
+    for _ in 0..2 {
+        let c = dir.open();
+        assert_eq!(c.get_meta(PARENT).await.unwrap(), meta("parent"));
+        assert_eq!(c.get_meta(replaced).await.unwrap(), meta("new"));
+        assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("child"));
+        assert!(!c.exists(removed).await.unwrap());
+        assert!(!c.exists(empty).await.unwrap());
+        assert!(!c.exists(ordinary).await.unwrap());
+        assert!(c.list_children(PARENT).await.unwrap().is_empty());
+        assert_eq!(c.reclaiming().await.unwrap(), ["garbage"]);
+        assert_eq!(c.get_meta(marker).await.unwrap().etag, "42");
+    }
+    let c = dir.open();
+    c.end_reclaim("garbage").await.unwrap();
+    c.put_meta(CHILD, meta("after-recovery")).await.unwrap();
+    c.raise_marker(marker, 84).await.unwrap();
+    drop(c);
+    let c = dir.open();
+    assert!(c.reclaiming().await.unwrap().is_empty());
+    assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("after-recovery"));
+    assert_eq!(c.get_meta(marker).await.unwrap().etag, "84");
+}
+
+/// Reproduce the crash boundary through the public journal API: no core fault hook exists.
+/// Diffing the captured dataset also expands DROP without depending on private engine helpers.
+async fn leave_frame(c: &EmbeddedSparqClient, update: String, partial: bool) {
+    c.dispatch(move |g| {
+        fn quads(g: &Graph) -> std::collections::HashSet<(Option<oxrdf::Term>, [oxrdf::Term; 3])> {
+            let mut quads = std::collections::HashSet::new();
+            for (slot, graph) in std::iter::once((None, g))
+                .chain(g.named().iter().map(|(name, sub)| (Some(name.clone()), sub)))
+            {
+                for ids in graph.iter_ids() {
+                    quads.insert((slot.clone(), ids.map(|id| graph.dict().term(id))));
+                }
+            }
+            quads
+        }
+        let before = quads(&g.graph);
+        let mut working = g.graph.fork();
+        let effects = sparq_engine::update_in_place_capturing(
+            &mut working,
+            &update,
+            &sparq_engine::QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert!(!effects.is_empty());
+        let after = quads(&working);
+        drop(working);
+        let records: Vec<_> = before
+            .difference(&after)
+            .map(|(slot, t)| (false, slot.clone(), t.clone()))
+            .chain(
+                after
+                    .difference(&before)
+                    .map(|(slot, t)| (true, slot.clone(), t.clone())),
+            )
+            .collect();
+        assert!(
+            records
+                .iter()
+                .map(|r| &r.1)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                >= 2
+        );
+        g.graph.commit_txn(&records).unwrap();
+        if partial {
+            let (insert, slot, triple) = records
+                .iter()
+                .find(|r| matches!(&r.1, Some(oxrdf::Term::NamedNode(n)) if n.as_str() == PARENT))
+                .unwrap();
+            let i = g.graph.named().iter()
+                .position(|(name, _)| Some(name) == slot.as_ref())
+                .unwrap();
+            let (ins, del) = if *insert {
+                (std::slice::from_ref(triple), &[][..])
+            } else {
+                (&[][..], std::slice::from_ref(triple))
+            };
+            g.graph
+                .apply_delta_to_named(i, ins, del)
+                .unwrap();
+        }
+        g.graph.poison_txn();
+        g.stopped = true;
+        Ok(())
+    })
+    .await
+    .expect_err("a stopped actor cannot acknowledge the crash fixture job");
+}
+
+#[tokio::test]
+async fn create_and_delete_replay_as_whole_multi_graph_transactions() {
+    for creating in [true, false] {
+        for partial in [false, true] {
+            let dir = Directory::empty();
+            let c = dir.open();
+            c.put_meta(PARENT, meta("parent")).await.unwrap();
+            let update = if creating {
+                sparql::update_create_child(
+                    PARENT,
+                    CHILD,
+                    "text/plain",
+                    "created",
+                    "tag",
+                    None,
+                    "nonce",
+                )
+                .unwrap()
+            } else {
+                c.create_child(PARENT, CHILD, meta("deleted"))
+                    .await
+                    .unwrap();
+                sparql::update_delete_resource_with_parent(CHILD, Some(PARENT)).unwrap()
+            };
+            leave_frame(&c, update, partial).await;
+            drop(c);
+            assert!(std::fs::metadata(dir.0.join("txn.log")).unwrap().len() > 0);
+            for _ in 0..2 {
+                let c = dir.open();
+                assert_eq!(c.exists(CHILD).await.unwrap(), creating);
+                assert_eq!(
+                    c.list_children(PARENT).await.unwrap(),
+                    if creating {
+                        vec![CHILD.to_string()]
+                    } else {
+                        vec![]
+                    }
+                );
+                if creating {
+                    assert_eq!(c.get_meta(CHILD).await.unwrap().blob_key, "created");
+                }
+            }
+            let c = dir.open();
+            c.create_child(PARENT, CHILD, meta("next")).await.unwrap();
+            drop(c);
+            let c = dir.open();
+            assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("next"));
+            assert_eq!(c.list_children(PARENT).await.unwrap(), [CHILD]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_uncommitted_multi_graph_frame_applies_nothing() {
+    for creating in [true, false] {
+        let dir = Directory::empty();
+        let c = dir.open();
+        c.put_meta(PARENT, meta("parent")).await.unwrap();
+        let update = if creating {
+            sparql::update_create_child(PARENT, CHILD, "text/plain", "new", "tag", None, "nonce")
+                .unwrap()
+        } else {
+            c.create_child(PARENT, CHILD, meta("old")).await.unwrap();
+            sparql::update_delete_resource_with_parent(CHILD, Some(PARENT)).unwrap()
+        };
+        leave_frame(&c, update, false).await;
+        drop(c);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.0.join("txn.log"))
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        for _ in 0..2 {
+            let c = dir.open();
+            assert_eq!(c.exists(CHILD).await.unwrap(), !creating);
+            assert_eq!(
+                c.list_children(PARENT).await.unwrap(),
+                if creating {
+                    vec![]
+                } else {
+                    vec![CHILD.to_string()]
+                }
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_commit_leaves_state_unchanged_and_actor_usable() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(CHILD, meta("before")).await.unwrap();
+    c.dispatch(|g| {
+        g.apply_failure = Some(sparq_engine::ApplyError {
+            applied: false,
+            message: "refused".into(),
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        c.put_meta(CHILD, meta("refused")).await,
+        Err(SparqError::Backend(_))
+    ));
+    assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("before"));
+    c.put_meta(CHILD, meta("after")).await.unwrap();
+    drop(c);
+    assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("after"));
+}
+
+#[tokio::test]
+async fn indeterminate_commit_stops_reads_writes_and_snapshots() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.dispatch(|g| {
+        g.apply_failure = Some(sparq_engine::ApplyError {
+            applied: true,
+            message: "injected".into(),
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let error = c.put_meta(CHILD, meta("uncertain")).await.unwrap_err();
+    assert!(
+        matches!(error, SparqError::Backend(ref e) if e.contains("indeterminate") && e.contains("restart to recover"))
+    );
+    for _ in 0..3 {
+        let errors = [
+            c.clone().get_meta(CHILD).await.unwrap_err(),
+            c.put_meta(CHILD, meta("later")).await.unwrap_err(),
+            c.exists(CHILD).await.unwrap_err(),
+            c.save(&dir.0).await.unwrap_err(),
+        ];
+        for error in errors {
+            assert!(
+                matches!(error, SparqError::Backend(ref e) if e.contains("restart to recover"))
+            );
+        }
+    }
+    drop(c);
+    assert!(!dir.open().exists(CHILD).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn concurrent_calls_during_actor_shutdown_all_resolve() {
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let dir = Directory::empty();
+    for round in 0..200 {
+        let c = dir.open();
+        let start = Arc::new(tokio::sync::Notify::new());
+        let ready = Arc::new(tokio::sync::Barrier::new(65));
+        let mut callers = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            let c = c.clone();
+            let start = Arc::clone(&start);
+            let ready = Arc::clone(&ready);
+            callers.spawn(async move {
+                // Register before the stop job wakes every contender at once.
+                let notified = start.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                ready.wait().await;
+                notified.await;
+                timeout(Duration::from_secs(5), async {
+                    for _ in 0..8 {
+                        let error = c.exists(CHILD).await.unwrap_err();
+                        assert!(matches!(error, SparqError::Backend(ref e) if e == ACTOR_STOPPED));
+                    }
+                })
+                .await
+                .expect("a shutdown caller did not receive ACTOR_STOPPED");
+            });
+        }
+        ready.wait().await;
+        let error = timeout(
+            Duration::from_secs(5),
+            c.dispatch(move |g| {
+                g.apply_failure = Some(sparq_engine::ApplyError {
+                    applied: true,
+                    message: "injected shutdown".into(),
+                });
+                let result = commit(g, "INSERT DATA { <urn:s> <urn:p> <urn:o> }", "shutdown");
+                // Release callers after stopped is set, racing the reply and receiver shutdown.
+                start.notify_waiters();
+                result
+            }),
+        )
+        .await
+        .expect("stop reply timed out")
+        .unwrap_err();
+        assert!(matches!(error, SparqError::Backend(ref e) if e.contains("indeterminate")));
+        while let Some(result) = callers.join_next().await {
+            result.unwrap_or_else(|error| panic!("shutdown round {round}: {error}"));
+        }
+        // The last-client drop joins the actor; it must not wait for an unserved job.
+        // A separate thread lets the timeout fail without blocking runtime shutdown.
+        let (joined_tx, joined_rx) = oneshot::channel();
+        std::thread::spawn(move || {
+            drop(c);
+            let _ = joined_tx.send(());
+        });
+        timeout(Duration::from_secs(5), joined_rx)
+            .await
+            .expect("actor join timed out")
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn materialization_failure_stops_the_actor_and_reopens_the_committed_frame() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    // Refuse manifest publication after the transaction frame is committed.
+    let blocker = dir.0.join("named.bin.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let error = c.create_child(PARENT, CHILD, meta("committed")).await;
+    assert!(matches!(
+        error,
+        Err(SparqError::Backend(ref e))
+            if e.contains("indeterminate") && e.contains("restart to recover")
+    ));
+    assert!(std::fs::metadata(dir.0.join("txn.log")).unwrap().len() > 0);
+    for error in [
+        c.exists(CHILD).await.unwrap_err(),
+        c.put_meta(CHILD, meta("later")).await.unwrap_err(),
+        c.save(&dir.0).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, SparqError::Backend(ref e) if e.contains("restart to recover")));
+    }
+    drop(c);
+    std::fs::remove_dir(blocker).unwrap();
+    for _ in 0..2 {
+        let c = dir.open();
+        assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("committed"));
+        assert_eq!(c.list_children(PARENT).await.unwrap(), [CHILD]);
+    }
+}
+
+#[tokio::test]
+async fn journal_cannot_repair_an_incomplete_named_snapshot() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(PARENT, meta("parent")).await.unwrap();
+    c.dispatch(|graph| {
+        graph
+            .ensure_named(&oxrdf::NamedNode::new(CHILD).unwrap().into())
+            .unwrap();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let update = sparql::update_create_child(
+        PARENT,
+        CHILD,
+        "text/plain",
+        "replayed",
+        "tag",
+        None,
+        "nonce",
+    )
+    .unwrap();
+    leave_frame(&c, update, false).await;
+    drop(c);
+    // Model a published manifest whose new snapshot was not fully persisted. Core
+    // opens every named snapshot before replaying the parent's transaction journal.
+    // This is a filesystem-state simulation, not an injected power loss.
+    let snapshot = dir.0.join("named/1/dict-meta.bin");
+    let saved = std::fs::read(&snapshot).unwrap();
+    std::fs::remove_file(&snapshot).unwrap();
+    let error = Graph::open(&dir.0)
+        .err()
+        .expect("incomplete named snapshot is refused");
+    assert_ne!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+    assert!(matches!(
+        EmbeddedSparqClient::open(&dir.0),
+        Err(SparqError::Backend(_))
+    ));
+    assert!(std::fs::metadata(dir.0.join("txn.log")).unwrap().len() > 0);
+    // Repairing that base snapshot lets the untouched frame recover both graphs.
+    std::fs::write(snapshot, saved).unwrap();
+    let c = dir.open();
+    assert_eq!(c.get_meta(CHILD).await.unwrap().blob_key, "replayed");
+    assert_eq!(c.list_children(PARENT).await.unwrap(), [CHILD]);
+}
+
+#[tokio::test]
+async fn a_whole_job_is_captured_before_committing() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    c.put_meta(CHILD, meta("before")).await.unwrap();
+    let valid = sparql::update_put_meta(CHILD, "text/plain", "after", "tag", None).unwrap();
+    let invalid = format!("{valid}; INSERT DATA {{ invalid }}");
+    assert!(c
+        .dispatch(move |g| commit(g, &invalid, "invalid batch"))
+        .await
+        .is_err());
+    assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("before"));
+    drop(c);
+    assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("before"));
+}
+
+#[tokio::test]
+async fn holds_intents_and_high_water_survive_recovery_and_further_writes() {
+    let dir = Directory::empty();
+    let store = CompositeStore::new(dir.open(), InMemoryBlobStore::new());
+    store
+        .write(PARENT, bytes::Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .create_in_container(
+            PARENT,
+            CHILD,
+            bytes::Bytes::from_static(b"held"),
+            "text/plain",
+        )
+        .await
+        .unwrap();
+    let held = store.hold(CHILD, "urn:holder").await.unwrap().unwrap();
+    let mut current = store
+        .write(CHILD, bytes::Bytes::from_static(b"current"), "text/plain")
+        .await
+        .unwrap();
+    let intents = "urn:x-sparq-lws:intents:test/";
+    let intent = "urn:x-sparq-lws:intents:test/change";
+    store
+        .write(intents, bytes::Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let mut intent_meta = store
+        .create_in_container(
+            intents,
+            intent,
+            bytes::Bytes::from_static(b"{\"undo\":[]}"),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    // The RDF timestamp contract intentionally stores whole seconds.
+    for expected in [&mut current, &mut intent_meta] {
+        expected.last_modified = expected.last_modified.and_then(|time| {
+            timestamp::to_xsd_datetime(time).and_then(|value| timestamp::from_xsd_datetime(&value))
+        });
+    }
+    let marker = "https://pod.example/.lws/subscriptions/#high-water";
+    store.raise_marker(marker, 42).await.unwrap();
+    let blob = std::sync::Arc::try_unwrap(store.blob)
+        .ok()
+        .expect("sole blob handle");
+    drop(store.sparq);
+    let store = CompositeStore::new(dir.open(), blob);
+    assert_eq!(store.meta(CHILD).await.unwrap(), Some(current));
+    assert_eq!(store.meta(intent).await.unwrap(), Some(intent_meta));
+    assert_eq!(store.list_children(intents).await.unwrap().len(), 1);
+    let holds = store.holds().await.unwrap();
+    assert_eq!(holds.len(), 1);
+    assert_eq!(holds[0].0, "urn:holder");
+    assert_eq!(holds[0].1.blob_key, held.blob_key);
+    assert_eq!(
+        store.read_marker(marker).await.unwrap().as_deref(),
+        Some("42")
+    );
+    store.release(&held, "urn:holder").await.unwrap();
+    store.delete(intent, Some(intents)).await.unwrap();
+    store.raise_marker(marker, 84).await.unwrap();
+    let blob = std::sync::Arc::try_unwrap(store.blob)
+        .ok()
+        .expect("sole blob handle");
+    drop(store.sparq);
+    let store = CompositeStore::new(dir.open(), blob);
+    assert!(store.holds().await.unwrap().is_empty());
+    assert!(!store.exists(intent).await.unwrap());
+    assert!(store.list_children(intents).await.unwrap().is_empty());
+    assert_eq!(
+        store.read_marker(marker).await.unwrap().as_deref(),
+        Some("84")
+    );
+    assert_eq!(
+        store.read(CHILD).await.unwrap().body,
+        bytes::Bytes::from_static(b"current")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_delete_returns_exactly_the_removed_key_under_concurrent_overwrite() {
+    let dir = Directory::empty();
+    let embedded = dir.open();
+    for client in [
+        Arc::new(embedded.clone()) as Arc<dyn SparqClient>,
+        Arc::new(InMemorySparqClient::new()) as Arc<dyn SparqClient>,
+    ] {
+        client.put_meta(PARENT, meta("parent")).await.unwrap();
+        for _ in 0..24 {
+            client
+                .create_child(PARENT, CHILD, meta("old"))
+                .await
+                .unwrap();
+            let writer = client.clone();
+            let deleter = client.clone();
+            let write = tokio::spawn(async move {
+                writer
+                    .create_child(PARENT, CHILD, meta("new"))
+                    .await
+                    .unwrap();
+            });
+            let delete =
+                tokio::spawn(
+                    async move { deleter.delete_resource(CHILD, Some(PARENT)).await.unwrap() },
+                );
+            write.await.unwrap();
+            let key = delete.await.unwrap().unwrap();
+            match key.as_str() {
+                "old" => {
+                    assert_eq!(client.get_meta(CHILD).await.unwrap(), meta("new"));
+                    assert_eq!(client.list_children(PARENT).await.unwrap(), [CHILD]);
+                }
+                "new" => {
+                    assert!(!client.exists(CHILD).await.unwrap());
+                    assert!(client.list_children(PARENT).await.unwrap().is_empty());
+                }
+                _ => panic!("delete returned a key it did not remove: {key}"),
+            }
+        }
+        client.delete_resource(CHILD, Some(PARENT)).await.unwrap();
+        assert_eq!(
+            client.delete_resource(CHILD, Some(PARENT)).await.unwrap(),
+            None
+        );
+        client
+            .create_child(PARENT, CHILD, meta("parentless"))
+            .await
+            .unwrap();
+        assert_eq!(
+            client.delete_resource(CHILD, None).await.unwrap(),
+            Some("parentless".into())
+        );
+        // An absent record still allows a stale edge to be detached.
+        assert_eq!(
+            client.delete_resource(CHILD, Some(PARENT)).await.unwrap(),
+            None
+        );
+        assert!(client.list_children(PARENT).await.unwrap().is_empty());
+    }
+    drop(embedded);
+    assert!(!dir.open().exists(CHILD).await.unwrap());
+    assert!(dir.open().list_children(PARENT).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn composite_delete_delegates_one_atomic_index_job_and_reclaims_its_key() {
+    let c = EmbeddedSparqClient::in_memory().unwrap();
+    let counted = CountingSparqClient::new(c.clone(), BackendCounters::new());
+    let store = CompositeStore::new(counted, InMemoryBlobStore::new());
+    store
+        .write(PARENT, bytes::Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    let removed = store
+        .create_in_container(
+            PARENT,
+            CHILD,
+            bytes::Bytes::from_static(b"removed"),
+            "text/plain",
+        )
+        .await
+        .unwrap();
+    let unrelated = store
+        .write(
+            "https://pod.example/other",
+            bytes::Bytes::from_static(b"other"),
+            "text/plain",
+        )
+        .await
+        .unwrap();
+    let before = c.engine_round_trips();
+    store.delete(CHILD, Some(PARENT)).await.unwrap();
+    // One delete job, one reclaim admission, one reclaim completion. The wrapper must
+    // forward the atomic override instead of invoking its default's three separate jobs.
+    assert_eq!(c.engine_round_trips() - before, 3);
+    assert!(!store.blob.exists(&removed.blob_key).await.unwrap());
+    assert!(store.blob.exists(&unrelated.blob_key).await.unwrap());
+    assert!(!c.exists(CHILD).await.unwrap());
+    assert!(c.list_children(PARENT).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_saves_remove_only_empty_directories_they_created() {
+    let dir = Directory::empty();
+    let c = dir.open();
+    let destination = dir.0.join("new/deep");
+    assert!(c.save(&destination).await.is_err());
+    assert!(!dir.0.join("new").exists());
+    std::fs::create_dir(dir.0.join("kept")).unwrap();
+    assert!(c.save(&dir.0.join("kept/new/deep")).await.is_err());
+    assert!(dir.0.join("kept").is_dir());
+    assert!(!dir.0.join("kept/new").exists());
+    let blocker = dir.0.join("file");
+    std::fs::write(&blocker, b"existing").unwrap();
+    assert!(c.save(&dir.0.join("new/../file/deep")).await.is_err());
+    assert!(!dir.0.join("new").exists());
+    assert_eq!(std::fs::read(blocker).unwrap(), b"existing");
+}
+
+#[test]
+fn directory_setup_reports_file_destinations_and_cleans_created_directories() {
+    let dir = Directory::empty();
+    let file = dir.0.join("destination");
+    std::fs::write(&file, b"existing").unwrap();
+    {
+        let mut created = SaveDirectories::default();
+        assert!(created.create(&file).is_err());
+        assert!(created.create(&file.join("child")).is_err());
+        let nested = dir.0.join("new/deep");
+        created.create(&nested).unwrap();
+        assert!(nested.is_dir());
+    }
+    assert!(!dir.0.join("new").exists());
+    assert_eq!(std::fs::read(&file).unwrap(), b"existing");
+}
+
+#[test]
+fn final_client_drop_finishes_and_releases_the_directory() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    let (closed, ready) = std::sync::mpsc::channel();
+    let dropping = std::thread::spawn(move || {
+        drop(client);
+        let _ = closed.send(());
+    });
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("final client dropped");
+    dropping.join().unwrap();
+    let reopened = dir.open();
+    drop(reopened);
+}
+
+fn dataset_terms(graph: &Graph) -> Vec<(Option<oxrdf::Term>, Vec<[oxrdf::Term; 3]>)> {
+    fn triples(graph: &Graph) -> Vec<[oxrdf::Term; 3]> {
+        let mut rows: Vec<_> = graph
+            .iter_ids()
+            .map(|row| row.map(|id| graph.dict().term(id)))
+            .collect();
+        rows.sort_by_cached_key(|row| format!("{row:?}"));
+        rows
+    }
+    let mut rows = vec![(None, triples(graph))];
+    rows.extend(
+        graph
+            .named()
+            .iter()
+            .map(|(name, graph)| (Some(name.clone()), triples(graph))),
+    );
+    rows.sort_by_cached_key(|(name, _)| format!("{name:?}"));
+    rows
+}
+
+#[test]
+fn lws_builder_effects_match_full_forks() {
+    let parent = sparql::update_put_meta(PARENT, "text/turtle", "parent", "parent", None).unwrap();
+    let child = sparql::update_put_meta(CHILD, "text/plain", "child", "child", None).unwrap();
+    let body = sparql::insert_body_data(
+        CHILD,
+        &[(
+            "urn:s".into(),
+            "urn:p".into(),
+            sparql::BodyObject::Iri("urn:o".into()),
+        )],
+    )
+    .unwrap();
+    let corpus = [
+        parent.clone(),
+        child.clone(),
+        body,
+        sparql::update_put_meta(
+            CHILD,
+            "text/plain",
+            "new",
+            "new",
+            Some("2026-01-01T00:00:00Z"),
+        )
+        .unwrap(),
+        sparql::update_create_child(PARENT, CHILD, "text/plain", "new", "new", None, "create")
+            .unwrap(),
+        sparql::update_create_child_fenced(
+            PARENT,
+            CHILD,
+            "text/plain",
+            "new",
+            "new",
+            None,
+            "create",
+            0,
+        )
+        .unwrap(),
+        sparql::update_delete_container_if_empty(PARENT, None, "delete").unwrap(),
+        sparql::update_delete_container_if_empty_fenced(CHILD, Some(PARENT), "delete", 0).unwrap(),
+        sparql::update_put_meta_fenced(CHILD, "text/plain", "new", "new", None, "put", 0).unwrap(),
+        sparql::update_delete_resource_fenced(CHILD, "delete", 0).unwrap(),
+        sparql::update_delete_resource_with_parent_fenced(CHILD, Some(PARENT), "delete", 0)
+            .unwrap(),
+        sparql::update_remove_child_fenced(PARENT, CHILD, "detach", 0).unwrap(),
+        sparql::update_begin_epoch(1, "start"),
+        sparql::update_fence("create"),
+        sparql::update_remove_child(PARENT, CHILD).unwrap(),
+        sparql::update_delete_resource(CHILD).unwrap(),
+        sparql::update_end_reclaim("unreferenced"),
+    ];
+    for populated in [false, true] {
+        let mut base = Graph::load_str("", "ntriples").unwrap();
+        if populated {
+            sparq_engine::update_in_place(&mut base, &format!("{parent}; {child}")).unwrap();
+        }
+        for update in &corpus {
+            let algebra = sparq_engine::parse_update_rec2013(update).unwrap();
+            let names = sparq_engine::update_graph_scope(&algebra).expect("concrete LWS builder");
+            let mut scoped = base.fork_scoped(&names);
+            let mut full = base.fork();
+            let budget = sparq_engine::QueryBudget::unlimited();
+            let a = sparq_engine::update_in_place_algebra_capturing(
+                &mut scoped,
+                &algebra,
+                None,
+                None,
+                &budget,
+            )
+            .unwrap();
+            let b = sparq_engine::update_in_place_algebra_capturing(
+                &mut full, &algebra, None, None, &budget,
+            )
+            .unwrap();
+            assert_eq!(a, b, "{update}");
+            let mut replay = base.fork();
+            sparq_engine::apply_effects(&mut replay, &a).unwrap();
+            assert_eq!(dataset_terms(&replay), dataset_terms(&full), "{update}");
+        }
+    }
+    // Reclaim admission examines references in every named graph.
+    let reclaim = sparq_engine::parse_update_rec2013(&sparql::update_begin_reclaim("key")).unwrap();
+    assert_eq!(sparq_engine::update_graph_scope(&reclaim), None);
+}
+
+#[tokio::test]
+async fn durable_child_creation_does_not_fork_the_container() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    client.put_meta(PARENT, meta("container")).await.unwrap();
+    let sibling = "https://pod.example/c/sibling";
+    client.create_child(PARENT, sibling, meta("sibling")).await.unwrap();
+    client
+        .dispatch(|_| {
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    client.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    client
+        .dispatch(|_| {
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(client);
+    let reopened = dir.open();
+    assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("child"));
+    assert_eq!(reopened.get_meta(sibling).await.unwrap(), meta("sibling"));
+    let mut children = reopened.list_children(PARENT).await.unwrap();
+    children.sort_unstable();
+    assert_eq!(children, [CHILD, sibling]);
+}
+
+#[tokio::test]
+async fn durable_single_resource_commit_forks_only_named_slots() {
+    let dir = Directory(std::env::temp_dir().join(format!(
+        "lws-scoped-fork-{}-{}",
+        std::process::id(),
+        next_nonce(),
+    )));
+    let mut data = String::new();
+    for i in 0..1000 {
+        data.push_str(&format!(
+            "<urn:s> <urn:p> \"{i}\" <https://pod.example/r{i}> .\n"
+        ));
+    }
+    Graph::load_dataset(&data, "nquads")
+        .unwrap()
+        .save(&dir.0)
+        .unwrap();
+    let client = dir.open();
+    client
+        .dispatch(|_| {
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    client
+        .put_meta("https://pod.example/r999", meta("after"))
+        .await
+        .unwrap();
+    client
+        .dispatch(|graph| {
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 1);
+            assert_eq!(graph.named().len(), 1000);
+            assert_eq!(
+                graph
+                    .named_graph(
+                        &oxrdf::NamedNode::new("https://pod.example/r0")
+                            .unwrap()
+                            .into()
+                    )
+                    .unwrap()
+                    .len(),
+                1
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // An enumeration operation takes the full-fork branch on the same durable path.
+    client
+        .dispatch(|graph| {
+            commit(graph, "CLEAR NAMED", "scoped fallback")?;
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 1000);
+            assert!(graph.named().iter().all(|(_, graph)| graph.is_empty()));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn resource_removal_preserves_unrelated_graph_files() {
+    // Each entry point removes the same record; none needs to republish another graph's files.
+    for operation in ["metadata", "resource", "member"] {
+        let dir = Directory::empty();
+        let c = dir.open();
+        c.put_meta(PARENT, meta("parent")).await.unwrap();
+        c.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+        c.actor.call(|graph| commit(graph,
+            &format!("INSERT DATA {{ GRAPH <{CHILD}> {{ <urn:subject> <urn:predicate> <urn:object> }} }}"),
+            "seed resource statements")).await.unwrap();
+        let sibling = "https://pod.example/unrelated";
+        c.put_meta(sibling, meta("sibling")).await.unwrap();
+        let slot = c
+            .actor
+            .call(move |graph| {
+                Ok(graph
+                    .named()
+                    .iter()
+                    .position(|(name, _)| {
+                        name == &oxrdf::Term::NamedNode(oxrdf::NamedNode::new(sibling).unwrap())
+                    })
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+        let files = dir.0.join("named").join(slot.to_string());
+        let snapshot = || -> Option<std::collections::BTreeMap<String, Vec<u8>>> {
+            std::fs::read_dir(&files)
+                .ok()?
+                .map(|entry| {
+                    let entry = entry.ok()?;
+                    Some((
+                        entry.file_name().to_str()?.to_string(),
+                        std::fs::read(entry.path()).ok()?,
+                    ))
+                })
+                .collect()
+        };
+        let before = snapshot().expect("unrelated graph's files");
+        assert!(before.get("wal.log").is_some_and(|bytes| !bytes.is_empty()));
+        match operation {
+            "metadata" => c.delete_meta(CHILD).await.unwrap(),
+            "resource" => {
+                assert_eq!(
+                    c.delete_resource(CHILD, None).await.unwrap(),
+                    Some("child".into())
+                );
+            }
+            "member" => {
+                assert_eq!(
+                    c.delete_resource(CHILD, Some(PARENT)).await.unwrap(),
+                    Some("child".into())
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            snapshot(),
+            Some(before),
+            "unrelated graph changed after {operation}"
+        );
+        assert!(!c.exists(CHILD).await.unwrap());
+        assert!(
+            c.actor
+                .call(|graph| Ok(graph
+                    .named_graph(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new(CHILD).unwrap()
+                    ))
+                    .is_none()))
+                .await
+                .unwrap(),
+            "removed resource's named-graph slot remains after {operation}"
+        );
+        assert_eq!(c.get_meta(sibling).await.unwrap(), meta("sibling"));
+        drop(c);
+        let c = dir.open();
+        assert!(
+            !c.exists(CHILD).await.unwrap(),
+            "removed record stays absent after {operation}"
+        );
+        assert!(
+            c.actor
+                .call(|graph| Ok(graph
+                    .named_graph(&oxrdf::Term::NamedNode(
+                        oxrdf::NamedNode::new(CHILD).unwrap()
+                    ))
+                    .is_none()))
+                .await
+                .unwrap(),
+            "removed resource's named-graph slot returns after reopening {operation}"
+        );
+        assert_eq!(c.get_meta(sibling).await.unwrap(), meta("sibling"));
+        if operation == "member" {
+            assert!(c.list_children(PARENT).await.unwrap().is_empty());
+        }
+        c.create_child(PARENT, CHILD, meta("recreated"))
+            .await
+            .unwrap();
+        assert_eq!(c.get_meta(CHILD).await.unwrap(), meta("recreated"));
+    }
+}
+
+#[tokio::test]
+async fn history_primitives_recover_whole_transactions() {
+    use crate::store::history::{version_dir, TrashFields, VersionFields, TRASH};
+    for operation in ["replace", "trash", "restore", "restore-minted"] {
+        for failure in [None, Some(false), Some(true)] {
+            let dir = Directory::empty();
+            let c = dir.open();
+            let blob = InMemoryBlobStore::new();
+            for key in ["parent", "older", "before", "after"] {
+                blob.put(key, bytes::Bytes::copy_from_slice(key.as_bytes()))
+                    .await
+                    .unwrap();
+            }
+            c.put_meta(PARENT, meta("parent")).await.unwrap();
+            c.create_child(
+                PARENT,
+                CHILD,
+                meta(if operation == "replace" {
+                    "before"
+                } else {
+                    "older"
+                }),
+            )
+            .await
+            .unwrap();
+            let member = format!("{TRASH}0123456789abcdef0123456789abcdef");
+            let fields = TrashFields {
+                original: CHILD.into(),
+                trashed_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(456),
+                deleted_by: Some("https://alice.example/#me".into()),
+                deleter_could_read: true,
+            };
+            let version_member = format!("{}retained", version_dir(CHILD));
+            if operation != "replace" {
+                c.replace_meta_retaining(
+                    CHILD,
+                    meta("before"),
+                    &version_member,
+                    VersionFields {
+                        original: CHILD.into(),
+                        max_versions: 20,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let target = if operation == "restore-minted" {
+                format!("{PARENT}minted")
+            } else {
+                CHILD.to_string()
+            };
+            if operation.starts_with("restore") {
+                c.move_to_trash(CHILD, Some(PARENT), &member, fields.clone())
+                    .await
+                    .unwrap();
+            }
+            if let Some(applied) = failure {
+                c.dispatch(move |g| {
+                    g.apply_failure = Some(sparq_engine::ApplyError {
+                        applied,
+                        message: "injected history commit interruption".into(),
+                    });
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+            let result = match operation {
+                "replace" => c
+                    .replace_meta_retaining(
+                        CHILD,
+                        meta("after"),
+                        &format!("{}0123456789abcdef0123456789abcdef", version_dir(CHILD)),
+                        VersionFields {
+                            original: CHILD.into(),
+                            max_versions: 20,
+                        },
+                    )
+                    .await
+                    .map(|_| ()),
+                "trash" => c.move_to_trash(CHILD, Some(PARENT), &member, fields).await,
+                "restore" | "restore-minted" => {
+                    c.restore_from_trash(&member, &target, PARENT).await
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(result.is_ok(), failure.is_none());
+            drop(c);
+            let recovered = dir.open();
+            let restored_target = if operation.starts_with("restore") {
+                &target
+            } else {
+                CHILD
+            };
+            let live = recovered.exists(restored_target).await.unwrap();
+            let trash = recovered.trash_entries().await.unwrap();
+            assert_eq!(
+                usize::from(live) + trash.len(),
+                1,
+                "{operation}: a record exists in exactly one place"
+            );
+            for key in recovered.referenced_blob_keys().await.unwrap() {
+                assert!(
+                    blob.exists(&key).await.unwrap(),
+                    "{operation}: named bytes must be present"
+                );
+            }
+            if operation == "replace" {
+                assert_eq!(
+                    recovered.versions(Some(CHILD)).await.unwrap().len(),
+                    usize::from(failure.is_none())
+                );
+                assert_eq!(
+                    recovered.get_meta(CHILD).await.unwrap().blob_key,
+                    if failure.is_none() { "after" } else { "before" }
+                );
+            } else {
+                let expected_live = operation.starts_with("restore") == failure.is_none();
+                assert_eq!(live, expected_live);
+                let owner = if live { restored_target } else { &member };
+                let entries = recovered.versions(Some(owner)).await.unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].member.starts_with(&version_dir(owner)));
+                assert_eq!(entries[0].meta.blob_key, "older");
+                assert_eq!(recovered.versions(None).await.unwrap(), entries);
+                assert_eq!(
+                    recovered
+                        .version_entry(&version_member)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    owner == CHILD
+                );
+                assert_eq!(
+                    recovered
+                        .list_children(PARENT)
+                        .await
+                        .unwrap()
+                        .contains(&restored_target.to_string()),
+                    expected_live
+                );
+            }
+        }
+    }
+}
+
+fn group_update(key: &str) -> String {
+    let meta = meta(key);
+    let modified = meta.last_modified.and_then(timestamp::to_xsd_datetime);
+    sparql::update_put_meta(
+        CHILD,
+        &meta.content_type,
+        &meta.blob_key,
+        &meta.etag,
+        modified.as_deref(),
+    )
+    .unwrap()
+}
+
+fn group_block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[test]
+fn queued_write_and_read_replies_wait_for_the_whole_group() {
+    let dir = Directory::empty();
+    let graph = Graph::open(&dir.0).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let computed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let replied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for i in 0..9 {
+        let computed = computed.clone();
+        let replied = replied.clone();
+        let journal = dir.0.join("txn.log");
+        tx.send(Job {
+            barrier: false,
+            run: Run::closure(move |graph| {
+                assert_eq!(
+                    replied.load(Ordering::SeqCst),
+                    0,
+                    "a reply escaped before the group completed"
+                );
+                if i == 4 {
+                    assert!(sparq_engine::ask(
+                        graph,
+                        "ASK { GRAPH <https://pod.example/c/item> { ?s ?p ?o } }"
+                    )
+                    .unwrap());
+                } else {
+                    let update = group_update(&format!("group-{i}"));
+                    commit(graph, &update, "group-test").unwrap();
+                }
+                computed.fetch_add(1, Ordering::SeqCst);
+                Box::new(move |error| {
+                    assert!(error.is_none(), "{error:?}");
+                    assert_eq!(computed.load(Ordering::SeqCst), 9);
+                    assert!(
+                        std::fs::metadata(&journal).unwrap().len() > 0,
+                        "reply preceded the journal barrier"
+                    );
+                    assert_eq!(replied.fetch_add(1, Ordering::SeqCst), i);
+                })
+            }),
+        })
+        .ok()
+        .unwrap();
+    }
+    drop(tx);
+    actor_loop(graph, rx);
+    assert_eq!(replied.load(Ordering::SeqCst), 9);
+    group_block_on(async {
+        assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("group-8"));
+    });
+}
+
+#[test]
+fn failed_group_errors_every_reply_and_stops_before_the_next_job() {
+    let dir = Directory::empty();
+    group_block_on(async {
+        let client = dir.open();
+        client
+            .put_meta(CHILD, meta("durable-before"))
+            .await
+            .unwrap();
+    });
+    let graph = Graph::open(&dir.0).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for i in 0..8 {
+        let errors = errors.clone();
+        tx.send(Job {
+            barrier: false,
+            run: Run::closure(move |graph| {
+                if i == 4 {
+                    assert!(sparq_engine::ask(
+                        graph,
+                        "ASK { GRAPH <https://pod.example/c/item> { ?s ?p ?o } }"
+                    )
+                    .unwrap());
+                } else {
+                    let update = group_update(&format!("uncommitted-{i}"));
+                    commit(graph, &update, "group-test").unwrap();
+                }
+                if i == 7 {
+                    // Refuse the real commit_group before it writes its buffered frames.
+                    graph.poison_txn();
+                }
+                Box::new(move |error| {
+                    assert!(matches!(error, Some(SparqError::Backend(_))));
+                    assert_eq!(errors.fetch_add(1, Ordering::SeqCst), i);
+                })
+            }),
+        })
+        .ok()
+        .unwrap();
+    }
+    tx.send(Job {
+        barrier: true,
+        run: Run::closure(|_| panic!("actor served a later job after failed group commit")),
+    })
+    .ok()
+    .unwrap();
+    actor_loop(graph, rx);
+    assert_eq!(errors.load(Ordering::SeqCst), 8);
+    assert!(tx.is_closed());
+    group_block_on(async {
+        assert_eq!(
+            dir.open().get_meta(CHILD).await.unwrap(),
+            meta("durable-before")
+        );
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_concurrent_children_equal_the_acknowledged_listing() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    client.put_meta(PARENT, meta("parent")).await.unwrap();
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..128 {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let child = format!("{PARENT}child-{i}");
+            client
+                .create_child(PARENT, &child, meta(&format!("child-{i}")))
+                .await
+                .unwrap();
+            child
+        });
+    }
+    let mut acknowledged = std::collections::BTreeSet::new();
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while let Some(result) = tasks.join_next().await {
+            assert!(acknowledged.insert(result.unwrap()));
+        }
+    })
+    .await
+    .expect("every writer receives a definite response");
+    assert_eq!(acknowledged.len(), 128);
+    assert_eq!(
+        client
+            .list_children(PARENT)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        acknowledged
+    );
+    drop(client);
+    let reopened = dir.open();
+    assert_eq!(
+        reopened
+            .list_children(PARENT)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>(),
+        acknowledged
+    );
+    for child in acknowledged {
+        let key = child.strip_prefix(PARENT).unwrap();
+        assert_eq!(reopened.get_meta(&child).await.unwrap(), meta(key));
+    }
+}
+
+#[test]
+fn busy_queue_releases_each_bounded_group_without_waiting_for_arrivals() {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let computed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let replied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for i in 0..130 {
+        let computed = computed.clone();
+        let replied = replied.clone();
+        tx.send(Job {
+            barrier: false,
+            run: Run::closure(move |_| {
+                computed.fetch_add(1, Ordering::SeqCst);
+                Box::new(move |error| {
+                    assert!(error.is_none());
+                    let end = (16 * (i / 16 + 1)).min(130);
+                    assert_eq!(computed.load(Ordering::SeqCst), end);
+                    replied.fetch_add(1, Ordering::SeqCst);
+                })
+            }),
+        })
+        .ok()
+        .unwrap();
+    }
+    drop(tx);
+    actor_loop(Graph::new(), rx);
+    assert_eq!(replied.load(Ordering::SeqCst), 130);
+}
+
+#[tokio::test]
+async fn queued_compaction_is_a_barrier_between_write_groups() {
+    async fn queue<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    let dir = Directory::empty();
+    let client = dir.open();
+    let (started, ready) = oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    client
+        .actor
+        .tx
+        .send(Job {
+            barrier: true,
+            run: Run::closure(move |_| {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+                Box::new(|_| {})
+            }),
+        })
+        .ok()
+        .unwrap();
+    ready.await.unwrap();
+    let mut first = Box::pin(client.put_meta(CHILD, meta("first")));
+    let mut second = Box::pin(client.put_meta(CHILD, meta("second")));
+    let mut compact = Box::pin(client.compact());
+    let mut last = Box::pin(client.put_meta(CHILD, meta("last")));
+    queue(first.as_mut()).await;
+    queue(second.as_mut()).await;
+    queue(compact.as_mut()).await;
+    queue(last.as_mut()).await;
+    release.send(()).unwrap();
+    let (first, second, compact, last) = tokio::join!(first, second, compact, last);
+    first.unwrap();
+    second.unwrap();
+    compact.unwrap();
+    last.unwrap();
+    drop(client);
+    assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta("last"));
+}
+
+#[test]
+fn panic_mid_group_fails_all_requests_and_discards_staged_writes() {
+    let dir = Directory::empty();
+    group_block_on(async {
+        dir.open()
+            .put_meta(CHILD, meta("durable-before-panic"))
+            .await
+            .unwrap();
+    });
+    let graph = Graph::open(&dir.0).unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut receivers = Vec::new();
+    for i in 0..9 {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        receivers.push(reply_rx);
+        let errors = errors.clone();
+        tx.send(Job {
+            barrier: false,
+            run: Run::closure(move |graph| {
+                assert!(i <= 4, "a job ran after the panic");
+                if i == 4 {
+                    panic!("deliberate mid-group panic");
+                }
+                commit(graph, &group_update(&format!("staged-{i}")), "panic-test").unwrap();
+                Box::new(move |error| {
+                    assert_eq!(errors.fetch_add(1, Ordering::SeqCst), i);
+                    let _ = reply_tx.send(error);
+                })
+            }),
+        })
+        .ok()
+        .unwrap();
+    }
+    actor_loop(graph, rx);
+    assert!(tx.is_closed());
+    assert_eq!(errors.load(Ordering::SeqCst), 4);
+    group_block_on(async {
+        for (i, receiver) in receivers.into_iter().enumerate() {
+            if i < 4 {
+                assert!(matches!(receiver.await, Ok(Some(SparqError::Backend(_)))));
+            } else {
+                assert!(receiver.await.is_err(), "an uncompleted job replied");
+            }
+        }
+        assert_eq!(
+            dir.open().get_meta(CHILD).await.unwrap(),
+            meta("durable-before-panic")
+        );
+    });
+}
+
+#[test]
+fn lone_job_replies_without_waiting_for_another_arrival() {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(Job {
+        barrier: false,
+        run: Run::closure(move |_| Box::new(move |error| reply_tx.send(error).unwrap())),
+    })
+    .ok()
+    .unwrap();
+    let actor = std::thread::spawn(move || actor_loop(Graph::new(), rx));
+    let result = reply_rx.recv_timeout(std::time::Duration::from_secs(10));
+    drop(tx);
+    actor.join().unwrap();
+    assert!(result.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn public_write_and_read_results_wait_for_group_commit() {
+    async fn pending<F: std::future::Future>(mut future: std::pin::Pin<&mut F>) {
+        std::future::poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    for fail in [false, true] {
+        let dir = Directory::empty();
+        let client = dir.open();
+        client.put_meta(CHILD, meta("durable-before-public")).await.unwrap();
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        client
+            .actor
+            .tx
+            .send(Job {
+                barrier: true,
+                run: Run::closure(move |_| {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Box::new(|_| {})
+                }),
+            })
+            .ok()
+            .unwrap();
+        ready.await.unwrap();
+        let mut first = Box::pin(client.put_meta(CHILD, meta("first-public")));
+        let mut read = Box::pin(client.get_meta(CHILD));
+        let mut last = Box::pin(client.put_meta(CHILD, meta("last-public")));
+        pending(first.as_mut()).await;
+        pending(read.as_mut()).await;
+        pending(last.as_mut()).await;
+        let (computed, reached) = oneshot::channel();
+        let (commit_group, before_commit) = std::sync::mpsc::channel();
+        client
+            .actor
+            .tx
+            .send(Job {
+                barrier: false,
+                run: Run::closure(move |graph| {
+                    computed.send(()).unwrap();
+                    before_commit.recv().unwrap();
+                    if fail {
+                        graph.poison_txn();
+                    }
+                    Box::new(|_| {})
+                }),
+            })
+            .ok()
+            .unwrap();
+        release.send(()).unwrap();
+        reached.await.unwrap();
+        pending(first.as_mut()).await;
+        pending(read.as_mut()).await;
+        pending(last.as_mut()).await;
+        commit_group.send(()).unwrap();
+        let (first, read, last) = tokio::join!(first, read, last);
+        if fail {
+            assert!(matches!(first, Err(SparqError::Backend(_))));
+            assert!(matches!(read, Err(SparqError::Backend(_))));
+            assert!(matches!(last, Err(SparqError::Backend(_))));
+            assert!(client.get_meta(CHILD).await.is_err());
+        } else {
+            first.unwrap();
+            assert_eq!(read.unwrap(), meta("first-public"));
+            last.unwrap();
+        }
+        drop(client);
+        let key = if fail { "durable-before-public" } else { "last-public" };
+        assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta(key));
+    }
+}

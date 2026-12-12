@@ -10,12 +10,12 @@
 //! ([`sparq_geo::geosparql_rewrite`], gated behind the `geosparql_rewrite`
 //! feature, sq-wf9qg): parse → rewrite the property pattern into a
 //! default-geometry resolution + matching `geof:` FILTER → execute on the REAL
-//! engine → compare the bound feature set.
+//! engine → compare the bound feature and geometry nodes.
 //!
 //! Each case asserts THREE invariants, so a pass is load-bearing, not cosmetic:
 //!
 //! 1. **result-equivalence** — the rewritten property form binds EXACTLY the
-//!    features the authoritative lexical relation (`geof::lex::*`, the same
+//!    spatial objects the authoritative lexical relation (`geof::lex::*`, the same
 //!    DE-9IM evaluation the FILTER functions use) says it should. The expected
 //!    set is DERIVED from that oracle, never hand-typed, so the ratchet can never
 //!    drift from the relation semantics.
@@ -41,10 +41,7 @@
 //!
 //! * The official OGC CITE / TEAM-Engine suite (live-endpoint HTTP harness) — not
 //!   vendored, as the topology ratchet header records.
-//! * Property forms over geometries resolved through serializations OTHER than
-//!   `geo:asWKT` (e.g. a `geo:asGML`-only default geometry) — the resolution path
-//!   the rewrite emits is `(geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT`;
-//!   GML-only-default features are out of this corpus (bead `sq-cbe4t`).
+//! * GML serialization, covered separately in `tests/query_rewrite.rs`.
 
 use sparq_core::Graph;
 use sparq_engine::{query, query_prepared, with_functions, PreparedQuery};
@@ -54,10 +51,7 @@ use sparq_geo::{geof_registry, geosparql_rewrite, GeoError};
 /// sq-wf9qg — pass-count FLOOR for the OGC GeoSPARQL query-rewrite
 /// conformance cases. A ratchet: it may only RISE. This is the ACTUAL measured
 /// pass count of [`CASES`] expanded across the query orientations the harness
-/// drives; raising it is a deliberate act when cases are added. The remainder of
-/// the `/conf/query-rewrite-extension` space (CITE suite, non-WKT default
-/// serializations) is TRACKED in the module header, NOT asserted — an honest
-/// floor, no skip-laundering.
+/// drives; raising it is a deliberate act when cases are added.
 ///
 /// MEASURED: the 24 cases in [`CASES`] (19 original + 5 added in sq-lk3aw.2:
 /// `sfCrosses`, `ehEquals`, `ehCovers`, `rcc8eq`, `rcc8tppi`), each driven in
@@ -219,9 +213,8 @@ fn corpus_ttl(features: &[Feature]) -> String {
     ttl
 }
 
-/// The feature names the lexical oracle says satisfy `relation(var, fixed)` when
-/// the variable is the SUBJECT (`?f geo:R ex:fixed`).
-fn expected_subject_side(case: &Case) -> Vec<String> {
+/// Each qualifying WKT in the corpus represents two nodes with the same geometry.
+fn expected_spatial_objects(case: &Case, subject_is_variable: bool) -> Vec<String> {
     let rel = relation_for(case.relation);
     let fixed_wkt = case
         .features
@@ -232,35 +225,22 @@ fn expected_subject_side(case: &Case) -> Vec<String> {
     let mut out: Vec<String> = case
         .features
         .iter()
-        .filter(|f| rel(f.wkt, fixed_wkt).expect("oracle relation evaluates"))
-        .map(|f| format!("<http://example.org/{}>", f.name))
-        .collect();
-    out.sort();
-    out
-}
-
-/// The feature names the lexical oracle says satisfy `relation(fixed, var)` when
-/// the variable is the OBJECT (`ex:fixed geo:R ?f`).
-fn expected_object_side(case: &Case) -> Vec<String> {
-    let rel = relation_for(case.relation);
-    let fixed_wkt = case
-        .features
-        .iter()
-        .find(|f| f.name == case.fixed)
-        .expect("fixed operand is in the corpus")
-        .wkt;
-    let mut out: Vec<String> = case
-        .features
-        .iter()
-        .filter(|f| rel(fixed_wkt, f.wkt).expect("oracle relation evaluates"))
-        .map(|f| format!("<http://example.org/{}>", f.name))
+        .filter(|f| {
+            let (a, b) = if subject_is_variable {
+                (f.wkt, fixed_wkt)
+            } else {
+                (fixed_wkt, f.wkt)
+            };
+            rel(a, b).expect("oracle relation evaluates")
+        })
+        .flat_map(|f| ["", "Geom"].map(|suffix| format!("<http://example.org/{}{suffix}>", f.name)))
         .collect();
     out.sort();
     out
 }
 
 /// Execute `sparql` through the REWRITE path and return the sorted first-column
-/// feature IRIs.
+/// spatial-object IRIs.
 fn run_rewrite(graph: &Graph, sparql: &str) -> Vec<String> {
     let prepared = geosparql_rewrite(sparql).expect("rewrite + parse");
     let reg = geof_registry();
@@ -328,7 +308,7 @@ fn run_cases() -> (usize, usize, Vec<String>) {
             format!("subject ?f geo:{} ex:{}", case.relation, case.fixed),
             &graph,
             &q_subj,
-            &expected_subject_side(case),
+            &expected_spatial_objects(case, true),
         );
 
         // Object-variable orientation: ex:fixed geo:R ?f.
@@ -340,7 +320,7 @@ fn run_cases() -> (usize, usize, Vec<String>) {
             format!("object ex:{} geo:{} ?f", case.fixed, case.relation),
             &graph,
             &q_obj,
-            &expected_object_side(case),
+            &expected_spatial_objects(case, false),
         );
     }
 
@@ -438,8 +418,8 @@ fn semantics_preserving_rewrite_matches_explicit_filter_form() {
                          PREFIX geof: <http://www.opengis.net/def/function/geosparql/>
                          PREFIX ex:   <http://example.org/>
                          SELECT ?f1 ?f2 WHERE {
-                             ?f1 (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?g1 .
-                             ?f2 (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT ?g2 .
+                             ?f1 geo:hasDefaultGeometry?/geo:asWKT ?g1 .
+                             ?f2 geo:hasDefaultGeometry?/geo:asWKT ?g2 .
                              FILTER(geof:sfWithin(?g1, ?g2))
                          }";
 

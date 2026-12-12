@@ -1,7 +1,7 @@
 {
   "name": "@sparq-org/solid-server",
-  "version": "0.1.6",
-  "description": "Local-development Solid/LDP server backed by sparq WebAssembly.",
+  "version": "0.1.8",
+  "description": "Local-development Solid/LDP server with WebAssembly and optional native Solid/LWS modes.",
   "license": "MIT",
   "type": "module",
   "main": "./src/index.js",

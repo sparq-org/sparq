@@ -221,6 +221,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.6.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.arrayref]]
+version = "0.3.9"
+criteria = "safe-to-deploy"
+notes = "Fixed-size slice macros used by bls12_381_plus in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.arrow-array]]
 version = "59.0.0"
 criteria = "safe-to-deploy"
@@ -382,6 +387,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.block-buffer]]
 version = "0.12.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.bls12_381_plus]]
+version = "0.8.18"
+criteria = "safe-to-deploy"
+notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and elliptic-curve versions in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.borsh]]
 version = "1.8.1"
@@ -592,6 +602,11 @@ criteria = "safe-to-deploy"
 [[exemptions.crc-catalog]]
 version = "2.5.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.crc-fast]]
+version = "1.10.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
 
 [[exemptions.crc32fast]]
 version = "1.5.0"
@@ -896,6 +911,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "3.3.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.fs4]]
+version = "1.1.0"
+criteria = "safe-to-deploy"
+notes = "Advisory file locks (flock / LockFileEx through rustix and windows-sys) for sparq-core's exclusive lock on a persisted graph directory; no build script, no unsafe beyond its platform bindings. Exempted pending a source audit."
+
 [[exemptions.fs_extra]]
 version = "1.3.0"
 criteria = "safe-to-deploy"
@@ -1082,6 +1102,11 @@ version = "0.12.4"
 criteria = "safe-to-deploy"
 notes = "Detached proof-methods workspace (publish=false research crates: TEE attestation verifier, CBOR/COSE and X.509 parsing, Nitro Secure Module and vsock on the enclave side); no trusted-import audit available upstream."
 
+[[exemptions.html5ever]]
+version = "0.40.1"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): HTML tokenizer and tree builder. Offline screening verified the crates.io archive against Cargo.lock (SHA256 456a1a377e608e555d22ddab27ac0114bc7a7b4199078108e34c2aeae6c9b130), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
 [[exemptions.http]]
 version = "1.5.0"
 criteria = "safe-to-deploy"
@@ -1097,6 +1122,11 @@ criteria = "safe-to-deploy"
 [[exemptions.httparse]]
 version = "1.10.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.humantime]]
+version = "2.4.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
 
 [[exemptions.hybrid-array]]
 version = "0.4.12"
@@ -1391,6 +1421,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.1.2"
 criteria = "safe-to-deploy"
 
+[[exemptions.markup5ever]]
+version = "0.40.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): HTML parsing interfaces and expanded names. Offline screening verified the crates.io archive against Cargo.lock (SHA256 0ab3dc68ac4a0f5719e560136778c1ee716e296030d75dbd4484e37e39e3a842), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
 [[exemptions.matchit]]
 version = "0.8.4"
 criteria = "safe-to-deploy"
@@ -1496,6 +1531,16 @@ criteria = "safe-to-deploy"
 version = "0.6.0+11769913"
 criteria = "safe-to-deploy"
 
+[[exemptions.new_debug_unreachable]]
+version = "1.0.6"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): unreachable-path macro used by parsing internals. Offline screening verified the crates.io archive against Cargo.lock (SHA256 650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
+[[exemptions.nix]]
+version = "0.31.3"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
+
 [[exemptions.nom]]
 version = "7.1.3"
 criteria = "safe-to-run"
@@ -1555,6 +1600,11 @@ criteria = "safe-to-deploy"
 [[exemptions.objc2-io-surface]]
 version = "0.3.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.object_store]]
+version = "0.14.2"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
 
 [[exemptions.oid-registry]]
 version = "0.8.1"
@@ -1635,6 +1685,11 @@ version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (the ecdsa-rdfc-2019 P-384/SHA-384 profile, sq-txg1y). Deliberately the 0.13 line so it shares the already-exempted ecdsa/elliptic-curve/primeorder/sha2 with p256 — it adds NO other package to the lockfile. No upstream audit covers this exact version [OPUS-5]"
 
+[[exemptions.pairing]]
+version = "0.23.0"
+criteria = "safe-to-deploy"
+notes = "Pairing traits used by bls12_381_plus in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.parking]]
 version = "2.2.1"
 criteria = "safe-to-deploy"
@@ -1680,6 +1735,26 @@ criteria = "safe-to-deploy"
 [[exemptions.pem-rfc7468]]
 version = "0.7.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.phf]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): runtime lookup tables for HTML atoms. Offline screening verified the crates.io archive against Cargo.lock (SHA256 010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
+[[exemptions.phf_codegen]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): build-time perfect-hash table code generation. Offline screening verified the crates.io archive against Cargo.lock (SHA256 41b585a510fb76fdebead6897982ef2a03a21d8e6cbcca904999742a4afc6ffe), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
+[[exemptions.phf_generator]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): build-time perfect-hash table generation. Offline screening verified the crates.io archive against Cargo.lock (SHA256 aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
+[[exemptions.phf_shared]]
+version = "0.14.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): shared perfect-hash functions. Offline screening verified the crates.io archive against Cargo.lock (SHA256 c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.pin-project-lite]]
 version = "0.2.17"
@@ -1747,6 +1822,11 @@ criteria = "safe-to-deploy"
 [[exemptions.ppv-lite86]]
 version = "0.2.21"
 criteria = "safe-to-deploy"
+
+[[exemptions.precomputed-hash]]
+version = "0.1.1"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): precomputed-hash trait for interned names. Offline screening verified the crates.io archive against Cargo.lock (SHA256 925383efa346730478fb4838dbe9137d2a47675ad789c546d150a6e1dd4ab31c), allowed MIT licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.prefix-trie]]
 version = "0.8.4"
@@ -1932,6 +2012,11 @@ criteria = "safe-to-deploy"
 [[exemptions.reqwest]]
 version = "0.12.28"
 criteria = "safe-to-deploy"
+
+[[exemptions.reqwest]]
+version = "0.13.5"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
 
 [[exemptions.resolv-conf]]
 version = "0.7.6"
@@ -2295,6 +2380,11 @@ version = "0.9.9"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e. Selected once-initialization behavior has concurrency/memory-ordering obligations. Low-level synchronization is not certified by no-default-features builds or the absence of an advisory. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
 
+[[exemptions.spin]]
+version = "0.10.1"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
+
 [[exemptions.spirv]]
 version = "0.3.0+sdk-1.3.268.0"
 criteria = "safe-to-deploy"
@@ -2311,6 +2401,16 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.stable_deref_trait]]
 version = "1.2.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.string_cache]]
+version = "0.11.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): runtime string interning for HTML names. Offline screening verified the crates.io archive against Cargo.lock (SHA256 ffa8a5dbe8b3f0bbe29d4c3225daafaeead63afdc1b65fc4c01a1384166038e6), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
+
+[[exemptions.string_cache_codegen]]
+version = "0.11.2"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): build-time string-interning code generation. Offline screening verified the crates.io archive against Cargo.lock (SHA256 928dcdf75e47626b3617a976ec205d9f057584c371c1f23b782129268d0e6edc), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.strsim]]
 version = "0.11.1"
@@ -2358,6 +2458,11 @@ criteria = "safe-to-deploy"
 version = "3.27.0"
 criteria = "safe-to-deploy"
 notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-6 task vc_suite_design under the existing policy; not a source audit. Proposal SHA256 46e24babc8f61ace9051068246e0fb1d513fd4ff63b32993f2ff3eb476301ea9; registry archive SHA256 32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd. Host temporary-file creation/removal depends on path, ownership, collision and OS behavior. The real consumer may process sensitive prover artifacts; retain filesystem and noncryptographic naming RNG distinction. Confirmed in exact all-target resolved graph and all recorded dependency paths; no claim of execution on every target. Matching accepted safe-to-deploy source evidence, reviewed compatible version with independently valid coverage, or demonstrated edge removal; renewed screening on every version change. Durable per-entry acceptance: research/zk-dependency-backlog/accepted-6f7/per-entry-dispositions.json. Existing registry audit obligations and separate vendor-patch reviews remain required."
+
+[[exemptions.tendril]]
+version = "0.5.1"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): runtime text buffers used by the HTML parser. Offline screening verified the crates.io archive against Cargo.lock (SHA256 5fed54709c5b3a53d09bb1c113ea4f5ceafd1e772ddcb0030a82e1d56c087b08), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.termcolor]]
 version = "1.4.1"
@@ -2649,6 +2754,11 @@ criteria = "safe-to-run"
 version = "0.2.122"
 criteria = "safe-to-run"
 
+[[exemptions.wasm-streams]]
+version = "0.5.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in native object-store blob plane (#7190); upstream provenance screened, source audit pending. Not a completed source audit. Cargo.lock is also the all-features workspace SBOM input."
+
 [[exemptions.wayland-sys]]
 version = "0.31.11"
 criteria = "safe-to-deploy"
@@ -2660,6 +2770,11 @@ criteria = "safe-to-deploy"
 [[exemptions.web-time]]
 version = "1.1.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.web_atoms]]
+version = "0.3.0"
+criteria = "safe-to-deploy"
+notes = "Exact-version exemption for the opt-in sparq-jsonld/html feature (#7341): HTML atom and entity tables with build-time code generation. Offline screening verified the crates.io archive against Cargo.lock (SHA256 7572660c8890448ba236b7376f27e389c6a7e1c70195622faced601f855c0ada), allowed MIT OR Apache-2.0 licensing, the allowed registry source, and the cached index non-yanked flag. No covering audit or exemption was recorded for this version at a331aed. Source audit pending; this exemption is not a completed source audit. Default JSON processing and lean wasm do not enable this feature; runtime and build-time uses still require safe-to-deploy coverage."
 
 [[exemptions.webpki-root-certs]]
 version = "1.0.8"
@@ -2903,6 +3018,11 @@ criteria = "safe-to-deploy"
 [[exemptions.yoke-derive]]
 version = "0.8.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.yrs]]
+version = "0.28.0"
+criteria = "safe-to-deploy"
+notes = "Yjs v1 protocol and CRDT implementation from the established y-crdt/y-crdt repository; MIT. Used only by the optional native collaboration relay. Exemption pending a full dependency audit."
 
 [[exemptions.zerocopy]]
 version = "0.8.50"

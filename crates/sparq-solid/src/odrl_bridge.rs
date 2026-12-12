@@ -137,17 +137,17 @@
 use crate::authindex::{Mode, PUBLIC};
 use crate::{AUTH_BRIDGED_GRAPH, AUTH_GRAPH, AUTH_NS, SOLIDX_NS};
 use oxrdf::{Literal, NamedNode, Term};
-use sparq_core::dict::Dict;
+use sparq_core::dict::{is_inline, Dict, Id, TermParts};
+use sparq_core::meter::{Dim, TermRef};
 use sparq_core::Graph;
 use sparq_policy::{
-    conflict_admissibility, evaluate, matched_prohibition, parse_policy_str,
+    conflict_admissibility, evaluate, matched_prohibition, parse_policy_metered,
     prohibition_status, Permit, ProhibitionStatus, Request, Rule, ValidatedPolicy,
 };
 use sparq_reason::n3::compiled::{
-    compile, compile_with_cycles, eval, intern_facts, CompiledRuleSet,
+    compile, compile_with_cycles, CompiledRuleSet,
 };
-use sparq_reason::NegationCycles;
-use std::fmt::Write as _;
+use sparq_reason::{ClosureLimits, NegationCycles};
 use std::sync::OnceLock;
 
 /// Stratum A0 — the operand/combinator-arity guard whose `odrlx:shape
@@ -374,22 +374,26 @@ fn refuse_unimplementable_conflict(policy: &ValidatedPolicy) -> Option<BridgeOut
 ///     .on("https://pod.ex/notes/n1")
 ///     .by("https://alice.ex/card#me");
 ///
-/// let out = materialize_permission(&mut graph, &pol, &req);
+/// let out = materialize_permission(&mut graph, &pol, &req)?;
 /// assert!(out.granted);
 /// // a concrete WAC/ACP grant now lives in the auth view
-/// assert!(graph.named.iter().any(|(name, _)| matches!(
+/// assert!(graph.named().iter().any(|(name, _)| matches!(
 ///     name, Term::NamedNode(n) if n.as_str() == sparq_solid::AUTH_GRAPH)));
 /// # Ok::<(), String>(())
 /// ```
+///
+/// # Errors
+///
+/// Returns a storage error if the authorization view cannot be written.
 pub fn materialize_permission(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     request: &Request,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     // 0. Refuse (fail-closed) an unimplementable odrl:conflict strategy BEFORE evaluating —
     //    a policy the bridge cannot faithfully honour materialises nothing. sq-ihqbl.
     if let Some(refusal) = refuse_unimplementable_conflict(policy) {
-        return refusal;
+        return Ok(refusal);
     }
     // 1. ODRL evaluation — the single source of the allow/deny decision. A grant is
     //    emitted only from the decision's Permit.
@@ -397,7 +401,7 @@ pub fn materialize_permission(
     match &decision.permit {
         Some(permit) => emit_allow(graph, permit),
         // Deny / ambiguous → materialize NOTHING (fail-closed).
-        None => BridgeOutcome::denied(decision.unmet_constraints),
+        None => Ok(BridgeOutcome::denied(decision.unmet_constraints)),
     }
 }
 
@@ -405,21 +409,21 @@ pub fn materialize_permission(
 /// triple comes from the permit, so no allow reaches the auth view without a granting
 /// [`sparq_policy::decide`]. An unmapped action (incl. the `use` umbrella), or a permit
 /// with no concrete party or target, emits nothing: such a grant would widen access.
-fn emit_allow(graph: &mut Graph, permit: &Permit) -> BridgeOutcome {
+fn emit_allow(graph: &mut Graph, permit: &Permit) -> Result<BridgeOutcome, String> {
     let (mode, party, target) = match allow_binding(permit) {
         Ok(binding) => binding,
-        Err(why) => return BridgeOutcome::denied(why),
+        Err(why) => return Ok(BridgeOutcome::denied(why)),
     };
     let pred = format!("{AUTH_NS}{}", mode_predicate(mode));
     let triple = triple_of(party, &pred, target);
-    append_bridged_triples(graph, std::slice::from_ref(&triple));
-    BridgeOutcome {
+    append_bridged_triples(graph, std::slice::from_ref(&triple))?;
+    Ok(BridgeOutcome {
         granted: true,
         mode: Some(mode),
         grant_triple: Some((party.to_owned(), pred, target.to_owned())),
         emitted: vec![triple],
         ..BridgeOutcome::default()
-    }
+    })
 }
 
 /// The `(mode, party, target)` a stored allow for `permit` binds, or the reasons
@@ -521,50 +525,54 @@ fn allow_binding(permit: &Permit) -> Result<(Mode, &str, &str), Vec<String>> {
 ///     .on("https://pod.ex/notes/n1")
 ///     .by("https://alice.ex/card#me");
 ///
-/// let out = materialize_prohibition(&mut graph, &pol, &req);
+/// let out = materialize_prohibition(&mut graph, &pol, &req)?;
 /// assert!(out.prohibited);
 /// assert_eq!(out.mode, Some(Mode::Write));
 /// // an explicit auth:denyWrite triple now lives in the auth view
-/// assert!(graph.named.iter().any(|(name, _)| matches!(
+/// assert!(graph.named().iter().any(|(name, _)| matches!(
 ///     name, Term::NamedNode(n) if n.as_str() == sparq_solid::AUTH_GRAPH)));
 /// # Ok::<(), String>(())
 /// ```
+///
+/// # Errors
+///
+/// Returns a storage error if the authorization view cannot be written.
 pub fn materialize_prohibition(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     request: &Request,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     // 0. Refuse (fail-closed) an unimplementable odrl:conflict strategy first — under an
     //    unimplementable strategy we trust NONE of the policy's rules, not even a deny
     //    (e.g. `odrl:perm` means the PERMISSION should win). sq-ihqbl.
     if let Some(refusal) = refuse_unimplementable_conflict(policy) {
-        return refusal;
+        return Ok(refusal);
     }
     // 1. Does a prohibition CARVE THIS REQUEST OUT? (Same match test the evaluator's
     //    conflict step uses — not `!decision.allow`, which over-fires on a plain
     //    no-permission deny.)
     if matched_prohibition(policy, request).is_none() {
-        return BridgeOutcome::denied(vec![
+        return Ok(BridgeOutcome::denied(vec![
             "no ODRL prohibition matches the request; no deny materialized".to_owned(),
-        ]);
+        ]));
     }
 
     // 2. Action → Mode. An unmapped action (incl. the `use` umbrella) → no deny.
     //    Fail-closed: we do NOT widen the deny to a default mode, but we also must
     //    not silently drop it — the carve-out is reported in `reasons`.
     let Some(mode) = action_to_mode(&request.action) else {
-        return BridgeOutcome::denied(vec![format!(
+        return Ok(BridgeOutcome::denied(vec![format!(
             "ODRL prohibition matched but action <{}> has no WAC/ACP mode mapping; \
              no deny materialized",
             request.action
-        )]);
+        )]));
     };
 
     // 3. A target graph is required: a targetless deny would be ambiguous.
     let Some(target) = request.target.as_deref() else {
-        return BridgeOutcome::denied(vec![
+        return Ok(BridgeOutcome::denied(vec![
             "ODRL prohibition has no concrete target graph IRI; no deny materialized".to_owned(),
-        ]);
+        ]));
     };
     freeze_deny(graph, request.party.as_deref(), mode, target)
 }
@@ -573,7 +581,7 @@ pub fn materialize_prohibition(
 /// target`. An anonymous request (`None`) has no party to freeze the deny to, and a
 /// session carries nothing else that tells anonymous callers apart, so its deny is an
 /// unconditional deny for every session.
-fn freeze_deny(graph: &mut Graph, party: Option<&str>, mode: Mode, target: &str) -> BridgeOutcome {
+fn freeze_deny(graph: &mut Graph, party: Option<&str>, mode: Mode, target: &str) -> Result<BridgeOutcome, String> {
     let Some(party) = party else {
         let (head, emitted) = append_conditional_grants(
             graph,
@@ -583,23 +591,23 @@ fn freeze_deny(graph: &mut Graph, party: Option<&str>, mode: Mode, target: &str)
             mode,
             target,
             GrantEffect::Deny,
-        );
-        return BridgeOutcome {
+        )?;
+        return Ok(BridgeOutcome {
             prohibited: true,
             mode: Some(mode),
             deny_triple: Some(head),
             emitted,
             ..BridgeOutcome::default()
-        };
+        });
     };
-    let (pred, triple) = append_deny(graph, party, mode, target);
-    BridgeOutcome {
+    let (pred, triple) = append_deny(graph, party, mode, target)?;
+    Ok(BridgeOutcome {
         prohibited: true,
         mode: Some(mode),
         deny_triple: Some((party.to_owned(), pred, target.to_owned())),
         emitted: vec![triple],
         ..BridgeOutcome::default()
-    }
+    })
 }
 
 /// [`materialize_policy`] for every request in `requests`, appending everything they
@@ -611,20 +619,20 @@ pub(crate) fn materialize_policy_for_each(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     requests: &[Request],
-) -> Vec<BridgeOutcome> {
+) -> Result<Vec<BridgeOutcome>, String> {
     let mut emitted: Vec<[Term; 3]> = Vec::new();
     let outcomes = requests
         .iter()
         .map(|request| {
-            let outcome = materialize_policy(&mut Graph::default(), policy, request);
+            let outcome = materialize_policy(&mut Graph::default(), policy, request)?;
             emitted.extend(outcome.emitted.iter().cloned());
-            outcome
+            Ok(outcome)
         })
-        .collect();
+        .collect::<Result<Vec<_>, String>>()?;
     if !emitted.is_empty() {
-        append_bridged_triples(graph, &emitted);
+        append_bridged_triples(graph, &emitted)?;
     }
-    outcomes
+    Ok(outcomes)
 }
 
 /// Materialize **both** sides of `policy` for `request`: the Permit allow grant (via
@@ -645,20 +653,24 @@ pub(crate) fn materialize_policy_for_each(
 /// mode when a deny was materialized (the operative decision under deny-overrides),
 /// else the grant mode; `reasons` aggregates the caveats of whichever side(s) did not
 /// materialize.
-pub fn materialize_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> BridgeOutcome {
+///
+/// # Errors
+///
+/// Returns a storage error if the authorization view cannot be written.
+pub fn materialize_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> Result<BridgeOutcome, String> {
     // Fail-closed FIRST on an unimplementable odrl:conflict strategy — materialise
     // nothing (neither side), rather than silently apply deny-overrides. sq-ihqbl.
     if let Some(refusal) = refuse_unimplementable_conflict(policy) {
-        return refusal;
+        return Ok(refusal);
     }
-    let allow = materialize_permission(graph, policy, request);
-    let deny = materialize_prohibition(graph, policy, request);
+    let allow = materialize_permission(graph, policy, request)?;
+    let deny = materialize_prohibition(graph, policy, request)?;
 
     let mut reasons = allow.reasons;
     reasons.extend(deny.reasons);
     let mut emitted = allow.emitted;
     emitted.extend(deny.emitted);
-    BridgeOutcome {
+    Ok(BridgeOutcome {
         granted: allow.granted,
         prohibited: deny.prohibited,
         // A refusal on either side (defence-in-depth; the top gate already short-circuits).
@@ -671,7 +683,7 @@ pub fn materialize_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: 
         // The policy path is not the stateful-count path; no unit is consumed here.
         consumed: None,
         emitted,
-    }
+    })
 }
 
 /// Append a single `subject predicate object` triple to the `<urn:sparq:auth>`
@@ -680,11 +692,11 @@ pub fn materialize_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: 
 /// triple is structurally marked as bridged (vs static) — see [`mirror_bridged`].
 /// Returns the emitted triple so the caller can record it in its bridge ledger
 /// (sq-dpk4). Idempotent: an identical grant is not duplicated.
-fn append_deny(graph: &mut Graph, party: &str, mode: Mode, target: &str) -> (String, [Term; 3]) {
+fn append_deny(graph: &mut Graph, party: &str, mode: Mode, target: &str) -> Result<(String, [Term; 3]), String> {
     let pred = format!("{AUTH_NS}{}", deny_predicate(mode));
     let triple = triple_of(party, &pred, target);
-    append_bridged_triples(graph, std::slice::from_ref(&triple));
-    (pred, triple)
+    append_bridged_triples(graph, std::slice::from_ref(&triple))?;
+    Ok((pred, triple))
 }
 
 fn triple_of(subject: &str, predicate: &str, object: &str) -> [Term; 3] {
@@ -700,17 +712,17 @@ fn triple_of(subject: &str, predicate: &str, object: &str) -> [Term; 3] {
 /// and skipping duplicates (idempotent). Mirroring into the provenance graph is what
 /// lets a later refresh/static-re-materialization tell bridged triples apart from
 /// static WAC/ACP grants without ever inspecting predicate shape. sq-dpk4.
-fn append_bridged_triples(graph: &mut Graph, new_triples: &[[Term; 3]]) {
-    extend_named_graph(graph, AUTH_GRAPH, new_triples);
-    extend_named_graph(graph, AUTH_BRIDGED_GRAPH, new_triples);
+fn append_bridged_triples(graph: &mut Graph, new_triples: &[[Term; 3]]) -> Result<(), String> {
+    extend_named_graph(graph, AUTH_GRAPH, new_triples)?;
+    extend_named_graph(graph, AUTH_BRIDGED_GRAPH, new_triples)
 }
 
 /// Re-intern `name`'s existing triples plus `additions` (deduplicated) into a fresh
 /// sub-graph dictionary and swap it in (matches `install_auth_view`'s rebuild shape).
-fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) {
+fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) -> Result<(), String> {
     let g_name = Term::NamedNode(NamedNode::new_unchecked(name));
-    let mut terms: Vec<[Term; 3]> = match graph.named.iter().find(|(n, _)| *n == g_name) {
-        Some((_, sub)) => crate::loader::graph_triples(sub),
+    let mut terms: Vec<[Term; 3]> = match graph.named_graph(&g_name) {
+        Some(sub) => crate::loader::graph_triples(sub),
         None => Vec::new(),
     };
     // A one-shot materialization adds a triple or two: a linear scan beats hashing the
@@ -729,7 +741,7 @@ fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) {
             }
         }
     }
-    install_triples(graph, name, terms);
+    install_triples(graph, name, terms)
 }
 
 /// Reset the `<urn:sparq:auth>` enforcement view to exactly `terms`, PRESERVING the
@@ -748,15 +760,15 @@ fn extend_named_graph(graph: &mut Graph, name: &str, additions: &[[Term; 3]]) {
 /// `preserve_empty_marker` (whether a static baseline was ever captured —
 /// `BridgeLedger::static_baseline.is_some()`) carries that distinction: when `false`,
 /// an empty reset REMOVES the view and the store returns to `Unloaded`.
-fn reset_auth_view(graph: &mut Graph, terms: Vec<[Term; 3]>, preserve_empty_marker: bool) {
+fn reset_auth_view(graph: &mut Graph, terms: Vec<[Term; 3]>, preserve_empty_marker: bool) -> Result<(), String> {
     if terms.is_empty() && preserve_empty_marker {
         let g_name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-        if let Some(slot) = graph.named.iter_mut().find(|(n, _)| *n == g_name) {
-            slot.1 = Graph::from_parts(Dict::new(), Vec::new());
+        if graph.named_graph(&g_name).is_some() {
+            crate::loader::install_named_view(graph, g_name, Graph::new())?;
         }
-        return;
+        return Ok(());
     }
-    install_triples(graph, AUTH_GRAPH, terms);
+    install_triples(graph, AUTH_GRAPH, terms)
 }
 
 /// Replace `name`'s sub-graph with exactly `terms` (re-interned into a fresh dict).
@@ -764,11 +776,10 @@ fn reset_auth_view(graph: &mut Graph, terms: Vec<[Term; 3]>, preserve_empty_mark
 /// shell left behind that a reader could otherwise treat as an existing-but-empty view).
 /// NOT for the `<urn:sparq:auth>` view's baseline reset — that must keep an existing
 /// empty view present (see [`reset_auth_view`]).
-fn install_triples(graph: &mut Graph, name: &str, terms: Vec<[Term; 3]>) {
+fn install_triples(graph: &mut Graph, name: &str, terms: Vec<[Term; 3]>) -> Result<(), String> {
     let g_name = Term::NamedNode(NamedNode::new_unchecked(name));
     if terms.is_empty() {
-        graph.named.retain(|(n, _)| *n != g_name);
-        return;
+        return crate::loader::drop_named_view(graph, &g_name);
     }
     let mut dict = Dict::new();
     let ids: Vec<[sparq_core::dict::Id; 3]> = terms
@@ -776,18 +787,14 @@ fn install_triples(graph: &mut Graph, name: &str, terms: Vec<[Term; 3]>) {
         .map(|t| [dict.intern(&t[0]), dict.intern(&t[1]), dict.intern(&t[2])])
         .collect();
     let sub = Graph::from_parts(dict, ids);
-    if let Some(slot) = graph.named.iter_mut().find(|(n, _)| *n == g_name) {
-        slot.1 = sub;
-    } else {
-        graph.named.push((g_name, sub));
-    }
+    crate::loader::install_named_view(graph, g_name, sub)
 }
 
 /// The triples currently in a named graph (empty if absent).
 fn named_graph_triples(graph: &Graph, name: &str) -> Vec<[Term; 3]> {
     let g_name = Term::NamedNode(NamedNode::new_unchecked(name));
-    match graph.named.iter().find(|(n, _)| *n == g_name) {
-        Some((_, sub)) => crate::loader::graph_triples(sub),
+    match graph.named_graph(&g_name) {
+        Some(sub) => crate::loader::graph_triples(sub),
         None => Vec::new(),
     }
 }
@@ -849,11 +856,15 @@ fn recipient_principal_allowed(p: &str) -> bool {
 ///
 /// The free-function form does not reindex a [`crate::PodStore`]; use
 /// [`crate::PodStore::materialize_odrl_permission_conditional`].
+///
+/// # Errors
+///
+/// Returns a storage error if the authorization view cannot be written.
 pub fn materialize_permission_conditional(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     request: &Request,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     materialize_permission(graph, policy, request)
 }
 
@@ -879,32 +890,36 @@ pub fn materialize_permission_conditional(
 /// the `(agent, auth:effect, graph)` anchor of the first emitted deny head and `mode`
 /// the mapped mode. The free-function form does not reindex a [`crate::PodStore`]; go
 /// through a `materialize_*` method for that.
+///
+/// # Errors
+///
+/// Returns a storage error if the authorization view cannot be written.
 pub fn materialize_prohibition_conditional(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     request: &Request,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     // 0. Refuse (fail-closed) an unimplementable odrl:conflict strategy first. sq-ihqbl.
     if let Some(refusal) = refuse_unimplementable_conflict(policy) {
-        return refusal;
+        return Ok(refusal);
     }
     // 1. Action → Mode (shared with the one-shot path). Unmapped → no deny.
     let Some(mode) = action_to_mode(&request.action) else {
-        return BridgeOutcome::denied(vec![format!(
+        return Ok(BridgeOutcome::denied(vec![format!(
             "ODRL action <{}> has no WAC/ACP mode mapping; no deny materialized",
             request.action
-        )]);
+        )]));
     };
     let Some(target) = request.target.as_deref() else {
-        return BridgeOutcome::denied(vec![
+        return Ok(BridgeOutcome::denied(vec![
             "ODRL prohibition has no concrete target graph IRI; no deny materialized".to_owned(),
-        ]);
+        ]));
     };
 
     // 2. The reference deny for THIS request (True or Unknown), kept alongside the heads
     //    below. The heads already cover every session; this adds the requester's own
     //    frozen deny, which also honours request context a session cannot carry.
-    let reference = materialize_prohibition(graph, policy, request);
+    let reference = materialize_prohibition(graph, policy, request)?;
 
     // 3. One unconditional deny per prohibition covering this action and target, for
     //    every agent and anonymous, whoever asked and whatever its conditions.
@@ -922,23 +937,23 @@ pub fn materialize_prohibition_conditional(
             mode,
             target,
             GrantEffect::Deny,
-        );
+        )?;
         first.get_or_insert(head);
         emitted.extend(triples);
     }
     if let Some(first) = first {
         emitted.extend(reference.emitted);
-        return BridgeOutcome {
+        return Ok(BridgeOutcome {
             prohibited: true,
             mode: Some(mode),
             deny_triple: Some(first),
             emitted,
             ..BridgeOutcome::default()
-        };
+        });
     }
 
     // 4. No prohibition names this action and target: the reference outcome stands.
-    reference
+    Ok(reference)
 }
 
 /// Does the rule's action permit the request's action, and does its target cover the
@@ -974,6 +989,8 @@ impl GrantEffect {
     }
 }
 
+type GrantEmission = ((String, String, String), Vec<[Term; 3]>);
+
 /// Append `auth:ConditionalGrant` triples (allow OR deny — see `effect`) for each agent
 /// head onto BOTH the `<urn:sparq:auth>` view and the bridged-provenance graph,
 /// preserving existing triples. Returns the `(agent, auth:effect, graph)` audit anchor
@@ -1004,7 +1021,7 @@ fn append_conditional_grants(
     mode: Mode,
     target: &str,
     effect: GrantEffect,
-) -> ((String, String, String), Vec<[Term; 3]>) {
+) -> Result<GrantEmission, String> {
     let mut emitted: Vec<[Term; 3]> = Vec::new();
 
     let type_p = NamedNode::new_unchecked(RDF_TYPE);
@@ -1127,8 +1144,8 @@ fn append_conditional_grants(
         }
     }
 
-    append_bridged_triples(graph, &emitted);
-    (first.expect("at least one agent head emitted"), emitted)
+    append_bridged_triples(graph, &emitted)?;
+    Ok((first.expect("at least one agent head emitted"), emitted))
 }
 
 /// `rdf:type` IRI, for the conditional-grant class triple.
@@ -1340,7 +1357,11 @@ impl BridgeLedger {
     ///   the entry is dropped.
     /// - A static grant is never in `entries`, never re-evaluated, and always present in
     ///   the baseline — refresh cannot widen or drop it.
-    pub fn refresh(&mut self, graph: &mut Graph) -> usize {
+    ///
+    /// # Errors
+    ///
+    /// Returns a storage error if the authorization view cannot be written.
+    pub fn refresh(&mut self, graph: &mut Graph) -> Result<usize, String> {
         // 1. Reset the enforcement view to the captured static baseline, and clear ALL
         //    bridged provenance — nothing bridged survives unless an entry re-emits it.
         //    `None` vs `Some(empty)` matters: only a CAPTURED (static) baseline may keep
@@ -1349,8 +1370,8 @@ impl BridgeLedger {
         //    view-absent `Unloaded` state, not fake a definitive empty-view deny.
         let preserve_empty_marker = self.static_baseline.is_some();
         let baseline = self.static_baseline.clone().unwrap_or_default();
-        reset_auth_view(graph, baseline, preserve_empty_marker);
-        install_triples(graph, AUTH_BRIDGED_GRAPH, Vec::new());
+        reset_auth_view(graph, baseline, preserve_empty_marker)?;
+        install_triples(graph, AUTH_BRIDGED_GRAPH, Vec::new())?;
 
         // 2. Replay each entry; keep only those that still materialize something. A
         //    counted entry (sq-58mh) is re-checked against the usage store
@@ -1358,18 +1379,18 @@ impl BridgeLedger {
         //    exhaustion).
         #[cfg(feature = "count-enforcement")]
         let count_store = self.count_store.clone();
-        let entries = std::mem::take(&mut self.entries);
-        let before = entries.len();
-        for entry in entries {
+        let before = self.entries.len();
+        let mut keep = Vec::with_capacity(before);
+        for entry in &self.entries {
             #[cfg(feature = "count-enforcement")]
-            let out = replay(graph, &entry, count_store.as_ref());
+            let out = replay(graph, entry, count_store.as_ref())?;
             #[cfg(not(feature = "count-enforcement"))]
-            let out = replay(graph, &entry);
-            if !out.emitted.is_empty() {
-                self.entries.push(entry);
-            }
+            let out = replay(graph, entry)?;
+            keep.push(!out.emitted.is_empty());
         }
-        before - self.entries.len()
+        let mut keep = keep.into_iter();
+        self.entries.retain(|_| keep.next().unwrap_or(false));
+        Ok(before - self.entries.len())
     }
 
     /// Remember the usage-counter `store` backing this ledger's counted grants, so a
@@ -1402,7 +1423,7 @@ impl BridgeLedger {
 /// as on [`ProhibitionStatus::Applies`]; the deny is retracted ONLY on a definite
 /// [`ProhibitionStatus::Withdrawn`].
 #[cfg(not(feature = "count-enforcement"))]
-fn replay(graph: &mut Graph, entry: &BridgeEntry) -> BridgeOutcome {
+fn replay(graph: &mut Graph, entry: &BridgeEntry) -> Result<BridgeOutcome, String> {
     match entry.kind {
         BridgeKind::Permission => materialize_permission(graph, &entry.policy, &entry.request),
         BridgeKind::Prohibition => refresh_prohibition(graph, &entry.policy, &entry.request),
@@ -1426,7 +1447,7 @@ fn replay(
     graph: &mut Graph,
     entry: &BridgeEntry,
     count_store: Option<&count::CounterHandle>,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     match entry.kind {
         BridgeKind::Permission => materialize_permission(graph, &entry.policy, &entry.request),
         BridgeKind::Prohibition => refresh_prohibition(graph, &entry.policy, &entry.request),
@@ -1454,7 +1475,7 @@ fn refresh_prohibition_conditional(
     graph: &mut Graph,
     policy: &ValidatedPolicy,
     request: &Request,
-) -> BridgeOutcome {
+) -> Result<BridgeOutcome, String> {
     materialize_prohibition_conditional(graph, policy, request)
 }
 
@@ -1470,7 +1491,7 @@ fn refresh_prohibition_conditional(
 /// - [`ProhibitionStatus::Withdrawn`] — no prohibition names the request, or every one
 ///   that does is *definitely* false given the evidence: emit nothing → the deny is
 ///   retracted and access is restored (subject to deny-overrides composition).
-fn refresh_prohibition(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> BridgeOutcome {
+fn refresh_prohibition(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> Result<BridgeOutcome, String> {
     match prohibition_status(policy, request) {
         // Genuinely gone → behave exactly like the materialize path (which now also
         // finds no match), emitting nothing so the deny is dropped.
@@ -1486,15 +1507,15 @@ fn refresh_prohibition(graph: &mut Graph, policy: &ValidatedPolicy, request: &Re
 /// fail-closed grant semantics ([`materialize_permission`]); the deny side uses the
 /// fail-closed deny-retraction rule ([`refresh_prohibition`]). Composed exactly as
 /// [`materialize_policy`] so deny-overrides still holds. sq-2pcf.
-fn refresh_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> BridgeOutcome {
-    let allow = materialize_permission(graph, policy, request);
-    let deny = refresh_prohibition(graph, policy, request);
+fn refresh_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request) -> Result<BridgeOutcome, String> {
+    let allow = materialize_permission(graph, policy, request)?;
+    let deny = refresh_prohibition(graph, policy, request)?;
 
     let mut reasons = allow.reasons;
     reasons.extend(deny.reasons);
     let mut emitted = allow.emitted;
     emitted.extend(deny.emitted);
-    BridgeOutcome {
+    Ok(BridgeOutcome {
         granted: allow.granted,
         prohibited: deny.prohibited,
         refused: allow.refused || deny.refused,
@@ -1505,7 +1526,7 @@ fn refresh_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request
         // The policy-refresh path is not the stateful-count path; no unit consumed.
         consumed: None,
         emitted,
-    }
+    })
 }
 
 /// Re-emit the `principal auth:deny<Mode> target` deny for `request` WITHOUT consulting
@@ -1518,18 +1539,18 @@ fn refresh_policy(graph: &mut Graph, policy: &ValidatedPolicy, request: &Request
 /// reconstructed; that emits nothing (and so retracts) — but such an entry could never
 /// have been materialized in the first place (those are the exact fail-closed gates in
 /// [`materialize_prohibition`]), so this branch is unreachable for a tracked deny.
-fn reemit_deny(graph: &mut Graph, request: &Request) -> BridgeOutcome {
+fn reemit_deny(graph: &mut Graph, request: &Request) -> Result<BridgeOutcome, String> {
     let Some(mode) = action_to_mode(&request.action) else {
-        return BridgeOutcome::denied(vec![
+        return Ok(BridgeOutcome::denied(vec![
             "ambiguous prohibition re-eval but action no longer maps; deny not re-emitted"
                 .to_owned(),
-        ]);
+        ]));
     };
     let Some(target) = request.target.as_deref() else {
-        return BridgeOutcome::denied(vec![
+        return Ok(BridgeOutcome::denied(vec![
             "ambiguous prohibition re-eval but request lost its target; deny not re-emitted"
                 .to_owned(),
-        ]);
+        ]));
     };
     freeze_deny(graph, request.party.as_deref(), mode, target)
 }
@@ -1606,11 +1627,11 @@ pub(crate) mod count {
         policy: &ValidatedPolicy,
         request: &Request,
         store: &dyn UsageCounterStore,
-    ) -> BridgeOutcome {
+    ) -> Result<BridgeOutcome, String> {
         // 0. Refuse (fail-closed) an unimplementable odrl:conflict strategy BEFORE the
         //    atomic exercise — a refused policy must consume no budget. sq-ihqbl.
         if let Some(refusal) = refuse_unimplementable_conflict(policy) {
-            return refusal;
+            return Ok(refusal);
         }
         // 1. The atomic, count-aware decision — the single source of allow/deny AND the
         //    one place a unit is consumed. A base deny / exhausted / store-unavailable
@@ -1622,18 +1643,18 @@ pub(crate) mod count {
         if let Ok(base) = base_decision(policy, request) {
             if let Some(permit) = &base.permit {
                 if let Err(why) = allow_binding(permit) {
-                    return BridgeOutcome::denied(why);
+                    return Ok(BridgeOutcome::denied(why));
                 }
             }
         }
         let exercise = evaluate_and_exercise(policy, request, store);
         let Some(permit) = &exercise.permit else {
-            return BridgeOutcome::denied(exercise.reasons);
+            return Ok(BridgeOutcome::denied(exercise.reasons));
         };
 
         // 2. Materialize the permit's one-shot allow (the count was consumed in step 1,
         //    and is re-checked read-only on refresh).
-        BridgeOutcome { consumed: exercise.consumed, ..emit_allow(graph, permit) }
+        Ok(BridgeOutcome { consumed: exercise.consumed, ..emit_allow(graph, permit)? })
     }
 
     /// Re-check a tracked counted grant on refresh and re-emit it **iff** it still holds —
@@ -1655,13 +1676,13 @@ pub(crate) mod count {
         policy: &ValidatedPolicy,
         request: &Request,
         store: Option<&CounterHandle>,
-    ) -> BridgeOutcome {
+    ) -> Result<BridgeOutcome, String> {
         // No store ⇒ a counted entry cannot be accounted for → fail-closed retract.
         let Some(handle) = store else {
-            return BridgeOutcome::denied(vec![
+            return Ok(BridgeOutcome::denied(vec![
                 "counted grant has no usage-counter store on refresh; retracted (fail-closed)"
                     .to_owned(),
-            ]);
+            ]));
         };
         let store: &dyn UsageCounterStore = handle.0.as_ref();
 
@@ -1672,10 +1693,10 @@ pub(crate) mod count {
         //     retract. NOTE: this never consumes; consumption only happens at exercise.
         let decision = match base_decision(policy, request) {
             Ok(d) => d,
-            Err(why) => return BridgeOutcome::denied(vec![why]),
+            Err(why) => return Ok(BridgeOutcome::denied(vec![why])),
         };
         if !decision.allow {
-            return BridgeOutcome::denied(decision.unmet_constraints);
+            return Ok(BridgeOutcome::denied(decision.unmet_constraints));
         }
 
         // Locate the granting rule in the ORIGINAL policy (which still carries the count
@@ -1689,7 +1710,7 @@ pub(crate) mod count {
             // its permit is not lasting, so nothing is stored.
             return match &decision.permit {
                 Some(permit) => emit_allow(graph, permit),
-                None => BridgeOutcome::denied(decision.unmet_constraints),
+                None => Ok(BridgeOutcome::denied(decision.unmet_constraints)),
             };
         };
 
@@ -1698,19 +1719,19 @@ pub(crate) mod count {
             // Budget remains, or the rule has no count limit → re-emit the allow grant.
             CountStatus::Satisfied { .. } | CountStatus::NotConstrained => match &decision.permit {
                 Some(permit) => emit_allow(graph, permit),
-                None => BridgeOutcome::denied(decision.unmet_constraints.clone()),
+                None => Ok(BridgeOutcome::denied(decision.unmet_constraints.clone())),
             },
             // Exhausted, or unprovable (store outage / malformed) → retract (fail-closed).
-            CountStatus::DefinitelyUnsatisfied { consumed, limit } => BridgeOutcome::denied(vec![
+            CountStatus::DefinitelyUnsatisfied { consumed, limit } => Ok(BridgeOutcome::denied(vec![
                 format!(
                     "permission {} count budget exhausted ({consumed} >= {limit}); grant retracted",
                     rule.id
                 ),
-            ]),
-            CountStatus::Unprovable => BridgeOutcome::denied(vec![format!(
+            ])),
+            CountStatus::Unprovable => Ok(BridgeOutcome::denied(vec![format!(
                 "permission {} count state unprovable on refresh; grant retracted (fail-closed)",
                 rule.id
-            )]),
+            )])),
         }
     }
 }
@@ -1765,18 +1786,12 @@ pub(crate) mod count {
 /// # Injection safety
 ///
 /// `policy_ttl` is parsed **strictly as Turtle** first (N3 implication rules
-/// `=>`, quoted graphs, and every other Turtle-extension construct are syntax
-/// errors → `Err`), and only the parsed ground terms are re-serialized — with
-/// IRI validation and literal escaping — into the reasoner input. The raw text
-/// never reaches the reasoner — the strata are compiled separately, from `const`
-/// rule text, and the policy/request facts enter through a fact-ONLY interner
-/// (`sparq_reason::n3::compiled::intern_facts`) that rejects outright any document
-/// carrying rules — so a crafted policy cannot smuggle rules or
-/// out-of-band triples that derive `auth:*` grants directly. The request is
-/// serialized the same way, as validated RDF terms (`<urn:odrl-req>` subject,
-/// `odrl:dateTime` for the temporal evidence): a request field that is not a
-/// valid IRI (embedded `>`, quote, whitespace, …) is an `Err`, never an
-/// interpolated triple.
+/// `=>`, formulae and every other Turtle-extension construct are syntax errors),
+/// then validated as ground policy facts. The loaded dictionary and triple ids
+/// enter the compiled reasoner directly; neither policy nor request facts are
+/// parsed as N3 text. The strata are compiled separately from `const` rule text.
+/// Request IRIs are validated with [`oxrdf::NamedNodeRef::new`], and request time retains
+/// the canonical UTC guard below. Policy data cannot introduce reasoner rules.
 ///
 /// Parsing alone does NOT make caller facts trusted: strict Turtle can still
 /// *assert* engine-owned ground facts — an `auth:*` grant triple, an internal
@@ -1816,17 +1831,158 @@ pub(crate) mod count {
 /// evaluator's N3 subset (a build-time property of the `const` `rules/odrl-*.n3`, so in
 /// practice that last one cannot fire at runtime — but it is reported as an error rather
 /// than a panic, and nothing is materialized).
+///
+/// Runs under [`crate::default_auth_budget`]; [`materialize_odrl_n3_with_budget`] is the
+/// twin that takes the budget its closures are charged against.
 pub fn materialize_odrl_n3(
     graph: &mut Graph,
     policy_ttl: &str,
     request: &Request,
 ) -> Result<BridgeOutcome, String> {
-    // 0. STRICT Turtle parse + ground-term re-serialization (injection guard), then
-    //    the canonical-dateTime / prohibition-scope validation (fail-closed).
-    let policy_graph = Graph::load_dataset(policy_ttl, "turtle").map_err(|e| {
-        format!("policy is not strict Turtle (N3/Turtle-extension constructs are rejected): {}", e)
+    #[cfg(test)]
+    let before = bridge_golden::graph_snapshot(graph);
+    let result =
+        materialize_odrl_n3_with_budget(graph, policy_ttl, request, crate::default_auth_budget());
+    #[cfg(test)]
+    bridge_golden::check(policy_ttl, request, before, graph, &result);
+    result
+}
+
+/// [`materialize_odrl_n3`] under the whole-decision budget `budget` rather than
+/// [`crate::default_auth_budget`].
+///
+/// This lane runs FIVE closures, and `ClosureLimits` bounds one; the aggregate of the five
+/// is bounded by `budget`'s `max_decision_join_rows` / `max_decision_facts`
+/// ([`crate::AuthBudget`]). Pass what the store this policy is bridged for was configured
+/// with ([`crate::PodStore::auth_budget`]), so a lowered budget is honoured on this lane as
+/// it is on the WAC and ACP ones; `materialize_odrl_n3` uses the default.
+///
+/// Policy source bytes are charged before Turtle parsing. Policy extraction uses
+/// its own graph-sized ledger, matching the ordinary policy parser. Policy terms
+/// and quads do not consume the bridge's input counters; its closure work remains bounded.
+/// Use [`crate::PodStore::materialize_odrl_n3`] to apply a store's closure limits too.
+///
+/// # Errors
+///
+/// As [`materialize_odrl_n3`], plus a refusal when policy source exceeds
+/// `max_input_bytes`, request facts or lexical bytes exceed the input allowance,
+/// or the closures' aggregate work exceeds `budget`.
+/// Admission and closure refusals leave `graph` unchanged.
+pub fn materialize_odrl_n3_with_budget(
+    graph: &mut Graph,
+    policy_ttl: &str,
+    request: &Request,
+    budget: crate::AuthBudget,
+) -> Result<BridgeOutcome, String> {
+    materialize_odrl_n3_limited(
+        graph,
+        policy_ttl,
+        request,
+        budget,
+        crate::materialize::default_auth_limits(),
+    )
+    .map(|(outcome, _)| outcome)
+    .map_err(N3BridgeError::message)
+}
+
+impl crate::PodStore {
+    /// Bridge an ODRL policy under this store's input, decision and closure limits.
+    /// Refresh the store's authorization index after a successful materialization.
+    /// # Errors
+    /// As [`materialize_odrl_n3_with_budget`]. A refusal leaves the graph unchanged.
+    pub fn materialize_odrl_n3(
+        &mut self,
+        policy_ttl: &str,
+        request: &Request,
+    ) -> Result<BridgeOutcome, String> {
+        let budget = self.auth_budget;
+        let limits = self.auth_limits;
+        let Some(view) = self.grant_view() else {
+            return Ok(BridgeOutcome::default());
+        };
+        let result = materialize_odrl_n3_limited(view, policy_ttl, request, budget, limits);
+        let (outcome, policy) = match result {
+            Ok(result) => result,
+            Err(N3BridgeError::Prepare(error)) => return Err(error),
+            Err(N3BridgeError::Write(error)) => return self.grant_write_result(Err(error)),
+        };
+        if outcome.granted || outcome.prohibited {
+            self.bridge_ledger
+                .record(&policy, request, BridgeKind::Policy);
+            self.reindex_with(crate::ReindexScope::Full);
+        }
+        Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SOURCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn load_policy_metered(
+    source: &str,
+    ledger: &mut crate::budget::AuthLedger,
+) -> Result<Graph, String> {
+    ledger.core().close_document();
+    ledger
+        .core()
+        .charge(Dim::SourceBytes, source.len())
+        .map_err(|e| ledger.refusal(e, Dim::SourceBytes, "ODRL policy"))?;
+    #[cfg(test)]
+    SOURCE_PARSES.with(|count| count.set(count.get() + 1));
+    let (dict, triples) = Graph::parse_to_triples(source, "turtle").map_err(|e| {
+        format!(
+            "policy is not strict Turtle (N3/Turtle-extension constructs are rejected): {}",
+            e
+        )
     })?;
-    let policy_triples = crate::loader::graph_triples(&policy_graph);
+    Ok(Graph::from_parts(dict, triples))
+}
+
+enum N3BridgeError {
+    Prepare(String),
+    Write(String),
+}
+
+impl N3BridgeError {
+    fn message(self) -> String {
+        match self {
+            Self::Prepare(error) | Self::Write(error) => error,
+        }
+    }
+}
+
+impl From<String> for N3BridgeError {
+    fn from(error: String) -> Self {
+        Self::Prepare(error)
+    }
+}
+
+fn materialize_odrl_n3_limited(
+    graph: &mut Graph,
+    policy_ttl: &str,
+    request: &Request,
+    budget: crate::AuthBudget,
+    limits: ClosureLimits,
+) -> Result<(BridgeOutcome, ValidatedPolicy), N3BridgeError> {
+    let mut ledger = crate::budget::AuthLedger::new(budget);
+    let mut core_limits = *ledger.core().limits();
+    core_limits.source_bytes = budget.max_input_bytes;
+    *ledger.core() = sparq_core::meter::Ledger::new(core_limits);
+    ledger.checkpoint()?;
+    // The source charge precedes the only Turtle parser invocation.
+    let policy_graph = load_policy_metered(policy_ttl, &mut ledger)?;
+    ledger.checkpoint()?;
+    // The source was admitted before parsing. Reuse its ids for validation.
+    let mut policy_triples = Vec::new();
+    let scan = policy_graph.store().scan(&[None, None, None]);
+    ledger.reserve(&mut policy_triples, scan.rows.len(), Dim::Nodes)?;
+    for row in scan.rows.iter() {
+        policy_triples.push(scan.to_spo(row).map(|id| policy_graph.dict().term(id)));
+    }
+    drop(scan);
+    ledger.checkpoint()?;
 
     // 0a. Run the SAME `odrl:conflict` admissibility guard every Rust
     //     materialise entry point runs, FIRST. This call previously skipped it entirely,
@@ -1838,10 +1994,15 @@ pub fn materialize_odrl_n3(
     //     same policies — including the CONDITIONAL `odrl:invalid` case, which is
     //     admissible only when no permission/prohibition conflict is detected.
     //
-    //     The policy is re-parsed into the `sparq_policy` model for this: a policy the
+    //     The loaded graph is parsed into the `sparq_policy` model for this: a policy the
     //     Rust evaluator cannot even parse is refused here too (strictly more restrictive
     //     than materialising from a shape only one path understands).
-    let parsed_policy = parse_policy_str(policy_ttl, "turtle").map_err(|e| {
+    let policy_limits = sparq_policy::default_policy_limits_for(&policy_graph, None);
+    let mut policy_ledger = sparq_core::meter::Ledger::new(policy_limits);
+    policy_ledger
+        .charge(Dim::QueryRows, policy_graph.len())
+        .expect("sizing scan fits the graph-sized policy allowance");
+    let parsed_policy = parse_policy_metered(&policy_graph, &mut policy_ledger).map_err(|e| {
         format!(
             "policy does not parse as an ODRL policy for the Rust reference evaluator \
              ({}); the N3 path refuses what the reference path cannot read (fail-closed)",
@@ -1849,12 +2010,12 @@ pub fn materialize_odrl_n3(
         )
     })?;
     if let Some(refusal) = refuse_unimplementable_conflict(&parsed_policy) {
-        return Err(refusal.reasons.join("; "));
+        return Err(refusal.reasons.join("; ").into());
     }
 
     validate_policy_for_n3(&policy_triples)?;
-    let policy_facts = triples_to_n3(&policy_triples);
-    let req_n3 = serialize_request_n3(request)?;
+    ledger.checkpoint()?;
+    validate_request(request)?;
 
     // sq-zgbso.5 — the five strata, in evaluation order:
     //   A0: the operand/combinator-arity guard (odrlx:shape odrlx:Ambiguous) the
@@ -1872,10 +2033,42 @@ pub fn materialize_odrl_n3(
     // unchanged: this is a behaviour-identical switch of the evaluation seam, and
     // `tests/odrl_n3_differential.rs` is the oracle that says so.
     let rules = odrl_rules()?;
-    let mut dict = Dict::new();
-    let mut closure = intern_facts(&mut dict, &format!("{}\n{}", policy_facts, req_n3))?;
+    drop(policy_triples);
+    let mut closure = Vec::new();
+    let scan = policy_graph.store().scan(&[None, None, None]);
+    // The former reader completed syntax validation before interning any fact.
+    for row in scan.rows.iter() {
+        for id in scan.to_spo(row) {
+            validate_legacy_input_syntax(policy_graph.dict(), id)?;
+        }
+    }
+    for row in scan.rows.iter() {
+        let triple = scan.to_spo(row);
+        for id in triple {
+            validate_legacy_input_term(policy_graph.dict(), id)?;
+        }
+        ledger.reserve(&mut closure, 1, Dim::Nodes)?;
+        closure.push(triple);
+    }
+    drop(scan);
+    let mut dict = policy_graph.into_dict();
+    intern_request(&mut dict, &mut closure, request, &mut ledger)?;
+    // Under the authorization reasoning allowance, as the WAC/ACP strata are: these strata
+    // derive `auth:*` grants and denies too, and nothing is written to `graph` until every
+    // one of them has returned, so a refusal leaves the view in force untouched.
+    //
+    // The allowance applies per CLOSURE, and this path runs FIVE of them, so the five
+    // charges go into one whole-decision ledger that bounds their aggregate
+    // (`crate::AuthBudget`); otherwise this lane could spend five times the allowance a
+    // single-stratum WAC view can.
     for stratum in rules {
-        closure = eval(&mut dict, &closure, stratum)?;
+        closure = crate::materialize::auth_eval(
+            &mut dict,
+            &closure,
+            stratum,
+            limits,
+            &mut ledger,
+        )?;
     }
 
     // Extract auth:* triples from the final closure. A derived deny is kept (fail-closed);
@@ -1924,14 +2117,16 @@ pub fn materialize_odrl_n3(
         }
     }
 
+    ledger.checkpoint()?;
     if !deny_triples.is_empty() {
-        append_bridged_triples(graph, &deny_triples);
+        append_bridged_triples(graph, &deny_triples).map_err(N3BridgeError::Write)?;
     }
     // The rules read a prohibition whose constraint has no evidence (no clock, no
     // purpose) as not applying, so they derive no deny for it. The reference path keeps
     // such a prohibition in force; materialize its deny too, so an existing grant for
     // the same party is carved out here exactly as on the Rust path.
-    let reference = materialize_prohibition(graph, &parsed_policy, request);
+    let reference =
+        materialize_prohibition(graph, &parsed_policy, request).map_err(N3BridgeError::Write)?;
     if let Some(found) = reference.deny_triple {
         let t = triple_of(&found.0, &found.1, &found.2);
         if !deny_triples.contains(&t) {
@@ -1940,14 +2135,16 @@ pub fn materialize_odrl_n3(
         deny_triple = Some(found);
     }
     let mut out = match permitted {
-        Some((permit, _)) if derived_grant => emit_allow(graph, permit),
+        Some((permit, _)) if derived_grant => {
+            emit_allow(graph, permit).map_err(N3BridgeError::Write)?
+        }
         _ => BridgeOutcome::default(),
     };
     out.prohibited = deny_triple.is_some();
     out.deny_triple = deny_triple;
     out.emitted.extend(deny_triples);
     out.reasons.extend(withheld);
-    Ok(out)
+    Ok((out, parsed_policy))
 }
 
 /// The `xsd:dateTime` datatype IRI (canonical-subset validation on the N3 path).
@@ -2012,7 +2209,7 @@ fn objects_of<'a>(
 const RESERVED_IRI_PREFIXES: [&str; 2] =
     ["https://sparq.dev/ns/", "http://www.w3.org/2000/10/swap/"];
 
-/// The reserved request subject IRI `serialize_request_n3` emits — the ONLY
+/// The reserved request subject IRI `intern_request` emits — the ONLY
 /// legitimate source of request facts on the N3 path.
 const REQUEST_IRI: &str = "urn:odrl-req";
 
@@ -2343,41 +2540,81 @@ fn prohibition_atomic_supported(triples: &[[Term; 3]], c: &Term) -> Result<(), S
     }
 }
 
-/// Serialize parsed ground triples as N-Triples-style N3 facts for the reasoner
-/// input — `oxrdf`'s `Display` does the IRI/literal escaping, so no policy-
-/// controlled string reaches the source unescaped.
-fn triples_to_n3(triples: &[[Term; 3]]) -> String {
-    let mut out = String::with_capacity(triples.len() * 64);
-    for t in triples {
-        let _ = writeln!(out, "{} {} {} .", t[0], t[1], t[2]);
+const RDF_NIL_IRI: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#nil";
+
+fn validate_legacy_input_syntax(dict: &Dict, mut id: Id) -> Result<(), String> {
+    loop {
+        if is_inline(id) {
+            return Ok(());
+        }
+        match dict.term_parts(id) {
+            TermParts::Lit {
+                lang: Some(lang), ..
+            } if lang.contains("--") => {
+                return Err(format!("invalid language tag '@{lang}'"));
+            }
+            TermParts::Triple([_, _, object]) => id = object,
+            _ => return Ok(()),
+        }
     }
-    out
 }
 
-/// Serialize a `Request` as N3 ground facts using `<urn:odrl-req>` as the IRI.
-///
-/// Every field is serialized as a VALIDATED RDF term — IRIs through
-/// [`NamedNode::new`] (an embedded `>`, quote, or whitespace is an `Err`, never
-/// an injected triple) and the time as an escaped `xsd:dateTime` literal
-/// restricted to the canonical UTC subset the strata compare correctly.
-fn serialize_request_n3(req: &Request) -> Result<String, String> {
-    fn iri(value: &str, what: &str) -> Result<NamedNode, String> {
-        NamedNode::new(value).map_err(|e| {
-            format!(
-                "request {} {:?} is not a valid IRI ({}); refusing to serialize it \
-                 into N3 (fail-closed)",
-                what, value, e
-            )
-        })
+// The former N3 fact reader interpreted rdf:nil as an unrepresentable first-class
+// empty list. Keep that refusal, including inside triple terms, without text parsing.
+fn validate_legacy_input_term(dict: &Dict, id: Id) -> Result<(), String> {
+    let nil = |id| {
+        !is_inline(id)
+            && matches!(dict.term_parts(id),
+        TermParts::Iri { prefix, suffix } if RDF_NIL_IRI.strip_prefix(prefix) == Some(suffix))
+    };
+    let mut current = id;
+    let mut nested = false;
+    loop {
+        if is_inline(current) {
+            return Ok(());
+        }
+        if nil(current) {
+            return Err(if nested {
+                "intern_facts: term ( ) inside a quoted triple has no dictionary representation"
+            } else {
+                "intern_facts: term ( ) has no dictionary representation"
+            }
+            .into());
+        }
+        match dict.term_parts(current) {
+            TermParts::Triple([s, p, o]) => {
+                if nil(s) {
+                    return Err("intern_facts: quoted-triple subject ( ) is not an IRI or blank node (RDF 1.2 triple terms admit no other subject kind)".into());
+                }
+                if nil(p) {
+                    return Err("intern_facts: quoted-triple predicate ( ) is not an IRI (RDF 1.2 triple terms admit no other predicate kind)".into());
+                }
+                current = o;
+                nested = true;
+            }
+            _ => return Ok(()),
+        }
     }
-    let mut out = String::new();
-    let _ = writeln!(out, "<urn:odrl-req> a <{}Request> ;", ODRL_NS);
-    let _ = writeln!(out, "    <{}action> {} ;", ODRL_NS, iri(&req.action, "action")?);
+}
+
+// Validate in the same action / target / party / time order as the former serializer.
+fn request_iri<'a>(value: &'a str, what: &str) -> Result<oxrdf::NamedNodeRef<'a>, String> {
+    oxrdf::NamedNodeRef::new(value).map_err(|e| {
+        format!(
+            "request {} {:?} is not a valid IRI ({}); refusing to serialize it \
+             into N3 (fail-closed)",
+            what, value, e
+        )
+    })
+}
+
+fn validate_request(req: &Request) -> Result<(), String> {
+    request_iri(&req.action, "action")?;
     if let Some(target) = &req.target {
-        let _ = writeln!(out, "    <{}target> {} ;", ODRL_NS, iri(target, "target")?);
+        request_iri(target, "target")?;
     }
     if let Some(party) = &req.party {
-        let _ = writeln!(out, "    <{}assignee> {} ;", ODRL_NS, iri(party, "party")?);
+        request_iri(party, "party")?;
     }
     if let Some(v) = req.request_time() {
         let s = v.as_str();
@@ -2389,10 +2626,345 @@ fn serialize_request_n3(req: &Request) -> Result<String, String> {
                 s
             ));
         }
-        let lit = Literal::new_typed_literal(s, NamedNode::new_unchecked(XSD_DATETIME_IRI));
-        let _ = writeln!(out, "    <{}dateTime> {} ;", ODRL_NS, lit);
     }
-    let _ = writeln!(out, "    .");
-    Ok(out)
+    Ok(())
 }
 
+fn intern_request(
+    dict: &mut Dict,
+    facts: &mut Vec<[Id; 3]>,
+    req: &Request,
+    ledger: &mut crate::budget::AuthLedger,
+) -> Result<(), String> {
+    let mut push = |predicate: &str, value: &str, datatype: Option<&str>| {
+        if datatype.is_none() && value == RDF_NIL_IRI {
+            return Err("intern_facts: term ( ) has no dictionary representation".into());
+        }
+        let object = match datatype {
+            Some(datatype) => TermRef::Literal {
+                value,
+                datatype,
+                lang: None,
+            },
+            None => TermRef::Iri(value),
+        };
+        for term in [TermRef::Iri(REQUEST_IRI), TermRef::Iri(predicate), object] {
+            let bytes = match term {
+                TermRef::Iri(value) => value.len(),
+                TermRef::Literal {
+                    value, datatype, ..
+                } => value.len().saturating_add(datatype.len()),
+                _ => unreachable!("request facts contain only IRIs and dateTime literals"),
+            };
+            ledger
+                .core()
+                .charge(Dim::Bytes, bytes)
+                .map_err(|e| ledger.refusal(e, Dim::Bytes, "ODRL request"))?;
+        }
+        ledger.reserve(facts, 1, Dim::Facts)?;
+        let object = match datatype {
+            Some(datatype) => dict.intern_lit(value, datatype, None),
+            None => dict.intern_iri(value),
+        };
+        facts.push([
+            dict.intern_iri(REQUEST_IRI),
+            dict.intern_iri(predicate),
+            object,
+        ]);
+        Ok::<(), String>(())
+    };
+    push(
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+        "http://www.w3.org/ns/odrl/2/Request",
+        None,
+    )?;
+    for (predicate, value) in [
+        (
+            "http://www.w3.org/ns/odrl/2/action",
+            Some(req.action.as_str()),
+        ),
+        ("http://www.w3.org/ns/odrl/2/target", req.target.as_deref()),
+        ("http://www.w3.org/ns/odrl/2/assignee", req.party.as_deref()),
+    ] {
+        if let Some(value) = value {
+            push(predicate, value, None)?;
+        }
+    }
+    if let Some(value) = req.request_time() {
+        push(
+            "http://www.w3.org/ns/odrl/2/dateTime",
+            value.as_str(),
+            Some(XSD_DATETIME_IRI),
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const METERED_POLICY: &str = "@prefix o: <http://www.w3.org/ns/odrl/2/> . <urn:p> o:permission <urn:r> . <urn:r> o:action o:read; o:target <urn:t>; o:assignee <urn:alice> .";
+
+    fn metered_request() -> Request {
+        Request::new(format!("{ODRL_NS}read"))
+            .on("urn:t")
+            .by("urn:alice")
+    }
+
+    #[test]
+    fn bridge_source_cap_precedes_the_only_turtle_parse() {
+        let mut graph = Graph::load_str("<urn:old> <urn:p> <urn:o> .", "turtle").unwrap();
+        let before = bridge_golden::graph_snapshot(&graph);
+        let mut budget = crate::default_auth_budget();
+        budget.max_input_bytes = 8;
+        // Invalid Turtle makes post-parse charging observably the wrong refusal.
+        SOURCE_PARSES.with(|count| count.set(0));
+        let err = materialize_odrl_n3_with_budget(
+            &mut graph,
+            "this source is invalid Turtle and past the cap",
+            &metered_request(),
+            budget,
+        )
+        .unwrap_err();
+        assert_eq!(
+            crate::auth_allowance_refusal(&err),
+            Some(crate::AuthAllowance::InputBytes),
+            "{err}"
+        );
+        assert!(err.contains("the ODRL policy source"), "{err}");
+        assert!(!err.contains("access-control document"), "{err}");
+        SOURCE_PARSES.with(|count| assert_eq!(count.get(), 0, "refused source was parsed"));
+        assert_eq!(bridge_golden::graph_snapshot(&graph), before);
+    }
+
+    #[test]
+    fn source_bytes_do_not_consume_the_independent_term_byte_allowance() {
+        let mut budget = crate::default_auth_budget();
+        budget.max_input_bytes = 16 * 1024;
+        let mut source = METERED_POLICY.to_owned();
+        source.push_str("\n#");
+        source.extend(std::iter::repeat_n(
+            'x',
+            budget.max_input_bytes - source.len(),
+        ));
+        assert_eq!(source.len(), budget.max_input_bytes);
+        let result =
+            materialize_odrl_n3_with_budget(&mut Graph::new(), &source, &metered_request(), budget);
+        assert!(
+            result.as_ref().is_ok_and(|out| out.granted),
+            "source text consumed the term-byte allowance: {result:?}"
+        );
+    }
+
+    #[test]
+    fn policy_source_does_not_consume_term_or_fact_counters() {
+        let source = "<urn:s> <urn:p> \"value\" . <urn:s> <urn:p> \"value\" .";
+        let mut ledger = crate::budget::AuthLedger::new(crate::default_auth_budget());
+        let graph = load_policy_metered(source, &mut ledger).unwrap();
+        assert_eq!(graph.len(), 1);
+        assert_eq!(ledger.core().spent(Dim::Facts), 0);
+        assert_eq!(ledger.core().spent(Dim::Bytes), 0);
+        assert_eq!(ledger.core().spent(Dim::SourceBytes), source.len());
+    }
+
+    #[test]
+    fn policy_extraction_has_an_independent_input_allowance() {
+        let source = format!(
+            r#"{METERED_POLICY}
+            <urn:r> <{ODRL_NS}constraint> [
+                <{ODRL_NS}leftOperand> <{ODRL_NS}dateTime>;
+                <{ODRL_NS}operator> <{ODRL_NS}lteq>;
+                <{ODRL_NS}rightOperand> "2026-12-31T00:00:00Z"^^<{XSD_DATETIME_IRI}>
+            ] . <urn:unused> <urn:p> {} ."#,
+            "\"value\", ".repeat(1000) + "\"last\""
+        );
+        let request = metered_request().with(
+            format!("{ODRL_NS}dateTime"),
+            sparq_policy::Value::DateTime("2026-01-01T00:00:00Z".into()),
+        );
+        let mut budget = crate::default_auth_budget();
+        budget.max_input_bytes = source.len();
+        budget.max_input_facts = 5; // Request type, action, target, party and time.
+        budget.max_document_bytes = 0;
+        budget.max_input_term_bytes = 0;
+        let mut graph = Graph::new();
+        let result = materialize_odrl_n3_with_budget(&mut graph, &source, &request, budget).unwrap();
+        let mut expected_graph = Graph::new();
+        let expected = materialize_odrl_n3_with_budget(
+            &mut expected_graph,
+            &source,
+            &request,
+            crate::default_auth_budget(),
+        )
+        .unwrap();
+        let parsed = sparq_policy::parse_policy_str(&source, "turtle").unwrap();
+        assert!(sparq_policy::evaluate(&parsed, &request).allow);
+        assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+        assert_eq!(
+            bridge_golden::graph_snapshot(&graph),
+            bridge_golden::graph_snapshot(&expected_graph)
+        );
+    }
+
+    #[test]
+    fn many_literal_policy_keeps_main_outcome() {
+        let source = bridge_golden::many_literal_policy_source();
+        let result = materialize_odrl_n3_with_budget(
+            &mut Graph::new(),
+            &source,
+            &metered_request(),
+            crate::default_auth_budget(),
+        );
+        assert!(result.as_ref().is_ok_and(|out| out.granted), "{result:?}");
+    }
+
+    #[test]
+    fn policy_source_boundary_keeps_main_outcome_without_document_or_term_caps() {
+        let mut source = bridge_golden::boundary_policy_source();
+        let budget = crate::default_auth_budget();
+        assert_eq!(source.len(), budget.max_input_bytes - 1);
+        let mut graph = Graph::new();
+        let result =
+            materialize_odrl_n3_with_budget(&mut graph, &source, &metered_request(), budget);
+        assert!(result.as_ref().is_ok_and(|out| out.granted), "{result:?}");
+        let expected = materialize_odrl_n3_with_budget(
+            &mut Graph::new(),
+            METERED_POLICY,
+            &metered_request(),
+            budget,
+        )
+        .unwrap();
+        assert_eq!(format!("{:?}", result.unwrap()), format!("{expected:?}"));
+        let before = bridge_golden::graph_snapshot(&graph);
+        source.push_str("  ");
+        assert_eq!(source.len(), budget.max_input_bytes + 1);
+        SOURCE_PARSES.with(|count| count.set(0));
+        let error =
+            materialize_odrl_n3_with_budget(&mut graph, &source, &metered_request(), budget)
+                .unwrap_err();
+        assert_eq!(
+            crate::auth_allowance_refusal(&error),
+            Some(crate::AuthAllowance::InputBytes)
+        );
+        SOURCE_PARSES.with(|count| assert_eq!(count.get(), 0));
+        assert_eq!(bridge_golden::graph_snapshot(&graph), before);
+
+        let mut budget = budget;
+        budget.max_document_bytes = 0;
+        budget.max_input_term_bytes = 0;
+        let long_party = format!("urn:{}", "a".repeat(5000));
+        let source = METERED_POLICY.replace("urn:alice", &long_party);
+        let result = materialize_odrl_n3_with_budget(
+            &mut Graph::new(),
+            &source,
+            &metered_request().by(long_party),
+            budget,
+        );
+        assert!(result.as_ref().is_ok_and(|out| out.granted), "{result:?}");
+    }
+
+    #[test]
+    fn bridge_policy_source_is_parsed_once() {
+        SOURCE_PARSES.with(|count| count.set(0));
+        let out = materialize_odrl_n3_with_budget(
+            &mut Graph::new(),
+            METERED_POLICY,
+            &metered_request(),
+            crate::default_auth_budget(),
+        )
+        .unwrap();
+        assert!(out.granted);
+        SOURCE_PARSES.with(|count| assert_eq!(count.get(), 1));
+    }
+
+    #[test]
+    fn store_odrl_lane_honours_lowered_closure_limits() {
+        let mut store = crate::PodStore::new(Graph::new());
+        assert!(
+            store
+                .materialize_odrl_n3(METERED_POLICY, &metered_request())
+                .unwrap()
+                .granted
+        );
+        let before = bridge_golden::graph_snapshot(store.graph());
+        let mut limits = store.auth_limits();
+        limits.max_total_join_rows = 1;
+        store.set_auth_limits(limits);
+        let result = store.materialize_odrl_n3(METERED_POLICY, &metered_request());
+        assert!(result.is_err(), "lowered store limits were ignored");
+        let err = result.unwrap_err();
+        assert_eq!(
+            crate::auth_allowance_refusal(&err),
+            Some(crate::AuthAllowance::TotalJoinRows),
+            "{err}"
+        );
+        assert!(err.contains("max_total_join_rows"), "{err}");
+        assert_eq!(bridge_golden::graph_snapshot(store.graph()), before);
+    }
+
+    #[test]
+    fn request_facts_are_charged_before_dictionary_or_row_growth() {
+        for (byte_cap, fact_cap, kind) in [
+            (usize::MAX, 0, crate::AuthAllowance::InputFacts),
+            (1, usize::MAX, crate::AuthAllowance::InputBytes),
+        ] {
+            let mut budget = crate::default_auth_budget();
+            budget.max_input_bytes = byte_cap;
+            budget.max_input_facts = fact_cap;
+            let mut ledger = crate::budget::AuthLedger::new(budget);
+            let mut dict = Dict::new();
+            let mut facts = Vec::new();
+            let result = intern_request(&mut dict, &mut facts, &metered_request(), &mut ledger);
+            assert!(result.is_err());
+            assert_eq!(
+                crate::auth_allowance_refusal(&result.unwrap_err()),
+                Some(kind)
+            );
+            assert!(facts.is_empty());
+            assert_eq!(dict.len(), 0, "the refused row must precede interning");
+        }
+    }
+
+    #[test]
+    fn direct_input_interning_preserves_legacy_literal_terms() {
+        let source = r#"@prefix x: <http://www.w3.org/2001/XMLSchema#> .
+            <urn:s> <urn:p> "07"^^x:integer, "+0.50"^^x:decimal,
+                "0"^^x:boolean, "1e0"^^x:double, "hello"@EN,
+                "quote\"slash\\line\n", "2026-01-01T00:00:00Z"^^x:dateTime ."#;
+        let graph = Graph::load_str(source, "turtle").unwrap();
+        let triples = crate::loader::graph_triples(&graph);
+        let text: String = triples
+            .iter()
+            .map(|t| format!("{} {} {} .\n", t[0], t[1], t[2]))
+            .collect();
+        let mut old_dict = Dict::new();
+        let old = sparq_reason::n3::compiled::intern_facts(&mut old_dict, &text).unwrap();
+        let scan = graph.store().scan(&[None, None, None]);
+        let new = scan.rows.iter().map(|row| scan.to_spo(row)).collect();
+        drop(scan);
+        let new_dict = graph.into_dict();
+        let terms = |dict: &Dict, facts: Vec<[Id; 3]>| {
+            facts
+                .into_iter()
+                .map(|t| t.map(|id| dict.term(id).to_string()))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        assert_eq!(terms(&old_dict, old), terms(&new_dict, new));
+    }
+
+    #[test]
+    fn empty_view_removal_clears_all_in_memory_slots() {
+        let mut graph = Graph::new();
+        let name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
+        graph.add_named(name.clone(), Graph::new()).unwrap();
+        graph.add_named(name.clone(), Graph::new()).unwrap();
+        install_triples(&mut graph, AUTH_GRAPH, Vec::new()).unwrap();
+        assert!(graph.named_graph(&name).is_none());
+        assert!(graph.named().is_empty());
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/odrl_bridge_golden.rs"]
+mod bridge_golden;

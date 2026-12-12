@@ -15,8 +15,9 @@
 //!    re-check (`sparq_zk::verify::recheck`), checks binding-consistency
 //!    edges, and verifies each sub-proof via bb.
 //!
-//! Like `sparq-zk`, NOTHING in the workspace depends on this crate — default
-//! builds and the wasm artifact are byte-identical with or without it.
+//! The separate result host adapter opts into this crate. Core/default builds and
+//! the lean wasm package do not depend on it. Native proving uses the driver;
+//! successful-result preparation and reconstruction also compile for wasm32.
 //!
 //! Model: Opus 4.8 (Fable 5 unavailable — flag for re-review/upgrade).
 
@@ -25,6 +26,7 @@ pub mod build;
 // the browser-shippable captured car-hire ProofManifest (the /showcase/zk-car-hire
 // in-tab verify fallback). Pure serialization — no toolchain; research-grade, NOT
 // externally audited (sq-qhy4).
+#[cfg(not(target_arch = "wasm32"))]
 pub mod capture;
 // sq-314: derivation steps + entailment-regime enforcement.
 pub mod derivation;
@@ -34,11 +36,37 @@ pub mod derivation;
 // NOT externally audited (sq-qhy4); enforces structural legality only.
 #[cfg(feature = "dual-leaf")]
 pub mod dispatch;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
+// The DualLeafV1 value-lane builders and renderers, reachable only by this
+// explicit name: the ordinary names build and render the V2 lanes.
+#[cfg(feature = "dual-leaf")]
+pub mod legacy_v1;
+// The typed value-lane proving inputs behind the checked prove entry
+// `driver::CircuitProver::prove_value_lane`.
+#[cfg(feature = "dual-leaf")]
+pub mod value_lane;
 // sq-xqfg (HolderPoP T5): in-circuit holder-PoK host-side wiring (B2).
 pub mod holder;
 pub mod issuer;
 pub mod manifest;
+// Verifier-side AUTHENTICATION of a commitment's commitment method from the
+// issuer signature (the method-bound `ZKSIG_M5`/`ZKSIG_M4` PRESENTATION message
+// family), plus the relying party's `MethodPolicy` over the result. Always
+// compiled: the method axis is not dual-leaf-specific. The default policy accepts a
+// method-UNBOUND attestation, so every already-issued credential authenticates
+// exactly as before. Opening a value-lane gate is NOT part of this; see
+// `value_pin`. Research-grade, NOT externally audited (sq-qhy4).
+pub mod method_auth;
+// The relying party's value-lane PIN functions: given an authenticated
+// `DualLeafV2` method and a typed query FILTER, what the value-lane public
+// inputs would have to be. Reporting only — the value-lane verifier gates stay
+// CLOSED (see the module docs).
+#[cfg(feature = "dual-leaf")]
+pub mod value_pin;
+/// Diagnostic value-lane obligations; no accepting verifier calls this module.
+#[cfg(feature = "dual-leaf")]
+pub mod value_obligation;
 // Research-grade disclosure obligations and PRIVATE successful-row witnesses.
 pub mod planner;
 // sq-rsd3v.3: witnessed-rule-shape N3 derivation — the host mirror of
@@ -56,6 +84,11 @@ pub mod revocation;
 // (sq-qhy4); no manifest/dispatch wiring and no compiled member yet.
 pub mod sameas;
 pub mod toml;
+mod nonce;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod verifier;
+#[cfg(target_arch = "wasm32")]
+#[path = "verifier_wasm.rs"]
 pub mod verifier;
 
 pub use manifest::{
@@ -64,6 +97,7 @@ pub use manifest::{
     ProofManifest, RevocationStatus, SignatureMode, StatusListSnapshot, SubProof,
 };
 // sq-1s2.3 (FL1 follow-up): browser-shippable captured-manifest packaging.
+#[cfg(not(target_arch = "wasm32"))]
 pub use capture::{
     public_inputs_to_hex, CaptureError, CapturedCarHireManifest, CapturedSubProof,
     CAR_HIRE_CAPTURE_NOTE,
@@ -82,7 +116,10 @@ pub use sameas::{CanonEntry, CanonError, CanonTable, OWL_SAME_AS};
 pub use n3::{N3Builtin, N3Premise, N3Rule, N3RuleSet, N3Slot, N3SubsetError, MATH_NS};
 // sq-cfmv: the fail-closed (method × circuit) dispatch resolver.
 #[cfg(feature = "dual-leaf")]
-pub use dispatch::{resolve_circuit, resolve_circuit_for_scheme, DispatchError};
+pub use dispatch::{
+    check_lane_member_pairing, resolve_circuit, resolve_circuit_for_scheme,
+    resolve_circuit_for_use, DispatchError,
+};
 // sq-3kd2g.6: the fail-closed wave-1 fragment DISPATCH routing gate.
 // sq-h732x: + `verify_fragment_manifest`, the end-to-end extended-
 // fragment verification entry point (dispatch routing + the shared crypto stage,
@@ -90,7 +127,10 @@ pub use dispatch::{resolve_circuit, resolve_circuit_for_scheme, DispatchError};
 // disclosed-solution term binding is deferred to sq-1zf94.
 #[cfg(feature = "extended-fragment")]
 pub use verifier::{dispatch_fragment, verify_fragment_manifest, FragmentDispatchError};
+#[cfg(not(target_arch = "wasm32"))]
 pub use verifier::EntailmentPolicy;
+// Verifier-side commitment-method authentication + the relying party's policy.
+pub use method_auth::{AuthenticatedMethod, MethodAuthError, MethodPolicy};
 // sq-3e5 + sq-h2v: hidden-index revocation host helpers.
 pub use revocation::{merkle_root, merkle_witness, revoke_prover_toml, MerkleWitness};
 // sq-6qe / sq-kndw: the ACCEPTED-SET commitment host helpers — the relying
@@ -130,15 +170,28 @@ pub use holder::{
 // audit #4: verifier-issued nonce + single-use store.
 // sq-aih: FileSeenNonces is the DURABLE (restart-surviving) store;
 // InMemorySeenNonces is NON-DURABLE / test-only.
-pub use verifier::{FileSeenNonces, InMemorySeenNonces, SeenNonces, VerifierNonce};
+#[cfg(not(target_arch = "wasm32"))]
+pub use verifier::FileSeenNonces;
+pub use verifier::{InMemorySeenNonces, SeenNonces, VerifierNonce};
 // audit #12: revocation / freshness policy.
+#[cfg(not(target_arch = "wasm32"))]
 pub use verifier::RevocationPolicy;
 // sq-cwq: external holder trust anchor for the HolderPop binding's PoP.
+#[cfg(not(target_arch = "wasm32"))]
 pub use verifier::HolderRegistry;
 
 // Versioned authenticated-result experiment, off by default.
 #[cfg(feature = "successful-results")]
 pub mod result;
 // beadzkp-13.5: private exact pinned-toolchain version matcher.
-#[cfg(feature = "successful-results")]
+#[cfg(not(target_arch = "wasm32"))]
 mod toolchain;
+
+// The LIVE-toolchain gate for the `#[cfg(test)]` tests that live in `src/` (the
+// prover-backed ones in `driver.rs` and `result.rs`). A `src` test module cannot
+// reach `tests/support`, so the SAME FILE is compiled in here with `#[path]` rather
+// than copied: there is one gate source for this crate and it cannot drift.
+// `scripts/check-zk-toolchain-gate.py` enforces this exact declaration.
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;

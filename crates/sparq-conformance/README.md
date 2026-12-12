@@ -1,30 +1,29 @@
 <!-- sq-4kr5: internal-stub README for a publish=false crate. -->
 # sparq-conformance
 
-The **W3C conformance harness** for [sparq](../../README.md): it runs the official test suites against
-the engine and reports a per-suite pass/fail/skip scoreboard, gated by pass-count ratchets (the W3C
-SPARQL one per PR in `ci-fast.yml`, the rest nightly / on dispatch in `ci.yml`). Three binaries share
-manifest-walking / result-comparison machinery: `sparq-conformance` (W3C SPARQL query/update/syntax),
-`sparq-inference-conformance` (RDF Semantics, OWL 2 RL, N3, entailment regimes via `sparq-reason`), and
-`sparq-conformance-scoreboard` (a consolidated index of every ratchet — SPARQL, RDF syntax, inference,
-RIF, SHACL, GeoSPARQL, Solid WAC + ACP, JSON-LD 1.1, SolidLab ODRL — plus eleven `sparq extension` rows,
-HONESTLY labelled NOT standards claims and tallied separately). Plus: `served-conformance-report`
-(served-surface SPARQL Protocol JSON report) and `sparq-notation3tests` (the ADVISORY community
-notation3tests runner, `notation3tests.yml`). Floors are MEASURED and guarded textually; the
-`scoreboard` rustdoc has the full per-lane provenance and divergence sets.
+Internal W3C conformance harness for [sparq](../../README.md), not published.
+`sparq-conformance` runs SPARQL; `sparq-inference-conformance` runs inference; `sparq-conformance-scoreboard` indexes all ratchets. Other binaries cover served SPARQL Protocol and advisory notation3tests.
+The `scoreboard` rustdoc documents scope, floors and divergences; `bench/conformance-scoreboard.generated.json` mirrors the registry and `tests/scoreboard_export.rs` guards drift.
+Opt-in lanes include `jsonld-suite`, `service`, `http-protocol`, `federation-descriptors` and inference/geo/syntax features. Fixtures use `scripts/fetch-conformance.sh` and siblings.
+Contributing: [`AGENTS.md`](../../AGENTS.md); [grouped-MIN fixture discrepancy](../../docs/upstream-proposals.md#issue-5--sparql11aggregates-agg-min-02-expected-min-changes-the-selected-term).
 
-The registry also has a **machine-readable export** (sq-gum8.14): `scoreboard::scoreboard_json()`
-renders the same rows + floors as deterministic JSON, committed as
-`bench/conformance-scoreboard.generated.json` and drift-guarded by `tests/scoreboard_export.rs` — so
-paper-evidence bindings can reference suite rows / floors by json-pointer without the mirror silently
-drifting. Several crate-local `cargo test` lanes sit behind **opt-in features** (OFF by default) —
-`jsonld-suite`, `service`, `http-protocol`, `federation-descriptors`, and the inference/geo/syntax
-lanes; the `scoreboard` rustdoc documents each lane's scope, floor and divergences. The [grouped-MIN fixture discrepancy](../../docs/upstream-proposals.md#issue-5--sparql11aggregates-agg-min-02-expected-min-changes-the-selected-term) requires pinned source bytes and an exact single-cell mismatch; other differences still fail strict comparison.
+## EARL reports
 
-> **Internal dev-only harness — not published** (`publish = false`). Test data is
-> fetched by `scripts/fetch-conformance.sh` + the sibling `fetch-inference-suites.sh`
-> / `fetch-jsonld*` / `fetch-odrl-suite.sh` scripts. Contributing: [`AGENTS.md`](../../AGENTS.md).
+`crates/sparq-conformance/earl-report.sh <rdf12|rdfxml|semantics|rdf11|n3|canon|jsonld|all> [OUT_DIR] [--fetch-only]`
+fetches each suite at upstream HEAD into `OUT_DIR/suites` (default `target/earl`), records commits
+in `revisions.tsv` and writes reports only from complete outcomes; an outcome outside the report
+prefixes aborts. Pins: `RDF_TESTS_PIN`, `N3_TESTS_PIN`, `RDF_CANON_TESTS_PIN`, `JSONLD_TESTS_PIN`,
+`JSONLD_FRAMING_TESTS_PIN`. Tests append IRI/verdict lines to `SPARQ_EARL_OUT` and read fetched
+suites only from `SPARQ_RDF12_ROOT`, `SPARQ_RDF_TESTS_ROOT`, `SPARQ_N3_ROOT` (unset: self-skip;
+missing explicit root or EARL run: fail); `SPARQ_RDF_CANON_ROOT` and `SPARQ_JSONLD_ROOT` /
+`SPARQ_JSONLD_FRAME_ROOT` override the vendored and `tests/w3c` defaults. RDF/XML lanes need the
+`rdfxml` feature (without it every XML entry fails). Skip policy: only withdrawn or upstream-rejected
+entries and JSON-LD 1.0-only entries are omitted; anything not run fails.
 
-## License
+The JSON-LD EARL report measures JSON-LD 1.1 API operations via `sparq-jsonld` (expand, compact, flatten, frame, toRdf, fromRdf).
+`sparq-core`'s Graph JSON-LD ingest uses oxjsonld and is not what this report measures. The API report passes 1295 / 1296 applicable entries; its toRdf subset passes 448 / 448.
+The local API toRdf lane includes legacy 1.0-only entries: 454 pass, 11 fail, two skip. A separate non-EARL `TOTAL toRdf-ingest 429 38 0` line runs all 467 toRdf entries through `parse_jsonld_dataset` (Graph acceptance plus oxjsonld canonical dataset, base only, rejection-only negatives), with floor 429 and failure ceiling 38.
+Unsupported options and remote loading are not emulated; no ingest entries are skipped. The ingest ratchet never contributes EARL assertions.
+HTML and remote documents run through the native processor and virtual manifest responses; unreadable fixtures fail. Syntax C14N compares shipping writer bytes; Eval compares the same output by dataset isomorphism.
 
-[MIT](../../LICENSE).
+**License:** [MIT](../../LICENSE).

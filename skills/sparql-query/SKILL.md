@@ -17,14 +17,29 @@ permutation-indexed in-memory RDF store). You load RDF into a `Graph`, then call
 `sparq_engine` to run SELECT/ASK/CONSTRUCT/DESCRIBE and SPARQL Update. Results come back either as a
 typed `QueryResult` (rows of `Option<oxrdf::Term>`) or directly as a SPARQL-1.1-JSON string.
 
-[Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
-solution-domain correction and the remaining native practical fallbacks.
+Computed `xsd:decimal` results (arithmetic, SUM/AVG, numeric functions and SECONDS)
+drop trailing fractional zeros beyond the first fractional digit: `2.0 * 3.28084`
+returns `"6.56168"^^xsd:decimal`, `2.50` becomes `2.5`, and `2.0` stays `2.0`.
+Spellings without a fractional part, and cast results, follow the approved W3C
+SPARQL results as before: a scale-zero decimal sum can be `"6"^^xsd:decimal`,
+`xsd:decimal(0)` yields `"0"^^xsd:decimal`, and `xsd:decimal("0")` yields
+`"0.0"^^xsd:decimal`. Data/query literals retain their exact lexical form in
+plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
+Result writers preserve those terms.
+
+[Correlated EXISTS with MINUS](exists-minus.md) documents how captured bindings
+affect solution domains, including those of eligible `SELECT DISTINCT` projections.
 
 Query options can pin [EBV rules](ebv-dialects.md) to REC 2013 or the
 12 September 2026 SPARQL 1.2 draft. VERSION announcements are retained and
 explicit contradictions reject evaluation; this is not full 1.2 conformance.
 With your own `SparqlParser`, keep them via
 `parse_versioned_query`/`parse_versioned_update` (stable upstream parser API).
+
+Read named members through `Graph::named()` or indexed `named_graph(&name)`;
+`named_graph_index(&name)` returns the first matching Vec position for
+`apply_delta_to_named` (re-resolve it after membership changes; it is not a durable slot ID). Direct field access is unavailable. Build in-memory datasets with the fallible named graph
+methods documented in [data formats](../data-formats/named-accessors.md).
 
 ## Quickstart
 
@@ -72,6 +87,22 @@ graphs (so `GRAPH <g> {…}` / `GRAPH ?g {…}` work), use `Graph::load_dataset(
 The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_, String>` (parse + eval errors are
 `String`). The result types:
 
+- `sparq_core::meter::{Ledger, Limits, Dim, Exceeded, TermRef}` provides explicit work
+  accounting. `Limits::default()` uses `usize::MAX` as the unbounded sentinel.
+  `charge` refuses without debiting; `Bytes` checks and charges aggregate and current
+  document bytes together; `open_document` resets only document bytes. `term` and
+  `stored_term` size lexical components plus `TERM_NODE_BYTES` per RDF node, refuse
+  terms over the per-term `term_bytes` cap without debiting `TermBytes`, and walk
+  triple terms iteratively up to `MAX_TRIPLE_DEPTH`. A nesting refusal reports
+  `Dim::TermDepth` (`"term_depth"`), independently of the ledger's `depth` limit.
+  `stored_term` reads dictionary parts, sizes directional tags by their language
+  component, and sizes inline integer lexical forms without reconstruction.
+  `mint` charges joined bytes before fallible exact string reservation; `reserve`
+  charges before fallible vector reservation. Both refund the charge on allocation
+  failure (`Dim::Alloc`), whose display names the requested resulting element count.
+  `enter` / `leave` track current depth. `spent(DocumentBytes)` and `spent(Depth)`
+  are current values, not cumulative totals.
+  This additive module does not meter existing query or loading entry points.
 - `sparq_core::baseenc::{base58btc_encode, base58btc_encode_into, base58btc_decode, base64url_encode,
   base64url_encode_into, base64url_decode}` are the shared multibase `z` / `u` body codecs; both
   decoders return `Result<Vec<u8>, DecodeError>` and base64url accepts only the one canonical
@@ -89,6 +120,10 @@ The ordinary text-query entry points take `&Graph` + `&str` and return `Result<_
 - `sparq_core::civil::{days_from_civil, civil_from_days, format_utc}` convert proleptic-Gregorian
   dates to and from days since 1970-01-01 and format epoch seconds as a UTC `xsd:dateTime`
   (`YYYY-MM-DDTHH:MM:SSZ`), dependency-free.
+- `sparq_core::accept::media_ranges(&str)` parses an `Accept` header into `MediaRange`s
+  (lowercased `essence`, weight `q`, `param(name)`, `specificity(media_type)`); a weight that is
+  not a valid qvalue is `0`, and quoted parameter values may contain `,` and `;`. Every sparq HTTP
+  surface (sparq-server, the Solid / LWS server and its SPARQL endpoint) negotiates with it.
 - `pub struct QueryResult { pub vars: Vec<oxrdf::Variable>, pub rows: Vec<Vec<Option<oxrdf::Term>>> }`
   — `len()` / `is_empty()` count solution rows. The layout is **columnar** (the `vars` header is
   stored once, not per cell); index a cell as `result.rows[row][col]` where `col` is the position of
@@ -135,7 +170,12 @@ arithmetic. See [exact temporal scope](../zk-query-proofs/references/exact-tempo
 `strict_numeric_capacity: true` rejects unsupported numeric consumers as
 a sticky whole-query capacity failure; it is `false` by default. It retains the
 `i64` integer and `i128` decimal lanes, including the existing bounded decimal
-division precision, while refusing overflow fallback to floating point.
+division precision, while refusing arithmetic overflow fallback to floating point.
+Relational comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`) between well-formed
+integer/decimal values and `ORDER BY` use exact lexical comparison when the
+bounded numeric fast path cannot represent or align the values. They accept
+mantissas beyond `i128` in both capacity modes; this does not expand arithmetic.
+Other scalar comparisons retain their checked numeric capacity failures.
 Direct RDF output, valid unary plus, `isNumeric` and `sameTerm` preserve large
 lexicals without asserting arithmetic support. Numeric EBV separately classifies
 validated integer/decimal digits exactly, without a floating-point conversion.
@@ -187,11 +227,21 @@ Update (data lives in the default + named graphs):
   of those graphs (empty default graph). `authorize: Option<&mut WriteAuthorizer>` is called per
   `DELETE`/`INSERT … WHERE` with the graphs its instantiated templates delete from and insert into,
   before that operation is applied; an `Err` aborts, leaving earlier operations applied.
+- `update_graph_scope(&spargebra::Update) -> Option<Vec<Term>>` — analyze the exact parsed
+  request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
+  the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
+  graph names are included across the whole request. Variable graphs, NAMED/ALL targets
+  and SERVICE return `None` and require `Graph::fork()`. Use
+  `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
+  complete dataset. The atomic helpers retain a full fork because they replace the whole dataset.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
   + `apply_effects(&mut Graph, &[UpdateEffect])` — apply once, capturing the RESOLVED delta, then
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
+  Durable application syncs one journal frame before materialization and calls `finish_txn()`;
+  WALs and named layout are flushed at checkpoint before retained frames are discarded.
+  A failure after that commit point requires reopen and may recover the entire update.
 - `where_update_effects(&Graph, &spargebra::Update, reads, &QueryBudget) -> Result<Option<Vec<UpdateEffect>>, String>`
   — the effects of a request that is exactly one `DELETE`/`INSERT … WHERE`, computed read-only (the
   WHERE evaluated once, nothing applied), so a caller can authorize them and then `apply_effects`
@@ -202,6 +252,11 @@ Prepared (parse/plan once, execute many):
 - `PreparedQuery::parse(&str) -> Result<PreparedQuery, String>` (also `FromStr`, and
   `From<spargebra::Query>` for programmatically built algebra); `query_prepared`, `ask_prepared`,
   `count_prepared`, `construct_prepared`, `describe_prepared` (+ `_with_budget`).
+- `PreparedQuery::parse_with_transform(sparql, transform)` applies a caller-supplied
+  `fn(Query) -> Query` to the parsed algebra before the opt-in `algebra-rewrite`
+  pass and retains VERSION announcements. With `params` enabled, each `bind`
+  substitutes into the source algebra and reapplies the transform. Numeric
+  and temporal capacity limits use the transformed algebra before optimization.
 - *(opt-in `params`)* **Parameterized prepared queries — safe value binding (SPARQL-injection
   mitigation, #901).** `PreparedQuery::bind(name, oxrdf::Term) -> Result<PreparedQuery, String>`
   and `PreparedUpdate::{parse, bind}` + `update_prepared` / `update_in_place_prepared`
@@ -247,6 +302,12 @@ worse in either direction). `PlanNode::to_json()` emits a hand-written JSON proj
 N worst-by-wall-time analyzed plans (`record` / `push` / `slowest` / `to_json`) for an ops slow-query
 view. Honest boundaries: only BGP nodes carry an estimate (the only operators the planner sizes);
 q-error is `None` when either side is 0; `nanos` are always 0 on wasm32.
+
+Under the same `explain-json` feature, `plan.to_mermaid()` and `plan.to_dot()` return
+standalone Mermaid flowchart and Graphviz DOT source, respectively (no new dependencies).
+Both show escaped operator labels and parent-to-input edges, with deterministic preorder
+IDs (`n0`, `n1`, …) following `children` order. Metrics remain in `to_json()`;
+diagram strings end with a newline and contain no Markdown fences.
 
 Persistent planner statistics *(opt-in `persistent-stats`, OFF by default)* are rebuilt explicitly
 with `stats::analyze(&graph, saved_store_dir)`. This atomically writes a deterministic `stats.bin`
@@ -349,6 +410,8 @@ sparq_engine::query(&g,
 Alternatives preserve duplicate solutions: `ex:p|ex:p` contributes each matching
 edge twice. Sequences multiply compatible occurrences; `DISTINCT` removes duplicates
 when requested. Reachability operators (`*`, `+`, `?`) retain endpoint set semantics.
+Sequence midpoints are existential. `COUNT(*)` counts matching routes and
+`COUNT(DISTINCT *)` deduplicates the resulting solution mappings.
 Nullable paths distinguish concrete RDF terms from variables under the published
 SPARQL 1.1 endpoint rules. For example, on an empty graph, `<urn:x> (ex:p*|ex:p*)
 ?o` returns two bindings of `?o` to `<urn:x>`, whereas `?s ex:p* ?o` returns none.
@@ -588,7 +651,13 @@ W3C-conformance SPARQL surface.
 *(a) Programmatic pass over a `QueryResult`* — the full surface. Run an ordinary SELECT, then apply a
 `WindowSpec` (`ROW_NUMBER` / `RANK` / `DENSE_RANK`; the offset/positional `Lag` / `Lead` / `Ntile`
 (sq-hqhc); or a windowed aggregate over the whole partition, or — sq-imj8 — over an explicit
-`ROWS`/`RANGE` frame). One column is appended; row order is preserved:
+`ROWS`/`RANGE` frame). One column is appended and row order is preserved.
+
+For both window entry points, ascending `ORDER BY` places valid numeric literals before
+other literals. It compares numeric values exactly when their floating-point images tie,
+so numeric keys with equal values compare equal across lexical spellings and numeric
+datatypes. Other literals, including ill-typed numerics, compare by datatype, language tag,
+and lexical form.
 
 ```rust
 use sparq_engine::window::{apply_window, SortKey, WindowFunction, WindowSpec};
@@ -724,11 +793,16 @@ SPARQL Update `USING` identity behavior.
   O(1) f64 `numerics` cache (`extract_sargable`). Because an f64 cannot represent a decimal with
   `> 15` significant digits exactly (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0`
   with the integer `1`), that fast path is **declined** whenever the graph holds such a decimal
-  (`Graph::has_high_precision_decimal`) OR the constant itself has `> 15` significant digits — the
+  or any valid integer/decimal literal missing from the numeric cache
+  (`Graph::has_high_precision_decimal`), OR the constant itself has `> 15` significant digits — the
   comparison then falls back to the exact evaluator (`=`/`<`/`>`/`<=`/`>=` decided by exact decimal
   string arithmetic, matching the `BIND((?v = c) AS ?b)` expression path). The decline is
-  graph-wide/conservative (correctness first): a graph carrying one high-precision decimal skips the
+  graph-wide/conservative: a graph carrying one high-precision decimal or uncached exact numeric skips the
   numeric-pushdown optimisation for all its numeric FILTERs, never the wrong answer.
+  Forks inherit the safety verdict and scanned dictionary watermark. After a write
+  to a graph proved safe, this gate checks only appended IDs and memoizes the
+  result for the next numeric FILTER. A newly inserted uncached exact value still
+  disables pushdown, including through UPDATE and transactions.
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -1202,7 +1276,17 @@ SPARQL Update `USING` identity behavior.
   `sparq-conformance` harness lights it, and the nightly sparq-vs-oxigraph differential fuzzer covers
   the `FILTER(?v = <iri>)` trigger shape ON too since sq-7d3dj.30.13), and a shape that does
   not exactly meet a rewrite's conditions is left **verbatim** (conservative). Note `From<Query>` does
-  NOT rewrite (it takes an already-built algebra as-is). When off, zero rewrite code compiles, the
+  NOT rewrite (it takes an already-built algebra as-is). Prepared execution under
+  `strict_numeric_capacity` or `temporal_year_range` uses the retained original algebra: a
+  bag-equivalent rewrite can otherwise hide a capacity failure by eliminating checked operands.
+  Prepared parameter binding retains both plans; `with_query` evaluates its replacement algebra
+  as supplied. The prepared result cache keys and evaluates the plan selected for those limits;
+  text EXPLAIN ANALYZE uses that plan too. Template rendering retains the original operands for
+  subsequent execution under capacity limits. Preparation uses
+  `rewrite::rewrite_query_ref(&Query) -> Option<Query>`: passes report changes through `Some`,
+  while `None` leaves the input in place without cloning algebra or comparing complete queries.
+  The owning `rewrite::rewrite_query(Query) -> Query` remains available as a convenience wrapper.
+  When off, zero rewrite code compiles, the
   default native + wasm builds are byte-identical, and no new dependencies are added (no `unsafe`).
 - **Equality-FILTER → value join** is the non-default `value-join` cargo feature (bead
   `sq-7d3dj.30.7`; the SP2Bench q05a/q12a star-intersection shape). With it ON, a conjunctive group

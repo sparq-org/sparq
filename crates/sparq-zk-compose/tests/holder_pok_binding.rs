@@ -26,8 +26,9 @@
 //!
 //! ## Toolchain
 //! The serde + no-toolchain structural tests run WITHOUT nargo/bb. The full
-//! prove→verify→tamper→invalid-witness round-trips are `#[ignore]` + toolchain-gated
-//! (skip cleanly when nargo/bb are absent), mirroring `family_members_pzet.rs` /
+//! prove→verify→tamper→invalid-witness round-trips are `#[ignore]` + LIVE (they fail
+//! loud when nargo/bb are absent, unless the lane declares itself toolchain-free),
+//! mirroring `family_members_pzet.rs` /
 //! the `holder_pop_valid_verifies_end_to_end` e2e test.
 
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
@@ -59,6 +60,20 @@ const STATUS_INDEX: u64 = 3;
 const STATUS_VERSION: u64 = 1;
 const CHALLENGE_HEX: &str = "0x2a";
 const SALT_BYTE: u8 = 9;
+
+/// The STRING-CANONICAL commitment method's `zk:scheme` digest — the method the
+/// fixtures below commit under, and the one their issuer now ATTESTS.
+///
+/// The fixtures sign the METHOD-BOUND presentation message (`ZKSIG_M5`) rather
+/// than the method-unbound `ZKSIG_C3`, because `MethodPolicy::current` now
+/// refuses an unbound attestation. A test whose SUBJECT is legacy unbound
+/// material keeps an unbound fixture and states `MethodPolicy::admit_unbound`
+/// explicitly instead.
+fn string_canonical_scheme() -> Fr {
+    sparq_zk::sig::scheme_iri_to_field(
+        sparq_zk::commit::CommitmentMethod::StringCanonicalV1.scheme_iri(),
+    )
+}
 
 fn iri(s: &str) -> NamedNode {
     NamedNode::new(s).unwrap()
@@ -144,7 +159,13 @@ fn attest_holder(
     CommitmentAttestation {
         commitment: FieldHex::from_field(&commitment),
         issuer_public_key: public_key_to_hex(&sk.public_key()),
-        signature: sk.sign_commitment_with_holder(&commitment, &salt, &status_ref, &holder_digest),
+        signature: sk.sign_commitment_with_holder_and_scheme(
+            &commitment,
+            &salt,
+            &status_ref,
+            &holder_digest,
+            &string_canonical_scheme(),
+        ),
         cryptosuite: SignatureScheme::Poseidon2SchnorrV1
             .cryptosuite_iri()
             .to_string(),
@@ -167,16 +188,7 @@ fn holder_pop(holder_sk: &SecretKey) -> String {
     holder_sk.sign_holder_pop(&challenge_fr)
 }
 
-fn toolchain_available() -> bool {
-    fn on_path(tool: &str) -> bool {
-        std::process::Command::new(tool)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    on_path("nargo") && on_path("bb")
-}
+mod support;
 
 // =========================================================================
 // NO-TOOLCHAIN: serde + new manifest field
@@ -394,17 +406,8 @@ fn holder_pok_absent_and_not_required_is_noop() {
         &nonce_for(CHALLENGE_HEX),
         &InMemorySeenNonces::new(),
     ) {
-        Err(CheckError::HolderPokUnreferencedCommitment { .. })
-        | Err(CheckError::HolderPokBindingMissing { .. })
-        | Err(CheckError::HolderPokMissing { .. })
-        | Err(CheckError::HolderPokDigestMismatch { .. })
-        | Err(CheckError::HolderPokProofRejected { .. })
-        | Err(CheckError::HolderPokMalformedProof) => {
-            panic!("the B2 gate must be a no-op when no PoK is present or required")
-        }
-        // Any non-B2 outcome (e.g. an unrelated clear-path Ok/Err) is fine: we only
-        // assert the B2 gate did not fire.
-        _ => {}
+        Ok(()) => {}
+        other => panic!("an empty presentation with valid holder binding must verify: {other:?}"),
     }
 }
 
@@ -540,10 +543,12 @@ fn verify_full(
 #[test]
 #[ignore = "slow: full bb prove of scan + holder_pok members (sq-c2ql)"]
 fn holder_pok_valid_binding_verifies_end_to_end() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping sq-c2ql holder PoK happy path");
+    let Some(live) = support::gate(
+        "holder_pok_valid_binding_verifies_end_to_end",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let issuer = test_issuer_sk(1);
     let holder = SecretKey::from_seed(777);
     let registry = HolderRegistry::from_hex_keys([public_key_to_hex(&holder.public_key())]);
@@ -565,6 +570,7 @@ fn holder_pok_valid_binding_verifies_end_to_end() {
     );
     verify_full(&m, &prover, &issuer, &registry, "pok_pos_verify")
         .expect("a valid issuer-bound holder PoK must verify end-to-end");
+    support::complete(live);
 }
 
 /// INVALID WITNESS (the binding edge rejection): a `holder_pok` proof for a
@@ -577,10 +583,12 @@ fn holder_pok_valid_binding_verifies_end_to_end() {
 #[test]
 #[ignore = "slow: full bb prove of scan + holder_pok members (sq-c2ql)"]
 fn holder_pok_wrong_holder_rejected_digest_mismatch() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping sq-c2ql wrong-holder PoK");
+    let Some(live) = support::gate(
+        "holder_pok_wrong_holder_rejected_digest_mismatch",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let issuer = test_issuer_sk(1);
     let bound_holder = SecretKey::from_seed(777); // issuer bound THIS holder
     let other_holder = SecretKey::from_seed(888); // ...but the PoK is for THIS one
@@ -617,6 +625,7 @@ fn holder_pok_wrong_holder_rejected_digest_mismatch() {
              HolderPokDigestMismatch (the hidden-key A-presents-B closure), got {other:?}"
         ),
     }
+    support::complete(live);
 }
 
 /// TAMPER: a single flipped byte in the `holder_pok` proof blob is rejected. The
@@ -625,10 +634,9 @@ fn holder_pok_wrong_holder_rejected_digest_mismatch() {
 #[test]
 #[ignore = "slow: full bb prove of scan + holder_pok members (sq-c2ql)"]
 fn holder_pok_tampered_proof_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping sq-c2ql tampered PoK");
+    let Some(live) = support::gate("holder_pok_tampered_proof_rejected", &["nargo", "bb"]) else {
         return;
-    }
+    };
     let issuer = test_issuer_sk(1);
     let holder = SecretKey::from_seed(777);
     let registry = HolderRegistry::from_hex_keys([public_key_to_hex(&holder.public_key())]);
@@ -667,6 +675,7 @@ fn holder_pok_tampered_proof_rejected() {
         | Err(CheckError::HolderPokMalformedProof) => {}
         other => panic!("a tampered holder PoK proof must be rejected, got {other:?}"),
     }
+    support::complete(live);
 }
 
 /// MISSING (mandated PoK): under `require_in_circuit_pok`, a holder-bound credential
@@ -676,10 +685,10 @@ fn holder_pok_tampered_proof_rejected() {
 #[test]
 #[ignore = "slow: full bb prove of a scan member (sq-c2ql)"]
 fn holder_pok_required_but_absent_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping sq-c2ql mandated-PoK-absent");
+    let Some(live) = support::gate("holder_pok_required_but_absent_rejected", &["nargo", "bb"])
+    else {
         return;
-    }
+    };
     let issuer = test_issuer_sk(1);
     let holder = SecretKey::from_seed(777);
     let registry = HolderRegistry::from_hex_keys([public_key_to_hex(&holder.public_key())]);
@@ -696,4 +705,5 @@ fn holder_pok_required_but_absent_rejected() {
              must be HolderPokMissing, got {other:?}"
         ),
     }
+    support::complete(live);
 }

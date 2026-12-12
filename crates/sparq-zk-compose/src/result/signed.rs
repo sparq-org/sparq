@@ -6,15 +6,18 @@
 //! public. This remains research-stage and is not externally audited.
 
 use super::{
-    prepare_result_numeric, public_statement_for, reject, verify_statement, CircuitProver,
-    CredentialCapacity, DisclosedTerm, FieldHex, NumericContract, NumericProfile, PreparedResult,
-    PresentationView, ResultCredential, ResultError, ResultOptions, ResultPolicy, ResultWork,
-    SeenNonces, VerifiedResult, VerifierNonce, WitnessSelection,
+    prepare_result_numeric, reject,
+    CredentialCapacity, DisclosedTerm, FieldHex, NumericProfile, PreparedResult,
+    ResultCredential, ResultError, ResultOptions, ResultPolicy, ResultWork,
+    VerifierNonce, WitnessSelection,
 };
 use oxrdf::Term;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
+use super::{public_statement_for, verify_statement, CircuitProver, NumericContract, PresentationView, SeenNonces, VerifiedResult};
 
 // The public version and independently derived key separate this relation from
 // both unsigned contracts, including the predicate-free members.
@@ -42,6 +45,7 @@ pub struct SignedResultPresentation {
     pub proof: Vec<u8>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SignedResultPresentation {
     fn view(&self) -> PresentationView<'_> {
         PresentationView {
@@ -94,6 +98,7 @@ impl PreparedSignedResult {
     /// # Errors
     /// Rejects invalid labels, toolchain mismatches, unsatisfied witnesses,
     /// backend errors, and reconstructed-public-ABI mismatches.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn prove(
         &self,
         prover: &CircuitProver,
@@ -178,6 +183,7 @@ pub fn prepare_signed_result_with_options(
 /// # Errors
 /// Rejects malformed, unsupported, inconsistent, replayed or cryptographically
 /// invalid presentations, and backend or toolchain failures.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_signed_result(
     expected_query: &str,
     presentation: &SignedResultPresentation,
@@ -375,6 +381,148 @@ mod tests {
         );
     }
 
+    /// The default-policy refusal reaches the PUBLIC entry point, not only
+    /// `NumericContract::package`: [`verify_signed_result`] itself refuses a
+    /// version-three presentation by name, before any proof work, so the refusal
+    /// needs no toolchain. Under `ResultPolicy::admit_unbound_legacy` the same
+    /// call gets past member selection and fails only later, on the absent
+    /// proof, which is what makes the refusal attributable to the policy.
+    #[test]
+    fn verify_signed_result_refuses_a_legacy_member_under_the_default_policy() {
+        let (c, policy, nonce, rows) = numeric_fixture(integer("42"), 3, 128);
+        let q = query("?v >= 18");
+        let p = prepare_signed_result(&q, &[c], &rows, &policy, &nonce).unwrap();
+        let member = p.inner.package;
+        let wire = presentation(&p);
+        let driver = CircuitProver::from_crate_root();
+        let dir =
+            std::env::temp_dir().join(format!("sparq_signed_legacy_entry_{}", std::process::id()));
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let Err(ResultError::Rejected(refusal)) = verify_signed_result(
+            &q,
+            &wire,
+            &bound,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("refused"),
+        ) else {
+            panic!("the default policy must refuse a legacy member at verify_signed_result");
+        };
+        assert!(
+            refusal.contains("folds the method-unbound message") && refusal.contains(member),
+            "the refusal must name the selected member, got: {}",
+            refusal
+        );
+        let Err(ResultError::Rejected(later)) = verify_signed_result(
+            &q,
+            &wire,
+            &policy,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("admitted"),
+        ) else {
+            panic!("the downgrade must carry an unproved presentation past member selection");
+        };
+        assert_eq!(
+            later, "missing proof",
+            "the downgrade must fail only on the absent proof, not on member selection"
+        );
+    }
+
+    /// The admitted direction end to end at the public entry point: a GENUINE
+    /// version-three proof verifies under the written-down downgrade and is
+    /// refused by name without it. Same presentation, same proof, same nonce —
+    /// only the policy differs.
+    #[test]
+    #[ignore = "requires pinned nargo and bb; proves a version-three member and verifies it through verify_signed_result"]
+    fn signed_real_legacy_member_verifies_only_under_the_written_down_downgrade() {
+        let Some(live) = crate::support::gate(
+            "signed_real_legacy_member_verifies_only_under_the_written_down_downgrade",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
+        crate::result::pinned_toolchain().unwrap();
+        let (c, policy, nonce, rows) = numeric_fixture(integer("42"), 3, 128);
+        let q = query("?v >= 18");
+        let prepared = prepare_signed_result(&q, &[c], &rows, &policy, &nonce).unwrap();
+        let member = prepared.inner.package;
+        let dir =
+            std::env::temp_dir().join(format!("sparq_signed_legacy_live_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = CircuitProver::from_crate_root();
+        let p = prepared
+            .prove(&driver, &dir.join("proof"), "signed_legacy_downgrade")
+            .unwrap();
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let Err(ResultError::Rejected(refusal)) = verify_signed_result(
+            &q,
+            &p,
+            &bound,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("refused"),
+        ) else {
+            panic!("a proved version-three member must still be refused by the default policy");
+        };
+        assert!(
+            refusal.contains("folds the method-unbound message") && refusal.contains(member),
+            "the refusal must name the selected member, got: {}",
+            refusal
+        );
+        let checked = verify_signed_result(
+            &q,
+            &p,
+            &policy,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("admitted"),
+        )
+        .expect("the written-down downgrade verifies already-issued version-three material");
+        assert_eq!(checked.rows, rows);
+        crate::support::complete(live);
+    }
+
+    /// VERIFICATION side, version-three family: a `result_v3_*` member folds the
+    /// method-unbound message, so the verifier's own statement derivation refuses
+    /// it under the default policy and names the member it selected; only the
+    /// written-down downgrade admits it. sq-j506: the boundness check runs on the
+    /// SELECTED member, so this family cannot inherit the legacy behaviour by
+    /// omission.
+    #[test]
+    fn signed_verification_requires_the_written_down_downgrade() {
+        let (c, policy, nonce, rows) = numeric_fixture(integer("42"), 3, 128);
+        let q = query("?v >= 18");
+        let p = prepare_signed_result(&q, &[c], &rows, &policy, &nonce).unwrap();
+        let wire = presentation(&p);
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let err = public_statement_for(wire.view(), NumericContract::Signed, &bound, &nonce)
+            .expect_err("a method-unbound member needs the written-down opt-in");
+        let text = err.to_string();
+        assert!(
+            text.contains("folds the method-unbound message")
+                && text.contains("result_v3_k1_n16_p3_r4_f2_s64_d10"),
+            "the refusal must name the selected member: {}",
+            text
+        );
+        let statement = public_statement_for(wire.view(), NumericContract::Signed, &policy, &nonce)
+            .expect("the downgrade admits already-issued version-three material");
+        assert_eq!(statement.package, "result_v3_k1_n16_p3_r4_f2_s64_d10");
+    }
+
     #[test]
     fn signed_type_and_version_do_not_extend_unsigned_wire_acceptance() {
         let (c, policy, nonce, rows) = numeric_fixture(integer("42"), 3, 128);
@@ -383,23 +531,32 @@ mod tests {
         let mut wire = serde_json::to_value(presentation(&p)).unwrap();
         let unsigned: ResultPresentation = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(unsigned.integer_capacity, PrivateIntegerCapacity::TwoDigits);
+        // zk-toolchain-gate: allow an unsigned wire read under the signed statement rule is
+        //   refused by the statement check itself; traced with a recording nargo/bb shim on PATH,
+        //   this test spawns nothing
         assert!(crate::result::public_statement(&unsigned, &policy, &nonce).is_err());
         wire["integer_capacity"] = json!("full_u64");
+        // zk-toolchain-gate: allow a serde rejection of the mutated wire; no process is
+        //   involved
         assert!(serde_json::from_value::<SignedResultPresentation>(wire).is_err());
         let driver = CircuitProver::from_crate_root();
         for version in [0, 1, 2, 4] {
             let mut wrong = presentation(&p);
             wrong.version = version;
-            assert!(verify_signed_result(
+            let result = verify_signed_result(
                 &q,
                 &wrong,
                 &policy,
                 &nonce,
                 &InMemorySeenNonces::default(),
                 &driver,
-                Path::new("unused")
-            )
-            .is_err());
+                Path::new("unused"),
+            );
+            assert!(
+                matches!(result, Err(ResultError::Rejected(ref reason))
+                if reason == "version or challenge mismatch"),
+                "wrong version {version} must be refused before proof work: {result:?}"
+            );
         }
     }
 
@@ -431,6 +588,12 @@ mod tests {
     #[test]
     #[ignore = "requires pinned nargo; executes every signed wrapper and boundary witness"]
     fn signed_relation_executes_capacity_matrix_and_rejects_bias_tampering() {
+        let Some(live) = crate::support::gate(
+            "signed_relation_executes_capacity_matrix_and_rejects_bias_tampering",
+            &["nargo"],
+        ) else {
+            return;
+        };
         crate::result::pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
         for depth in [10, 17, 20] {
@@ -497,11 +660,18 @@ mod tests {
                 _ => panic!("wrong signed bias must fail the literal-binding constraint"),
             }
         }
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo and bb; genuine signed boundaries, predicate-free proof, and cross-contract rejection"]
     fn signed_real_proofs_bind_version_policy_and_signed_order() {
+        let Some(live) = crate::support::gate(
+            "signed_real_proofs_bind_version_policy_and_signed_order",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         crate::result::pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
         let directory =
@@ -620,5 +790,6 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(directory).unwrap();
+        crate::support::complete(live);
     }
 }

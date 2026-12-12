@@ -144,8 +144,51 @@ conformance coverage and remaining features belong to zkp-10.
 
 ## Toolchain and use
 
+Guest execution reproducibility is checked in the exact-evaluator evidence lane:
+
+```sh
+python3 -m unittest discover -s zk/sparql-evaluator/scripts -p test_guest_determinism.py
+python3 zk/sparql-evaluator/scripts/guest_determinism.py --output /tmp/guest-repeat-check
+```
+
+The second command requires the pinned, unstripped x86-64 runtime in
+`RISC0_SERVER_PATH`, plus `gdb` and `nm`. It builds the `phase-cycles` example
+unless `--binary` supplies an existing `paper_sweep` executable beside its
+`canon_differential` and `exact_determinism` companions. The output
+directory must be new. It executes every main configuration and a configuration
+from each sweep class repeatedly, checking identities, journal hashes, user and
+padded cycles, segment counts, and every phase count. Rejected cases must abort
+consistently; the SDK returns no session counts or journal for those cases.
+The production exact image also executes both its original and named-dataset
+entries repeatedly, comparing their journals with native evaluation.
+
+The observer permits exactly the SDK's guest-start entropy request, varies its
+reply between samples, checks the reply by reading its buffer back, and stops
+execution on any later randomness request. The observer breaks at the handler's
+first instruction and checks the guest PC against `env::init` in the actual
+decoded user ELF. Its pinned context accessor layout is checked before use.
+This checks that application execution requests no randomness and that measured
+counts are independent of the sampled startup entropy. It does **not** claim
+zero SDK syscalls or exhaustively quantify over all possible entropy values.
+The observer is test infrastructure; production execution retains SDK entropy.
+Missing symbols, unsupported ABI, incomplete coverage and debugger failures
+fail the check. Raw executor records and syscall observations are artifacts.
+The phase-enabled harness also hashes the native journal independently and
+requires it to match both guest images.
+The same command also compares canonical N-Quads from the unchanged native
+backend and a separate regression guest over the vendored canonicalisation
+suite and RDF query fixtures. It also compares bounded canonicalisation and
+the canonical output reconstructed from the ordered bounded issuer. That diagnostic image is never accepted as an
+authenticated-RDF evaluator image.
+Additional operator cases in `fixtures/paper/determinism.json` force general
+DISTINCT and aggregate paths, cyclic planning, blank-node table encoding and
+capture replacement. The simple indexed DISTINCT query in the paper sweep can
+use an index shortcut. These guards also run repeatedly under the observer.
+The example's additive `--set determinism` option selects these cases; its
+existing main and sweep selections and configuration filters are unchanged.
+
 Pins: RISC Zero SDK/build/server 3.0.6, guest Rust 1.97.0, host repository Rust
-1.97.1. Both Cargo lockfiles are checked in. The build uses the local toolchain
+1.97.1. The workspace and guest Cargo lockfiles are checked in. The build uses the local toolchain
 selected by `RISC0_HOME` and requires an explicitly supplied local `r0vm` path.
 It never delegates private inputs to a hosted prover.
 
@@ -230,7 +273,15 @@ for hidden aggregate variables. It does not provide query-visible randomness.
 The separate `sparq-deterministic-paths` parser feature is enabled only by the
 detached evaluator and supplies its existential path intermediates.
 
-The mandatory CI lane exports the accepted executable, actual synthetic receipts
+The `zk-exact-evaluator` CI lane is advisory (`ci-fast` is the only required
+check). On a pull request it runs only for zk-specific inputs (`PR_PREFIXES` /
+`PR_FILES` in `scripts/ci_exact_evaluator_paths.py`, among them this workspace,
+`bench/zk-bindings`, `sparq-canon`, `sparq-query-protocol`, the vendored
+parser and SDK, three engine test fixtures, toolchain pins and the lane's own
+workflow and scripts). Engine crates and the root `Cargo.toml` / `Cargo.lock`
+do not start it on a pull request; they are checked on every push to `main`
+that touches any evaluator input, and in the merge queue when one is enabled.
+It can also be run by hand. It exports the accepted executable, actual synthetic receipts
 and source/toolchain/HAL evidence using the [campaign evidence contract](../../skills/zk-query-proofs/references/evaluator-evidence.md). Partial uploads are not success records.
 
 The shared raw-literal boundary checks numeric/boolean typed lexicals
@@ -339,7 +390,9 @@ zkp-14.5 adds source for a separately pinned V5 guest
 (`methods/guest-authrdf`, methods feature `authenticated-rdf`, off by default).
 The host feature `authenticated-rdf` (off by default) adds a low-level API:
 `authenticated_rdf::{prove_with_artifact, verify_with_artifact}` against an
-independently accepted V5 guest, plus `embedded_authrdf_artifact()`,
+independently accepted V5 guest. The host refuses `GRAPH` in authenticated RDF
+requests, including within subqueries and EXISTS. The API also exposes
+`embedded_authrdf_artifact()`,
 `embedded_authrdf_pin()` and the `export_authrdf_guest` example. The exact V1–V3
 guest keeps its flags, target, manifest, lock and constants. At source
 `42d13fed` its bytes and image ID were the same with the feature off and on;

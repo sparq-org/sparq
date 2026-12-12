@@ -77,12 +77,9 @@ pub fn geof_registry() -> sparq_engine::FunctionRegistry;
 
 // --- GeoSPARQL query-rewrite extension: topology PROPERTY forms ---
 // OPT-IN `geosparql_rewrite` feature (OFF by default; implies `engine`). The whole
-// surface below compiles out of a default build, so default SPARQL behaviour is
-// unchanged. Expands `?a geo:sfWithin ?b` (sf*/eh*/rcc8*) triple patterns into
-// `(geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT` geometry-resolution joins +
-// the matching `geof:` FILTER. Run the returned PreparedQuery UNDER geof_registry().
-// Opt-in entry point only — the standard sparq_engine entry points still match a
-// geo:sfWithin predicate as an ordinary asserted triple (W3C conformance unaffected).
+// rewrite combines asserted and geometry-derived matches for topology predicates
+// (sf*/eh*/rcc8*). Run the returned PreparedQuery under geof_registry().
+// Standard sparq_engine entry points match topology predicates as ordinary RDF triples.
 // Conformance: tests/ogc_query_rewrite_ratchet.rs pins the measured property-form
 // pass count (the OGC `/conf/query-rewrite-extension` class) in the central scoreboard.
 pub fn geosparql_rewrite(sparql: &str) -> Result<sparq_engine::PreparedQuery, String>;
@@ -134,14 +131,23 @@ let r = query_with_functions(&g,
      FILTER(geof:sfWithin(?pt, ?poly)) }", &geof_registry()).unwrap();
 ```
 
-**Topology PROPERTY form via the query-rewrite extension** (opt-in `geosparql_rewrite` feature) — write the relation as a triple, not a FILTER; the rewrite resolves each feature's default geometry and applies the matching `geof:`:
+With `geosparql_rewrite`, write the topology relation as a triple pattern. The
+rewrite combines asserted matches with matches from the corresponding `geof:`
+function. Each operand can carry `geo:asWKT` or `geo:asGML` directly, or link to a
+geometry through `geo:hasDefaultGeometry` or `geo:defaultGeometry`.
+`geo:hasGeometry` serves as a fallback when neither default link is present.
+RCC8 functions return false for same-CRS pairs with a non-area operand.
+Asserted RCC8 triples match regardless of the operand geometries.
+When the engine's `params` feature is enabled, `PreparedQuery::bind` substitutes
+parameters before expanding topology patterns. Each matching RDF triple contributes
+one match before the rest of the query is evaluated.
+
 ```rust
 let prepared = sparq_geo::geosparql_rewrite(
   "PREFIX geo: <http://www.opengis.net/ont/geosparql#>
-   SELECT ?city WHERE { ?city geo:sfWithin <http://ex/region> }").unwrap();
+   SELECT ?object WHERE { ?object geo:sfWithin <http://ex/region> }").unwrap();
 let reg = geof_registry();
 let r = sparq_engine::with_functions(&reg, || sparq_engine::query_prepared(&g, &prepared)).unwrap();
-// Needs ?city (geo:hasDefaultGeometry|geo:hasGeometry)/geo:asWKT <wktLiteral> in the data.
 ```
 
 **Chain geometry-producing + relation functions in one expression:** `geof:envelope` / `geof:buffer` return a `geo:wktLiteral` that feeds straight back into another `geof:` call:
@@ -215,7 +221,7 @@ let crs84 = to_crs84_lex(
 - **Simplification uses coordinate-space Douglas–Peucker.** `geof:simplify(g, tolerance)` preserves the input CRS and retains only input vertices. Non-positive tolerances, points, multipoints, and two-vertex lines are unchanged. Line strings and polygon rings use `geo`'s Ramer–Douglas–Peucker implementation; it is not topology-preserving, so a simplified polygon can be invalid. Rectangles, triangles, geometry collections, and non-finite positive tolerances return `GeoError::Unsupported`. sq-lsp7k.23
 - **Set ops cover the point/line/polygon matrix.** Polygon×polygon `intersection`/`union`/`difference`/`symDifference` are exact (`geo` `BooleanOps`); the point and line cases are handled where well-defined — including **1-D set subtraction** (`line−line`, `line−polygon` and their `symDifference`), done via `i_overlay`'s string-line clip plus a linear-referencing collinear-overlap subtraction (point-set semantics: crossing points are measure-zero, so `line−line` drops only collinear overlaps; `line−polygon` keeps the line strictly outside the polygon closure; `polygon−line/point` is unchanged). The only remaining `GeoError::Unsupported` set-op cases are operands the dimension dispatch can't classify (e.g. a heterogeneous `GEOMETRYCOLLECTION`). Full operand matrix in the "Set-operation operand matrix" section below.
 - **`GeoIndex` only indexes geographic-CRS, non-empty geometries** reached via `geo:asWKT` or `geo:asGML` (default graph + named graphs), with the indexed *entity* resolved through `geo:hasGeometry` / `geo:hasDefaultGeometry` when present (else the serialization subject itself). Other CRSs, empties, non-geometry-typed objects, and unparseable WKT/GML are counted in `index.skipped()` and excluded — check it to detect mis-typed data. `intersects` also requires a geographic-CRS argument.
-- **Spatial FILTER pushdown (`SpatialProvider` seam) is a candidate SUPERSET, never a filter.** Wrap a `GeoIndex` as `GeoIndexProvider::new(index)` and install it with `sparq_engine::with_spatial_index(Arc<dyn SpatialProvider>, || …)` (alongside `with_functions(&geof_registry(), …)`): the engine recognises a pushable FILTER — `geof:sfWithin`/`sfIntersects(?g, box)` and `geof:distance(?g, pt, unit) OP r` with `OP ∈ {<,<=}` (metric units only; `>`/`>=` is an unbounded exterior and stays post-hoc) — asks the provider for the candidate literals over the geometry variable, restricts rows to them, and still runs the EXACT `geof:` FILTER. Results are byte-identical to running without the index; only fewer geometries are exact-checked. **Answer-safety:** a binding the index has NO opinion on (bound via a non-`geo:asWKT` predicate, a non-geographic CRS, a different graph, …) is NEVER dropped — it is kept for the exact FILTER. The keep decision is made at the ID level: `SpatialProvider::indexed_ids(dict_ptr)` (backed by `GeoIndex::indexed_ids_for`) returns the indexed-literal id-set as an `Arc<FxHashSet<Id>>` ONLY when `dict_ptr` (`std::ptr::from_ref(&graph.dict) as usize`) matches the dict the index was built over — a pure integer-lookup fast path that avoids per-row `Term` materialisation; on any dict mismatch it returns `None` and the engine falls back to the per-row `is_indexed(&Term)` check (always correct). Rebuild or `apply_delta` the inner index on data change and wrap afresh. sq-7jt80
+- **Spatial FILTER pushdown (`SpatialProvider` seam) is a candidate SUPERSET, never a filter.** Wrap a `GeoIndex` as `GeoIndexProvider::new(index)` and install it with `sparq_engine::with_spatial_index(Arc<dyn SpatialProvider>, || …)` (alongside `with_functions(&geof_registry(), …)`): the engine recognises a pushable FILTER — `geof:sfWithin`/`sfIntersects(?g, box)` and `geof:distance(?g, pt, unit) OP r` with `OP ∈ {<,<=}` (metric units only; `>`/`>=` is an unbounded exterior and stays post-hoc) — asks the provider for the candidate literals over the geometry variable, restricts rows to them, and still runs the EXACT `geof:` FILTER. Results are byte-identical to running without the index; only fewer geometries are exact-checked. **Answer-safety:** a binding the index has NO opinion on (bound via a non-`geo:asWKT` predicate, a non-geographic CRS, a different graph, …) is NEVER dropped — it is kept for the exact FILTER. The keep decision is made at the ID level: `SpatialProvider::indexed_ids(dict_ptr)` (backed by `GeoIndex::indexed_ids_for`) returns the indexed-literal id-set as an `Arc<FxHashSet<Id>>` ONLY when `dict_ptr` (`std::ptr::from_ref(graph.dict()) as usize`) matches the dict the index was built over — a pure integer-lookup fast path that avoids per-row `Term` materialisation; on any dict mismatch it returns `None` and the engine falls back to the per-row `is_indexed(&Term)` check (always correct). Rebuild or `apply_delta` the inner index on data change and wrap afresh. sq-7jt80
 - **EXACT-candidate pushdown (`spatial-exact-pushdown` engine feature, OFF by default; driven by sparq-geo's `topology_index`) may SKIP the residual `geof:` FILTER — but ONLY for provider-CERTIFIED rows.** For the within-region orientations — `geof:sfWithin(?g, REGION)` and (newly recognised) `geof:sfContains(REGION, ?g)`, Simple Features converses — the engine first asks `SpatialProvider::candidates_exact(SpatialExactQuery::WithinRegion)`: a `Some(v)` CERTIFIES `v` is EXACTLY the indexed bindings satisfying the predicate (no false positives/negatives over the indexed universe — a strictly stronger contract than `candidates`' superset). Rows are restricted to `certified ∪ not-indexed`; the residual FILTER is skipped only when EVERY surviving row is certified (then it is provably an identity). **Soundness invariant: a NOT-indexed binding is never certified — if any survives, the residual FILTER still runs (identity on certified rows, sole judge of the rest).** Declining (`None`, the default) falls back to the superset path. Differentials: `sparq-engine/tests/spatial_exact_pushdown.rs` (mock, mutation-checked) + `sparq-geo/tests/exact_pushdown.rs` (end-to-end, zero residual DE-9IM checks on an all-indexed corpus). sq-lk3aw.4
 - **`geo:gmlLiteral` rides the SAME pipeline as WKT.** GML literals use the OGC **GML Simple-Features geometry profile** (`parse_gml_literal`): `gml:Point`/`LineString`/`Polygon` (exterior + interior rings)/`MultiPoint`/`MultiCurve`/`MultiSurface`, both GML 3 (`gml:pos`/`posList`/`exterior`) and GML 2 (`gml:coordinates`/`outerBoundaryIs`) spellings, namespace-prefix-agnostic, with `srsName`→CRS (URN/`EPSG:` forms; EPSG:4326 axis swap) matching the WKT path. `GeoGeometry::to_gml_literal` emits the GML 3 forms for the same six geometry classes, including holes and aggregates, with the inverse EPSG:4326 swap. sq-i3wb5. An **empty** lexical form (or a member-less aggregate such as `<gml:MultiPoint/>` / `<gml:MultiGeometry/>`) is the empty geometry (OGC R16), the GML twin of the empty `wktLiteral`. A `geof:` call may mix a GML and a WKT argument. **Beyond GML-SF (parsed additively into the same 2-D model):** `gml:Envelope` (`gml:lowerCorner`/`upperCorner` → the 5-point bbox `Polygon`); arc-segment `gml:Curve`/`gml:Surface` — `gml:LineStringSegment` (linear) plus `gml:Arc`/`gml:ArcString`/`gml:CircularArcByCenterPoint`, **densified** to a polyline at a fixed `5°`-per-chord step (`gml::ARC_STEP_DEG`); this is an APPROXIMATION (no circular-arc type in `geo_types`), so densified topology/length/area are accurate only to that resolution; and `srsDimension="3"` coordinates, whose Z ordinate is parsed then **projected out** (the model is 2-D). **Still deferred (clean `GeoError::Unsupported`):** tessellated `gml:Triangle`/`gml:TIN` patches and non-circular (elliptic/clothoid) arc interpolations.
 - **No RIF/`geor:` query rewriting, no `.hdt` write-out.** This is the GeoSPARQL *core*; see the crate's open beads (`bd list -l area:sparq-geo`) for the boundary.
@@ -250,14 +256,54 @@ Results are the lowest-dimension geometry capturing the answer and serialise bac
 - **Ad-hoc query timing:** `bench_geo query <corpus.nt> <query.rq> [iters]` (the crate example,
   default `engine` feature) — in-process `query_with_functions` + `geof_registry()`, emitting
   `name\tcount\tus`.
-- **Cross-engine CONFORMANCE (not timing):** `bench/geo/gsb.sh` + the `gsb_compliance` example
-  run sparq through the published 206-query GeoSPARQL Compliance Benchmark (ISPRS IJGI
-  10(7):487, 2021) with the benchmark's own requirements-weighted scoring, so sparq sits on the same axis
-  as the published Fuseki/GraphDB/Virtuoso percentages. Gather-only (the artifact is GPL-2.0
-  and is never vendored). The recorded score, the configuration matrix behind it, and the
-  per-requirement gaps — the largest by far being the query-rewrite extension, which currently
-  *lowers* the score — are in `research/gap-conformance-cross-engine-2026-07.md` §3.7.
-  <!-- sq-ql2iy -->
+- **External compliance corpus:** the fixture-gated `geosparql_benchmark` test runs
+  every scored query from OpenLinkSoftware/GeoSPARQLBenchmark through the engine,
+  with RDFS materialization and the opt-in accessor and query-rewrite features.
+  Fetch the default pinned revision with
+  `bash crates/sparq-geo/fetch-geosparql-benchmark.sh`, then run:
+
+  ```sh
+  cargo test -p sparq-geo --features geosparql_rewrite,geof_accessors \
+    --test geosparql_benchmark -- --nocapture
+  ```
+
+  `GEOSPARQL_BENCHMARK_DIR` selects an existing repository checkout without
+  modifying it (default: `crates/sparq-geo/tests/fixtures/geosparql-benchmark`).
+  Without that override, `GEOSPARQL_BENCHMARK_PIN` selects a revision; the fetch
+  script defaults to `879e0746e74c1327f74e57366104bcf1a6d63fb1`, and `HEAD` selects
+  current upstream. A clean cache at the full pinned commit needs no fetch;
+  mutable refs such as `HEAD` are refreshed. Absent default fixtures skip the test; a missing explicit
+  directory or an incomplete corpus fails. Fixtures are external and gitignored.
+  The shared pass floor is in `sparq-conformance-floors`; the hand-curated
+  `ogc_compliance_ratchet` remains a separate suite.
+
+  `SPARQ_EARL_OUT=/path/outcomes.tsv` writes one query-id and `passed`/`failed`
+  outcome per query. `bash crates/sparq-geo/earl-report.sh [OUT_DIR]` generates
+  `results.md` (requirement/query pass/fail table) and `sparq-geosparql-earl.ttl`
+  via `scripts/earl-report.py`. Its default output is `target/earl/geo`; its
+  default suite revision is upstream HEAD, with the same pin/directory overrides.
+  `GSB_DEBUG=query-r19` prints actual and expected answers for matching failures
+  (unset by default). Comparison follows upstream's ordered variables and rows,
+  term metadata and lexical values, WKT space/newline removal and lowercasing,
+  GML XML canonicalization without comments, and numbered alternative answers.
+  Numeric rounding, geometry equivalence and reordered rows are not accepted.
+
+  **Known benchmark gaps.** Some topology-property queries still differ from the
+  published answers. For example, the rewrite derives self-intersection for a
+  nonempty polygon and considers default links added by RDFS materialization.
+  The benchmark omits some of those bindings. RDFS closure also adds
+  geometry-property solutions absent from some expected answers.
+  Empty WKT/GML literal equality queries (R13/R16) return an unbound result;
+  the default-SRS and axis-order queries (R11/R12) pass. Non-topological functions differ
+  in metric results and exact geometry serialization (ring start/orientation,
+  singleton geometry types, coordinate precision and GML/WKT output choices).
+  These failures do not by themselves establish an incorrect geometry: the
+  benchmark compares serialization, not spatial equivalence. This community
+  corpus is not an official OGC ETS and passing it does not confer certification.
+  The `gsb_compliance` example uses the same `crates/sparq-geo/fetch-geosparql-benchmark.sh`
+  recipe; pass `"$GSB/src/main/resources"` when `GSB` holds its returned checkout.
+  It reports the benchmark's requirements-weighted score and runtime configuration matrix;
+  the new ratchet and reports use test counts only.
 
 ## See also
 

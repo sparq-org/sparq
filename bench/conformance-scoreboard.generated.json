@@ -4,6 +4,263 @@
   "suites": [
     {
       "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 Turtle syntax",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 77,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 Turtle eval",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 32,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 TriG syntax",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 38,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 TriG eval",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 26,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 N-Triples syntax",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 34,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 N-Triples C14N",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N compares shipping triples_to_ntriples bytes, not RDFC-1.0",
+      "ratchet_floor": 41,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 N-Quads syntax",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N uses syntax layout, not RDFC-1.0",
+      "ratchet_floor": 31,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test rdf12_syntax",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 N-Quads C14N",
+      "note": "w3c/rdf-tests RDF 1.2; per-manifest assumed base; C14N compares shipping graph_to_nquads bytes, not RDFC-1.0",
+      "ratchet_floor": 41,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "rdf12_syntax"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --features rdfxml --test earl_suites",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 RDF/XML",
+      "note": "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets; feature-off XML floor is zero",
+      "ratchet_floor": 29,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "rdfxml",
+        "kind": "feature-gated-crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --features rdfxml --test earl_suites",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.1 RDF/XML",
+      "note": "SPARQ_RDF_TESTS_ROOT; rdfxml_ratchets and rdf11_ratchets; feature-off XML floor is zero",
+      "ratchet_floor": 164,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "rdfxml",
+        "kind": "feature-gated-crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C RDF Semantics",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.2 Semantics",
+      "note": "SPARQ_RDF_TESTS_ROOT; semantics_ratchet; unsupported kinds and regimes fail",
+      "ratchet_floor": 14,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C RDF syntax",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.1 Turtle (EARL)",
+      "note": "SPARQ_RDF_TESTS_ROOT; rdf11_ratchets; existing RDF 1.1 floor",
+      "ratchet_floor": 313,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C RDF Semantics",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C RDF 1.1 Semantics (EARL)",
+      "note": "SPARQ_RDF_TESTS_ROOT; rdf11_ratchets; existing RDF 1.1 floor",
+      "ratchet_floor": 48,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C N3 community group",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "N3 reasoner (EARL)",
+      "note": "SPARQ_N3_ROOT; n3_ratchets; all non-pass outcomes fail EARL",
+      "ratchet_floor": 83,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C N3 community group",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "N3 parser (EARL)",
+      "note": "SPARQ_N3_ROOT; n3_ratchets; rejected and withdrawn entries omitted",
+      "ratchet_floor": 212,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C N3 community group",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "N3 extended (EARL)",
+      "note": "SPARQ_N3_ROOT; n3_ratchets; rejected and withdrawn entries omitted",
+      "ratchet_floor": 871,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
+      "command": "cargo test -p sparq-conformance --test earl_suites",
+      "family": "W3C N3 community group",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "N3 TurtleTests (EARL)",
+      "note": "SPARQ_N3_ROOT; n3_ratchets; strict Turtle mode",
+      "ratchet_floor": 297,
+      "runner": {
+        "crate": "sparq-conformance",
+        "kind": "crate-test",
+        "target": "earl_suites"
+      }
+    },
+    {
+      "ci_job": "conformance",
       "command": "cargo run --release -p sparq-conformance --bin sparq-conformance",
       "family": "W3C SPARQL",
       "floor_basis": "pass + documented divergence",
@@ -56,6 +313,22 @@
         "crate": "sparq-shacl",
         "kind": "crate-test",
         "target": "w3c_sparql"
+      }
+    },
+    {
+      "ci_job": "geo-conformance",
+      "command": "cargo test -p sparq-geo --features geosparql_rewrite,geof_accessors --test geosparql_benchmark",
+      "family": "OGC GeoSPARQL",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "GeoSPARQL Compliance Benchmark",
+      "note": "external 206-query community corpus, not an official OGC ETS; fixture-gated; RDFS materialization, accessor functions and query rewrite enabled",
+      "ratchet_floor": 139,
+      "runner": {
+        "crate": "sparq-geo",
+        "feature": "geosparql_rewrite,geof_accessors",
+        "kind": "feature-gated-crate-test",
+        "target": "geosparql_benchmark"
       }
     },
     {
@@ -156,8 +429,24 @@
       "floor_basis": "pass",
       "is_extension": false,
       "label": "W3C JSON-LD 1.1 toRdf",
-      "note": "JSON-LD → RDF through the real oxjsonld parse path (jsonld feature); compact + frame + expand + flatten are all now gated lanes (html + remote-doc remain the not-implemented buckets)",
-      "ratchet_floor": 413,
+      "note": "JSON-LD 1.1 → RDF through the native sparq-jsonld processor; legacy 1.0-only entries retain the oxjsonld path; HTML and remote documents have separate ratchets",
+      "ratchet_floor": 454,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "jsonld-suite",
+        "kind": "feature-gated-crate-test",
+        "target": "jsonld_suite"
+      }
+    },
+    {
+      "ci_job": "jsonld-conformance",
+      "command": "cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite",
+      "family": "W3C JSON-LD",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C JSON-LD toRdf-ingest (Graph / oxjsonld)",
+      "note": "Separate non-EARL Graph ingest ratchet over all toRdf entries via parse_jsonld_dataset; oxjsonld, base only, rejection-only negatives; failure ceiling in floors::to_rdf_ingest",
+      "ratchet_floor": 429,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "jsonld-suite",
@@ -189,7 +478,7 @@
       "is_extension": false,
       "label": "W3C JSON-LD 1.1 compact",
       "note": "native document-level Compaction Algorithm (sparq-jsonld), compared against the W3C EXPECTED compacted document (json_ld_equal — the normative document oracle); NegativeEvaluationTests RUN against the manifest expectErrorCode since sq-gzsky (a wrong code is a FAIL)",
-      "ratchet_floor": 243,
+      "ratchet_floor": 244,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "jsonld-suite",
@@ -237,7 +526,39 @@
       "is_extension": false,
       "label": "W3C JSON-LD 1.1 flatten",
       "note": "native sparq_jsonld::flatten() (Flattening Algorithm §7.1 = expand ∘ node-map ∘ named-graph fold) + json_ld_equal document-level comparator (sq-oy1f.26; re-pin 50→46 from the RDF-writer oracle — the 4 drop is inherited native-expand gaps owned by sq-oy1f.37, not flatten bugs)",
-      "ratchet_floor": 53,
+      "ratchet_floor": 55,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "jsonld-suite",
+        "kind": "feature-gated-crate-test",
+        "target": "jsonld_suite"
+      }
+    },
+    {
+      "ci_job": "jsonld-conformance",
+      "command": "cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite",
+      "family": "W3C JSON-LD",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C JSON-LD 1.1 html",
+      "note": "native HTML/XHTML script extraction; HTML toRdf uses sparq-jsonld; one pinned expected-success entry contradicts the no-script loading error",
+      "ratchet_floor": 49,
+      "runner": {
+        "crate": "sparq-conformance",
+        "feature": "jsonld-suite",
+        "kind": "feature-gated-crate-test",
+        "target": "jsonld_suite"
+      }
+    },
+    {
+      "ci_job": "jsonld-conformance",
+      "command": "cargo test -p sparq-conformance --features jsonld-suite --test jsonld_suite",
+      "family": "W3C JSON-LD",
+      "floor_basis": "pass",
+      "is_extension": false,
+      "label": "W3C JSON-LD 1.1 remote-doc",
+      "note": "native URL expansion through manifest-driven local responses, including redirects, media types, and context links",
+      "ratchet_floor": 18,
       "runner": {
         "crate": "sparq-conformance",
         "feature": "jsonld-suite",
@@ -560,8 +881,8 @@
   ],
   "title": "sparq conformance scoreboard",
   "totals": {
-    "conformance_floor_total": 5456,
-    "conformance_suites": 25,
+    "conformance_floor_total": 8486,
+    "conformance_suites": 46,
     "extension_assertion_total": 19708,
     "extension_suites": 11
   }

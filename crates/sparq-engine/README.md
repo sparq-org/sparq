@@ -34,9 +34,9 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
-  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) applies captured IRI/literal bindings before domain subtraction; unresolved shapes retain native practical behavior.
-  Nullable paths preserve constant seeds and variable node domains. Substitution admits
-  only positive shapes with locally bound FILTERs; scope-sensitive shapes and triple-term endpoints use potentially more expensive ordinary evaluation. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
+  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
+  Nullable paths preserve constant seeds and variable node domains. Path substitution admits
+  positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
   arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
@@ -54,14 +54,14 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Custom functions** — register Rust closures under function IRIs; see [`docs/extension-functions.md`](../../docs/extension-functions.md).
 - **Custom aggregates + window functions** *(opt-in `window-functions`, OFF by default)* —
   `CustomAggregateRegistry`, `window::apply_window` and `query_over` add named aggregates,
-  ranking/offset/aggregate windows and frames. Inline `OVER`/`WINDOW` is a **non-standard**
-  source rewrite confined to `query_over`; ordinary `query`/`ask` retain standard syntax.
-  See the [query guide](../../skills/sparql-query/SKILL.md) and rustdoc for supported forms.
+  ranking/offset/aggregate windows and frames. Window `ORDER BY` compares valid numeric
+  keys by value to determine peers. For **non-standard** inline `OVER`/`WINDOW` syntax,
+  use `query_over` or `query_over_with_budget` ([query guide](../../skills/sparql-query/SKILL.md)).
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
-  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
-  algebra rewriting, preventing bound data from altering query syntax. Unknown placeholders,
-  binder outputs and invalid term positions fail closed. The opt-in `templates` feature
-  adds named typed-JSON templates. [Query/update examples and restrictions](../../skills/sparql-query/SKILL.md).
+  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` substitute typed
+  values into algebra and reject unknown placeholders, binder outputs and invalid
+  term positions. `PreparedQuery::parse_with_transform` runs after binding and before
+  optimization. Capacity checks use the transformed, unoptimized algebra. [Query guide](../../skills/sparql-query/SKILL.md).
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
   `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
   SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).

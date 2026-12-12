@@ -354,6 +354,7 @@ async fn create_child_commits_metadata_and_membership_atomically() {
         blob_key: "k".into(),
         etag: "\"e\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
 
     // Missing container ⇒ NotFound, no metadata + no edge written.
@@ -613,6 +614,7 @@ async fn delete_meta_if_empty_on_the_sparq_client_is_atomic() {
         blob_key: "k".into(),
         etag: "\"e\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
 
     // Absent ⇒ NotFound.
@@ -662,6 +664,7 @@ async fn delete_meta_if_empty_folds_the_parent_detach_into_the_one_op() {
         blob_key: "k".into(),
         etag: "\"e\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
     sparq.put_meta(parent, meta.clone()).await.unwrap();
     // Index the empty sub-container AND its edge in the parent (create_child commits both).
@@ -1012,6 +1015,67 @@ struct StaleOnceSparq {
 
 #[async_trait]
 impl SparqClient for StaleOnceSparq {
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        self.inner.fold_appends(iri, expected, blob_key).await
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.publish_append(iri, key, blob_key).await
+    }
+
+    fn lifecycle(&self) -> std::sync::Arc<sparq_lws_core::store::Lifecycle> {
+        self.inner.lifecycle()
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        self.inner.call_timeout()
+    }
+
+    fn raises_markers(&self) -> bool {
+        self.inner.raises_markers()
+    }
+
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        self.inner.raise_marker(iri, value).await
+    }
+
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &sparq_lws_core::store::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        self.inner.reset_marker(iri, value, lease).await
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        self.inner.reclaiming().await
+    }
+
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        self.inner.delete_resource(iri, parent).await
+    }
+
+    async fn list_children_within(
+        &self,
+        container: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<String>>, SparqError> {
+        self.inner.list_children_within(container, max_bytes).await
+    }
+
+    fn exclusive(&self) -> Result<(), SparqError> {
+        self.inner.exclusive()
+    }
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         if let Some(stale) = self.stale.lock().unwrap().take() {
             return Ok(stale);
@@ -1060,6 +1124,12 @@ impl SparqClient for StaleOnceSparq {
     }
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
         self.inner.referenced_blob_keys().await
+    }
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        self.inner.begin_reclaim(blob_key).await
+    }
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        self.inner.end_reclaim(blob_key).await
     }
 }
 

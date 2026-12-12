@@ -10,7 +10,8 @@
 //! - `GET  /.notifications/WebSocketChannel2023/receive?topic=<iri>&token=<tok>` — upgrade to a
 //!   WebSocket and register the connection under `<iri>`. **Token-gated:** the `token` must be a
 //!   valid, unexpired receive token whose bound topic matches `<iri>`, else the upgrade is rejected
-//!   (401, no socket). **Then WAC-gated again** for the WebID that token names, so a revoked grant
+//!   (401, no socket), as is a second connect while a socket the token opened is still open.
+//!   **Then WAC-gated again** for the WebID that token names, so a revoked grant
 //!   cannot be replayed within the token's TTL (403, no socket). The server then pushes AS2.0
 //!   notifications on change.
 //! - `GET  /.well-known/solid`                     — a storage-description document advertising the
@@ -18,7 +19,7 @@
 //!
 //! ## Discovery (per the Solid Notifications Protocol)
 //! A client finds the channel two ways, both implemented here:
-//! 1. the `/.well-known/solid` storage description lists the `notificationChannel` subscription
+//! 1. the `/.well-known/solid` storage description lists the notification subscription
 //!    service + its supported `channelType`, and
 //! 2. [`link_headers`] returns the `Link` rels (`describedby` + `solid:storageDescription`) the LDP
 //!    GET/HEAD handler can attach so a client can `HEAD` a resource and discover the same service.
@@ -72,9 +73,11 @@ static NOTIFICATION_METRICS: LazyLock<NotificationMetricCounters> =
 /// lifetime of the process and use relaxed atomic ordering because they are observability-only.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NotificationMetrics {
-    /// Subscribers closed after falling behind the per-topic broadcast buffer.
+    /// Overflow closes after confirmed read access, including reconciliation when a tick
+    /// pre-empts a lag check and confirms read access.
+    /// Revoked or undecided timer closes do not count, even after a pre-empted lag check.
     pub dropped_subscribers_total: u64,
-    /// Notification events skipped by lagged subscribers before they were closed.
+    /// Events skipped by lagged subscribers counted in `dropped_subscribers_total`.
     pub lagged_events_total: u64,
 }
 
@@ -106,7 +109,7 @@ fn topic_denied() -> Response {
 
 /// The response when the ACL chain could NOT be resolved (a store fault). A backend failure must
 /// never read as a grant, so it is a `500` — never an accept.
-fn authorization_unavailable() -> Response {
+pub(crate) fn authorization_unavailable() -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         "authorization could not be evaluated",
@@ -124,20 +127,141 @@ fn authorization_unavailable() -> Response {
 pub struct NotifyState<S: Store> {
     pub hub: NotificationHub,
     pub base_url: String,
+    /// The services mounted by this host, snapshotted in the description at construction.
+    pub catalog: crate::describe::ServiceCatalog,
+    description_jsonld: CachedDescription,
+    description_turtle: CachedDescription,
     /// The LDP state — the store + ACL cache the [`WacAuthorizer`] reads `.acl` resources through.
     ldp: Arc<LdpState<S>>,
+    /// How often an open socket's subscriber is checked for read access apart from any event
+    /// ([`ACCESS_RECHECK`]): what closes the socket once access is gone.
+    access_recheck: std::time::Duration,
+    /// Runs every open socket's access check now, as its timer would (tests drive the timer
+    /// with it, so its phase is theirs).
+    #[cfg(test)]
+    recheck_now: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    recheck_ticks: std::sync::atomic::AtomicUsize,
+    /// Counts lag checks started by this state, independently of process-wide metrics.
+    #[cfg(test)]
+    lag_checks: Arc<AtomicU64>,
+    /// Overflow closes and skipped events for this state's sockets alone.
+    #[cfg(test)]
+    overflow_counts: Arc<NotificationMetricCounters>,
+}
+
+/// How often an open receive socket checks, on a timer of its own, that its subscriber may still
+/// read the topic. Within two periods of losing Read the socket closes: 1008 for a confirmed
+/// denial, or 1011 if the timer check is undecided. Each check has at most one period; a
+/// slower check counts as undecided and the client must resubscribe. Every event is checked,
+/// and one the subscriber may not read is dropped, but only this timer closes the socket for it, so when the
+/// socket closes, and why, follows the subscriber's access and the clock alone, never an event it
+/// may not read.
+pub const ACCESS_RECHECK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One representation of the static storage description, rendered before serving requests.
+struct CachedDescription {
+    body: bytes::Bytes,
+    etag: axum::http::HeaderValue,
+}
+
+impl CachedDescription {
+    fn render(
+        catalog: &crate::describe::ServiceCatalog,
+        storage: &str,
+        format: crate::ldp::content::RdfFormat,
+    ) -> Result<Self, crate::error::ServerError> {
+        use sha2::{Digest, Sha256};
+        let body = bytes::Bytes::from(catalog.solid(storage, format)?);
+        let etag = format!(
+            "\"sd-{}\"",
+            crate::lws::jose::b64url(&Sha256::digest(&body))
+        )
+        .parse()
+        .expect("valid description ETag");
+        Ok(Self { body, etag })
+    }
 }
 
 impl<S: Store> NotifyState<S> {
     /// Derive the notification state from the LDP state: the hub and base URL are TAKEN from it
     /// (single-sourced), so a subscriber registered via `…/receive` is on the same registry the LDP
     /// emit path fans to and the advertised URLs match the LDP layer's own base.
+    ///
+    /// # Panics
+    /// Panics if the static storage description cannot be rendered.
     pub fn new(ldp: Arc<LdpState<S>>) -> Self {
+        Self::with_catalog(ldp, crate::describe::ServiceCatalog::default())
+    }
+
+    pub(crate) fn with_catalog(
+        ldp: Arc<LdpState<S>>,
+        catalog: crate::describe::ServiceCatalog,
+    ) -> Self {
+        use crate::ldp::content::RdfFormat;
+        let storage = format!("{}/", ldp.base_url().trim_end_matches('/'));
+        let description_jsonld = CachedDescription::render(&catalog, &storage, RdfFormat::JsonLd)
+            .expect("render static JSON-LD storage description before boot");
+        let description_turtle = CachedDescription::render(&catalog, &storage, RdfFormat::Turtle)
+            .expect("render static Turtle storage description before boot");
         Self {
+            catalog,
+            description_jsonld,
+            description_turtle,
             hub: ldp.notifications.clone(),
             base_url: ldp.base_url().to_string(),
             ldp,
+            access_recheck: ACCESS_RECHECK,
+            #[cfg(test)]
+            recheck_now: Default::default(),
+            #[cfg(test)]
+            recheck_ticks: Default::default(),
+            #[cfg(test)]
+            lag_checks: Default::default(),
+            #[cfg(test)]
+            overflow_counts: Arc::new(NotificationMetricCounters {
+                dropped_subscribers_total: AtomicU64::new(0),
+                lagged_events_total: AtomicU64::new(0),
+            }),
         }
+    }
+
+    fn count_lag_close(&self, skipped: u64) {
+        let count = |counters: &NotificationMetricCounters| {
+            counters
+                .dropped_subscribers_total
+                .fetch_add(1, Ordering::Relaxed);
+            counters
+                .lagged_events_total
+                .fetch_add(skipped, Ordering::Relaxed);
+        };
+        count(&NOTIFICATION_METRICS);
+        #[cfg(test)]
+        count(&self.overflow_counts);
+    }
+
+    /// The same state, with an open socket's access checked every `every` apart from events.
+    #[cfg(test)]
+    fn rechecking_every(mut self, every: std::time::Duration) -> Self {
+        self.access_recheck = every;
+        self
+    }
+
+    /// Run one open socket's timer check now (each call wakes one socket, or the next to wait).
+    #[cfg(test)]
+    fn tick_now(&self) {
+        self.recheck_now.notify_one();
+    }
+
+    /// The next tick of an open socket's access timer `recheck`.
+    async fn next_tick(&self, recheck: &mut tokio::time::Interval) {
+        #[cfg(test)]
+        tokio::select! {
+            _ = recheck.tick() => {}
+            () = self.recheck_now.notified() => {}
+        }
+        #[cfg(not(test))]
+        recheck.tick().await;
     }
 
     /// The per-resource WAC gate for a notification topic, shared by BOTH the subscribe seam and the
@@ -170,6 +294,16 @@ impl<S: Store> NotifyState<S> {
         web_id: &str,
         origin: Option<&str>,
     ) -> Option<Response> {
+        match self.read_access(topic, web_id, origin).await {
+            ReadAccess::Allowed => None,
+            ReadAccess::Denied => Some(topic_denied()),
+            ReadAccess::Undecided => Some(authorization_unavailable()),
+        }
+    }
+
+    /// Whether `web_id` may watch `topic` ([`NotifyState::deny_unless_may_read`]'s decision),
+    /// telling a decision that could not be made (a backend fault) apart from a denial.
+    async fn read_access(&self, topic: &str, web_id: &str, origin: Option<&str>) -> ReadAccess {
         let required = if is_acl_resource(topic) {
             AccessMode::Control
         } else {
@@ -180,24 +314,27 @@ impl<S: Store> NotifyState<S> {
             Ok(Decision::Allow(_)) => true,
             Ok(Decision::Forbidden | Decision::Unauthenticated) => false,
             // A backend fault resolving the ACL chain must never read as a grant.
-            Err(_) => return Some(authorization_unavailable()),
+            Err(_) => return ReadAccess::Undecided,
         };
         // Compose the opt-in ODRL gate exactly as the LDP read path does (deny-overrides,
         // permit-extends only for a plain Read), so watching a resource is never allowed where a
         // GET of it is refused.
         #[cfg(all(feature = "odrl-authz", not(target_arch = "wasm32")))]
-        let allowed = match self.ldp.odrl_gate.as_deref() {
-            None => allowed,
-            Some(gate) => match gate.decide_read(topic, Some(web_id)) {
-                crate::authz::odrl::OdrlVerdict::NotApplicable => allowed,
-                crate::authz::odrl::OdrlVerdict::Deny => false,
-                crate::authz::odrl::OdrlVerdict::Permit => allowed || required == AccessMode::Read,
-            },
-        };
-        (!allowed).then(topic_denied)
+        let allowed = crate::authz::odrl::compose(
+            self.ldp.odrl_gate.as_deref(),
+            topic,
+            Some(web_id),
+            required,
+            allowed,
+        );
+        match allowed {
+            true => ReadAccess::Allowed,
+            false => ReadAccess::Denied,
+        }
     }
 
     /// The absolute subscription-service URL (the POST target).
+    #[cfg(test)]
     fn subscription_service_url(&self) -> String {
         format!("{}{SUBSCRIPTION_PATH}", self.base_url.trim_end_matches('/'))
     }
@@ -209,6 +346,31 @@ impl<S: Store> NotifyState<S> {
         topic
             .strip_prefix(base)
             .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    /// The one form a subscription topic is reserved, authorized, bound into a receive token and
+    /// dispatched under: the IRI [`crate::ldp::target::parse_target`] gives the topic's path, so
+    /// its query and fragment are dropped exactly as for an LDP request, and a topic that names no
+    /// LDP resource has none. That is a topic `parse_target` refuses — a linkset record
+    /// (`X.meta`, in any case, as sent or %-decoded), anything in the `/.lws/` service namespace
+    /// or the reserved identity namespace, an empty interior segment or a dot segment — and a
+    /// topic with a dot segment a URL normaliser could see
+    /// ([`crate::ldp::target::has_normalisable_dot_segment`]: %-decoded, or between
+    /// backslashes). No write creates such a name, so a topic naming one is refused, on its name
+    /// alone, though a resource stored under one before writes refused it can still be read and
+    /// deleted. A topic off this storage ([`NotifyState::is_on_this_storage`]) has none either.
+    fn canonical_topic(&self, topic: &str) -> Result<String, TopicRefusal> {
+        if !self.is_on_this_storage(topic) {
+            return Err(TopicRefusal::OffStorage);
+        }
+        let base = self.base_url.trim_end_matches('/');
+        let path = &topic[base.len()..];
+        let target =
+            crate::ldp::target::parse_target(base, path).map_err(|_| TopicRefusal::NotAResource)?;
+        if crate::ldp::target::has_normalisable_dot_segment(&target.iri[base.len()..]) {
+            return Err(TopicRefusal::NotAResource);
+        }
+        Ok(target.iri)
     }
 
     /// The `receiveFrom` WebSocket URL for a topic, carrying the minted receive `token`. The base
@@ -233,6 +395,23 @@ impl<S: Store> NotifyState<S> {
             encode_query_value(token),
         )
     }
+}
+
+/// What [`NotifyState::read_access`] decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadAccess {
+    Allowed,
+    Denied,
+    /// The decision could not be made (a backend fault): neither a grant nor a denial.
+    Undecided,
+}
+
+/// Why a subscription topic has no canonical form ([`NotifyState::canonical_topic`]).
+enum TopicRefusal {
+    /// It is not under this storage's root.
+    OffStorage,
+    /// It is on this storage, but names no LDP resource.
+    NotAResource,
 }
 
 /// The JSON-LD subscription request body a client POSTs. Per WebSocketChannel2023 the client sends a
@@ -308,13 +487,24 @@ pub async fn subscribe_handler<S: Store>(
     // otherwise inherit the root ACL's `acl:default` grant. Nothing is ever emitted for such a topic,
     // so refuse it up front. This depends only on the request body and the server's own base URL, so
     // it discloses nothing about any resource.
-    if !state.is_on_this_storage(topic) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "topic is not a resource on this storage",
-        )
-            .into_response();
-    }
+    //
+    // A topic on this storage is taken in its canonical form from here on: the WAC gate, the
+    // receive token, the answer and the dispatch all use it. One with no canonical form (a linkset
+    // record, the `/.lws/` service namespace, a dot segment) is answered exactly as one this caller
+    // may not watch: the same `403`, no token minted, so which of the two a topic is cannot be
+    // told apart from the response.
+    let topic = match state.canonical_topic(topic) {
+        Ok(topic) => topic,
+        Err(TopicRefusal::OffStorage) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "topic is not a resource on this storage",
+            )
+                .into_response();
+        }
+        Err(TopicRefusal::NotAResource) => return topic_denied(),
+    };
+    let topic = topic.as_str();
 
     // Per-resource WAC: this authenticated WebID must be able to READ the topic. A denial returns
     // before anything is minted or registered.
@@ -408,7 +598,15 @@ pub async fn receive_handler<S: Store + 'static>(
                 .into_response()
         }
     };
-    let Some(web_id) = state.hub.authorize_receive_token(&token, &topic).await else {
+    // The token is checked against the topic's canonical form, the one it was minted for, which
+    // the socket is then registered under. A topic with no canonical form had no token minted for
+    // it, and is answered as an invalid token is.
+    let topic = state.canonical_topic(&topic).ok();
+    let web_id = match &topic {
+        Some(topic) => state.hub.authorize_receive_token(&token, topic).await,
+        None => None,
+    };
+    let (Some(topic), Some(web_id)) = (topic, web_id) else {
         return (
             StatusCode::UNAUTHORIZED,
             "a valid receive token is required",
@@ -429,81 +627,252 @@ pub async fn receive_handler<S: Store + 'static>(
         Ok(ws) => ws,
         Err(rej) => return rej.into_response(),
     };
+    // A token has at most one socket open at a time: a connect while one opened with it is still
+    // open is refused as an invalid token is (the client subscribes again for a fresh token, as it
+    // does for an expired one). The claim is held by the socket's task, and released when it ends
+    // (or when the upgrade never completes and the task is dropped), so a reconnect after the
+    // previous socket has closed is accepted within the window.
+    let Some(claim) = state.hub.claim_receive_socket(&token, &topic).await else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "a valid receive token is required",
+        )
+            .into_response();
+    };
     // Only AFTER the token validates do we upgrade + register a subscriber.
     let origin = request_origin(&headers).map(str::to_string);
-    ws.on_upgrade(move |socket| stream_notifications(socket, state, topic, web_id, origin))
+    ws.on_upgrade(move |socket| stream_notifications(socket, state, topic, web_id, origin, claim))
+}
+
+/// The receive loop's frame transport, also exercised with an always-ready input in tests.
+trait NotificationSocket: Send {
+    fn recv(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<Result<Message, axum::Error>>> + Send;
+    fn send(
+        &mut self,
+        frame: Message,
+    ) -> impl std::future::Future<Output = Result<(), axum::Error>> + Send;
+}
+
+impl NotificationSocket for WebSocket {
+    async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+        WebSocket::recv(self).await
+    }
+
+    async fn send(&mut self, frame: Message) -> Result<(), axum::Error> {
+        WebSocket::send(self, frame).await
+    }
+}
+
+/// Send a close frame (best effort: the client may be gone already).
+async fn close<W: NotificationSocket>(
+    socket: &mut W,
+    code: u16,
+    reason: &'static str,
+    every: std::time::Duration,
+) {
+    let _ = tokio::time::timeout(
+        every,
+        socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+            code,
+            reason: reason.into(),
+        }))),
+    )
+    .await;
+}
+
+/// The close reason once the subscriber may no longer read the topic.
+const REVOKED: &str = "access to the topic was revoked";
+/// The close reason once the subscriber's access to the topic could not be decided.
+const UNDECIDED: &str = "access to the topic could not be checked; reconnect";
+/// The close reason once notifications may have been missed: one was dropped (the subscriber
+/// could not read it then, or its access check could not be made) and the subscriber may now
+/// read the topic.
+const RECONCILE: &str = "notifications may have been missed; reconnect and reconcile";
+/// The close reason once the backlog overflowed.
+const OVERFLOW: &str = "notification backlog overflow; reconnect and reconcile";
+
+/// What a socket's access check was made for (see [`stream_notifications`]).
+enum Due {
+    /// The access timer.
+    Tick,
+    /// A notification to send.
+    Event(Arc<str>),
+    /// A backlog overflow, and how many notifications it skipped.
+    Lag(u64),
+}
+
+/// No access check in progress, typed as one `start` would start.
+fn no_check<F>(_start: &impl Fn() -> F) -> Option<(F, Due)> {
+    None
 }
 
 /// The per-connection task: register a subscriber, forward every notification to the socket, and
 /// clean up (drop the receiver ⇒ the hub prunes the topic on its next emit) when the socket closes.
+/// `_claim` is the receive token's one open socket, released when this task ends.
 ///
-/// Concurrency: a `tokio::select!` over (a) the next broadcast notification and (b) the next inbound
-/// socket message. Inbound frames from the client are drained (a WebSocketChannel2023 receive socket
-/// is server→client only; we read solely to observe a Close / a transport error so we can tear down
-/// promptly and not leak the subscription).
+/// Concurrency: a `tokio::select!` over the access timer, the next broadcast notification, the
+/// access check in progress (at most one at a time, for the tick or the notification that is due)
+/// and the next inbound socket message. Inbound frames from the client are drained (a
+/// WebSocketChannel2023 receive socket is server→client only; we read solely to observe a Close /
+/// a transport error so we can tear down promptly and not hold the subscription open). The socket
+/// is read while an access check is in progress too, so a ping is answered (the pong goes out on
+/// the next read) whether or not a check is running: when it is answered says nothing of an event.
 ///
-/// Revocation: the WAC (and ODRL) gate is re-run before every frame, so a subscriber whose read
-/// access is revoked while the socket is open is disconnected (close code 1008, policy violation)
-/// before the next notification reaches it. The ACL cache keeps this check cheap.
-async fn stream_notifications<S: Store + 'static>(
-    mut socket: WebSocket,
+/// The socket lives until the client closes it, its subscriber loses read access (1008), its
+/// backlog overflows, its access cannot be checked on the timer, or notifications may have been
+/// missed (each 1011): the receive token that opened it gates connecting only. What the
+/// subscriber learns follows its current access:
+/// - Every notification is checked (the WAC and ODRL gate) right before it is sent; one the
+///   subscriber may not read is dropped. A backlog overflow is checked the same way before it
+///   closes the socket (1011): while the subscriber may not read the topic, the overflow is
+///   dropped as the events it stands for are.
+/// - The socket is closed for lost access (1008) only by the access timer ([`ACCESS_RECHECK`],
+///   the state's `access_recheck`), so neither the close nor its timing depends on an event the
+///   subscriber may not read. A due tick takes priority over inbound frames and queued
+///   notifications, dropping any running Event or Lag check and noting it as missed. Within
+///   two periods of losing Read the socket closes: 1008 for a confirmed denial, or 1011 if
+///   the timer check is undecided. Each check has at most one period; a slower check counts
+///   as undecided and the client must resubscribe. Sending a notification or close frame
+///   has one further period at most before the connection task ends.
+/// - A check that cannot be made is neither a grant nor a denial. On the timer it closes the
+///   socket (1011).
+/// - A notification (or an overflow) that is dropped, because the subscriber may not read it or
+///   its check could not be made, is noted as missed. From then on, the next point where the
+///   subscriber may read the topic (a notification, or a tick) closes the socket (1011) for the
+///   client to reconcile, instead of delivering: nothing is sent after a gap without saying so,
+///   and a subscriber whose Read was restored before the next tick is still told it missed
+///   something. An Event check spanning a tick therefore asks a reader to reconcile; a
+///   dropped Lag check does too (RECONCILE, rather than OVERFLOW). A tick that becomes ready
+///   while a finished but unpolled Event decision waits drops it too, and a reader gets RECONCILE.
+///   A subscriber that may not read the topic at that point gets the revocation close
+///   (1008) on the timer and is never told.
+async fn stream_notifications<S: Store + 'static, W>(
+    mut socket: W,
     state: Arc<NotifyState<S>>,
     topic: String,
     web_id: String,
     origin: Option<String>,
-) {
+    _claim: crate::notifications::SocketClaim,
+) where
+    W: NotificationSocket,
+{
     let mut rx = state.hub.subscribe(&topic).await;
+    let every = state.access_recheck;
+    let mut recheck = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Each check is given one timer period at most, and one that has not answered by then is
+    // undecided: a store that never answers cannot hold the socket past the next tick.
+    let access = || {
+        Box::pin(tokio::time::timeout(
+            every,
+            state.read_access(&topic, &web_id, origin.as_deref()),
+        ))
+    };
+    // At most one check runs. A due tick drops an event/lag check and notes the gap,
+    // so the timer's decision never waits behind notifications or inbound frames.
+    let mut check = no_check(&access);
+    // Whether a notification (or an overflow) was dropped since the socket opened.
+    let mut missed = false;
+    let mut preempted_lag = 0;
 
     loop {
         tokio::select! {
-            // (a) A notification for this topic — forward it as a text frame.
-            received = rx.recv() => {
-                match received {
-                    Ok(body) => {
-                        if state
-                            .deny_unless_may_read(&topic, &web_id, origin.as_deref())
-                            .await
-                            .is_some()
-                        {
-                            let _ = socket
-                                .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                                    code: 1008, // policy violation: read access was revoked
-                                    reason: "access to the topic was revoked".into(),
-                                })))
-                                .await;
-                            break;
+            // A ready timer and decision take priority over inbound frames and events.
+            biased;
+            // A due tick pre-empts an event/lag check. A timer check already running
+            // finishes (or times out) before another tick starts.
+            () = state.next_tick(&mut recheck), if !matches!(check, Some((_, Due::Tick))) => {
+                #[cfg(test)]
+                state.recheck_ticks.fetch_add(1, Ordering::SeqCst);
+                if let Some((_, due)) = check.take() {
+                    if let Due::Lag(skipped) = due {
+                        preempted_lag += skipped;
+                    }
+                    missed = true;
+                }
+                check = Some((access(), Due::Tick));
+            }
+            decided = async {
+                match check.as_mut() {
+                    Some((decision, _)) => decision.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            }, if check.is_some() => {
+                let Some((_, due)) = check.take() else {
+                    continue;
+                };
+                let decided = decided.unwrap_or(ReadAccess::Undecided);
+                match (due, decided) {
+                    (Due::Tick, ReadAccess::Allowed) if missed => {
+                        if preempted_lag > 0 {
+                            state.count_lag_close(preempted_lag);
                         }
-                        if socket.send(Message::text(body.to_string())).await.is_err() {
+                        close(&mut socket, 1011, RECONCILE, every).await;
+                        break;
+                    }
+                    (Due::Tick, ReadAccess::Allowed) => {}
+                    (Due::Tick, ReadAccess::Denied) => {
+                        close(&mut socket, 1008, REVOKED, every).await;
+                        break;
+                    }
+                    (Due::Tick, ReadAccess::Undecided) => {
+                        close(&mut socket, 1011, UNDECIDED, every).await;
+                        break;
+                    }
+                    (Due::Event(_), ReadAccess::Allowed) if missed => {
+                        close(&mut socket, 1011, RECONCILE, every).await;
+                        break;
+                    }
+                    (Due::Event(body), ReadAccess::Allowed) => {
+                        if !matches!(
+                            tokio::time::timeout(
+                                every,
+                                socket.send(Message::text(body.to_string()))
+                            ).await,
+                            Ok(Ok(()))
+                        ) {
                             break; // the client went away mid-send
                         }
                     }
-                    // The buffer overran for this slow client: a frame was dropped. Tell the client to
-                    // reconcile by closing — it should re-subscribe + re-read (missed-update safety).
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        NOTIFICATION_METRICS
-                            .dropped_subscribers_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        NOTIFICATION_METRICS
-                            .lagged_events_total
-                            .fetch_add(skipped, Ordering::Relaxed);
-                        let _ = socket
-                            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
-                                code: 1011, // "internal error" / server overload — client reconnects
-                                reason: "notification backlog overflow; reconnect and reconcile".into(),
-                            })))
-                            .await;
+                    (Due::Lag(skipped), ReadAccess::Allowed) => {
+                        state.count_lag_close(skipped);
+                        // "internal error" / server overload — client reconnects
+                        close(&mut socket, 1011, OVERFLOW, every).await;
                         break;
                     }
-                    // The sender was dropped (the topic channel went away) — nothing more will arrive.
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    // Dropped, and noted: the next point where the subscriber may read the
+                    // topic closes the socket for it to reconcile.
+                    (Due::Event(_) | Due::Lag(_), ReadAccess::Denied | ReadAccess::Undecided) => {
+                        missed = true;
+                    }
                 }
             }
-            // (b) An inbound socket message — only meaningful as a Close / error signal.
+            // An inbound socket message — only meaningful as a Close / error signal. Read while
+            // a check is in progress too, so pings are answered meanwhile.
             inbound = socket.recv() => {
                 match inbound {
                     Some(Ok(Message::Close(_))) | None => break, // clean close or stream end
                     Some(Ok(_)) => { /* ignore any client frame; receive socket is server→client */ }
                     Some(Err(_)) => break, // transport error — tear down
+                }
+            }
+            // A notification for this topic: forwarded only while the subscriber may read the
+            // topic; dropped otherwise.
+            received = rx.recv(), if check.is_none() => {
+                match received {
+                    Ok(body) => check = Some((access(), Due::Event(body))),
+                    // The buffer overran for this slow client: frames were dropped. Tell the client
+                    // to reconcile by closing — it should re-subscribe + re-read (missed-update
+                    // safety) — once it is known that it may read what it missed.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        #[cfg(test)]
+                        state.lag_checks.fetch_add(1, Ordering::Relaxed);
+                        check = Some((access(), Due::Lag(skipped)));
+                    }
+                    // The sender was dropped (the topic channel went away) — nothing more will arrive.
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         }
@@ -520,24 +889,60 @@ async fn stream_notifications<S: Store + 'static>(
 /// storage description).
 pub async fn storage_description_handler<S: Store>(
     State(state): State<Arc<NotifyState<S>>>,
+    headers: HeaderMap,
 ) -> Response {
-    let body = json!({
-        "@context": [NOTIFICATIONS_CONTEXT, AS2_CONTEXT],
-        "notificationChannel": [
-            {
-                "id": state.subscription_service_url(),
-                "channelType": WEBSOCKET_CHANNEL_2023_TYPE,
-                // The subscription service: POST a channel request here to obtain a `receiveFrom` URL.
-                "subscriptionService": state.subscription_service_url(),
-            }
-        ],
-    });
-    (
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/ld+json")],
-        body.to_string(),
-    )
-        .into_response()
+    use crate::lws::resources::negotiate;
+    let Some(media) = negotiate(
+        headers
+            .get(axum::http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok()),
+        &["application/ld+json", "text/turtle"],
+    ) else {
+        return (
+            StatusCode::NOT_ACCEPTABLE,
+            [(axum::http::header::VARY, "Accept")],
+        )
+            .into_response();
+    };
+    let description = if media == "text/turtle" {
+        &state.description_turtle
+    } else {
+        &state.description_jsonld
+    };
+    let etag = description.etag.to_str().expect("valid description ETag");
+    use crate::ldp::conditional::{
+        evaluate_read, evaluate_read_guard, Precondition, ReadPrecondition,
+    };
+    let if_match = crate::entity_tag::field(&headers, axum::http::header::IF_MATCH);
+    let if_none_match = crate::entity_tag::field(&headers, axum::http::header::IF_NONE_MATCH);
+    let status =
+        if evaluate_read_guard(if_match.as_deref(), None, etag, None) == Precondition::Failed {
+            StatusCode::PRECONDITION_FAILED
+        } else if evaluate_read(if_none_match.as_deref(), None, etag, None)
+            == ReadPrecondition::NotModified
+        {
+            StatusCode::NOT_MODIFIED
+        } else {
+            StatusCode::OK
+        };
+    let body = if status == StatusCode::OK {
+        description.body.clone()
+    } else {
+        bytes::Bytes::new()
+    };
+    let mut response = (status, body).into_response();
+    response
+        .headers_mut()
+        .insert(axum::http::header::ETAG, description.etag.clone());
+    for (name, value) in [
+        (axum::http::header::CONTENT_TYPE, media.as_str()),
+        (axum::http::header::VARY, "Accept"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, value.parse().expect("valid description header"));
+    }
+    response
 }
 
 /// The discovery `Link` header VALUES the LDP GET/HEAD handler can attach to a resource response so a
@@ -591,6 +996,8 @@ fn hex_digit(n: u8) -> char {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
 
     use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
@@ -796,6 +1203,161 @@ mod tests {
         assert!(s.is_on_this_storage("https://pod.example/"));
     }
 
+    /// A topic naming a linkset record (`X.meta`, in any case, with or without a query or
+    /// fragment), the `/.lws/` service namespace, or a path through a dot segment has no
+    /// canonical form, so it is answered exactly as one the caller may not watch — byte for byte
+    /// the denial — and nothing is minted or registered for it.
+    #[tokio::test]
+    async fn subscribe_handler_refuses_a_reserved_topic_as_a_denial() {
+        // Alice owns the pod, so nothing but the topic's own name refuses her.
+        let s = state_owned_by(ALICE).await;
+        let denied = body_to_string(topic_denied()).await;
+        for topic in [
+            "https://pod.example/alice/doc.meta",
+            "https://pod.example/alice/DOC.META",
+            "https://pod.example/alice/doc%2Emeta",
+            "https://pod.example/.lws/grants/g1",
+            "https://pod.example/.LWS/subscriptions/s1",
+            "https://pod.example//.lws/grants/g1",
+            // The query and fragment are dropped before the name is checked, as for an LDP
+            // request, and a dot segment names no resource.
+            "https://pod.example/alice/doc.meta?x",
+            "https://pod.example/alice/doc.meta#x",
+            "https://pod.example/.lws?x",
+            "https://pod.example/a/../.lws/g",
+            "https://pod.example/a/%2E%2E/.lws/g",
+        ] {
+            let resp = subscribe_handler(
+                State(s.clone()),
+                Extension(web_id_token(ALICE)),
+                HeaderMap::new(),
+                Json(subscribe_to(topic)),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{topic}");
+            assert_eq!(body_to_string(resp).await, denied, "{topic}");
+            assert_eq!(s.hub.subscriber_count(topic).await, 0, "{topic}");
+        }
+        // The same owner subscribing to an ordinary topic is answered with a channel, so it is
+        // the name that refuses, not the caller.
+        let resp = subscribe_handler(
+            State(s.clone()),
+            Extension(web_id_token(ALICE)),
+            HeaderMap::new(),
+            Json(subscribe_to("https://pod.example/alice/doc")),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Every reserved form is refused by the one canonical form, and an ordinary topic's
+    /// canonical form drops its query and fragment as `parse_target` does.
+    #[test]
+    fn a_topic_has_one_canonical_form() {
+        let s = state();
+        for topic in [
+            "https://pod.example/alice/doc.meta?x",
+            "https://pod.example/alice/doc.meta#x",
+            "https://pod.example/.lws?x",
+            "https://pod.example/a/../.lws/g",
+            "https://pod.example/a/./b",
+            "https://pod.example/a/%2e/b",
+            "https://pod.example/a//b",
+        ] {
+            assert!(
+                matches!(s.canonical_topic(topic), Err(TopicRefusal::NotAResource)),
+                "{topic}"
+            );
+        }
+        assert!(matches!(
+            s.canonical_topic("https://elsewhere.example/a"),
+            Err(TopicRefusal::OffStorage)
+        ));
+        for topic in [
+            "https://pod.example/alice/doc",
+            "https://pod.example/alice/doc?x",
+            "https://pod.example/alice/doc#x",
+            "https://pod.example/alice/doc?x#y",
+        ] {
+            assert_eq!(
+                s.canonical_topic(topic).ok().as_deref(),
+                Some("https://pod.example/alice/doc"),
+                "{topic}"
+            );
+        }
+    }
+
+    /// A subscription is authorized, answered, bound into its receive token and dispatched under
+    /// the topic's canonical form: a topic sent with a query is the resource's own topic, and the
+    /// receive endpoint takes it under that form too, while a reserved topic never passes its
+    /// token check.
+    #[tokio::test]
+    async fn a_subscription_is_bound_to_the_canonical_topic() {
+        use tower::ServiceExt;
+        let s = state_owned_by(ALICE).await;
+        let canonical = "https://pod.example/alice/doc";
+        let resp = subscribe_handler(
+            State(s.clone()),
+            Extension(web_id_token(ALICE)),
+            HeaderMap::new(),
+            Json(subscribe_to("https://pod.example/alice/doc?x#y")),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_to_string(resp).await).unwrap();
+        assert_eq!(body["topic"], canonical);
+        let receive_from = body["receiveFrom"].as_str().unwrap();
+        let token = receive_from.split("&token=").nth(1).unwrap();
+        assert!(
+            receive_from.contains(&format!("?topic={}&", encode_query_value(canonical))),
+            "{receive_from}"
+        );
+        // The token is bound to the canonical topic, not to the form sent.
+        assert_eq!(
+            s.hub
+                .authorize_receive_token(token, canonical)
+                .await
+                .as_deref(),
+            Some(ALICE)
+        );
+        let app = axum::Router::new()
+            .route(RECEIVE_PATH, axum::routing::get(receive_handler))
+            .with_state(s.clone());
+        let receive = |topic: &str, token: &str| {
+            let uri = format!(
+                "{RECEIVE_PATH}?topic={}&token={}",
+                encode_query_value(topic),
+                encode_query_value(token)
+            );
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .uri(uri)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        // The same topic with a query passes the token and WAC gates: what refuses it is only the
+        // missing upgrade.
+        let status = receive("https://pod.example/alice/doc?x", token).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+        assert_ne!(status, StatusCode::FORBIDDEN);
+        // A reserved topic never passes the token check, whatever token is sent.
+        let reserved = s
+            .hub
+            .mint_receive_token(ALICE, "https://pod.example/.lws")
+            .await;
+        assert_eq!(
+            receive("https://pod.example/.lws?x", &reserved).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
     /// Fail-closed: with NO ACL anywhere, even an authenticated caller is denied (WAC grants nothing
     /// by default) — the gate is not "allow unless explicitly denied".
     #[tokio::test]
@@ -995,15 +1557,864 @@ mod tests {
 
     #[tokio::test]
     async fn storage_description_advertises_subscription_service() {
-        let resp = storage_description_handler(State(state())).await;
+        use tower::ServiceExt;
+        let mut state = state();
+        let mut service = crate::describe::entry(
+            "notifications",
+            &format!("{}SolidNotificationService", crate::describe::SSD),
+            state.subscription_service_url(),
+        );
+        service.extras.insert(
+            format!("{}channelType", crate::describe::SSD),
+            json!({"@id": WEBSOCKET_CHANNEL_2023_TYPE}),
+        );
+        Arc::get_mut(&mut state).unwrap().catalog.service(service);
+        let state = Arc::new(NotifyState::with_catalog(
+            state.ldp.clone(),
+            state.catalog.clone(),
+        ));
+        let app = axum::Router::new()
+            .route(
+                SUBSCRIPTION_PATH,
+                axum::routing::post(subscribe_handler::<TestStore>),
+            )
+            .route(
+                WELL_KNOWN_SOLID_PATH,
+                axum::routing::get(storage_description_handler::<TestStore>),
+            )
+            .with_state(state);
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(WELL_KNOWN_SOLID_PATH)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_to_string(resp).await;
-        assert!(body.contains("notificationChannel"), "{body}");
+        assert!(body.contains("SolidNotificationService"), "{body}");
         assert!(body.contains(WEBSOCKET_CHANNEL_2023_TYPE), "{body}");
         assert!(
             body.contains("https://pod.example/.notifications/WebSocketChannel2023/"),
             "{body}"
         );
+    }
+
+    /// A root ACL granting `owner` every mode and `reader` Read alone, over the whole pod.
+    fn acl_with_reader(owner: &str, reader: Option<&str>) -> String {
+        let mut acl = format!(
+            r#"@prefix acl: <http://www.w3.org/ns/auth/acl#>.
+<#owner> a acl:Authorization;
+         acl:agent <{owner}>;
+         acl:accessTo <{BASE}/>;
+         acl:default <{BASE}/>;
+         acl:mode acl:Read, acl:Write, acl:Control."#
+        );
+        if let Some(reader) = reader {
+            acl.push_str(&format!(
+                r#"
+<#reader> a acl:Authorization;
+         acl:agent <{reader}>;
+         acl:accessTo <{BASE}/>;
+         acl:default <{BASE}/>;
+         acl:mode acl:Read."#
+            ));
+        }
+        acl
+    }
+
+    /// State whose root ACL is [`acl_with_reader`]`(ALICE, Some(BOB))`, checking an open socket's
+    /// access every `every`.
+    async fn state_with_reader(every: std::time::Duration) -> Arc<NotifyState<TestStore>> {
+        reader_state_over(
+            CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new()),
+            every,
+        )
+        .await
+    }
+
+    /// [`state_with_reader`] over `store`.
+    async fn reader_state_over<S: crate::store::Store>(
+        store: S,
+        every: std::time::Duration,
+    ) -> Arc<NotifyState<S>> {
+        store
+            .write(
+                &format!("{BASE}/.acl"),
+                Bytes::from(acl_with_reader(ALICE, Some(BOB))),
+                "text/turtle",
+            )
+            .await
+            .expect("seed root acl");
+        let ldp = Arc::new(LdpState::new(store, BASE));
+        Arc::new(NotifyState::new(ldp).rechecking_every(every))
+    }
+
+    /// Take Bob's Read away.
+    async fn revoke_bob<S: crate::store::Store>(s: &NotifyState<S>) {
+        s.ldp
+            .store
+            .write(
+                &format!("{BASE}/.acl"),
+                Bytes::from(acl_with_reader(ALICE, None)),
+                "text/turtle",
+            )
+            .await
+            .expect("rewrite root acl");
+    }
+
+    /// Serve the receive endpoint over `s` on a local port.
+    async fn serve_receive<S: crate::store::Store + 'static>(
+        s: Arc<NotifyState<S>>,
+    ) -> std::net::SocketAddr {
+        let app = axum::Router::new()
+            .route(RECEIVE_PATH, axum::routing::get(receive_handler))
+            .with_state(s);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        addr
+    }
+
+    type Socket = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    /// Connect to the receive endpoint at `addr` for `topic` with `token`; the handshake's
+    /// status when it is refused.
+    async fn connect(addr: std::net::SocketAddr, topic: &str, token: &str) -> Result<Socket, u16> {
+        let url = format!(
+            "ws://{addr}{RECEIVE_PATH}?topic={}&token={}",
+            encode_query_value(topic),
+            encode_query_value(token)
+        );
+        match tokio_tungstenite::connect_async(url).await {
+            Ok((ws, _)) => Ok(ws),
+            Err(tokio_tungstenite::tungstenite::Error::Http(r)) => Err(r.status().as_u16()),
+            Err(e) => panic!("connect: {e}"),
+        }
+    }
+
+    /// Wait until `topic` has `n` sockets registered.
+    async fn registered<S: crate::store::Store>(s: &NotifyState<S>, topic: &str, n: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while s.hub.subscriber_count(topic).await != n {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("socket registered");
+    }
+
+    /// The next frame within `within`, if any: `Some(Ok(text))` or `Some(Err((code, reason)))`
+    /// for a close.
+    async fn next_frame(
+        ws: &mut Socket,
+        within: std::time::Duration,
+    ) -> Option<Result<String, (u16, String)>> {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message as M;
+        let frame = tokio::time::timeout(within, ws.next()).await.ok()??.ok()?;
+        Some(match frame {
+            M::Text(t) => Ok(t.to_string()),
+            M::Close(Some(c)) => Err((u16::from(c.code), c.reason.to_string())),
+            M::Close(None) => Err((0, String::new())),
+            other => panic!("unexpected frame {other:?}"),
+        })
+    }
+
+    /// The access timer, in tests: an hour, so it ticks only when the test says
+    /// ([`NotifyState::tick_now`]).
+    const BY_HAND: std::time::Duration = std::time::Duration::from_secs(3600);
+
+    /// How long a test waits to see that nothing is sent.
+    const QUIET: std::time::Duration = std::time::Duration::from_millis(400);
+
+    /// A socket whose subscriber loses Read hears nothing more, and is closed by its access
+    /// timer, not by the next event: an event on the topic it may no longer read neither reaches
+    /// it nor moves when, or why, it is closed. The timer is driven by hand, so its phase is the
+    /// test's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_socket_is_closed_by_its_timer_not_by_an_event() {
+        let s = state_with_reader(BY_HAND).await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        // Read held: an event is delivered.
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        let frame = next_frame(&mut ws, std::time::Duration::from_secs(2)).await;
+        assert!(matches!(frame, Some(Ok(_))), "{frame:?}");
+        revoke_bob(&s).await;
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        // Nothing follows the event: neither the notification nor a close.
+        assert_eq!(
+            next_frame(&mut ws, QUIET).await,
+            None,
+            "an event the subscriber may not read moved what it was sent"
+        );
+        // The timer closes it.
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1008, REVOKED.to_string())))
+        );
+    }
+
+    /// A backlog overflow is a signal of events: while the subscriber may not read the topic,
+    /// it is not told of one (no `1011`), and the socket is closed by the access timer as for
+    /// any event it may not read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_overflow_the_subscriber_may_not_read_is_not_told() {
+        let s = state_with_reader(BY_HAND).await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        revoke_bob(&s).await;
+        // Past the topic's buffer before the socket's task can drain it.
+        for _ in 0..(super::super::TOPIC_BUFFER + 1) {
+            s.hub
+                .notify(&topic, crate::notifications::ActivityType::Update, None)
+                .await;
+        }
+        assert_eq!(
+            next_frame(&mut ws, QUIET).await,
+            None,
+            "told of an overflow it may not read"
+        );
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1008, REVOKED.to_string()))),
+        );
+    }
+
+    /// The receive token gates connecting only: a socket opened within its window stays open
+    /// past it, and is delivered to. A token that has expired never connects again, even with
+    /// its expiry moved later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_socket_outlives_its_token_which_never_connects_again() {
+        let s = state_with_reader(std::time::Duration::from_secs(60)).await;
+        let topic = format!("{BASE}/doc");
+        let ttl = std::time::Duration::from_millis(400);
+        let token = s.hub.mint_receive_token_for(BOB, &topic, ttl).await;
+        let addr = serve_receive(s.clone()).await;
+        let mut ws = connect(addr, &topic, &token).await.expect("connects");
+        registered(&s, &topic, 1).await;
+        tokio::time::sleep(ttl * 2).await;
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_millis(300)).await,
+            None,
+            "the socket was closed when its token expired"
+        );
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        let frame = next_frame(&mut ws, std::time::Duration::from_secs(2)).await;
+        assert!(matches!(frame, Some(Ok(_))), "{frame:?}");
+        assert_eq!(connect(addr, &topic, &token).await.err(), Some(401));
+        // Its expiry moved later: the token stays expired.
+        s.hub
+            .receive_tokens
+            .lock()
+            .await
+            .get_mut(&token)
+            .expect("binding kept")
+            .expiry
+            .at = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(connect(addr, &topic, &token).await.err(), Some(401));
+        registered(&s, &topic, 1).await;
+    }
+
+    /// State over a store whose reads can fail on demand, and the store.
+    async fn faulting_state() -> (
+        Arc<NotifyState<crate::lws::test_store::FlakyStore>>,
+        crate::lws::test_store::FlakyStore,
+    ) {
+        let store = crate::lws::test_store::FlakyStore::new();
+        (reader_state_over(store.clone(), BY_HAND).await, store)
+    }
+
+    /// A socket open for `topic` to Bob over `s`.
+    async fn open_for_bob<S: crate::store::Store + 'static>(
+        s: &Arc<NotifyState<S>>,
+        topic: &str,
+    ) -> Socket {
+        let token = s.hub.mint_receive_token(BOB, topic).await;
+        let addr = serve_receive(s.clone()).await;
+        let ws = connect(addr, topic, &token).await.expect("connects");
+        registered(s, topic, 1).await;
+        ws
+    }
+
+    /// An access check the timer cannot make is no denial: the socket is closed `1011`, not
+    /// `1008`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_timer_check_that_fails_closes_as_a_fault() {
+        let (s, store) = faulting_state().await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        store
+            .fail_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1011, UNDECIDED.to_string())))
+        );
+    }
+
+    /// An event whose access check cannot be made is dropped, not sent, and noted: at the
+    /// next tick where the subscriber may read the topic, the socket is closed `1011` for the
+    /// client to reconcile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_that_could_not_be_checked_asks_a_reader_to_reconcile() {
+        let (s, store) = faulting_state().await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        store
+            .fail_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        assert_eq!(
+            next_frame(&mut ws, QUIET).await,
+            None,
+            "an event that could not be checked was sent"
+        );
+        store
+            .fail_meta
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1011, RECONCILE.to_string())))
+        );
+    }
+
+    /// A subscriber that may not read the topic is never told an event went unchecked: at the
+    /// next tick it is closed as one whose access was revoked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_that_could_not_be_checked_is_not_told_to_a_non_reader() {
+        let (s, store) = faulting_state().await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        store
+            .fail_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        assert_eq!(next_frame(&mut ws, QUIET).await, None);
+        store
+            .fail_meta
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        revoke_bob(&s).await;
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1008, REVOKED.to_string())))
+        );
+    }
+
+    /// Review of #7174: after an event whose check could not be made was dropped and noted,
+    /// later events were still delivered until the next tick, so the client saw a stream with
+    /// a gap in it and no signal. The next event the subscriber may read closes the socket for
+    /// it to reconcile, instead of being delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_after_a_missed_one_asks_to_reconcile_instead() {
+        let (s, store) = faulting_state().await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        store
+            .fail_meta
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        assert_eq!(next_frame(&mut ws, QUIET).await, None);
+        store
+            .fail_meta
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1011, RECONCILE.to_string()))),
+            "an event was delivered after one was missed"
+        );
+    }
+
+    /// Review of #7174: an event dropped while the subscriber's Read was revoked was never
+    /// signalled once Read was restored before the next tick: the socket carried on with a gap
+    /// in it. A dropped event is noted whatever dropped it, and the next tick where the
+    /// subscriber may read the topic closes the socket for it to reconcile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_dropped_while_revoked_is_signalled_once_read_is_back() {
+        let s = state_with_reader(BY_HAND).await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        revoke_bob(&s).await;
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        assert_eq!(next_frame(&mut ws, QUIET).await, None);
+        // Read restored before the timer ticks.
+        s.ldp
+            .store
+            .write(
+                &format!("{BASE}/.acl"),
+                Bytes::from(acl_with_reader(ALICE, Some(BOB))),
+                "text/turtle",
+            )
+            .await
+            .expect("restore root acl");
+        s.tick_now();
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+            Some(Err((1011, RECONCILE.to_string())))
+        );
+    }
+
+    /// Review of #7174: a receive token connected any number of sockets at once within its
+    /// window. It has one open at a time: a second connect while the first is open is refused
+    /// as an invalid token is (`401`), another token connects meanwhile, and the token
+    /// reconnects once its socket has closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_receive_token_has_one_socket_open_at_a_time() {
+        let s = state_with_reader(BY_HAND).await;
+        let topic = format!("{BASE}/doc");
+        let token = s.hub.mint_receive_token(BOB, &topic).await;
+        let addr = serve_receive(s.clone()).await;
+        let mut first = connect(addr, &topic, &token).await.expect("connects");
+        registered(&s, &topic, 1).await;
+        assert_eq!(connect(addr, &topic, &token).await.err(), Some(401));
+        let other = s.hub.mint_receive_token(BOB, &topic).await;
+        let _other = connect(addr, &topic, &other).await.expect("connects");
+        registered(&s, &topic, 2).await;
+        first.close(None).await.expect("closed");
+        registered(&s, &topic, 1).await;
+        let mut again = None;
+        for _ in 0..100 {
+            match connect(addr, &topic, &token).await {
+                Ok(ws) => {
+                    again = Some(ws);
+                    break;
+                }
+                Err(401) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                Err(status) => panic!("reconnect: {status}"),
+            }
+        }
+        assert!(
+            again.is_some(),
+            "the token did not reconnect after its socket closed"
+        );
+        registered(&s, &topic, 2).await;
+    }
+
+    /// Review of #7174: the access check of an event ran on the socket's own task, so a ping
+    /// went unanswered while it ran, and when the pong came back said that an event was being
+    /// checked. Pings are answered while a check is in progress.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_ping_is_answered_while_an_access_check_runs() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as M;
+        let (s, store) = faulting_state().await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.hold_next_meta.lock().unwrap() = Some(gate.clone());
+        s.hub
+            .notify(&topic, crate::notifications::ActivityType::Update, None)
+            .await;
+        // The event's check is held in the store.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while store.hold_next_meta.lock().unwrap().is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the check started");
+        ws.send(M::Ping(b"p".to_vec().into())).await.expect("ping");
+        let pong = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+            .await
+            .expect("the ping was answered while the check ran");
+        assert!(
+            matches!(pong, Some(Ok(M::Pong(ref p))) if p.as_ref() == b"p"),
+            "{pong:?}"
+        );
+        gate.add_permits(1);
+        let frame = next_frame(&mut ws, std::time::Duration::from_secs(2)).await;
+        assert!(matches!(frame, Some(Ok(_))), "{frame:?}");
+    }
+
+    /// Review of #7183: an access check that never answered held the socket's task for good,
+    /// so its timer never ticked again and a revocation was never acted on. A check is given
+    /// one timer period, and one that has not answered by then is undecided (`1011`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_that_never_answers_is_undecided_after_a_period() {
+        let store = crate::lws::test_store::FlakyStore::new();
+        let s = reader_state_over(store.clone(), std::time::Duration::from_millis(300)).await;
+        let topic = format!("{BASE}/doc");
+        let mut ws = open_for_bob(&s, &topic).await;
+        // The next check's store read never answers.
+        *store.hold_next_meta.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+        assert_eq!(
+            next_frame(&mut ws, std::time::Duration::from_secs(3)).await,
+            Some(Err((1011, UNDECIDED.to_string())))
+        );
+    }
+
+    /// A due tick replaces an event or lag check, and the dropped work is reconciled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_tick_preempts_event_and_lag_checks() {
+        for (lag, revoked) in [(false, false), (true, false), (true, true)] {
+            let (s, store) = faulting_state().await;
+            let topic = format!("{BASE}/doc");
+            let mut ws = open_for_bob(&s, &topic).await;
+            let gate = Arc::new(tokio::sync::Semaphore::new(0));
+            *store.hold_next_meta.lock().unwrap() = Some(gate);
+            let count = if lag {
+                super::super::TOPIC_BUFFER + 1
+            } else {
+                1
+            };
+            // Fill the buffer before the connection task can consume it.
+            tokio::task::unconstrained(async {
+                for _ in 0..count {
+                    s.hub
+                        .notify(&topic, crate::notifications::ActivityType::Update, None)
+                        .await;
+                }
+            })
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while store.hold_next_meta.lock().unwrap().is_some() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("event/lag check started");
+            assert_eq!(s.lag_checks.load(Ordering::Relaxed), u64::from(lag));
+            if revoked {
+                revoke_bob(&s).await;
+            }
+            s.tick_now();
+            assert_eq!(
+                next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+                Some(Err(if revoked {
+                    (1008, REVOKED.to_string())
+                } else {
+                    (1011, RECONCILE.to_string())
+                })),
+                "lag={lag}, revoked={revoked}"
+            );
+            let counted = u64::from(lag && !revoked);
+            assert_eq!(
+                s.overflow_counts
+                    .dropped_subscribers_total
+                    .load(Ordering::Relaxed),
+                counted
+            );
+            assert_eq!(
+                s.overflow_counts
+                    .lagged_events_total
+                    .load(Ordering::Relaxed),
+                counted
+            );
+        }
+    }
+
+    /// A completed denied or undecided lag check reconciles later without overflow counts.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_completed_unreadable_lag_check_is_not_counted_as_overflow() {
+        for denied in [false, true] {
+            let (s, store) = faulting_state().await;
+            let topic = format!("{BASE}/doc");
+            let mut ws = open_for_bob(&s, &topic).await;
+            if denied {
+                revoke_bob(&s).await;
+            } else {
+                store.fail_meta.store(true, Ordering::SeqCst);
+            }
+            // Overflow before the socket task can consume the first event.
+            tokio::task::unconstrained(async {
+                for _ in 0..super::super::TOPIC_BUFFER + 1 {
+                    s.hub
+                        .notify(&topic, crate::notifications::ActivityType::Update, None)
+                        .await;
+                }
+            })
+            .await;
+            assert_eq!(next_frame(&mut ws, QUIET).await, None);
+            assert_eq!(s.lag_checks.load(Ordering::Relaxed), 1);
+            store.fail_meta.store(false, Ordering::SeqCst);
+            if denied {
+                s.ldp
+                    .store
+                    .write(
+                        &format!("{BASE}/.acl"),
+                        Bytes::from(acl_with_reader(ALICE, Some(BOB))),
+                        "text/turtle",
+                    )
+                    .await
+                    .expect("restore root acl");
+            }
+            s.tick_now();
+            assert_eq!(
+                next_frame(&mut ws, std::time::Duration::from_secs(2)).await,
+                Some(Err((1011, RECONCILE.to_string())))
+            );
+            assert_eq!(
+                s.overflow_counts
+                    .dropped_subscribers_total
+                    .load(Ordering::Relaxed),
+                0
+            );
+            assert_eq!(
+                s.overflow_counts
+                    .lagged_events_total
+                    .load(Ordering::Relaxed),
+                0
+            );
+        }
+    }
+
+    /// A permanently stalled store closes at the same timer phase with or without an event.
+    #[tokio::test]
+    async fn an_event_does_not_delay_a_stalled_timer_check() {
+        let every = std::time::Duration::from_millis(400);
+        let mut elapsed = Vec::new();
+        for event in [false, true] {
+            let store = crate::lws::test_store::FlakyStore::new();
+            let s = reader_state_over(store.clone(), every).await;
+            let topic = format!("{BASE}/doc");
+            let mut ws = open_for_bob(&s, &topic).await;
+            store
+                .hang_meta
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let began = tokio::time::Instant::now();
+            if event {
+                tokio::time::sleep(every * 3 / 4).await;
+                s.hub
+                    .notify(&topic, crate::notifications::ActivityType::Update, None)
+                    .await;
+            }
+            assert_eq!(
+                next_frame(&mut ws, every * 3).await,
+                Some(Err((1011, UNDECIDED.to_string())))
+            );
+            elapsed.push(began.elapsed());
+        }
+        assert!(
+            elapsed[0].abs_diff(elapsed[1]) < every / 3,
+            "close times: {elapsed:?}"
+        );
+    }
+
+    /// A finite, always-ready backlog avoids depending on TCP or cooperative I/O yielding.
+    struct ReadyFrames {
+        remaining: usize,
+        received: Arc<AtomicUsize>,
+        sent: Arc<std::sync::Mutex<Vec<Message>>>,
+    }
+
+    impl NotificationSocket for ReadyFrames {
+        async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+            if self.remaining == 0 {
+                None
+            } else {
+                self.remaining -= 1;
+                self.received.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(Message::text("frame")))
+            }
+        }
+
+        async fn send(&mut self, frame: Message) -> Result<(), axum::Error> {
+            self.sent.lock().unwrap().push(frame);
+            Ok(())
+        }
+    }
+
+    /// A ready timer and its decision outrank every frame in an already-buffered flood.
+    #[tokio::test]
+    async fn ready_frames_cannot_starve_a_revocation_close() {
+        // Repeat with fresh sockets so an unbiased select cannot pass by choosing the timer
+        // and decision first by chance on one connection.
+        for _ in 0..32 {
+            let s = state_with_reader(BY_HAND).await;
+            let topic = format!("{BASE}/doc");
+            let token = s.hub.mint_receive_token(BOB, &topic).await;
+            let claim = s.hub.claim_receive_socket(&token, &topic).await.unwrap();
+            revoke_bob(&s).await;
+            s.tick_now();
+            let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let received = Arc::new(AtomicUsize::new(0));
+            let socket = ReadyFrames {
+                remaining: 1024,
+                received: received.clone(),
+                sent: sent.clone(),
+            };
+            stream_notifications(socket, s, topic, BOB.to_string(), None, claim).await;
+            assert!(matches!(sent.lock().unwrap().as_slice(),
+                             [Message::Close(Some(frame))]
+                                 if frame.code == 1008 && frame.reason == REVOKED),
+                    "a ready frame backlog starved the timer or its decision");
+            assert_eq!(
+                received.load(Ordering::SeqCst),
+                0,
+                "ready frames must not run before a ready timer and revocation decision"
+            );
+        }
+    }
+
+    /// A peer that never drains sends cannot retain a revoked connection.
+    #[tokio::test(start_paused = true)]
+    async fn a_nonreading_revoked_socket_ends_within_three_periods() {
+        struct StalledSocket {
+            ready: Arc<tokio::sync::Semaphore>,
+            sending: Arc<tokio::sync::Semaphore>,
+        }
+        impl NotificationSocket for StalledSocket {
+            async fn recv(&mut self) -> Option<Result<Message, axum::Error>> {
+                self.ready.add_permits(1);
+                std::future::pending().await
+            }
+            async fn send(&mut self, _: Message) -> Result<(), axum::Error> {
+                self.sending.add_permits(1);
+                std::future::pending().await
+            }
+        }
+        for event in [false, true] {
+            let every = std::time::Duration::from_millis(100);
+            let s = state_with_reader(every).await;
+            let topic = format!("{BASE}/doc");
+            let token = s.hub.mint_receive_token(BOB, &topic).await;
+            let claim = s.hub.claim_receive_socket(&token, &topic).await.unwrap();
+            let ready = Arc::new(tokio::sync::Semaphore::new(0));
+            let sending = Arc::new(tokio::sync::Semaphore::new(0));
+            let task = tokio::spawn(stream_notifications(
+                StalledSocket {
+                    ready: ready.clone(),
+                    sending: sending.clone(),
+                },
+                s.clone(),
+                topic.clone(),
+                BOB.to_string(),
+                None,
+                claim,
+            ));
+            ready.acquire().await.unwrap().forget();
+            if event {
+                s.hub
+                    .notify(&topic, crate::notifications::ActivityType::Update, None)
+                    .await;
+                sending.acquire().await.unwrap().forget();
+            }
+            revoke_bob(&s).await;
+            tokio::time::timeout(every * 3 + std::time::Duration::from_millis(1), task)
+                .await
+                .expect("a stalled send retained the revoked connection")
+                .unwrap();
+            assert!(
+                s.hub.claim_receive_socket(&token, &topic).await.is_some(),
+                "connection claim released"
+            );
+            if !event {
+                assert_eq!(
+                    sending.available_permits(),
+                    1,
+                    "revocation reached the close send"
+                );
+            }
+        }
+    }
+
+    /// Inbound frames cannot starve the timer or its completed access decision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_subscriber_flooding_frames_is_closed_within_two_recheck_ticks() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as M;
+        let every = std::time::Duration::from_millis(500);
+        let s = state_with_reader(every).await;
+        let topic = format!("{BASE}/doc");
+        let ws = open_for_bob(&s, &topic).await;
+        let (mut tx, mut rx) = ws.split();
+        tx.send(M::Text("frame".into())).await.unwrap();
+        revoke_bob(&s).await;
+        let at_revoke = s.recheck_ticks.load(Ordering::SeqCst);
+        let close = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            // Poll the reader before each write. A separate task feeding large batches can
+            // monopolize the client's split transport and delay observing an already-sent close.
+            let mut writing = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    frame = rx.next() => {
+                        match frame.expect("socket ended without a close").unwrap() {
+                            M::Close(Some(frame)) => return frame,
+                            _ => continue,
+                        }
+                    }
+                    sent = tx.send(M::Text("frame".into())), if writing => {
+                        writing = sent.is_ok();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a_revoked_subscriber_flooding_frames_is_closed_within_two_recheck_ticks hung");
+        assert!(
+            s.recheck_ticks.load(Ordering::SeqCst) - at_revoke < 2,
+            "frame flood delayed the revocation close by two timer ticks"
+        );
+        assert_eq!(u16::from(close.code), 1008);
+        assert_eq!(close.reason, REVOKED);
+    }
+
+    /// Review of #7135: the canonical topic is the one the subscribe WAC check runs on, so a
+    /// topic naming an ACL with a query is checked as the ACL (Control), not as an ordinary
+    /// resource; and it is the one a socket is registered under.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_canonical_topic_is_checked_and_registered() {
+        let s = state_with_reader(ACCESS_RECHECK).await;
+        let subscribe = |who: &str, topic: String| {
+            let s = s.clone();
+            let who = who.to_string();
+            async move {
+                let resp = subscribe_handler(
+                    State(s),
+                    Extension(web_id_token(&who)),
+                    HeaderMap::new(),
+                    Json(subscribe_to(&topic)),
+                )
+                .await;
+                (resp.status(), body_to_string(resp).await)
+            }
+        };
+        let denial = subscribe("https://carol.example/#me", format!("{BASE}/doc")).await;
+        assert_eq!(denial.0, StatusCode::FORBIDDEN);
+        // Bob may read `doc` but not control it: its ACL, however named, is refused alike.
+        assert_eq!(
+            subscribe(BOB, format!("{BASE}/doc")).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(subscribe(BOB, format!("{BASE}/doc.acl")).await, denial);
+        assert_eq!(subscribe(BOB, format!("{BASE}/doc.acl?x")).await, denial);
+        // A socket connected with the topic as sent is registered under its canonical form.
+        let canonical = format!("{BASE}/doc");
+        let token = s.hub.mint_receive_token(BOB, &canonical).await;
+        let addr = serve_receive(s.clone()).await;
+        let _ws = connect(addr, &format!("{BASE}/doc?x"), &token)
+            .await
+            .expect("connects");
+        registered(&s, &canonical, 1).await;
+        assert_eq!(s.hub.subscriber_count(&format!("{BASE}/doc?x")).await, 0);
     }
 
     /// Drain a Response body to a String (test helper).

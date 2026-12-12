@@ -8,7 +8,8 @@
 //! [`write_statement`], [`serialize_facts`], [`write_rule`]) return text that parses back
 //! to the same terms — blank labels verbatim, language tags already lowercase, plain strings
 //! re-acquiring `xsd:string`, IRIs `IRIREF`-escaped — or a [`NotRepresentable`] error, never
-//! a fallback spelling; the DISPLAY writers ([`display_lossy`], [`statement_display_lossy`])
+//! a fallback spelling; ordinary backward variables receive a bijective legal spelling.
+//! The DISPLAY writers ([`display_lossy`], [`statement_display_lossy`])
 //! always produce text, for people to read only. Identity comes from [`statement_keys`].
 //!
 //! # Echoing rules back out (EYE `--pass-all` / `--pass-all-ground`)
@@ -98,20 +99,29 @@ pub(super) fn formula_universal(v: &str) -> Option<(usize, &str)> {
     Some((n.bytes().fold(0, |a, b| a * 10 + usize::from(b - b'0')), iri))
 }
 
-/// `v` with the backward chainer's freshened-copy prefixes (`__bw<n>_`, possibly
-/// repeated) stripped, when what remains is an `@forAll` universal.
+/// `v` with the backward chainer's freshened-copy prefixes (`__bw<n>.`, one chunk per rule
+/// application the variable was standardized apart by, `<n>` the FINGERPRINT of the proof-tree
+/// node that application sits at — `BwPath`) stripped, when what remains is an `@forAll`
+/// universal. Escaped `__bx<n>.` copies retain the same universal-copy refusal at output.
+/// Each chunk's digits are read by maximal munch, so a name decomposes only one way.
 fn universal_base(v: &str) -> Option<&str> {
+    // A copied universal starts with its own marker, or has another internal prefix
+    // after the first application separator. Ordinary original names need no decoding.
+    if !v.starts_with(UNIVERSAL_VAR)
+        && !v
+            .split_once(super::MINTED_VAR_SEPARATOR)
+            .is_some_and(|(_, original)| original.starts_with("__"))
+    {
+        return None;
+    }
     let mut rest = v;
     loop {
         if rest.starts_with(UNIVERSAL_VAR) {
             return Some(rest);
         }
-        let r = rest.strip_prefix("__bw")?;
-        let digits = r.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        rest = r[digits..].strip_prefix('_')?;
+        rest = super::minted_parts(rest)
+            .or_else(|| super::escaped_parts(rest))?
+            .1;
     }
 }
 
@@ -119,7 +129,7 @@ fn universal_base(v: &str) -> Option<&str> {
 /// (backward-chaining copy prefixes stripped). `None` for any other variable.
 ///
 /// Besides the parser's own names this accepts the backward chainer's freshened copies
-/// (`rename_vars` prefixes `__bw<n>_`): standardizing a rule apart must not strip a
+/// (`rename_vars` prefixes `__bw<n>.`): standardizing a rule apart must not strip a
 /// universal of its provenance. Exact, not heuristic: the `.` cannot occur in a source
 /// variable name.
 pub(super) fn universal(v: &str) -> Option<(&str, &str)> {
@@ -155,6 +165,43 @@ fn local_name(iri: &str) -> String {
 /// Can `?name` be written as is — does the parser's `read_name` read exactly `name` back?
 fn spellable_var(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
+}
+
+/// The common generated spelling needs only its one internal separator changed to `_`.
+/// Complex original names retain an explicit spelling in the unit's plan.
+fn default_generated(v: &str, out: &mut String) -> bool {
+    let Some((prefix, original)) = generated_spelling(v) else {
+        return false;
+    };
+    write_generated(prefix, original, out);
+    true
+}
+
+fn generated_spelling(v: &str) -> Option<(&str, &str)> {
+    let (_, original) = super::minted_parts(v).or_else(|| super::escaped_parts(v))?;
+    if !spellable_var(original) {
+        return None;
+    }
+    let end = v.len() - original.len() - super::MINTED_VAR_SEPARATOR.len_utf8();
+    Some((&v[..end], original))
+}
+
+fn write_generated(prefix: &str, original: &str, out: &mut String) {
+    out.push_str(prefix);
+    out.push('_');
+    out.push_str(original);
+}
+
+/// Simple generated spellings are injective: tag, digits and original name each retain
+/// their own boundary. Only a source spelling with a generated tag, or a complex name,
+/// can require an exception. Display plans still reserve their universal fallback names.
+fn needs_generated_plan(v: &str) -> bool {
+    // This is a collision hint, not validation: Unit::exact still rejects unsupported
+    // prefixes. A simple suffix needs no repeated fingerprint decoding here.
+    match v.split_once(super::MINTED_VAR_SEPARATOR) {
+        Some((_, original)) => !spellable_var(original),
+        None => v.starts_with(super::MINTED_VAR) || v.starts_with(super::ESCAPED_VAR),
+    }
 }
 
 /// Write `iri` as an N3 `IRIREF`, `<…>`. A backslash is the one character the parser can
@@ -268,9 +315,10 @@ enum Unplaced {
 }
 
 /// Every naming decision for ONE top-level unit of output — a statement (fact), a rule, or
-/// a lone term — made before anything is written. A unit is planned from its own terms
-/// (plus, for a rule in a document's trailer, the document-level declarations it sits
-/// under), so it renders the same whatever else is in the document.
+/// a lone term — made before anything is written. A standalone unit plans its own names;
+/// a document unit borrows the document-wide ordinary-variable spelling plan, alongside
+/// the document-level declarations it sits under. Other units can therefore reserve a
+/// spelling that this unit would otherwise use.
 ///
 /// # Two writers, split by construction
 ///
@@ -310,30 +358,31 @@ enum Unplaced {
 /// The GATE is the re-parse: every exact writer re-parses its whole output and requires the
 /// same terms up to one variable bijection under which every universal keeps its EXACT
 /// internal name (`log:equalTo` compares names). A placement that would change anything is
-/// a refusal. A backward-chaining copy of a universal (`__bw<n>___ua.<iri>`) can only be
+/// a refusal. A backward-chaining copy of a universal (`__bw<n>.__ua.<iri>`) can only be
 /// spelled as `<iri>`, which reads back as the universal itself — a different term — so it
 /// is refused ([`NotRepresentable::Unspellable`]).
 ///
 /// Also refused: two distinct variables for one universal anywhere in the output (a
 /// universal and its backward-chaining copy, or two copies:
 /// [`NotRepresentable::MergesVariables`]); a variable whose internal name has no legal
-/// spelling ([`NotRepresentable::Unspellable`]).
+/// spelling, except ordinary backward names written under a bijection
+/// ([`NotRepresentable::Unspellable`]).
 ///
 /// The display writers write every universal, throughout the unit, as a plain variable named the IRI's local name, then `_2`, `_3`, …
 /// until it differs from every variable name in the unit (unspellable variables are
 /// renamed the same way). Two different facts can therefore display alike, so identity —
 /// provenance addressing — comes from [`statement_keys`], never from display strings.
-struct Unit {
+struct Unit<'a> {
     /// Document-level universals (base names) declared OUTSIDE the unit, before it.
     outer: BTreeSet<String>,
     /// Universals (base names) written as a plain variable (display only) → that name.
     names: BTreeMap<String, String>,
-    /// Non-universal variables whose internal name is not a legal variable name (display
-    /// only) → their written name.
-    renamed: BTreeMap<String, String>,
+    /// Spelling exceptions: collisions with a default generated spelling, and complex
+    /// unspellable names. Ordinary generated names use their separator-replaced default.
+    renamed: std::borrow::Cow<'a, BTreeMap<String, String>>,
 }
 
-impl Unit {
+impl<'a> Unit<'a> {
     /// The universals of the unit made of `terms` that cannot be written under `outer` (the
     /// universals, by base name, whose document-level `@forAll` is already declared before
     /// the unit), by base name with IRI and why.
@@ -353,14 +402,22 @@ impl Unit {
 
     /// Plan the unit made of `terms` for an EXACT writer, under the document-level
     /// declarations `outer`: the plan, or why no exact N3 form exists.
-    fn exact(terms: &[&Term], outer: &BTreeSet<String>) -> Result<Unit, NotRepresentable> {
+    fn exact(
+        terms: &[&Term],
+        outer: &BTreeSet<String>,
+        renamed: Option<&'a BTreeMap<String, String>>,
+    ) -> Result<Unit<'a>, NotRepresentable> {
         let mut vars = BTreeSet::new();
         terms.iter().for_each(|t| all_vars(t, &mut vars));
         check_no_merge(vars.iter().copied())?;
-        if let Some(v) = vars.iter().find(|v| !binder_named(v) && !spellable_var(v)) {
-            return Err(NotRepresentable::Unspellable(format!("the variable `{v}` has no N3 spelling")));
+        if let Some(v) = vars.iter().find(|v| {
+            !binder_named(v) && !spellable_var(v) && !super::minted_var(v) && !super::escaped_var(v)
+        }) {
+            return Err(NotRepresentable::Unspellable(format!(
+                "the variable `{v}` has no N3 spelling"
+            )));
         }
-        // A backward-chaining copy (`__bw<n>___ua.<iri>`) is a DIFFERENT term from the
+        // A backward-chaining copy (`__bw<n>.__ua.<iri>`) is a DIFFERENT term from the
         // universal: N3 text can only spell it as `<iri>`, which reads back as `__ua.<iri>`
         // and so compares differently under `log:equalTo` (GH #6701 review round 13).
         if let Some((v, iri)) = vars.iter().find_map(|v| universal(v).filter(|u| u.1 != *v).map(|u| (v, u.0))) {
@@ -383,13 +440,57 @@ impl Unit {
                 ),
             }));
         }
-        Ok(Unit { outer: outer.clone(), names: BTreeMap::new(), renamed: BTreeMap::new() })
+        // Ordinary backward names can be written under a bijective plain-variable
+        // renaming. Universal copies still require the exact-name refusal above.
+        let renamed = match renamed {
+            Some(plan) => std::borrow::Cow::Borrowed(plan),
+            None => std::borrow::Cow::Owned(Unit::generated_names(terms)),
+        };
+        Ok(Unit {
+            outer: outer.clone(),
+            names: BTreeMap::new(),
+            renamed,
+        })
+    }
+
+    /// Reserve a legal spelling, adding a suffix only when another variable owns it.
+    fn fresh_name(base: String, taken: &mut BTreeSet<String>) -> String {
+        let mut name = base.clone();
+        let mut n = 2;
+        while !taken.insert(name.clone()) {
+            name = format!("{base}_{n}");
+            n += 1;
+        }
+        name
+    }
+
+    /// Legal names for ordinary backward variables, reserved against all source names
+    /// in `terms`. Document writers share this plan across their statement/rule units.
+    fn generated_names(terms: &[&Term]) -> BTreeMap<String, String> {
+        if terms
+            .iter()
+            .any(|t| super::mentions_var(t, &needs_generated_plan))
+        {
+            Unit::name_plan(terms, false).renamed.into_owned()
+        } else {
+            BTreeMap::new()
+        }
     }
 
     /// Plan the unit made of `terms` for DISPLAY: always succeeds; what [`Unit::exact`]
     /// refuses gets a collision-free plain-variable spelling unit-wide.
-    fn lossy(terms: &[&Term]) -> Unit {
-        let unplaced = Unit::unplaced(terms, &BTreeSet::new());
+    fn lossy(terms: &[&Term]) -> Unit<'a> {
+        Unit::name_plan(terms, true)
+    }
+
+    /// The shared spelling plan. Exact generated-name planning needs no display-only
+    /// universal placement or fallback names.
+    fn name_plan(terms: &[&Term], display: bool) -> Unit<'a> {
+        let unplaced = if display {
+            Unit::unplaced(terms, &BTreeSet::new())
+        } else {
+            Vec::new()
+        };
         let mut vars = BTreeSet::new();
         terms.iter().for_each(|t| all_vars(t, &mut vars));
         let mut taken: BTreeSet<String> = vars
@@ -397,22 +498,35 @@ impl Unit {
             .filter(|v| !binder_named(v) && spellable_var(v))
             .map(|v| v.to_string())
             .collect();
-        let mut fresh = |base: String| {
-            let mut name = base.clone();
-            let mut n = 2;
-            while !taken.insert(name.clone()) {
-                name = format!("{base}_{n}");
-                n += 1;
-            }
-            name
-        };
-        let names = unplaced.into_iter().map(|(base, iri, _)| (base, fresh(local_name(&iri)))).collect();
+        let names = unplaced
+            .into_iter()
+            .map(|(base, iri, _)| (base, Unit::fresh_name(local_name(&iri), &mut taken)))
+            .collect();
         let renamed = vars
             .iter()
             .filter(|v| !binder_named(v) && !spellable_var(v))
-            .map(|v| (v.to_string(), fresh(sanitize_name(v))))
+            .filter_map(|v| {
+                let (base, default) = match generated_spelling(v) {
+                    Some((prefix, original)) => {
+                        let mut base = String::with_capacity(v.len());
+                        write_generated(prefix, original, &mut base);
+                        (base, true)
+                    }
+                    None => (sanitize_name(v), false),
+                };
+                if default && !taken.contains(&base) {
+                    taken.insert(base);
+                    None
+                } else {
+                    Some((v.to_string(), Unit::fresh_name(base, &mut taken)))
+                }
+            })
             .collect();
-        Unit { outer: BTreeSet::new(), names, renamed }
+        Unit {
+            outer: BTreeSet::new(),
+            names,
+            renamed: std::borrow::Cow::Owned(renamed),
+        }
     }
 
     /// Write `t`, a term at the unit's top level.
@@ -465,7 +579,12 @@ impl Unit {
                 },
                 None => {
                     out.push('?');
-                    out.push_str(self.renamed.get(v.as_str()).map_or(v.as_str(), String::as_str));
+                    if let Some(name) = self.renamed.get(v.as_str()) {
+                        out.push_str(name);
+                    } else if !default_generated(v, out) {
+                        debug_assert!(spellable_var(v), "unplanned variable spelling: {v}");
+                        out.push_str(v);
+                    }
                 }
             },
             Term::List(ms) => {
@@ -662,13 +781,28 @@ fn write_declarations<'a>(iris: impl Iterator<Item = &'a str>, out: &mut String)
 /// No normalisation the engine does not do: a formula is an ORDERED vector of rows to the
 /// engine, so two formulae with the same rows in another order, or with a duplicated row,
 /// are different facts and get different keys. Blank-node labels and backward-chaining
-/// copies (`__bw<n>___ua.<iri>`) are likewise kept as the distinct terms they are. The
+/// copies (`__bw<n>.__ua.<iri>`) are likewise kept as the distinct terms they are. The
 /// key itself uses no interning ids, pointers, hashes, locale or number formatting, but it is
-/// only as reproducible as the TERMS: it inherits the engine's traversal-order dependence.
-/// An existential's skolem label (`__sk<n>_<label>`) is allocated in hash-set delta order,
-/// and `log:conclusion` appends derived rows in that order, so the same input can key
-/// differently across runs or platforms (as `why()` strings already do on `main`; GH #6749).
+/// only as reproducible as the TERMS. For the same parsed input, an existential's skolem
+/// label (`__sk<n>_<label>`) does not depend on hash-set traversal or hasher width: it is
+/// numbered in the sorted order of each round's firing keys (GH #6749), and a
+/// `log:conclusion` formula's derived rows are sorted under [`row_cmp`] (GH #6844). A
+/// backward-chaining copy's `__bw<n>.` prefix is likewise the fingerprint of the derivation
+/// that standardized that rule application apart — its evaluation scope, its place in the
+/// proof tree and the goal it was proving — not how many applications ran before it
+/// (GH #6844). It is not canonical across reordered isomorphic documents, and a binding value
+/// that still carries traversal order (a `log:collectAllIn` list) can still move it (GH
+/// #6844).
 fn term_key(t: &Term) -> String {
+    let mut s = String::new();
+    enc_term(t, &mut s);
+    s
+}
+
+/// `t`'s [`term_key`] bytes APPENDED to `out`: the encoder itself, so a caller building a
+/// longer key can write one term into a buffer it already owns instead of taking a fresh
+/// `String` per term ([`goal_key`], [`formula_canonical_key`]).
+fn enc_term(t: &Term, out: &mut String) {
     fn quoted(s: &str, out: &mut String) {
         out.push('"');
         for c in s.chars() {
@@ -679,55 +813,210 @@ fn term_key(t: &Term) -> String {
         }
         out.push('"');
     }
-    fn enc(t: &Term, out: &mut String) {
-        match t {
-            Term::Iri(i) => {
-                out.push('I');
-                quoted(i, out);
-            }
-            Term::Lit(v, dt, lang) => {
-                out.push('L');
-                quoted(v, out);
-                quoted(dt, out);
-                match lang {
-                    Some(l) => {
-                        out.push('@');
-                        quoted(l, out);
-                    }
-                    None => out.push('-'),
+    match t {
+        Term::Iri(i) => {
+            out.push('I');
+            quoted(i, out);
+        }
+        Term::Lit(v, dt, lang) => {
+            out.push('L');
+            quoted(v, out);
+            quoted(dt, out);
+            match lang {
+                Some(l) => {
+                    out.push('@');
+                    quoted(l, out);
                 }
-            }
-            Term::Blank(b) => {
-                out.push('B');
-                quoted(b, out);
-            }
-            Term::Var(v) => {
-                out.push('V');
-                quoted(v, out);
-            }
-            Term::List(ms) => {
-                out.push('(');
-                ms.iter().for_each(|m| enc(m, out));
-                out.push(')');
-            }
-            Term::Formula(ts) => {
-                out.push('{');
-                for row in ts {
-                    row.iter().for_each(|m| enc(m, out));
-                    out.push(';');
-                }
-                out.push('}');
-            }
-            Term::Triple(tr) => {
-                out.push('<');
-                tr.iter().for_each(|m| enc(m, out));
-                out.push('>');
+                None => out.push('-'),
             }
         }
+        Term::Blank(b) => {
+            out.push('B');
+            quoted(b, out);
+        }
+        Term::Var(v) => {
+            out.push('V');
+            quoted(v, out);
+        }
+        Term::List(ms) => {
+            out.push('(');
+            ms.iter().for_each(|m| enc_term(m, out));
+            out.push(')');
+        }
+        Term::Formula(ts) => {
+            out.push('{');
+            for row in ts {
+                row.iter().for_each(|m| enc_term(m, out));
+                out.push(';');
+            }
+            out.push('}');
+        }
+        Term::Triple(tr) => {
+            out.push('<');
+            tr.iter().for_each(|m| enc_term(m, out));
+            out.push('>');
+        }
     }
-    let mut s = String::new();
-    enc(t, &mut s);
-    s
+}
+
+/// `body` appended to `out` behind its byte length and a `:` — the length-prefixed framing
+/// [`goal_key`] and [`formula_canonical_key`] share. The digits go straight into `out`, so
+/// framing a part allocates nothing of its own.
+fn push_framed(body: &str, out: &mut String) {
+    push_len(body.len(), out);
+    out.push(':');
+    out.push_str(body);
+}
+
+/// `n`'s decimal digits appended to `out` with no intermediate `String` — what
+/// `n.to_string()` allocated, once per part of every key built here.
+fn push_len(n: usize, out: &mut String) {
+    // `n` is always a byte length, so twenty digits is the most a 64-bit `usize` can
+    // produce and the buffer is never the limit.
+    let mut buf = [0u8; 20];
+    let mut at = buf.len();
+    let mut rest = n;
+    loop {
+        at -= 1;
+        buf[at] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    // Pushed as `char`s: each is ASCII, so each is one byte, and this needs no UTF-8
+    // validation pass over the digits the way building a `&str` from the buffer would.
+    for &d in &buf[at..] {
+        out.push(d as char);
+    }
+}
+
+/// A backward proof GOAL's canonical identity string: each term's `term_key` written behind
+/// its byte length, so the concatenation of three of them is injective over the goal's terms
+/// without resting on a key being self-delimiting (today's keys are, being tagged and
+/// quoted; this does not need them to stay so).
+///
+/// This goes into the identity of a proof-tree node (`BwPath`), which NAMES a
+/// standardize-apart space; it is not provenance, so it is deliberately not counted as a
+/// keyed call (`KEY_CALLS`): the plain materialization paths stay unkeyed, and a document
+/// with no `<=` rule never reaches this.
+///
+/// The form over OWNED terms, which is what this module's tests pin the key through; the
+/// evaluation itself goes through [`goal_key_of`], of which this is the `T = Term` case.
+#[cfg(test)]
+pub(super) fn goal_key(g: &[Term; 3]) -> String {
+    goal_key_of(g)
+}
+
+/// [`goal_key`] over three terms held however the caller holds them — owned, or borrowed
+/// from the walk that resolved them ([`super::bounded::walked_atom_cow`]), which is what
+/// lets the backward path key a goal without first copying its terms. ONE implementation:
+/// [`goal_key`] is this at `T = Term`, so the two cannot produce different keys.
+pub(super) fn goal_key_of<T: std::borrow::Borrow<Term>>(g: &[T; 3]) -> String {
+    // The framing needs a term's byte length BEFORE its bytes, so the three terms are
+    // encoded end to end into ONE scratch buffer with their boundaries recorded, and the
+    // framing is then written into an `out` sized from what they came to. That is two
+    // allocations for the whole goal — and for an ordinary goal neither of them grows as it
+    // is written — where a fresh `term_key` `String` plus a fresh `len().to_string()` per
+    // term was six that each grew from nothing. This runs once per goal of every backward
+    // proof search, and that growth was a substantial part of the cost GH #7095 added
+    // (GH #6844 follow-up).
+    let mut part = String::with_capacity(KEY_SCRATCH);
+    let mut ends = [0usize; 3];
+    for (t, end) in g.iter().zip(ends.iter_mut()) {
+        enc_term(t.borrow(), &mut part);
+        *end = part.len();
+    }
+    let mut out = String::with_capacity(part.len() + 3 * FRAME_MAX);
+    let mut from = 0;
+    for end in ends {
+        push_framed(&part[from..end], &mut out);
+        from = end;
+    }
+    out
+}
+
+/// What the key builders here reserve for the terms they are about to encode, before they
+/// know how long those come to: enough that an ordinary goal or row never grows the buffer,
+/// and only terms far larger than those pay one growth.
+const KEY_SCRATCH: usize = 192;
+
+/// The most [`push_framed`] can add beyond the body itself: twenty digits of a `usize` byte
+/// length and the `:`.
+const FRAME_MAX: usize = 21;
+
+/// FNV-1a over `s`'s bytes in explicit `u64` arithmetic, so the value does not depend on
+/// the target's word size (native vs `wasm32`) the way a `usize`-wide hasher would. What a
+/// proof-tree node's identity is folded to for its name (`BwCtx::node`, which refuses to
+/// hand one fold to two identities).
+pub(super) fn fnv1a64(s: &str) -> u64 {
+    fold_bytes(FNV_OFFSET, s.as_bytes())
+}
+
+/// FNV-1a's 64-bit offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, continuing from `h` — `fnv1a64`'s loop, usable incrementally.
+fn fold_bytes(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// A proof-tree node key's fold: FNV-1a over `tag`, then each of `parts` big-endian, so
+/// the value is the same on `wasm32` as on a 64-bit target. The tag separates the key
+/// SHAPES (`NodeKey`), so a root, a step and a site cannot be read as one another, and
+/// every part is a fixed eight bytes, so no part's digits can run into the next's.
+///
+/// This is what names a node WITHOUT building its identity as a string: a key's parts
+/// already carry the parent node's fold, so the whole path above it is accounted for by
+/// one `u64` however deep the proof goes. It is not collision-free — nothing 64 bits wide
+/// is — which is why every fold handed out is registered against the exact key it came
+/// from, and a second, different key with the same fold fails the run (`BwCtx::node`).
+pub(super) fn fold_key(tag: u8, parts: &[u64]) -> u64 {
+    let mut h = fold_bytes(FNV_OFFSET, &[tag]);
+    for p in parts {
+        h = fold_bytes(h, &p.to_be_bytes());
+    }
+    h
+}
+
+/// The canonical identity string of a FORMULA, for the salt a nested `log:conclusion`
+/// closure's root identities carry (`BwCtx::scope_salt`): each row's `goal_key` behind its
+/// byte length, so the concatenation is injective over the rows in order.
+///
+/// It exists because `n3::formula_key` — the import-cycle guard's key — is `FxHasher` over
+/// `[[Term; 3]]::hash`, and rustc-hash picks its multiplier by `target_pointer_width` and
+/// does extra rounds on a 32-bit target. That value is fine for a guard that only has to
+/// agree with itself inside one run, and WRONG for anything a NAME is built from: it would
+/// make the names minted inside a nested closure differ between a 64-bit target and
+/// `wasm32`, which is the whole property GH #6844 is about. This is explicit `u64`
+/// arithmetic over `term_key`s and so is the same on every target.
+pub(super) fn formula_canonical_key(ts: &[[Term; 3]]) -> String {
+    let mut out = String::from("F");
+    // Two reused, pre-sized buffers, as [`goal_key`]: one for the row being framed and one
+    // for the terms being framed into it. Byte-for-byte what a nested `goal_key` per row
+    // gave.
+    let mut row_buf = String::with_capacity(KEY_SCRATCH + 3 * FRAME_MAX);
+    let mut part = String::with_capacity(KEY_SCRATCH);
+    for row in ts {
+        row_buf.clear();
+        part.clear();
+        let mut ends = [0usize; 3];
+        for (t, end) in row.iter().zip(ends.iter_mut()) {
+            enc_term(t, &mut part);
+            *end = part.len();
+        }
+        let mut from = 0;
+        for end in ends {
+            push_framed(&part[from..end], &mut row_buf);
+            from = end;
+        }
+        push_framed(&row_buf, &mut out);
+    }
+    out
 }
 
 /// The identity keys of one statement's three terms (`term_key`): equal exactly when the
@@ -739,6 +1028,77 @@ pub fn statement_keys(f: &[Term; 3]) -> [String; 3] {
     [term_key(&f[0]), term_key(&f[1]), term_key(&f[2])]
 }
 
+/// A deterministic TOTAL order on terms, for the engine's own canonical sorts (GH #6844):
+/// variant first (in `Term`'s declaration order), then the variant's fields in order,
+/// comparing a list, formula or triple term componentwise (a formula over its rows'
+/// terms in sequence) with a shorter sequence before a longer one that extends it.
+///
+/// `Equal` exactly when the terms are equal under `Term`'s own equality — the identity
+/// [`term_key`] encodes — so the order is as reproducible as the terms themselves. It is NOT
+/// the order of the `term_key` STRINGS (no tag bytes, no quoting), and nothing depends on
+/// that: a canonical sort only needs one order that every run and every target agrees on.
+/// Unlike keying it allocates nothing and stops at the first component that differs, which
+/// is why the plain materialization paths can afford it (`ListExpander` sorts every list
+/// value it interns).
+pub(super) fn term_cmp(a: &Term, b: &Term) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    /// The variant's position in `Term`'s declaration order.
+    fn tag(t: &Term) -> u8 {
+        match t {
+            Term::Iri(_) => 0,
+            Term::Lit(..) => 1,
+            Term::Blank(_) => 2,
+            Term::Var(_) => 3,
+            Term::Formula(_) => 4,
+            Term::List(_) => 5,
+            Term::Triple(_) => 6,
+        }
+    }
+    fn seq<'a>(
+        a: impl Iterator<Item = &'a Term>,
+        b: impl Iterator<Item = &'a Term>,
+    ) -> Ordering {
+        let (mut a, mut b) = (a, b);
+        loop {
+            return match (a.next(), b.next()) {
+                (None, None) => Ordering::Equal,
+                (None, Some(_)) => Ordering::Less,
+                (Some(_), None) => Ordering::Greater,
+                (Some(x), Some(y)) => match term_cmp(x, y) {
+                    Ordering::Equal => continue,
+                    o => o,
+                },
+            };
+        }
+    }
+    match (a, b) {
+        (Term::Iri(x), Term::Iri(y))
+        | (Term::Blank(x), Term::Blank(y))
+        | (Term::Var(x), Term::Var(y)) => x.cmp(y),
+        (Term::Lit(v, dt, lang), Term::Lit(w, et, mang)) => {
+            v.cmp(w).then_with(|| dt.cmp(et)).then_with(|| lang.cmp(mang))
+        }
+        (Term::List(x), Term::List(y)) => seq(x.iter(), y.iter()),
+        (Term::Triple(x), Term::Triple(y)) => seq(x.iter(), y.iter()),
+        // Every row is exactly three terms, so the flattened sequence's length determines
+        // the row count: comparing the rows' terms in sequence separates two formulae
+        // exactly when `Term`'s own equality does, with no row-count tie-break needed.
+        (Term::Formula(x), Term::Formula(y)) => seq(x.iter().flatten(), y.iter().flatten()),
+        _ => tag(a).cmp(&tag(b)),
+    }
+}
+
+/// One statement's terms compared in subject, predicate, object order under [`term_cmp`] —
+/// the canonical order of a formula's rows (GH #6844).
+pub(super) fn row_cmp(a: &[Term; 3], b: &[Term; 3]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| term_cmp(x, y))
+        .find(|o| *o != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many statements this thread has keyed — lets tests check that the plain
@@ -747,7 +1107,7 @@ thread_local! {
 }
 
 /// `t` as its written text re-parses: a backward-chaining copy of a universal
-/// (`__bw<n>___ua.<iri>`) reads back as the universal itself — a change, used only to name
+/// (`__bw<n>.__ua.<iri>`) reads back as the universal itself — a change, used only to name
 /// the refusal (the exact writers refuse copies before writing).
 fn as_reparsed(t: &Term) -> Term {
     match t {
@@ -852,8 +1212,8 @@ type RuleOut = ([Term; 2], RuleKind);
 /// `rdf:nil` read as `()`, a formula-`log:implies`-formula statement read as a rule, an IRI
 /// the `IRIREF` grammar rejects, a universal read under a different `@forAll`, …): whatever
 /// the parser would change, the writer refuses. Because the bijection spans the document,
-/// two variables that are distinct in different statements (`__bw0___ua.x` in one,
-/// `__bw1___ua.x` in another) can never both read back as one.
+/// two variables that are distinct in different statements (`__bw0.__ua.x` in one,
+/// `__bw1.__ua.x` in another) can never both read back as one.
 fn verify_document(
     text: &str,
     facts: &[&[Term; 3]],
@@ -904,7 +1264,7 @@ const CHECK_IRI: &str = "urn:sparq:serialize:check";
 /// `Unit`). The check costs one parse of the written text.
 pub fn write_term(t: &Term, out: &mut String) -> Result<(), NotRepresentable> {
     let mut s = String::new();
-    Unit::exact(&[t], &BTreeSet::new())?.term(t, &mut s);
+    Unit::exact(&[t], &BTreeSet::new(), None)?.term(t, &mut s);
     let k = Term::Iri(CHECK_IRI.into());
     verify_document(&format!("<{CHECK_IRI}> <{CHECK_IRI}> {s} ."), &[&[k.clone(), k, t.clone()]], &[], &super::bounded::Truncation::top_level())?;
     out.push_str(&s);
@@ -945,9 +1305,15 @@ pub fn statement_display_lossy(f: &[Term; 3]) -> [String; 3] {
 
 /// Plan and write one statement of a document as its own unit, under the document-level
 /// universals `outer` declared before it (not yet verified).
-fn statement_text(f: &[Term; 3], outer: &BTreeSet<String>) -> Result<String, NotRepresentable> {
+fn statement_text(
+    f: &[Term; 3],
+    outer: &BTreeSet<String>,
+    renamed: &BTreeMap<String, String>,
+) -> Result<String, NotRepresentable> {
     let mut s = String::new();
-    Unit::exact(&[&f[0], &f[1], &f[2]], outer).map_err(|e| in_statement(f, e))?.statement(f, &mut s);
+    let unit = Unit::exact(&[&f[0], &f[1], &f[2]], outer, Some(renamed))
+        .map_err(|e| in_statement(f, e))?;
+    unit.statement(f, &mut s);
     Ok(s)
 }
 
@@ -1001,11 +1367,13 @@ fn vars_of<'a>(terms: impl Iterator<Item = &'a Term>) -> BTreeSet<&'a str> {
 pub fn serialize_facts<'a>(facts: impl Iterator<Item = &'a [Term; 3]>) -> Result<String, NotRepresentable> {
     let facts: Vec<&[Term; 3]> = facts.collect();
     check_no_merge(vars_of(facts.iter().flat_map(|f| f.iter())).into_iter())?;
+    let terms: Vec<&Term> = facts.iter().flat_map(|f| f.iter()).collect();
+    let renamed = Unit::generated_names(&terms);
     let mut binders = DocumentBinders::default();
     let mut out = String::new();
     for f in &facts {
         let outer = binders.before(f.iter(), &mut out).map_err(|e| in_statement(f, e))?;
-        out.push_str(&statement_text(f, &outer)?);
+        out.push_str(&statement_text(f, &outer, &renamed)?);
     }
     verify_document(&out, &facts, &[], &super::bounded::Truncation::top_level())?;
     Ok(out)
@@ -1018,8 +1386,8 @@ fn in_statement(f: &[Term; 3], e: NotRepresentable) -> NotRepresentable {
 }
 
 /// Write one output DOCUMENT: closure `facts` and `rules` — the `--pass-all` layout
-/// ([`crate::reason_n3_pass_all`]). Every statement and rule is its own unit, so none
-/// renders differently for its neighbours. Each universal gets a document `@forAll` line
+/// ([`crate::reason_n3_pass_all`]). Statements and rules share one ordinary-variable
+/// spelling plan across the document. Each universal gets a document `@forAll` line
 /// right before the first unit that uses it, so every unit that mentions its IRI PLAINLY
 /// must come before every unit that uses the universal: units are laid out in a stable
 /// topological order of those constraints, ties broken by the plain layout (facts sorted
@@ -1036,10 +1404,21 @@ pub(super) fn write_document(
 ) -> Result<(), NotRepresentable> {
     let sides: Vec<RuleOut> = rules.iter().map(|(r, kind)| (rule_sides(r, *kind, vars), *kind)).collect();
     check_no_merge(vars_of(facts.iter().flat_map(|f| f.iter()).chain(sides.iter().flat_map(|r| r.0.iter()))).into_iter())?;
+    // Plan ordinary generated names across the whole document, so a name in one
+    // statement cannot coincide with a source variable in another statement.
+    let terms: Vec<&Term> = facts
+        .iter()
+        .flat_map(|f| f.iter())
+        .chain(sides.iter().flat_map(|r| r.0.iter()))
+        .collect();
+    let renamed = Unit::generated_names(&terms);
     // The units in their plain layout (sorted facts, then rules), each with its terms.
     let mut lines = Vec::with_capacity(facts.len());
     for f in facts {
-        lines.push((statement_text(f, &document_universals(f.iter()))?, *f));
+        lines.push((
+            statement_text(f, &document_universals(f.iter()), &renamed)?,
+            *f,
+        ));
     }
     lines.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let units: Vec<Vec<&Term>> =
@@ -1124,8 +1503,11 @@ pub(super) fn write_document(
             }
             Some(r) => {
                 let (s, kind) = &sides[r];
-                let outer = binders.before(s.iter(), &mut doc).map_err(|e| in_rule(s, *kind, e))?;
-                let unit = Unit::exact(&[&s[0], &s[1]], &outer).map_err(|e| in_rule(s, *kind, e))?;
+                let outer = binders
+                    .before(s.iter(), &mut doc)
+                    .map_err(|e| in_rule(s, *kind, e))?;
+                let unit = Unit::exact(&[&s[0], &s[1]], &outer, Some(&renamed))
+                    .map_err(|e| in_rule(s, *kind, e))?;
                 write_rule_sides(&unit, s, *kind, &mut doc);
                 rule_order.push((s.clone(), *kind));
             }
@@ -1181,7 +1563,8 @@ pub enum RuleKind {
 pub fn write_rule(r: &Rule, kind: RuleKind, vars: RuleVars, out: &mut String) -> Result<(), NotRepresentable> {
     let sides = rule_sides(r, kind, vars);
     check_no_merge(vars_of(sides.iter()).into_iter()).map_err(|e| in_rule(&sides, kind, e))?;
-    let unit = Unit::exact(&[&sides[0], &sides[1]], &BTreeSet::new()).map_err(|e| in_rule(&sides, kind, e))?;
+    let unit = Unit::exact(&[&sides[0], &sides[1]], &BTreeSet::new(), None)
+        .map_err(|e| in_rule(&sides, kind, e))?;
     let mut s = String::new();
     write_rule_sides(&unit, &sides, kind, &mut s);
     verify_document(&s, &[], &[(sides.clone(), kind)], &super::bounded::Truncation::top_level()).map_err(|e| in_rule(&sides, kind, e))?;
@@ -1224,7 +1607,7 @@ fn rule_sides(r: &Rule, kind: RuleKind, vars: RuleVars) -> [Term; 2] {
     [side(left), side(right)]
 }
 
-fn write_rule_sides(unit: &Unit, sides: &[Term; 2], kind: RuleKind, out: &mut String) {
+fn write_rule_sides(unit: &Unit<'_>, sides: &[Term; 2], kind: RuleKind, out: &mut String) {
     unit.term(&sides[0], out);
     out.push_str(match kind {
         RuleKind::Forward => " => ",
@@ -1348,6 +1731,294 @@ mod tests {
     const LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString";
 
     #[test]
+    fn complex_generated_names_keep_defaults_distinct() {
+        let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
+        let fact = |subject: &str, name: &str| {
+            let v = Term::Var(name.into());
+            [
+                iri(subject),
+                iri("p"),
+                Term::Formula(vec![[v.clone(), iri("same"), v]]),
+            ]
+        };
+        // Both sanitize to the same base. No legal source name can force the slow path:
+        // the complex original name itself must keep the shared exception plan active.
+        let complex = fact("complex", "__bx7.__bw8.y");
+        let simple = fact("simple", "__bx7.__bw8_y");
+        let text = serialize_facts([&complex, &simple].into_iter())
+            .expect("complex names and defaults stay distinct");
+        let parsed = super::super::parser::parse(&text).expect("the complete document parses");
+        assert_eq!(parsed.facts.len(), 2);
+        let variable = |subject: &str| {
+            let row = parsed.facts.iter().find(|r| r[0] == iri(subject)).unwrap();
+            assert_eq!(row[1], iri("p"));
+            let Term::Formula(ts) = &row[2] else {
+                panic!("{row:?}")
+            };
+            assert_eq!(ts.len(), 1);
+            assert_eq!(ts[0][1], iri("same"));
+            assert_eq!(ts[0][0], ts[0][2], "repeated occurrences keep sharing");
+            let Term::Var(v) = &ts[0][0] else {
+                panic!("{row:?}")
+            };
+            v.clone()
+        };
+        assert_ne!(
+            variable("complex"),
+            variable("simple"),
+            "distinct variables never merge"
+        );
+    }
+
+    #[test]
+    fn ordinary_backward_names_round_trip_in_every_exact_writer() {
+        let iri = |name: &str| Term::Iri(format!("http://ex/{name}"));
+        let minted = Term::Var("__bw7.x".into());
+        let source = [iri("source"), iri("p"), Term::Var("__bw7_x".into())];
+        let formula = Term::Formula(vec![[minted.clone(), iri("p"), minted.clone()]]);
+        let returned = [iri("returned"), iri("p"), formula.clone()];
+        let rule = Rule {
+            premise: vec![[minted.clone(), iri("p"), iri("c")]],
+            conclusion: vec![[minted, iri("q"), iri("c")]],
+        };
+
+        let mut term_text = String::new();
+        write_term(&formula, &mut term_text).expect("a backward formula has a legal spelling");
+        let parsed_term = super::super::parser::parse(&format!(
+            "<http://ex/returned> <http://ex/p> {term_text} ."
+        ))
+        .expect("term export parses");
+        assert_eq!(parsed_term.facts.len(), 1);
+        let mut statement_text = String::new();
+        write_statement(&returned, &mut statement_text)
+            .expect("a backward fact has a legal spelling");
+        let parsed_statement =
+            super::super::parser::parse(&statement_text).expect("statement export parses");
+        assert_eq!(parsed_statement.facts, parsed_term.facts);
+        let Term::Formula(rows) = &parsed_term.facts[0][2] else {
+            panic!("{:?}", parsed_term.facts)
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(matches!(&rows[0][0], Term::Var(_)));
+        assert_eq!(rows[0][1], iri("p"));
+        assert_eq!(rows[0][0], rows[0][2], "standalone exports retain sharing");
+        for kind in [RuleKind::Forward, RuleKind::Backward] {
+            let mut rule_text = String::new();
+            write_rule(&rule, kind, RuleVars::N3, &mut rule_text)
+                .expect("a backward name in a rule has a legal spelling");
+            let parsed_rule = super::super::parser::parse(&rule_text).expect("rule export parses");
+            assert!(parsed_rule.facts.is_empty());
+            let rules = match kind {
+                RuleKind::Forward => &parsed_rule.rules,
+                RuleKind::Backward => &parsed_rule.backward_rules,
+            };
+            assert_eq!(rules.len(), 1);
+            let written = rules[0].premise[0][0].clone();
+            assert!(matches!(&written, Term::Var(_)));
+            assert_eq!(
+                rules[0].premise,
+                vec![[written.clone(), iri("p"), iri("c")]]
+            );
+            assert_eq!(rules[0].conclusion, vec![[written, iri("q"), iri("c")]]);
+            let mut text = String::new();
+            write_document(
+                &[&source, &returned],
+                &[(&rule, kind)],
+                RuleVars::N3,
+                &super::super::bounded::Truncation::top_level(),
+                &mut text,
+            )
+            .expect("facts and rules share one bijective spelling plan");
+            let parsed = super::super::parser::parse(&text).expect("export parses");
+            assert_eq!(parsed.facts.len(), 2);
+            assert!(
+                parsed.facts.contains(&source),
+                "the source spelling is retained"
+            );
+            let fact = parsed
+                .facts
+                .iter()
+                .find(|f| f[0] == iri("returned"))
+                .unwrap();
+            let Term::Formula(rows) = &fact[2] else {
+                panic!("{fact:?}")
+            };
+            let written = &rows[0][0];
+            assert_eq!(&rows[0][2], written, "a repeated variable remains shared");
+            assert_ne!(
+                written, &source[2],
+                "source and generated variables stay distinct"
+            );
+            let rules = match kind {
+                RuleKind::Forward => &parsed.rules,
+                RuleKind::Backward => &parsed.backward_rules,
+            };
+            assert_eq!(rules.len(), 1);
+            assert_eq!(
+                &rules[0].premise[0][0], written,
+                "fact and premise share the variable"
+            );
+            assert_eq!(
+                &rules[0].conclusion[0][0], written,
+                "fact and conclusion share the variable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_goal_key_is_injective_over_the_goals_terms() {
+        // Goals that differ in any term get different keys, so the proof-tree node
+        // identities holding them differ and their fingerprints name different
+        // standardize-apart spaces (`BwPath`); equal goals get one key, which is what lets a
+        // goal re-proved in a later round take the name it had.
+        let iri = |s: &str| Term::Iri(s.to_string());
+        let a = [iri("http://ex/ab"), iri("http://ex/p"), iri("http://ex/c")];
+        // Different in the subject only, and the difference is exactly where one term's key
+        // ends and the next one's begins.
+        let b = [iri("http://ex/a"), iri("http://ex/bp"), iri("http://ex/c")];
+        assert_ne!(goal_key(&a), goal_key(&b), "{}", goal_key(&a));
+        // Different in the predicate only.
+        let c = [iri("http://ex/ab"), iri("http://ex/q"), iri("http://ex/c")];
+        assert_ne!(goal_key(&a), goal_key(&c), "{}", goal_key(&c));
+        // Same goal, same key: the name a later round mints for a goal it has proved before
+        // is the same name, which is what lets a closure saturate.
+        assert_eq!(goal_key(&a), goal_key(&a.clone()));
+        // A variable in the goal is part of its identity: resolving `?f` is a different goal
+        // from resolving a bound value.
+        let with_var = [iri("http://ex/ab"), iri("http://ex/p"), Term::Var("f".into())];
+        assert_ne!(goal_key(&a), goal_key(&with_var));
+    }
+
+    #[test]
+    fn the_node_fold_is_the_specified_fnv1a_in_u64_arithmetic() {
+        // Pinned against the published FNV-1a 64 test vectors, so a proof-tree node's
+        // fingerprint is the same value on a 32-bit target (`wasm32`) as on a 64-bit one —
+        // a `usize`-wide hasher is not.
+        assert_eq!(fnv1a64(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a64("foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    /// A corpus for the framing differential below: shapes that cross every branch of
+    /// `enc_term` and every digit boundary of the length prefix a part is framed behind.
+    fn framing_corpus() -> Vec<[Term; 3]> {
+        let iri = |s: &str| Term::Iri(s.to_string());
+        let var = |s: &str| Term::Var(s.to_string());
+        let lit = |v: &str, d: &str| Term::Lit(v.to_string(), d.to_string(), None);
+        let lang = |v: &str, l: &str| {
+            Term::Lit(v.to_string(), "http://ex/dt".into(), Some(l.to_string()))
+        };
+        vec![
+            // A one-byte part, so the prefix is one digit.
+            [Term::List(vec![]), iri(""), var("")],
+            [iri("http://ex/a"), iri("http://ex/p"), var("y")],
+            // Parts whose encodings straddle 9/10 and 99/100 bytes, where the number of
+            // digits in the length prefix changes.
+            [iri(&"x".repeat(6)), iri(&"y".repeat(7)), iri(&"z".repeat(8))],
+            [iri(&"x".repeat(95)), iri(&"y".repeat(96)), iri(&"z".repeat(97))],
+            [iri(&"x".repeat(9995)), iri("http://ex/p"), var("y")],
+            // The characters `quoted` escapes, which change a part's length.
+            [iri(r#"a"b\c"#), lit(r#"q"\"#, r#"d"t"#), lang(r#""#, r#"e"n"#)],
+            // Every compound arm, nested.
+            [
+                Term::List(vec![iri("http://ex/a"), Term::List(vec![var("m"), lit("1", "int")])]),
+                Term::Triple(Box::new([var("s"), iri("http://ex/p"), Term::List(vec![])])),
+                Term::Formula(vec![
+                    [var("x"), iri("http://ex/q"), iri("http://ex/z")],
+                    [Term::Blank("b0".into()), iri("http://ex/r"), var("x")],
+                ]),
+            ],
+            [Term::Formula(vec![]), Term::Blank("b1".into()), lang("hi", "en-GB")],
+        ]
+    }
+
+    /// The framing is BYTE-IDENTICAL to the `term_key(t)` behind `k.len().to_string()`
+    /// that `goal_key` and `formula_canonical_key` were written as before they were made to
+    /// reuse one pre-sized buffer and to write the length's digits straight into the
+    /// output. The reference here IS that arithmetic, spelled out, so the two are compared
+    /// rather than the new one being trusted — and a fold is only as stable as these bytes,
+    /// so a drift would move every `__bw<n>.` name the engine mints.
+    #[test]
+    fn the_framing_is_byte_identical_to_the_arithmetic_it_replaced() {
+        let reference_goal = |g: &[Term; 3]| {
+            let mut out = String::new();
+            for t in g {
+                let k = term_key(t);
+                out.push_str(&k.len().to_string());
+                out.push(':');
+                out.push_str(&k);
+            }
+            out
+        };
+        let corpus = framing_corpus();
+        for g in &corpus {
+            assert_eq!(goal_key(g), reference_goal(g), "goal_key framing moved");
+        }
+        // And the formula key, which frames each ROW behind its own length in turn.
+        let reference_formula = |ts: &[[Term; 3]]| {
+            let mut out = String::from("F");
+            for row in ts {
+                let k = reference_goal(row);
+                out.push_str(&k.len().to_string());
+                out.push(':');
+                out.push_str(&k);
+            }
+            out
+        };
+        for n in [0usize, 1, 2, corpus.len()] {
+            let ts = &corpus[..n];
+            assert_eq!(
+                formula_canonical_key(ts),
+                reference_formula(ts),
+                "formula_canonical_key framing moved at {n} rows"
+            );
+        }
+    }
+
+    /// `push_len` writes the decimal digits `usize::to_string` wrote, at the boundaries
+    /// where the digit count changes and at the extremes.
+    #[test]
+    fn push_len_writes_the_decimal_digits_to_string_wrote() {
+        let mut cases: Vec<usize> = vec![0, 1, 9, 10, 11, 99, 100, 101, 999, 1000, usize::MAX];
+        cases.push(usize::MAX - 1);
+        for n in cases {
+            let mut got = String::new();
+            push_len(n, &mut got);
+            assert_eq!(got, n.to_string(), "push_len({n})");
+        }
+    }
+
+    /// A nested closure's scope salt is a value, not a hash of a memory layout: its fold is
+    /// pinned to a CONSTANT here, the way the FNV vectors above are, so a change that makes
+    /// it depend on the target's pointer width (as `n3::formula_key`'s `FxHasher` does)
+    /// cannot pass. The names a `log:conclusion` closure mints carry this salt, so the whole
+    /// native-vs-`wasm32` guarantee rests on it.
+    #[test]
+    fn the_nested_closure_salt_is_a_pinned_width_independent_constant() {
+        let iri = |s: &str| Term::Iri(s.to_string());
+        let ts = vec![
+            [iri("http://ex/a"), iri("http://ex/p"), iri("http://ex/b")],
+            [iri("http://ex/b"), iri("http://ex/p"), Term::Var("y".into())],
+        ];
+        let canon = formula_canonical_key(&ts);
+        assert_eq!(
+            canon,
+            concat!(
+                r#"F51:14:I"http://ex/a"14:I"http://ex/p"14:I"http://ex/b""#,
+                r#"40:14:I"http://ex/b"14:I"http://ex/p"4:V"y""#
+            )
+        );
+        assert_eq!(fnv1a64(&canon), 0xffca_1a3f_df5f_9f49);
+        // The rows are read in ORDER, and a formula is an ordered vector of rows to the
+        // engine, so swapping two rows is a different formula and a different salt.
+        let mut swapped = ts.clone();
+        swapped.swap(0, 1);
+        assert_ne!(formula_canonical_key(&swapped), canon);
+        // And every row is read, not just the first.
+        assert_ne!(formula_canonical_key(&ts[..1]), canon);
+    }
+
+    #[test]
     fn writes_each_term_kind() {
         assert_eq!(rendered(&Term::Iri("http://ex/a".into())), "<http://ex/a>");
         assert_eq!(rendered(&Term::Blank("b0".into())), "_:b0");
@@ -1463,12 +2134,29 @@ mod tests {
         assert_eq!(display_lossy(&both), "{ ?x_3 <http://ex/x> ?x . ?x_2 <http://ex/q> ?x_3 . }");
         assert_eq!(display_lossy(&x), "?x");
         // Freshened backward-rule copies keep their provenance.
-        assert_eq!(universal_iri("__bw3___bw0___ua.http://ex/x"), Some("http://ex/x"));
+        assert_eq!(
+            universal_iri("__bw3.__bw0.__ua.http://ex/x"),
+            Some("http://ex/x")
+        );
         assert_eq!(universal_iri("__bw3_x"), None);
-        assert_eq!(display_lossy(&Term::Var("__bw0___ua.http://ex/x".into())), display_lossy(&x));
+        assert_eq!(
+            display_lossy(&Term::Var("__bw0.__ua.http://ex/x".into())),
+            display_lossy(&x)
+        );
         // … but no exact writer writes a copy: its only spelling reads back as the universal.
-        let copy = [k.clone(), k.clone(), Term::Formula(vec![[Term::Var("__bw0___ua.http://ex/x".into()), k.clone(), k.clone()]])];
-        assert!(matches!(serialize_facts(std::iter::once(&copy)), Err(NotRepresentable::Unspellable(_))));
+        let copy = [
+            k.clone(),
+            k.clone(),
+            Term::Formula(vec![[
+                Term::Var("__bw0.__ua.http://ex/x".into()),
+                k.clone(),
+                k.clone(),
+            ]]),
+        ];
+        assert!(matches!(
+            serialize_facts(std::iter::once(&copy)),
+            Err(NotRepresentable::Unspellable(_))
+        ));
     }
 
     /// GH #6701 review round 9: the re-parse comparison is a BIJECTION, never by name —
@@ -1479,7 +2167,7 @@ mod tests {
         let b = |s: &str| Term::Blank(s.into());
         let k = Term::Iri("http://ex/k".into());
         let f = |rows: Vec<[Term; 3]>| Term::Formula(rows);
-        let (ua, c0) = (v("__ua.http://ex/x"), v("__bw0___ua.http://ex/x"));
+        let (ua, c0) = (v("__ua.http://ex/x"), v("__bw0.__ua.http://ex/x"));
         // A universal and its copy read back as ONE variable: a merge, refused.
         let e = same_terms(&[f(vec![[ua.clone(), k.clone(), c0.clone()]])], &[f(vec![[ua.clone(), k.clone(), ua.clone()]])]);
         assert!(matches!(e, Err(NotRepresentable::MergesVariables(_))));
@@ -1506,5 +2194,81 @@ mod tests {
         assert_eq!(rendered(&Term::Iri("http://ex/a\\b".into())), "<http://ex/a\\u005Cb>");
         let dt = Term::Lit("1".into(), "http://ex/d\\t".into(), None);
         assert_eq!(rendered(&dt), "\"1\"^^<http://ex/d\\u005Ct>");
+    }
+
+    #[test]
+    fn term_cmp_is_a_total_order_agreeing_with_term_equality() {
+        // GH #6844: the canonical sorts (`ListExpander`'s cell numbering, a `log:conclusion`
+        // formula's rows) are only canonical if this comparator is a TOTAL order whose
+        // `Equal` is exactly `Term`'s own equality — otherwise two distinct terms could tie
+        // and a sort would fall back to the input's traversal order.
+        let i = |n: &str| Term::Iri(n.to_string());
+        let corpus = vec![
+            i("http://ex/a"),
+            i("http://ex/ab"),
+            i("http://ex/b"),
+            Term::Lit("1".into(), "http://ex/d".into(), None),
+            Term::Lit("1".into(), "http://ex/d".into(), Some("en".into())),
+            Term::Lit("1".into(), "http://ex/e".into(), None),
+            Term::Lit("2".into(), "http://ex/d".into(), None),
+            Term::Blank("b0".into()),
+            Term::Blank("b1".into()),
+            Term::Var("x".into()),
+            Term::List(vec![]),
+            Term::List(vec![i("http://ex/a")]),
+            Term::List(vec![i("http://ex/a"), i("http://ex/b")]),
+            Term::List(vec![i("http://ex/b")]),
+            Term::Triple(Box::new([i("http://ex/a"), i("http://ex/b"), i("http://ex/c")])),
+            Term::Triple(Box::new([i("http://ex/a"), i("http://ex/b"), i("http://ex/d")])),
+            // Formulae over the same terms with different row counts, and two formulae of
+            // one row count differing only in their last row.
+            Term::Formula(vec![[i("http://ex/a"), i("http://ex/b"), i("http://ex/c")]]),
+            Term::Formula(vec![
+                [i("http://ex/a"), i("http://ex/b"), i("http://ex/c")],
+                [i("http://ex/a"), i("http://ex/b"), i("http://ex/c")],
+            ]),
+            Term::Formula(vec![
+                [i("http://ex/a"), i("http://ex/b"), i("http://ex/c")],
+                [i("http://ex/a"), i("http://ex/b"), i("http://ex/d")],
+            ]),
+        ];
+        for a in &corpus {
+            for b in &corpus {
+                let o = term_cmp(a, b);
+                assert_eq!(
+                    o == std::cmp::Ordering::Equal,
+                    a == b,
+                    "`Equal` must mean equal: {a:?} vs {b:?}"
+                );
+                assert_eq!(o.reverse(), term_cmp(b, a), "antisymmetry: {a:?} vs {b:?}");
+                // Agrees with the injective key encoding on `Equal`, which is what makes a
+                // sorted order as reproducible as the terms' own identity.
+                assert_eq!(
+                    o == std::cmp::Ordering::Equal,
+                    term_key(a) == term_key(b),
+                    "keys disagree: {a:?} vs {b:?}"
+                );
+            }
+        }
+        // Transitivity, over every triple of the corpus.
+        for a in &corpus {
+            for b in &corpus {
+                for c in &corpus {
+                    if term_cmp(a, b).is_lt() && term_cmp(b, c).is_lt() {
+                        assert!(term_cmp(a, c).is_lt(), "transitivity: {a:?} {b:?} {c:?}");
+                    }
+                }
+            }
+        }
+        // A shorter sequence sorts before a longer one that extends it, and the variant
+        // decides before any field.
+        assert!(term_cmp(&corpus[10], &corpus[11]).is_lt(), "() < (:a)");
+        assert!(term_cmp(&corpus[11], &corpus[12]).is_lt(), "(:a) < (:a :b)");
+        assert!(term_cmp(&i("http://ex/zzz"), &Term::Blank("a".into())).is_lt(), "IRI < blank");
+        // `row_cmp` orders on subject, then predicate, then object.
+        let row = |s: &str, o: &str| [i(s), i("http://ex/p"), i(o)];
+        assert!(row_cmp(&row("http://ex/a", "http://ex/z"), &row("http://ex/b", "http://ex/a")).is_lt());
+        assert!(row_cmp(&row("http://ex/a", "http://ex/a"), &row("http://ex/a", "http://ex/b")).is_lt());
+        assert_eq!(row_cmp(&row("http://ex/a", "http://ex/a"), &row("http://ex/a", "http://ex/a")), std::cmp::Ordering::Equal);
     }
 }

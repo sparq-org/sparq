@@ -28,20 +28,21 @@
 //! The two steps — swap the control graph, rebuild the auth view — succeed together or
 //! leave the store byte-for-byte as it was:
 //!
-//! 1. the supplied content is PARSED first (a malformed document is rejected before
-//!    anything is mutated);
+//! 1. parse, then use one admission ledger for stored terms, parsed rows and ACP
+//!    dependencies before anything is mutated;
 //! 2. the prior control-graph slot is captured, then the new content is swapped in (or the
 //!    slot removed, for `delete_acl`);
 //! 3. the auth view is re-materialized. On success the store reflects the new rules.
-//! 4. **on any re-materialization error** (e.g. the new ACL names a reserved-encoding
-//!    principal) the captured prior slot is RESTORED and the auth view rebuilt from it, so
+//! 4. **on any re-materialization error** the captured prior slot is RESTORED and the auth view rebuilt from it, so
 //!    the call leaves the store exactly as it found it and returns `Err` — never a control
 //!    graph updated without its matching auth view, and never a partial write.
 //!
 //! # Fail-closed
 //!
 //! Every error path leaves the PRIOR (already-validated) authorization in force, never a
-//! wider one: a rejected content parse, a reserved-encoding principal, or a non-control
+//! wider one: a rejected content parse, a document stating a triple it may not (one about a
+//! node outside it, a minted name, a reserved principal or view vocabulary, or, under ACP,
+//! one that uses a node of an access-control resource the loader rejects), or a non-control
 //! target IRI all return `Err` with the previous auth view intact. A successful `delete_acl`
 //! REMOVES grants (it can only narrow access — the deleted rules no longer grant anything),
 //! and a successful `put_acl` replaces the old rules wholesale with the new ones.
@@ -76,7 +77,7 @@ fn is_control_graph(iri: &str) -> bool {
 /// The number of triples a sub-graph currently holds.
 fn graph_len(g: &Graph) -> usize {
     let pat: sparq_core::store::Pattern = [None, None, None];
-    g.store.scan(&pat).rows.len()
+    g.store().scan(&pat).rows.len()
 }
 
 impl PodStore {
@@ -99,10 +100,10 @@ impl PodStore {
     ///
     /// # Atomicity & fail-closed
     ///
-    /// All-or-nothing: the content is parsed FIRST (a malformed document is rejected before
-    /// anything mutates), then the graph is swapped and the view rebuilt. If
-    /// re-materialization fails (e.g. the new ACL names a reserved-encoding principal) the
-    /// PRIOR control graph + auth view are RESTORED and `Err` is returned — the store is left
+    /// All-or-nothing: the content is parsed FIRST (a malformed document, or one stating a
+    /// triple it may not, is rejected before anything mutates), then the graph is swapped and
+    /// the view rebuilt. If re-materialization fails the PRIOR control graph + auth view are
+    /// RESTORED and `Err` is returned — the store is left
     /// exactly as it was, and the previous (already-validated) authorization stays in force.
     ///
     /// For an **ACP** pod (`.acr` documents, three-stratum view) use
@@ -111,8 +112,9 @@ impl PodStore {
     /// # Errors
     ///
     /// `Err` if `acl_iri` is not an `.acl`/`.acr` document IRI, if `content` does not parse
-    /// in `format`, or if re-materializing the resulting view fails (the store is rolled back
-    /// to its prior state first).
+    /// in `format` or states a triple the document may not, if admission exceeds the store's
+    /// [`crate::AuthBudget`] (nothing is changed), or if re-materializing the resulting view
+    /// fails (the store is rolled back to its prior state first).
     ///
     /// # Examples
     ///
@@ -236,22 +238,55 @@ impl PodStore {
                 acl_iri, ACL_SUFFIX, ACR_SUFFIX
             ));
         }
+        // Before the slot is touched: this call installs a view of the model it names, so a
+        // store whose view was built under the other one is left alone (see
+        // `PodStore::matching_model`).
+        let checked = self
+            .matching_model(acp)
+            .map_err(|e| format!("put_acl denied: {}", e))?;
         let name = NamedNode::new(acl_iri)
             .map_err(|e| format!("put_acl denied: malformed ACL IRI <{}>: {}", acl_iri, e))?;
+        let mut admission = crate::budget::AuthLedger::new(self.auth_budget);
+        let admission_refusal = |e| {
+            format!("put_acl denied: {}", crate::loader::write_admission_refusal(e))
+        };
         // PARSE FIRST — a malformed document is rejected before anything mutates.
-        let new_graph = Graph::load_str(content, format).map_err(|e| {
+        let new_graph = Graph::load_str_with_base(content, format, acl_iri).map_err(|e| {
             format!(
                 "put_acl denied: ACL content for <{}> did not parse as {}: {}",
                 acl_iri, format, e
             )
         })?;
+        let suffix = if acp { ACR_SUFFIX } else { ACL_SUFFIX };
+        let content = if crate::loader::reads_as_control(acl_iri, suffix) {
+            crate::loader::write_triples_metered(&new_graph, acl_iri, &mut admission)
+                .map_err(admission_refusal)?
+        } else {
+            Vec::new()
+        };
+        crate::loader::ControlWrites::replacing(&self.graph, acp, acl_iri, &content)
+            .check(acl_iri, content.iter(), &mut admission)
+            .map_err(admission_refusal)?;
+        admission.checkpoint().map_err(admission_refusal)?;
         let new_len = graph_len(&new_graph);
 
         // Capture the prior slot (for rollback) and swap the new content in.
         let term = Term::NamedNode(name.clone());
-        let prior = self.take_named_slot(&term);
+        self.graph
+            .check_writable()
+            .map_err(|e| format!("put_acl denied: {e}"))?;
+        let prior = self
+            .take_named_slot(&term)
+            .map_err(|e| format!("put_acl denied: {e}"))?;
         let existed = prior.is_some();
-        self.graph.named.push((term.clone(), new_graph));
+        self.graph
+            .add_named(term.clone(), new_graph)
+            .map_err(|e| format!("put_acl denied: {e}"))?;
+        if let (false, Some(governed)) = (existed, acl_iri.strip_suffix(crate::loader::ACR_SUFFIX)) {
+            // A new `.acr` keeps no facts of a resource that does not exist, whatever an
+            // earlier install saw (a rebuild after a failure resets this from the graph).
+            self.acr_controlled.remove(governed);
+        }
 
         // Re-materialize; roll back to the prior content on any error. sq-b7k7u
         // (issue #1571): the whole WAC/ACP view is still re-derived, but the session cache
@@ -260,7 +295,7 @@ impl PodStore {
         // fix). Every other pod's cached view stays warm if its grants are unaffected.
         // The rollback path stays a full clear (conservative).
         let scope = crate::ReindexScope::Origin;
-        if let Err(e) = self.rematerialize_scoped(acp, scope) {
+        if let Err(e) = self.rematerialize_scoped(acp, scope, checked) {
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {
@@ -279,16 +314,22 @@ impl PodStore {
                 acl_iri, ACL_SUFFIX, ACR_SUFFIX
             ));
         }
+        // Before the slot is touched, as in `put_acl_inner`.
+        let checked = self
+            .matching_model(acp)
+            .map_err(|e| format!("delete_acl denied: {}", e))?;
         let name = NamedNode::new(acl_iri)
             .map_err(|e| format!("delete_acl denied: malformed ACL IRI <{}>: {}", acl_iri, e))?;
         let term = Term::NamedNode(name.clone());
-        let prior = self.take_named_slot(&term);
+        let prior = self
+            .take_named_slot(&term)
+            .map_err(|e| format!("delete_acl denied: {e}"))?;
         let existed = prior.is_some();
 
         // sq-b7k7u: use diff-based invalidation — reindex_with diffs old vs new
         // AuthIndex per-origin and invalidates exactly the origins whose buckets changed.
         let scope = crate::ReindexScope::Origin;
-        if let Err(e) = self.rematerialize_scoped(acp, scope) {
+        if let Err(e) = self.rematerialize_scoped(acp, scope, checked) {
             return Err(self.restore_named_slot(&term, prior, acp, e));
         }
         Ok(AclWriteOutcome {
@@ -301,17 +342,17 @@ impl PodStore {
     /// Remove and return the sub-graph currently stored under `name`, if any (so it can be
     /// swapped or restored). The reserved auth view is never a target here — these methods
     /// reject non-control IRIs up front.
-    fn take_named_slot(&mut self, name: &Term) -> Option<Graph> {
-        let pos = self.graph.named.iter().position(|(n, _)| n == name)?;
-        Some(self.graph.named.swap_remove(pos).1)
+    /// `Err`, changing nothing, when the document is a named graph of a directory-backed
+    /// dataset's store, or one follows it (those are never taken out or moved).
+    fn take_named_slot(&mut self, name: &Term) -> Result<Option<Graph>, String> {
+        self.graph.remove_named(name)
     }
 
     /// Restore a captured prior slot after a failed re-materialization (`failed`), then
-    /// rebuild the auth view from the restored content; the error to return. A failed
-    /// materialization leaves the previous view untouched, so after the restore view and rules
-    /// agree again. If rebuilding from the restored rules fails too, whether they still agree
-    /// is not established: the view is dropped, so every request is denied until a
-    /// re-materialization succeeds, and the error says so.
+    /// rebuild the auth view from the restored content; the error to return. Recovery omits
+    /// the elapsed-time deadline and preserves all count and size caps. If restoring the
+    /// document or rebuilding its view fails, the view is dropped: every request is denied
+    /// until a re-materialization succeeds, and the error says so.
     fn restore_named_slot(
         &mut self,
         name: &Term,
@@ -323,9 +364,16 @@ impl PodStore {
         // prior content back.
         let _ = self.take_named_slot(name);
         if let Some(g) = prior {
-            self.graph.named.push((name.clone(), g));
+            if let Err(e) = self.graph.add_named(name.clone(), g) {
+                self.drop_auth_view();
+                return format!(
+                    "{failed}; putting the prior document back failed too ({e}); every request \
+                     is denied until it is re-materialized"
+                );
+            }
         }
-        match self.rematerialize(acp) {
+        let rebuilt = crate::budget::untimed_rebuild(self, |store| store.rematerialize(acp));
+        match rebuilt {
             Ok(()) => failed,
             Err(e) => {
                 self.drop_auth_view();
@@ -339,12 +387,13 @@ impl PodStore {
 
     /// Re-materialize the WAC or ACP view with a FULL session-cache clear (the rollback
     /// path uses this — conservative is correct when restoring prior rules).
+    /// The rollback path takes its own token: the restore put the prior rules back, and the
+    /// view in force was built under the model this entry point names, so the check passes —
+    /// but it is taken here rather than carried in, so no token outlives the one install it
+    /// was taken for.
     fn rematerialize(&mut self, acp: bool) -> Result<(), String> {
-        if acp {
-            self.materialize_acp().map(|_| ())
-        } else {
-            self.materialize_wac().map(|_| ())
-        }
+        let checked = self.matching_model(acp)?;
+        self.install_model(acp, checked).map(|_| ())
     }
 
     /// sq-b7k7u (issue #1571) — re-materialize the WAC or ACP view with
@@ -353,24 +402,366 @@ impl PodStore {
     /// diffs the old vs new `AuthIndex` per-origin and invalidates exactly the origins whose
     /// buckets changed — NOT merely the written ACL's own origin (a write at origin A can
     /// affect origin B's grants; the diff catches every such case). sq-vhhl0 doc
-    /// sweep. ACP re-materializes with no provenance, exactly as the non-scoped
-    /// `materialize_acp()` the write path used before — and, sq-ysv3u, with no
-    /// verified credentials either, so an `acp:vc` matcher stays fail-closed across an ACL
-    /// write exactly as it is on a plain `materialize_acp()`.
+    /// sweep. ACP re-materializes under the store's trusted context (the provenance and
+    /// credentials of the last ACP materialization), like [`PodStore::materialize_acp`].
     fn rematerialize_scoped(
         &mut self,
         acp: bool,
         scope: crate::ReindexScope,
+        _checked: crate::ModelChecked,
     ) -> Result<(), String> {
+        // As in `PodStore::install_model`: the token says a check ran, not which model it ran
+        // for, and this is the last step before the view is replaced — so the check is re-run
+        // against the `acp` being installed, and a mismatch replaces nothing.
+        self.matching_model(acp)?;
         if acp {
-            self.materialize_acp_with_scoped(
-                &crate::AccessProvenance::new(),
-                &crate::VerifiedCredentials::new(),
-                scope,
-            )
-            .map(|_| ())
+            self.rematerialize_acp_scoped(scope).map(|_| ())
         } else {
             self.materialize_wac_scoped(scope).map(|_| ())
+        }
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::default_auth_budget;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::{auth_allowance_refusal, AuthAllowance, Mode, Session};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn snapshot(
+        graph: &Graph,
+    ) -> (
+        String,
+        std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+    ) {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "sparq-write-admission-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let mut bytes = std::collections::BTreeMap::new();
+        graph.save(&dir).unwrap();
+        fn collect(
+            root: &std::path::Path,
+            dir: &std::path::Path,
+            bytes: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+        ) {
+            for file in std::fs::read_dir(dir).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_dir() {
+                    collect(root, &path, bytes);
+                } else if path.file_name().unwrap() != "sparq-store" {
+                    // Saving a copy mints fresh store identities. Compare every payload
+                    // byte, excluding only these newly generated identity markers.
+                    bytes.insert(
+                        path.strip_prefix(root).unwrap().to_owned(),
+                        std::fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        collect(&dir, &dir, &mut bytes);
+        std::fs::remove_dir_all(&dir).unwrap();
+        fn one(graph: &Graph) -> String {
+            let scan = graph.store().scan(&[None, None, None]);
+            let rows: Vec<_> = scan.rows.iter().map(|r| scan.to_spo(r)).collect();
+            format!(
+                "{:?}/{rows:?}",
+                graph
+                    .dict()
+                    .iter()
+                    .map(|(id, _)| (id, graph.dict().term(id)))
+                    .collect::<Vec<_>>()
+            )
+        }
+        let mut out = one(graph);
+        for (name, sub) in graph.named() {
+            out += &format!("/{name}/{}", one(sub));
+        }
+        (out, bytes)
+    }
+
+    fn document(acp: bool) -> String {
+        if acp {
+            "@prefix acp: <http://www.w3.org/ns/solid/acp#> .
+             @prefix acl: <http://www.w3.org/ns/auth/acl#> .
+             <https://pod.ex/.acr> acp:memberAccessControl <https://pod.ex/.acr#c> .
+             <https://pod.ex/.acr#c> acp:apply <https://pod.ex/.acr#p> .
+             <https://pod.ex/.acr#p> acp:allow acl:Read; acp:allOf <https://pod.ex/.acr#m> .
+             <https://pod.ex/.acr#m> acp:agent <https://alice.ex/me> ."
+                .into()
+        } else {
+            "@prefix acl: <http://www.w3.org/ns/auth/acl#> .
+             <https://pod.ex/.acl#a> a acl:Authorization; acl:default <https://pod.ex/>;
+                 acl:agent <https://alice.ex/me>; acl:mode acl:Read ."
+                .into()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refused_put_preserves_dictionary_slots_view_and_acr_controlled() {
+        refused_put_cases(None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn put_term_admission_precedes_mutation() {
+        refused_put_cases(Some("term"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn put_fact_admission_precedes_mutation() {
+        refused_put_cases(Some("facts"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn put_document_total_admission_precedes_mutation() {
+        refused_put_cases(Some("document"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn put_dependency_admission_precedes_mutation() {
+        refused_put_cases(Some("dependency"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn refused_put_cases(only: Option<&str>) {
+        for acp in [false, true] {
+            for missing in [false, true] {
+                for cap in [
+                    "document",
+                    "facts",
+                    "term",
+                    "dependency",
+                    "duplicate-dependencies",
+                    "dependency-term",
+                    "dependency-facts",
+                ] {
+                    if only.is_some_and(|wanted| wanted != cap)
+                        || (cap.contains("dependenc") && !acp)
+                    {
+                        continue;
+                    }
+                    let mut store = crate::PodStore::new(
+                        Graph::load_dataset(
+                            "<https://pod.ex/d#s> <urn:p> <urn:o> <https://pod.ex/d> .",
+                            "nquads",
+                        )
+                        .unwrap(),
+                    );
+                    let root = if acp {
+                        "https://pod.ex/.acr"
+                    } else {
+                        "https://pod.ex/.acl"
+                    };
+                    let body = document(acp);
+                    if acp {
+                        store.materialize_acp().unwrap();
+                        store.put_acl_acp(root, &body, "turtle").unwrap();
+                    } else {
+                        store.materialize_wac().unwrap();
+                        store.put_acl(root, &body, "turtle").unwrap();
+                    }
+                    let doc = if missing {
+                        if acp {
+                            "https://pod.ex/new.acr"
+                        } else {
+                            "https://pod.ex/new.acl"
+                        }
+                    } else {
+                        root
+                    };
+                    let mut replacement = format!("<{doc}#p> <urn:pad> \"{}\" .", "x".repeat(256));
+                    if cap.contains("dependenc") {
+                        replacement = format!("<{doc}#p> <http://www.w3.org/ns/solid/acp#apply> <https://pod.ex/policy.acr#p> .");
+                        let large = "x".repeat(512);
+                        let policy = Graph::load_str(
+                            &format!("<https://pod.ex/policy.acr#p> <urn:pad> \"{large}\" ."),
+                            "ntriples",
+                        )
+                        .unwrap();
+                        store
+                            .graph_unchecked_mut()
+                            .add_named(
+                                NamedNode::new("https://pod.ex/policy.acr").unwrap().into(),
+                                policy,
+                            )
+                            .unwrap();
+                        if cap == "duplicate-dependencies" {
+                            let duplicate = Graph::load_str(
+                                &format!(
+                                    "<https://pod.ex/policy.acr#p> <urn:pad> \"{}\" .",
+                                    "y".repeat(512)
+                                ),
+                                "ntriples",
+                            )
+                            .unwrap();
+                            store
+                                .graph_unchecked_mut()
+                                .add_named(
+                                    NamedNode::new("https://pod.ex/policy.acr").unwrap().into(),
+                                    duplicate,
+                                )
+                                .unwrap();
+                        }
+                        store.materialize_acp().unwrap();
+                    }
+                    // A newly inserted ACR would clear this tracked resource. Refusal must
+                    // preserve it, including when the target slot did not previously exist.
+                    store.acr_controlled.insert("https://pod.ex/new".into());
+                    let before = snapshot(store.graph());
+                    let controlled = store.acr_controlled.clone();
+                    let session = Session {
+                        agent: Some("https://alice.ex/me"),
+                        ..Session::default()
+                    };
+                    assert!(store.decide(&session, "https://pod.ex/d", Mode::Read).allow);
+                    let decisions: Vec<_> = [Mode::Read, Mode::Write, Mode::Append, Mode::Control]
+                        .map(|m| store.decide(&session, "https://pod.ex/d", m))
+                        .into();
+                    let mut budget = default_auth_budget();
+                    let expected = match cap {
+                        "document" => {
+                            let parsed = Graph::load_str(&replacement, "ntriples").unwrap();
+                            let scan = parsed.store().scan(&[None, None, None]);
+                            let mut size = sparq_core::meter::Ledger::new(
+                                sparq_core::meter::Limits::default(),
+                            );
+                            for row in scan.rows.iter() {
+                                for id in scan.to_spo(row) {
+                                    size.stored_term(parsed.dict(), id).unwrap();
+                                }
+                            }
+                            budget.max_document_bytes =
+                                size.spent(sparq_core::meter::Dim::Bytes) - 1;
+                            assert!(
+                                budget.max_document_bytes
+                                    > scan.rows.len() * 3 * sparq_core::meter::TERM_NODE_BYTES
+                            );
+                            AuthAllowance::InputBytes
+                        }
+                        "facts" => {
+                            budget.max_input_facts = 0;
+                            AuthAllowance::InputFacts
+                        }
+                        "term" => {
+                            budget.max_input_term_bytes = 128;
+                            AuthAllowance::InputTermBytes
+                        }
+                        "dependency" => {
+                            budget.max_input_bytes = 512;
+                            AuthAllowance::InputBytes
+                        }
+                        "duplicate-dependencies" => {
+                            budget.max_input_bytes = 1280;
+                            AuthAllowance::InputBytes
+                        }
+                        "dependency-term" => {
+                            budget.max_input_term_bytes = 256;
+                            AuthAllowance::InputTermBytes
+                        }
+                        "dependency-facts" => {
+                            budget.max_input_facts = 1;
+                            AuthAllowance::InputFacts
+                        }
+                        _ => unreachable!(),
+                    };
+                    store.set_auth_budget(budget);
+                    let error = if acp {
+                        store.put_acl_acp(doc, &replacement, "ntriples")
+                    } else {
+                        store.put_acl(doc, &replacement, "ntriples")
+                    }
+                    .unwrap_err();
+                    assert_eq!(
+                        auth_allowance_refusal(&error),
+                        Some(expected),
+                        "{cap}: {error}"
+                    );
+                    assert!(error.contains("write refused"), "{cap}: {error}");
+                    assert!(
+                        error.contains("previous authorization view is still in force"),
+                        "{cap}: {error}"
+                    );
+                    assert!(!error.contains("view is not built"), "{cap}: {error}");
+                    if cap.contains("dependenc") {
+                        assert!(
+                            !error.contains("policy.acr"),
+                            "dependency admission disclosed another document: {error}"
+                        );
+                        if cap == "dependency-term" {
+                            let private_size = 512
+                                + sparq_core::meter::TERM_NODE_BYTES
+                                + oxrdf::vocab::xsd::STRING.as_str().len();
+                            assert!(
+                                !error.contains(&private_size.to_string()),
+                                "dependency admission disclosed a stored term size: {error}"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        snapshot(store.graph()),
+                        before,
+                        "{cap}: stored bytes or slots changed"
+                    );
+                    assert_eq!(
+                        store.acr_controlled, controlled,
+                        "{cap}: ACR tracking changed"
+                    );
+                    let after: Vec<_> = [Mode::Read, Mode::Write, Mode::Append, Mode::Control]
+                        .map(|m| store.decide(&session, "https://pod.ex/d", m))
+                        .into();
+                    assert_eq!(
+                        format!("{after:?}"),
+                        format!("{decisions:?}"),
+                        "{cap}: view changed"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deleting_the_last_control_document_accepts_zero_document_and_term_caps() {
+        for acp in [false, true] {
+            let mut store = crate::PodStore::new(Graph::new());
+            let doc = if acp {
+                "https://pod.ex/.acr"
+            } else {
+                "https://pod.ex/.acl"
+            };
+            if acp {
+                store.materialize_acp().unwrap();
+                store.put_acl_acp(doc, &document(acp), "turtle").unwrap();
+            } else {
+                store.materialize_wac().unwrap();
+                store.put_acl(doc, &document(acp), "turtle").unwrap();
+            }
+            let mut budget = default_auth_budget();
+            budget.max_document_bytes = 0;
+            budget.max_input_term_bytes = 0;
+            budget.max_input_facts = 0;
+            budget.max_input_bytes = 0;
+            store.set_auth_budget(budget);
+            let result = if acp {
+                store.delete_acl_acp(doc)
+            } else {
+                store.delete_acl(doc)
+            };
+            assert!(result.unwrap().existed);
+            assert!(store
+                .graph()
+                .named()
+                .iter()
+                .all(|(n, _)| n.to_string() != format!("<{doc}>")));
         }
     }
 }

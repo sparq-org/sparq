@@ -1,7 +1,7 @@
 // sq-py8h.4 — tests for hidden-key endpoint DISTINCT.
 use super::*;
 use crate::shamir::ShamirBackend;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 fn iri(s: &str) -> Term {
     Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!("http://ex/{s}")))
@@ -137,10 +137,12 @@ fn differential_against_cleartext_distinct_many_shapes() {
 #[test]
 fn padding_reveals_exactly_bound_slots() {
     let backend = ShamirBackend::new_seeded(3, 7).unwrap();
+    let boundary = 1 << 60;
+    let max_key = (1 << 61) - 2;
     let pairs = vec![
-        pair(1, 2, "a", "b"),
-        pair(1, 2, "a", "b"),
-        pair(3, 4, "c", "d"),
+        pair(max_key, boundary, "a", "b"),
+        pair(max_key, 0, "a", "zero"),
+        pair(max_key, boundary, "a", "b"),
     ];
     let bound = 8; // padded well above |pairs|
     let (slots, cost) = distinct_hidden_pairs_slots(&backend, &pairs, bound).unwrap();
@@ -149,11 +151,25 @@ fn padding_reveals_exactly_bound_slots() {
         bound,
         "exactly B slots are revealed (L1 bound)"
     );
-    let real = slots
-        .iter()
-        .filter(|s| matches!(s, OutputSlot::Row(_)))
-        .count();
-    assert_eq!(real, 2, "2 distinct pairs survive; the rest are dummies");
+    let rows: Vec<_> = slots
+        .into_iter()
+        .filter_map(|slot| match slot {
+            OutputSlot::Row(row) => Some(row),
+            OutputSlot::Dummy => None,
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        2,
+        "2 distinct pairs survive; the rest are dummies"
+    );
+    assert_eq!(
+        rows.into_iter().collect::<HashSet<_>>(),
+        HashSet::from([
+            vec![Some(iri("a")), Some(iri("b"))],
+            vec![Some(iri("a")), Some(iri("zero"))],
+        ])
+    );
     assert_eq!(cost.rows, 3);
     assert_eq!(cost.output_bound, bound);
     // The sort over 3 items pays >0 compare-exchanges; the adjacent scan is N−1.
@@ -185,19 +201,28 @@ fn bound_below_row_count_fails_closed() {
 }
 
 #[test]
-fn out_of_range_key_fails_closed() {
+fn distinct_deduplicates_high_field_keys() {
     let backend = ShamirBackend::new_seeded(3, 5).unwrap();
-    let pairs = vec![SecretEndpointPair {
-        a_key: Fp::new(COMPARE_MAX_EXCLUSIVE), // exactly the exclusive bound → out of range
-        b_key: Fp::new(1),
-        a_term: iri("a"),
-        b_term: iri("b"),
-    }];
-    let err = distinct_hidden_pairs(&backend, &pairs, 1).unwrap_err();
-    match err {
-        MpcError::Protocol(m) => assert!(m.contains("COMPARE_BITS"), "got: {m}"),
-        other => panic!("expected Protocol range error, got {other:?}"),
-    }
+    let boundary = 1 << 60;
+    let max_key = (1 << 61) - 2;
+    let distinct = [
+        pair(max_key, 0, "max", "zero"),
+        pair(0, max_key, "zero", "max"),
+        pair(0, boundary, "zero", "boundary"),
+        pair(max_key - boundary, 0, "low", "zero"),
+        pair(0, 0, "zero", "zero"),
+        pair(max_key, boundary, "max", "boundary"),
+    ];
+    let mut pairs = distinct.to_vec();
+    pairs.extend(distinct[..3].iter().cloned());
+
+    let result = distinct_hidden_pairs(&backend, &pairs, pairs.len()).unwrap();
+    let expected = distinct
+        .into_iter()
+        .map(|p| vec![Some(p.a_term), Some(p.b_term)])
+        .collect::<HashSet<_>>();
+    assert_eq!(result.rows.len(), expected.len());
+    assert_eq!(result.rows.into_iter().collect::<HashSet<_>>(), expected);
 }
 
 #[test]
@@ -205,7 +230,7 @@ fn too_few_parties_fails_closed() {
     // n = 3, t = 2 → 3 < 2t+1 = 5: the degree reduction has no headroom. The public
     // constructors can never build this (they pin t = ⌊(n−1)/2⌋), so use the
     // test-only unchecked-threshold escape hatch to hit the fail-closed guard.
-    let backend = ShamirBackend::with_unchecked_threshold(3, 2);
+    let backend = ShamirBackend::with_unchecked_threshold(3, 2).unwrap();
     let pairs = vec![pair(1, 1, "a", "a")];
     let err = distinct_hidden_pairs(&backend, &pairs, 1).unwrap_err();
     match err {
@@ -273,4 +298,454 @@ fn non_adjacent_duplicates_collapse() {
     ];
     let out = distinct_hidden_pairs(&backend, &pairs, pairs.len()).unwrap();
     assert_eq!(out.rows.len(), 3, "(1,1),(5,5),(9,9) distinct");
+}
+
+// ---- sq-yyro / issue #6117: the sort-and-scan stage draws through the seam ----
+
+/// Every key sharing (`a_key` then `b_key`, row by row — the first `2N` own-input
+/// draws) is shape-checked where it is consumed. Each case corrupts exactly ONE
+/// key sharing and must be refused by the shape check itself.
+#[test]
+fn malformed_key_sharings_are_refused() {
+    use crate::randomness::test_sources::{
+        MalformedSource, SeamMethod, ALL_MALFORMATIONS, SHAPE_REFUSAL,
+    };
+    let backend = ShamirBackend::new_seeded(3, 0xD15C8).unwrap();
+    let pairs = vec![
+        pair(5, 6, "e", "f"),
+        pair(1, 2, "a", "b"),
+        pair(5, 6, "e", "f"),
+    ];
+    for skip in 0..2 * pairs.len() {
+        for how in ALL_MALFORMATIONS {
+            let mut src =
+                MalformedSource::new(backend.dealer(), SeamMethod::VssOwnInput, skip, how);
+            match distinct_hidden_pairs_slots_through(
+                &mut src,
+                &backend,
+                &pairs,
+                PayloadWidths::derived(2),
+                4,
+            ) {
+                Err(MpcError::Protocol(m)) => {
+                    assert!(
+                        m.contains(SHAPE_REFUSAL),
+                        "key sharing {skip}, {how:?}: {m}"
+                    )
+                }
+                other => panic!("key sharing {skip}, {how:?}: must fail closed, got {other:?}"),
+            }
+            assert!(src.fired(), "key sharing {skip} was never drawn");
+        }
+    }
+}
+
+/// A source whose `(n, t)` differs from the backend's is refused by the up-front
+/// check in `distinct_hidden_pairs_slots_through`, BEFORE the sort-and-scan
+/// stage draws anything.
+///
+/// The shape matters: three pairs (one a duplicate) at `B = 4` is a shape whose
+/// OWN stage draws — each row's two keys are shared as the holder's own input
+/// before any comparison, the sites `malformed_key_sharings_are_refused` aims
+/// at. With the up-front check deleted, the output stage's own
+/// `require_source_matches` would still raise the same error, so the assertions
+/// below are on the draw count and not only on the error.
+#[test]
+fn distinct_through_refuses_a_source_that_does_not_match_the_backend() {
+    use crate::randomness::test_sources::{
+        DrawCountingSource, MisreportedThresholdSource, RecordingSource,
+    };
+    let backend = ShamirBackend::new_seeded(3, 0xD15C9).unwrap();
+    let pairs = vec![
+        pair(1, 2, "a", "b"),
+        pair(5, 6, "e", "f"),
+        pair(1, 2, "a", "b"),
+    ];
+
+    // Wrong `n`: a dealer from a 5-party backend, recorded so the test can see
+    // whether anything was drawn before the refusal.
+    let mut rec = RecordingSource::new(ShamirBackend::new_seeded(5, 0xD15C9).unwrap().dealer());
+    match distinct_hidden_pairs_slots_through(
+        &mut rec,
+        &backend,
+        &pairs,
+        PayloadWidths::derived(2),
+        4,
+    ) {
+        Err(MpcError::Protocol(m)) => assert!(m.contains("but the backend is"), "{m}"),
+        other => panic!("a wrong-n source must be refused, got {other:?}"),
+    }
+    assert!(
+        rec.log.is_empty(),
+        "drew {} times before refusing",
+        rec.log.len()
+    );
+
+    // Misreported `t`: canonically SHAPED sharings, so only the source-match
+    // check can catch it. Counted through a wrapper, since `RecordingSource`
+    // wraps a real dealer and so cannot misreport a threshold.
+    for t in [0, 2] {
+        let mut lying = MisreportedThresholdSource {
+            inner: backend.dealer(),
+            t,
+        };
+        let mut counted = DrawCountingSource::new(&mut lying);
+        match distinct_hidden_pairs_slots_through(
+            &mut counted,
+            &backend,
+            &pairs,
+            PayloadWidths::derived(2),
+            4,
+        ) {
+            Err(MpcError::Protocol(m)) => assert!(m.contains("but the backend is"), "t={t}: {m}"),
+            other => panic!("t={t}: a misreported threshold must be refused, got {other:?}"),
+        }
+        assert_eq!(counted.draws(), 0, "t={t}: drew before refusing");
+    }
+}
+
+/// Under PRSS every shape fails closed for any `B > 0`, never panics. A row needs
+/// its keys shared as the holder's own input, which PRSS refuses; and since #6117
+/// step 6 routed the output stage through the same source, so does the EMPTY
+/// DISTINCT — the output stage shares the real-row tag and the payload limbs for
+/// each of its `B` pure-dummy slots, so an empty input is draw-free only at
+/// `B = 0`. (Before the routing the empty case ran at any `B`, because the output
+/// stage minted its own dealer and never touched the caller's source.)
+///
+/// First, on a DEALER source, the empty DISTINCT still returns its `B` dummy slots:
+/// the PRSS refusal below belongs to PRSS, not to a shape this operator cannot run.
+#[test]
+fn prss_fails_closed_on_every_distinct_shape() {
+    use crate::prss::PrssRandomness;
+    let backend = ShamirBackend::new_seeded(3, 0xD15CA).unwrap();
+    let (slots, cost) = distinct_hidden_pairs_slots_through(
+        &mut backend.dealer(),
+        &backend,
+        &[],
+        PayloadWidths::derived(2),
+        2,
+    )
+    .unwrap();
+    assert_eq!(slots, vec![OutputSlot::Dummy, OutputSlot::Dummy]);
+    assert_eq!(cost.rows, 0);
+    let mut prss = PrssRandomness::with_simulated_setup(3).unwrap();
+    for pairs in [
+        vec![],
+        vec![pair(1, 2, "a", "b")],
+        vec![pair(1, 2, "a", "b"), pair(1, 2, "a", "b")],
+    ] {
+        let outcome = distinct_hidden_pairs_slots_through(
+            &mut prss,
+            &backend,
+            &pairs,
+            PayloadWidths::derived(2),
+            2,
+        );
+        assert!(
+            matches!(outcome, Err(MpcError::NotYetImplemented { .. })),
+            "PRSS must fail closed over {} rows, got {outcome:?}",
+            pairs.len()
+        );
+    }
+}
+
+/// Render revealed slots as `"<a> <b>"` / `"dummy"`, in revealed order.
+fn slot_strings(slots: &[OutputSlot]) -> Vec<String> {
+    slots
+        .iter()
+        .map(|s| match s {
+            OutputSlot::Row(p) => p
+                .iter()
+                .map(|t| t.as_ref().expect("bound endpoint").to_string())
+                .collect::<Vec<_>>()
+                .join(" "),
+            OutputSlot::Dummy => "dummy".to_string(),
+        })
+        .collect()
+}
+
+/// Pin the seeded shares, the next dealer draw, and the output slot order.
+#[test]
+fn seeded_distinct_stage_shares_and_slots_are_pinned() {
+    let backend = ShamirBackend::new_seeded(3, 0xD15C7).unwrap();
+    let pairs = vec![
+        pair(5, 6, "e", "f"),
+        pair(1, 2, "a", "b"),
+        pair(5, 6, "e", "f"),
+    ];
+    let mut dealer = backend.dealer();
+    let (candidates, ce, adj) = build_distinct_candidates(&backend, &mut dealer, &pairs).unwrap();
+    assert_eq!((ce, adj), (3, 2));
+    let keeps: Vec<(Vec<String>, Vec<u64>)> = candidates
+        .iter()
+        .map(|c| {
+            let MatchBit::SecretShared(bit) = &c.matched else {
+                panic!("keep-bit must be secret-shared");
+            };
+            (
+                c.payload
+                    .iter()
+                    .map(|t| t.as_ref().unwrap().to_string())
+                    .collect(),
+                bit.iter().map(|s| s.y.value()).collect(),
+            )
+        })
+        .collect();
+    let ab = vec!["<http://ex/a>".to_string(), "<http://ex/b>".to_string()];
+    let ef = vec!["<http://ex/e>".to_string(), "<http://ex/f>".to_string()];
+    assert_eq!(
+        keeps,
+        [
+            (ab, vec![1, 1, 1]),
+            (
+                ef.clone(),
+                vec![
+                    2211069411504672247,
+                    2116295813795650542,
+                    2021522216086628837
+                ]
+            ),
+            (
+                ef,
+                vec![1661013542374371471, 1016184075535048991, 371354608695726511]
+            ),
+        ]
+    );
+    assert_eq!(dealer.draw_fp().value(), 1125462992897240073);
+
+    // Pin the seeded shuffle order and disclosed multiset separately.
+    let expected_slots = [
+        "<http://ex/e> <http://ex/f>",
+        "dummy",
+        "<http://ex/a> <http://ex/b>",
+        "dummy",
+    ];
+    let canonical = [
+        "<http://ex/a> <http://ex/b>",
+        "<http://ex/e> <http://ex/f>",
+        "dummy",
+        "dummy",
+    ];
+    let (slots, cost) = distinct_hidden_pairs_slots(&backend, &pairs, 4).unwrap();
+    assert_eq!(slot_strings(&slots), expected_slots);
+    let mut sorted = slot_strings(&slots);
+    sorted.sort();
+    assert_eq!(sorted, canonical, "revealed multiset must be unchanged");
+    assert_eq!(
+        (cost.sort_compare_exchanges, cost.adjacent_equalities),
+        (3, 2)
+    );
+    // `distinct_hidden_pairs_oblivious` draws both stages from ONE dealer too, so
+    // it reveals exactly the same slots in the same order, and its output-stage
+    // `ObliviousOutputCost` is unchanged from the pre-routing capture.
+    let (slots, out_cost) = distinct_hidden_pairs_oblivious(&backend, &pairs, 4).unwrap();
+    assert_eq!(slot_strings(&slots), expected_slots);
+    assert_eq!(
+        (
+            out_cost.bound,
+            out_cost.select_mults,
+            out_cost.opens,
+            out_cost.shuffle.items,
+            out_cost.shuffle.switches,
+            out_cost.shuffle.depth_rounds
+        ),
+        (4, 4, 4, 4, 35, 3)
+    );
+    // The payload-limb select is the one NEW cost: each slot's endpoint-pair
+    // payload packs six limbs (a length prefix plus five data limbs), so the limb
+    // select adds 6 multiplications per slot on top of the one tag select.
+    assert_eq!(out_cost.payload_select_mults, 24);
+    // One degree reduction per SELECTED element: the tag plus the six limbs, for
+    // each of the four slots.
+    assert_eq!(out_cost.degree_reductions, 28);
+}
+
+/// The COMPLETE draw sequence, not just its length: every seam call the stage
+/// makes, in order, with every `y` it returned, folded into an order-sensitive
+/// fingerprint. A reordering, a swapped method or a changed value fails here even
+/// when the witness draw count and the keep bits happen to agree.
+///
+/// **This is the #6117-step-6 guard.** The transcript now ends in the output
+/// stage's 113 `vss_own_input` draws and its `oblivious_shuffle`: if
+/// `distinct_hidden_pairs_slots_through` went back to minting its own dealer for
+/// the output stage the log would stop at 8558 entries and both the length and the
+/// suffix assertion would fail.
+///
+/// The prefix captures the full-width key comparisons before the output stage.
+#[test]
+fn seeded_distinct_stage_transcript_is_pinned() {
+    use crate::randomness::test_sources::{
+        fingerprint, prefix_before_first_shuffle, RecordingSource,
+    };
+    let backend = ShamirBackend::new_seeded(3, 0xD15C7).unwrap();
+    let pairs = vec![
+        pair(5, 6, "e", "f"),
+        pair(1, 2, "a", "b"),
+        pair(5, 6, "e", "f"),
+    ];
+    let mut rec = RecordingSource::new(backend.dealer());
+    distinct_hidden_pairs_slots_through(&mut rec, &backend, &pairs, PayloadWidths::derived(2), 4)
+        .unwrap();
+    assert_eq!(rec.log.len(), 8672);
+    assert_eq!(fingerprint(&rec.log[..8558]), 0x1c32_8192_f17e_9083);
+    assert_eq!(
+        fingerprint(prefix_before_first_shuffle(&rec.log)),
+        0x415b_d88f_5cf5_c767
+    );
+    assert_eq!(fingerprint(&rec.log), 0x45aa_e758_3375_6e5f);
+    let suffix: Vec<&str> = rec.log[8558..].iter().map(|(m, _)| *m).collect();
+    assert_eq!(
+        suffix,
+        [["vss_own_input"; 113].as_slice(), &["oblivious_shuffle"]].concat()
+    );
+}
+
+/// The DISTINCT stage refuses an over-cap output bound before ANY draw, on a
+/// NON-EMPTY input: the sort-and-scan draws per comparison and the output stage
+/// materialises `B` slots, so the refusal has to precede both.
+#[test]
+fn an_over_cap_bound_is_refused_before_any_draw() {
+    use crate::oblivious_join::MAX_OUTPUT_BOUND;
+    use crate::randomness::test_sources::DrawCountingSource;
+
+    let backend = ShamirBackend::new_seeded(5, 0x9D01).unwrap();
+    let pairs = vec![
+        pair(1, 2, "a", "b"),
+        pair(1, 2, "a", "b"),
+        pair(3, 4, "c", "d"),
+    ];
+    for bound in [usize::MAX, MAX_OUTPUT_BOUND + 1] {
+        let mut dealer = backend.dealer();
+        let mut counted = DrawCountingSource::new(&mut dealer);
+        let err = distinct_hidden_pairs_slots_through(
+            &mut counted,
+            &backend,
+            &pairs,
+            PayloadWidths::derived(2),
+            bound,
+        )
+        .expect_err("an over-cap bound must be refused");
+        match &err {
+            MpcError::Protocol(m) => {
+                assert!(m.contains("MAX_OUTPUT_BOUND"), "B={}: {}", bound, m)
+            }
+            other => panic!("B={}: expected a Protocol refusal, got {:?}", bound, other),
+        }
+        assert_eq!(
+            counted.draws(),
+            0,
+            "B={}: the bound must be refused before any draw",
+            bound
+        );
+    }
+    // A legal bound over the same input still runs.
+    assert!(distinct_hidden_pairs(&backend, &pairs, 4).is_ok());
+}
+
+/// Each DISTINCT entry must apply `check_output_entry_caps` before its own draws.
+/// One pair still draws its two key sharings, so omitting either preflight is
+/// observable even though the output stage repeats the public-cap check.
+#[test]
+fn both_distinct_entries_refuse_the_output_bound_cap_before_any_draw() {
+    use crate::oblivious_join::MAX_OUTPUT_BOUND;
+    use crate::randomness::test_sources::RecordingSource;
+
+    let backend = ShamirBackend::new_seeded(5, 0x9D11).unwrap();
+    let pairs = vec![pair(1, 2, "a", "b")];
+    for oblivious in [false, true] {
+        let mut source = RecordingSource::new(backend.dealer());
+        let result = if oblivious {
+            distinct_hidden_pairs_oblivious_through(
+                &mut source,
+                &backend,
+                &pairs,
+                PayloadWidths::derived(2),
+                MAX_OUTPUT_BOUND + 1,
+            )
+            .map(|_| ())
+        } else {
+            distinct_hidden_pairs_slots_through(
+                &mut source,
+                &backend,
+                &pairs,
+                PayloadWidths::derived(2),
+                MAX_OUTPUT_BOUND + 1,
+            )
+            .map(|_| ())
+        };
+        let err = result.expect_err("an output bound past the cap must be refused");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+            "{err:?}"
+        );
+        assert!(
+            source.log.is_empty(),
+            "entry oblivious={oblivious} drew before refusing"
+        );
+    }
+}
+
+/// Both entries check the public payload width before drawing any shares.
+#[test]
+fn distinct_checks_payload_arity_before_draws() {
+    use crate::oblivious_join::MAX_PAYLOAD_ARITY;
+    use crate::randomness::test_sources::RecordingSource;
+
+    let backend = ShamirBackend::new_seeded(5, 0x9D13).unwrap();
+    let pairs = vec![pair(1 << 60, 2, "a", "b")];
+    for oblivious in [false, true] {
+        let mut source = RecordingSource::new(backend.dealer());
+        let widths = PayloadWidths::derived(MAX_PAYLOAD_ARITY + 1);
+        let result = if oblivious {
+            distinct_hidden_pairs_oblivious_through(&mut source, &backend, &pairs, widths, 1)
+                .map(|_| ())
+        } else {
+            distinct_hidden_pairs_slots_through(&mut source, &backend, &pairs, widths, 1)
+                .map(|_| ())
+        };
+        assert!(matches!(result, Err(MpcError::Protocol(m)) if m.contains("MAX_PAYLOAD_ARITY")));
+        assert!(source.log.is_empty());
+    }
+}
+
+/// The DECLARED-width entry is reachable and really declares: the padded per-slot
+/// width it pays is a closed form of the declaration, so two runs whose endpoint
+/// terms differ by orders of magnitude cost the same, which the derived default
+/// does not.
+#[test]
+fn the_declared_width_entry_pays_a_width_that_does_not_follow_the_data() {
+    let backend = ShamirBackend::new_seeded(5, 0x9D12).unwrap();
+    let short = vec![pair(1, 2, "a", "b")];
+    let long = vec![pair(1, 2, &"a".repeat(300), "b")];
+
+    let per_slot = |pairs: &[SecretEndpointPair], declared: Option<usize>| {
+        let (_slots, cost) = match declared {
+            Some(w) => distinct_hidden_pairs_oblivious_with_widths(&backend, pairs, w, 4),
+            None => distinct_hidden_pairs_oblivious(&backend, pairs, 4),
+        }
+        .expect("a legal run");
+        assert_eq!(cost.payload_select_mults % 4, 0);
+        cost.payload_select_mults / 4
+    };
+
+    // Declared: one width, whatever the data.
+    assert_eq!(
+        per_slot(&short, Some(512)),
+        per_slot(&long, Some(512)),
+        "a declared width must not follow the data"
+    );
+    // Derived: the wider data costs more, which is the residual the declaration
+    // removes.
+    assert!(
+        per_slot(&long, None) > per_slot(&short, None),
+        "the derived width must follow the data"
+    );
+    // And a term that does not fit the declaration is refused.
+    let err = distinct_hidden_pairs_oblivious_with_widths(&backend, &long, 64, 4)
+        .expect_err("a term wider than the declaration must be refused");
+    assert!(
+        matches!(&err, MpcError::Protocol(m) if m.contains("declared per-term width")),
+        "{:?}",
+        err
+    );
 }

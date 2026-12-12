@@ -40,6 +40,7 @@ on:
     # Weekly, Mondays 05:11 UTC — offset from the nightly heavy-tier stagger.
     - cron: "11 5 * * 1"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "crates/sparq-reason/src/n3/**"
       - "crates/sparq-conformance/src/notation3tests.rs"
@@ -60,6 +61,8 @@ env:
 
 jobs:
   notation3tests:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: notation3tests (advisory)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -126,7 +129,7 @@ jobs:
 
       - name: Upload report
         if: steps.fetch.outputs.ok == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notation3tests-report
           path: |
