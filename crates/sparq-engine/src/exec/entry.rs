@@ -3,6 +3,30 @@ use super::*;
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
+    materialise_select(graph, &local, bindings)
+}
+
+pub(crate) fn eval_select_with_pattern_source(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    alternate: (usize, &sparq_core::store::TripleStore),
+    input: Option<&GraphPattern>,
+) -> Result<QueryResult, String> {
+    budget::check(0)?;
+    let mut local = LocalVocab::for_dataset(graph);
+    let input = input
+        .map(|pattern| eval_graph_pattern(graph, &mut local, pattern))
+        .transpose()?;
+    let bindings = eval_bgp_binary_from::<true>(graph, patterns, &[], Some(alternate), input)?;
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
+    materialise_select(graph, &local, bindings)
+}
+
+fn materialise_select(
+    graph: &Graph,
+    local: &LocalVocab,
+    bindings: Bindings,
+) -> Result<QueryResult, String> {
     // Final budget gate: converts a row-capped/timed-out evaluation (including the
     // uninstrumented rayon branches) into the error before the expensive term
     // materialisation below.
@@ -24,7 +48,7 @@ pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult,
     // result — but every row is independent, so do it in parallel on native (the wasm
     // build has no threads and keeps the sequential path). Order is preserved.
     let materialise = |row: &Row| -> Vec<Option<Term>> {
-        col_of.iter().map(|c| c.and_then(|i| term_of(graph, &local, row[i]))).collect()
+        col_of.iter().map(|c| c.and_then(|i| term_of(graph, local, row[i]))).collect()
     };
     // The gate after materialising turns a deadline or cancellation that falls due during it
     // (the sequential path stops early on one) into the budget error, so a late result is

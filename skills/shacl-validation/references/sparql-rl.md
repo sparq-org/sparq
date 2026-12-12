@@ -47,7 +47,9 @@ DATA seeds the working/inference graphs but never the immutable base graph.
 Rules publish additions immediately, run once where required, then saturate each
 stratum. Deterministic recursive rules match against the full working graph on
 the first pass. On later passes, each positive recursive body occurrence can
-drive a join using triples published since that rule last ran. Rules whose
+drive a triple-block join using triples published since that rule last ran.
+Fixed predicates limit which publications are indexed, and shared variables
+can restrict earlier FILTER inputs. Rules whose
 filters call volatile or custom functions evaluate against their selected graph
 each pass.
 SET expression errors drop solutions. NOT is correlated at its position

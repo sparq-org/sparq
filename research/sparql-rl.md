@@ -102,6 +102,10 @@ occurrences reads the slice of additions published since its rule last ran. The
 other positive occurrences read the full working graph. Per-rule cursors preserve
 immediate publication, including for later rules in the same pass. Each rule
 stages the union of its variants' new triples before publishing them together.
+Predicate postings restrict the slice before building a delta index. The
+engine plans the selected occurrence with its triple-block siblings using the
+working graph's dictionary IDs. Before an earlier FILTER, bindings that share
+a key with the selected occurrence can be checked against that delta index.
 Filters with volatile or custom functions keep full-pass evaluation because a
 previous match can change without a new triple. The operation-wide NOW value is
 stable across passes.
@@ -133,5 +137,5 @@ no successful partial inference is returned. Defaults live in the public module
 documentation and the private review companion.
 
 The test-only full-pass evaluator is a differential oracle for the complete
-inferred triple set. Deterministic work-count tests track bindings passed from
-rule bodies to their templates.
+inferred triple set. Deterministic work-count tests track template inputs,
+FILTER inputs, and the publications passed to delta index construction.

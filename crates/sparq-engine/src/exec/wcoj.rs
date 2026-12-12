@@ -284,6 +284,22 @@ pub(super) fn scan_to_bindings(
     // signature and per-row path are byte-identical.
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
+    scan_to_bindings_from(
+        (graph, graph.store(), |_| true), id_pat, pos_vars, sort_col, filter, limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        prefilter,
+    )
+}
+
+pub(super) fn scan_to_bindings_from(
+    (graph, store, accepts): (&Graph, &sparq_core::store::TripleStore, impl Fn([Id; 3]) -> bool + Sync),
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    sort_col: Option<usize>,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
+    #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
+) -> Bindings {
     let mut vars: Vec<Variable> = Vec::new();
     let mut var_positions: Vec<Vec<usize>> = Vec::new();
     for (pos, v) in pos_vars.iter().enumerate() {
@@ -297,8 +313,8 @@ pub(super) fn scan_to_bindings(
         }
     }
     let scan = match sort_col {
-        Some(c) => graph.store().scan_sorted(id_pat, c),
-        None => graph.store().scan(id_pat),
+        Some(c) => store.scan_sorted(id_pat, c),
+        None => store.scan(id_pat),
     };
     // The TRUE sort column is the first unbound canonical column in the chosen
     // permutation's order — NOT necessarily the requested `sort_col`: with fewer than
@@ -333,6 +349,9 @@ pub(super) fn scan_to_bindings(
     // drops the row.
     let build_row = |row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
+        if !accepts(spo) {
+            return None;
+        }
         // (sq-gr8mb / §A3) Semi-join prefilter: drop a row whose connecting-
         // variable id is absent from the other side's join-key set — it cannot survive the
         // downstream join. EXACT membership, so the result is unchanged (only this wasted
@@ -550,6 +569,18 @@ pub(super) fn bind_join(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Bindings {
+    bind_join_from((graph, graph.store()), result, id_pat, pos_vars, rk, pp, filt)
+}
+
+pub(super) fn bind_join_from(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    rk: usize,
+    pp: usize,
+    filt: Option<(usize, ScanCmp)>,
+) -> Bindings {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
     let new_positions: Vec<usize> = (0..3).filter(|&p| p != pp && pos_vars[p].is_some()).collect();
@@ -612,7 +643,7 @@ pub(super) fn bind_join(
         bound[pp] = Some(val);
         #[cfg(test)]
         bind_join_run_grouping::observe_scan();
-        let scan = graph.store().scan(&bound);
+        let scan = store.scan(&bound);
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {

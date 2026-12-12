@@ -181,8 +181,21 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
 /// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
+    eval_bgp_binary_from::<false>(graph, patterns, pat_filters, None, None)
+}
+
+/// Runs the same greedy plan with an optional alternate index for one occurrence
+/// and an existing binding table as the initial relation.
+pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
+    input: Option<Bindings>,
+) -> Result<Bindings, String> {
+    let (alternate, input) = if MIXED { (alternate, input) } else { (None, None) };
     if patterns.is_empty() {
-        return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
+        return Ok(input.unwrap_or_else(|| Bindings::unsorted(vec![], vec![Row::new()])));
     }
     // L1 dataset view: the conjunctive-flattening path calls this directly
     // (bypassing eval_bgp), so the empty-default short-circuit must be here too.
@@ -196,12 +209,18 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     if !constraints.is_empty() {
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
+        let bindings = eval_bgp_binary_from::<MIXED>(graph, &rewritten, pat_filters, alternate, input)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
-    let prepared = prepare_bgp(graph, patterns)?;
+    let alternate_for = |i| alternate.filter(|(index, _)| *index == i).map(|(_, store)| store);
+    let store_for = |i| alternate_for(i).unwrap_or_else(|| graph.store());
+    let mut prepared = prepare_bgp(graph, patterns)?;
+    if let Some((index, store)) = alternate {
+        let pattern = &mut prepared[index];
+        pattern.est = store.estimate(&pattern.id_pat);
+    }
     if prepared.iter().any(|p| p.unsatisfiable) {
         // zk-trace: an unsatisfiable constant (a term absent from the
         // dictionary) is a PROVABLY-EMPTY input set — the per-property proof
@@ -230,7 +249,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     // tree yields the SAME rows as greedy (differentially tested); the default build
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
-    if let Some(cfg) = crate::dp::active() {
+    if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
         if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg) {
             return Ok(bindings);
         }
@@ -248,7 +267,10 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     // DECLINES (returns None → unchanged greedy plan) on any non-matching shape. The
     // whole block compiles away when the feature is off (default + wasm byte-identical).
     #[cfg(feature = "cluster-materialize")]
-    if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| pfilter(i).is_some()) {
+    if let Some(plan) = (!MIXED)
+        .then(|| crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| pfilter(i).is_some()))
+        .flatten()
+    {
         return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
     }
 
@@ -262,32 +284,36 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     // The decision logic lives in `goo_seed` / `goo_seed_sort` / `goo_pick` /
     // `record_pattern_ndv`, shared verbatim with the T22 EXPLAIN dry-run planner.
     let mut cs_ctx = CsCtx::new(&prepared);
-    let seed = goo_seed(&prepared);
-    let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
-
-    let mut result = scan_to_bindings(
-        graph,
-        &prepared[seed].id_pat,
-        &prepared[seed].pos_vars,
-        seed_sort_col,
-        pfilter(seed),
-        None,
-        // The seed is the FIRST scan — there is no materialised side to build a
-        // semi-join prefilter from yet.
-        #[cfg(feature = "semijoin-bitmap")]
-        None,
-    );
+    let bound_input = input
+        .as_ref()
+        .is_none_or(|b| b.rows.iter().flatten().all(|&id| id != NO_ID));
     let mut done = vec![false; prepared.len()];
-    done[seed] = true;
-    cs_ctx.note_done(seed);
-
-    // Running estimate of the result cardinality and the per-variable distinct
-    // count (ndv), used to score the next join.
-    let mut cur_card = prepared[seed].est as f64;
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
-    record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
+    let (mut result, mut cur_card, remaining) = if let Some(input) = input {
+        let rows = input.rows.len() as f64;
+        var_ndv.extend(input.vars.iter().cloned().map(|v| (v, rows)));
+        (input, rows, prepared.len())
+    } else {
+        let seed = goo_seed(&prepared);
+        let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
+        let result = scan_to_bindings_from(
+            (graph, store_for(seed), |_| true),
+            &prepared[seed].id_pat,
+            &prepared[seed].pos_vars,
+            seed_sort_col,
+            pfilter(seed),
+            None,
+            #[cfg(feature = "semijoin-bitmap")]
+            None,
+        );
+        done[seed] = true;
+        cs_ctx.note_done(seed);
+        let rows = prepared[seed].est as f64;
+        record_pattern_ndv(graph, &prepared, seed, rows, &mut var_ndv, &cs_ctx);
+        (result, rows, prepared.len() - 1)
+    };
 
-    for _ in 1..prepared.len() {
+    for _ in 0..remaining {
         // Pick the connected candidate with the smallest estimated output.
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
@@ -301,14 +327,23 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         // e.g. a chain whose far end is selective — where the merge would scan millions
         // of rows to match a few thousand. Same result, validated differentially.
         let connecting: Vec<Variable> = result.vars.iter().filter(|v| var_pos(i, v).is_some()).cloned().collect();
-        if connecting.len() == 1
+        if bound_input
+            && connecting.len() == 1
             && distinct_pattern_vars(&prepared[i].pos_vars)
             && result.rows.len().saturating_mul(8) < prepared[i].est
         {
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
-            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
+            result = bind_join_from(
+                (graph, store_for(i)),
+                result,
+                &prepared[i].id_pat,
+                &prepared[i].pos_vars,
+                rk,
+                pp,
+                pfilter(i),
+            );
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;
@@ -332,33 +367,69 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         // not repeat in the pattern (a repeat is handled by `build_row`'s consistency
         // check; the prefilter checks the variable's first canonical position).
         #[cfg(feature = "semijoin-bitmap")]
-        let prefilter_keys = result
-            .vars
-            .iter()
-            .find_map(|v| var_pos(i, v).map(|pos| (v.clone(), pos)))
-            .and_then(|(v, pos)| {
-                let rk = result.col(&v)?;
-                crate::semijoin::KeyFilter::build(result.rows.iter().map(|r| r[rk])).map(|kf| (pos, kf))
-            });
+        let prefilter_keys = if bound_input && alternate_for(i).is_none() {
+            result
+                .vars
+                .iter()
+                .find_map(|v| var_pos(i, v).map(|pos| (v, pos)))
+                .and_then(|(v, pos)| {
+                    let rk = result.col(v)?;
+                    crate::semijoin::KeyFilter::build(result.rows.iter().map(|r| r[rk]))
+                        .map(|kf| (pos, kf))
+                })
+        } else {
+            None
+        };
         #[cfg(feature = "semijoin-bitmap")]
         let prefilter = prefilter_keys.as_ref().map(|(pos, kf)| (*pos, kf));
 
-        let rhs = scan_to_bindings(
-            graph,
-            &prepared[i].id_pat,
-            &prepared[i].pos_vars,
-            scan_sort,
-            filt,
-            None,
-            #[cfg(feature = "semijoin-bitmap")]
-            prefilter,
-        );
-        let connected = prepared[i].pos_vars.iter().flatten().any(|v| result.vars.contains(v));
-        // Merge only when both sides are sorted on the join variable (a filter may
-        // have forced the scan into a different order).
-        if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
+        // Restrict the alternate scan by all bound join keys before forming
+        // its rows. A matching RHS row can still join with several left rows.
+        let rhs = if let Some(store) = alternate_for(i) {
+            let columns: [Option<usize>; 3] = std::array::from_fn(|pos| {
+                prepared[i].pos_vars[pos].as_ref().and_then(|v| result.col(v))
+            });
+            let keys = (bound_input && !connecting.is_empty()).then(|| {
+                result
+                    .rows
+                    .iter()
+                    .map(|row| columns.map(|col| col.map_or(NO_ID, |col| row[col])))
+                    .collect::<FxHashSet<_>>()
+            });
+            scan_to_bindings_from(
+                (graph, store, |spo: [Id; 3]| {
+                    keys.as_ref().is_none_or(|keys| {
+                        keys.contains(&std::array::from_fn(|pos| {
+                            if columns[pos].is_some() { spo[pos] } else { NO_ID }
+                        }))
+                    })
+                }),
+                &prepared[i].id_pat,
+                &prepared[i].pos_vars,
+                scan_sort,
+                filt,
+                None,
+                #[cfg(feature = "semijoin-bitmap")]
+                None,
+            )
+        } else {
+            scan_to_bindings(
+                graph,
+                &prepared[i].id_pat,
+                &prepared[i].pos_vars,
+                scan_sort,
+                filt,
+                None,
+                #[cfg(feature = "semijoin-bitmap")]
+                prefilter,
+            )
+        };
+        if !bound_input {
+            // The general join handles seed tables containing unbound columns.
+            result = join_bindings(result, rhs);
+        } else if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
             result = merge_join(result, rhs, &jv);
-        } else if connected {
+        } else if !connecting.is_empty() {
             result = hash_join(result, rhs);
         } else {
             result = cross_product(result, rhs);

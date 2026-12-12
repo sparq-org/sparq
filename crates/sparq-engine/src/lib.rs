@@ -1282,6 +1282,38 @@ pub fn query_prepared_with_budget_detailed(
     })
 }
 
+/// Evaluates a basic graph pattern with one occurrence restricted to another index.
+///
+/// The alternate store must use `graph`'s dictionary IDs. All other occurrences
+/// scan the default graph. An optional input pattern supplies the initial bindings
+/// for the join. The alternate scan and its joins share a single query budget.
+///
+/// # Errors
+/// Returns a typed budget or evaluation failure. An out-of-range occurrence or
+/// active query tracing rejects evaluation.
+pub fn query_bgp_with_pattern_source(
+    graph: &Graph,
+    patterns: &[spargebra::term::TriplePattern],
+    alternate: (usize, &sparq_core::store::TripleStore),
+    input: Option<&spargebra::algebra::GraphPattern>,
+    budget: &QueryBudget,
+) -> Result<QueryResult, QueryFailure> {
+    if alternate.0 >= patterns.len() {
+        return Err(QueryFailure::Evaluation("BGP occurrence out of range".into()));
+    }
+    #[cfg(feature = "zk")]
+    if zk::enabled() {
+        return Err(QueryFailure::Evaluation(
+            "Alternate BGP indexes are unavailable during query tracing".into(),
+        ));
+    }
+    let semantics = budget.ebv_semantics.unwrap_or_default();
+    exec::budget::with_query_budget(budget, semantics, || {
+        exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
+            .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
+    })
+}
+
 /// Executes an ASK query: `true` iff the pattern has at least one solution.
 /// Evaluation early-exits where the engine has a streaming path (the pattern is
 /// evaluated under a `LIMIT 1`).
@@ -2598,6 +2630,111 @@ mod tests {
         assert_eq!(ts.len(), 1);
         // No dataset clause: the store itself, unchanged.
         assert_eq!(n("SELECT * WHERE { ?s ?p ?o }"), 1);
+    }
+
+    #[test]
+    fn pattern_source_restricts_only_the_selected_occurrence() {
+        use sparq_core::store::TripleStore;
+        use spargebra::algebra::GraphPattern;
+
+        let graph = Graph::load_str(
+            "<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c>, <urn:d> .",
+            "turtle",
+        )
+        .unwrap();
+        let allowed = ["urn:b", "urn:p", "urn:c"].map(|iri| {
+            let term = Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap());
+            graph.id_of(&term).unwrap()
+        });
+        let source = TripleStore::from_triples(vec![allowed]);
+        let Query::Select {
+            pattern: GraphPattern::Project { inner, .. },
+            ..
+        } = SparqlParser::new()
+            .parse_query("SELECT ?x ?y WHERE { <urn:a> <urn:p> ?x . ?x <urn:p> ?y }")
+            .unwrap()
+        else {
+            panic!("Expected SELECT projection");
+        };
+        let GraphPattern::Bgp { patterns } = *inner else {
+            panic!("Expected a basic graph pattern");
+        };
+        let input = GraphPattern::Values {
+            variables: vec![Variable::new("x").unwrap()],
+            bindings: vec![vec![None]],
+        };
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &patterns,
+            (1, &source),
+            Some(&input),
+            &QueryBudget {
+                max_rows: Some(1),
+                ..QueryBudget::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.vars, ["x", "y"].map(|v| Variable::new(v).unwrap()));
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some(graph.dict().term(allowed[0])),
+                Some(graph.dict().term(allowed[2])),
+            ]]
+        );
+    }
+
+    #[test]
+    fn pattern_source_filters_shared_keys_before_the_row_budget() {
+        use sparq_core::store::TripleStore;
+        use spargebra::algebra::GraphPattern;
+        use std::fmt::Write;
+
+        let mut data = String::from("<urn:keep> <urn:gate> <urn:target>; <urn:p> <urn:target> .");
+        for i in 0..5000 {
+            write!(data, " <urn:s{i}> <urn:p> <urn:o{i}> .").unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let predicate = graph
+            .id_of(&Term::NamedNode(oxrdf::NamedNode::new("urn:p").unwrap()))
+            .unwrap();
+        let source = TripleStore::from_triples(
+            graph.iter_ids().filter(|row| row[1] == predicate).collect(),
+        );
+        let Query::Select {
+            pattern: GraphPattern::Project { inner, .. },
+            ..
+        } = SparqlParser::new()
+            .parse_query("SELECT ?s ?o WHERE { ?s <urn:gate> ?o . ?s <urn:p> ?o }")
+            .unwrap()
+        else {
+            panic!("Expected SELECT projection");
+        };
+        let GraphPattern::Bgp { patterns } = *inner else {
+            panic!("Expected a basic graph pattern");
+        };
+        let budget = QueryBudget {
+            max_rows: Some(1),
+            ..QueryBudget::default()
+        };
+        let run = || query_bgp_with_pattern_source(&graph, &patterns, (1, &source), None, &budget);
+        let result = run().unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some(Term::NamedNode(oxrdf::NamedNode::new("urn:keep").unwrap())),
+                Some(Term::NamedNode(oxrdf::NamedNode::new("urn:target").unwrap())),
+            ]]
+        );
+        #[cfg(feature = "zk")]
+        {
+            let _guard = zk::install();
+            assert!(matches!(
+                run(),
+                Err(QueryFailure::Evaluation(message)) if message.contains("query tracing")
+            ));
+            assert!(zk::take().steps.is_empty());
+        }
     }
 
     #[test]

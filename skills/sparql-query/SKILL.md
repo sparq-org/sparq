@@ -191,6 +191,13 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
+(index, store), input, budget)` evaluates a basic graph pattern with one
+zero-based occurrence reading an alternate `TripleStore`. Build that store
+with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
+`Some(&pattern)` to join an input binding table. The engine plans the triple
+block with the alternate index and returns a `QueryResult` or a typed `QueryFailure`.
+
 SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` variants):
 
 - `query(&Graph, &str) -> Result<QueryResult, String>` — SELECT (also accepts ASK, returning the

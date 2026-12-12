@@ -10,7 +10,7 @@ use spargebra::{
     term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern},
     Query, SparqlParser,
 };
-use sparq_core::Graph;
+use sparq_core::{dict::Id, store::TripleStore, Graph};
 use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
@@ -1080,12 +1080,15 @@ impl<'a> Runtime<'a> {
         }
         Ok(())
     }
-    fn prepared(&mut self, mut query: Query) -> Result<PreparedQuery> {
+    fn charge_query(&mut self) -> Result<()> {
         self.queries += 1;
         if self.queries > self.limits.max_queries {
             return Err(limit("Query count budget exceeded"));
         }
-        self.check_deadline()?;
+        self.check_deadline()
+    }
+    fn prepared(&mut self, mut query: Query) -> Result<PreparedQuery> {
+        self.charge_query()?;
         if let Some(context) = &self.context {
             let base = context.base_iri().cloned();
             match &mut query {
@@ -1169,46 +1172,61 @@ impl<'a> Runtime<'a> {
         sparq_engine::construct_prepared_with_budget_detailed(graph, &prepared, &self.budget)
             .map_err(Self::failure)
     }
+    fn delta_block(
+        &mut self,
+        graph: &Graph,
+        triples: &[TriplePattern],
+        delta: &DeltaOccurrence<'_>,
+        rows: &Rows,
+    ) -> Result<Rows> {
+        self.charge_query()?;
+        let input = (!rows.vars.is_empty() || rows.rows.len() != 1).then(|| rows.table());
+        let result = sparq_engine::query_bgp_with_pattern_source(
+            graph,
+            triples,
+            (delta.position.triple, delta.store),
+            input.as_ref(),
+            &self.budget,
+        )
+        .map_err(Self::failure)?;
+        Ok(Rows {
+            vars: result.vars,
+            rows: result.rows,
+        })
+    }
+
     fn body(
         &mut self,
         graph: &Graph,
         base: &Graph,
         ops: &[Op],
         mut rows: Rows,
-        mut delta: Option<(Occurrence, Rows)>,
+        delta: Option<&DeltaOccurrence<'_>>,
     ) -> Result<Rows> {
         for (i, op) in ops.iter().enumerate() {
             if rows.rows.is_empty() {
                 break;
             }
             rows = match op {
-                Op::Triples(triples, _)
-                    if delta.as_ref().is_some_and(|(anchor, _)| anchor.op == i) =>
-                {
-                    // Seed the ordinary join with the matches of just this occurrence.
-                    // Each other occurrence in the block still reads the working graph.
-                    let (anchor, matched) = delta.take().unwrap();
-                    let mut patterns = triples.clone();
-                    patterns.remove(anchor.triple);
-                    let input = if i == 0 {
-                        if patterns.is_empty() {
-                            rows = matched;
-                            continue;
-                        }
-                        matched.table()
+                Op::Triples(triples, _) => {
+                    if let Some(delta) = delta.filter(|delta| delta.position.op == i) {
+                        self.delta_block(graph, triples, delta, &rows)?
                     } else {
-                        join(rows.table(), matched.table())
-                    };
-                    let pattern = if patterns.is_empty() {
-                        input
-                    } else {
-                        join(input, GraphPattern::Bgp { patterns })
-                    };
-                    self.rows(graph, pattern)?
+                        self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?
+                    }
                 }
-                Op::Triples(..) | Op::Filter(..) | Op::Set(..) => {
-                    self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?
+                Op::Filter(expr, _) => {
+                    if let Some(delta) = delta.filter(|delta| i < delta.position.op) {
+                        delta.restrict_prefix(graph, &mut rows, self)?;
+                    }
+                    if rows.rows.is_empty() {
+                        break;
+                    }
+                    #[cfg(test)]
+                    FILTER_ROWS.with(|c| c.set(c.get() + rows.rows.len()));
+                    self.rows(graph, filter(expr.clone(), rows.table()))?
                 }
+                Op::Set(..) => self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?,
                 Op::Not(base_only, inner) => {
                     let expr = Expression::Not(Box::new(Expression::Exists(Box::new(simple(
                         inner,
@@ -1261,7 +1279,7 @@ impl<'a> Runtime<'a> {
         working: &Graph,
         base: &Graph,
         rule: &CompiledRule,
-        delta: Option<(Occurrence, Rows)>,
+        delta: Option<&DeltaOccurrence<'_>>,
     ) -> Result<Vec<Triple>> {
         let graph = if rule.base_only { base } else { working };
         let delta_driven = delta.is_some();
@@ -1276,33 +1294,189 @@ impl<'a> Runtime<'a> {
 
     fn delta_rule(
         &mut self,
-        working: &Graph,
-        base: &Graph,
+        (working, base): (&Graph, &Graph),
         rule: &CompiledRule,
-        delta: &Graph,
+        (index, start): (&mut DeltaIndex, usize),
         occurrences: &[Occurrence],
         output: &mut Output,
     ) -> Result<()> {
         let mut pending = HashSet::new();
-        // All variants read the same full graph. Staging keeps their results
-        // invisible until the entire rule finishes.
-        for &occurrence in occurrences {
-            let Op::Triples(triples, _) = &rule.body[occurrence.op] else {
+        // All variants read the same full graph and publication window.
+        let end = output.triples.len();
+        for &position in occurrences {
+            let Op::Triples(triples, _) = &rule.body[position.op] else {
                 unreachable!("Delta occurrence must be a positive triple pattern");
             };
-            let matched = self.rows(
-                delta,
-                GraphPattern::Bgp {
-                    patterns: vec![triples[occurrence.triple].clone()],
-                },
-            )?;
-            if !matched.rows.is_empty() {
-                let triples =
-                    self.rule_triples(working, base, rule, Some((occurrence, matched)))?;
-                output.stage(working, triples, self.limits, Some(&mut pending))?;
-            }
+            let pattern = &triples[position.triple];
+            let Some(store) = index.store(working, start..end, &pattern.predicate, self)? else {
+                continue;
+            };
+            let delta = DeltaOccurrence {
+                position,
+                pattern,
+                store,
+            };
+            let triples = self.rule_triples(working, base, rule, Some(&delta))?;
+            output.stage(working, triples, self.limits, Some(&mut pending))?;
         }
         Ok(())
+    }
+}
+
+struct DeltaOccurrence<'a> {
+    position: Occurrence,
+    pattern: &'a TriplePattern,
+    store: &'a TripleStore,
+}
+
+impl DeltaOccurrence<'_> {
+    fn restrict_prefix(&self, graph: &Graph, rows: &mut Rows, runtime: &Runtime<'_>) -> Result<()> {
+        let column = |term: &TermPattern| match term {
+            TermPattern::Variable(v) => rows.vars.iter().position(|var| var == v),
+            _ => None,
+        };
+        let columns = [
+            column(&self.pattern.subject),
+            match &self.pattern.predicate {
+                NamedNodePattern::Variable(v) => rows.vars.iter().position(|var| var == v),
+                _ => None,
+            },
+            column(&self.pattern.object),
+        ];
+        if columns.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        // Probe only already-bound variables. A missing key cannot survive the
+        // later positive join. Other constraints (including nested triple terms)
+        // are checked at the authored occurrence.
+        let constant = |term: &TermPattern| {
+            Term::try_from(term.clone())
+                .ok()
+                .and_then(|term| graph.id_of(&term))
+        };
+        let fixed = [
+            constant(&self.pattern.subject),
+            match &self.pattern.predicate {
+                NamedNodePattern::NamedNode(p) => graph.id_of(&Term::NamedNode(p.clone())),
+                _ => None,
+            },
+            constant(&self.pattern.object),
+        ];
+        let mut deadline = Ok(());
+        let mut visited = 0_usize;
+        rows.rows.retain(|row| {
+            if visited.is_multiple_of(1024) && deadline.is_ok() {
+                deadline = runtime.check_deadline();
+            }
+            visited += 1;
+            if deadline.is_err() {
+                return false;
+            }
+            let mut key = fixed;
+            for (slot, col) in columns.iter().enumerate() {
+                if let Some(term) = col.and_then(|col| row[col].as_ref()) {
+                    let Some(id) = graph.id_of(term) else {
+                        return false;
+                    };
+                    key[slot] = Some(id);
+                }
+            }
+            !self.store.scan(&key).rows.is_empty()
+        });
+        deadline
+    }
+}
+
+/// Publication positions are relative to the start of the stratum. Predicate
+/// postings narrow a window before building its permutation indexes.
+struct DeltaIndex {
+    offset: usize,
+    triples: Vec<[Id; 3]>,
+    by_predicate: HashMap<Id, Vec<usize>>,
+    cached: HashMap<Option<Id>, TripleStore>,
+    window: std::ops::Range<usize>,
+}
+
+impl DeltaIndex {
+    fn new(offset: usize) -> Self {
+        Self {
+            offset,
+            triples: Vec::new(),
+            by_predicate: HashMap::new(),
+            cached: HashMap::new(),
+            window: 0..0,
+        }
+    }
+
+    fn extend(&mut self, graph: &Graph, triples: &[Triple], runtime: &Runtime<'_>) -> Result<()> {
+        for triple in &triples[self.offset + self.triples.len()..] {
+            runtime.check_deadline()?;
+            let [s, p, o] = [
+                triple.subject.clone().into(),
+                triple.predicate.clone().into(),
+                triple.object.clone(),
+            ]
+            .map(|term| {
+                graph
+                    .id_of(&term)
+                    .expect("Published triple uses working dictionary")
+            });
+            self.by_predicate
+                .entry(p)
+                .or_default()
+                .push(self.triples.len());
+            self.triples.push([s, p, o]);
+        }
+        Ok(())
+    }
+
+    fn store(
+        &mut self,
+        graph: &Graph,
+        window: std::ops::Range<usize>,
+        predicate: &NamedNodePattern,
+        runtime: &Runtime<'_>,
+    ) -> Result<Option<&TripleStore>> {
+        let window = (window.start - self.offset)..(window.end - self.offset);
+        if window != self.window {
+            self.cached.clear();
+            self.window = window;
+        }
+        let id = match predicate {
+            NamedNodePattern::NamedNode(p) => {
+                let Some(id) = graph.id_of(&Term::NamedNode(p.clone())) else {
+                    return Ok(None);
+                };
+                Some(id)
+            }
+            NamedNodePattern::Variable(_) => None,
+        };
+        let store = match self.cached.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                runtime.check_deadline()?;
+                let triples = if let Some(id) = id {
+                    let Some(positions) = self.by_predicate.get(&id) else {
+                        return Ok(None);
+                    };
+                    let start = positions.partition_point(|&pos| pos < self.window.start);
+                    let end = positions.partition_point(|&pos| pos < self.window.end);
+                    positions[start..end]
+                        .iter()
+                        .map(|&pos| self.triples[pos])
+                        .collect()
+                } else {
+                    self.triples[self.window.clone()].to_vec()
+                };
+                if triples.is_empty() {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                DELTA_INDEXED.with(|c| c.set(c.get() + triples.len()));
+                entry.insert(TripleStore::from_triples(triples))
+            }
+        };
+        Ok(Some(store))
     }
 }
 
@@ -1310,6 +1484,8 @@ impl<'a> Runtime<'a> {
 thread_local! {
     static WORKING_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EVALUATED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILTER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DELTA_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 fn working_copy(base: &Graph) -> Graph {
     #[cfg(test)]
@@ -1405,7 +1581,7 @@ fn evaluate_rules(
             output.publish(&mut working, start)?;
         }
 
-        let mut cached_delta = None;
+        let mut delta = DeltaIndex::new(output.triples.len());
         let mut failure = None;
         let settled = rule_schedule::saturate(
             limits.max_iterations,
@@ -1432,21 +1608,11 @@ fn evaluate_rules(
                         }
                         runtime.context = Some(rule.context.clone());
                         if let Some(previous) = delta_start {
-                            runtime.check_deadline()?;
-                            let range = previous..start;
-                            let (cached, delta) =
-                                cached_delta.get_or_insert_with(|| (0..0, Graph::default()));
-                            if *cached != range {
-                                *delta = crate::graph_from_triples(
-                                    output.triples[range.clone()].iter().cloned(),
-                                );
-                                *cached = range;
-                            }
+                            delta.extend(&working, &output.triples, runtime)?;
                             runtime.delta_rule(
-                                &working,
-                                base,
+                                (&working, base),
                                 rule,
-                                delta,
+                                (&mut delta, previous),
                                 occurrences,
                                 &mut output,
                             )?;
@@ -1674,6 +1840,93 @@ mod tests {
     }
 
     #[test]
+    fn selective_delta_block_fits_the_joined_row_budget() {
+        let base = graph(":a :gate true .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :out ?o } WHERE { ?s :gate true . ?s :p ?o }
+            RULE { :a :p :one } WHERE {}
+            RULE { :b :p :two } WHERE {}";
+        let limits = Limits {
+            max_rows: 1,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(":a :out :one; :p :one . :b :p :two ."))
+        );
+    }
+
+    #[test]
+    fn delta_keys_reduce_inputs_to_the_filter_before_a_recursive_occurrence() {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for i in 0..16 {
+            write!(text, ":n{i} :p :n{} . ", i + 1).unwrap();
+        }
+        let base = graph(&text);
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :p ?o } WHERE {
+                ?s :p ?m FILTER(STRLEN(STR(?m)) > 0)
+                ?m :p ?o
+            }";
+        let run = |mode| {
+            FILTER_ROWS.with(|c| c.set(0));
+            let result = infer_using(&base, source, BASE, &Limits::default(), mode).unwrap();
+            (result, FILTER_ROWS.with(std::cell::Cell::get))
+        };
+        let (delta, delta_rows) = run(Evaluation::Delta);
+        let (naive, naive_rows) = run(Evaluation::Naive);
+        assert_eq!(delta, naive);
+        assert_eq!(delta.len(), 120);
+        assert!(
+            delta_rows < naive_rows,
+            "{delta_rows} vs {naive_rows} FILTER inputs"
+        );
+    }
+
+    #[test]
+    fn disjoint_rules_only_index_publications_for_their_delta_predicates() {
+        use std::fmt::Write;
+        let count = 24;
+        let mut text = String::from(":a :step :b .");
+        let mut source = String::from("PREFIX : <urn:test:>");
+        let mut expected = String::new();
+        for i in 0..count {
+            write!(text, " :s :r{i} :a .").unwrap();
+            write!(
+                source,
+                " RULE {{ ?s :r{i} ?to }} WHERE {{ ?s :r{i} ?from . ?from :step ?to }}"
+            )
+            .unwrap();
+            write!(expected, " :s :r{i} :b .").unwrap();
+        }
+        DELTA_INDEXED.with(|c| c.set(0));
+        let actual = compare(&graph(&text), &source, &Limits::default());
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(&expected))
+        );
+        assert_eq!(DELTA_INDEXED.with(std::cell::Cell::get), count);
+    }
+
+    #[test]
+    fn a_variable_predicate_reads_the_whole_publication_window() {
+        let base = graph(":a :gate true . :b :gate true .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :out ?p } WHERE { ?s :gate true FILTER(isIRI(?s)) ?s ?p :value }
+            RULE { :a :one :value } WHERE {}
+            RULE { :b :two :value } WHERE {}";
+        let actual = compare(&base, source, &Limits::default());
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":a :out :one; :one :value . :b :out :two; :two :value ."
+            ))
+        );
+    }
+
+    #[test]
     fn volatile_filters_keep_the_full_pass_evaluation() {
         let base = graph(":a :p :b .");
         for filter in [
@@ -1703,12 +1956,12 @@ mod tests {
             RULE { ?s :reach ?to } WHERE { ?s :reach ?from. ?from :step ?to }";
         let original = triples(&base);
         assert_eq!(compare(&base, source, &Limits::default()).len(), 3);
-        // The query cap allows all productive passes and the settling delta
-        // scan. The join in the settling pass must still use the same counter.
+        // The cap allows all productive passes. The joined scan in the
+        // settling pass must still use the same counter.
         for (limits, message) in [
             (
                 Limits {
-                    max_queries: 10,
+                    max_queries: 7,
                     ..Limits::default()
                 },
                 "Query count",
