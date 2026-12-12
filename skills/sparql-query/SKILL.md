@@ -1311,11 +1311,14 @@ SPARQL Update `USING` identity behavior.
   `FILTER(?a = ?b)` conjunct evaluates each component separately and joins them with a hash join
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
   A mandatory residual equality such as `FILTER(?name = "Alice")` or `FILTER(true = ?flag)`
-  can also seed index scans for an object variable in a single pattern or an acyclic group.
-  Numeric and temporal scan filters retain priority. Strings use a dictionary lookup. Booleans
-  probe both spellings of the value. For numeric and language-tagged keys, the planner can
-  inspect distinct object IDs in its smallest pattern. It declines if the candidate set grows
-  too large. The original FILTER rechecks candidates, so different decimals that round to the
+  can also seed index scans for an object variable in a group of one or two patterns.
+  Larger groups retain their join order to avoid expanding a join before a selective branch.
+  Strings use a dictionary lookup. Booleans probe both spellings of the value. For numeric
+  and language-tagged keys, the planner can inspect distinct object IDs in its smallest
+  pattern. It skips enumeration if that scan already has a pushed predicate and falls back
+  if the candidate set grows too large. Text EXPLAIN shows the bound scans for direct lookups
+  and labels the fallback plan for runtime enumeration. ANALYZE records the probes with
+  their stored terms and IDs. The original FILTER rechecks candidates, so decimals that round to the
   same floating-point value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or

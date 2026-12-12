@@ -2542,7 +2542,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate_seeded(_graph, p, _seeds) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, false, None) {
             trace::set_est(idx, est);
         }
     }

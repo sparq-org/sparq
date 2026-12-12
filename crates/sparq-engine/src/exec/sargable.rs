@@ -283,6 +283,11 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
     None
 }
 
+#[cfg(all(test, feature = "value-join"))]
+thread_local! {
+    pub(super) static SCAN_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
 /// scan of the first pattern that binds the variable) and the residual filters
 /// (applied normally afterwards).
@@ -300,7 +305,10 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
-    for f in filters {
+    let mut free_slots = patterns.len();
+    for (index, f) in filters.iter().enumerate() {
+        #[cfg(all(test, feature = "value-join"))]
+        SCAN_COMPARISONS.set(SCAN_COMPARISONS.get() + 1);
         if let Some((var, cmp)) = extract_sargable(graph, f) {
             if let Some((i, pos)) = patterns
                 .iter()
@@ -308,6 +316,13 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
                 .find_map(|(i, tp)| pattern_var_pos(tp, &var).filter(|_| pat_filters[i].is_none()).map(|pos| (i, pos)))
             {
                 pat_filters[i] = Some((pos, cmp));
+                // Once every scan is filtered, later equalities stay residual.
+                // Keep the original capacity checks under an active budget.
+                free_slots -= 1;
+                if cfg!(feature = "value-join") && free_slots == 0 && !budget::active() {
+                    residual.extend_from_slice(&filters[index + 1..]);
+                    break;
+                }
                 continue;
             }
         }
