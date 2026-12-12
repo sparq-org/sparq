@@ -46,6 +46,15 @@ fn scan_honest() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10
 #[test(should_fail_with = "scan completeness or capacity")]
 fn scan_missing() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],one(), [0,0,0], [0;4]); }
 
+#[test(should_fail_with = "scan completeness or capacity")]
+fn scan_ground_ask_requires_a_live_empty_mapping() {
+    // A ground match binds no variables. Its single storage column stays unbound.
+    let triple = [iri(1), iri(9), iri(10)];
+    let claimed = empty::<2, 1>();
+    ops_core::scan([[iri(2), iri(9), iri(10)], triple], [true; 2], [1; 3], triple, claimed, [0; 2], [0; 2]);
+    ops_core::ask(claimed, false);
+}
+
 #[test(should_fail_with = "scan extra binding")]
 fn scan_extra() { ops_core::scan([[iri(1),iri(9),iri(10)],[iri(2),iri(9),iri(10)],[iri(1),iri(9),iri(10)]],[true,true,true],[0,1,1],[unbound(),iri(9),iri(10)],Table {rows:[[iri(1)],[iri(2)],[iri(3)],[unbound()]],len:3}, [0,1,0], [0,1,0,0]); }
 

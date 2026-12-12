@@ -70,6 +70,7 @@ on:
       - "crates/sparq-merkle-suite/**"
       - "crates/sparq-zk/**"
       - "crates/sparq-zk-compose/**"
+      - "bench/zk-paper/assurance/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zk-query-wasm/**"
       - "js/zk-query/**"
@@ -108,6 +109,7 @@ on:
       - "crates/sparq-merkle-suite/**"
       - "crates/sparq-zk/**"
       - "crates/sparq-zk-compose/**"
+      - "bench/zk-paper/assurance/**"
       - "crates/sparq-zk-query/**"
       - "crates/sparq-zk-query-wasm/**"
       - "js/zk-query/**"
@@ -394,7 +396,7 @@ jobs:
               # ZK-relevant paths — SAME set as the pull_request/push paths filter.
               # sq-5reoy: zk/ narrowed to zk/compose/ (ieee754/xpath externalized, #1599).
               if printf '%s\n' "${changed}" | grep -Eq \
-                '^(crates/sparq-merkle-suite/|zk/noir-query/|crates/sparq-zk/|crates/sparq-zk-compose/|zk/compose/|zk/dual-leaf-v2/|bench/zk-compose/campaigns/|bench/zk-bindings/|crates/sparq-conformance/examples/proof_corpus\.rs$|zk/sparql-evaluator/model/|\.github/workflows/zk-toolchain\.yml$|\.github/actions/noir-toolchain/|scripts/(zk_query_ci\.py|check-zk-toolchain-gate\.py|tests/test_zk_query_ci\.py|tests/test_zk_query_package_ci\.py|tests/test_zk_toolchain_gate\.py)$|crates/sparq-zk-query/|crates/sparq-zk-query-wasm/|js/zk-query/|js/zk-shared/)'; then
+                '^(bench/zk-paper/assurance/|crates/sparq-merkle-suite/|zk/noir-query/|crates/sparq-zk/|crates/sparq-zk-compose/|zk/compose/|zk/dual-leaf-v2/|bench/zk-compose/campaigns/|bench/zk-bindings/|crates/sparq-conformance/examples/proof_corpus\.rs$|zk/sparql-evaluator/model/|\.github/workflows/zk-toolchain\.yml$|\.github/actions/noir-toolchain/|scripts/(zk_query_ci\.py|check-zk-toolchain-gate\.py|tests/test_zk_query_ci\.py|tests/test_zk_query_package_ci\.py|tests/test_zk_toolchain_gate\.py)$|crates/sparq-zk-query/|crates/sparq-zk-query-wasm/|js/zk-query/|js/zk-shared/)'; then
                 zk=true
               else
                 zk=false
