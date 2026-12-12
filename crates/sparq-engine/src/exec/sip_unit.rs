@@ -76,3 +76,38 @@ fn subst_pattern_bails_on_bound_of_substituted_var() {
         "BOUND(?x) on a substituted variable must force the cold fallback"
     );
 }
+
+#[test]
+fn capacity_checks_allow_local_filtering_but_prevent_seeding_a_filtered_branch() {
+    let graph = Graph::load_str("<urn:a> <urn:p> 1, 3 .", "turtle").unwrap();
+    let scan = |subject| GraphPattern::Bgp {
+        patterns: vec![tp(subject, "urn:p", "n")],
+    };
+    let plain = scan("s");
+    let expr = Expression::Less(
+        Box::new(Expression::Variable(var("n"))),
+        Box::new(Expression::Literal(Literal::from(2))),
+    );
+    let union = GraphPattern::Union {
+        left: Box::new(plain.clone()),
+        right: Box::new(GraphPattern::Filter {
+            expr: expr.clone(),
+            inner: Box::new(plain.clone()),
+        }),
+    };
+    let limit = crate::QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    assert!(!requires_capacity_check(&union));
+    budget::with_budget(&limit, || {
+        assert!(!requires_capacity_check(&plain));
+        assert!(requires_capacity_check(&union));
+        let local = LocalVocab::for_dataset(&graph);
+        let run = |p| try_checked_filter_scan(&graph, &local, p, &expr).unwrap();
+        let filtered = run(&plain).unwrap();
+        assert_eq!(filtered.vars, [var("s"), var("n")]);
+        assert_eq!(filtered.rows.len(), 1);
+        assert!(run(&scan("n")).is_none(), "repeated variable needs unification");
+    });
+}

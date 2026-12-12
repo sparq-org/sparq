@@ -1525,8 +1525,9 @@ fn try_capped(
             // Fewer than `cap` rows ⇒ the COMPLETE left result (the contract); the
             // join below is then the full join. Otherwise `l` is a first-rows PROBE.
             let l_complete = l.rows.len() < cap;
-            if l.rows.is_empty() {
-                // Empty complete left: the full join is empty.
+            // An empty left proves the join is empty. A checked right group
+            // must still be evaluated below, even when no key can match.
+            if l.rows.is_empty() && !requires_capacity_check(right) {
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
             // Correlated (SIP) evaluation of the right child seeded from the capped
@@ -2749,6 +2750,13 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
     match p {
         GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
         GraphPattern::Filter { expr, inner } => {
+            // A checked FILTER cannot move across a join, but it can still
+            // consume its own scan without materializing rejected rows.
+            if budget::evaluation_capacity_active() {
+                if let Some(b) = try_checked_filter_scan(graph, local, inner, expr)? {
+                    return Ok(b);
+                }
+            }
             // (sq-zz8z, gh-51) Prefix-scoped-aggregate fast path: a
             // `GRAPH ?g { … } FILTER(STRSTARTS(STR(?g), "prefix"))` (the PSS multi-tenant
             // `usage(prefix)` shape) only needs the named graphs whose IRI starts with `prefix`.

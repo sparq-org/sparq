@@ -26,13 +26,16 @@ type T = (String, String, String);
 /// Run `q` and return its solutions as a SORTED bag of `(var, lexical)` rows —
 /// order-independent (join order is never observable) but exact on bound terms.
 fn result_bag(graph: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
+    sorted_bag(query(graph, &format!("{PFX}{q}")).unwrap())
+}
+
+fn sorted_bag(r: sparq_engine::QueryResult) -> Vec<Vec<(String, String)>> {
     // Unbound cells are recorded with an explicit NUL-delimited sentinel, NOT the empty
     // string: no `Term::to_string()` can ever produce this marker (every bound RDF term
     // serializes as `<iri>`, `"lex"…`, or `_:b` — even the empty literal renders WITH its
     // surrounding quotes), so an unbound slot can never collide with a legitimately bound
     // value. sq-iywur (addresses Copilot review re: empty-string ambiguity).
     const UNBOUND: &str = "\0\u{1}unbound\u{1}\0";
-    let r = query(graph, &format!("{PFX}{q}")).unwrap();
     let vars: Vec<String> = r.vars.iter().map(|v| v.as_str().to_string()).collect();
     let mut bag: Vec<Vec<(String, String)>> = r
         .rows
@@ -544,7 +547,7 @@ fn dp_cheaper_partial_edge_cannot_drop_a_later_comparison() {
     // would split the x+y endpoint, so the DP must reject that cut.
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s ex:p 0 .\n");
     for i in 1..=10 {
-        ttl.push_str(&format!("ex:s ex:q {i} . ex:other{i} ex:q 0 .\n"));
+        ttl.push_str(&format!("ex:s ex:q {i} .\n"));
     }
     for i in 1..=8 {
         ttl.push_str(&format!("ex:t{i} ex:r {i} .\n"));
@@ -566,4 +569,50 @@ fn dp_cheaper_partial_edge_cannot_drop_a_later_comparison() {
         })
         .collect();
     assert_eq!(actual, expected);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_selective_natural_join_precedes_broad_comparison() {
+    use sparq_engine::{
+        count_prepared_with_budget, query_json_prepared_with_budget, query_prepared_with_budget,
+        without_dp_planner, PreparedQuery, QueryBudget,
+    };
+
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!("ex:p{i} ex:country \"US\" .\n"));
+    }
+    for i in 0..10 {
+        ttl.push_str(&format!("ex:p0 ex:award ex:a{i} .\n"));
+    }
+    for i in 0..8 {
+        ttl.push_str(&format!("ex:o{i} ex:serves \"US\" .\n"));
+    }
+    // Each scan fits, but joining countries to offices before restricting
+    // the people to award winners would overflow the working set.
+    let budget = QueryBudget {
+        max_rows: Some(2000),
+        ..Default::default()
+    };
+    let people = "?p ex:country ?x . ?p ex:award ?award .";
+    let offices = "?office ex:serves ?z .";
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for body in [format!("{people} {offices}"), format!("{offices} {people}")] {
+            let q = PreparedQuery::parse(&format!(
+                "{PFX} SELECT ?p ?award ?office WHERE {{ {body} FILTER(?x = ?z) }}"
+            ))
+            .unwrap();
+            let run = || sorted_bag(query_prepared_with_budget(&g, &q, &budget).unwrap());
+            let expected = without_dp_planner(run);
+            assert_eq!(expected.len(), 80);
+            assert_eq!(run(), expected);
+            assert_eq!(count_prepared_with_budget(&g, &q, &budget).unwrap(), 80);
+            let json = query_json_prepared_with_budget(&g, &q, &budget).unwrap();
+            let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), 80);
+        }
+    }
 }

@@ -166,6 +166,89 @@ pub(super) fn pruned_scan_rows<'a>(
     (sort, &rows[start..end])
 }
 
+/// Inspect operands without evaluating a constant before the first match.
+fn comparison_parts(e: &Expression) -> Option<(&Expression, &Expression, CmpOp, CmpOp)> {
+    // (left, right, op-if-var-on-left, op-if-var-on-right)
+    Some(match e {
+        Expression::Greater(l, r) => (l, r, CmpOp::Gt, CmpOp::Lt),
+        Expression::GreaterOrEqual(l, r) => (l, r, CmpOp::Ge, CmpOp::Le),
+        Expression::Less(l, r) => (l, r, CmpOp::Lt, CmpOp::Gt),
+        Expression::LessOrEqual(l, r) => (l, r, CmpOp::Le, CmpOp::Ge),
+        Expression::Equal(l, r) => (l, r, CmpOp::Eq, CmpOp::Eq),
+        _ => return None,
+    })
+}
+
+/// Check a local column comparison on every matching triple, even under
+/// LIMIT. A numeric cache miss can itself be an out-of-range date. Compile
+/// the exact FILTER against the one input column and project only survivors.
+pub(super) fn try_checked_filter_scan(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    expr: &Expression,
+) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Bgp { patterns } = inner else {
+        return Ok(None);
+    };
+    let [tp] = patterns.as_slice() else {
+        return Ok(None);
+    };
+    let var = match comparison_parts(expr) {
+        Some((Expression::Variable(v), Expression::Literal(_), ..))
+        | Some((Expression::Literal(_), Expression::Variable(v), ..)) => v,
+        _ => return Ok(None),
+    };
+    let Some(pos) = pattern_var_pos(tp, var) else {
+        return Ok(None);
+    };
+    if has_quoted_triple_term(tp)
+        || !local.correlation.is_empty()
+        || local.substitute_exists_domains
+    {
+        return Ok(None);
+    }
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
+    if !distinct_pattern_vars(&vars) {
+        return Ok(None);
+    }
+    let mut out = Bindings::unsorted(vars.iter().flatten().cloned().collect(), Vec::new());
+    if unsat || view::default_is_empty() {
+        return Ok(Some(out));
+    }
+    let input = Bindings::unsorted(vec![var.clone()], Vec::new());
+    let condition = compile_expr(expr, &input, local);
+    let mut status: Result<(), String> = Ok(());
+    let _ = graph.store().scan_batches(&pat, None, |scan| {
+        status = scan.rows.iter().enumerate().try_for_each(|(i, triple)| {
+            if i % 1024 == 0 {
+                budget::check_with_width(out.rows.len(), out.vars.len())?;
+            }
+            let spo = scan.to_spo(triple);
+            let value = eval_compiled(graph, local, &input, &[spo[pos]], &condition)?;
+            if effective_boolean(&value, local.ebv_semantics) {
+                let row = vars
+                    .iter()
+                    .zip(spo)
+                    .filter_map(|(v, id)| v.as_ref().map(|_| id));
+                out.rows.push(row.collect());
+            }
+            Ok(())
+        });
+        if status.is_err() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    });
+    status?;
+    Ok(Some(out))
+}
+
 /// Recognises a FILTER of the form `?v OP constant` (or the symmetric
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
@@ -226,15 +309,7 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
             _ => None,
         }
     }
-    // (left, right, op-if-var-on-left, op-if-var-on-right)
-    let (l, r, on_left, on_right): (&Expression, &Expression, CmpOp, CmpOp) = match e {
-        Expression::Greater(l, r) => (l, r, CmpOp::Gt, CmpOp::Lt),
-        Expression::GreaterOrEqual(l, r) => (l, r, CmpOp::Ge, CmpOp::Le),
-        Expression::Less(l, r) => (l, r, CmpOp::Lt, CmpOp::Gt),
-        Expression::LessOrEqual(l, r) => (l, r, CmpOp::Le, CmpOp::Ge),
-        Expression::Equal(l, r) => (l, r, CmpOp::Eq, CmpOp::Eq),
-        _ => return None,
-    };
+    let (l, r, on_left, on_right) = comparison_parts(e)?;
     let num_cmp = |op: CmpOp, t: f64| -> ScanCmp {
         ScanCmp::Num(match op {
             CmpOp::Gt => NumCmp::Gt(t),

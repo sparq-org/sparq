@@ -516,6 +516,23 @@ fn optional_seed_may_expand_early(
     }
 }
 
+/// Skipping a right group or restricting it to left keys can hide a checked
+/// operand on an unmatched row. BGPs and their positive combinations
+/// never evaluate expressions. Even a path can intern a checked endpoint.
+pub(super) fn requires_capacity_check(right: &GraphPattern) -> bool {
+    fn plain_scans(p: &GraphPattern) -> bool {
+        use GraphPattern as G;
+        match p {
+            G::Bgp { .. } => true,
+            G::Join { left, right } | G::Union { left, right } => {
+                plain_scans(left) && plain_scans(right)
+            }
+            _ => false,
+        }
+    }
+    budget::evaluation_capacity_active() && !plain_scans(right)
+}
+
 /// Evaluate the right child once per distinct group of certain IRI keys.
 /// Inner joins return the full bag. OPTIONAL stops once enough complete
 /// solutions have been emitted. Return `None` to use the ordinary join.
@@ -526,11 +543,10 @@ pub(super) fn try_sip_join(
     right: &GraphPattern,
     join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
-    // Seeding the right group can hide a capacity error on an unmatched row.
     if !sip::enabled()
         || left.rows.is_empty()
         || left.rows.len() > SIP_MAX_SMALL_ROWS
-        || budget::evaluation_capacity_active()
+        || requires_capacity_check(right)
     {
         return Ok(None);
     }

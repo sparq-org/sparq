@@ -355,13 +355,12 @@ impl QueryGraph {
         seen == mask
     }
 
-    /// Estimated output cardinality of joining every pattern in the set `s`, under
-    /// the per-variable independence model shared with greedy GOO: the product of
-    /// the single-pattern estimates, divided — for each join variable present in
-    /// `occ ≥ 2` of the patterns — by its distinct-value estimate `occ-1` times
-    /// (each extra pattern that shares the variable is one equi-join, cutting the
-    /// product by the variable's selectivity). The distinct-value estimate is the
-    /// smallest (most selective) over the patterns in `s`.
+    /// Product of scan estimates discounted by shared variables. Natural-only
+    /// plans retain the original minimum distinct count per equality. When
+    /// comparing a natural join with a predicate product, use GOO's larger
+    /// distinct count for each equality and carry the smaller domain forward.
+    /// This divides by all counts except the minimum, independent of the split.
+    /// A lookup on a single key can then reduce a wide scan before the product.
     fn card(&self, s: u64) -> f64 {
         let mut c = 1.0f64;
         let mut m = s;
@@ -373,14 +372,21 @@ impl QueryGraph {
         for v in &self.vars {
             let occ = (v.pats & s).count_ones();
             if occ >= 2 {
-                let mut ndv = f64::INFINITY;
-                for &(p, d) in &v.ndv {
-                    if (s >> p) & 1 == 1 {
-                        ndv = ndv.min(d);
+                let mut counts = v
+                    .ndv
+                    .iter()
+                    .filter(|(p, _)| s & (1 << p) != 0)
+                    .map(|&(_, d)| d.max(1.0));
+                if self.predicates.is_empty() {
+                    let ndv = counts.fold(f64::INFINITY, f64::min);
+                    c /= ndv.powi((occ - 1) as i32);
+                } else {
+                    let mut domain = counts.next().unwrap();
+                    for d in counts {
+                        c /= domain.max(d);
+                        domain = domain.min(d);
                     }
                 }
-                let ndv = ndv.max(1.0);
-                c /= ndv.powi((occ - 1) as i32);
             }
         }
         // Map an overflowed (+∞, the product of many large `est[p]`) or ill-defined

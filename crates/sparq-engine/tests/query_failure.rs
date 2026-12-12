@@ -173,28 +173,147 @@ fn local_filter_checks_temporal_capacity_before_join_reduction() {
             let g = Graph::load_str(&ttl, "turtle").unwrap();
             let g = if compressed { g.into_compressed() } else { g };
             for body in [format!("{group} {siblings}"), format!("{siblings} {group}")] {
-                let q = PreparedQuery::parse(&format!("{prefixes} SELECT ?s WHERE {{ {body} }}"))
-                    .unwrap();
-                let rows = query_prepared_with_budget(&g, &q, &QueryBudget::unlimited())
-                    .unwrap()
-                    .rows;
-                assert_eq!(rows.len(), usize::from(seed == "s"));
-                if seed == "s" {
-                    assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<http://ex/s>");
+                for form in [
+                    format!("SELECT ?s WHERE {{ {body} }}"),
+                    format!("SELECT ?s WHERE {{ {body} }} LIMIT 1"),
+                    format!("ASK {{ {body} }}"),
+                ] {
+                    let q = PreparedQuery::parse(&format!("{prefixes} {form}")).unwrap();
+                    let rows = query_prepared_with_budget(&g, &q, &QueryBudget::unlimited())
+                        .unwrap()
+                        .rows;
+                    assert_eq!(rows.len(), usize::from(seed == "s"));
+                    if form.starts_with("ASK") {
+                        assert_eq!(
+                            sparq_engine::ask_prepared_with_budget(&g, &q, &budget).unwrap_err(),
+                            error.to_string()
+                        );
+                    } else if seed == "s" {
+                        assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<http://ex/s>");
+                    }
+                    assert_eq!(
+                        query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+                        error,
+                        "{form}"
+                    );
+                    assert_eq!(
+                        sparq_engine::count_prepared_with_budget(&g, &q, &budget).unwrap_err(),
+                        error.to_string()
+                    );
+                    assert_eq!(
+                        sparq_engine::query_json_prepared_with_budget(&g, &q, &budget).unwrap_err(),
+                        error.to_string()
+                    );
                 }
-                assert_eq!(
-                    query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
-                    error
-                );
-                assert_eq!(
-                    sparq_engine::count_prepared_with_budget(&g, &q, &budget).unwrap_err(),
-                    error.to_string()
-                );
-                assert_eq!(
-                    sparq_engine::query_json_prepared_with_budget(&g, &q, &budget).unwrap_err(),
-                    error.to_string()
-                );
             }
         }
+    }
+}
+
+fn check_selective_lookup(body: &str, budget: QueryBudget, expected: &[&str]) {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..5000 {
+        ttl.push_str(&format!("ex:s{i} ex:p {i} .\n"));
+    }
+    let q = PreparedQuery::parse(&format!("PREFIX ex: <http://ex/> {body}")).unwrap();
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        let result = query_prepared_with_budget_detailed(&g, &q, &budget).unwrap();
+        let mut actual: Vec<_> = result
+            .rows
+            .iter()
+            .map(|r| r[0].as_ref().unwrap().to_string())
+            .collect();
+        actual.sort();
+        assert_eq!(actual, expected);
+        let count = sparq_engine::count_prepared_with_budget(&g, &q, &budget).unwrap();
+        assert_eq!(count, expected.len());
+        let json = sparq_engine::query_json_prepared_with_budget(&g, &q, &budget).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), count);
+    }
+}
+
+#[test]
+fn temporal_capacity_keeps_single_pattern_filter_selective() {
+    check_selective_lookup(
+        "SELECT ?s WHERE { ?s ex:p ?n FILTER(?n < 2) }",
+        QueryBudget {
+            max_rows: Some(16),
+            temporal_year_range: Some((1900, 2100)),
+            ..QueryBudget::unlimited()
+        },
+        &["<http://ex/s0>", "<http://ex/s1>"],
+    );
+}
+
+#[test]
+fn capacity_checks_allow_expression_free_values_lookup() {
+    let one = r#""1"^^<http://www.w3.org/2001/XMLSchema#integer>"#;
+    for strict_numeric_capacity in [false, true] {
+        let budget = QueryBudget {
+            max_rows: Some(16),
+            temporal_year_range: (!strict_numeric_capacity).then_some((1900, 2100)),
+            strict_numeric_capacity,
+            ..QueryBudget::unlimited()
+        };
+        check_selective_lookup(
+            "SELECT ?n WHERE { VALUES ?s { ex:s1 } ?s ex:p ?n }",
+            budget.clone(),
+            &[one],
+        );
+        check_selective_lookup(
+            "SELECT ?n WHERE { VALUES ?s { ex:s1 } { ?s ex:p ?n } UNION { ?s ex:p ?n } }",
+            budget,
+            &[one, one],
+        );
+    }
+}
+
+#[test]
+fn checked_scan_matches_residual_filter_and_checks_late_operands() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    let mut state = 2918_u64;
+    for i in 0..2048 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ttl.push_str(&format!("ex:s{i} ex:p {} .\n", (state >> 32) % 512));
+    }
+    ttl.push_str(r#"ex:z ex:date "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> ."#);
+    let budget = QueryBudget {
+        max_rows: Some(32),
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        let select = |predicate: &str, expr: &str, budget: &QueryBudget| {
+            let q = PreparedQuery::parse(&format!(
+                "PREFIX ex: <http://ex/> SELECT ?n ?s WHERE {{ ?s {predicate} ?n FILTER({expr}) }}"
+            ))
+            .unwrap();
+            query_prepared_with_budget_detailed(&g, &q, budget).map(|r| r.rows)
+        };
+        for expr in ["?n < 3", "509 <= ?n", "?n = 200"] {
+            // The extra conjunct keeps the reference on the residual path.
+            let residual = format!("({expr}) && true");
+            let expected = select("ex:p", &residual, &QueryBudget::unlimited()).unwrap();
+            assert!(!expected.is_empty() && expected.len() < 32);
+            assert_eq!(select("ex:p", expr, &budget).unwrap(), expected);
+            assert_eq!(
+                select("ex:p", &residual, &budget).unwrap_err(),
+                QueryFailure::Budget(BudgetExceeded::Rows)
+            );
+        }
+        assert_eq!(
+            select("ex:p", "?n >= 0", &budget).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Rows)
+        );
+        // Even a numeric comparison must check the date on the mixed column.
+        assert_eq!(
+            select("?p", "?n < 3", &budget).unwrap_err(),
+            QueryFailure::Capacity(EvaluationCapacity::TemporalYear)
+        );
     }
 }
