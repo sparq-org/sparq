@@ -2147,3 +2147,17 @@ pinning = "Package lock, catalogue, binary and CRS digests"
 records_to = "Node test output"
 featured = false
 status = "ok"
+
+[[benchmark]]
+id = "zkrdf-contracts"
+name = "zkRDF selective disclosure contracts"
+category = "zk"
+measures = "BBS draft vectors, positive answers and verification refusals"
+invoke = "cargo test -p sparq-zkrdf"
+source = "crates/sparq-zkrdf/tests/method.rs"
+dataset = "embedded ground RDF and draft BBS SHA-256 fixtures"
+quiet_box_sensitive = false
+pinning = "draft-irtf-cfrg-bbs-signatures-15 and Cargo.lock"
+records_to = "test output"
+featured = false
+status = "ok"
