@@ -133,8 +133,10 @@ facts or the data-plus-inferred closure for validation), the node-expression
 seams `eval_node_expression(data, shapes, expr, focus) -> Option<Vec<Term>>`,
 `eval_node_expression_with_scope(data, shapes, expr, focus, &scope)` and
 `eval_node_expression_result(data, shapes, expr, focus, &scope) -> Result<Vec<Term>, String>`, and
-the conformance primitive `conforms(data, shapes, shape_node) -> ConformanceCheck`
-(call `.holds(node)` per focus). The W3C harness (`tests/w3c_node_expr.rs`)
+the conformance primitives `conforms(data, shapes, shape_node)` for SHACL 1.0
+result semantics and `conforms_shacl12(data, shapes, shape_node)` for SHACL 1.2.
+Both return a `ConformanceCheck` (call `.holds(node)` per focus) with the `shacl-af`
+feature. The W3C harness (`tests/w3c_node_expr.rs`)
 drives the `sht:EvalNodeExpr` suite in both feature states; a companion
 harness (`tests/w3c_node_expr_constraints.rs`) drives the suite's eight `sht:Validate`
 entries (`sh:expression` / `sh:nodeByExpression`) end-to-end (both self-skip when

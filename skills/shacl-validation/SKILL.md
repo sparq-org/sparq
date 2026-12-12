@@ -11,7 +11,7 @@ JSON, W3C-vocabulary Turtle, or plain text). Covers the full SHACL Core componen
 SHACL-SPARQL (`sh:sparql`, §5.2), and custom SPARQL-based constraint components
 (`sh:ConstraintComponent`, §6).
 
-Use `sh:condition` on a node or property shape to validate only focus nodes that
+In SHACL 1.2, use `sh:condition` on a node or property shape to validate only focus nodes that
 conform to every condition shape. The check uses the same focus node and severity
 policy as the enclosing validation. Failed checks surface through `validate_strict`
 and contribute only diagnostics in `validate`, including when another logical
@@ -19,10 +19,13 @@ member already determines the Boolean result. Only conforming candidates qualify
 for `sh:targetWhere` in validation and focus counting. In disjoint qualified
 cardinality, a candidate that conforms to the qualified shape is checked against
 every sibling shape and any processing failure surfaces.
-With `shacl-af`, the standalone check from `sparq_shacl::conforms` uses the same
-validation context and the SHACL 1.2 severity policy. Its `holds` method returns
-false for processing failures. Legacy `apply_rules` uses SHACL 1.0 conformance for
-rule conditions and node-expression filters, so any validation result blocks the check.
+With `shacl-af`, `sparq_shacl::conforms(data, shapes, shape_node)` treats any
+result as nonconforming. `conforms_shacl12` uses `sh:conformanceDisallows` or the
+default SHACL 1.2 severity set. Both return a `ConformanceCheck` whose `holds`
+method returns `false` on evaluation failure. Use strict validation for admission
+failures. `validate_strict_shacl10`, `conforms` and legacy `apply_rules` ignore
+shape-owned conditions during shape evaluation. `apply_rules` still checks
+conditions on rules and uses SHACL 1.0 conformance for node-expression filters.
 
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the

@@ -62,8 +62,8 @@ pub use imports::{resolve_imports, resolve_shapes_graph, ShapesGraphResolution};
 #[cfg(feature = "shacl-af")]
 pub use rules::{
     apply_rules, apply_rules_in_scope, apply_rules_in_scope_with_model, apply_rules_with_model,
-    conforms, expand, expand_dataset, ConformanceCheck, DatasetExpansion, Destination, GraphScope,
-    Inference,
+    conforms, conforms_shacl12, expand, expand_dataset, ConformanceCheck, DatasetExpansion,
+    Destination, GraphScope, Inference,
 };
 
 use oxrdf::Triple;
@@ -267,6 +267,7 @@ pub fn validate_strict(data: &Graph, shapes: &Graph) -> Result<ValidationReport,
 /// Rejects author-written `VALUES` even for local variables and subqueries that
 /// do not project each pre-bound name. Any validation result prevents
 /// conformance, including results with custom severity IRIs.
+/// Shape evaluation ignores shape-owned `sh:condition`.
 pub fn validate_strict_shacl10(
     data: &Graph,
     shapes: &Graph,

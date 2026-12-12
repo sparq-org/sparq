@@ -122,7 +122,7 @@ pub(crate) fn validate_graph(
         // nested/data-graph focus falls back to the per-focus path unchanged.
         let foci = v.focus_nodes(sid);
         let shape = &shapes.shapes[sid];
-        if shape.conditions.is_empty() {
+        if !v.has_shape_conditions(sid) {
             v.prime_sparql_batch(sid, &foci);
             // Batch SPARQL value expressions over the same unconditional focus set.
             if let Some(idx) = shape.value_expr {
@@ -498,6 +498,13 @@ impl<'a> Validator<'a> {
         self.conforms_at(node, None, sid)
     }
 
+    fn has_shape_conditions(&self, sid: usize) -> bool {
+        // Shape-owned conditions are a SHACL 1.2 feature. Rule-owned conditions
+        // are evaluated separately by the rule executors.
+        matches!(self.severity, SeverityPolicy::Shacl12)
+            && !self.shapes.shapes[sid].conditions.is_empty()
+    }
+
     fn meets_conditions(
         &mut self,
         conditions: &[usize],
@@ -831,7 +838,7 @@ impl<'a> Validator<'a> {
                 return;
             }
         }
-        if !shape.conditions.is_empty()
+        if self.has_shape_conditions(sid)
             && !self.meets_conditions(&shape.conditions, focus, Some(fid))
         {
             self.active_meta = caller_meta;

@@ -249,7 +249,16 @@ fn conditions_check_the_focus_and_respect_the_conformance_severity() {
             sh:condition [ sh:property [ sh:path ex:country; sh:hasValue "US";
                 sh:severity sh:Warning ] ] .
     "#;
-    let report = validate_strict(&data, &graph(definition)).unwrap();
+    let shapes = graph(definition);
+    let legacy = validate_strict_shacl10(&data, &shapes).unwrap();
+    assert_eq!(legacy.results.len(), 2);
+    for node in [iri("a"), iri("b")] {
+        assert!(legacy
+            .results
+            .iter()
+            .any(|r| r.focus_node == node && r.source_shape == iri("Postal")));
+    }
+    let report = validate_strict(&data, &shapes).unwrap();
     assert_eq!(report.results.len(), 1);
     assert_eq!(report.results[0].focus_node, iri("a"));
     assert_eq!(report.results[0].source_shape, iri("Postal"));

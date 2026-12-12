@@ -520,35 +520,61 @@ fn scoped_working_graph(data: &Graph, scope: &GraphScope) -> (Graph, Vec<(Term, 
     (crate::graph_from_triples(triples), named)
 }
 
-/// True iff `focus` **conforms** to the shape identified by `shape_node` in the
-/// `shapes` graph — i.e. validating `focus` against that shape as a standalone
-/// focus node (ignoring the shape's own targets) succeeds with no disallowed
-/// results. `false` if `shape_node` names no parsed shape. This surfaces the `sh:condition` /
-/// `sh:filterShape` conformance primitive for callers (the harness uses it).
+/// Checks standalone focus nodes against `shape_node` using the SHACL 1.0
+/// result policy. Any validation result prevents conformance. Shape evaluation
+/// ignores the shape's own targets and shape-owned `sh:condition`.
 pub fn conforms<'a>(data: &'a Graph, shapes: &Graph, shape_node: &Term) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl10)
+}
+
+/// Checks standalone focus nodes against `shape_node` using SHACL 1.2
+/// conformance. Applies shape-owned `sh:condition` and uses the shapes graph's
+/// `sh:conformanceDisallows` or the default SHACL 1.2 severity set.
+pub fn conforms_shacl12<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl12)
+}
+
+fn conforms_with_policy<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+    severity: SeverityPolicy,
+) -> ConformanceCheck<'a> {
     let mut model = ShapesModel::parse(shapes);
     // Register the target shape on demand: an INLINE anonymous filter shape used by
     // a node expression (`[ sh:minInclusive 3 ]` under `shnex:findFirst`/`matchAll`/
     // `nodesMatching`) is not a top-level root, so `by_node` alone would miss it.
     let sid = model.ensure_shape(shapes, shape_node);
-    ConformanceCheck { data, model, sid }
+    ConformanceCheck {
+        data,
+        model,
+        sid,
+        severity,
+    }
 }
 
-/// A reusable conformance check for one shape (the result of [`conforms`]): call
-/// [`ConformanceCheck::holds`] per focus node. Holding the parsed model lets a
-/// caller test many nodes against the same shape without re-parsing.
+/// A reusable conformance check for one shape, built by [`conforms`] or
+/// [`conforms_shacl12`]. Call [`ConformanceCheck::holds`] per focus node to reuse
+/// the parsed shapes model.
 pub struct ConformanceCheck<'a> {
     data: &'a Graph,
     model: ShapesModel,
     sid: Option<usize>,
+    severity: SeverityPolicy,
 }
 
 impl ConformanceCheck<'_> {
-    /// True iff `focus` conforms to the shape. Processing failures return `false`.
+    /// True iff `focus` conforms to the shape. A failed evaluation or a literal
+    /// shape identifier returns `false`. For shapes graph admission failures,
+    /// use strict validation, such as [`crate::validate_strict`].
     pub fn holds(&self, focus: &Term) -> bool {
         match self.sid {
             Some(sid) => {
-                let severity = SeverityPolicy::Shacl12;
+                let severity = self.severity;
                 crate::functions::with_validation(self.data, &self.model.source, severity, || {
                     crate::eval::conforms_node(self.data, &self.model, sid, focus, severity)
                 })

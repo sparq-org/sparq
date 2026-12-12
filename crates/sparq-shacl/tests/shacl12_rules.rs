@@ -7,6 +7,9 @@ const PREFIX: &str = "@prefix sh: <http://www.w3.org/ns/shacl#> . @prefix ex: <u
 fn graph(s: &str) -> Graph {
     Graph::load_str(&format!("{PREFIX}\n{s}"), "turtle").unwrap()
 }
+fn iri(local: &str) -> Term {
+    NamedNode::new(format!("urn:ex:{local}")).unwrap().into()
+}
 fn run(data: &str, shapes: &str) -> Vec<oxrdf::Triple> {
     rules12::apply_rules(&graph(data), &graph(shapes), None)
         .unwrap()
@@ -215,18 +218,21 @@ fn conditions_include_superclasses_and_processing_failures() {
     assert!(rules12::apply_rules(&graph(""), &bad, None).is_err());
 }
 
+// Severity, shapes graph declaration, and whether Bob conforms under SHACL 1.2.
+const SEVERITY_CASES: [(&str, &str, bool); 3] = [
+    ("ex:Review", "", true),
+    ("sh:Warning", "", false),
+    (
+        "ex:Review",
+        "ex:Settings sh:conformanceDisallows ex:Review .",
+        false,
+    ),
+];
+
 #[test]
 fn rule_conditions_apply_the_callers_severity_policy() {
     let data = graph("ex:alice a ex:Approved .");
-    for (severity, declaration, includes_bob) in [
-        ("ex:Review", "", true),
-        ("sh:Warning", "", false),
-        (
-            "ex:Review",
-            "ex:Settings sh:conformanceDisallows ex:Review .",
-            false,
-        ),
-    ] {
+    for (severity, declaration, includes_bob) in SEVERITY_CASES {
         let shapes = graph(&format!(
             "ex:S sh:targetNode ex:alice, ex:bob ; sh:rule [ a sh:TripleRule ;
                 sh:condition ex:Condition ; sh:subject sh:this ;
@@ -247,6 +253,37 @@ fn rule_conditions_apply_the_callers_severity_policy() {
         );
         assert!(has(&current, "alice", "eligible", "yes"));
         assert_eq!(has(&current, "bob", "eligible", "yes"), includes_bob);
+    }
+}
+
+#[test]
+fn shape_conditions_only_gate_shacl12_validation_and_inference() {
+    let data = graph("ex:alice a ex:Approved, ex:Employee . ex:carol a ex:Employee .");
+    let shapes = graph(
+        "ex:Eligibility sh:targetNode ex:alice, ex:bob, ex:carol ;
+            sh:class ex:Approved ; sh:condition [ sh:class ex:Employee ] ;
+            sh:rule [ a sh:TripleRule ; sh:condition ex:Eligibility ; sh:subject sh:this ;
+                sh:predicate ex:eligible ; sh:object ex:yes ] .",
+    );
+
+    let legacy = sparq_shacl::validate_strict_shacl10(&data, &shapes).unwrap();
+    let current = sparq_shacl::validate_strict(&data, &shapes).unwrap();
+    for (report, expected) in [
+        (legacy, vec![iri("bob"), iri("carol")]),
+        (current, vec![iri("carol")]),
+    ] {
+        assert!(!report.conforms);
+        let mut foci: Vec<_> = report.results.into_iter().map(|r| r.focus_node).collect();
+        foci.sort_unstable_by_key(ToString::to_string);
+        assert_eq!(foci, expected);
+    }
+
+    let legacy = sparq_shacl::apply_rules(&data, &shapes).triples;
+    let current = rules12::apply_rules(&data, &shapes, None).unwrap().triples;
+    for (triples, includes_bob) in [(legacy, false), (current, true)] {
+        assert_eq!(triples.len(), 1 + usize::from(includes_bob), "{triples:?}");
+        assert!(has(&triples, "alice", "eligible", "yes"));
+        assert_eq!(has(&triples, "bob", "eligible", "yes"), includes_bob);
     }
 }
 
@@ -328,6 +365,27 @@ fn validation_node_expressions_inherit_the_callers_severity_policy() {
 }
 
 #[test]
+fn standalone_conforms_rejects_results_at_any_severity() {
+    let data = graph("ex:alice a ex:Approved .");
+    for (severity, declaration, bob_conforms_shacl12) in SEVERITY_CASES {
+        let shapes = graph(&format!(
+            "ex:S a sh:NodeShape ; sh:class ex:Approved ; sh:severity {severity} .
+             {declaration}"
+        ));
+        let legacy = sparq_shacl::conforms(&data, &shapes, &iri("S"));
+        let current = sparq_shacl::conforms_shacl12(&data, &shapes, &iri("S"));
+        assert!(legacy.holds(&iri("alice")), "{severity} / {declaration}");
+        assert!(!legacy.holds(&iri("bob")), "{severity} / {declaration}");
+        assert!(current.holds(&iri("alice")), "{severity} / {declaration}");
+        assert_eq!(
+            current.holds(&iri("bob")),
+            bob_conforms_shacl12,
+            "{severity} / {declaration}"
+        );
+    }
+}
+
+#[test]
 fn standalone_shape_checks_use_the_validation_context() {
     let data = graph("");
     let shapes = graph(
@@ -341,10 +399,17 @@ fn standalone_shape_checks_use_the_validation_context() {
         """ ] .
         "#,
     );
-    let term = |local| Term::from(NamedNode::new(format!("urn:ex:{local}")).unwrap());
-    let check = sparq_shacl::conforms(&data, &shapes, &term("S"));
-    assert!(!check.holds(&term("a")));
-    assert!(check.holds(&term("b")));
+    // The failure is visible directly in both modes, and through the
+    // shape-owned condition only in SHACL 1.2.
+    assert!(sparq_shacl::conforms(&data, &shapes, &iri("S")).holds(&iri("a")));
+    for check in [
+        sparq_shacl::conforms(&data, &shapes, &iri("Condition")),
+        sparq_shacl::conforms_shacl12(&data, &shapes, &iri("Condition")),
+        sparq_shacl::conforms_shacl12(&data, &shapes, &iri("S")),
+    ] {
+        assert!(!check.holds(&iri("a")));
+        assert!(check.holds(&iri("b")));
+    }
 }
 
 #[test]
