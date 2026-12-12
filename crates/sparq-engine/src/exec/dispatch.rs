@@ -1787,8 +1787,7 @@ pub(super) fn eval_bgp_binary_capped(
             seed,
             rows: &seed_all,
         };
-        if let Some(b) =
-            eqjoin::try_eq_component_join(graph, local, patterns, filters, Some(probe))?
+        if let Some(b) = eqjoin::try_capped_component_join(graph, local, patterns, filters, probe)?
         {
             return Ok(b);
         }
@@ -2805,7 +2804,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         // provably safe declines (`Ok(None)`) to the verbatim path below — see the
         // `eqjoin` module docs for the eligibility conditions and the soundness argument.
         #[cfg(feature = "value-join")]
-        if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters, None)? {
+        if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
             return Ok(b);
         }
         return eval_flat_conjunctive(graph, local, &patterns, filters);

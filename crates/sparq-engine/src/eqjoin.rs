@@ -274,18 +274,22 @@ pub(super) struct CappedProbe<'a> {
     pub(super) rows: &'a Bindings,
 }
 
-/// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
-/// (the caller runs the verbatim path). With a cap, the filtered result may be
-/// partial only after that many solutions have passed every residual filter.
-pub(super) fn try_eq_component_join(
+/// Probe a two-component value join in blocks. Only matches that pass
+/// every residual filter count toward the cap.
+pub(super) fn try_capped_component_join(
     graph: &Graph,
     local: &LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
-    capped: Option<CappedProbe<'_>>,
+    CappedProbe {
+        cap,
+        usage,
+        seed,
+        rows,
+    }: CappedProbe<'_>,
 ) -> Result<Option<Bindings>, String> {
     // Captured variables can override a row's key during FILTER evaluation.
-    if capped.is_some() && !local.correlation.is_empty() {
+    if !local.correlation.is_empty() {
         return Ok(None);
     }
     let Some(ComponentJoin {
@@ -294,63 +298,81 @@ pub(super) fn try_eq_component_join(
         residual,
         var_comp,
         edges,
-    }) = component_join_plan(patterns, filters, capped.as_ref().map(|probe| probe.usage))
+    }) = component_join_plan(patterns, filters, Some(usage))
     else {
         return Ok(None);
     };
-    let n_comps = components.len();
     FIRED.with(|f| f.set(f.get() + 1));
 
-    if let Some(CappedProbe {
-        cap, seed, rows, ..
-    }) = capped
-    {
-        let probe = comp_of_pattern[seed];
-        let build = std::mem::take(&mut components[1 - probe]);
-        let (a, b) = &edges[0];
-        let (lv, rv) = if var_comp[a] == probe { (a, b) } else { (b, a) };
-        // Component-local joins and filters may still empty every block.
-        // Materialize the rows on first use and let the index borrow them.
-        let right = std::cell::LazyCell::new(|| {
-            #[cfg(test)]
-            CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
-            eval_flat_conjunctive(graph, local, &build.patterns, build.filters)
+    let probe = comp_of_pattern[seed];
+    let build = std::mem::take(&mut components[1 - probe]);
+    let (a, b) = &edges[0];
+    let (lv, rv) = if var_comp[a] == probe { (a, b) } else { (b, a) };
+    // Component-local joins and filters may still empty every block.
+    // Materialize the rows on first use and let the index borrow them.
+    let right = std::cell::LazyCell::new(|| {
+        #[cfg(test)]
+        CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
+        eval_flat_conjunctive(graph, local, &build.patterns, build.filters)
+    });
+    let mut index = None;
+    let component = &components[probe];
+    let mut chain = CappedChain::new(graph, &component.patterns, &component.filters)?;
+    // A group can combine a probe-only condition and the equality in
+    // one FILTER. Check mandatory probe conjuncts before the lazy build.
+    // The seed scan already ran, so these must stay block residuals.
+    let conjuncts = residual
+        .iter()
+        .filter(|f| matches!(f, Expression::And(..)))
+        .flat_map(top_conjuncts);
+    chain.residual.extend(
+        conjuncts
+            .filter(|c| filter_component(c, &var_comp) == Some(probe))
+            .cloned(),
+    );
+    let result = eval_capped_blocks(graph, local, chain, rows, cap, |block, remaining| {
+        let right = right.as_ref().map_err(Clone::clone)?;
+        if right.rows.is_empty() {
+            return Ok(ControlFlow::Break(()));
+        }
+        let index = index.get_or_insert_with(|| {
+            CappedValueIndex::new(graph, right, right.col(rv).expect("build key"))
         });
-        let mut index = None;
-        let component = &components[probe];
-        let mut chain = CappedChain::new(graph, &component.patterns, &component.filters)?;
-        // A group can combine a probe-only condition and the equality in
-        // one FILTER. Check mandatory probe conjuncts before the lazy build.
-        // The seed scan already ran, so these must stay block residuals.
-        let conjuncts = residual
-            .iter()
-            .filter(|f| matches!(f, Expression::And(..)))
-            .flat_map(top_conjuncts);
-        chain.residual.extend(
-            conjuncts
-                .filter(|c| filter_component(c, &var_comp) == Some(probe))
-                .cloned(),
-        );
-        let result = eval_capped_blocks(graph, local, chain, rows, cap, |block, remaining| {
-            let right = right.as_ref().map_err(Clone::clone)?;
-            if right.rows.is_empty() {
-                return Ok(ControlFlow::Break(()));
-            }
-            let index = index.get_or_insert_with(|| {
-                ValueIndex::new(graph, right, right.col(rv).expect("build key"))
-            });
-            index
-                .probe_capped(graph, local, block, lv, &residual, remaining)
-                .map(ControlFlow::Continue)
-        })?;
-        // Blocks eliminated before probing still need both headers.
-        return Ok(Some(if result.rows.is_empty() {
-            Bindings::unsorted(collect_vars(patterns), vec![])
-        } else {
-            result
-        }));
-    }
+        index
+            .probe_capped(graph, local, block, lv, &residual, remaining)
+            .map(ControlFlow::Continue)
+    })?;
+    // Blocks eliminated before probing still need both headers.
+    Ok(Some(if result.rows.is_empty() {
+        Bindings::unsorted(collect_vars(patterns), vec![])
+    } else {
+        result
+    }))
+}
 
+/// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
+/// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
+/// of the group (residual filters already applied). See the module docs for the
+/// eligibility conditions and the soundness argument.
+pub(super) fn try_eq_component_join(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+) -> Result<Option<Bindings>, String> {
+    let Some(ComponentJoin {
+        components,
+        residual,
+        var_comp,
+        edges,
+        ..
+    }) = component_join_plan(patterns, filters, None)
+    else {
+        return Ok(None);
+    };
+    FIRED.with(|f| f.set(f.get() + 1));
+
+    let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
     for component in components {
         clusters.push(Some(eval_flat_conjunctive(
@@ -792,16 +814,17 @@ pub(super) fn try_literal_seed(
     Ok(Some(result.unwrap_or_else(empty)))
 }
 
-/// One posting per build row, including duplicates. Keep the unkeyable
-/// rows separate so a keyed probe never has to scan the whole build.
-struct ValueIndex<'a> {
+/// Reused across capped probe blocks. The index owns its keys and borrows
+/// build rows directly, so a block can stop partway through a bucket.
+/// Full joins keep their borrowed keys and compact row offsets in `value_join`.
+struct CappedValueIndex<'a> {
     right: &'a Bindings,
     // Keep short posting lists inline without limiting repeated keys.
     keyed: FxHashMap<JKey, SmallVec<[&'a Row; 2]>>,
     hard: Vec<&'a Row>,
 }
 
-impl<'a> ValueIndex<'a> {
+impl<'a> CappedValueIndex<'a> {
     fn new(graph: &Graph, right: &'a Bindings, col: usize) -> Self {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
@@ -879,6 +902,7 @@ impl<'a> ValueIndex<'a> {
 /// [`JKey::Hard`] rows are paired by the exact evaluator against every opposite row
 /// (today's semantics for exactly those rows). Emits `left ++ right` rows; the
 /// caller's residual FILTER pass performs the exact recheck on every emitted pair.
+#[inline(never)]
 fn value_join(
     graph: &Graph,
     local: &LocalVocab,
@@ -893,7 +917,7 @@ fn value_join(
         return Ok(join_bindings(left, right));
     };
     let lkeys: Vec<JKey> = left.rows.iter().map(|r| key_of(graph, r[lc])).collect();
-    let index = ValueIndex::new(graph, &right, rc);
+    let rkeys: Vec<JKey> = right.rows.iter().map(|r| key_of(graph, r[rc])).collect();
 
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
@@ -905,10 +929,19 @@ fn value_join(
     };
 
     // Keyed rows: build on the right, probe with the left.
+    let mut table: FxHashMap<&JKey, Vec<u32>> = FxHashMap::default();
+    for (ri, k) in rkeys.iter().enumerate() {
+        if !matches!(k, JKey::Hard) {
+            table.entry(k).or_default().push(ri as u32);
+        }
+    }
     for (li, lk) in lkeys.iter().enumerate() {
-        if let Some(matches) = index.keyed.get(lk) {
-            for rrow in matches {
-                emit(&mut rows, &left.rows[li], rrow);
+        if matches!(lk, JKey::Hard) {
+            continue;
+        }
+        if let Some(idx) = table.get(lk) {
+            for &ri in idx {
+                emit(&mut rows, &left.rows[li], &right.rows[ri as usize]);
             }
         }
     }
@@ -932,14 +965,17 @@ fn value_join(
             }
         }
     }
-    for rrow in index.hard {
-        let idb = rrow[rc];
+    for (ri, rk) in rkeys.iter().enumerate() {
+        if !matches!(rk, JKey::Hard) {
+            continue;
+        }
+        let idb = right.rows[ri][rc];
         for (li, lk) in lkeys.iter().enumerate() {
             if matches!(lk, JKey::Hard) {
                 continue;
             }
             if pair_true(left.rows[li][lc], idb)? {
-                emit(&mut rows, &left.rows[li], rrow);
+                emit(&mut rows, &left.rows[li], &right.rows[ri]);
             }
         }
     }
@@ -998,6 +1034,17 @@ mod tests {
         assert_eq!(fired(), after, "disabled value-join ran: {q}");
         assert_eq!(on, off, "value-join result differs from the verbatim path: {}", q);
         on
+    }
+
+    fn assert_uncapped_join(g: &Graph, q: &str) -> Vec<Vec<String>> {
+        INDEX_BUILDS.set(0);
+        let rows = assert_on_off_equal(g, q);
+        assert_eq!(
+            INDEX_BUILDS.get(),
+            0,
+            "full join built the capped index: {q}"
+        );
+        rows
     }
 
     /// Asserts the pass does NOT fire (decline witness) and returns the bag.
@@ -1969,6 +2016,7 @@ mod tests {
             let q = format!("{PFX} SELECT ?x WHERE {{ {body} }}");
             // Uncapped cross product with the same three-valued predicate.
             let full = assert_declines(&g, &q.replace("?y = ?x", "!(?y != ?x)"));
+            assert_eq!(assert_uncapped_join(&g, &q), full);
             let before = fired();
             assert_eq!(
                 crate::ask(&g, &format!("{PFX} ASK {{ {body} }}")).unwrap(),
@@ -2047,7 +2095,7 @@ mod tests {
                ?person2 ex:name ?name2 . \
                FILTER(?name = ?name2) }}"
         );
-        let on = assert_on_off_equal(&g, &q);
+        let on = assert_uncapped_join(&g, &q);
         // Independent oracle: `!(?a != ?b)` has the same three-valued keep-set as
         // `?a = ?b` (error stays error, both eliminate) but is NOT a top-level
         // equality conjunct, so it takes the verbatim path.
