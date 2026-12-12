@@ -32,6 +32,21 @@ fn add(c: &Circuit, [x, y]: Point, [u, v]: Point) -> Point {
     ]
 }
 
+// On this curve x² + y² = 1 + D x² y². Thus the complete addition
+// denominators for doubling are u = x² + y² and 2 - u.
+fn double(c: &Circuit, [x, y]: Point) -> Point {
+    let xx = c.mul(x, x);
+    let u = c.input(c.val(xx) + c.val(y).square());
+    c.assert_zero(Some((ONE, y, y)), &[(ONE, xx), (-ONE, u)], ZERO);
+    let xy = c.mul(x, y);
+    let two = Fr::from(2);
+    let a = c.input(two * c.val(xy) * c.val(u).inverse().unwrap_or(ZERO));
+    let b = c.input((c.val(u) - two * c.val(xx)) * (two - c.val(u)).inverse().unwrap_or(ZERO));
+    c.assert_zero(Some((ONE, a, u)), &[(-two, xy)], ZERO);
+    c.assert_zero(Some((-ONE, b, u)), &[(two, b), (-ONE, u), (two, xx)], ZERO);
+    [a, b]
+}
+
 pub(crate) fn key(c: &Circuit, pk: Option<sig::PublicKey>) -> Point {
     let p = pk.map_or_else(EdwardsAffine::generator, |p| p.0);
     let point = [c.input(p.x), c.input(p.y)];
@@ -41,7 +56,7 @@ pub(crate) fn key(c: &Circuit, pk: Option<sig::PublicKey>) -> Point {
     let mut preimage = [c.input(q.x), c.input(q.y)];
     curve(c, preimage);
     for _ in 0..3 {
-        preimage = add(c, preimage, preimage);
+        preimage = double(c, preimage);
     }
     for i in 0..2 {
         c.constrain(point[i], preimage[i]);
@@ -64,9 +79,7 @@ pub(crate) fn verify(
         Fr::from_be_bytes_mod_order(&s.s.into_bigint().to_bytes_be())
     });
     let s = c.input(scalar);
-    let limit = Fr::from_be_bytes_mod_order(&Scalar::MODULUS.to_bytes_be());
-    let s_bits = c.unpack(s, 251, 1);
-    c.range(c.linear(&[(-ONE, s)], limit - ONE), 251);
+    let s_digits = response(c, s);
     let h = c.hash(&[
         c.constant(0x5a4b5349475f4331u64),
         r[0],
@@ -75,32 +88,54 @@ pub(crate) fn verify(
         pk[1],
         message,
     ]);
-    // Multiplying a subgroup point by the canonical full hash already
-    // reduces the challenge modulo L. No quotient witness is required.
-    let [hi, lo] = c.split(h);
-    let mut h_bits = c.unpack(hi, 126, 1);
-    h_bits.extend(c.unpack(lo, 128, 1));
-    let g = EdwardsAffine::generator();
-    let g = [c.constant(g.x), c.constant(g.y)];
-    let minus_pk = [c.linear(&[(-ONE, pk[0])], ZERO), pk[1]];
-    let both = add(c, g, minus_pk);
-    let id = [c.zero(), c.one()];
-    let mut acc = id;
-    for (i, b) in h_bits.into_iter().enumerate() {
-        let a = if i < 3 { c.zero() } else { s_bits[i - 3] };
-        let step = std::array::from_fn(|j| {
-            c.select(
-                b,
-                c.select(a, both[j], minus_pk[j]),
-                c.select(a, g[j], id[j]),
-            )
-        });
-        acc = add(c, add(c, acc, acc), step);
-    }
+    let acc = joint(c, pk, &s_digits, h);
     // Equality with a difference of subgroup points implies R is in it too.
     for i in 0..2 {
         c.implies(required, r[i], acc[i]);
     }
+}
+
+// Both s and L - 1 - s are below 2^252. Their sum is below the field
+// modulus, so this proves the integer inequality s < L without wrap.
+fn response(c: &Circuit, s: W) -> Vec<W> {
+    let limit = Fr::from_be_bytes_mod_order(&Scalar::MODULUS.to_bytes_be());
+    let mut digits = vec![c.zero()];
+    digits.extend(c.unpack(s, 84, 3));
+    c.range(c.linear(&[(-ONE, s)], limit - ONE), 252);
+    digits
+}
+
+// The canonical full hash acts on the subgroup just like its reduction
+// modulo L. Each table entry is [i]G - [j]pk, indexed by 8j + i.
+fn joint(c: &Circuit, pk: Point, s: &[W], h: W) -> Point {
+    let [hi, lo] = c.split(h);
+    // Move the low bit of the high limb into the low limb to make
+    // its width a multiple of three. The high digit range fixes parity.
+    let odd = c.bit(c.word(hi) & 1 != 0);
+    let hi = c.linear(&[(Fr::from(2).inverse().unwrap(), c.sub(hi, odd))], ZERO);
+    let lo = c.linear(&[(ONE, lo), (crate::circuit::pow2(128), odd)], ZERO);
+    let mut digits = c.unpack(hi, 42, 3);
+    digits.extend(c.unpack(lo, 43, 3));
+    assert_eq!(digits.len(), s.len());
+    let minus_pk = [c.linear(&[(-ONE, pk[0])], ZERO), pk[1]];
+    let id = [c.zero(), c.one()];
+    let mut points = Vec::new();
+    for i in 0..8 {
+        let p = EdwardsAffine::generator() * Scalar::from(i);
+        let p = EdwardsAffine::from(p);
+        points.push([c.constant(p.x), c.constant(p.y)]);
+    }
+    for i in 0..56 {
+        points.push(add(c, points[i], minus_pk));
+    }
+    let coordinates = [0, 1].map(|j| c.rom(points.iter().map(|p| p[j]).collect()));
+    let mut acc = id;
+    for (a, b) in s.iter().zip(digits) {
+        let index = c.linear(&[(ONE, *a), (Fr::from(8), b)], ZERO);
+        let step = coordinates.each_ref().map(|rom| c.read(rom, index));
+        acc = add(c, double(c, double(c, double(c, acc))), step);
+    }
+    acc
 }
 
 pub(crate) fn set_root(c: &Circuit, leaf: W, depth: W, index: u64, path: &[Fr]) -> W {
@@ -172,5 +207,64 @@ pub(crate) fn commitment(c: &Circuit, messages: &[W], active: &[W], salt: [u8; 3
     }
     for (expected, b) in state.into_iter().zip(digest.chunks_exact(4)) {
         c.constrain(expected, c.pack(b, 8));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::pow2;
+
+    #[test]
+    fn each_doubling_hint_is_bound_by_its_equation() {
+        let g = EdwardsAffine::generator();
+        for index in 0..3 {
+            let c = Circuit::default();
+            c.perturb_input.set(Some(index));
+            double(&c, [c.constant(g.x), c.constant(g.y)]);
+            assert!(c.check().is_err(), "hint {index}");
+        }
+    }
+
+    #[test]
+    fn radix_eight_matches_native_across_the_limb_boundary() {
+        let g = EdwardsAffine::generator();
+        let pk = EdwardsAffine::from(g * Scalar::from(17));
+        let limit = Fr::from_be_bytes_mod_order(&Scalar::MODULUS.to_bytes_be());
+        let mut code = None;
+        for (s, h) in [
+            (ZERO, ZERO),
+            (ONE, pow2(128) - ONE),
+            (limit - ONE, pow2(128)),
+            (limit - ONE, -ONE),
+        ] {
+            let c = Circuit::default();
+            let digits = response(&c, c.input(s));
+            let wires = joint(&c, [c.input(pk.x), c.input(pk.y)], &digits, c.input(h));
+            let scalar = |v: Fr| Scalar::from_be_bytes_mod_order(&v.into_bigint().to_bytes_be());
+            let expected = EdwardsAffine::from(g * scalar(s) - pk * scalar(h));
+            assert_eq!(wires.map(|w| c.val(w)), [expected.x, expected.y]);
+            c.check().unwrap();
+            let bytes = c.bytecode().0;
+            assert_eq!(code.get_or_insert_with(|| bytes.clone()), &bytes);
+        }
+        for s in [limit, pow2(252) - ONE, -ONE] {
+            let c = Circuit::default();
+            response(&c, c.input(s));
+            assert!(c.check().is_err());
+        }
+    }
+
+    #[test]
+    fn cofactor_check_excludes_identity_and_torsion_coset() {
+        let g = EdwardsAffine::generator();
+        for point in [
+            EdwardsAffine::zero(),
+            EdwardsAffine::new_unchecked(-g.x, -g.y),
+        ] {
+            let c = Circuit::default();
+            key(&c, Some(sig::PublicKey(point)));
+            assert!(c.check().is_err());
+        }
     }
 }

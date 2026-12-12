@@ -605,5 +605,8 @@ Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-eviden
 for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.
 Use boolean terms for effective boolean value, complete string keys for ordering
-and numeric operands for SUM, MIN and MAX. Propagate `Unsupported` and `Capacity`
+and numeric operands for SUM, AVG, MIN and MAX. AVG requires an exact scaled
+quotient. SAMPLE selects the least bound term in canonical identity order.
+Negated property sets on the default graph deduplicate endpoint pairs per
+direction. Propagate `Unsupported` and `Capacity`
 without changing the requested bounds or policy.

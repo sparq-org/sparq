@@ -20,11 +20,11 @@ outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidenc
 | Grouping and numeric output | `Context::group`, `aggregate`, `scalar::numeric` |
 | Hashes and private reads | `Circuit::sponge`, `sha`, `rom`, `read` |
 
-See [design and limits](../../research/zk-direct-acir.md) and [coverage](coverage.json).
+Use exact decimal AVG, canonical SAMPLE and default graph negated sets within the [profile](../../research/zk-direct-acir.md). See [coverage](coverage.json).
 Run `cargo test -p sparq-zk-acir` and the pinned live tests with `cargo test -p sparq-zk-acir -- --ignored`.
 Build `cargo build --release -p sparq-zk-acir --example campaign` first for paired measurements.
 With Python 3, msgpack, `CARGO_TARGET_DIR` and the CRS in `/tmp/sparq_noir_query_crs`, run
 `python3 crates/sparq-zk-acir/examples/measure.py /tmp/acir-results` from the repository root.
 Use a fresh output directory per build. Repeat the same command to resume, or select cases with `--cases REGEX`.
-Use `--admission` for an inventory or `--controls` for native negative checks alone.
+Use `--admission` for host inventory, `--controls` for altered inputs or `--path acir` / `--path noir` for one backend.
 Use `--gates-only` to collect deterministic counts without proving. Add `--attribute` for per-gadget costs.

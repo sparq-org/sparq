@@ -284,6 +284,101 @@
       "reason": "STRSTARTS is not yet supported by the query method"
     },
     {
+      "id": "e2-ask-covering-clean",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-covering-returned",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-return-outside-period",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-no-bank-record",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-stale-record",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-period",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-account",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-no-completeness-statement",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-issuer",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-forged-issuer-claim",
+      "status": "refused",
+      "reason": "invalid query-method input: issuer authorization set"
+    },
+    {
+      "id": "e2-ask-overlap-both",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-overlap-returned-only",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-records-3",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-ask-probe-rows-2x4",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-payments-4",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-rows-2x5",
+      "status": "refused",
+      "reason": "capacity refusal: operator output"
+    },
+    {
+      "id": "e2-ask-probe-payments-5",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-payments-6",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-ask-probe-payments-7",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
       "id": "e2-ask-clean",
       "status": "admitted",
       "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
@@ -294,6 +389,101 @@
       "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
     },
     {
+      "id": "e2-select-covering-clean",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-covering-returned",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-return-outside-period",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-no-bank-record",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-stale-record",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-period",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-account",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-no-completeness-statement",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-issuer",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-forged-issuer-claim",
+      "status": "refused",
+      "reason": "invalid query-method input: issuer authorization set"
+    },
+    {
+      "id": "e2-select-overlap-both",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-overlap-returned-only",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-records-3",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-select-probe-rows-2x4",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-payments-4",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-rows-2x5",
+      "status": "refused",
+      "reason": "capacity refusal: operator output"
+    },
+    {
+      "id": "e2-select-probe-payments-5",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-payments-6",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-select-probe-payments-7",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
       "id": "e2-select-clean",
       "status": "admitted",
       "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
@@ -302,6 +492,16 @@
       "id": "e2-select-returned",
       "status": "admitted",
       "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-universal-overlap-both",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
+    },
+    {
+      "id": "e2-universal-overlap-returned-only",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
     },
     {
       "id": "e2-universal-clean",
@@ -455,13 +655,13 @@
     },
     {
       "id": "corpus-aggregate-average-value",
-      "status": "refused",
-      "reason": "ACIR aggregate is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "885dc6bc6ffe9c094610d9f031d64e8738f4049fb69012141125078687f78716"
     },
     {
       "id": "corpus-aggregate-sample-unambiguous",
-      "status": "refused",
-      "reason": "ACIR aggregate is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "1598def00b2c3aece15e210ea912f89c1efb0718f6dffb1cd0dddae8e063bbee"
     },
     {
       "id": "corpus-aggregate-group-concat-unambiguous",
@@ -530,8 +730,8 @@
     },
     {
       "id": "corpus-path-negated-set",
-      "status": "refused",
-      "reason": "ACIR closed operator is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726"
     },
     {
       "id": "corpus-term-types",
@@ -880,18 +1080,18 @@
     },
     {
       "id": "corpus-path-negated-duplicate-forward",
-      "status": "refused",
-      "reason": "ACIR closed operator is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "f4c6e5ef1e5469bcb5f0adadb1947e3573b6a26e1e4aa8af4ab42a642b0b99c5"
     },
     {
       "id": "corpus-path-negated-duplicate-reverse",
-      "status": "refused",
-      "reason": "ACIR closed operator is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726"
     },
     {
       "id": "corpus-path-negated-both-orientations",
-      "status": "refused",
-      "reason": "ACIR closed operator is not yet supported by the query method"
+      "status": "admitted",
+      "plan": "6944c33239ed73a90b888833466bffc4550a2d658f7866702c9e7f95fd14bc75"
     },
     {
       "id": "corpus-exists-mixed-arithmetic-boolean",

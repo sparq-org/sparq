@@ -22,6 +22,8 @@ pub(crate) struct Circuit {
     values: RefCell<Vec<Fr>>,
     constants: RefCell<HashMap<Fr, W>>,
     private: RefCell<Vec<W>>,
+    #[cfg(test)]
+    pub perturb_input: Cell<Option<usize>>,
     public: Cell<u32>,
     ops: RefCell<Pack>,
     count: Cell<usize>,
@@ -76,7 +78,16 @@ impl Circuit {
         w
     }
     pub fn input(&self, x: impl Into<Fr>) -> W {
-        let w = self.wire(x.into());
+        let x = x.into();
+        // Test an isolated hint equation while deriving all later hints
+        // from the changed value, just as a prover could.
+        #[cfg(test)]
+        let x = if self.perturb_input.get() == Some(self.private.borrow().len()) {
+            x + ONE
+        } else {
+            x
+        };
+        let w = self.wire(x);
         self.private.borrow_mut().push(w);
         w
     }
@@ -122,18 +133,15 @@ impl Circuit {
             p.uint(b.0);
         }
         // bb expects a single coefficient per wire.
-        let mut terms = [(ZERO, W(0)); 4];
-        let mut n = 0;
-        for &(q, w) in linear {
-            if let Some(pair) = terms[..n].iter_mut().find(|(_, x)| *x == w) {
-                pair.0 += q;
-            } else {
-                terms[n] = (q, w);
-                n += 1;
-            }
-        }
-        let terms = &mut terms[..n];
+        let mut terms = linear.to_vec();
         terms.sort_unstable_by_key(|(_, x)| x.0);
+        terms.dedup_by(|(q, w), (r, v)| {
+            if w != v {
+                return false;
+            }
+            *r += *q;
+            true
+        });
         p.array(terms.iter().filter(|(q, _)| *q != ZERO).count());
         for &(q, w) in terms.iter() {
             if q != ZERO {
@@ -170,6 +178,9 @@ impl Circuit {
     pub fn forbid(&self, a: W, b: W) {
         self.assert_zero(Some((ONE, a, b)), &[], ZERO);
     }
+    pub fn zero_unless(&self, flag: W, w: W) {
+        self.assert_zero(Some((ONE, flag, w)), &[(-ONE, w)], ZERO);
+    }
     pub fn bit(&self, x: bool) -> W {
         let w = self.input(x);
         self.assert_zero(Some((ONE, w, w)), &[(-ONE, w)], ZERO);
@@ -182,26 +193,13 @@ impl Circuit {
         if terms.len() == 1 && terms[0].0 == ONE && bias == ZERO {
             return terms[0].1;
         }
-        let n = terms.len().min(3);
-        let mut a = [(ZERO, W(0)); 4];
-        a[..n].copy_from_slice(&terms[..n]);
-        let mut y = bias;
-        for &(q, x) in &terms[..n] {
-            y += q * self.val(x);
-        }
-        let mut out = self.wire(y);
-        a[n] = (-ONE, out);
-        self.assert_zero(None, &a[..n + 1], bias);
-        for chunk in terms[n..].chunks(2) {
-            a[0] = (ONE, out);
-            for (i, &(q, w)) in chunk.iter().enumerate() {
-                a[1 + i] = (q, w);
-                y += q * self.val(w);
-            }
-            out = self.wire(y);
-            a[chunk.len() + 1] = (-ONE, out);
-            self.assert_zero(None, &a[..chunk.len() + 2], ZERO);
-        }
+        // One expression lets bb carry partial sums on the shifted wire.
+        // Every coefficient still belongs to the original field identity.
+        let out = self.wire(terms.iter().fold(bias, |v, &(q, w)| v + q * self.val(w)));
+        let mut equation = Vec::with_capacity(terms.len() + 1);
+        equation.extend_from_slice(terms);
+        equation.push((-ONE, out));
+        self.assert_zero(None, &equation, bias);
         out
     }
     pub fn sum(&self, ws: impl IntoIterator<Item = W>) -> W {
@@ -426,8 +424,9 @@ mod tests {
         // Expose each result so the verifier checks the claim even when bb
         // computes intermediate values itself.
         let c = Circuit::default();
-        let public = std::array::from_fn::<_, 5, _>(|_| c.public(ZERO));
+        let public = std::array::from_fn::<_, 6, _>(|_| c.public(ZERO));
         let selected = c.select(c.input(1), c.input(12), c.input(7));
+        let wide = c.pack(&(0..31).map(|i| c.input(i)).collect::<Vec<_>>(), 8);
         let byte = c.input(255);
         c.range(byte, 8);
         let permutation = c.permute([1, 2, 3, 4].map(|x| c.input(x)));
@@ -436,6 +435,7 @@ mod tests {
         let read = c.read(&rom, c.input(1));
         let cases = [
             ("AssertZero", selected),
+            ("AssertZero shifted sum", wide),
             ("RANGE", byte),
             ("Poseidon2Permutation", permutation[0]),
             ("Sha256Compression", compression[0]),
@@ -493,6 +493,17 @@ mod tests {
         let c = Circuit::default();
         assert_eq!(c.val(c.hash(&[])), poseidon2::hash(&[]));
         c.check().unwrap();
+    }
+
+    #[test]
+    fn wide_linear_combines_repeated_terms_before_emission() {
+        let c = Circuit::default();
+        let mut words: Vec<_> = (1..=31).map(|i| c.input(i)).collect();
+        words.extend([words[0], words[0], words[3]]);
+        let sum = c.sum(words);
+        assert_eq!(c.val(sum), Fr::from(502));
+        c.check().unwrap();
+        assert_eq!(c.stats.borrow()["AssertZero"], 1);
     }
 
     #[test]

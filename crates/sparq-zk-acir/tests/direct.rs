@@ -363,3 +363,46 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
         matches!(emit(&f.plan,Some(changed)),Err(Error::Invalid(ref why)) if why.ends_with("issuer"))
     );
 }
+
+#[test]
+fn exact_average_and_canonical_sample_match_the_shared_trace() {
+    for query in [
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 1 4 } }",
+        "SELECT (AVG(DISTINCT ?x) AS ?a) WHERE { VALUES ?x { -3 -3 4 } }",
+        "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { UNDEF } }",
+        "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:a>) (2 <urn:b>) (3 UNDEF) } }",
+        "SELECT (SAMPLE(?x) AS ?s) WHERE { VALUES (?i ?x) { (1 <urn:b>) (2 <urn:a>) (3 UNDEF) } }",
+    ] {
+        let f = with_object(query, "<urn:o>");
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        assert!(!f.noir_toml().unwrap().is_empty());
+        f.controls();
+    }
+    let mut x = catalogue("bgp");
+    x["query"] = "SELECT (AVG(?x) AS ?a) WHERE { VALUES ?x { 0 0 1 } }".into();
+    assert!(matches!(
+        Fixture::new(&x),
+        Err(Error::Capacity(_) | Error::EvaluationCapacity)
+    ));
+}
+
+#[test]
+fn negated_sets_deduplicate_per_direction_and_preserve_union_bags() {
+    let mut x = catalogue("bgp");
+    x["sources"] = serde_json::json!(["<urn:a> <urn:p> <urn:b> .
+        <urn:a> <urn:q> <urn:b> .
+        <urn:b> <urn:r> <urn:a> .
+        <urn:a> <urn:excluded> <urn:c> ."]);
+    x["bounds"]["quadsPerCredential"] = 8.into();
+    for query in [
+        "SELECT ?x { <urn:a> !(<urn:excluded>|^<urn:excluded>) ?x }",
+        "SELECT ?x { ?x !<urn:excluded> ?x }",
+    ] {
+        x["query"] = query.into();
+        let f = Fixture::new(&x).unwrap();
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+        f.controls();
+    }
+}

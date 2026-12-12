@@ -78,26 +78,32 @@ impl Text {
         if lex.len() > cap {
             return Err(Error::Capacity("ACIR lexical bytes".into()));
         }
-        let live: Vec<_> = (0..cap).map(|j| c.bit(j < lex.len())).collect();
+        // The end markers are one-hot. Subtracting them in order gives
+        // the unique live prefix, so shifts need no separate range checks.
+        let end: Vec<_> = (0..=cap).map(|j| c.bit(j == lex.len())).collect();
+        Ok(Self::checked(c, lex, end))
+    }
+
+    fn checked(c: &Circuit, lex: &[u8], end: Vec<W>) -> Self {
+        let cap = end.len() - 1;
+        c.fix(c.sum(end.iter().copied()), 1);
         let mut bytes = Vec::new();
-        let mut end = Vec::new();
-        let mut prev = c.one();
-        for (j, &flag) in live.iter().enumerate() {
-            c.forbid(c.not(prev), flag);
-            end.push(c.sub(prev, flag));
-            prev = flag;
+        let mut live = Vec::new();
+        let mut flag = c.one();
+        for (j, &stop) in end[..cap].iter().enumerate() {
+            flag = c.sub(flag, stop);
+            live.push(flag);
             let b = c.input(lex.get(j).copied().unwrap_or_default());
             c.range(b, 8);
-            c.forbid(c.not(flag), b);
+            c.zero_unless(flag, b);
             bytes.push(b);
         }
-        end.push(prev);
-        Ok(Self {
+        Self {
             bytes,
             len: c.sum(live.iter().copied()),
             live,
             end,
-        })
+        }
     }
 
     // A frame is kind || len32 || bytes || suffix. Use the unique lexical
@@ -170,6 +176,18 @@ impl Text {
             }
         }
         if factored {
+            // Suffix words, shifts and final chunk markers use the same
+            // chunk flags, derived from the already checked end position.
+            let flags: Vec<_> = (0..=(4 + self.bytes.len()) / 31)
+                .map(|index| {
+                    c.sum(
+                        self.end
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(j, &w)| ((4 + j) / 31 == index).then_some(w)),
+                    )
+                })
+                .collect();
             let translate = |coefficients: &[Vec<(Fr, W)>]| {
                 let mut shifted = vec![vec![]; chunks];
                 let tails: Vec<_> = coefficients
@@ -178,13 +196,7 @@ impl Text {
                     .filter(|(_, terms)| !terms.is_empty())
                     .map(|(k, terms)| (k, c.linear(terms, ZERO)))
                     .collect();
-                for index in 0..=(4 + self.bytes.len()) / 31 {
-                    let flag = c.sum(
-                        self.end
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(j, &w)| ((4 + j) / 31 == index).then_some(w)),
-                    );
+                for (index, &flag) in flags.iter().enumerate() {
                     for &(k, tail) in &tails {
                         if let Some(slot) = shifted.get_mut(index + k) {
                             slot.push((ONE, c.mul(flag, tail)));
@@ -380,6 +392,20 @@ pub(crate) fn object(c: &Circuit, t: Option<&Term>, cap: usize) -> Result<Openin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn end_markers_and_inactive_bytes_are_checked() {
+        for (bytes, markers, valid) in [
+            ([1, 0], [false, true, false], true),
+            ([1, 2], [false, true, false], false),
+            ([0, 0], [false; 3], false),
+            ([0, 0], [true, false, true], false),
+        ] {
+            let c = Circuit::default();
+            Text::checked(&c, &bytes, markers.map(|b| c.bit(b)).to_vec());
+            assert_eq!(c.check().is_ok(), valid);
+        }
+    }
+
     #[test]
     fn packed_frame_matches_suite_and_rejects_the_next_byte() {
         for (cap, n) in [

@@ -43,14 +43,15 @@ The direct path runs bb with the query method's ZK UltraHonk target `noir-recurs
 
 The circuit builder evaluates each arithmetic identity and range check as it emits it.
 Permutation and SHA compression outputs are computed directly on the constrained
-inputs. Linear expressions reserve a wire for the result and fit the arithmetic gate.
+inputs. Linear expressions combine coefficients by wire before serialization.
+One identity allows bb to carry long sums across adjacent arithmetic rows.
 Boolean checks, gated equality and inverse-based zero tests are explicit. Comparisons
 use bounded differences with a borrow bit. A field split constrains both limbs, their
 recomposition and the strict modulus bound before ordering or byte conversion.
 Poseidon2 and SHA compression use the corresponding black boxes. For larger destination
-tables a single constrained routing index feeds column ROMs. Small tables use direct
-conditional equality. The selection is fixed by table shape. Gate comparisons in the
-external experiment cover the switch on the payment join and issuer-scoped ASK.
+tables with enough candidates a single routing index reads the reverse source and
+each column from ROM. Other shapes use direct conditional equality. The selection
+depends only on table shape.
 
 ## Authentication and assembly
 
@@ -60,8 +61,10 @@ leaf salts, and selects the padded Merkle root for the actual count. Subject and
 predicate resource digests match the Noir digest-opening ABI. Object frames use
 a prefix of bounded bytes, a unique end position, typed suffixes and the suite's
 chunk alignment. Long-object profiles derive one-hot chunk and offset selectors
-from the same end marker. The offset positions the suffix locally and the chunk
-moves it into place. This shares suffix work across all chunks with the same offset.
+from the same end marker. Subtracting the one-hot end markers from one gives
+the unique active prefix. Each byte is range checked once and zero outside
+that prefix. Suffix insertion, alignment and the final chunk reuse the same
+chunk flags and offset sums.
 Inactive rows make no contribution. There is no independent hint
 for an inactive message, graph, result or authorization claim. Leading active slots
 determine the exact SHA input length, padding and block count.
@@ -78,9 +81,16 @@ The suite signs on Baby Jubjub. The embedded-curve MSM and addition black boxes
 operate on Grumpkin, so using them would change the signature relation. The direct
 emitter uses complete Edwards addition in the circuit field. An on-curve preimage
 under cofactor multiplication proves subgroup membership, and the identity key is
-excluded. The response is canonical below the scalar modulus. A joint double-and-add
-computes the difference of the two scalar multiples, which also puts the required
-nonce in the subgroup. The full canonical hash exponent has the same action on a
+excluded. The response and its complement to the scalar modulus minus one are
+both below `2^252`. Their sum cannot wrap in the field, proving the strict scalar
+bound. A radix-eight joint multiplication reads `[i]G - [j]PK` from coordinate
+ROMs. The generator multiples are constants. Complete additions constrain the
+remaining entries. The low bit of the high hash limb moves to the low limb,
+with bounded digit recomposition fixing that bit and preserving every hash bit.
+For doubling, the curve equation gives denominators `u = x² + y²` and `2 - u`.
+Cross multiplication checks both coordinates using the same complete denominators.
+The resulting difference of subgroup points also puts the required nonce in the
+subgroup. The full canonical hash exponent has the same action on a
 subgroup point as its reduction modulo the subgroup order. In disclosed mode the
 existing verifier checks the signatures and the circuit binds the disclosed messages
 and keys. A hidden signature is checked in the circuit.
@@ -103,6 +113,19 @@ must receive exactly one candidate. Thus multiplicities, including duplicates af
 projection, are fixed. For a scan, candidates with identical RDF identities may
 share a destination. Strict destination order prevents splitting them, first
 occupancy fixes payloads, and a destination cannot exist without a hit.
+
+In the indexed version each candidate reads a single destination. Inactive
+candidates have index zero. Inactive destinations have an impossible source
+index. A live bag candidate must read its own position back. For sets, every
+live candidate must match the destination identity and read a source no later
+than itself. A hit means a live candidate reads its own position. Each
+destination can contribute at most one hit, so equality with the live destination
+count gives every live destination exactly one hit. That hit supplies the
+complete payload. For sets this forces the earliest matching source. A default
+graph negated property set filters every excluded predicate before routing
+endpoint pairs. Each direction deduplicates separately and UNION preserves
+multiplicity across directions.
+
 Joins enumerate all compatible pairs. Conditional presence, anti-joins and semi-joins
 range over the entire other input. DISTINCT removes only adjacent equals in canonical
 order. Slice applies public offsets and limits to that order. An EXISTS capture over the unit mapping can only use the first mapping.
@@ -117,8 +140,13 @@ reads may be shared for identical wires and liveness. The request verifier suppl
 canonical constant keys. FILTER and Boolean BIND distinguish false from error.
 Grouping takes the first row of each key identity, checks every member, and still
 emits the global group on empty input. DISTINCT counts compare prior members.
-Numeric extrema break ties in term order. SUM bounds each partial sum and reparses
-the canonical integer or decimal spelling. ASK is the first result liveness bit.
+Numeric extrema break ties in term order. SAMPLE takes the least bound identity
+under the same canonical ordering, regardless of other columns. SUM and AVG
+bound each partial sum and reparse the canonical output. Nonempty AVG checks
+that the scaled decimal quotient times the count equals the scaled sum.
+The signed magnitude and count bounds keep this product below the field
+modulus. A zero count returns integer zero. A mix of unbound and numeric
+operands yields an unbound average. ASK is the first result liveness bit.
 SELECT checks every public row and the exact length after clearing comparison keys.
 
 ## Limits and evidence
@@ -135,8 +163,9 @@ when parsing values. Numeric reads accept up to 32 lexical bytes and up to
 18 fractional digits, including trailing zeros. A dateTime read requires whole
 seconds and a final `Z`. Ordering needs a complete string key, while equality
 can use RDF identity even for a prefix key. Effective boolean value requires a
-boolean operand. Aggregates are limited to COUNT, SUM, MIN and MAX. For the last
-three, any bound operand must be numeric.
+boolean operand. The profile supports COUNT and SAMPLE. SUM, AVG, MIN and MAX
+require numeric bound operands. AVG refuses quotients outside the exact decimal
+profile. Default graph negated property sets are supported in either direction.
 
 These checks report `Unsupported` for excluded forms and `Capacity` for exceeded
 numeric or key limits. They leave the corresponding constraints in the program
@@ -160,10 +189,33 @@ reconstruction and challenge consumption. Each proof job checks the verifier-der
 key and public bytes and verifies before appending a record. The first repetition
 also runs four negative controls per implementation. The campaign checks named
 admissions against the manifest and catalogue plan hashes against the Node assets.
-An interrupted run resumes from complete JSON lines with the same binary.
+An interrupted run resumes from the last published JSONL checkpoint with
+the same executable, fixtures, environment and revision. A refusal stops that
+case on that backend only. A failed process is retried on resume. The driver
+checks the public statement digest across paths and repetitions and the key
+digest within each backend and plan. Admission means host preparation only.
+The issuer-scoped controls use a fixed trust roster, including a second issuer.
+The payment cases are synthetic adaptations with fixed public buckets.
 
 Use `--attribute` with a narrow `--cases` filter to include bb's per-opcode gate
 accounting. The script assigns Noir costs to the nearest mapped library frame and
 direct costs to emitter sections. Shared hash and ABI costs can move between
 categories. A timing run should use a separate directory without attribution.
 Use `--path acir` or `--path noir` to schedule one side of a pair at a time.
+
+## Below ACIR
+
+The [UltraCircuitBuilder experiment](../proof-methods/ultra-range/README.md)
+measures isolated opcode families against the pinned builder. It also proves
+the same public packing relation with ACIR, the native dyadic range helper and
+a small range tag on each existing packing wire. Tagging reuses a wire already
+in the trace. The experiment checks the verifier key across witnesses and
+rejects an invalid byte even when the packed value is unchanged.
+
+Keep this implementation separate. The packing experiment isolates a cost
+that can change padding for a byte-heavy circuit. A query mixes range checks
+with hashes, memory operations and authentication. A query-level benefit
+would depend on its actual padding boundary and which witnesses already have
+a trace occurrence. The evidence does not justify maintaining a second query
+builder and verification key pipeline. The pinned embedded curve gates also
+cannot implement the suite's Edwards relation.

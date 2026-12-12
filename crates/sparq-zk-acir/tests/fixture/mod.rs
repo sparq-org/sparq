@@ -12,7 +12,7 @@ use sparq_zk_query::{
     plan::{EnvelopeFeatures, Plan},
     plan_closed,
     statement::{self, Layout, Statement},
-    witness::EnvelopeWitness,
+    witness::{self, EnvelopeWitness},
     Error,
 };
 
@@ -97,6 +97,18 @@ impl Fixture {
         let plan = plan(x)?;
         let mut credentials = vec![];
         let mut policy = PolicyInput::default();
+        // The issuer-scoped controls pin the verifier's complete roster,
+        // including the other trusted bank, before signing any document.
+        let roster = x["roster"].as_object();
+        if let Some(roster) = roster {
+            for (name, seed) in roster {
+                policy.trust_members.push(envelope_policy::TrustMember {
+                    issuer: oxrdf::NamedNode::new(name).unwrap(),
+                    verification_method: oxrdf::NamedNode::new(format!("{name}#key-1")).unwrap(),
+                    key: sig::SecretKey::from_seed(seed.as_u64().unwrap()).public_key(),
+                });
+            }
+        }
         let mut issuers = Vec::new();
         let mut cells = Vec::new();
         for (i, source) in x["sources"]
@@ -112,13 +124,12 @@ impl Fixture {
             if let Some(date) = x["created"].as_str() {
                 config+=&format!("<urn:proof> <http://purl.org/dc/terms/created> \"{date}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
             }
-            let key = sig::SecretKey::from_seed(
-                19 + if plan.envelope_features().status {
-                    i as u64
-                } else {
-                    0
-                },
-            );
+            let seed = match roster {
+                Some(roster) => roster[issuer].as_u64().unwrap(),
+                None if plan.envelope_features().status => 19 + i as u64,
+                None => 19,
+            };
+            let key = sig::SecretKey::from_seed(seed);
             let mut source = doc.to_owned();
             if !doc.contains("credentials#VerifiableCredential>") {
                 source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
@@ -146,11 +157,13 @@ impl Fixture {
             };
             let member = cred.trust_member()?;
             issuers.push(SuiteEncoder.encode(&member.issuer.clone().into())?);
-            if !policy.trust_members.iter().any(|m| {
-                m.issuer == member.issuer
-                    && m.verification_method == member.verification_method
-                    && m.key == member.key
-            }) {
+            if roster.is_none()
+                && !policy.trust_members.iter().any(|m| {
+                    m.issuer == member.issuer
+                        && m.verification_method == member.verification_method
+                        && m.key == member.key
+                })
+            {
                 policy.trust_members.push(member);
             }
             cells.push(cred.cells_with_profile(i as u32, plan.opening_profile())?);
@@ -167,25 +180,44 @@ impl Fixture {
         let evidence = make_evidence(&plan, &credentials, &mut policy)?;
         let dataset = credential::assemble_dataset(&cells, &issuers, DIGEST)?;
         let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
-        let statement = Statement {
-            request_digest: DIGEST,
-            input_commitment: credential::dataset_commitment(&credentials, SALT)?,
-            signature_mode: 1,
-            result: trace.result.clone(),
-        };
-        let envelope = envelope_policy::derive(&policy)?.into();
-        let public = statement::public_input_bytes(
-            &Layout::new(&plan)
-                .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)?,
-        );
-        Ok(Self {
+        let mut fixture = Self {
             plan,
             credentials,
             trace,
             policy,
-            public,
+            public: Vec::new(),
             evidence,
-        })
+        };
+        fixture.reconstruct()?;
+        Ok(fixture)
+    }
+    pub fn reconstruct(&mut self) -> Result<(), Error> {
+        let statement = Statement {
+            request_digest: DIGEST,
+            input_commitment: credential::dataset_commitment(&self.credentials, SALT)?,
+            signature_mode: 1,
+            result: self.trace.result.clone(),
+        };
+        let envelope = envelope_policy::derive(&self.policy)?.into();
+        self.public = statement::public_input_bytes(
+            &Layout::new(&self.plan)
+                .reconstruct_authenticated_with_envelope(&self.plan, &statement, &envelope)?,
+        );
+        Ok(())
+    }
+    pub fn noir_toml(&self) -> Result<String, Error> {
+        witness::prover_toml_enveloped(
+            &self.plan,
+            &self.credentials,
+            &self.trace,
+            DIGEST,
+            SALT,
+            witness::EnvelopeInput {
+                policy: &self.policy,
+                evidence: &self.evidence,
+                revealed: None,
+            },
+        )
     }
     pub fn input(&self) -> BackendWitness<'_> {
         BackendWitness {

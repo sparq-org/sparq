@@ -1,30 +1,48 @@
-//! Prepare one synthetic fixture for the resumable measurement driver.
+//! Prepare one synthetic fixture for one backend of the measurement driver.
 #[path = "../tests/fixture/mod.rs"]
 mod fixture;
-use fixture::{Fixture, DIGEST, SALT};
+use fixture::Fixture;
 use serde_json::{json, Value};
 use sparq_zk_acir::emit;
-use sparq_zk_query::{codegen, witness};
+use sparq_zk_query::{codegen, statement, Error};
 use std::{fs, path::Path, time::Instant};
 
-fn run(mut case: Value, dir: &Path, controls: bool) -> Result<Value, Box<dyn std::error::Error>> {
+fn run(
+    mut case: Value,
+    dir: &Path,
+    backend: &str,
+    controls: bool,
+) -> Result<Value, Box<dyn std::error::Error>> {
     if let Some(name) = case.as_str() {
         case = fixture::catalogue(name);
     }
-    let p = fixture::plan(&case)?;
-    let start = Instant::now();
-    let prepared = emit(&p, None)?;
-    let prepare = start.elapsed().as_secs_f64();
+    if backend == "acir" {
+        let p = fixture::plan(&case)?;
+        let start = Instant::now();
+        let prepared = emit(&p, None)?;
+        let prepare = start.elapsed().as_secs_f64();
+        let f = Fixture::new(&case)?;
+        let start = Instant::now();
+        let acir = emit(&f.plan, Some(f.input()))?;
+        let witness = start.elapsed().as_secs_f64();
+        assert_eq!(
+            prepared.artifact, acir.artifact,
+            "witness changed the program"
+        );
+        fs::write(dir.join("direct.json"), acir.artifact.to_string())?;
+        fs::write(dir.join("direct.gz"), acir.witness.unwrap())?;
+        fs::write(dir.join("expected"), &f.public)?;
+        if controls {
+            f.controls();
+        }
+        return Ok(json!({
+            "plan": format!("query_{}", &statement::hex(p.hash())[2..]),
+            "acir_generate_s": prepare, "acir_witness_s": witness,
+            "opcodes": acir.opcodes, "sections": acir.sections
+        }));
+    }
+    assert_eq!(backend, "noir");
     let f = Fixture::new(&case)?;
-    let start = Instant::now();
-    let acir = emit(&f.plan, Some(f.input()))?;
-    let witness = start.elapsed().as_secs_f64();
-    assert_eq!(
-        prepared.artifact, acir.artifact,
-        "witness changed the program"
-    );
-    fs::write(dir.join("direct.json"), acir.artifact.to_string())?;
-    fs::write(dir.join("direct.gz"), acir.witness.unwrap())?;
     fs::write(dir.join("expected"), &f.public)?;
     let start = Instant::now();
     let package = codegen::generate(&f.plan)?;
@@ -35,34 +53,31 @@ fn run(mut case: Value, dir: &Path, controls: bool) -> Result<Value, Box<dyn std
         fs::write(path, source)?;
     }
     let start = Instant::now();
-    let toml = witness::prover_toml_enveloped(
-        &f.plan,
-        &f.credentials,
-        &f.trace,
-        DIGEST,
-        SALT,
-        witness::EnvelopeInput {
-            policy: &f.policy,
-            evidence: &f.evidence,
-            revealed: None,
-        },
-    )?;
+    let toml = f.noir_toml()?;
     let render = start.elapsed().as_secs_f64();
     fs::write(dir.join(&package.name).join("Prover.toml"), toml)?;
-    if controls {
-        f.controls();
-    }
-    Ok(
-        json!({"plan":package.name,"acir_generate_s":prepare,"acir_witness_s":witness,
-        "noir_generate_s":generate,"noir_render_s":render,"opcodes":acir.opcodes,"sections":acir.sections}),
-    )
+    Ok(json!({"plan": package.name, "noir_generate_s": generate, "noir_render_s": render}))
 }
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args().skip(1);
     let case = serde_json::from_slice(&fs::read(args.next().unwrap()).unwrap()).unwrap();
     let path = args.next().unwrap();
-    let result = run(case, Path::new(&path), args.next().is_some())
-        .unwrap_or_else(|e| json!({"error":e.to_string()}));
+    let backend = args.next().expect("specify acir or noir");
+    let result = run(case, Path::new(&path), &backend, args.next().is_some()).unwrap_or_else(|e| {
+        let status = match e.downcast_ref::<Error>() {
+            Some(
+                Error::Unsupported(_)
+                | Error::Excluded(_)
+                | Error::Capacity(_)
+                | Error::Parse(_)
+                | Error::EvaluationCapacity
+                | Error::RowBucketsNotAllowed,
+            ) => "refused",
+            Some(Error::Invalid(reason)) if reason == "issuer authorization set" => "refused",
+            _ => "failed",
+        };
+        json!({"status":status, "error":e.to_string()})
+    });
     println!("{result}");
 }

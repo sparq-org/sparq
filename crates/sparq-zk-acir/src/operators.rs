@@ -7,6 +7,7 @@ use crate::{
     term::{self, TermWire},
     Public,
 };
+use ark_ff::Field;
 use sparq_merkle_suite::key_class;
 use sparq_zk::Fr;
 use sparq_zk_query::{
@@ -34,10 +35,10 @@ fn same_row(c: &Circuit, a: &Row, b: &Row) -> W {
         .zip(&b.cells)
         .fold(c.one(), |flag, (&x, &y)| c.mul(flag, same(c, x, y)))
 }
-fn order(c: &Circuit, a: &Row, b: &Row, strict: bool) {
+fn row_order(c: &Circuit, a: &[TermWire], b: &[TermWire]) -> (W, W) {
     let mut less = c.zero();
     let mut equal = c.one();
-    for (x, y) in a.cells.iter().zip(&b.cells) {
+    for (x, y) in a.iter().zip(b) {
         for j in [0, 2, 1, 7] {
             let lt = match j {
                 0 => c.mul(c.not(x[j]), y[j]),
@@ -48,6 +49,10 @@ fn order(c: &Circuit, a: &Row, b: &Row, strict: bool) {
             equal = c.mul(equal, c.eq(x[j], y[j]));
         }
     }
+    (less, equal)
+}
+fn order(c: &Circuit, a: &Row, b: &Row, strict: bool) {
+    let (less, equal) = row_order(c, &a.cells, &b.cells);
     c.implies(
         b.live,
         if strict { less } else { c.add(less, equal) },
@@ -78,7 +83,7 @@ fn table(
             value.validate()?;
             let cell = term::fields(value).map(|w| c.input(w));
             for w in cell {
-                c.forbid(c.not(live), w);
+                c.zero_unless(live, w);
             }
             cells.push(cell);
         }
@@ -93,33 +98,97 @@ fn table(
     Ok(out)
 }
 
-// The selector matrix is a permutation between live occurrences for bags.
-// For scans, duplicate triples may share one destination. Strict identity
-// order prevents splitting duplicates, and the first hit fixes its payload.
+fn matches_row(c: &Circuit, row: &Row, dst: &Row) -> bool {
+    c.val(row.live) == ONE
+        && c.val(dst.live) == ONE
+        && row
+            .cells
+            .iter()
+            .zip(&dst.cells)
+            .all(|(a, b)| [0, 1, 2, 7].into_iter().all(|k| c.val(a[k]) == c.val(b[k])))
+}
+
+// Every candidate has one forward index. A destination can contribute at
+// most one reverse hit, since its source index can equal only one position.
+// Inactive destinations point past the last candidate. Equality of the hit
+// and live counts therefore covers every live destination exactly once.
+fn indexed_route(c: &Circuit, candidates: &[Row], out: &[Row], set: bool) {
+    let n = candidates.len() as u64;
+    let mut sources = vec![n; out.len()];
+    let mut targets = Vec::new();
+    for (i, row) in candidates.iter().enumerate() {
+        let target = out
+            .iter()
+            .enumerate()
+            .position(|(j, dst)| (set || sources[j] == n) && matches_row(c, row, dst));
+        if let Some(j) = target {
+            sources[j] = sources[j].min(i as u64);
+        }
+        targets.push(c.input(target.unwrap_or_default() as u64));
+    }
+    check_indices(c, candidates, out, set, sources, targets);
+}
+
+fn check_indices(
+    c: &Circuit,
+    candidates: &[Row],
+    out: &[Row],
+    set: bool,
+    sources: Vec<u64>,
+    targets: Vec<W>,
+) {
+    let n = candidates.len() as u64;
+    let reverse = c.rom(
+        sources
+            .into_iter()
+            .zip(out)
+            .map(|(i, dst)| {
+                let source = c.input(i);
+                c.implies(c.not(dst.live), source, c.constant(n));
+                source
+            })
+            .collect(),
+    );
+    let columns: Vec<_> = (0..out[0].cells.len() * 8)
+        .map(|k| c.rom(out.iter().map(|r| r.cells[k / 8][k % 8]).collect()))
+        .collect();
+    let mut hits = Vec::new();
+    for (i, (row, index)) in candidates.iter().zip(targets).enumerate() {
+        c.zero_unless(row.live, index);
+        let source = c.read(&reverse, index);
+        let position = c.constant(i as u64);
+        let first = if set {
+            // All hits have the same identity. The reverse hit must be
+            // the earliest one and supplies the remaining payload.
+            c.range(c.mul(row.live, c.sub(position, source)), n.ilog2() + 1);
+            c.mul(row.live, c.eq(position, source))
+        } else {
+            c.implies(row.live, source, position);
+            row.live
+        };
+        hits.push(first);
+        for (k, rom) in columns.iter().enumerate() {
+            let required = if matches!(k % 8, 0 | 1 | 2 | 7) {
+                row.live
+            } else {
+                first
+            };
+            c.implies(required, row.cells[k / 8][k % 8], c.read(rom, index));
+        }
+    }
+    c.constrain(c.sum(hits), c.sum(out.iter().map(|r| r.live)));
+}
+
 fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
+    if out.len() >= 4 && candidates.len() >= out.len() {
+        return indexed_route(c, &candidates, out, set);
+    }
     let mut seen = vec![c.zero(); out.len()];
-    let columns = if out.len() >= 8 && candidates.len() >= out.len() {
-        (0..out[0].cells.len() * 8)
-            .map(|k| c.rom(out.iter().map(|r| r.cells[k / 8][k % 8]).collect()))
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     for row in candidates {
         let mut selected = false;
         let mut flags = Vec::new();
-        let mut firsts = Vec::new();
         for (j, dst) in out.iter().enumerate() {
-            let matches = row
-                .cells
-                .iter()
-                .zip(&dst.cells)
-                .all(|(a, b)| [0, 1, 2, 7].into_iter().all(|k| c.val(a[k]) == c.val(b[k])));
-            let take = !selected
-                && matches
-                && c.val(row.live) == ONE
-                && c.val(dst.live) == ONE
-                && (set || c.val(seen[j]) == ZERO);
+            let take = !selected && matches_row(c, &row, dst) && (set || c.val(seen[j]) == ZERO);
             selected |= take;
             let flag = c.bit(take);
             flags.push(flag);
@@ -128,42 +197,20 @@ fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
             } else {
                 flag
             };
-            firsts.push(first);
-            if columns.is_empty() {
-                for (a, b) in row.cells.iter().zip(&dst.cells) {
-                    for k in 0..8 {
-                        c.implies(
-                            if matches!(k, 0 | 1 | 2 | 7) {
-                                flag
-                            } else {
-                                first
-                            },
-                            a[k],
-                            b[k],
-                        );
-                    }
+            for (a, b) in row.cells.iter().zip(&dst.cells) {
+                for k in 0..8 {
+                    c.implies(
+                        if matches!(k, 0 | 1 | 2 | 7) {
+                            flag
+                        } else {
+                            first
+                        },
+                        a[k],
+                        b[k],
+                    );
                 }
             }
             seen[j] = c.add(seen[j], first);
-        }
-        if !columns.is_empty() {
-            let index = c.linear(
-                &flags
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &f)| (Fr::from(i as u32), f))
-                    .collect::<Vec<_>>(),
-                ZERO,
-            );
-            let first = if set { c.sum(firsts) } else { row.live };
-            for (k, rom) in columns.iter().enumerate() {
-                let required = if matches!(k % 8, 0 | 1 | 2 | 7) {
-                    row.live
-                } else {
-                    first
-                };
-                c.implies(required, row.cells[k / 8][k % 8], c.read(rom, index));
-            }
         }
         c.constrain(c.sum(flags), row.live);
     }
@@ -208,8 +255,9 @@ impl Context<'_> {
         &self,
         data: &[Quad],
         schema: &[Var],
-        pattern: &[Slot; 3],
+        pattern: &[Slot],
         graph: Option<&Slot>,
+        excluded: &[u32],
     ) -> Rows {
         let c = self.c;
         let mut rows = vec![];
@@ -219,7 +267,17 @@ impl Context<'_> {
             }
             let mut cells = vec![None; schema.len()];
             let mut live = q.active;
-            for (slot, value) in pattern.iter().chain(graph).zip(q.cells) {
+            // A negated property set binds only the endpoints. Its inverse
+            // and the bag union of directions are lowered by the planner.
+            for &p in excluded {
+                live = c.mul(live, c.not(same(c, q.cells[1], self.terms[p as usize])));
+            }
+            let values = q
+                .cells
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, cell)| (pattern.len() == 3 || i != 1).then_some(cell));
+            for (slot, value) in pattern.iter().chain(graph).zip(values) {
                 let expected = match *slot {
                     Slot::Parameter(p) => Some(self.terms[p as usize]),
                     Slot::Variable(v) => {
@@ -284,14 +342,19 @@ impl Context<'_> {
                 cells: vec![],
             }],
             Operator::Scan(p) | Operator::Closed(Closed::DatasetScan { pattern: p }) => {
-                self.scan(data, schema, p, None)
+                self.scan(data, schema, p, None, &[])
             }
+            Operator::Closed(Closed::PathNegated {
+                ends,
+                excluded,
+                scope: None,
+            }) => self.scan(data, schema, ends, None, excluded),
             Operator::Closed(Closed::GraphScan {
                 pattern,
                 selector,
                 context,
             }) if context.is_none_or(|id| self.schema(id).is_empty()) => {
-                let mut candidates = self.scan(data, schema, pattern, Some(selector));
+                let mut candidates = self.scan(data, schema, pattern, Some(selector), &[]);
                 if let Some(id) = context {
                     for row in &mut candidates {
                         row.live = c.mul(row.live, self.input(*id)[0].live);
@@ -559,7 +622,11 @@ pub(crate) fn evaluate(
         let set = matches!(
             node.operator,
             Operator::Scan(_)
-                | Operator::Closed(Closed::GraphScan { .. } | Closed::DatasetScan { .. })
+                | Operator::Closed(
+                    Closed::GraphScan { .. }
+                        | Closed::DatasetScan { .. }
+                        | Closed::PathNegated { .. }
+                )
         );
         let schema = &node.output.variables;
         let out = table(
@@ -968,6 +1035,14 @@ impl Context<'_> {
                 );
                 continue;
             }
+            if a.kind == Kind::Sample {
+                // SAMPLE takes the first bound term in canonical identity
+                // order, independent of the order of the other columns.
+                let (less, _) = row_order(c, &[t], &[value]);
+                let best = c.or(c.not(value[0]), less);
+                value = choose(c, c.mul(c.mul(take, t[0]), best), t, value);
+                continue;
+            }
             self.reads.check(c, t, rows[i].live, self.plan)?;
             error = c.or(error, c.mul(take, c.not(t[0])));
             take = c.mul(take, t[0]);
@@ -981,11 +1056,15 @@ impl Context<'_> {
             let x = c.mul(take, c.linear(&[(ONE, t[4])], -scalar::bias()));
             scalar::magnitude(c, x);
             match a.kind {
-                Kind::Sum => {
-                    decimal = c.or(
-                        decimal,
-                        c.mul(take, c.eq(t[5], c.constant(term::dt("decimal")))),
-                    );
+                Kind::Sum | Kind::Avg => {
+                    if a.kind == Kind::Avg {
+                        count = c.add(count, take);
+                    } else {
+                        decimal = c.or(
+                            decimal,
+                            c.mul(take, c.eq(t[5], c.constant(term::dt("decimal")))),
+                        );
+                    }
                     total = c.add(total, x);
                     scalar::magnitude(c, total);
                 }
@@ -1012,10 +1091,32 @@ impl Context<'_> {
                 }
             }
             Kind::Sum => value = scalar::numeric(c, &self.reads, total, decimal)?,
+            Kind::Avg => {
+                let empty = c.is(count, 0);
+                let present = c.not(empty);
+                error = c.mul(error, present);
+                // Empty AVG is integer zero. A nonempty exact decimal has
+                // a bounded scaled quotient. The product of this magnitude
+                // and a u32 count cannot wrap in the circuit field.
+                let divisor = c.add(count, empty);
+                let sum = c.mul(total, c.not(error));
+                let mean = average(c, sum, divisor)?;
+                value = scalar::numeric(c, &self.reads, mean, present)?;
+            }
             _ => {}
         }
         Ok(choose(c, error, blank, value))
     }
+}
+
+fn average(c: &Circuit, sum: W, divisor: W) -> Result<W, Error> {
+    let q = c.val(sum) * c.val(divisor).inverse().unwrap_or(ZERO);
+    if q.min(-q) >= crate::circuit::pow2(112) {
+        return Err(Error::Capacity("ACIR average precision".into()));
+    }
+    let mean = c.input(q);
+    c.assert_zero(Some((ONE, mean, divisor)), &[(-ONE, sum)], ZERO);
+    Ok(mean)
 }
 
 #[cfg(test)]
@@ -1039,6 +1140,77 @@ mod tests {
         c.check().unwrap();
         compare(&c, Compare::Less, date, time, c.one()).unwrap();
         assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn average_requires_an_exact_bounded_quotient() {
+        let c = Circuit::default();
+        let one = c.one();
+        let three = c.constant(3);
+        assert!(matches!(average(&c, one, three), Err(Error::Capacity(_))));
+        c.perturb_input.set(Some(0));
+        average(&c, three, one).unwrap();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn routing_binds_inactive_targets_and_every_live_identity() {
+        for live in [false, true] {
+            let c = Circuit::default();
+            let row = |live, id: u32| {
+                let mut cell = [c.zero(); 8];
+                cell[2] = c.input(id);
+                Row {
+                    live: c.bit(live),
+                    cells: vec![cell],
+                }
+            };
+            check_indices(
+                &c,
+                &[row(live, 0)],
+                &[row(false, 0), row(live, 1)],
+                true,
+                vec![1, u64::from(!live)],
+                vec![c.one()],
+            );
+            assert!(c.check().is_err());
+        }
+    }
+
+    #[test]
+    fn reverse_indices_cover_each_live_destination_and_bind_first_payload() {
+        // Equal identities with distinct payloads expose choosing a later
+        // source, even if the forward map and total cardinality agree.
+        let check = |set, targets: [u32; 2], sources, second_live, payload| {
+            let c = Circuit::default();
+            let row = |live, key: u32| {
+                let mut cell = [c.zero(); 8];
+                cell[4] = c.input(key);
+                Row {
+                    live: c.bit(live),
+                    cells: vec![cell],
+                }
+            };
+            check_indices(
+                &c,
+                &[row(true, 5), row(true, 6)],
+                &[
+                    row(true, payload),
+                    row(second_live, if second_live { 6 } else { 5 }),
+                ],
+                set,
+                sources,
+                targets.map(|x| c.input(x)).to_vec(),
+            );
+            c.check().is_ok()
+        };
+        assert!(check(true, [0, 0], vec![0, 2], false, 5));
+        assert!(!check(true, [0, 0], vec![1, 2], false, 6));
+        assert!(!check(true, [0, 0], vec![0, 2], false, 6));
+        assert!(!check(true, [0, 0], vec![0, 2], true, 5));
+        assert!(check(false, [0, 1], vec![0, 1], true, 5));
+        assert!(!check(false, [0, 1], vec![0, 0], true, 5));
+        assert!(!check(true, [1, 1], vec![2, 0], false, 5));
     }
 
     #[test]
