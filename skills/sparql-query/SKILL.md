@@ -1192,10 +1192,15 @@ SPARQL Update `USING` identity behavior.
   ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
   that could raise a query error on a later match, including EXISTS and extension calls.
   SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
-  `Join(A, B)` can probe with a capped `A` through SIP and fall back when the probe misses.
-  Captured bindings and evaluation capacity limits disable this probe. So do SERVICE,
-  extension calls and other expressions the probe could skip or run twice. A direct
-  SERVICE on the right of OPTIONAL also keeps the ordinary binding-aware join.
+  `Join(A, B)` can probe with a capped `A` and fall back when the probe misses.
+  SIP checks separately whether it can substitute keys in `B`. Independent inputs
+  such as VALUES and a plain scalar `COUNT(*)` can still run in full alongside a
+  bounded scan under strict numeric capacity. The probe declines captured bindings,
+  temporal year limits, capacity-sensitive expressions, SERVICE, extension calls
+  and paths with triple-term endpoints. With a byte limit it also declines GRAPH
+  unless the inner pattern is a plain BGP, since retrying GRAPH can charge computed
+  terms twice. A direct SERVICE on the right of OPTIONAL keeps the ordinary
+  binding-aware join.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below

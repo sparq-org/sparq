@@ -313,7 +313,7 @@ pub(super) fn subst_pattern(p: &GraphPattern, sub: &FxHashMap<Variable, oxrdf::N
         G::Path { subject, path, object } => {
             // Variable-bearing triple terms are decomposed only in
             // BGPs. Grounding one here would erase the ordinary path error.
-            if matches!(subject, TermPattern::Triple(_)) || matches!(object, TermPattern::Triple(_)) {
+            if has_triple_endpoint(subject, object) {
                 return None;
             }
             let substituted = |term: &TermPattern| {
@@ -406,17 +406,31 @@ fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     }
 }
 
-struct Skippable;
+struct Skippable {
+    strict_numeric: bool,
+}
 
 impl crate::algebra_walk::Visitor for Skippable {
     fn pattern(&mut self, p: &GraphPattern) -> bool {
-        // SERVICE needs the ordinary binding-aware dispatch. Groups can
-        // invoke custom aggregates and LATERAL has its own binding scope.
         use GraphPattern as G;
-        !matches!(p, G::Service { .. } | G::Group { .. } | G::Lateral { .. })
+        match p {
+            G::Service { .. } | G::Lateral { .. } => false,
+            // COUNT(*) has no callback. The walk still checks its entire input.
+            G::Group { variables, aggregates, .. } => scalar_count_var(variables, aggregates).is_some(),
+            // Retrying GRAPH charges computed terms in a fresh vocabulary.
+            // A plain BGP only reads IDs from the graph's own dictionary.
+            G::Graph { inner, .. } => !budget::byte_limited() || matches!(inner.as_ref(), G::Bgp { .. }),
+            // Even an empty left input must preserve path resolution errors.
+            G::Path { subject, object, .. } => !has_triple_endpoint(subject, object),
+            _ => true,
+        }
     }
 
     fn expression(&mut self, e: &Expression) -> bool {
+        if self.strict_numeric {
+            // Copying a binding (including the alias of COUNT(*)) does no arithmetic.
+            return matches!(e, Expression::Variable(_));
+        }
         match e {
             Expression::Exists(_) => false,
             Expression::FunctionCall(f, _) => can_skip_call(f),
@@ -428,13 +442,16 @@ impl crate::algebra_walk::Visitor for Skippable {
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {
-    crate::algebra_walk::all_expr(expr, &mut Skippable)
+    !budget::evaluation_capacity_active()
+        && crate::algebra_walk::all_expr(expr, &mut Skippable { strict_numeric: false })
 }
 
 /// An empty left prefix can skip the right input. A failed probe can
 /// evaluate either input again, including calls nested inside a subquery.
 pub(super) fn can_probe_join(p: &GraphPattern) -> bool {
-    crate::algebra_walk::all_pattern(p, &mut Skippable)
+    // Temporal checks can also fire on interning, even without expressions.
+    !budget::temporal_capacity_active()
+        && crate::algebra_walk::all_pattern(p, &mut Skippable { strict_numeric: budget::strict_numeric() })
 }
 
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {
@@ -542,6 +559,12 @@ pub(super) fn try_sip_join(
     join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
     if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
+        return Ok(None);
+    }
+    // Check the outer shape accepted by subst_pattern before collecting
+    // variables and grouping keys. VALUES, GRAPH and subqueries are independent.
+    use GraphPattern as G;
+    if !matches!(right, G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. }) {
         return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.

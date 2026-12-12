@@ -2,6 +2,16 @@ use super::*;
 
 // ---- Algebra dispatch ---------------------------------------------------------
 
+pub(super) fn scalar_count_var<'a>(
+    variables: &[Variable],
+    aggregates: &'a [(Variable, AggregateExpression)],
+) -> Option<&'a Variable> {
+    match aggregates {
+        [(var, AggregateExpression::CountSolutions { distinct: false })] if variables.is_empty() => Some(var),
+        _ => None,
+    }
+}
+
 pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     // Pin NOW() for this execution (SPARQL 1.1 §17.4.5.1). Outermost call samples
     // the clock once; the recursive / EXISTS re-entries see it active and keep the
@@ -81,17 +91,15 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // COUNT(*) pushdown: a whole-dataset COUNT over a single pattern is the
             // scan range size — no need to materialise the solutions just to count
             // them (QLever counts lazily too; this is the q02-style win).
-            if variables.is_empty() && aggregates.len() == 1 {
-                if let (av, AggregateExpression::CountSolutions { distinct: false }) = (&aggregates[0].0, &aggregates[0].1) {
-                    // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
-                    // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
-                    // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
-                    // no longer materialises the whole left-join just to count it.
-                    if let Some(n) = try_count(graph, inner) {
-                        let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
-                        let row: Row = std::iter::once(id).collect();
-                        return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
-                    }
+            if let Some(av) = scalar_count_var(variables, aggregates) {
+                // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
+                // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
+                // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
+                // no longer materialises the whole left-join just to count it.
+                if let Some(n) = try_count(graph, inner) {
+                    let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
+                    let row: Row = std::iter::once(id).collect();
+                    return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
                 }
             }
             let b = eval_graph_pattern(graph, local, inner)?;
@@ -893,7 +901,11 @@ pub(super) fn has_intra_triple_repeated_var(tp: &TriplePattern) -> bool {
 /// slot is a `NamedNodePattern`, which cannot be a triple term, so only S/O are checked).
 /// (sq-7d3dj.30.4)
 pub(super) fn has_quoted_triple_term(tp: &TriplePattern) -> bool {
-    matches!(tp.subject, TermPattern::Triple(_)) || matches!(tp.object, TermPattern::Triple(_))
+    has_triple_endpoint(&tp.subject, &tp.object)
+}
+
+pub(super) fn has_triple_endpoint(subject: &TermPattern, object: &TermPattern) -> bool {
+    matches!(subject, TermPattern::Triple(_)) || matches!(object, TermPattern::Triple(_))
 }
 
 /// The DISTINCT projected-variable ids contributed by one UNION branch, together with the
@@ -1396,20 +1408,23 @@ enum CapUse {
 
 impl CapUse {
     fn through_expression(self, expr: &Expression) -> Self {
-        if !budget::evaluation_capacity_active() && can_skip_expression(expr) {
+        if can_skip_expression(expr) {
             self
         } else {
             Self::CheckedExpression
         }
     }
 
-    // Seeding from a prefix can replace an EXISTS capture or skip a
-    // capacity failure on a key outside the prefix.
-    fn can_seed(self, local: &LocalVocab) -> bool {
+    // A prefix can hide a later error or change which keys are eligible
+    // for substitution in the presence of an EXISTS capture.
+    fn can_probe(self, local: &LocalVocab) -> bool {
         !matches!(self, Self::CheckedExpression)
-            && !budget::evaluation_capacity_active()
             && local.correlation.is_empty()
             && !local.substitute_exists_domains
+    }
+
+    fn can_seed_optional(self, local: &LocalVocab) -> bool {
+        self.can_probe(local) && !budget::evaluation_capacity_active()
     }
 }
 
@@ -1533,7 +1548,7 @@ fn try_capped_inner(
             // Check both subtrees before any speculative work. A nested
             // probe has already passed this walk at the enclosing Join.
             if !matches!(usage, CapUse::JoinProbe)
-                && (!usage.can_seed(local) || !can_probe_join(inner))
+                && (!usage.can_probe(local) || !can_probe_join(inner))
             {
                 return Ok(None);
             }
@@ -1548,10 +1563,9 @@ fn try_capped_inner(
                 // Empty complete left: the full join is empty.
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
-            // Correlated (SIP) evaluation of the right child seeded from the capped
-            // left — the same machinery as the full Join arm (sq-7d3dj.30.3). Joins
-            // are per-left-row local, so the joined rows are exactly the full join's
-            // rows originating from `l`'s rows.
+            // The walk ruled out capacity-sensitive expressions in both inputs.
+            // SIP separately checks substitution. Independent inputs such as
+            // VALUES and scalar COUNT(*) are evaluated in full.
             let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 Some(j) => j,
                 None => {
@@ -1581,7 +1595,7 @@ fn try_capped_inner(
             // Checked expressions can fail the whole query, including on other
             // right keys or on a left row past the cap in the final block.
             // EXISTS captures also take precedence over same-named left keys.
-            if !usage.can_seed(local) {
+            if !usage.can_seed_optional(local) {
                 let r = eval_graph_pattern(graph, local, right)?;
                 return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
             }
@@ -1594,7 +1608,7 @@ fn try_capped_inner(
             if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
-            // Reject scope boundaries before building SIP key groups.
+            // Decide whether a direct scan is preferable before asking SIP.
             use GraphPattern as G;
             let mut direct = None;
             let candidate = match right.as_ref() {
@@ -1623,8 +1637,7 @@ fn try_capped_inner(
                     direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new())?);
                     false
                 }
-                G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
-                _ => false,
+                _ => true,
             };
             if candidate {
                 let join = SipJoin::CappedOptional { expression: expression.as_ref(), cap };

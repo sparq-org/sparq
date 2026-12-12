@@ -129,6 +129,50 @@ fn ask_join_early_exit_fires_under_budget() {
     assert_budget_witness(&g, &witness_budget(), EXPENSIVE_JOIN, true);
 }
 
+fn assert_capped_scan_join(right: &str, projection: &str, expected: &[Option<oxrdf::Term>]) {
+    let g = load(":a :p :a . :b :p :b .");
+    let body = format!("?x :p ?y {right}");
+    let select = format!("{PFX}SELECT {projection} {{ {body} }} LIMIT 1");
+    for strict_numeric_capacity in [false, true] {
+        let budget = QueryBudget {
+            max_rows: Some(1),
+            strict_numeric_capacity,
+            ..Default::default()
+        };
+        assert_budget_witness(&g, &budget, &body, true);
+        let limited = query_with_budget(&g, &select, &budget).unwrap();
+        assert_eq!(limited.rows, [expected], "{select}");
+    }
+}
+
+#[test]
+fn capped_scan_joins_values_with_strict_capacity() {
+    let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
+    assert_capped_scan_join("VALUES ?x { :a }", "?x", &[Some(a.into())]);
+}
+
+#[test]
+fn capped_scan_can_still_seed_an_expression_free_path() {
+    let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
+    assert_capped_scan_join(
+        ". ?x :p+ ?z",
+        "?x ?z",
+        &[Some(a.clone().into()), Some(a.into())],
+    );
+}
+
+#[test]
+fn capped_scan_joins_complete_scalar_count() {
+    let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
+    let expected = [Some(a.into()), Some(oxrdf::Literal::from(2).into())];
+    for right in [
+        "{ SELECT (COUNT(*) AS ?n) { ?s :p ?o } }",
+        "{ SELECT (COUNT(*) AS ?n) { ?s :p ?o } ORDER BY ?n }",
+    ] {
+        assert_capped_scan_join(right, "?x ?n", &expected);
+    }
+}
+
 /// Capped-UNION revert-witness: the LEFT branch satisfies the cap from a cheap
 /// single-pattern scan, so the over-budget right branch must never be evaluated.
 #[test]
@@ -1055,9 +1099,12 @@ fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
         max_rows: Some(0),
         ..Default::default()
     };
-    let empty = query_with_budget(&g, &format!("{text} LIMIT 0"), &zero).unwrap();
-    assert!(empty.rows.is_empty());
-    assert_eq!(empty.vars, full.vars);
+    let scan = "SELECT * WHERE { ?s ?p ?o }";
+    for (select, expected) in [(text.as_str(), &full), (scan, &query(&g, scan).unwrap())] {
+        let empty = query_with_budget(&g, &format!("{select} LIMIT 0"), &zero).unwrap();
+        assert!(empty.rows.is_empty());
+        assert_eq!(empty.vars, expected.vars);
+    }
 
     let q = PreparedQuery::parse(&format!("{text} LIMIT 2 OFFSET 3")).unwrap();
     let bytes = 5 * 3 * std::mem::size_of::<sparq_core::dict::Id>();
@@ -1136,8 +1183,82 @@ fn cyclic_join_checks_capacity_on_later_keys() {
 #[test]
 fn cyclic_empty_join_preserves_right_error() {
     let g = load(":a :p :b .");
-    let body = format!("{TRIANGLE} {{ BIND(:unknown(1) AS ?oops) }}");
-    assert_unsupported(&g, &body, 1, "Custom(http://ex/unknown)");
+    for right in [
+        "{ BIND(:unknown(1) AS ?oops) }",
+        "{ SELECT (COUNT(*) AS ?n) { BIND(:unknown(1) AS ?oops) } }",
+    ] {
+        let body = format!("{TRIANGLE} {right}");
+        assert_unsupported(&g, &body, 1, "Custom(http://ex/unknown)");
+    }
+    let strict = QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    let body = format!("{TRIANGLE} {{ BIND(9223372036854775807 + 1 AS ?n) }}");
+    assert_ask_limit_failure(
+        &g,
+        &body,
+        1,
+        &strict,
+        QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation),
+    );
+}
+
+#[test]
+fn cyclic_empty_join_preserves_path_endpoint_error() {
+    let g = load(":a :p :b .");
+    let body = format!("{TRIANGLE} . ?x :evidence+ <<( ?x :p ?y )>>");
+    let full = query(&g, &format!("{PFX}SELECT ?x {{ {body} }}")).unwrap_err();
+    assert_eq!(full, "variable where a term was expected");
+    assert_ask_limit_failure(
+        &g,
+        &body,
+        1,
+        &QueryBudget::default(),
+        QueryFailure::Evaluation(full),
+    );
+    assert_ask_matches_select(
+        &g,
+        &format!("{TRIANGLE} . ?x :evidence+ <<( :a :p :b )>>"),
+        false,
+    );
+}
+
+#[test]
+fn cyclic_join_charges_named_graph_computation_once() {
+    // The first triangle binds :a. If only :b joins, retrying GRAPH with
+    // a fresh vocabulary would charge STR twice.
+    let budget = QueryBudget {
+        max_bytes: Some(600),
+        ..Default::default()
+    };
+    let body = format!("{TRIANGLE} GRAPH :g {{ ?x :q ?v BIND(STR(?x) AS ?s) }}");
+    let select = format!("{PFX}SELECT ?x {{ {body} }}");
+    for key in ["a", "b"] {
+        let data = format!("@prefix : <http://ex/> . :a :p :a . :b :p :b . :g {{ :{key} :q 3 . }}");
+        let g = Graph::load_dataset(&data, "trig").unwrap();
+        let full = query_with_budget(&g, &select, &budget).unwrap();
+        let matched = oxrdf::NamedNode::new(format!("http://ex/{key}")).unwrap();
+        assert_eq!(full.rows, vec![vec![Some(matched.into())]]);
+        if key == "a" {
+            // A plain BGP needs no computed terms in the graph's vocabulary.
+            let one = QueryBudget {
+                max_rows: Some(1),
+                max_bytes: budget.max_bytes,
+                ..Default::default()
+            };
+            assert_budget_witness(
+                &g,
+                &one,
+                &format!("{TRIANGLE} GRAPH :g {{ ?x :q ?v }}"),
+                true,
+            );
+        }
+        let ask = ask_with_budget(&g, &format!("{PFX}ASK {{ {body} }}"), &budget);
+        let limited = query_with_budget(&g, &format!("{select} LIMIT 1"), &budget);
+        assert_eq!(ask, Ok(true), "{key}, LIMIT returned {limited:?}");
+        assert_eq!(limited.unwrap().rows, full.rows);
+    }
 }
 
 // The first triangle binds :a, so a speculative join would miss and retry.
