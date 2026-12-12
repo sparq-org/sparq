@@ -79,10 +79,11 @@
 //! and runs verbatim after the joins.
 //!
 //! For ASK and unordered slices over two binary-plan components, the smaller
-//! seed drives the existing capped block chain. The other component is indexed
-//! once. Every probe pair passes the original residual expressions before it
-//! can satisfy the cap, including pairs with unkeyable terms. Exhausting the
-//! disjoint seed blocks therefore gives the complete bag on a short return.
+//! seed drives the existing capped block chain. The first nonempty filtered
+//! block builds the index for all blocks. Every probe pair must pass the
+//! original residual expressions before it can satisfy the cap, including
+//! pairs with unkeyable terms. Exhausting the disjoint seed blocks therefore
+//! gives the complete bag on a short return.
 
 use super::*;
 use std::cell::Cell;
@@ -100,6 +101,10 @@ thread_local! {
     static CAPPED_PAIRS: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     static PROBE_ROWS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static CAPPED_BUILDS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static INDEX_BUILDS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -112,15 +117,22 @@ fn fired() -> u64 {
     FIRED.with(|f| f.get())
 }
 
+/// A final slice can reuse the capped driver's already filtered seed scan.
+pub(super) struct CappedProbe<'a> {
+    pub(super) cap: usize,
+    pub(super) seed: usize,
+    pub(super) rows: &'a Bindings,
+}
+
 /// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
 /// (the caller runs the verbatim path). With a cap, the filtered result may be
 /// partial only after that many solutions have passed every residual filter.
 pub(super) fn try_eq_component_join(
     graph: &Graph,
-    local: &mut LocalVocab,
+    local: &LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
-    cap: Option<usize>,
+    capped: Option<CappedProbe<'_>>,
 ) -> Result<Option<Bindings>, String> {
     if DISABLED.with(|d| d.get()) {
         return Ok(None);
@@ -156,7 +168,7 @@ pub(super) fn try_eq_component_join(
     // A capped probe must be the final join. With more components, later
     // joins could still eliminate or multiply rows. Captured variables can
     // also override a row's key during FILTER evaluation.
-    if n_comps < 2 || (cap.is_some() && (n_comps != 2 || !local.correlation.is_empty())) {
+    if n_comps < 2 || (capped.is_some() && (n_comps != 2 || !local.correlation.is_empty())) {
         return Ok(None);
     }
     let mut comp_vars: Vec<FxHashSet<Variable>> = vec![FxHashSet::default(); n_comps];
@@ -181,7 +193,7 @@ pub(super) fn try_eq_component_join(
             }
         }
     }
-    if edges.is_empty() || (cap.is_some() && !bgp_uses_binary(patterns)) {
+    if edges.is_empty() {
         return Ok(None);
     }
 
@@ -212,41 +224,40 @@ pub(super) fn try_eq_component_join(
             .map(|(_, tp)| tp.clone())
             .collect::<Vec<_>>()
     };
-    if let Some(cap) = cap {
-        let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
-        if cap == 0 {
-            return Ok(Some(empty()));
-        }
-        // Drive the component containing the original chain's smallest seed.
-        // Each disjoint block probes the SAME complete opposite component.
-        let prepared = prepare_bgp(graph, patterns)?;
-        if prepared.iter().any(|p| p.unsatisfiable) {
-            return Ok(Some(empty()));
-        }
-        let probe = comp_of_pattern[goo_seed(&prepared)];
+    if let Some(CappedProbe { cap, seed, rows }) = capped {
+        let probe = comp_of_pattern[seed];
         let build = 1 - probe;
         let (a, b) = &edges[0];
         let (lv, rv) = if var_comp[a] == probe { (a, b) } else { (b, a) };
-        let right = eval_flat_conjunctive(
-            graph,
-            local,
-            &component_patterns(build),
-            std::mem::take(&mut comp_filters[build]),
-        )?;
-        if right.rows.is_empty() {
-            return Ok(Some(empty()));
-        }
-        let index = ValueIndex::new(graph, &right, right.col(rv).expect("build key"));
-        let result = eval_bgp_binary_capped(
-            graph,
-            local,
-            &component_patterns(probe),
-            &comp_filters[probe],
-            cap,
-            |block, remaining| index.probe_capped(graph, local, block, lv, &residual, remaining),
-        )?;
-        // Empty seed scans never visit the probe, but still need both headers.
-        return Ok(result.map(|b| if b.rows.is_empty() { empty() } else { b }));
+        // Component-local joins and filters may still empty every block.
+        // Materialize the rows on first use and let the index borrow them.
+        let build_filters = std::mem::take(&mut comp_filters[build]);
+        let right = std::cell::LazyCell::new(|| {
+            #[cfg(test)]
+            CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
+            eval_flat_conjunctive(graph, local, &component_patterns(build), build_filters)
+        });
+        let mut index = None;
+        let probe_patterns = component_patterns(probe);
+        let chain = CappedChain::new(graph, &probe_patterns, &comp_filters[probe])?;
+        let result = eval_capped_blocks(graph, local, chain, rows, cap, |block, remaining| {
+            let right = right.as_ref().map_err(Clone::clone)?;
+            if right.rows.is_empty() {
+                return Ok(ControlFlow::Break(()));
+            }
+            let index = index.get_or_insert_with(|| {
+                ValueIndex::new(graph, right, right.col(rv).expect("build key"))
+            });
+            index
+                .probe_capped(graph, local, block, lv, &residual, remaining)
+                .map(ControlFlow::Continue)
+        })?;
+        // Blocks eliminated before probing still need both headers.
+        return Ok(Some(if result.rows.is_empty() {
+            Bindings::unsorted(collect_vars(patterns), vec![])
+        } else {
+            result
+        }));
     }
 
     // Evaluate each component through exactly the machinery the whole group uses.
@@ -486,21 +497,27 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
 /// rows separate so a keyed probe never has to scan the whole build.
 struct ValueIndex<'a> {
     right: &'a Bindings,
-    keyed: FxHashMap<JKey, Vec<&'a Row>>,
+    // Keep short posting lists inline without limiting repeated keys.
+    keyed: FxHashMap<JKey, SmallVec<[&'a Row; 2]>>,
     hard: Vec<&'a Row>,
 }
 
 impl<'a> ValueIndex<'a> {
     fn new(graph: &Graph, right: &'a Bindings, col: usize) -> Self {
-        let mut keyed: FxHashMap<JKey, Vec<&Row>> = FxHashMap::default();
-        let mut hard = Vec::new();
+        #[cfg(test)]
+        INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
+        let mut index = Self {
+            right,
+            keyed: FxHashMap::default(),
+            hard: Vec::new(),
+        };
         for row in &right.rows {
             match key_of(graph, row[col]) {
-                JKey::Hard => hard.push(row),
-                key => keyed.entry(key).or_default().push(row),
+                JKey::Hard => index.hard.push(row),
+                key => index.keyed.entry(key).or_default().push(row),
             }
         }
-        Self { right, keyed, hard }
+        index
     }
 
     // A hard probe visits every build row. A keyed probe visits its bucket
@@ -524,9 +541,6 @@ impl<'a> ValueIndex<'a> {
         residual: &[Expression],
         cap: usize,
     ) -> Result<Bindings, String> {
-        if left.rows.is_empty() {
-            return Ok(left);
-        }
         #[cfg(test)]
         PROBE_ROWS.set(PROBE_ROWS.get() + left.rows.len());
         let lc = left.col(lv).expect("probe key");
@@ -715,6 +729,35 @@ mod tests {
     }
 
     #[test]
+    fn capped_join_probe_keeps_the_second_key_for_a_single_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        use std::sync::Arc;
+
+        let g = Graph::load_str(
+            "@prefix : <http://ex/> . :l :p 1, 2 . :r :q 1, 2, 3 .",
+            "turtle",
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let mut functions = crate::FunctionRegistry::new();
+        functions.register("http://ex/accept", move |_| {
+            Ok(Term::from(Literal::from(seen.fetch_add(1, Relaxed) == 0)))
+        });
+        // Only the second left key joins. Trimming to the first pair forces
+        // a retry that evaluates the stateful right filter a second time.
+        let q = format!(
+            "{PFX} SELECT ?x WHERE {{
+                {{ ex:l ex:p ?x . ex:r ex:q ?y . FILTER(?x = ?y) }}
+                {{ VALUES ?x {{ 2 }} FILTER(ex:accept(?x)) }}
+            }} LIMIT 1"
+        );
+        let result = crate::query_with_functions(&g, &q, &functions).unwrap();
+        assert_eq!(calls.load(Relaxed), 1);
+        assert_eq!(result.rows, [vec![Some(Term::from(Literal::from(2)))]]);
+    }
+
+    #[test]
     fn capped_probe_continues_after_rejected_blocks_and_uses_remaining_cap() {
         let mut ttl = String::from("@prefix : <http://ex/> .\n");
         for i in 0..1200 {
@@ -726,27 +769,43 @@ mod tests {
         // order. The smaller seed ?y has no passing pair in its first block.
         let body = "ex:l ex:p ?x . ex:r ex:q ?y . FILTER(?x = ?y && ?x + ?y >= 2200)";
         let q = format!("{PFX} SELECT ?x WHERE {{ {body} }}");
+        let full: Vec<_> = (0..1200)
+            .map(|n| vec![format!("?x={}", Literal::from(n))])
+            .collect();
         CAPPED_PAIRS.set(0);
         PROBE_ROWS.set(0);
-        let rows = query(&g, &format!("{q} LIMIT 101")).unwrap().rows;
-        assert_eq!(rows.len(), 100);
+        CAPPED_BUILDS.set(0);
+        INDEX_BUILDS.set(0);
+        assert_eq!(bag(&g, &format!("{q} LIMIT 101")), full[1100..]);
+        assert_eq!(CAPPED_BUILDS.get(), 1, "reuse the build across blocks");
+        assert_eq!(INDEX_BUILDS.get(), 1, "reuse the index across blocks");
         assert_eq!(CAPPED_PAIRS.get(), 1200, "exhaust both blocks");
         assert_eq!(PROBE_ROWS.get(), 1200, "drive the smaller seed");
         PROBE_ROWS.set(0);
         assert!(crate::ask(&g, &format!("{PFX} ASK {{ {body} }}")).unwrap());
         assert_eq!(PROBE_ROWS.get(), 1200, "ASK must reach the late match");
+        // A component-local residual can also empty the first block
+        // before the build starts. The next block must still be probed.
+        // The equivalent pushed comparison must restrict the reused scan.
+        for filter in ["?y + 0 >= 1100", "?y >= 1100"] {
+            let late = format!(
+                "{PFX} SELECT ?x WHERE {{
+                    ex:l ex:p ?x . {{ ex:r ex:q ?y FILTER({filter}) }} FILTER(?x = ?y)
+                }} LIMIT 101"
+            );
+            PROBE_ROWS.set(0);
+            assert_eq!(bag(&g, &late), full[1100..]);
+            assert_eq!(PROBE_ROWS.get(), 100);
+        }
         let q = q.replace("2200", "0");
         PROBE_ROWS.set(0);
         assert_eq!(query(&g, &format!("{q} LIMIT 1")).unwrap().rows.len(), 1);
         assert_eq!(PROBE_ROWS.get(), CAPPED_SEED_BLOCK);
         CAPPED_PAIRS.set(0);
-        assert_eq!(
-            query(&g, &format!("{q} LIMIT 2 OFFSET 1024"))
-                .unwrap()
-                .rows
-                .len(),
-            2
-        );
+        let rows = bag(&g, &format!("{q} LIMIT 2 OFFSET 1024"));
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0], rows[1]);
+        assert!(rows.iter().all(|row| full.contains(row)));
         assert_eq!(CAPPED_PAIRS.get(), 1026);
     }
 
@@ -775,13 +834,25 @@ mod tests {
 
     #[test]
     fn capped_empty_components_preserve_the_group_header() {
-        let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
-        for body in [
-            "?a ex:absent ?x . ?b ex:q ?y",
-            "{ ?a ex:p ?x FILTER(?x != \"v\") } ?b ex:q ?y",
-            "?a ex:p ?x { ?b ex:q ?y FILTER(?y != \"v\") }",
+        let g = Graph::load_str(
+            "@prefix : <http://ex/> . :l :else 0 . :other :p 1 . :b :q 1, 2 ; :t 3, 4 .",
+            "turtle",
+        )
+        .unwrap();
+        // Even when every constant exists, an empty range or a component
+        // filter can leave no probe rows for the ?y × ?z build.
+        for (probe, build_filter, plans, builds) in [
+            ("ex:l ex:absent ?x", "", 0, 0),
+            ("ex:l ex:p ?x", "", 0, 0),
+            ("ex:other ex:p ?x FILTER(?x < 0)", "", 0, 0),
+            ("ex:other ex:p ?x FILTER(?x + 0 < 0)", "", 1, 0),
+            ("ex:other ex:p ?x", "FILTER(?y < 0)", 1, 1),
         ] {
-            let q = format!("{PFX} ASK {{ {body} FILTER(?x = ?y) }}");
+            let q = format!(
+                "{PFX} ASK {{
+                    {{ {probe} }} {{ ?b ex:q ?y ; ex:t ?z {build_filter} }} FILTER(?x = ?y)
+                }}"
+            );
             let spargebra::Query::Ask { pattern, .. } =
                 spargebra::SparqlParser::new().parse_query(&q).unwrap()
             else {
@@ -794,16 +865,20 @@ mod tests {
             };
             flatten_conjunction(&inner, &mut patterns, &mut filters);
             // Inspect the internal header before SELECT projection can restore it.
-            let mut local = LocalVocab::for_dataset(&g);
-            let result = try_eq_component_join(&g, &mut local, &patterns, &filters, Some(1))
+            let local = LocalVocab::for_dataset(&g);
+            CAPPED_BUILDS.set(0);
+            INDEX_BUILDS.set(0);
+            let result = eval_bgp_binary_capped(&g, &local, &patterns, &filters, 1, true)
                 .unwrap()
-                .expect("eligible component join");
+                .expect("eligible capped chain");
             assert!(result.rows.is_empty());
             let names: Vec<_> = result.vars.iter().map(Variable::as_str).collect();
-            assert_eq!(names, ["a", "x", "b", "y"]);
+            assert_eq!(names, ["x", "b", "y", "z"]);
+            assert_eq!(CAPPED_BUILDS.get(), builds, "{q}");
+            assert_eq!(INDEX_BUILDS.get(), 0, "{q}");
             let before = fired();
             assert!(!crate::ask(&g, &q).unwrap());
-            assert_eq!(fired(), before + 1);
+            assert_eq!(fired(), before + plans, "{q}");
         }
     }
 

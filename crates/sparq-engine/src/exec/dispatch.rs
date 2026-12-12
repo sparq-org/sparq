@@ -1462,20 +1462,17 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
-            // Probe a cross-component equality before the binary chain would
-            // materialise the components' product for each seed block.
-            #[cfg(feature = "value-join")]
-            if !matches!(usage, CapUse::PreserveOptional)
-                && patterns.len() > 1
-                && !filters.is_empty()
-            {
-                if let Some(b) =
-                    eqjoin::try_eq_component_join(graph, local, &patterns, &filters, Some(cap))?
-                {
-                    return Ok(Some(b));
-                }
-            }
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, |block, _| Ok(block))
+            // Only a final slice may stop inside a value-join block. An
+            // enclosing join can reject that prefix and retry its right side.
+            eval_bgp_binary_capped(
+                graph,
+                local,
+                &patterns,
+                &filters,
+                cap,
+                #[cfg(feature = "value-join")]
+                matches!(usage, CapUse::Slice),
+            )
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1686,6 +1683,36 @@ pub(super) const CAPPED_SEED_BLOCK: usize = 1024;
 /// storage allowance when no budget is armed.
 pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 
+/// The ordinary chain and the value-join probe use the same scan planning.
+/// Restricting the patterns to the seed's component preserves their relative
+/// order, so the same minimum-cardinality pattern wins ties in both plans.
+pub(super) struct CappedChain<'a> {
+    patterns: &'a [TriplePattern],
+    prepared: Vec<Prepared>,
+    pat_filters: Vec<Option<(usize, ScanCmp<'a>)>>,
+    residual: Vec<Expression>,
+    seed: usize,
+}
+
+impl<'a> CappedChain<'a> {
+    pub(super) fn new(
+        graph: &Graph,
+        patterns: &'a [TriplePattern],
+        filters: &'a [Expression],
+    ) -> Result<Self, String> {
+        let (pat_filters, residual) = split_sargable(graph, patterns, filters);
+        let prepared = prepare_bgp(graph, patterns)?;
+        let seed = goo_seed(&prepared);
+        Ok(Self {
+            patterns,
+            prepared,
+            pat_filters,
+            residual,
+            seed,
+        })
+    }
+}
+
 /// Capped conjunctive (BGP + FILTER) evaluation — the ASK / LIMIT-k first-solutions
 /// short-circuit THROUGH JOINS (sq-7d3dj.30.8). Runs the same greedy (GOO) binary
 /// join chain as `eval_bgp_binary`, but drives it from at most three geometrically
@@ -1704,8 +1731,6 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
-/// `finish` completes a filtered block (identity, or a value-join probe) with
-/// the remaining cap. Only the completed rows count towards early termination.
 /// Returns `None` (caller falls back to full evaluation) for the shapes the binary
 /// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
 /// constraint decompositions.
@@ -1715,7 +1740,7 @@ pub(super) fn eval_bgp_binary_capped(
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-    mut finish: impl FnMut(Bindings, usize) -> Result<Bindings, String>,
+    #[cfg(feature = "value-join")] final_slice: bool,
 ) -> Result<Option<Bindings>, String> {
     if !bgp_uses_binary(patterns) {
         return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
@@ -1724,10 +1749,8 @@ pub(super) fn eval_bgp_binary_capped(
     if !constraints.is_empty() {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable(graph, patterns, filters);
-    let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
-    let prepared = prepare_bgp(graph, patterns)?;
-    if prepared.iter().any(|p| p.unsatisfiable) {
+    let chain = CappedChain::new(graph, patterns, filters)?;
+    if chain.prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
     if cap == 0 {
@@ -1735,19 +1758,62 @@ pub(super) fn eval_bgp_binary_capped(
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
-    let seed = goo_seed(&prepared);
-    let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
+    let seed = chain.seed;
+    let filter = chain.pat_filters[seed];
+    let seed_sort_col = goo_seed_sort(&chain.prepared, seed, filter.map(|(c, _)| c));
     let seed_all = scan_to_bindings(
         graph,
-        &prepared[seed].id_pat,
-        &prepared[seed].pos_vars,
+        &chain.prepared[seed].id_pat,
+        &chain.prepared[seed].pos_vars,
         seed_sort_col,
-        pfilter(seed),
+        filter,
         None,
         #[cfg(feature = "semijoin-bitmap")]
         None,
     );
+    if seed_all.rows.is_empty() {
+        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+    }
+    // A pushed comparison reads only one component. Its scan is therefore
+    // identical before and after partitioning the group for a value join.
+    #[cfg(feature = "value-join")]
+    if final_slice && patterns.len() > 1 && !filters.is_empty() {
+        let probe = eqjoin::CappedProbe {
+            cap,
+            seed,
+            rows: &seed_all,
+        };
+        if let Some(b) =
+            eqjoin::try_eq_component_join(graph, local, patterns, filters, Some(probe))?
+        {
+            return Ok(Some(b));
+        }
+    }
+    eval_capped_blocks(graph, local, chain, &seed_all, cap, |block, _| {
+        Ok(ControlFlow::Continue(block))
+    })
+    .map(Some)
+}
 
+/// Complete each nonempty filtered block with the remaining cap. Only
+/// completed rows count. A break means this and all later blocks contribute
+/// no rows (an empty value-join build).
+pub(super) fn eval_capped_blocks(
+    graph: &Graph,
+    local: &LocalVocab,
+    chain: CappedChain<'_>,
+    seed_all: &Bindings,
+    cap: usize,
+    mut finish: impl FnMut(Bindings, usize) -> Result<ControlFlow<(), Bindings>, String>,
+) -> Result<Bindings, String> {
+    let CappedChain {
+        patterns,
+        prepared,
+        pat_filters,
+        residual,
+        seed,
+    } = chain;
+    let pfilter = |i: usize| pat_filters[i];
     #[cfg(test)]
     capped_rhs_tests::observe(0);
     // Query-local and lazy: never scan an unreached step. Pattern
@@ -1880,7 +1946,13 @@ pub(super) fn eval_bgp_binary_capped(
             #[cfg(not(feature = "id-filter-fastpath"))]
             apply_filter(graph, local, &mut result, f)?;
         }
-        let result = finish(result, cap - acc.as_ref().map_or(0, |a| a.rows.len()))?;
+        if !result.rows.is_empty() {
+            let remaining = cap - acc.as_ref().map_or(0, |a| a.rows.len());
+            result = match finish(result, remaining)? {
+                ControlFlow::Continue(block) => block,
+                ControlFlow::Break(()) => break,
+            };
+        }
         let merged = match acc.take() {
             None => result,
             Some(a) => union_bindings(a, result),
@@ -1893,7 +1965,7 @@ pub(super) fn eval_bgp_binary_capped(
         }
         start = end;
     }
-    Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
+    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 // Conservative private allowance for retained scan and index storage, not a
@@ -2919,7 +2991,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
 /// run as residual filters over the joined result.
 pub(super) fn eval_flat_conjunctive(
     graph: &Graph,
-    local: &mut LocalVocab,
+    local: &LocalVocab,
     patterns: &[TriplePattern],
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
