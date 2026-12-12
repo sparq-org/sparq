@@ -2960,7 +2960,8 @@ impl Graph {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
                     .map_err(|e| e.to_string())
             } else {
-                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per).map_err(|e| e.to_string())
+                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per)
+                    .map_err(|e| e.to_string())
             }
         };
         // The sibling sorts are independent — run them CONCURRENTLY (each in its own tmp
@@ -2975,12 +2976,17 @@ impl Graph {
             let dict_ref = &dict;
             let finalize = scope.spawn(move || -> Result<(), String> {
                 dict_ref.save_mmap(dir).map_err(|e| e.to_string())?;
-                write_numerics(&dir.join(NUMERIC_CACHE_FILE), &numerics_of(dict_ref)).map_err(|e| e.to_string())?;
+                write_numerics(&dir.join(NUMERIC_CACHE_FILE), &numerics_of(dict_ref))
+                    .map_err(|e| e.to_string())?;
                 let (tf, ti) = {
                     let cells = temporals_of(dict_ref);
-                    (cells.iter().map(|c| c.flag).collect::<Vec<u8>>(), cells.iter().map(|c| c.instant).collect::<Vec<f64>>())
+                    (
+                        cells.iter().map(|c| c.flag).collect::<Vec<u8>>(),
+                        cells.iter().map(|c| c.instant).collect::<Vec<f64>>(),
+                    )
                 };
-                write_temporals(&dir.join(TEMPORAL_CACHE_FILE), &tf, &ti).map_err(|e| e.to_string())?;
+                write_temporals(&dir.join(TEMPORAL_CACHE_FILE), &tf, &ti)
+                    .map_err(|e| e.to_string())?;
                 Ok(())
             });
             #[cfg(feature = "parallel")]
@@ -2995,7 +3001,9 @@ impl Graph {
             for &perm in &siblings {
                 sib_sort(perm, &tmp, chunk)?;
             }
-            finalize.join().map_err(|_| "dict-finalize thread panicked".to_string())??;
+            finalize
+                .join()
+                .map_err(|_| "dict-finalize thread panicked".to_string())??;
             Ok(())
         })?;
         // memmap2's non-unix stub has no Drop impl; on unix this unmaps the input.
@@ -3003,7 +3011,10 @@ impl Graph {
         drop(map);
         #[cfg(all(feature = "mmap", feature = "parallel"))]
         if build_timing::enabled() {
-            eprintln!("[build-timing] sibling sorts ∥ dict-save done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
+            eprintln!(
+                "[build-timing] sibling sorts ∥ dict-save done | {:.2}s wall to here",
+                _t_build.elapsed().as_secs_f64()
+            );
         }
 
         // sq-vkz7: the siblings are already `SPQCPRM1`; compress SPO LAST, now
@@ -3366,7 +3377,10 @@ impl Graph {
         let spo_path = dir.join(format!("perm{}.bin", Perm::Spo as usize));
         extsort::kway_merge(&runs, &spo_path).map_err(|e| e.to_string())?;
         if build_timing::enabled() {
-            eprintln!("[build-timing] kway_merge SPO done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
+            eprintln!(
+                "[build-timing] kway_merge SPO done | {:.2}s wall to here",
+                _t_build.elapsed().as_secs_f64()
+            );
         }
         for r in &runs {
             std::fs::remove_file(r).ok();
@@ -3391,7 +3405,8 @@ impl Graph {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
                     .map_err(|e| e.to_string())
             } else {
-                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per).map_err(|e| e.to_string())
+                extsort::external_sort(spo.iter().copied(), perm.order(), &out, sub, per)
+                    .map_err(|e| e.to_string())
             }
         };
         {
@@ -3403,7 +3418,10 @@ impl Graph {
         }
         drop(map);
         if build_timing::enabled() {
-            eprintln!("[build-timing] sibling sorts done | {:.2}s wall to here", _t_build.elapsed().as_secs_f64());
+            eprintln!(
+                "[build-timing] sibling sorts done | {:.2}s wall to here",
+                _t_build.elapsed().as_secs_f64()
+            );
         }
         // SPO compressed last, now that no sibling sort needs it raw (see `build_external_opts`).
         if compressed {

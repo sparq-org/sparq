@@ -24,16 +24,7 @@ pub enum Perm {
     Ops,
 }
 
-#[cfg(any(feature = "mmap", target_arch = "wasm32", feature = "compact-index"))]
-const REQUIRED: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
-
-// Appended after the counted predstats records. Old readers ignore the tail and
-// old writers replace this file on every base rewrite, dropping the guarantee.
-#[cfg(feature = "mmap")]
-const PERM_VERSION: u64 = u64::from_le_bytes(*b"SPQPERM1");
-
-/// The permutations built by this configuration. For an opened store,
-/// [`TripleStore::scan_order`] accounts for unavailable orders. The full six give every triple
+/// Built orders (see [`TripleStore::scan_order`] for availability). All six give every triple
 /// pattern a sorted scan in the order any merge join wants. The `compact-index` set
 /// {SPO, POS, OSP} still answers EVERY triple pattern from one index (SPO→S*/SP*,
 /// POS→P*/PO*, OSP→O*/OS*) at half the memory, at the cost of some merge joins (and
@@ -485,6 +476,14 @@ fn radix_sort_rows_by_col0(v: &mut Vec<[Id; 3]>) {
         std::mem::swap(v, &mut scratch);
     }
 }
+
+#[cfg(any(feature = "mmap", target_arch = "wasm32", feature = "compact-index"))]
+const REQUIRED: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
+
+// Appended after the counted predstats records. Old readers ignore the tail and
+// old writers replace this file on every base rewrite, dropping the guarantee.
+#[cfg(feature = "mmap")]
+const PERM_VERSION: u64 = u64::from_le_bytes(*b"SPQPERM1");
 
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
 /// SPO is built once by the full 12-digit [`radix_sort_rows`] + the ONE dedup; every other
