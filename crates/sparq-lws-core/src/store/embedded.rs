@@ -186,6 +186,22 @@ struct ActorGraph {
     read_plan_query: Option<String>,
 }
 
+impl ActorGraph {
+    // A saved dataset can have several slots for one name. A drop removes only
+    // the first, so derive membership from the committed graph after each change.
+    fn refresh_version_member(&mut self, member: &str) {
+        if !member.starts_with(super::history::VERSIONS) {
+            return;
+        }
+        let name = oxrdf::NamedNode::new_unchecked(member).into();
+        if self.named_graph_index(&name).is_some() {
+            self.version_members.insert(member.to_owned());
+        } else {
+            self.version_members.remove(member);
+        }
+    }
+}
+
 impl std::ops::Deref for ActorGraph {
     type Target = Graph;
 
@@ -1149,14 +1165,10 @@ impl SparqClient for EmbeddedSparqClient {
         // DROP SILENT the resource's whole named graph (idempotent on an absent graph) — the SAME
         // `update_delete_resource` builder. Atomic single-op.
         let u = sparql::update_delete_resource(iri)?;
-        let member = iri
-            .starts_with(super::history::VERSIONS)
-            .then(|| iri.to_owned());
+        let iri = iri.to_owned();
         self.dispatch(move |graph| {
             commit(graph, &u, "delete_meta")?;
-            if let Some(member) = member {
-                graph.version_members.remove(&member);
-            }
+            graph.refresh_version_member(&iri);
             Ok(())
         })
         .await
@@ -1196,7 +1208,7 @@ impl SparqClient for EmbeddedSparqClient {
                 Err(e) => return Err(e),
             };
             commit(graph, &u, "delete_resource")?;
-            graph.version_members.remove(&iri);
+            graph.refresh_version_member(&iri);
             Ok(super::history::RetiredResource {
                 live_key: key,
                 version_keys: history_ops::retire(graph, versions),

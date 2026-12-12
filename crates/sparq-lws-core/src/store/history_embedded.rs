@@ -38,6 +38,8 @@ fn copy_body(from: &str, to: &str) -> Result<String, SparqError> {
 }
 #[cfg(test)]
 thread_local! {
+    // Count every prefix check, including the first name outside the directory.
+    pub(super) static CANDIDATE_NAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     // Count the named graphs available to the actual history query, before filtering.
     pub(super) static RECORD_GRAPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -132,7 +134,11 @@ pub(super) fn versions(
     let names: Vec<_> = graph
         .version_members
         .range(prefix.clone()..)
-        .take_while(|name| name.starts_with(&prefix))
+        .take_while(|name| {
+            #[cfg(test)]
+            CANDIDATE_NAMES.with(|count| count.set(count.get() + 1));
+            name.starts_with(&prefix)
+        })
         .map(|name| oxrdf::NamedNode::new_unchecked(name).into())
         .collect();
     if names.is_empty() {
@@ -197,12 +203,12 @@ fn trash_selected(
     entries.sort_by_key(|e| e.fields.trashed_at);
     Ok(entries)
 }
-/// Remove only committed drops from the actor's index and return their blob keys.
+/// Refresh the names affected by committed drops and return the retired blob keys.
 pub(super) fn retire(graph: &mut ActorGraph, entries: Vec<VersionEntry>) -> Vec<String> {
     entries
         .into_iter()
         .map(|entry| {
-            graph.version_members.remove(&entry.member);
+            graph.refresh_version_member(&entry.member);
             entry.meta.blob_key
         })
         .collect()
@@ -253,8 +259,8 @@ pub(super) fn replace(
     updates.push(meta_update(iri, &meta)?);
     commit(graph, &updates.join(";\n"), "replace_meta_retaining")?;
     let pruned_keys = retire(graph, pruned);
-    if old.is_some() && member.starts_with(history::VERSIONS) {
-        graph.version_members.insert(member.to_owned());
+    if old.is_some() {
+        graph.refresh_version_member(member);
     }
     Ok(pruned_keys)
 }
@@ -281,8 +287,8 @@ fn commit_rekey(
     }
     commit(graph, &updates.join(";\n"), op)?;
     for (old, new) in moved {
-        graph.version_members.remove(&old);
-        graph.version_members.insert(new);
+        graph.refresh_version_member(&old);
+        graph.refresh_version_member(&new);
     }
     Ok(())
 }

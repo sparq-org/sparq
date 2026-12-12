@@ -21,15 +21,16 @@ struct Directory(std::path::PathBuf);
 
 impl Directory {
     fn empty() -> Self {
+        Self::saved(&Graph::load_str("", "ntriples").unwrap())
+    }
+
+    fn saved(graph: &Graph) -> Self {
         let dir = Self(std::env::temp_dir().join(format!(
             "lws-journal-{}-{}",
             std::process::id(),
             next_nonce()
         )));
-        Graph::load_str("", "ntriples")
-            .unwrap()
-            .save(&dir.0)
-            .unwrap();
+        graph.save(&dir.0).unwrap();
         dir
     }
 
@@ -1411,6 +1412,83 @@ async fn assert_version_index(c: &EmbeddedSparqClient) {
     assert_eq!(indexed, all.into_iter().map(|entry| entry.member).collect());
 }
 
+// A saved dataset can contain multiple graph slots for one member IRI.
+fn duplicate_version_snapshot() -> (Directory, String) {
+    let member = format!("{}shared", crate::store::history::version_dir(CHILD));
+    let name = oxrdf::NamedNode::new(&member).unwrap();
+    let mut snapshot = Graph::new();
+    for order in 1..=2 {
+        let record = format!(
+            r#"@prefix pss: <urn:pss:index#> .
+               pss:record pss:original "{CHILD}" ; pss:commitOrder "{order}" ;
+                   pss:contentType "text/plain" ; pss:blobKey "key-{order}" ; pss:etag "tag-{order}" ."#
+        );
+        let graph = Graph::load_str(&record, "turtle").unwrap();
+        snapshot.add_named(name.clone().into(), graph).unwrap();
+    }
+    (Directory::saved(&snapshot), member)
+}
+
+#[tokio::test]
+async fn pruning_duplicate_version_keeps_survivor_until_permanent_delete() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    let (dir, _) = duplicate_version_snapshot();
+    let c = dir.open();
+    c.put_meta(CHILD, meta("key-3")).await.unwrap();
+    let pruned = c
+        .replace_meta_retaining(
+            CHILD,
+            meta("live"),
+            &format!("{}new", version_dir(CHILD)),
+            VersionFields {
+                original: CHILD.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned, ["key-1"]);
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(entries, c.versions(None).await.unwrap());
+
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_eq!(retired.live_key.as_deref(), Some("live"));
+    assert_eq!(retired.version_keys, ["key-2", "key-3"]);
+    assert!(c.versions(None).await.unwrap().is_empty());
+    assert_version_index(&c).await;
+    drop(c);
+
+    let reopened = dir.open();
+    assert!(!reopened.exists(CHILD).await.unwrap());
+    assert!(reopened.versions(Some(CHILD)).await.unwrap().is_empty());
+    assert!(reopened.versions(None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_duplicate_version_directly_refreshes_the_member_name() {
+    for expiry in [true, false] {
+        let (dir, member) = duplicate_version_snapshot();
+        let c = dir.open();
+        if expiry {
+            c.delete_meta(&member).await.unwrap();
+        } else {
+            let retired = c.delete_resource_retiring(&member, None).await.unwrap();
+            assert_eq!(retired.live_key.as_deref(), Some("key-1"));
+        }
+        let entries = c.versions(Some(CHILD)).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].meta.blob_key, "key-2");
+        assert_eq!(entries, c.versions(None).await.unwrap());
+
+        let last = c.delete_resource_retiring(&member, None).await.unwrap();
+        assert_eq!(last.live_key.as_deref(), Some("key-2"));
+        assert!(c.versions(None).await.unwrap().is_empty());
+        assert_version_index(&c).await;
+    }
+}
+
 #[tokio::test]
 async fn versioned_put_queries_only_the_target_container() {
     use crate::store::history::{version_dir, VersionFields};
@@ -1428,11 +1506,19 @@ async fn versioned_put_queries_only_the_target_container() {
         .await
         .unwrap()
     }
-    async fn queried(c: &EmbeddedSparqClient) -> usize {
-        c.actor
-            .call(|_| Ok(history_ops::RECORD_GRAPHS.with(|count| count.take())))
+    async fn assert_selection(c: &EmbeddedSparqClient, members: usize) {
+        use history_ops::{CANDIDATE_NAMES, RECORD_GRAPHS};
+
+        let (names, graphs) = c
+            .actor
+            .call(|_| Ok((CANDIDATE_NAMES.take(), RECORD_GRAPHS.take())))
             .await
-            .unwrap()
+            .unwrap();
+        assert_eq!(graphs, members);
+        assert!(
+            (members..=members + 1).contains(&names),
+            "examined {names} names for a directory of size {members}"
+        );
     }
 
     let dir = Directory::empty();
@@ -1450,21 +1536,21 @@ async fn versioned_put_queries_only_the_target_container() {
     // Include records loaded from the journal and newly inserted and pruned members.
     let c = dir.open();
     assert!(put(&c, CHILD, 2).await.is_empty());
-    assert_eq!(queried(&c).await, 1);
+    assert_selection(&c, 1).await;
     for state in 3..=5 {
         assert_eq!(
             put(&c, CHILD, state).await,
             [format!("{CHILD}-{}", state - 3)]
         );
-        assert_eq!(queried(&c).await, 2);
+        assert_selection(&c, 2).await;
     }
     let entries = c.versions(Some(CHILD)).await.unwrap();
-    assert_eq!(queried(&c).await, 2);
+    assert_selection(&c, 2).await;
     assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [4, 5]);
     assert!(c.versions(Some(PARENT)).await.unwrap().is_empty());
-    assert_eq!(queried(&c).await, 0);
+    assert_selection(&c, 0).await;
     let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
-    assert_eq!(queried(&c).await, 2);
+    assert_selection(&c, 2).await;
     assert_eq!(
         retired.version_keys,
         [format!("{CHILD}-3"), format!("{CHILD}-4")]
