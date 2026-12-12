@@ -137,10 +137,9 @@ pub struct Dict {
     datatype_ids: FxHashMap<Box<str>, u32>,   // datatype IRI -> id
     terms: Vec<Stored>,                       // id-1 -> compact term (empty once compacted)
     table: HashTable<Id>,                     // hash(term) -> id (bare ids, compared via the arena)
-    // When `Some` (after `into_blob`), id->term is served from a single concatenated term
-    // BLOB + per-term offsets instead of `Vec<Stored>` — no per-term `Box<str>` allocation
-    // overhead, ~half the resident dict bytes. `table` is kept (lookup verifies via the
-    // blob); `terms` is empty. The memory-bound (browser) storage mode for the dictionary.
+    // `into_blob` replaces the original slots and their string allocations with
+    // a contiguous record buffer and offsets. Savings depend on the term mix.
+    // Lookups still use `table`, and later appends use `terms`.
     blob: Option<(Vec<u8>, Vec<u32>)>,
     // When `Some` (after `open_mmap`), term(id)/term_parts/lookup are served from mmap'd
     // files and `terms`/`table` are empty — the out-of-core, minimal-RAM dictionary.
@@ -176,7 +175,7 @@ enum Stored {
     // Store the language slot (including any direction) and value together. Its
     // byte length fits alongside the discriminant, so no slot pays for a second box.
     Tagged { text: Box<str>, datatype: u32, lang_len: u16 },
-    // The component API accepts arbitrary strings. Keep oversized tags losslessly.
+    // Keep separate strings for oversized tags and large records read from disk.
     LongTagged { parts: Box<(Box<str>, Box<str>)>, datatype: u32 },
     Blank(Box<str>),
     Triple([Id; 3]),
@@ -195,6 +194,16 @@ impl Stored {
         text.push_str(lang);
         text.push_str(value);
         Self::Tagged { text: text.into_boxed_str(), datatype, lang_len }
+    }
+
+    // The compact reader already owns both strings. Limit the entire repacking
+    // copy to the tag length field's range, even when the tag itself is short.
+    fn owned_tagged(value: Box<str>, datatype: u32, lang: Box<str>) -> Self {
+        if value.len() + lang.len() > usize::from(u16::MAX) {
+            Self::LongTagged { parts: Box::new((value, lang)), datatype }
+        } else {
+            Self::literal(&value, datatype, Some(&lang))
+        }
     }
 
     // Both shard consolidation and filtered rebuilds move the owned strings
@@ -1788,11 +1797,11 @@ impl Dict {
         }
     }
 
-    /// Compacts the id→term storage into a single concatenated BLOB + per-term `u32`
-    /// offsets, freeing the `Vec<Stored>` (with its per-term `Box<str>` allocations). The
-    /// hash table is kept (lookup verifies candidates against the blob). Roughly halves
-    /// the resident dictionary bytes — the memory-bound (browser) storage mode. A no-op if
-    /// already compacted, memory-mapped, or empty.
+    /// Replaces the term slots and their individual string allocations with a
+    /// contiguous buffer of records and a `u32` offset per term. Memory savings
+    /// depend on the mix of terms and the lengths of their strings. Lookups use
+    /// the existing hash table and verify matches against the buffer.
+    /// A no-op for an empty, compacted, memory-mapped, or forked dictionary.
     pub fn into_blob(mut self) -> Dict {
         #[cfg(feature = "mmap")]
         if self.mapped.is_some() {
@@ -2119,7 +2128,7 @@ impl Dict {
                     let datatype = read_u32(r)?;
                     if read_u8(r)? == 1 {
                         let lang = read_str_bounded_io(r, file_len)?;
-                        Stored::literal(&value, datatype, Some(&lang))
+                        Stored::owned_tagged(value, datatype, lang)
                     } else {
                         Stored::Lit { value, datatype }
                     }
@@ -2658,7 +2667,7 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
 }
 
 /// Heap bytes outside the fixed `Stored` slot, including the extra indirection
-/// for oversized language tags. Prefixes and datatypes live in shared tables.
+/// for separately stored literal components. Prefixes and datatypes live in shared tables.
 fn stored_owned_bytes(s: &Stored) -> usize {
     match s {
         Stored::Iri { suffix, .. } => suffix.len(),
@@ -3344,6 +3353,55 @@ mod tests {
                     panic!("expected literal at {id}");
                 };
                 assert_eq!((v, datatype, lang), (value, dt, *tag));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_reader_reuses_both_buffers_for_large_tagged_literals() {
+        // Observe the actual read destinations so a copy in the reader or the
+        // slot constructor fails the same check. Never dereference these pointers.
+        struct Reader<'a> {
+            input: &'a [u8],
+            buffers: Vec<(*const u8, usize)>,
+        }
+        impl std::io::Read for Reader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.input.read(buf)?;
+                self.buffers.push((buf.as_ptr(), n));
+                Ok(n)
+            }
+        }
+
+        let dt = oxrdf::vocab::rdf::LANG_STRING.as_str();
+        let limit = usize::from(u16::MAX);
+        for (value, tag, packed) in [
+            ("a".repeat(limit - 2), "en".to_owned(), true),
+            ("a".repeat(limit - 1), "en".to_owned(), false),
+            ("水".repeat(32_768), "zh".to_owned(), false),
+            ("水\0é".to_owned(), "x".repeat(limit + 1), false),
+        ] {
+            let mut dict = Dict::new();
+            let id = dict.intern_lit(&value, dt, Some(&tag));
+            let mut bytes = Vec::new();
+            dict.write_compact(&mut bytes).unwrap();
+            let mut reader = Reader { input: &bytes, buffers: Vec::new() };
+            let reopened = Dict::read_compact(&mut reader, bytes.len()).unwrap();
+            let TermParts::Lit { value: v, datatype, lang: Some(lang) } = reopened.term_parts(id) else {
+                panic!("expected a tagged literal");
+            };
+            assert_eq!((v, datatype, lang), (value.as_str(), dt, tag.as_str()));
+            assert_eq!(reopened.lookup_lit(&value, dt, Some(&tag)), id);
+            if packed {
+                assert_eq!(lang.as_ptr().wrapping_add(lang.len()), v.as_ptr());
+            } else {
+                for part in [v, lang] {
+                    assert!(
+                        reader.buffers.contains(&(part.as_ptr(), part.len())),
+                        "copied {} bytes",
+                        part.len()
+                    );
+                }
             }
         }
     }

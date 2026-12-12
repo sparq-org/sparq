@@ -1,0 +1,5 @@
+{
+  "pr": 7491,
+  "date": "2026-12-12",
+  "reason": "The always-compiled dictionary packs language-tagged literals into smaller slots and keeps Dict::intern_lit out of line on wasm32 so parsers share its implementation."
+}
