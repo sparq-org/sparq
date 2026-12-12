@@ -44,7 +44,7 @@
 //! complete multiset).
 
 use sparq_core::Graph;
-use sparq_engine::{ask, ask_with_budget, query, query_with_budget, QueryBudget};
+use sparq_engine::{ask, ask_with_budget, query, query_with_budget, sip_testing, QueryBudget};
 
 const PFX: &str = "PREFIX : <http://ex/>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
 
@@ -136,7 +136,7 @@ fn ask_union_skips_expensive_right_branch() {
 }
 
 /// Capped-OPTIONAL revert-witness: the over-budget LEFT side is capped at its
-/// first seed block; the (cheap, full) right side never drops a left row.
+/// first seed block. The right side never drops a left row.
 #[test]
 fn ask_optional_caps_expensive_left() {
     let g = budget_witness_graph();
@@ -145,6 +145,137 @@ fn ask_optional_caps_expensive_left() {
     // capped path (fail-closed full evaluation, which correctly trips the budget).
     let body = format!("{{ {EXPENSIVE_JOIN} }} OPTIONAL {{ ?s :name ?n }}");
     assert_budget_witness(&g, &witness_budget(), &body, true);
+}
+
+/// The right join alone exceeds the budget. The OPTIONAL condition also
+/// prevents ASK's exact-count shortcut from answering before the capped arm.
+#[test]
+fn ask_optional_seeds_expensive_right() {
+    let g = budget_witness_graph();
+    let body = format!("?s :name ?n OPTIONAL {{ {EXPENSIVE_JOIN} }}");
+    let budget = witness_budget();
+    assert_budget_witness(&g, &budget, &body, true);
+    let q = format!("{PFX}SELECT ?s ?x ?y WHERE {{ {body} }} LIMIT 3 OFFSET 2");
+    sip_testing::reset_stats();
+    let result = query_with_budget(&g, &q, &budget).unwrap();
+    // Four matches per key. Two keys cover the slice, so skip the others.
+    assert_eq!(sip_testing::stats(), (true, 8, 2));
+    assert_eq!(result.rows.len(), 3);
+    assert!(result.rows.iter().all(|r| r.iter().all(Option::is_some)));
+    // A missing anchor needs no right scan, even with an OPTIONAL condition.
+    let missing = body.replace(":name", ":absent");
+    assert_budget_witness(&g, &budget, &missing, false);
+}
+
+/// Even one key can have more matches than the budget. All matches qualify
+/// here, so the bound scan can stop at the requested slice.
+#[test]
+fn limit_optional_caps_one_large_group() {
+    let mut ttl = String::from(":anchor :name :a ; :wanted 499 .\n");
+    for i in 0..500 {
+        ttl.push_str(&format!(":a :p {i} .\n"));
+    }
+    let g = load(&ttl);
+    let budget = QueryBudget {
+        max_rows: Some(10),
+        ..Default::default()
+    };
+    let q = format!("{PFX}SELECT ?x WHERE {{ :anchor :name ?s OPTIONAL {{ ?s :p ?x }} }}");
+    assert!(query_with_budget(&g, &q, &budget)
+        .unwrap_err()
+        .contains("budget"));
+    let rows = query_with_budget(&g, &format!("{q} LIMIT 3 OFFSET 2"), &budget)
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r[0].is_some()));
+    assert_eq!(
+        rows.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+
+    // Either a condition or a second shared column makes an early
+    // cutoff unsafe. Only the last object passes these joins.
+    for rhs in ["?s :p ?x FILTER(?x = ?n)", "?s ?x ?n"] {
+        let q = format!(
+            "{PFX}SELECT ?x WHERE {{ :anchor :name ?s ; :wanted ?n . OPTIONAL {{ {rhs} }} }}"
+        );
+        let full = query(&g, &q).unwrap();
+        assert!(full.rows[0][0].is_some());
+        sip_testing::reset_stats();
+        let limited = query(&g, &format!("{q} LIMIT 1")).unwrap();
+        assert_eq!(sip_testing::stats(), (true, 500, 1), "{q}");
+        assert_eq!(limited.rows, full.rows, "{q}");
+    }
+}
+
+/// If a UNION branch omits the join key, its rows match every left
+/// key. Check that SIP declines this case and accepts a control where
+/// both branches bind the key.
+#[test]
+fn capped_optional_declines_uncertain_key() {
+    let g = load(":a :name 1 ; :p 2 . :b :name 3 . :c :q 4 .");
+    for (branch, fired, count) in [("?s :q ?y", true, 2), ("?t :q ?y", false, 3)] {
+        let q = format!(
+            "{PFX}SELECT ?s ?x ?y WHERE {{ ?s :name ?n OPTIONAL {{ {{ ?s :p ?x }} UNION {{ {branch} }} }} }}"
+        );
+        let full = query(&g, &q).unwrap();
+        assert_eq!(full.rows.len(), count);
+        sip_testing::reset_stats();
+        let limited = query(&g, &format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(sip_testing::stats().0, fired, "{q}");
+        assert_eq!(limited.rows, full.rows, "{q}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    // Repeated left keys, duplicate right rows, a residual shared literal,
+    // and a condition that can reject every match for just one left row.
+    #[test]
+    fn capped_optional_matches_uncapped_bag(
+        edges in proptest::collection::vec((0..6u8, 0..4u8, 0..6u8), 0..40),
+        limit in 1..15usize,
+        offset in 0..8usize,
+    ) {
+        let mut ttl = String::from(":s0 :left 0, 1 . :s1 :left 2 . :s0 :right 0 . :s0 :value 2 .\n");
+        for (s, k, v) in edges {
+            ttl.push_str(&format!(":s{s} :left {k} ; :right {v} ; :value {v} .\n"));
+        }
+        // Keep the single-pattern scan above the bind-join crossover.
+        for i in 0..200 {
+            ttl.push_str(&format!(":other{i} :value 0 .\n"));
+        }
+        let g = load(&ttl);
+        for (rhs, correlated) in [
+            ("?s :value ?v", true),
+            ("{ ?s :value ?v } UNION { ?s :value ?v } FILTER(?v > ?k)", true),
+            ("?s :right ?k . ?s :value ?v", true),
+            (":s0 :value ?v", false),
+            ("?s :absent ?v", false),
+        ] {
+            let q = format!("{PFX}SELECT ?s ?k ?v WHERE {{ ?s :left ?k OPTIONAL {{ {rhs} }} }}");
+            let prev = sip_testing::set_enabled(false);
+            let full = query(&g, &q).unwrap();
+            sip_testing::set_enabled(prev);
+            // With no ordering, a slice can choose any sub-bag of the
+            // correct size. Removing each occurrence checks multiplicity.
+            for (n, start) in [(limit, offset), (full.rows.len() + 1, 0)] {
+                sip_testing::reset_stats();
+                let got = query(&g, &format!("{q} LIMIT {n} OFFSET {start}")).unwrap();
+                assert_eq!(sip_testing::stats().0, correlated, "{q}");
+                assert_eq!(got.vars, full.vars);
+                assert_eq!(got.rows.len(), n.min(full.rows.len().saturating_sub(start)));
+                let mut remaining = full.rows.clone();
+                for row in got.rows {
+                    let pos = remaining.iter().position(|r| *r == row)
+                        .unwrap_or_else(|| panic!("excess row {row:?} for {q}"));
+                    remaining.swap_remove(pos);
+                }
+            }
+        }
+    }
 }
 
 // ---- late residual FILTER ------------------------------------------------------

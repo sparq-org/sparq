@@ -438,15 +438,23 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
     })
 }
 
-/// Attempts sideways-information-passing evaluation of `Join(left, right)` given the
-/// already-evaluated `left`. Returns `Ok(Some(result))` when correlated evaluation
-/// fired (bag-equivalent to the cold join), or `Ok(None)` to fall back to cold. See
-/// the module comment for the soundness argument.
+pub(super) enum SipJoin<'a> {
+    Inner,
+    CappedOptional {
+        expression: Option<&'a Expression>,
+        cap: usize,
+    },
+}
+
+/// Evaluate the right child once per distinct group of certain IRI keys.
+/// Inner joins return the full bag. OPTIONAL can stop between groups once
+/// it satisfies the caller's cap. Return `None` to use the ordinary join.
 pub(super) fn try_sip_join(
     graph: &Graph,
     local: &mut LocalVocab,
     left: &Bindings,
     right: &GraphPattern,
+    join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
     if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
         return Ok(None);
@@ -502,7 +510,7 @@ pub(super) fn try_sip_join(
 
     let mut result: Option<Bindings> = None;
     let mut total_child_rows = 0usize;
-    for key in &order {
+    for (index, key) in order.iter().enumerate() {
         let members = &groups[key];
         // Build the var -> IRI substitution for this C from the first member row.
         let ri0 = members[0];
@@ -515,18 +523,64 @@ pub(super) fn try_sip_join(
         let Some(subst) = subst_pattern(right, &smap) else {
             return Ok(None);
         };
-        let b_prime = eval_graph_pattern(graph, local, &subst)?;
+        // Without a condition or remaining shared variable every right
+        // solution matches every member. Otherwise, a late match could
+        // invalidate an apparent unmatched row.
+        let capped = match (&join, &subst) {
+            (
+                SipJoin::CappedOptional {
+                    expression: None,
+                    cap,
+                },
+                GraphPattern::Bgp { patterns },
+            ) if patterns.len() == 1
+                && collect_vars(patterns).iter().all(|v| left.col(v).is_none()) =>
+            {
+                let remaining = cap - result.as_ref().map_or(0, |b| b.rows.len());
+                try_single_scan(graph, &patterns[0], None, Some(remaining), None)?
+            }
+            _ => None,
+        };
+        let b_prime = match capped {
+            Some(b) => {
+                budget::check_with_width(b.rows.len(), b.vars.len())?;
+                b
+            }
+            None => eval_graph_pattern(graph, local, &subst)?,
+        };
         total_child_rows += b_prime.rows.len();
         // `A_C`: the left rows whose pushed values equal this C (multiplicity intact).
         let a_c = Bindings::unsorted(
             left.vars.clone(),
             members.iter().map(|&ri| left.rows[ri].clone()).collect(),
         );
-        let joined = join_bindings(a_c, b_prime);
-        result = Some(match result {
+        // The pushed variables are certain on the right, so no row
+        // outside this partition could match a member. The original left
+        // rows supply the substituted columns to the OPTIONAL condition.
+        let joined = match join {
+            SipJoin::Inner => join_bindings(a_c, b_prime),
+            SipJoin::CappedOptional { expression, .. } => {
+                left_outer_join(graph, local, a_c, b_prime, expression)?
+            }
+        };
+        let merged = match result {
             None => joined,
+            // Avoid repeatedly copying the prefix when the layouts agree.
+            // Different constants can change the planner's column order.
+            Some(mut acc)
+                if matches!(join, SipJoin::CappedOptional { .. }) && acc.vars == joined.vars =>
+            {
+                acc.rows.extend(joined.rows);
+                acc.sorted_by = None;
+                acc
+            }
             Some(acc) => union_bindings(acc, joined),
-        });
+        };
+        if matches!(join, SipJoin::CappedOptional { cap, .. } if merged.rows.len() >= cap) {
+            sip::record(total_child_rows, index + 1);
+            return Ok(Some(merged));
+        }
+        result = Some(merged);
     }
     sip::record(total_child_rows, order.len());
     Ok(result)

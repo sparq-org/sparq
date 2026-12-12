@@ -1422,8 +1422,8 @@ pub(super) fn probe_anchor_distinct(
 /// numeric filter) under projection — the scan itself stops at `cap` rows; a
 /// conjunctive multi-pattern BGP (+ FILTERs) — the block-driven join chain
 /// (`eval_bgp_binary_capped`); UNION — left branch first, the right branch is not
-/// evaluated when the left already satisfies the cap; OPTIONAL — capping the LEFT
-/// side caps the output, since no left row is ever dropped; Join — a capped-left
+/// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
+/// and seed eligible right patterns from its keys; Join — a capped-left
 /// probe joined through the SIP correlated path, declining when the probe misses;
 /// BIND — row-count preserving. Everything else returns `None` and the caller falls
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
@@ -1464,22 +1464,7 @@ pub(super) fn try_capped(
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
-                    let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0])?;
-                    if unsat {
-                        return Ok(Some(Bindings::unsorted(collect_vars(&patterns), vec![])));
-                    }
-                    let filt = pat_filters[0];
-                    let sort_col = filt.map(|(c, _)| c);
-                    return Ok(Some(scan_to_bindings(
-                        graph,
-                        &id_pat,
-                        &pos_vars,
-                        sort_col,
-                        filt,
-                        Some(cap),
-                        #[cfg(feature = "semijoin-bitmap")]
-                        None,
-                    )));
+                    return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
@@ -1524,7 +1509,7 @@ pub(super) fn try_capped(
             // left — the same machinery as the full Join arm (sq-7d3dj.30.3). Joins
             // are per-left-row local, so the joined rows are exactly the full join's
             // rows originating from `l`'s rows.
-            let joined = match try_sip_join(graph, local, &l, right)? {
+            let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 Some(j) => j,
                 None => {
                     let r = eval_graph_pattern(graph, local, right)?;
@@ -1539,14 +1524,41 @@ pub(super) fn try_capped(
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
-            // OPTIONAL never drops a left row (each yields >= 1 output row, joined
-            // or kept with the right unbound), so capping the LEFT side caps the
-            // output. The right side is still evaluated in full so every emitted row
-            // is a genuine LeftJoin solution (v1 boundary: no correlated OPTIONAL).
-            let l = match try_capped(graph, local, left, cap)? {
+            // Every left row contributes at least one solution. A capped block
+            // can overshoot, so keep only the rows needed before deciding whether
+            // the left side is small enough to seed the right.
+            let mut l = match try_capped(graph, local, left, cap)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
+            l.rows.truncate(cap);
+            if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
+                return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
+            }
+            // Reject scope boundaries before building SIP key groups.
+            use GraphPattern as G;
+            let candidate = match right.as_ref() {
+                _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS => false,
+                _ if trace::enabled() || local.substitute_exists_domains => false,
+                G::Bgp { patterns } if patterns.len() == 1 && has_quoted_triple_term(&patterns[0]) => false,
+                G::Bgp { patterns } if patterns.len() == 1 => {
+                    // Apply the binary planner's bind-join crossover.
+                    let threshold = l.rows.len().saturating_mul(8);
+                    if let Some(r) = try_single_scan(graph, &patterns[0], None, None, Some(threshold))? {
+                        budget::check_with_width(r.rows.len(), r.vars.len())?;
+                        return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
+                    }
+                    true
+                }
+                G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
+                _ => false,
+            };
+            if candidate {
+                let join = SipJoin::CappedOptional { expression: expression.as_ref(), cap };
+                if let Some(joined) = try_sip_join(graph, local, &l, right, join)? {
+                    return Ok(Some(joined));
+                }
+            }
             let r = eval_graph_pattern(graph, local, right)?;
             Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?))
         }
@@ -1561,6 +1573,36 @@ pub(super) fn try_capped(
         }
         _ => Ok(None),
     }
+}
+
+/// Prepare a single scan once. A row limit stops the scan after enough
+/// matches. A range threshold instead declines a large scan before reading
+/// any rows, letting OPTIONAL seed it from the left.
+pub(super) fn try_single_scan(
+    graph: &Graph,
+    tp: &TriplePattern,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
+    max_range: Option<usize>,
+) -> Result<Option<Bindings>, String> {
+    let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
+    if unsat {
+        let vars = collect_vars(std::slice::from_ref(tp));
+        return Ok(Some(Bindings::unsorted(vars, vec![])));
+    }
+    if max_range.is_some_and(|max| graph.store().estimate(&pat) > max) {
+        return Ok(None);
+    }
+    Ok(Some(scan_to_bindings(
+        graph,
+        &pat,
+        &vars,
+        filter.map(|(c, _)| c),
+        filter,
+        limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    )))
 }
 
 /// The syntactic in-scope variables of a pattern (spargebra's authoritative
@@ -2574,7 +2616,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
-            if let Some(joined) = try_sip_join(graph, local, &l, right)? {
+            if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 return Ok(joined);
             }
             let r = eval_graph_pattern(graph, local, right)?;
