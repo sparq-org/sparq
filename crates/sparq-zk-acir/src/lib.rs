@@ -119,19 +119,24 @@ pub fn emit(plan: &Plan, input: Option<BackendWitness<'_>>) -> Result<Program, E
         reads,
     )?;
 
-    let witness = if input.is_some() {
-        c.check()?;
-        Some(c.witness().gzip())
-    } else {
-        None
-    };
-    let artifact = json!({"bytecode":STANDARD.encode(c.bytecode().gzip())});
-    Ok(Program {
-        artifact,
-        witness,
-        opcodes: c.stats.into_inner(),
-        sections: c.sections.into_inner(),
-    })
+    Program::from_circuit(c, input.is_some())
+}
+
+impl Program {
+    fn from_circuit(c: Circuit, solve: bool) -> Result<Self, Error> {
+        let witness = if solve {
+            c.check()?;
+            Some(c.witness().gzip())
+        } else {
+            None
+        };
+        Ok(Self {
+            artifact: json!({"bytecode":STANDARD.encode(c.bytecode().gzip())}),
+            witness,
+            opcodes: c.stats.into_inner(),
+            sections: c.sections.into_inner(),
+        })
+    }
 }
 
 fn infra(e: impl std::fmt::Display) -> Error {

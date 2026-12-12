@@ -5,6 +5,8 @@ Opt-in, unpublished Rust backend for authenticated query plans. Research grade a
 Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
 Then use the query compiler's prepare, request, prove and verify workflow. Prepare a fresh key for this backend.
 Direct execution requires the pinned `bb`. The paired experiment also requires the pinned `nargo`.
+Witness preparation can return `Unsupported` or `Capacity` for a signed literal or a value read
+outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence). Propagate the refusal.
 
 | Noir source or gadget | Direct emitter |
 |---|---|

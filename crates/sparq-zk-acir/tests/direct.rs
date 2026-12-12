@@ -5,7 +5,7 @@ use sparq_zk_acir::{compiler, emit};
 use sparq_zk_query::{
     answer::Answer,
     credential::SuiteEncoder,
-    driver::Compiler,
+    driver::{BackendWitness, Compiler},
     request::{Request, PROFILE, SUITE},
     Error,
 };
@@ -44,6 +44,164 @@ fn refuses_unsupported_path_before_proving() {
     x["query"] = "SELECT ?x WHERE { <urn:s> <urn:p>+ ?x }".into();
     let p = fixture::plan(&x).unwrap();
     assert!(matches!(emit(&p, None), Err(Error::Unsupported(_))));
+}
+
+fn with_object(query: &str, object: &str) -> Fixture {
+    let mut x = catalogue("bgp");
+    x["query"] = query.into();
+    x["sources"] = serde_json::json!([format!("<urn:s> <urn:p> {object} .")]);
+    Fixture::new(&x).unwrap()
+}
+
+fn typed(lex: &str, ty: &str) -> String {
+    format!(r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#)
+}
+
+#[test]
+fn credential_admission_names_unsupported_keys_even_without_a_scan() {
+    for (lex, ty, error) in [
+        (
+            "abc",
+            "integer",
+            Error::Unsupported("ACIR ill-typed literal".into()),
+        ),
+        (
+            "0.0000000000000000001",
+            "decimal",
+            Error::Capacity("ACIR literal key range".into()),
+        ),
+        (
+            "2026-01-01T00:00:00",
+            "dateTime",
+            Error::Unsupported("ACIR local dateTime".into()),
+        ),
+    ] {
+        let f = with_object("ASK {}", &typed(lex, ty));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(error), "{ty}");
+    }
+}
+
+#[test]
+fn decimal_admission_counts_trailing_zeros_only_on_value_reads() {
+    let query = "ASK { ?s <urn:p> ?x FILTER(?x > 0) }";
+    let decimal = |n| typed(&format!("1.5{}", "0".repeat(n)), "decimal");
+    let f = with_object(query, &decimal(17));
+    emit(&f.plan, Some(f.input())).unwrap();
+    let f = with_object("ASK { ?s <urn:p> ?x }", &decimal(18));
+    emit(&f.plan, Some(f.input())).unwrap();
+    let f = with_object(query, &decimal(18));
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Capacity("ACIR decimal fractional digits".into()))
+    );
+}
+
+#[test]
+fn value_reads_name_out_of_profile_numeric_and_temporal_spellings() {
+    for (lex, ty, error) in [
+        (
+            "000000000000000000000000000000001",
+            "integer",
+            Error::Capacity("ACIR numeric lexical bytes".into()),
+        ),
+        (
+            "2026-01-01T00:00:00.100Z",
+            "dateTime",
+            Error::Unsupported("ACIR dateTime outside whole-second UTC form".into()),
+        ),
+    ] {
+        let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x = ?x) }", &typed(lex, ty));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(error), "{ty}");
+    }
+}
+
+#[test]
+fn numeric_aggregates_name_a_bound_nonnumeric_operand() {
+    // Graph labels reach both extrema through the interpreter's order check.
+    for query in [
+        "SELECT (SUM(?x) AS ?v) WHERE { ?s <urn:p> ?x }",
+        "ASK { SELECT (MIN(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
+        "ASK { SELECT (MAX(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } } }",
+    ] {
+        let f = with_object(query, r#""abc""#);
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(
+                "ACIR nonnumeric aggregate operand".into()
+            )),
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn filter_admission_distinguishes_boolean_and_ordering_profiles() {
+    let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x) }", r#""abc""#);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR effective boolean value of a non-boolean term".into()
+        ))
+    );
+    // Equality uses identity, even when only a prefix fits in the string key.
+    let long = format!(r#""{}""#, "a".repeat(31));
+    let f = with_object(r#"ASK { ?s <urn:p> ?x FILTER(?x = "a") }"#, &long);
+    emit(&f.plan, Some(f.input())).unwrap();
+    // Unlike string/string ordering, this pair passes the shared interpreter.
+    let f = with_object("ASK { ?s <urn:p> ?x FILTER(?x < 1) }", &long);
+    assert_eq!(
+        emit(&f.plan, Some(f.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR ordering with a string prefix key".into()
+        ))
+    );
+}
+
+fn rejects_rebound_word(f: &Fixture, word: usize, value: u8, section: &str) {
+    let mut public = f.public.clone();
+    public[word * 32 + 31] = value;
+    Fixture::rebind(&mut public);
+    let input = BackendWitness {
+        public: &public,
+        ..f.input()
+    };
+    assert_eq!(
+        emit(&f.plan, Some(input)).err(),
+        Some(Error::Invalid(format!("ACIR constraint in {section}"))),
+        "word {word} = {value}"
+    );
+}
+
+#[test]
+fn rebound_public_limits_and_padding_are_checked() {
+    let mut f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
+    assert!(f.plan.parameters().is_empty());
+    f.credentials.clear();
+    let digest = sparq_zk_query::credential::dataset_commitment(&[], SALT).unwrap();
+    for (i, byte) in digest.into_iter().enumerate() {
+        f.public[(32 + i) * 32 + 31] = byte;
+    }
+    Fixture::rebind(&mut f.public);
+    emit(&f.plan, Some(f.input())).unwrap();
+    for bound in [0, 2] {
+        rejects_rebound_word(&f, 65, bound, "statement");
+    }
+    // The two empty parameter arrays occupy one cell and one index in the ABI.
+    for word in 68..77 {
+        rejects_rebound_word(&f, word, 1, "parameters");
+    }
+    let two = Fixture::new(&catalogue("join-two-credentials")).unwrap();
+    assert_eq!(two.credentials.len(), 2);
+    rejects_rebound_word(&two, 65, 1, "statement");
+}
+
+#[test]
+fn rebound_constant_requires_a_valid_term_kind_even_when_the_scan_is_empty() {
+    let f = with_object("ASK { ?s <urn:absent> ?x }", r#""abc""#);
+    emit(&f.plan, Some(f.input())).unwrap();
+    for kind in [0, 4] {
+        rejects_rebound_word(&f, 69, kind, "parameters");
+    }
 }
 
 #[test]
@@ -183,7 +341,6 @@ fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
 
 #[test]
 fn changed_salt_and_rebound_issuer_root_are_rejected() {
-    use sparq_zk_query::driver::BackendWitness;
     let f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
     let changed = BackendWitness {
         salt: [4; 32],

@@ -601,5 +601,9 @@ reconstructed public bytes. Its verifier receives the local key and the verifier
 reconstruction. Each implementation configures its own CRS. The Noir constructor
 continues to use `with_crs_path`. The standalone `emit` function produces low-level
 artifacts for experiments and does no request or challenge handling.
-See [supported profiles](../../../research/zk-direct-acir.md). Propagate named
-refusals without changing the requested bounds or policy.
+Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
+for both signed objects and value reads. Even an unread ill-typed literal can
+prevent opening the credential. Decimal reads count trailing fractional zeros.
+Use boolean terms for effective boolean value, complete string keys for ordering
+and numeric operands for SUM, MIN and MAX. Propagate `Unsupported` and `Capacity`
+without changing the requested bounds or policy.

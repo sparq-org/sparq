@@ -7,6 +7,7 @@ use crate::{
     term::{self, TermWire},
     Public,
 };
+use sparq_merkle_suite::key_class;
 use sparq_zk::Fr;
 use sparq_zk_query::{
     interp::{Table, Trace},
@@ -481,7 +482,9 @@ pub(crate) fn evaluate(
         ctx.reads.literal(oxrdf::Literal::from(b));
     }
     let mut ti = 68;
-    let mut ii = ti + 8 * sparq_zk_query::statement::Layout::new(plan).parameters;
+    let layout = sparq_zk_query::statement::Layout::new(plan);
+    let indices = ti + 8 * layout.parameters;
+    let mut ii = indices;
     for p in plan.parameters() {
         match p {
             Parameter::Index(_) => {
@@ -495,6 +498,8 @@ pub(crate) fn evaluate(
                 let t: TermWire = public.words[ti..ti + 8].try_into().unwrap();
                 ti += 8;
                 c.fix(t[0], 1);
+                c.range(t[1], 2);
+                c.fix(c.is(t[1], 0), 0);
                 c.fix(t[7], 0);
                 if trace.is_some() {
                     ctx.reads.record(c, t, term);
@@ -503,6 +508,13 @@ pub(crate) fn evaluate(
                 ctx.indices.push(c.zero());
             }
         }
+    }
+    // Each empty ABI array still has one entry.
+    for &w in public.words[ti..indices]
+        .iter()
+        .chain(&public.words[ii..indices + layout.indices])
+    {
+        c.fix(w, 0);
     }
     // An EXISTS over the unit mapping is lowered once per possible
     // outer row. Only row zero can exist. Propagate that static fact,
@@ -624,7 +636,22 @@ impl Truth {
     }
 }
 
-fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Truth {
+fn require_class(
+    c: &Circuit,
+    enabled: W,
+    term: TermWire,
+    class: u8,
+    reason: &str,
+) -> Result<(), Error> {
+    let expected = c.constant(class);
+    if c.val(enabled) == ONE && c.val(term[3]) != c.val(expected) {
+        return Err(Error::Unsupported(reason.into()));
+    }
+    c.implies(enabled, term[3], expected);
+    Ok(())
+}
+
+fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Result<Truth, Error> {
     let enabled = c.mul(live, c.mul(a[0], b[0]));
     for t in [a, b] {
         let num = c.mul(enabled, c.is(t[3], 1));
@@ -663,7 +690,13 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Truth
         }
         _ => {
             for t in [a, b] {
-                c.forbid(enabled, c.is(t[3], 7));
+                let prefix = c.is(t[3], key_class::STRING_PREFIX.into());
+                if c.val(enabled) == ONE && c.val(prefix) == ONE {
+                    return Err(Error::Unsupported(
+                        "ACIR ordering with a string prefix key".into(),
+                    ));
+                }
+                c.forbid(enabled, prefix);
             }
             let lt = |x: W, y: W| c.lt(x, y, 248);
             (
@@ -679,10 +712,10 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Truth
         }
     };
     let ok = c.mul(enabled, defined);
-    Truth {
+    Ok(Truth {
         yes: c.mul(ok, yes),
         no: c.mul(ok, c.not(yes)),
-    }
+    })
 }
 
 impl Context<'_> {
@@ -693,7 +726,7 @@ impl Context<'_> {
         start: u32,
         count: u32,
         identity: bool,
-    ) -> Truth {
+    ) -> Result<Truth, Error> {
         let c = self.c;
         let n = self.indices[count as usize];
         c.range(c.sub(c.constant(IN_CAPACITY as u32), n), 32);
@@ -704,11 +737,11 @@ impl Context<'_> {
             let v = if identity {
                 Truth::known(c, c.mul(term[0], same(c, term, item)))
             } else {
-                compare(c, Compare::Equal, term, item, c.mul(row.live, active))
+                compare(c, Compare::Equal, term, item, c.mul(row.live, active))?
             };
             result = result.or(c, Truth::known(c, active).and(c, v));
         }
-        result
+        Ok(result)
     }
     fn expr(&self, row: &Row, sa: &[Var], e: &Expr) -> Result<Truth, Error> {
         let c = self.c;
@@ -728,12 +761,12 @@ impl Context<'_> {
             }
         };
         Ok(match e {
-            Expr::Compare(op, a, b) => compare(c, *op, term(a)?, term(b)?, row.live),
+            Expr::Compare(op, a, b) => compare(c, *op, term(a)?, term(b)?, row.live)?,
             Expr::In(lhs, options) => {
                 let x = term(lhs)?;
                 let mut v = Truth::known(c, c.zero());
                 for rhs in options {
-                    v = v.or(c, compare(c, Compare::Equal, x, term(rhs)?, row.live));
+                    v = v.or(c, compare(c, Compare::Equal, x, term(rhs)?, row.live)?);
                 }
                 v
             }
@@ -744,10 +777,16 @@ impl Context<'_> {
                 value,
                 start,
                 count,
-            } => self.membership(row, term(value)?, *start, *count, false),
+            } => self.membership(row, term(value)?, *start, *count, false)?,
             Expr::Term(s) => {
                 let x = read(s)?;
-                c.implies(c.mul(row.live, x[0]), x[3], c.constant(5));
+                require_class(
+                    c,
+                    c.mul(row.live, x[0]),
+                    x,
+                    key_class::BOOLEAN,
+                    "ACIR effective boolean value of a non-boolean term",
+                )?;
                 let zero = c.eq(x[4], c.constant(Fr::from(5) * crate::circuit::pow2(240)));
                 Truth {
                     yes: c.mul(x[0], c.not(zero)),
@@ -780,7 +819,7 @@ impl Context<'_> {
                 *start,
                 *count,
                 true,
-            ),
+            )?,
             Predicate::Exists(ids) => {
                 let id = ids
                     .get(index)
@@ -932,7 +971,13 @@ impl Context<'_> {
             self.reads.check(c, t, rows[i].live, self.plan)?;
             error = c.or(error, c.mul(take, c.not(t[0])));
             take = c.mul(take, t[0]);
-            c.implies(take, t[3], c.one());
+            require_class(
+                c,
+                take,
+                t,
+                key_class::DECIMAL,
+                "ACIR nonnumeric aggregate operand",
+            )?;
             let x = c.mul(take, c.linear(&[(ONE, t[4])], -scalar::bias()));
             scalar::magnitude(c, x);
             match a.kind {
@@ -989,10 +1034,10 @@ mod tests {
         };
         let date = value("2026-01-01", oxrdf::vocab::xsd::DATE);
         let time = value("2026-01-01T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME);
-        compare(&c, Compare::Equal, date, date, c.one());
-        compare(&c, Compare::Less, date, time, c.zero());
+        compare(&c, Compare::Equal, date, date, c.one()).unwrap();
+        compare(&c, Compare::Less, date, time, c.zero()).unwrap();
         c.check().unwrap();
-        compare(&c, Compare::Less, date, time, c.one());
+        compare(&c, Compare::Less, date, time, c.one()).unwrap();
         assert!(c.check().is_err());
     }
 

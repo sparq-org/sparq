@@ -18,7 +18,7 @@ fn digit(c: &Circuit, b: W, enabled: W) -> W {
 }
 
 /// Exact signed decimal with at most eighteen fractional digits.
-fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> W {
+fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> Result<W, Error> {
     let minus = c.is(t.bytes[0], 45);
     let sign = c.or(minus, c.is(t.bytes[0], 43));
     let mut dotted = c.zero();
@@ -49,6 +49,9 @@ fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> W {
         );
     }
     c.implies(numeric, digits, c.one());
+    if c.val(fraction) > Fr::from(18) {
+        return Err(Error::Capacity("ACIR decimal fractional digits".into()));
+    }
     c.range(c.linear(&[(-ONE, fraction)], Fr::from(18)), 5);
     let scale = c.linear(
         &(0..=18)
@@ -57,11 +60,11 @@ fn number(c: &Circuit, t: &Text, numeric: W, decimal: W) -> W {
         ZERO,
     );
     let n = c.mul(magnitude, scale);
-    c.select(
+    Ok(c.select(
         minus,
         c.linear(&[(-ONE, n)], bias()),
         c.linear(&[(ONE, n)], bias()),
-    )
+    ))
 }
 
 fn div(c: &Circuit, x: W, n: u32) -> (W, W) {
@@ -173,15 +176,23 @@ fn calendar(c: &Circuit, t: &Text, date: W, time: W) -> W {
     )
 }
 
-pub(crate) fn check(c: &Circuit, o: &Opening) {
+pub(crate) fn check(c: &Circuit, o: &Opening) -> Result<(), Error> {
     let [int, dec, date, time, string, boolean] = o.types;
     let num = c.add(int, dec);
     let temporal = c.add(date, time);
     let t = &o.text;
+    if c.val(num) == ONE && c.word(t.len) > 32 {
+        return Err(Error::Capacity("ACIR numeric lexical bytes".into()));
+    }
+    if c.val(time) == ONE && c.word(t.len) != 20 {
+        return Err(Error::Unsupported(
+            "ACIR dateTime outside whole-second UTC form".into(),
+        ));
+    }
     if t.live.len() > 32 {
         c.forbid(c.add(num, temporal), t.live[32]);
     }
-    c.implies(num, o.cell[4], number(c, t, num, dec));
+    c.implies(num, o.cell[4], number(c, t, num, dec)?);
     c.implies(temporal, o.cell[4], calendar(c, t, date, time));
     let matches = |s: &[u8]| {
         let len = c.is(t.len, s.len() as u32);
@@ -205,6 +216,7 @@ pub(crate) fn check(c: &Circuit, o: &Opening) {
         Fr::from(6) * pow2(240),
     );
     c.implies(string, o.cell[4], key);
+    Ok(())
 }
 
 // Used only to find witness bytes. A read reopens the entire typed frame,
@@ -247,7 +259,7 @@ impl Reads {
             hints.get(&c.val(t[2])),
             plan.opening_profile().limits().object as usize,
         )?;
-        check(c, &opening);
+        check(c, &opening)?;
         for (a, b) in t.into_iter().zip(opening.cell) {
             c.implies(enabled, a, b);
         }
@@ -296,7 +308,7 @@ pub fn numeric(c: &Circuit, reads: &Reads, n: W, decimal: W) -> Result<TermWire,
     c.constrain(opening.types[0], c.not(decimal));
     c.constrain(opening.types[1], decimal);
     c.constrain(opening.cell[4], c.linear(&[(ONE, n)], bias()));
-    c.constrain(opening.cell[4], number(c, t, c.one(), decimal));
+    c.constrain(opening.cell[4], number(c, t, c.one(), decimal)?);
     c.constrain(c.is(t.bytes[0], 45), minus);
     c.forbid(minus, c.is(absolute, 0));
     let first = c.select(minus, t.bytes[1], t.bytes[0]);
@@ -340,10 +352,10 @@ mod tests {
                 oxrdf::NamedNode::new_unchecked(format!("{}{ty}", term::XSD)),
             );
             let mut opening = term::object(&c, Some(&lit.into()), 32).unwrap();
-            check(&c, &opening);
+            check(&c, &opening).unwrap();
             c.check().unwrap();
             opening.cell[4] = c.add(opening.cell[4], c.one());
-            check(&c, &opening);
+            check(&c, &opening).unwrap();
             assert!(c.check().is_err(), "{ty}");
         }
     }

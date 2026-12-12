@@ -94,8 +94,10 @@ pub(crate) fn dataset(
     }
     let count = c.input(creds.len() as u32);
     c.range(count, 32);
-    c.range(c.sub(public.words[65], count), 32);
-    c.range(c.sub(c.constant(cap as u32), count), 32);
+    let bound = public.words[65];
+    c.range(c.sub(bound, c.one()), 32);
+    c.range(c.sub(c.constant(cap as u32), bound), 32);
+    c.range(c.sub(bound, count), 32);
     let hidden = public.words[64];
     c.range(hidden, 1);
     c.constrain(public.revealed[0], c.mul(c.not(hidden), count));
@@ -197,7 +199,7 @@ pub(crate) fn dataset(
             limits.method as usize,
         )?;
         let created = term::object(c, meta.as_ref().and_then(|m| m.created.as_ref()), 32)?;
-        scalar::check(c, &created);
+        scalar::check(c, &created)?;
         c.fix(
             c.sub(
                 created.cell[1],

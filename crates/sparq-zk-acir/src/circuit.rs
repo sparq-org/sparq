@@ -339,6 +339,9 @@ impl Circuit {
             self.zero(),
             self.linear(&[(pow2(64), len)], ZERO),
         ];
+        if words.is_empty() {
+            return self.permute(state)[0];
+        }
         for (i, block) in words.chunks(3).enumerate() {
             let mut next = state;
             for (j, &x) in block.iter().enumerate() {
@@ -413,6 +416,85 @@ impl Circuit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires pinned bb and local CRS"]
+    fn bb_rejects_a_wrong_witness_for_each_opcode_family() {
+        use crate::{Backend, Program};
+        use std::{fs, process::Command};
+
+        // Expose each result so the verifier checks the claim even when bb
+        // computes intermediate values itself.
+        let c = Circuit::default();
+        let public = std::array::from_fn::<_, 5, _>(|_| c.public(ZERO));
+        let selected = c.select(c.input(1), c.input(12), c.input(7));
+        let byte = c.input(255);
+        c.range(byte, 8);
+        let permutation = c.permute([1, 2, 3, 4].map(|x| c.input(x)));
+        let compression = c.sha([c.input(0); 16], [c.input(1); 8]);
+        let rom = c.rom(vec![c.input(11), c.input(13)]);
+        let read = c.read(&rom, c.input(1));
+        let cases = [
+            ("AssertZero", selected),
+            ("RANGE", byte),
+            ("Poseidon2Permutation", permutation[0]),
+            ("Sha256Compression", compression[0]),
+            ("MemoryInit/MemoryOp", read),
+        ];
+        for ((_, wire), claim) in cases.into_iter().zip(public) {
+            c.values.borrow_mut()[claim.0 as usize] = c.val(wire);
+            c.constrain(wire, claim);
+        }
+        c.check().unwrap();
+        let values = c.values.borrow().clone();
+        let mut program = Program::from_circuit(c, false).unwrap();
+        let backend = Backend("/tmp/sparq_noir_query_crs".into());
+        let key = tempfile::tempdir().unwrap();
+        backend.run(&program, key.path()).unwrap();
+
+        let mut prove = |witness: &[Fr]| {
+            let dir = tempfile::tempdir().unwrap();
+            program.witness = Some(Pack::witness(witness).gzip());
+            backend.run(&program, dir.path()).unwrap();
+            let expected =
+                public.map(|w| sparq_merkle_suite::poseidon::field_bytes(witness[w.0 as usize]));
+            assert_eq!(
+                fs::read(dir.path().join("public_inputs")).unwrap(),
+                expected.concat()
+            );
+            Command::new("bb")
+                .current_dir(dir.path())
+                .args(["verify", "-p", "proof", "-i", "public_inputs", "-k"])
+                .arg(key.path().join("vk"))
+                .args(["-t", "noir-recursive", "--crs_path"])
+                .arg(&backend.0)
+                .output()
+                .unwrap()
+        };
+        let honest = prove(&values);
+        assert!(honest.status.success(), "{honest:?}");
+        for ((name, wire), claim) in cases.into_iter().zip(public) {
+            // Preserve the equality to the public claim. Only the operation
+            // under test should reject this witness.
+            let mut bad = values.clone();
+            bad[wire.0 as usize] += ONE;
+            bad[claim.0 as usize] += ONE;
+            let out = prove(&bad);
+            assert!(
+                out.status.code() == Some(1)
+                    && String::from_utf8_lossy(&out.stderr).contains("Proof verification failed"),
+                "{name}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_sponge_matches_the_suite() {
+        let c = Circuit::default();
+        assert_eq!(c.val(c.hash(&[])), poseidon2::hash(&[]));
+        c.check().unwrap();
+    }
+
     #[test]
     fn arithmetic_fails_for_an_incorrect_product() {
         let c = Circuit::default();

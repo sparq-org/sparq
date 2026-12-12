@@ -22,6 +22,9 @@ order. It contains the request digest, dataset commitment, mode and bounds, term
 index parameters, result, policy, slot bounds, disclosures and final binding.
 The authenticated verifier independently reconstructs the entire vector, including
 constant encodings, policy roots, canonical padding, result metadata and the binding.
+The circuit requires a positive credential bound within the plan capacity. It checks
+the kind, bound flag and scope of each term parameter. Unused term and index slots
+must be zero, including the placeholder entries for empty arrays.
 The circuit recomputes the Poseidon2 fold over all preceding words. A verifier must
 use the high-level driver. Low-level `emit` accepts witness inputs for tests and
 measurements and cannot establish that a request was authorized.
@@ -31,7 +34,10 @@ measurements and cannot establish that a request was authorized.
 The writer targets the pinned MessagePack ACIR and witness-stack encoding. The program
 has one function, public parameters first, and no unconstrained functions. Both binary
 objects have a version byte and gzip framing. The program is base64 encoded in JSON.
-A live square fixture compares the uncompressed bytes with nargo. The paired driver
+A live square fixture compares the uncompressed bytes with nargo. A second live test
+checks a valid proof with an independently generated key. It then changes one public
+claim and its matching witness word at a time. The test requires bb to reject each
+case across arithmetic, range, permutation, compression and ROM operations. The paired driver
 also checks the public byte vector and freshly generated key against the prover output.
 The direct path runs bb with the query method's ZK UltraHonk target `noir-recursive`.
 
@@ -120,10 +126,21 @@ SELECT checks every public row and the exact length after clearing comparison ke
 The source profile accepts default-graph IRI resources, IRI objects, and a subset
 of integer, decimal, date, whole-second UTC dateTime, Boolean and plain string
 literals. Blank source terms and released graph labels, general property paths,
-captures of bound outer variables, general arithmetic, nonnumeric extrema and other aggregates
-are outside this profile. Structural exclusions give named unsupported errors.
-A private value outside a constrained profile can instead fail a named constraint
-section. These are failures to prove. They must never be interpreted as empty answers.
+captures of bound outer variables and general arithmetic are outside this profile.
+
+During witness preparation, the emitter returns named refusals before invoking the
+prover. An ill-typed literal, an unrepresentable key or a local dateTime affects
+the entire credential because every signed object is opened. Further limits apply
+when parsing values. Numeric reads accept up to 32 lexical bytes and up to
+18 fractional digits, including trailing zeros. A dateTime read requires whole
+seconds and a final `Z`. Ordering needs a complete string key, while equality
+can use RDF identity even for a prefix key. Effective boolean value requires a
+boolean operand. Aggregates are limited to COUNT, SUM, MIN and MAX. For the last
+three, any bound operand must be numeric.
+
+These checks report `Unsupported` for excluded forms and `Capacity` for exceeded
+numeric or key limits. They leave the corresponding constraints in the program
+derived from the plan. A refusal is a failure to prove and never an empty answer.
 
 The [fixture inventory](../crates/sparq-zk-acir/coverage.json) distinguishes host
 admission from live verification. The measurement driver signs synthetic sources,

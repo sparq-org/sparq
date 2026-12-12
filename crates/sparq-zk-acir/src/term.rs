@@ -2,7 +2,7 @@
 use crate::circuit::{pow2, Circuit, ONE, W, ZERO};
 use ark_ff::{Field, PrimeField};
 use oxrdf::Term;
-use sparq_merkle_suite::{metadata, poseidon as suite};
+use sparq_merkle_suite::{key_class, metadata, poseidon as suite};
 use sparq_zk::Fr;
 use sparq_zk_query::{interp::Cell, Error};
 
@@ -289,6 +289,24 @@ pub(crate) fn object(c: &Circuit, t: Option<&Term>, cap: usize) -> Result<Openin
         _ => return Err(Error::Unsupported("ACIR object kind".into())),
     };
     let text = Text::new(c, lex.as_bytes(), cap)?;
+    let key = t
+        .map(|v| suite::term_cell(v, 0))
+        .transpose()
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let class = key.as_ref().map_or(0, |k| k.key_class);
+    // The class is checked on every signed opening, even for identity-only scans.
+    if ty.is_some() {
+        match class {
+            key_class::NONE => return Err(Error::Unsupported("ACIR ill-typed literal".into())),
+            key_class::UNREPRESENTABLE => {
+                return Err(Error::Capacity("ACIR literal key range".into()))
+            }
+            key_class::LOCAL_DATE_TIME => {
+                return Err(Error::Unsupported("ACIR local dateTime".into()))
+            }
+            _ => {}
+        }
+    }
     let types = std::array::from_fn(|i| c.bit(ty == Some(i)));
     let literal = c.sum(types);
     c.range(literal, 1);
@@ -308,11 +326,7 @@ pub(crate) fn object(c: &Circuit, t: Option<&Term>, cap: usize) -> Result<Openin
         &[(suite::hash_bytes(suite::LANGUAGE_DOMAIN, &[]), literal)],
         ZERO,
     );
-    let key = t
-        .map(|v| suite::term_cell(v, 0))
-        .transpose()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
-    let class = c.input(key.as_ref().map_or(0, |k| k.key_class));
+    let class = c.input(class);
     let key = c.input(key.map_or(ZERO, |k| k.key));
     let payload = c.linear(&[(ONE, key), (-pow2(240), class)], ZERO);
     c.range(payload, 240);

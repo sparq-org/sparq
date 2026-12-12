@@ -69,7 +69,8 @@ The research-grade, externally unaudited [Noir query compiler contracts](referen
 cover portable planning, canonical envelope policy, verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 For the research-grade, externally unaudited Rust alternative, see
-[direct ACIR](references/query-method-contracts.md#direct-acir). Default patterns read the
+[direct ACIR](references/query-method-contracts.md#direct-acir). Check its literal
+and operand limits before proving. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
 RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
