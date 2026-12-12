@@ -408,3 +408,11 @@ with [XPath associativity](https://www.w3.org/TR/2010/REC-xpath20-20101214/#id-p
 The [upstream parser](https://github.com/oxigraph/oxigraph/blob/main/lib/spargebra/src/parser.rs)
 uses left-associative infix rules. The vendored grammar uses PEG repetitions
 and a fold for each precedence level.
+
+## 15. Signed numeric tokens
+
+At the start of an operand the parser matches an adjacent signed integer,
+decimal or double before trying a unary operator. This preserves the lexical
+sign in `STR(+1)`. Whitespace and comments can follow a unary or binary
+operator but cannot split a numeric token. The additive loop still consumes
+infix signs under [SPARQL grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#grammar).

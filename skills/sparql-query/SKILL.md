@@ -20,6 +20,10 @@ typed `QueryResult` (rows of `Option<oxrdf::Term>`) or directly as a SPARQL-1.1-
 Arithmetic groups left to right within each precedence level. For example,
 `8 / 2 * 2` evaluates to 8 and `8 / (2 * 2)` evaluates to 2. Multiplication
 and division bind more tightly than addition and subtraction.
+At the start of an operand, an adjacent sign belongs to the numeric literal.
+`STR(+1)` yields `"+1"` and `STR(+ 1)` yields `"1"`. Whitespace and comments
+may follow an operator. They cannot split a numeric token, so `1 - - -2`
+evaluates to −1 and `1 - - - 2` is a syntax error.
 
 Computed `xsd:decimal` results (arithmetic, SUM/AVG, numeric functions and SECONDS)
 drop trailing fractional zeros beyond the first fractional digit: `2.0 * 3.28084`

@@ -66,6 +66,30 @@ fn signed_and_chained_arithmetic_have_the_expected_ask_results() {
 }
 
 #[test]
+fn signed_bind_preserves_term_identity_and_unbound_errors() {
+    for expression in [
+        "+1",
+        "-01",
+        "+ 01",
+        "- 01",
+        "- 0",
+        "- 1.00",
+        "- 1e0",
+        r#"+ "+01"^^xsd:integer"#,
+        r#"- "--1"^^xsd:integer"#,
+    ] {
+        let query = format!("{PREFIX} SELECT ?n {{ BIND({expression} AS ?n) }}");
+        let trace = evaluate(&lower(&query, B).unwrap(), &[], &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
+    let query = "ASK { VALUES ?x { 1 } BIND(?x + 1 AS ?n) FILTER (?n = 2) }";
+    fixtures::assert_engine(query, "", &ResultValue::Ask(true));
+    assert!(
+        matches!(lower(query, B), Err(Error::Unsupported(name)) if name.contains("arithmetic"))
+    );
+}
+
+#[test]
 fn unary_minus_preserves_unrepresentable_numbers() {
     for term in [
         r#""NaN"^^xsd:double"#,

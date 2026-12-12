@@ -15,13 +15,13 @@ bound-check selection, the generation mode and expression constant datatype clas
 Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
 `target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
 source payload. Default scans mask the reserved issuer slots. Closed graph scans match
-graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
+graph terms. Subqueries keep the active graph and implement REDUCED as DISTINCT. Joins consume one output occurrence per compatible pair. FILTER checks its
 complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md).
 
 OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
-keeps all passing merges or falls back once. Expressions distinguish values, SPARQL errors and capacity refusals.
+keeps all passing merges or falls back once. BIND preserves signed numeric terms and leaves errors unbound. Expressions distinguish values, SPARQL errors and capacity refusals.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Identity uses RDF term encoding.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 

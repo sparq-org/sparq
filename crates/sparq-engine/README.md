@@ -39,7 +39,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Correlated anti-joins** with a small set of `sameTerm` keys can use blank node and literal IDs to restrict indexed scans of flat, acyclic basic graph patterns. Row or byte caps preserve the original join plan for these keys. Supported unary XSD casts allow seeding. Conditions with extension callbacks keep these scans unseeded and retain the original `OPTIONAL` when correlations repeat an inner variable. Literal `=` still compares values.
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
   arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
-  while invalid arithmetic operands error. Arithmetic operators of equal precedence group left to right. Integer casts truncate within `i64`. `SUBSTR` clips the original
+  while invalid arithmetic operands error. Arithmetic operators of equal precedence group left to right. At operand start, `+1` preserves its sign in STR and `+ 1` applies unary plus. Integer casts truncate within `i64`. `SUBSTR` clips the original
   one-based interval. Date accessors validate calendars/offsets and normalize next-day midnight; `MIN`/`MAX` retain input terms. Raw numeric/boolean lexical
   forms are checked verbatim; XML whitespace normalization applies to string casts only. [Bounded coverage and numeric limits](../../skills/sparql-query/SKILL.md)
   remain explicit; these corrections do not establish complete builtin conformance.

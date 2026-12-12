@@ -1079,6 +1079,23 @@ mod arithmetic_tests {
     use super::SparqlParser;
 
     #[test]
+    fn signed_primaries_are_single_numeric_tokens() {
+        let parse =
+            |expr: &str| SparqlParser::new().parse_query(&format!("ASK {{ FILTER ({expr}) }}"));
+        for sign in ["+", "-"] {
+            for (number, ty) in [("1", "integer"), ("1.00", "decimal"), ("1e0", "double")] {
+                let signed = format!("{sign}{number}");
+                let typed = format!(r#""{signed}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#);
+                assert_eq!(parse(&signed).unwrap(), parse(&typed).unwrap());
+                for gap in [" ", "# split\n"] {
+                    // Only a primary can follow the first unary operator.
+                    assert!(parse(&format!("1 - - {sign}{gap}{number}")).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn arithmetic_chains_match_the_left_grouped_tree() {
         let parse = |expr: &str| {
             SparqlParser::new()
@@ -2664,11 +2681,14 @@ parser! {
         // (`!!!…`), a stack-growth cycle independent of BrackettedExpression;
         // guarded after the leading "!" so a chain of negations cannot overflow
         // the stack (bead sq-v5dg). leave_recursion runs on success below.
+        // At operand start the longest token includes an adjacent numeric sign.
+        // Infix signs have already been consumed by AdditiveExpression.
         rule UnaryExpression() -> Expression = s: "!" RecursionGuard() _ e:UnaryExpression() {?
             state.leave_recursion();
             #[cfg(feature = "sparql-12")]{Ok(Expression::Not(Box::new(e)))}
             #[cfg(not(feature = "sparql-12"))]{Err("Double negation (!!) is only available in SPARQL 1.2")}
-        } / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
+        } / n:(NumericLiteralPositive() / NumericLiteralNegative()) { n.into() }
+          / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
             Some("!") => Expression::Not(Box::new(e)),
             Some("+") => Expression::UnaryPlus(Box::new(e)),
             Some("-") => Expression::UnaryMinus(Box::new(e)),
@@ -3009,17 +3029,17 @@ parser! {
 
         rule DOUBLE() = (['0'..='9']+ "." ['0'..='9']* / "." ['0'..='9']+ / ['0'..='9']+) EXPONENT()
 
-        rule INTEGER_POSITIVE() = "+" _ INTEGER()
+        rule INTEGER_POSITIVE() = "+" INTEGER()
 
-        rule DECIMAL_POSITIVE() = "+" _ DECIMAL()
+        rule DECIMAL_POSITIVE() = "+" DECIMAL()
 
-        rule DOUBLE_POSITIVE() = "+" _ DOUBLE()
+        rule DOUBLE_POSITIVE() = "+" DOUBLE()
 
-        rule INTEGER_NEGATIVE() = "-" _ INTEGER()
+        rule INTEGER_NEGATIVE() = "-" INTEGER()
 
-        rule DECIMAL_NEGATIVE() = "-" _ DECIMAL()
+        rule DECIMAL_NEGATIVE() = "-" DECIMAL()
 
-        rule DOUBLE_NEGATIVE() = "-" _ DOUBLE()
+        rule DOUBLE_NEGATIVE() = "-" DOUBLE()
 
         rule EXPONENT() = ['e' | 'E'] ['+' | '-']? ['0'..='9']+
 

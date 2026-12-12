@@ -174,6 +174,32 @@ impl Builder {
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
+    // Substitution filters VALUES and clears captured cells. It never adds
+    // occurrences, even with duplicates or UNDEF in the public rows.
+    fn bound_values(&mut self, id: NodeId) -> Result<u32, Error> {
+        let input = match self.plan.nodes[id as usize].operator {
+            Operator::Closed(C::Substitute { input, .. }) => input,
+            _ => id,
+        };
+        if let Operator::Values(rows) = &self.plan.nodes[input as usize].operator {
+            let capacity = crate::capacity::row_bucket(rows.len().max(1) as u32)?;
+            self.plan.nodes[id as usize].output.capacity = capacity;
+        }
+        Ok(self.plan.nodes[id as usize].output.capacity)
+    }
+
+    // Joining one captured occurrence cannot enlarge the right input.
+    fn bound_singleton_merge(
+        &mut self,
+        capture: NodeId,
+        right: NodeId,
+        merged: NodeId,
+    ) -> Result<(), Error> {
+        self.plan.nodes[capture as usize].output.capacity = crate::capacity::row_bucket(1)?;
+        self.plan.nodes[merged as usize].output.capacity = self.bound_values(right)?;
+        Ok(())
+    }
+
     /// An unrolled OPTIONAL would need one capture per pair of row slots.
     /// Keep the old plans wherever that expansion fits. For a plain BGP,
     /// substitution just restricts matching triples on bound variables.
@@ -190,21 +216,13 @@ impl Builder {
         let Operator::Join(left, right) = self.plan.nodes[input as usize].operator else {
             return Ok(None);
         };
-        let capture = &mut self.plan.nodes[left as usize];
         if !matches!(
-            capture.operator,
+            self.plan.nodes[left as usize].operator,
             Operator::Closed(C::Capture { parent: None, .. })
         ) {
             return Ok(None);
         }
-        // Use the smallest supported buckets for the singleton and any
-        // fixed VALUES input. A singleton merge cannot enlarge the latter.
-        capture.output.capacity = crate::capacity::row_bucket(1)?;
-        if let Operator::Values(values) = &self.plan.nodes[right as usize].operator {
-            let capacity = crate::capacity::row_bucket(values.len().max(1) as u32)?;
-            self.plan.nodes[right as usize].output.capacity = capacity;
-            self.plan.nodes[input as usize].output.capacity = capacity;
-        }
+        self.bound_singleton_merge(left, right, input)?;
         self.closed_in(body, None, None).map(Some)
     }
 
@@ -227,7 +245,7 @@ impl Builder {
                     }
                 }
                 let mut rights = vec![];
-                for row in 0..self.plan.capacity.rows_per_table {
+                for row in 0..self.plan.nodes[input as usize].output.capacity {
                     let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
@@ -311,11 +329,17 @@ impl Builder {
         context: Option<NodeId>,
         graph: Option<u32>,
     ) -> Result<NodeId, Error> {
-        let slots = match &self.plan.nodes[left as usize].operator {
+        let mut slots = match &self.plan.nodes[left as usize].operator {
             Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
             Operator::Values(rows) if rows.len() <= 1 => 1,
             _ => self.plan.capacity.rows_per_table,
         };
+        // Scoped EXISTS needs a capture for each candidate merge. When
+        // the full square cannot fit, unroll only the public VALUES buckets.
+        let compact = graph.is_some() && (slots as usize).pow(2) >= super::MAX_NODES;
+        if compact {
+            slots = self.bound_values(left)?;
+        }
         let mut output = None;
         for row in 0..slots {
             let one = if slots == 1 {
@@ -324,6 +348,9 @@ impl Builder {
                 self.capture(left, row, None)?
             };
             let merged = self.join(one, right)?;
+            if compact {
+                self.bound_singleton_merge(one, right, merged)?;
+            }
             let passing = self.closed_filter(merged, expr, context, graph)?;
             let branch = self.left_join(one, passing, None, None)?;
             // Filtering and singleton fallback cannot exceed the merge
@@ -424,13 +451,10 @@ impl Builder {
                 vars.push(var);
                 vars.sort_unstable();
                 vars.dedup();
-                if matches!(
-                    expression,
-                    Expression::Variable(_) | Expression::NamedNode(_) | Expression::Literal(_)
-                ) {
-                    let Expr::Term(value) = self.expression(expression)? else {
-                        unreachable!("term expression")
-                    };
+                // Classify after lowering. A folded unary sign is a term,
+                // and a failed conversion is a missing slot, even in BIND.
+                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+                if let Predicate::Expression(Expr::Term(value)) = predicate {
                     return self.closed_push(
                         C::Extend {
                             input,
@@ -441,7 +465,6 @@ impl Builder {
                         vars,
                     );
                 }
-                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
                 if super::closed_arith::has_arithmetic(expression) {
                     crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
                 }
@@ -565,7 +588,8 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            G::Distinct { inner } if context.is_some() => {
+            // Match the unscoped choice of full duplicate elimination for REDUCED.
+            G::Distinct { inner } | G::Reduced { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
             }
@@ -600,6 +624,7 @@ impl Builder {
                     self.schema(input),
                 )
             }
+            G::OrderBy { .. } => Err(Error::Unsupported("ORDER BY".into())),
             _ => self.pattern(pattern, true),
         }
     }

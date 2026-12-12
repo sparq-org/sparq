@@ -131,8 +131,8 @@ enum SignedConstant {
     Invalid,
 }
 
-// The parser represents a signed numeric token as unary syntax. Keep that token
-// in the public constant lane without admitting arithmetic on private values.
+// Adjacent signs are part of a literal. Fold actual unary operators only
+// on public constants, keeping the lexical form observable through BIND.
 fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     use Expression as E;
     let (negative, child) = match e {
@@ -159,16 +159,21 @@ fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     if sparq_merkle_suite::comparison_key(&literal)[0] == key_class::NONE {
         return Some(SignedConstant::Invalid);
     }
-    let value = literal.value().strip_prefix('+').unwrap_or(literal.value());
-    // Negating NaN still yields NaN. XSD has no signed spelling for it.
-    let lexical = if negative && value != "NaN" {
-        value
-            .strip_prefix('-')
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("-{value}"))
-    } else {
-        value.to_owned()
-    };
+    if !negative {
+        return Some(SignedConstant::Value(literal));
+    }
+    // Use the engine's numeric tower. Refuse a lossy overflow promotion.
+    let number = sparq_substrate::numeric::Num::of_literal(&literal)?.neg();
+    if number.datatype() != literal.datatype() {
+        return None;
+    }
+    let mut lexical = number.lexical();
+    // Computed decimals retain at least their first fractional digit.
+    if local == "decimal" {
+        if let Some(point) = lexical.find('.') {
+            lexical.truncate(lexical.trim_end_matches('0').len().max(point + 2));
+        }
+    }
     Some(SignedConstant::Value(oxrdf::Literal::new_typed_literal(
         lexical,
         literal.datatype().into_owned(),

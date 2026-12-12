@@ -666,8 +666,21 @@ runs on each compatible merge. A false or erroneous condition rejects that
 merge. Each left occurrence with no passing merge survives once, with any
 right-only variables unbound. For a plain basic graph pattern in the default
 graph, a semi-join can avoid building a capture for every pair of slots.
-Unbound shared variables remain free to match. Each candidate table, body
-and combined output must fit. Keep the unrolled left input's row bucket fixed when using
+Unbound shared variables remain free to match. Scoped subqueries keep the
+active graph for the condition and its EXISTS body. REDUCED uses DISTINCT
+after projection to make duplicate elimination deterministic. Before that
+step, each VALUES occurrence counts separately. When the full expansion
+would exceed the node budget, public VALUES counts can bound the number
+of captures in GRAPH. Oversized plans refuse with `plan structure`.
+Nested ORDER BY refuses with `ORDER BY`.
+
+A signed literal keeps its spelling in BIND. A separate unary plus preserves
+the operand and a separate unary minus computes a numeric RDF term.
+Expression errors leave the target unbound. A Boolean expression binds a
+Boolean. Unsupported value computations such as `BIND(?x + 1 AS ?n)` refuse.
+
+Each candidate table, body and combined output must fit. Keep the unrolled
+left input's row bucket fixed when using
 `with_row_bounds`. An EXISTS used as a value operand remains unsupported.
 For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
 refuses a subquery that uses an outer variable without projecting it. `EXISTS

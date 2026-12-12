@@ -1478,3 +1478,24 @@ fn arithmetic_chains_in_ask_respect_precedence_and_parentheses() {
         );
     }
 }
+
+#[test]
+fn signed_numeric_tokens_and_unary_operators_in_ask() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for token in ["+1", "-01", "+1.00", "-1.00", "+1e0", "-1e0"] {
+        let query = format!(r#"ASK {{ FILTER (STR({token}) = "{token}") }}"#);
+        assert!(sparq_engine::ask(&graph, &query).unwrap(), "{query}");
+    }
+    for expr in ["1 - - -2 = -1", "1 - # binary\n - # unary\n -2 = -1"] {
+        assert!(sparq_engine::ask(&graph, &format!("ASK {{ FILTER ({expr}) }}")).unwrap());
+    }
+    for sign in ["+", "-"] {
+        for number in ["1", "1.00", "1e0"] {
+            for gap in [" ", "# split\n"] {
+                let query = format!("ASK {{ FILTER (1 - - {sign}{gap}{number} = -1) }}");
+                assert!(sparq_engine::ask(&graph, &query).is_err(), "{query}");
+            }
+        }
+    }
+    assert!(sparq_engine::ask(&graph, "ASK { FILTER (1 - - - 2 = -1) }").is_err());
+}

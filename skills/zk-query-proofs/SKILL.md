@@ -75,6 +75,9 @@ RDF integers within the public row bound. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
 `NOT EXISTS` variant. The condition sees both the left binding of `?x` and
 the candidate `?y`. It can combine these tests with other supported filters.
+Subqueries under GRAPH keep the active graph. The compiler implements
+REDUCED as DISTINCT. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
+can match that RDF term. Expression errors leave the target unbound.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
 (including XSD integer subtypes in VALUES) or decimals. An IRI or blank
 node compares unequal to a numeric result. Float and double operands refuse.
