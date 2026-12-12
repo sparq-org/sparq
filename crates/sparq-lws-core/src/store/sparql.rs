@@ -487,6 +487,38 @@ pub fn p_append_seq() -> String {
     format!("{PSS_NS}appendSeq")
 }
 
+const FOLD_PREDECESSOR: &str = "urn:pss:index#foldPredecessor";
+
+#[cfg(all(
+    any(feature = "http-sparq", feature = "embedded-sparq"),
+    not(target_arch = "wasm32")
+))]
+pub(super) fn select_fold_successor(
+    resource: &str,
+    previous_key: &str,
+) -> Result<String, BuildError> {
+    Ok(format!(
+        "SELECT ?bk WHERE {{ GRAPH {} {{ {} <{FOLD_PREDECESSOR}> {} ; {} ?bk }} }}",
+        iri(resource)?,
+        iri_const(&s_record()),
+        literal(previous_key),
+        iri_const(&p_blob_key()),
+    ))
+}
+
+#[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+pub(super) fn insert_fold_predecessor(
+    resource: &str,
+    previous_key: &str,
+) -> Result<String, BuildError> {
+    Ok(format!(
+        "INSERT DATA {{ GRAPH {} {{ {} <{FOLD_PREDECESSOR}> {} }} }}",
+        iri(resource)?,
+        iri_const(&s_record()),
+        literal(previous_key),
+    ))
+}
+
 /// Read an append's own result; another operation cannot overwrite its receipt.
 pub fn select_append_receipt(receipt: &str) -> Result<String, BuildError> {
     Ok(format!(
@@ -516,11 +548,11 @@ pub(crate) fn update_fold_appends(
         None => "FILTER (!BOUND(?modified))".into(),
     };
     Ok(format!(
-        "DELETE {{ GRAPH {g} {{ {s} {pbk} ?bk ; {pseq} ?seq }} }} \
-         INSERT {{ GRAPH {g} {{ {s} {pbk} {new_key} ; {pseq} 0 }} \
+        "DELETE {{ GRAPH {g} {{ {s} {pbk} ?bk ; {pseq} ?seq ; <{FOLD_PREDECESSOR}> ?previous }} }} \
+         INSERT {{ GRAPH {g} {{ {s} {pbk} {new_key} ; {pseq} 0 ; <{FOLD_PREDECESSOR}> {old_key} }} \
                    GRAPH {receipt} {{ {s} <urn:pss:index#appendBlobKey> {new_key} ; {pseq} 0 }} }} \
          WHERE {{ GRAPH {g} {{ {s} {pbk} ?bk ; {pseq} ?seq ; {pet} {tag} ; {pct} {ct} . \
-                   OPTIONAL {{ {s} {pmod} ?modified }} }} \
+                   OPTIONAL {{ {s} {pmod} ?modified }} OPTIONAL {{ {s} <{FOLD_PREDECESSOR}> ?previous }} }} \
                    FILTER (?bk = {old_key} && ?seq = {seq}) {modified} {fence} }}",
         g = iri(resource)?,
         s = iri_const(&s_record()),
@@ -580,7 +612,7 @@ pub(crate) fn update_publish_append(
     ))
 }
 
-/// Create or replace a legacy metadata row with no stored append sequence.
+/// Create or replace metadata, clear the fold predecessor and write `appendSeq 0`.
 pub fn update_put_meta(
     resource: &str,
     content_type: &str,
@@ -632,7 +664,8 @@ pub(crate) fn update_put_meta_with_append_seq(
         None => String::new(),
     };
     Ok(format!(
-        "DELETE WHERE {{ GRAPH {g} {{ {s} {pseq} ?oldSeq }} }} ; \
+        "DELETE WHERE {{ GRAPH {g} {{ {s} <{FOLD_PREDECESSOR}> ?previous }} }} ; \
+         DELETE WHERE {{ GRAPH {g} {{ {s} {pseq} ?oldSeq }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pmod} ?oldMod }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pct} ?oldCt }} }} ; \
          DELETE WHERE {{ GRAPH {g} {{ {s} {pbk} ?oldBk }} }} ; \
@@ -651,8 +684,9 @@ pub(crate) fn update_put_meta_with_append_seq(
     ))
 }
 
-/// Upsert metadata in one modify, guarded by a nonce fence and the writer epoch.
-/// Only reserved record predicates are replaced; body triples are preserved.
+/// Upsert metadata with `appendSeq 0` in one modify, guarded by a nonce fence and the writer epoch.
+/// Only reserved record predicates are replaced, including clearing the fold predecessor.
+/// Body triples are preserved.
 /// The completion marker survives later changes to the resource graph.
 pub fn update_put_meta_fenced(
     resource: &str,
@@ -695,6 +729,7 @@ pub(crate) fn update_put_meta_snapshot_fenced(
         p_etag(),
         p_modified(),
         p_append_seq(),
+        FOLD_PREDECESSOR.to_owned(),
     ]
     .iter()
     .map(|p| iri_const(p))
@@ -761,6 +796,7 @@ pub fn update_create_child(
         nonce,
         None,
         0,
+        false,
     )
 }
 
@@ -789,6 +825,7 @@ pub fn update_create_child_fenced(
         nonce,
         Some(epoch),
         0,
+        false,
     )
 }
 
@@ -800,6 +837,7 @@ pub(crate) fn update_create_child_meta(
     meta: &super::ResourceMeta,
     nonce: &str,
     epoch: Option<u64>,
+    only_if_absent: bool,
 ) -> Result<String, BuildError> {
     let modified = meta
         .last_modified
@@ -814,6 +852,7 @@ pub(crate) fn update_create_child_meta(
         nonce,
         epoch,
         meta.append_seq,
+        only_if_absent,
     )
 }
 
@@ -828,13 +867,13 @@ fn create_child_guarded(
     nonce: &str,
     epoch: Option<u64>,
     append_seq: u64,
+    only_if_absent: bool,
 ) -> Result<String, BuildError> {
     let cg = iri(child)?;
     let crec = iri_const(&s_record());
     let pct = iri_const(&p_content_type());
     let pbk = iri_const(&p_blob_key());
     let pet = iri_const(&p_etag());
-    let pmark = iri_const(&p_create_marker());
     let pmod = iri_const(&p_modified());
     let pseq = iri_const(&p_append_seq());
     let pg = iri(container)?;
@@ -852,18 +891,45 @@ fn create_child_guarded(
         Some(m) => format!(" ; {pmod} {dt}", dt = datetime_literal(m)),
         None => String::new(),
     };
+    let (child_graph, parent_graph, existence, marker) = if only_if_absent {
+        let receipt = iri(&create_child_receipt(nonce))?;
+        // A rejection still writes a receipt. Its unbound graph names skip the
+        // child and containment templates.
+        (
+            "?createdChild",
+            "?createdParent",
+            format!(
+                "BIND(IF(!EXISTS {{ GRAPH {pg} {{ {prec} {pct} ?anyCt }} }}, \"parent-missing\", \
+                       IF(EXISTS {{ GRAPH {cg} {{ {crec} {pct} ?childCt }} }}, \"child-present\", \"created\")) AS ?outcome) \
+                 BIND(IF(?outcome = \"created\", {cg}, ?unbound) AS ?createdChild) \
+                 BIND(IF(?outcome = \"created\", {pg}, ?unbound) AS ?createdParent) "
+            ),
+            format!("GRAPH {receipt} {{ {crec} <{CREATE_CHILD_OUTCOME}> ?outcome }}"),
+        )
+    } else {
+        let pmark = iri_const(&p_create_marker());
+        let nce = literal(nonce);
+        (
+            cg.as_str(),
+            pg.as_str(),
+            format!("GRAPH {pg} {{ {prec} {pct} ?anyCt }} "),
+            format!("GRAPH {cg} {{ {crec} {pmark} {nce} }}"),
+        )
+    };
     Ok(format!(
         "DELETE {{ \
-            GRAPH {cg} {{ {crec} {pct} ?oldCt ; {pbk} ?oldBk ; {pet} ?oldEt ; {pseq} ?oldSeq{mod_del} . }} \
+            GRAPH {child_graph} {{ {crec} {pct} ?oldCt ; {pbk} ?oldBk ; {pet} ?oldEt ; {pseq} ?oldSeq ; <{FOLD_PREDECESSOR}> ?previous{mod_del} . }} \
          }} INSERT {{ \
-            GRAPH {cg} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_ins} ; {pmark} {nce} . }} \
-            GRAPH {pg} {{ {prec} {contains} {childi} . }} \
+            GRAPH {child_graph} {{ {crec} {pct} {ct} ; {pbk} {bk} ; {pet} {et} ; {pseq} {append_seq}{mod_ins} . }} \
+            GRAPH {parent_graph} {{ {prec} {contains} {childi} . }} \
+            {marker} \
          }} WHERE {{ \
-            GRAPH {pg} {{ {prec} {pct} ?anyCt }} \
+            {existence}\
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pct} ?oldCt }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pbk} ?oldBk }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pet} ?oldEt }} }} \
             OPTIONAL {{ GRAPH {cg} {{ {crec} {pseq} ?oldSeq }} }} \
+            OPTIONAL {{ GRAPH {cg} {{ {crec} <{FOLD_PREDECESSOR}> ?previous }} }} \
             {mod_opt}{fence}\
          }}",
         fence = fence_guard(epoch, nonce),
@@ -878,12 +944,27 @@ fn create_child_guarded(
         bk = literal(blob_key),
         pet = pet,
         et = literal(etag),
-        pmark = pmark,
-        nce = literal(nonce),
-        pg = pg,
         prec = prec,
         contains = contains,
         childi = childi,
+    ))
+}
+
+const CREATE_CHILD_OUTCOME: &str = "urn:pss:index#createChildOutcome";
+
+pub(super) fn create_child_receipt(nonce: &str) -> String {
+    format!("urn:x-sparq-lws:create-child-results/{nonce}")
+}
+
+#[cfg(all(
+    any(feature = "http-sparq", all(test, feature = "embedded-sparq")),
+    not(target_arch = "wasm32")
+))]
+pub(super) fn select_create_child_receipt(receipt: &str) -> Result<String, BuildError> {
+    Ok(format!(
+        "SELECT ?outcome WHERE {{ GRAPH {} {{ {} <{CREATE_CHILD_OUTCOME}> ?outcome }} }}",
+        iri(receipt)?,
+        iri_const(&s_record()),
     ))
 }
 
@@ -1491,17 +1572,16 @@ mod tests {
 
     #[test]
     fn put_meta_does_not_drop_the_whole_graph() {
-        // The metadata re-write must DELETE only the three reserved record predicates, never the
-        // whole graph (which would erase containment edges + user RDF — the roborev finding).
+        // The metadata rewrite deletes only reserved record predicates to preserve
+        // containment edges and user RDF.
         let q = update_put_meta("http://pod/c/", "text/turtle", "bk", "\"e\"", None).unwrap();
         assert!(!q.contains("DROP"), "must not DROP the graph: {q}");
-        // It targets exactly the five single-valued reserved predicates for deletion (modified is
-        // ALWAYS cleared, even with None), then re-inserts.
         assert_eq!(
             q.matches("DELETE WHERE").count(),
-            5,
-            "five targeted deletes (incl. modified and appendSeq): {q}"
+            6,
+            "six targeted deletes including foldPredecessor: {q}"
         );
+        assert!(q.contains("<urn:pss:index#foldPredecessor> ?previous"));
         assert!(q.contains("INSERT DATA"));
         assert!(q.contains(&iri_const(&p_content_type())));
         assert!(q.contains(&iri_const(&p_blob_key())));
@@ -1524,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn put_meta_with_modified_writes_a_typed_datetime_and_a_fourth_delete() {
+    fn put_meta_with_modified_replaces_it_with_a_typed_datetime() {
         // A put carrying a modification time DELETE-replaces `pss:modified` (single-valued, like the
         // other record predicates) and INSERTs it as an `xsd:dateTime`-typed literal.
         let q = update_put_meta(
@@ -1535,15 +1615,9 @@ mod tests {
             Some("2026-07-05T12:34:56Z"),
         )
         .unwrap();
-        // Five targeted deletes: the record predicates, modified and appendSeq.
-        assert_eq!(
-            q.matches("DELETE WHERE").count(),
-            5,
-            "three record deletes + modified and appendSeq deletes: {q}"
-        );
         assert!(
-            q.contains(&iri_const(&p_modified())),
-            "modified predicate: {q}"
+            q.contains(&format!("{} ?oldMod", iri_const(&p_modified()))),
+            "prior modification time is deleted: {q}"
         );
         // The timestamp is a DATATYPED literal, not a plain string — so a consumer reads it as a
         // dateTime. The lexical value is escaped inside one literal (injection-safe).
@@ -2427,6 +2501,68 @@ mod tests {
             "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 2 } }").unwrap());
         assert!(!sparq_engine::ask(&graph,
             "ASK { GRAPH <urn:x-sparq-lws:writer-epoch> { <urn:x-sparq-lws:writer-epoch> <urn:pss:index#epoch> 1 } }").unwrap());
+    }
+
+    #[cfg(all(feature = "embedded-sparq", not(target_arch = "wasm32")))]
+    #[test]
+    fn conditional_http_create_guards_the_child_and_keeps_its_receipt() {
+        let mut graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+        let run = |graph: &mut sparq_core::Graph, update: &str| {
+            sparq_engine::update_in_place_atomic(graph, update).unwrap();
+        };
+        let ask =
+            |graph: &sparq_core::Graph, query: String| sparq_engine::ask(graph, &query).unwrap();
+        let outcomes = |graph: &sparq_core::Graph, nonce: &str| {
+            let query = select_create_child_receipt(&create_child_receipt(nonce)).unwrap();
+            sparq_engine::query(graph, &query)
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| match row.as_slice() {
+                    [Some(oxrdf::Term::Literal(outcome))] => outcome.value().to_owned(),
+                    _ => panic!("invalid outcome: {row:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let parent = "https://pod.example/";
+        let child = "https://pod.example/doc";
+        let create = |key: &str, nonce: &str, epoch| {
+            let meta = super::super::ResourceMeta {
+                content_type: "text/turtle".into(),
+                etag: "\"etag\"".into(),
+                blob_key: key.into(),
+                last_modified: None,
+                append_seq: 0,
+            };
+            update_create_child_meta(parent, child, &meta, nonce, Some(epoch), true).unwrap()
+        };
+
+        run(&mut graph, &create("orphan", "absent-parent", 0));
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert!(!ask(&graph, ask_contains_edge(parent, child).unwrap()));
+        assert_eq!(outcomes(&graph, "absent-parent"), ["parent-missing"]);
+        run(
+            &mut graph,
+            &update_put_meta(parent, "text/turtle", "parent", "\"parent\"", None).unwrap(),
+        );
+        run(&mut graph, &update_begin_epoch(1, "writer"));
+        run(&mut graph, &create("stale", "stale-epoch", 0));
+        run(&mut graph, &update_fence("fenced"));
+        run(&mut graph, &create("fenced", "fenced", 1));
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert!(outcomes(&graph, "stale-epoch").is_empty());
+        assert!(outcomes(&graph, "fenced").is_empty());
+
+        run(&mut graph, &create("winner", "winner", 1));
+        run(&mut graph, &create("loser", "loser", 1));
+        assert!(ask(&graph, ask_blob_referenced("winner")));
+        assert!(!ask(&graph, ask_blob_referenced("loser")));
+        assert!(ask(&graph, ask_contains_edge(parent, child).unwrap()));
+        assert_eq!(outcomes(&graph, "loser"), ["child-present"]);
+
+        run(&mut graph, &update_delete_resource(child).unwrap());
+        assert!(!ask(&graph, ask_exists(child).unwrap()));
+        assert_eq!(outcomes(&graph, "winner"), ["created"]);
     }
 
     /// Issue #6836: the fenced create and delete do nothing once fenced, and as before otherwise,

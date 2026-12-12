@@ -7,6 +7,7 @@ const INSERT: &[u8] = b"<https://e/s> <https://e/p> \"v\" .\n";
 #[derive(Default)]
 struct PausingBlobs {
     inner: InMemoryBlobStore,
+    puts: std::sync::atomic::AtomicUsize,
     pause: std::sync::atomic::AtomicBool,
     entered: tokio::sync::Notify,
     resume: tokio::sync::Notify,
@@ -18,6 +19,7 @@ impl BlobStore for PausingBlobs {
         self.inner.get(key).await
     }
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        self.puts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self.pause.swap(false, std::sync::atomic::Ordering::SeqCst) {
             self.entered.notify_one();
             self.resume.notified().await;
@@ -88,6 +90,7 @@ async fn publication_replacement<S: SparqClient + 'static>(index: S) {
         .write(DOC, Bytes::from_static(b"old"), "text/turtle")
         .await
         .unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
     store
         .blob
         .pause
@@ -730,6 +733,187 @@ async fn folding_does_not_overwrite_a_later_insert() {
     fold_races_an_insert(EmbeddedSparqClient::in_memory().unwrap()).await;
 }
 
+#[derive(Clone, Copy)]
+enum OverlappingInsert {
+    None,
+    BeforeFold,
+    AfterFold,
+}
+
+async fn insert_races_a_fold<S: SparqClient + 'static>(index: S, overlap: OverlappingInsert) {
+    const LATER: &[u8] = b"overlapping insert\n";
+    const RACING: &[u8] = b"racing insert\n";
+    let store = CompositeStore::new(index, PausingBlobs::default());
+    store
+        .write(DOC, Bytes::from_static(b"base\n"), "text/turtle")
+        .await
+        .unwrap();
+    let threshold_insert = u64::from(matches!(overlap, OverlappingInsert::BeforeFold));
+    for _ in 0..APPEND_FOLD_THRESHOLD - threshold_insert {
+        store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    }
+    let before = store.meta(DOC).await.unwrap().unwrap();
+    let puts_before = store.blob.puts.load(std::sync::atomic::Ordering::Relaxed);
+
+    store
+        .blob
+        .pause
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let appending = store.clone();
+    let task = tokio::spawn(async move { appending.append(DOC, Bytes::from_static(RACING)).await });
+    store.blob.entered.notified().await;
+    if matches!(overlap, OverlappingInsert::BeforeFold) {
+        store.append(DOC, Bytes::from_static(LATER)).await.unwrap();
+    }
+    let mut merged = store.read(DOC).await.unwrap().body.to_vec();
+    let folded = store.meta(DOC).await.unwrap().unwrap();
+    assert_ne!(folded.blob_key, before.blob_key);
+    if matches!(overlap, OverlappingInsert::BeforeFold) {
+        assert_ne!(folded.etag, before.etag);
+        assert!(merged.ends_with(LATER));
+    } else {
+        assert_eq!(folded.etag, before.etag);
+    }
+    assert_eq!(folded.append_seq, 0);
+    let post_fold_insert = u64::from(matches!(overlap, OverlappingInsert::AfterFold));
+    if post_fold_insert != 0 {
+        store.append(DOC, Bytes::from_static(LATER)).await.unwrap();
+        merged.extend_from_slice(LATER);
+        assert_eq!(store.meta(DOC).await.unwrap().unwrap().append_seq, 1);
+    }
+
+    store.blob.resume.notify_one();
+    task.await.unwrap().unwrap();
+    let after = store.read(DOC).await.unwrap();
+    assert_eq!(after.meta.blob_key, folded.blob_key);
+    assert_eq!(after.meta.append_seq, 1 + post_fold_insert);
+    merged.extend_from_slice(RACING);
+    assert_eq!(after.body, merged);
+    assert_eq!(
+        store.blob.puts.load(std::sync::atomic::Ordering::Relaxed) - puts_before,
+        2 + (threshold_insert + post_fold_insert) as usize,
+        "the retry reuses the pending insert blob"
+    );
+    assert_eq!(
+        store.blob.list().await.unwrap().len(),
+        2 + post_fold_insert as usize
+    );
+}
+
+async fn check_fold_race(overlap: OverlappingInsert) {
+    insert_races_a_fold(InMemorySparqClient::new(), overlap).await;
+    #[cfg(feature = "embedded-sparq")]
+    insert_races_a_fold(EmbeddedSparqClient::in_memory().unwrap(), overlap).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_a_reader_folds_its_base() {
+    check_fold_race(OverlappingInsert::None).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_a_fold_that_included_another_insert() {
+    check_fold_race(OverlappingInsert::BeforeFold).await;
+}
+
+#[tokio::test]
+async fn an_insert_retries_after_another_insert_reaches_the_folded_base() {
+    check_fold_race(OverlappingInsert::AfterFold).await;
+}
+
+async fn insert_races_a_restore<S: SparqClient + 'static>(index: S) {
+    let store = CompositeStore::new(index, PausingBlobs::default());
+    store
+        .write(DOC, Bytes::from_static(b"base\n"), "text/turtle")
+        .await
+        .unwrap();
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    let before = store.read(DOC).await.unwrap();
+    assert_eq!(before.meta.append_seq, 1);
+
+    store
+        .blob
+        .pause
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let appending = store.clone();
+    let task = tokio::spawn(async move {
+        appending
+            .append(DOC, Bytes::from_static(b"racing insert\n"))
+            .await
+    });
+    store.blob.entered.notified().await;
+    store.delete(DOC, None).await.unwrap();
+    let restored = store
+        .restore(DOC, None, before.body.clone(), &before.meta)
+        .await
+        .unwrap();
+    assert_ne!(restored.blob_key, before.meta.blob_key);
+    assert_eq!(restored.append_seq, 0);
+    assert_eq!(restored.etag, before.meta.etag);
+    assert_eq!(restored.last_modified, before.meta.last_modified);
+    assert_eq!(restored.content_type, before.meta.content_type);
+
+    store.blob.resume.notify_one();
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ServerError::ResourceChanged)
+    ));
+    let after = store.read(DOC).await.unwrap();
+    assert_eq!(after.meta, restored);
+    assert_eq!(after.body, before.body);
+    assert_eq!(store.blob.list().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_insert_does_not_follow_a_validator_preserving_restore() {
+    insert_races_a_restore(InMemorySparqClient::new()).await;
+    #[cfg(feature = "embedded-sparq")]
+    insert_races_a_restore(EmbeddedSparqClient::in_memory().unwrap()).await;
+}
+
+async fn conditional_child_creation<S: SparqClient>(index: S) {
+    let store = CompositeStore::new(index, InMemoryBlobStore::new());
+    let parent = "https://pod.example/";
+    let child = "https://pod.example/new";
+    let body = Bytes::from_static(b"candidate");
+    assert!(matches!(
+        store
+            .create_in_container_if_absent(parent, child, body.clone(), "text/turtle")
+            .await,
+        Err(ServerError::NotFound)
+    ));
+    assert!(store.blob.list().await.unwrap().is_empty());
+    store
+        .write(parent, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store.write(DOC, Bytes::from_static(b"existing"), "text/turtle")
+        .await
+        .unwrap();
+    let existing = store.meta(DOC).await.unwrap();
+    assert!(!store
+        .create_in_container_if_absent(parent, DOC, body.clone(), "text/turtle")
+        .await
+        .unwrap());
+    assert_eq!(store.meta(DOC).await.unwrap(), existing);
+    assert_eq!(store.read(DOC).await.unwrap().body, "existing");
+    assert!(store.list_children(parent).await.unwrap().is_empty());
+    assert!(store
+        .create_in_container_if_absent(parent, child, body.clone(), "text/turtle")
+        .await
+        .unwrap());
+    assert_eq!(store.read(child).await.unwrap().body, body);
+    assert_eq!(store.sparq.list_children(parent).await.unwrap(), [child]);
+    assert_eq!(store.blob.list().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn conditional_child_creation_never_replaces_or_adopts_an_existing_record() {
+    conditional_child_creation(InMemorySparqClient::new()).await;
+    #[cfg(feature = "embedded-sparq")]
+    conditional_child_creation(EmbeddedSparqClient::in_memory().unwrap()).await;
+}
+
 struct YieldingBlobs(InMemoryBlobStore);
 
 #[async_trait::async_trait]
@@ -835,6 +1019,12 @@ impl SparqClient for YieldingIndex {
     async fn exists(&self, iri: &str) -> Result<bool, SparqError> {
         self.0.exists(iri).await
     }
+    async fn begin_reclaim_with_appends(&self, key: &str) -> Result<(bool, bool), SparqError> {
+        self.0.begin_reclaim_with_appends(key).await
+    }
+    async fn end_reclaim(&self, key: &str) -> Result<(), SparqError> {
+        self.0.end_reclaim(key).await
+    }
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
         self.0.delete_meta(iri).await
     }
@@ -862,6 +1052,62 @@ impl SparqClient for YieldingIndex {
     async fn referenced_blob_keys(&self) -> Result<std::collections::HashSet<String>, SparqError> {
         self.0.referenced_blob_keys().await
     }
+}
+
+#[tokio::test]
+async fn a_failed_fold_is_deferred_for_the_same_snapshot() {
+    let counters = counting::BackendCounters::new();
+    let store = CompositeStore::with_body_cache(
+        YieldingIndex(InMemorySparqClient::new()),
+        counting::CountingBlobStore::new(InMemoryBlobStore::new(), counters.clone()),
+        BodyCache::disabled(),
+    );
+    store
+        .write(DOC, Bytes::from_static(b"base\n"), "text/turtle")
+        .await
+        .unwrap();
+    let mut expected = b"base\n".to_vec();
+    for _ in 0..33 {
+        store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+        expected.extend_from_slice(INSERT);
+    }
+    let before = store.meta(DOC).await.unwrap().unwrap();
+    let scope = counters.measure();
+    assert_eq!(store.read(DOC).await.unwrap().body, expected);
+    assert_eq!(scope.delta().blob_puts, 1);
+    assert_eq!(scope.delta().blob_others, 1);
+    assert_eq!(store.meta(DOC).await.unwrap().unwrap(), before);
+
+    let clone = store.clone();
+    let scope = counters.measure();
+    assert_eq!(clone.read(DOC).await.unwrap().body, expected);
+    assert_eq!(
+        scope.delta().blob_puts,
+        0,
+        "a repeat read skips the failed fold"
+    );
+    assert_eq!(scope.delta().blob_others, 0);
+
+    store.append(DOC, Bytes::from_static(INSERT)).await.unwrap();
+    expected.extend_from_slice(INSERT);
+    let scope = counters.measure();
+    assert_eq!(store.read(DOC).await.unwrap().body, expected);
+    assert_eq!(
+        scope.delta().blob_puts,
+        1,
+        "a fresh snapshot can fold immediately"
+    );
+
+    for failure in store.failed_folds.lock().unwrap().iter_mut() {
+        failure.at -= FOLD_RETRY_DELAY;
+    }
+    let scope = counters.measure();
+    assert_eq!(store.read(DOC).await.unwrap().body, expected);
+    assert_eq!(
+        scope.delta().blob_puts,
+        1,
+        "an expired failure can be retried"
+    );
 }
 
 #[tokio::test]

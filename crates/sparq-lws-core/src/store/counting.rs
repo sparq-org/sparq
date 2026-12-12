@@ -507,6 +507,18 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         self.inner.fold_appends(iri, expected, blob_key).await
     }
 
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.fold_successor");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.fold_successor(iri, previous_key).await
+    }
+
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.publish_append");
@@ -649,6 +661,27 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
             self.counters.count_update();
         } else if matches!(result, Err(SparqError::NotFound)) {
             self.counters.count_queries(1);
+        }
+        result
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.create_child_if_absent");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        let result = self
+            .inner
+            .create_child_if_absent(container, child, meta)
+            .await;
+        if matches!(result, Ok(_) | Err(SparqError::NotFound)) {
+            self.counters.count_update();
         }
         result
     }

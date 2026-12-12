@@ -46,6 +46,10 @@ pub mod sparql;
 // storage layer (where the timestamp is written + read), dependency-free — see the module doc.
 pub mod timestamp;
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use oxrdf::NamedNode;
@@ -322,6 +326,21 @@ pub trait Store: Send + Sync {
         content_type: &str,
     ) -> ServerResult<ResourceMeta>;
 
+    /// Atomically create a child and its containment edge if the child is absent.
+    /// Returns `false` when the child is already present. The default refuses.
+    async fn create_in_container_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> ServerResult<bool> {
+        let _ = (container, child, body, content_type);
+        Err(ServerError::Storage(
+            "conditional child creation unsupported".into(),
+        ))
+    }
+
     /// Put a record back as it was: `body` under `meta`'s content type, entity tag and
     /// modification time (its blob key is minted afresh), as a member of `container` when one is
     /// given (the [`create_in_container`](Store::create_in_container) path) and in place otherwise
@@ -481,7 +500,8 @@ pub trait Store: Send + Sync {
 
     /// Store N-Triples insert lines beside the current document, charging their own
     /// bytes and record to quota. Only Turtle, N-Triples and N-Quads admit inserts;
-    /// an absent target is `NotFound`. The default refuses.
+    /// an initially absent target is `NotFound`. The composite store retries a
+    /// publication that raced a fold once, reusing the insert bytes. The default refuses.
     async fn append(&self, iri: &str, ntriples: Bytes) -> ServerResult<()> {
         let _ = (iri, ntriples);
         Err(ServerError::Forbidden)
@@ -637,8 +657,17 @@ pub const READ_RACE_RETRIES: usize = 3;
 
 /// A reader folds an append snapshot once its sequence reaches this threshold.
 /// Folding preserves bytes and validators, and retires the old key through reclamation.
+/// Failed index switches defer another attempt for the same snapshot briefly.
 pub const APPEND_FOLD_THRESHOLD: u64 = 32;
 const APPEND_FETCH_CONCURRENCY: usize = 16;
+const FOLD_RETRY_DELAY: Duration = Duration::from_secs(5);
+const MAX_FAILED_FOLDS: usize = 64;
+
+struct FailedFold {
+    iri: String,
+    meta: ResourceMeta,
+    at: SystemTime,
+}
 
 async fn collect_concurrently<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
     use std::task::Poll;
@@ -716,6 +745,7 @@ pub struct CompositeStore<S: SparqClient, B: BlobStore> {
     /// request's authoritative index metadata, so a hit is provably the bytes that metadata
     /// committed with — never stale, never an authz surface (see [`body_cache`]'s module docs).
     body_cache: std::sync::Arc<BodyCache>,
+    failed_folds: Arc<Mutex<VecDeque<FailedFold>>>,
     history: history::HistoryConfig,
     /// The holds ([`Store::hold`]) taken through this instance and not yet released, counted by
     /// the blob key they hold: bytes this names are held, without asking the index. Bytes it does
@@ -732,6 +762,7 @@ impl<S: SparqClient, B: BlobStore> Clone for CompositeStore<S, B> {
             blob_scope: self.blob_scope.clone(),
             lifecycle: self.lifecycle.clone(),
             body_cache: self.body_cache.clone(),
+            failed_folds: self.failed_folds.clone(),
             history: self.history.clone(),
             holding: self.holding.clone(),
         }
@@ -817,6 +848,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
             blob: std::sync::Arc::new(blob),
             blob_scope: BlobScopePolicy::Solid,
             body_cache: std::sync::Arc::new(body_cache),
+            failed_folds: Default::default(),
             lifecycle,
             history: Default::default(),
             holding: Default::default(),
@@ -911,6 +943,22 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         if meta.append_seq < APPEND_FOLD_THRESHOLD || !sparq::appendable(&meta.content_type) {
             return;
         }
+        let now = crate::clock::now();
+        if self
+            .failed_folds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|failure| {
+                failure.iri == iri
+                    && failure.meta == *meta
+                    && now
+                        .duration_since(failure.at)
+                        .is_ok_and(|age| age < FOLD_RETRY_DELAY)
+            })
+        {
+            return;
+        }
         let Ok(scope) = self.body_scope(iri).await else {
             return;
         };
@@ -926,7 +974,7 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         {
             return;
         }
-        match self.sparq.fold_appends(iri, meta, &blob_key).await {
+        let error = match self.sparq.fold_appends(iri, meta, &blob_key).await {
             Ok(true) => {
                 let pod = if self.blob.requires_envelope() {
                     scope.0.as_str()
@@ -936,13 +984,24 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 self.body_cache
                     .insert_for_pod(pod, &blob_key, &meta.etag, body);
                 self.reclaim_blob(&meta.blob_key).await;
+                return;
             }
-            Ok(false) => {
-                self.reclaim_failed_write(&blob_key, &SparqError::NotFound)
-                    .await
+            Ok(false) => SparqError::NotFound,
+            Err(e) => e,
+        };
+        {
+            let mut failures = self.failed_folds.lock().unwrap_or_else(|e| e.into_inner());
+            failures.retain(|failure| failure.iri != iri || failure.meta != *meta);
+            if failures.len() == MAX_FAILED_FOLDS {
+                failures.pop_front();
             }
-            Err(e) => self.reclaim_failed_write(&blob_key, &e).await,
+            failures.push_back(FailedFold {
+                iri: iri.to_owned(),
+                meta: meta.clone(),
+                at: crate::clock::now(),
+            });
         }
+        self.reclaim_failed_write(&blob_key, &error).await;
     }
 
     /// Resolve `iri`'s bytes starting from a just-read metadata row, tolerating the reclaim race.
@@ -1127,6 +1186,64 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     async fn reclaim_failed_write(&self, key: &str, error: &SparqError) {
         if !matches!(error, SparqError::Unsettled { .. }) {
             self.reclaim_blob(key).await;
+        }
+    }
+
+    async fn store_child(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        content_type: &str,
+        only_if_absent: bool,
+    ) -> ServerResult<(ResourceMeta, bool)> {
+        refuse_marker(&[Some(container), Some(child)])?;
+        let blob_key = Self::mint_blob_key(child, self.blob.requires_envelope())?;
+        let etag = Self::etag_for(content_type, &body);
+        self.blob
+            .put_scoped(&self.blob_scope.scope(child), &blob_key, body)
+            .await
+            .map_err(|e| match e {
+                BlobError::QuotaExceeded => ServerError::InsufficientStorage,
+                BlobError::ServicePoolFull => ServerError::ServicePoolFull,
+                other => ServerError::Storage(format!("{other}")),
+            })?;
+        let meta = ResourceMeta {
+            content_type: content_type.to_string(),
+            blob_key,
+            etag,
+            last_modified: Some(crate::clock::now()),
+            append_seq: 0,
+        };
+        let result = if only_if_absent {
+            self.sparq
+                .create_child_if_absent(container, child, meta.clone())
+                .await
+                .map(|created| (created, None))
+        } else {
+            self.sparq
+                .replace_child(container, child, meta.clone())
+                .await
+                .map(|previous| (true, previous))
+        };
+        match result {
+            Ok((true, previous)) => {
+                if let Some(old) = previous.filter(|old| old.blob_key != meta.blob_key) {
+                    self.reclaim_blob(&old.blob_key).await;
+                }
+                Ok((meta, true))
+            }
+            Ok((false, _)) => {
+                self.reclaim_blob(&meta.blob_key).await;
+                Ok((meta, false))
+            }
+            Err(e) => {
+                self.reclaim_failed_write(&meta.blob_key, &e).await;
+                Err(match e {
+                    SparqError::ServicePoolFull => ServerError::ServicePoolFull,
+                    other => map_sparq(other),
+                })
+            }
         }
     }
 
@@ -1579,7 +1696,6 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         if !sparq::appendable(&target.content_type) {
             return Err(ServerError::Forbidden);
         }
-        let key = target.blob_key;
         let blob_key = Self::mint_blob_key(iri, self.blob.requires_envelope())?;
         self.blob
             .put_scoped(&self.blob_scope.scope(iri), &blob_key, ntriples)
@@ -1590,11 +1706,24 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 }
                 other => ServerError::Storage(other.to_string()),
             })?;
-        if let Err(e) = self.sparq.publish_append(iri, &key, &blob_key).await {
+        let result = self
+            .sparq
+            .publish_append(iri, &target.blob_key, &blob_key)
+            .await;
+        let result = if matches!(result, Err(SparqError::NotFound)) {
+            match self.sparq.fold_successor(iri, &target.blob_key).await {
+                Ok(Some(key)) => self.sparq.publish_append(iri, &key, &blob_key).await,
+                Ok(None) => result,
+                Err(e) => Err(e),
+            }
+        } else {
+            result
+        };
+        if let Err(e) = result {
             self.reclaim_failed_write(&blob_key, &e).await;
             return Err(match e {
-                // A replacement/deletion won after the initial lookup. Restart
-                // rather than taking the handler's create-on-absent path.
+                // The target changed after the initial lookup. Keep this distinct from
+                // initial absence, which is the handler's signal to try creating a child.
                 SparqError::NotFound => ServerError::ResourceChanged,
                 SparqError::Unsupported => ServerError::Forbidden,
                 other => map_sparq(other),
@@ -1610,48 +1739,21 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         body: Bytes,
         content_type: &str,
     ) -> ServerResult<ResourceMeta> {
-        refuse_marker(&[Some(container), Some(child)])?;
-        // Publish bytes before committing the child record and containment together. The
-        // native indexes report the replaced record so its bytes can be reclaimed; remote
-        // clients leave any superseded key to the reconciler.
-        let blob_key = Self::mint_blob_key(child, self.blob.requires_envelope())?;
-        let etag = Self::etag_for(content_type, &body);
-        self.blob
-            .put_scoped(&self.blob_scope.scope(child), &blob_key, body)
+        self.store_child(container, child, body, content_type, false)
             .await
-            .map_err(|e| match e {
-                BlobError::QuotaExceeded => ServerError::InsufficientStorage,
-                BlobError::ServicePoolFull => ServerError::ServicePoolFull,
-                other => ServerError::Storage(format!("{other}")),
-            })?;
-        let meta = ResourceMeta {
-            content_type: content_type.to_string(),
-            blob_key,
-            etag,
-            // Stamp the create instant (see `write`) — the new child's Last-Modified for
-            // `If-Modified-Since`.
-            last_modified: Some(crate::clock::now()),
-            append_seq: 0,
-        };
-        match self
-            .sparq
-            .replace_child(container, child, meta.clone())
+            .map(|(meta, _)| meta)
+    }
+
+    async fn create_in_container_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> ServerResult<bool> {
+        self.store_child(container, child, body, content_type, true)
             .await
-        {
-            Ok(previous) => {
-                if let Some(old) = previous.filter(|old| old.blob_key != meta.blob_key) {
-                    self.reclaim_blob(&old.blob_key).await;
-                }
-                Ok(meta)
-            }
-            Err(e) => {
-                self.reclaim_failed_write(&meta.blob_key, &e).await;
-                Err(match e {
-                    SparqError::ServicePoolFull => ServerError::ServicePoolFull,
-                    other => map_sparq(other),
-                })
-            }
-        }
+            .map(|(_, created)| created)
     }
 
     async fn restore(
@@ -2506,6 +2608,14 @@ mod tests {
 
     #[async_trait]
     impl SparqClient for PutBackFirst {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.inner.fold_successor(iri, previous_key).await
+        }
+
         async fn fold_appends(
             &self,
             iri: &str,
@@ -2708,6 +2818,14 @@ mod tests {
 
     #[async_trait]
     impl<T: SparqClient> SparqClient for Shared<T> {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.0.fold_successor(iri, previous_key).await
+        }
+
         async fn begin_reclaim_with_appends(&self, key: &str) -> Result<(bool, bool), SparqError> {
             self.0.begin_reclaim_with_appends(key).await
         }
@@ -2934,6 +3052,14 @@ mod tests {
 
     #[async_trait]
     impl SparqClient for FailsDetaching {
+        async fn fold_successor(
+            &self,
+            iri: &str,
+            previous_key: &str,
+        ) -> Result<Option<String>, SparqError> {
+            self.inner.fold_successor(iri, previous_key).await
+        }
+
         async fn fold_appends(
             &self,
             iri: &str,

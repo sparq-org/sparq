@@ -304,6 +304,22 @@ impl<S: Store> Store for Tracked<S> {
         .await?
     }
 
+    async fn create_in_container_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        body: Bytes,
+        content_type: &str,
+    ) -> ServerResult<bool> {
+        self.change(async {
+            let _m = self.gens.mutating(&[container, child]);
+            self.inner
+                .create_in_container_if_absent(container, child, body, content_type)
+                .await
+        })
+        .await?
+    }
+
     async fn restore(
         &self,
         iri: &str,
