@@ -22,6 +22,8 @@ pub const BOUNDS: Bounds = Bounds {
 };
 pub const AUDIENCE: &str = "https://lender.example/";
 pub const ISSUER: &str = "https://bank.example/";
+pub const DISCLOSURE_METHODS: [&dyn ProofMethod; 3] =
+    [&FullDisclosure, &SelectiveDisclosure, &ZkRdf];
 // Approved V5 image recorded in research/vc-query-methods.json.
 pub const IMAGE: [u32; 8] = [
     2794517044, 4278390001, 1088095536, 53994879, 3259643235, 835127579, 1589380955, 3166477348,
@@ -51,6 +53,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
         .unwrap();
     let ed = sparq_vc::SigningKey::generate();
     let sd = p256::ecdsa::SigningKey::random(&mut OsRng);
+    let bbs = sparq_zkrdf::bbs::SecretKey::generate();
     let schnorr = sparq_zk::sig::SecretKey::generate().unwrap();
     let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
     let mut seed = [0; 32];
@@ -58,6 +61,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
     let wallet = Wallet {
         ed25519: vec![sign_ed25519(&doc, "urn:bank:ed", &ed).unwrap()],
         selective: vec![sd::issue(&doc, "urn:bank:sd", None, &sd).unwrap()],
+        zkrdf: vec![sparq_zkrdf::issue(&bbs, DOCUMENT).unwrap()],
         circuit: vec![Credential {
             credential: sparq_merkle_suite::poseidon::issue_deterministic(
                 DOCUMENT, config, &schnorr, &seed,
@@ -88,6 +92,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
                 ),
             ),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
+            key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
         ],
     )
 }
