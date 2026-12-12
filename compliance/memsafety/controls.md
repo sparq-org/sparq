@@ -48,7 +48,7 @@ reinterpret* is the load-bearing surface.
 | MS-9 | **AddressSanitizer over the hostile-input path** — ASan runs both (a) *inside* the fuzz lane (cargo-fuzz builds with `-Zsanitizer=address` on the gnu target, so the mmap loader's reads run under ASan during fuzzing) and (b) as a **standalone lane over the DETERMINISTIC corruption corpus** (sq-hybl). | **PASS** | (a) `fuzz.yml` uses nightly + `-Zsanitizer` (libFuzzer sancov); the musl target is rejected by ASan, the gnu target is sanitizer-compatible. (b) `.github/workflows/asan.yml` runs `mmap_corruption_oracle` (`--features mmap,dict-spill`) + the `sparq-vectors` `store`/`diskann` open-validation corpus under `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu` (ASan-instrumented std). Nightly schedule + dispatch only, non-blocking (like miri/fuzz-nightly). This CLOSES the former MS-G3 caveat (deterministic corpus is no longer ASan-blind). |
 | MS-10 | **`clippy -D warnings` gate** — the lint-clean workspace bars classes of memory/aliasing footguns clippy detects. | **PASS** | `ci.yml` `cargo clippy --workspace --all-targets -- -D warnings` (GATING) + a `wasm32` clippy gate. Verified the `-D warnings` invocation is present and not `continue-on-error`. |
 | MS-11 | **Dependency memory-safety** — third-party `unsafe` (memmap2, libc, rayon, hdt, …) is governed by the supply-chain lane, not silently trusted. | **PASS** (defers per-dep proof to supply-chain) | `cargo deny check advisories bans sources licenses` — **all gating** (`.github/workflows/supply-chain.yml`; GX-1 advisories un-degraded, `continue-on-error` removed). Daily `dependency-monitoring.yml` watchdog. The *register* explicitly scopes third-party `unsafe` OUT to this lane (no laundering of dep unsafe into a first-party claim). |
-| MS-12 | **Edition-2024 `unsafe` hygiene** — the new edition-2024 `unsafe` obligations (`set_var`/`remove_var` now `unsafe`) are enumerated, not hidden — the 2 test-only env sites are in the register with their single-threaded-test invariant. | **PASS** | `unsafe-register.md` rows `src/lib.rs:13492`, `:13496` (TEST-only, restored before return). Counted by the ratchet like any other site. |
+| MS-12 | **Edition-2024 `unsafe` hygiene** — the register records both test-only environment calls and their single-threaded-test invariant. | **PASS** | See the `sparq-core` rows for `std::env::set_var` and `std::env::remove_var` in [`unsafe-register.md`](./unsafe-register.md). Both sites count toward the ratchet. |
 | MS-13 | **No unregistered `unsafe` in the parser / planner / executor / reasoner / SHACL layers** — the only executor exception is the cancellation pointer boundary, never an untrusted-text parser. | **PASS** | `sparq-parse`, `sparq-reason`, `sparq-shacl`, and vendored `spargebra` remain safe-only. `sparq-engine` has four narrowly registered `CancelPtr` sites: an `Arc`-backed `AtomicBool`, lifetime-bound guard, scoped rayon joins, and atomic-load-only access. Untrusted query/data text cannot influence the pointer or its lifetime. See `unsafe-register.md` §`sparq-engine` and the three cancellation tests. [GPT-5.6] sq-kq9ia. |
 
 ## External / out-of-agent-scope items (label, do not claim)
@@ -68,8 +68,8 @@ reinterpret* is the load-bearing surface.
 
 ## Coverage matrix (which mechanism bounds which class of site)
 
-The rows describe coverage mechanisms, not a partition of the snapshot. Exact counts are
-the per-crate table in `evidence.md` MS-2 and the per-site register.
+The rows describe coverage mechanisms. Run the commands in [`evidence.md`](./evidence.md)
+MS-2 for the per-crate counts and site locations.
 
 | Site class | Site inventory | Miri (MS-6) | Oracle (MS-7) | Fuzz+ASan (MS-8/9) | Per-site arg (MS-2/5) |
 |---|---|:--:|:--:|:--:|:--:|

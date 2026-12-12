@@ -9,8 +9,8 @@ from `research/production-certification-plan.md` is **CLOSED** by this framework
 (register + gating ratchet — see below). The remaining gaps are the honest residue: a
 documentation overclaim, one deferred deeper-coverage lane (MS-G4), a formal-verification
 ceiling. **MS-G3 (standalone ASan over the corruption corpus) is
-now CLOSED** by `.github/workflows/asan.yml` (sq-hybl). Former cross-doc count drift
-(MS-G5) is also closed: the threat model and register both record 52 core sites.
+now CLOSED** by `.github/workflows/asan.yml` (sq-hybl). The threat model and register
+use the same source for the live core count (MS-G5).
 
 > `bd` is not available in this isolated worktree, so beads are listed here for the
 > orchestrator to create (`bd create … --epic sq-toze`); they are NOT hand-edited into
@@ -31,7 +31,7 @@ now CLOSED** by `.github/workflows/asan.yml` (sq-hybl). Former cross-doc count d
 |---|---|---|---|---|
 | ~~MS-G3~~ | ~~No standalone AddressSanitizer lane outside cargo-fuzz.~~ | ~~Low~~ | **CLOSED (sq-hybl, [OPUS-4.8]).** Added `.github/workflows/asan.yml` — a standalone ASan lane that runs the deterministic mmap corruption corpus (`crates/sparq-core/tests/mmap_corruption_oracle.rs` under `--features mmap,dict-spill`, plus the `sparq-vectors` `store`/`diskann` open-validation corpus) under `RUSTFLAGS="-Zsanitizer=address" cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu`. So the B5 reads now execute under ASan against the *deterministic* corpus, not only as deep as the fuzz corpus reaches. **Nightly schedule + workflow_dispatch only** (no PR/merge_group trigger — `-Zbuild-std` rebuilds std under ASan, many minutes), so it is a non-blocking UB safety net (cf. miri.yml / the nightly fuzz tier) and the `ci-summary / gate` aggregator never discovers/waits on it; the job name also carries the `informational` token belt-and-braces. | — (done) |
 | **MS-G4** | **No formal verification / model checking of the unsafe core.** Assurance is Miri + oracle + fuzz + per-site argument (strong *testing/justification*) but not a *proof* of the mmap validators (`MappedDict::validate`, `VectorStore::open_validated`, DiskANN `open`). | **Low** (assurance ceiling, not a defect) | **PARTLY ADDRESSED (sq-hkud, [OPUS-4.8]) — see the feasibility verdict below.** Kani is a *tractable + worthwhile* fit for the `.spqv` validator and a bounded proof now exists for it; the dict mmap validator needs a refactor first (scoped as follow-up). | sq-hkud (this work) + a follow-up bead for the dict-validator seam |
-| ~~MS-G5~~ | ~~Cross-doc unsafe-count drift.~~ | ~~Low~~ | **CLOSED.** `research/threat-model.md` (scope table and B5 section), the register and the regenerated snapshot all record **52** `sparq-core` sites, including Windows `publish_rename` / `MoveFileExW`. The per-crate ratchet confirms the live count matches; the register remains the authoritative per-site inventory. | — (done) |
+| ~~MS-G5~~ | ~~Cross-doc unsafe-count drift.~~ | ~~Low~~ | **CLOSED.** The threat model and register refer to the `sparq-core` row of `python3 scripts/unsafe-gate.py --check` for the live count and snapshot ceiling. Use `--verify-register` to confirm the site locations. | — (done) |
 
 ## MS-G4 — Kani feasibility verdict (sq-hkud, [OPUS-4.8])
 
