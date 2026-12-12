@@ -22,6 +22,7 @@ use super::{
 };
 use crate::entity_tag::{self, TagList};
 use crate::error::ServerError;
+use crate::store::history::{Subtree, SubtreeOp, TrashFields};
 use crate::store::Store;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -1830,6 +1831,46 @@ pub(crate) async fn restore_history<S: Store + 'static>(
     target: &str,
     parent: &str,
 ) -> Result<(), ServerError> {
+    if member.ends_with('/') {
+        let entry = state
+            .store
+            .trash_entry(member)
+            .await?
+            .ok_or(ServerError::NotFound)?;
+        let tree = Subtree::retained(&state.store, entry).await?;
+        if tree.parent != parent || tree.entry.fields.original != target {
+            return Err(ServerError::Conflict("subtree restore location".into()));
+        }
+        let mut names: Vec<_> = tree.nodes.iter().map(|node| node.live.as_str()).collect();
+        names.sort_by(|a, b| lock_order(a, b));
+        let mut guards = Vec::with_capacity(names.len());
+        for name in names {
+            guards.push(
+                state
+                    .locks
+                    .lock(name)
+                    .await
+                    .ok_or(ServerError::ResourceChanged)?,
+            );
+        }
+        let listing = state
+            .locks
+            .lock(parent)
+            .await
+            .ok_or(ServerError::ResourceChanged)?;
+        if !super::access::allowed(state, Action::Create, parent, agent).await? {
+            return Err(ServerError::Forbidden);
+        }
+        return change_tree(
+            state,
+            req,
+            agent,
+            tree,
+            (guards, listing),
+            SubtreeOp::Restore,
+        )
+        .await;
+    }
     let target_guard = state
         .locks
         .lock(target)
@@ -3991,6 +4032,115 @@ async fn patch<S: Store + 'static>(
 
 // ---- delete ----
 
+/// Capture the exact access state used for the entire batch. A single index
+/// commit needs no temporary holds, undo writes or second metadata mutation.
+async fn change_tree<S: Store + 'static, L: Send + 'static>(
+    state: &LwsState<S>,
+    req: &LwsRequest,
+    agent: &Agent,
+    mut tree: Subtree,
+    locks: L,
+    op: SubtreeOp,
+) -> Result<(), ServerError> {
+    let trash = op == SubtreeOp::Trash;
+    let mut notices = Vec::with_capacity(tree.nodes.len());
+    let mut priors = std::collections::HashMap::with_capacity(tree.nodes.len());
+    let parents: std::collections::HashSet<_> = tree.nodes.iter().map(|n| &n.parent).collect();
+    let mut charge = 0usize;
+    for node in &tree.nodes {
+        let source = if trash { &node.live } else { &node.private };
+        let key = meta_key(source);
+        let body = match &node.sidecar {
+            Some(meta) => Some(state.store.read_at(&key, meta).await?),
+            None => None,
+        };
+        // Keep the same work bound as staging a permanent recursive delete.
+        charge = charge.saturating_add(
+            2 * super::STAGED_ENTRY_BYTES
+                + node.live.len()
+                + meta_key(&node.live).len()
+                + body.as_ref().map_or(0, Bytes::len),
+        );
+        if charge > super::JOURNAL_LIMIT {
+            return Err(ServerError::Conflict(
+                "the change is too large to make atomically".into(),
+            ));
+        }
+        let meta = match body {
+            Some(body) => super::parse_meta(&node.live, &body)?,
+            None => ResourceMeta::default(),
+        };
+        let is_container = node.live.ends_with('/');
+        let format = if is_container {
+            LWS_JSON.to_string()
+        } else {
+            node.meta.content_type.clone()
+        };
+        priors.insert(
+            node.live.clone(),
+            super::Prior {
+                existed: Some(trash),
+                meta: trash.then(|| meta.clone()),
+                format: trash.then(|| Some(format.clone())),
+            },
+        );
+        let snapshot = access::Snapshot::from_parts(meta, Some(format));
+        if trash {
+            let readable =
+                access::allowed_as(state, Action::Read, &node.live, agent, &snapshot).await;
+            if (is_container && !readable)
+                || !access::allowed_as(state, Action::Delete, &node.live, agent, &snapshot).await
+            {
+                return Err(ServerError::Forbidden);
+            }
+            tree.entry.fields.deleter_could_read &= readable;
+        } else if parents.contains(&node.live)
+            && !access::allowed_as(state, Action::Create, &node.live, agent, &snapshot).await
+        {
+            return Err(ServerError::Forbidden);
+        }
+        notices.push((
+            Event {
+                kind: if trash { "Delete" } else { "Create" },
+                is_container,
+                uri: node.live.clone(),
+                relation: Some((if trash { "origin" } else { "target" }, node.parent.clone())),
+            },
+            snapshot,
+        ));
+    }
+    if !trash {
+        notices.reverse();
+    }
+    let parent = tree.parent.clone();
+    let after = move |out: &Result<(), ServerError>| (out.is_ok().then_some(parent), None);
+    let writes = {
+        let state = state.detached();
+        let admission = req.admission.clone();
+        async move {
+            // Unlocked checks can span several reads across the commit.
+            let in_flight = super::InFlight {
+                locks: state.locks.clone(),
+                iris: priors.keys().cloned().collect(),
+            };
+            state.locks.changing_from(priors);
+            let outcome = state.store.change_subtree(&tree, op).await;
+            drop(in_flight);
+            if outcome.is_ok() {
+                let committed = notices
+                    .into_iter()
+                    .map(|(event, snapshot)| state.notify.commit(&state, event, snapshot))
+                    .collect();
+                state.notify.send_all(&state, committed, admission);
+            }
+            (outcome, None)
+        }
+    };
+    hold_locks(state, locks, req.admission.clone(), after, writes)
+        .await?
+        .0
+}
+
 async fn delete<S: Store + 'static>(
     state: &LwsState<S>,
     req: &LwsRequest,
@@ -4075,13 +4225,11 @@ async fn delete<S: Store + 'static>(
     // from being empty nor needs a permission of its own, and goes with the container (its edge
     // too, when the record itself is already gone).
     let members = || doomed.iter().filter(|(n, _)| !super::names_record(n));
-    if uri.ends_with('/') && members().count() > 1 {
-        let infinity = req
-            .header("depth")
-            .is_some_and(|d| d.trim().eq_ignore_ascii_case("infinity"));
-        if !infinity {
-            return problem(StatusCode::CONFLICT, Some("the container is not empty; send Depth: infinity to delete it and everything in it"));
-        }
+    let infinity = req
+        .header("depth")
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("infinity"));
+    if uri.ends_with('/') && members().count() > 1 && !infinity {
+        return problem(StatusCode::CONFLICT, Some("the container is not empty; send Depth: infinity to delete it and everything in it"));
     }
     // Delete on the container is not Delete on what is in it: a recursive delete removes nothing
     // unless the agent may delete every descendant. `uri` itself is checked again too, now that
@@ -4096,13 +4244,29 @@ async fn delete<S: Store + 'static>(
             }
         }
     }
-    if state.store.history_config().trash
-        && crate::store::history::data_resource(uri)
-        && (trash_post
-            || !req
-                .header("depth")
-                .is_some_and(|d| d.eq_ignore_ascii_case("infinity")))
-    {
+    if state.store.history_config().trash && uri.ends_with('/') && infinity {
+        let Some(parent) = parent else {
+            return problem(StatusCode::CONFLICT, None);
+        };
+        let iris: Vec<_> = members().map(|(iri, _)| iri.clone()).collect();
+        let fields = TrashFields {
+            original: uri.into(),
+            trashed_at: crate::clock::now(),
+            deleted_by: agent.subject.clone(),
+            deleter_could_read: true,
+        };
+        let tree = match Subtree::capture(&state.store, &parent, &iris, fields).await {
+            Ok(tree) => tree,
+            Err(e) => return store_error(e),
+        };
+        let member = tree.member().to_string();
+        return match change_tree(state, req, agent, tree, (guards, listing), SubtreeOp::Trash).await
+        {
+            Ok(()) => crate::history_http::moved(&state.cfg.base_url, true, &member, trash_post),
+            Err(e) => store_error(e),
+        };
+    }
+    if state.store.history_config().trash && crate::store::history::data_resource(uri) {
         let could_read = super::access::allowed(state, Action::Read, uri, agent)
             .await
             .unwrap_or(false);

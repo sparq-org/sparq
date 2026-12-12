@@ -789,7 +789,7 @@ async fn restore_conflicts_with_an_existing_target_or_a_missing_parent() {
 }
 
 #[tokio::test]
-async fn missing_parent_conflicts_and_recursive_delete_bypasses_trash() {
+async fn missing_parent_conflicts_and_recursive_delete_adds_one_trash_member() {
     for lws in [false, true] {
         let h = Harness::new(lws, InMemorySparqClient::new(), true).await;
         let parent = if lws {
@@ -896,8 +896,8 @@ async fn missing_parent_conflicts_and_recursive_delete_bypasses_trash() {
             );
             assert_eq!(
                 h.trash_list().await.len(),
-                1,
-                "recursive deletion adds no trash entries"
+                2,
+                "recursive deletion adds a single subtree entry alongside the original"
             );
         }
     }
@@ -1665,4 +1665,283 @@ async fn rdf_history_listings_use_the_iana_original_relation() {
             assert!(report.conforms, "{}", report.to_text());
         }
     }
+}
+
+async fn subtree_lifecycle<S: SparqClient + 'static>(index: S) {
+    let h = Harness::new(true, index, true).await;
+    let container = "<https://www.w3.org/ns/lws#Container>; rel=\"type\", <https://example.org/kind>; rel=\"type\"";
+    for (path, slug) in [("/", "tree"), ("/tree/", "nested")] {
+        assert_eq!(
+            h.call("POST", path, &[("link", container), ("slug", slug)], "")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+    }
+    let leaf = "/tree/nested/note";
+    let text = [("content-type", "text/plain")];
+    assert_eq!(
+        h.call(
+            "POST",
+            "/tree/nested/",
+            &[
+                text[0],
+                ("slug", "note"),
+                ("link", "<https://example.org/schema>; rel=\"describedby\"")
+            ],
+            "first"
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert!(h.call("PUT", leaf, &text, "second").await.0.is_success());
+    let before = h.versions_list(leaf).await;
+    assert_eq!(before.len(), 2);
+    let linkset = format!("{leaf}.meta");
+    let original = h.call("GET", &linkset, &[], "").await.2;
+    assert!(String::from_utf8_lossy(&original).contains("https://example.org/schema"));
+    assert_eq!(
+        h.call("DELETE", "/tree/", &[], "").await.0,
+        StatusCode::CONFLICT
+    );
+    let depth = ("depth", "infinity");
+    assert_eq!(
+        h.call("DELETE", "/tree/", &[depth, ("if-match", "\"wrong\"")], "")
+            .await
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert!(h.trash_list().await.is_empty());
+    let (status, headers, _) = h.call("DELETE", "/tree/", &[depth], "").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!headers.contains_key("location"));
+    for path in [
+        "/tree/",
+        "/tree/nested/",
+        leaf,
+        &linkset,
+        before[0].0.strip_prefix(BASE).unwrap(),
+    ] {
+        assert_eq!(
+            h.call("GET", path, &[], "").await.0,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+    }
+    let entries = h.trash_list().await;
+    assert_eq!(entries.len(), 1);
+    let member = entries[0].strip_prefix(BASE).unwrap();
+    assert!(member.ends_with('/'));
+    let (status, _, body) = h.call("GET", member, &[], "").await;
+    assert_eq!(status, StatusCode::OK);
+    let listing: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(listing["items"][0]["id"], format!("{}nested/", entries[0]));
+    assert_eq!(listing["items"][0]["type"], "Container");
+    let nested = format!("{member}nested/note");
+    assert_eq!(h.call("GET", &nested, &[], "").await.2, "second");
+    assert_eq!(
+        h.call("DELETE", &nested, &[], "").await.0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    let json = ("content-type", "application/json");
+    let restore = json!({"restore": entries[0]}).to_string();
+    let (status, headers, _) = h.call("POST", h.trash(), &[json], &restore).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(headers["location"], format!("{BASE}/tree/"));
+    assert!(h.trash_list().await.is_empty());
+    assert_eq!(h.call("GET", leaf, &[], "").await.2, "second");
+    assert_eq!(h.call("GET", &linkset, &[], "").await.2, original);
+    assert_eq!(h.versions_list(leaf).await, before);
+    assert_eq!(
+        h.call("GET", before[0].0.strip_prefix(BASE).unwrap(), &[], "")
+            .await
+            .2,
+        "first"
+    );
+    assert_eq!(
+        h.call("POST", h.trash(), &[json], &restore).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (status, headers, _) = h
+        .call(
+            "POST",
+            h.trash(),
+            &[json, depth],
+            &json!({"resource": format!("{BASE}/tree/")}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let moved = headers["location"].to_str().unwrap();
+    assert_eq!(h.trash_list().await, [moved]);
+    // An intervening data resource occupies the same name as the old container.
+    assert_eq!(
+        h.call("POST", "/", &[text[0], ("slug", "tree")], "new")
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.call(
+            "POST",
+            h.trash(),
+            &[json],
+            &json!({"restore":moved}).to_string()
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(h.call("GET", "/tree", &[], "").await.2, "new");
+    assert_eq!(h.trash_list().await, [moved]);
+    assert_eq!(
+        h.call("DELETE", moved.strip_prefix(BASE).unwrap(), &[], "")
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(h.trash_list().await.is_empty());
+    assert_eq!(h.call("GET", leaf, &[], "").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(h.call("GET", "/tree", &[], "").await.2, "new");
+}
+
+#[tokio::test]
+async fn subtree_lifecycle_memory() {
+    subtree_lifecycle(InMemorySparqClient::new()).await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn subtree_lifecycle_embedded() {
+    subtree_lifecycle(sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+}
+
+async fn subtree_permissions_and_update<S: SparqClient + 'static>(index: S) {
+    let h = matrix_index(true, index).await;
+    let mut prior = h.trash_list().await;
+    prior.sort();
+    let container = "<https://www.w3.org/ns/lws#Container>; rel=\"type\"";
+    let text = ("content-type", "text/plain");
+    let depth = [("depth", "infinity")];
+    let delete_only = "https://delete.example/#me";
+    assert_eq!(
+        h.call("POST", "/", &[("slug", "a"), ("link", container)], "")
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.call("POST", "/a/", &[("slug", "b"), text], "first")
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    let grant = |kind, uri, actions: Value| {
+        json!({
+            "@context":[lws::LWS_CONTEXT], "type":["AccessGrant"], "storage":format!("{BASE}/"),
+            "access":[{"type":["AccessPolicy"], "action":actions, "assignee":delete_only,
+                "target":{"type":kind, "value":[uri]}}]
+        })
+        .to_string()
+    };
+    let headers = [("content-type", lws::LWS_JSON)];
+    assert_eq!(
+        h.call(
+            "POST",
+            lws::GRANTS_PATH,
+            &headers,
+            &grant("Container", format!("{BASE}/a/"), json!(["delete", "read"]))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.call_as(delete_only, "DELETE", "/a/", &depth, "").await.0,
+        StatusCode::FORBIDDEN
+    );
+    let mut unchanged = h.trash_list().await;
+    unchanged.sort();
+    assert_eq!(unchanged, prior);
+    assert_eq!(h.call("GET", "/a/b", &[], "").await.2, "first");
+    assert_eq!(
+        h.call(
+            "POST",
+            lws::GRANTS_PATH,
+            &headers,
+            &grant("DataResource", format!("{BASE}/a/b"), json!(["delete"]))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+
+    let update_headers = [text];
+    let (updated, deleted) = tokio::join!(
+        h.call("PUT", "/a/b", &update_headers, "last"),
+        h.call_as(delete_only, "DELETE", "/a/", &depth, "")
+    );
+    assert_eq!(deleted.0, StatusCode::NO_CONTENT);
+    assert!(updated.0.is_success() || updated.0 == StatusCode::NOT_FOUND);
+    let entries = h.trash_list().await;
+    assert_eq!(entries.len(), prior.len() + 1);
+    let member = entries.iter().find(|m| !prior.contains(m)).unwrap();
+    let path = member.strip_prefix(BASE).unwrap();
+    let hidden = h.call_as(delete_only, "GET", h.trash(), &[], "").await;
+    assert_eq!(hidden.0, StatusCode::OK);
+    assert!(trash_ids(true, &hidden.2).is_empty());
+    for (method, target) in [
+        ("GET", path.to_string()),
+        ("GET", format!("{path}b")),
+        ("DELETE", path.into()),
+    ] {
+        assert_eq!(
+            h.call_as(delete_only, method, &target, &[], "").await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    let restore = json!({"restore": member}).to_string();
+    assert_eq!(
+        h.call_as(delete_only, "POST", h.trash(), &headers, &restore)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.call("POST", h.trash(), &headers, &restore).await.0,
+        StatusCode::CREATED
+    );
+    let versions = h.versions_list("/a/b").await;
+    assert_eq!(versions.len(), 1 + usize::from(updated.0.is_success()));
+    assert_eq!(
+        h.call("GET", versions[0].0.strip_prefix(BASE).unwrap(), &[], "")
+            .await
+            .2,
+        "first"
+    );
+    assert_eq!(
+        h.call("GET", "/a/b", &[], "").await.2,
+        if updated.0.is_success() {
+            "last"
+        } else {
+            "first"
+        }
+    );
+    let mut remaining = h.trash_list().await;
+    remaining.sort();
+    assert_eq!(remaining, prior);
+}
+
+#[tokio::test]
+async fn subtree_permissions_and_update_memory() {
+    subtree_permissions_and_update(InMemorySparqClient::new()).await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn subtree_permissions_and_update_embedded() {
+    subtree_permissions_and_update(
+        sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap(),
+    )
+    .await;
 }

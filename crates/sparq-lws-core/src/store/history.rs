@@ -3,6 +3,11 @@
 use super::{ResourceMeta, SparqError};
 use std::time::{Duration, SystemTime};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod subtree;
+#[cfg(not(target_arch = "wasm32"))]
+pub use subtree::{Subtree, SubtreeOp};
+
 pub const VERSIONS: &str = "urn:x-sparq-lws:versions/";
 pub const TRASH: &str = "urn:x-sparq-lws:trash/";
 
@@ -174,6 +179,14 @@ pub(crate) fn data_resource(iri: &str) -> bool {
             )
         })
 }
+/// The only trash record carrying authorization fields is the top-level member.
+pub(crate) fn trash_root(iri: &str) -> &str {
+    match iri.strip_prefix(TRASH).and_then(|tail| tail.find('/')) {
+        Some(i) => &iri[..=TRASH.len() + i],
+        None => iri,
+    }
+}
+
 pub(crate) fn version_dir(iri: &str) -> String {
     format!("{VERSIONS}{}/", super::sha_hex(iri))
 }

@@ -257,6 +257,17 @@ pub trait SparqClient: Send + Sync {
         let _ = (iri, parent, trash_member, fields);
         Err(SparqError::Unsupported)
     }
+    /// Exchange a whole LWS tree and its history in one commit. Only a purge
+    /// returns blob keys, for reclamation after the commit.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        let _ = (tree, op);
+        Err(SparqError::Unsupported)
+    }
     /// Atomically restore to an absent target below an existing parent.
     async fn restore_from_trash(
         &self,
@@ -787,18 +798,23 @@ impl Index {
             .filter(|v| v.member.starts_with(&prefix))
             .cloned()
             .collect();
-        for mut entry in entries {
-            self.remove_history(&entry.member);
-            entry.member = super::history::rekey_member(&entry.member, to);
-            entry.original = to.to_string();
-            if let Some(at) = entry.meta.last_modified {
-                self.version_times
-                    .insert((at, entry.order, entry.member.clone()));
-            }
-            self.meta.insert(entry.member.clone(), entry.meta.clone());
-            self.versions.insert(entry.member.clone(), entry);
+        for entry in entries {
+            self.rekey_version(entry, to);
         }
     }
+
+    fn rekey_version(&mut self, mut entry: VersionEntry, to: &str) {
+        self.remove_history(&entry.member);
+        entry.member = super::history::rekey_member(&entry.member, to);
+        entry.original = to.to_string();
+        if let Some(at) = entry.meta.last_modified {
+            self.version_times
+                .insert((at, entry.order, entry.member.clone()));
+        }
+        self.meta.insert(entry.member.clone(), entry.meta.clone());
+        self.versions.insert(entry.member.clone(), entry);
+    }
+
     fn remove_history(&mut self, member: &str) {
         if let Some(v) = self.versions.remove(member) {
             if let Some(at) = v.meta.last_modified {
@@ -1058,6 +1074,63 @@ impl SparqClient for InMemorySparqClient {
         );
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        use super::history::SubtreeOp;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let plan = tree.plan(
+            op,
+            index.trash.get(tree.member()),
+            |key| Ok(index.meta.get(key).cloned()),
+            |key| Ok(index.children.get(key).cloned().unwrap_or_default()),
+            index.versions.keys().map(String::as_str),
+            |key| Ok(index.versions.get(key).cloned()),
+        )?;
+        // Nothing fallible after validation. Each destination consumes exactly
+        // the ordinary content slot its source releases, even at the ceiling.
+        let mut retired = Vec::new();
+        for (from, to, meta) in plan.records {
+            index.remove_history(&from);
+            index.children.remove(&from);
+            if op == SubtreeOp::Purge {
+                retired.push(meta.blob_key);
+            } else {
+                index.meta.insert(to, meta);
+            }
+        }
+        for (entry, to) in plan.versions {
+            if op == SubtreeOp::Purge {
+                index.remove_history(&entry.member);
+                retired.push(entry.meta.blob_key);
+            } else {
+                index.rekey_version(entry, &to);
+            }
+        }
+        if op != SubtreeOp::Purge {
+            for (parent, child) in plan.edges {
+                index.children.entry(parent).or_default().push(child);
+            }
+            let root = &tree.entry.fields.original;
+            let siblings = index.children.entry(tree.parent.clone()).or_default();
+            if op == SubtreeOp::Trash {
+                siblings.retain(|iri| iri != root);
+                index
+                    .trash_times
+                    .insert((tree.entry.fields.trashed_at, tree.member().into()));
+                index.trash.insert(tree.member().into(), tree.entry.clone());
+            } else {
+                siblings.push(root.clone());
+            }
+        }
+        Ok(retired)
+    }
     async fn restore_from_trash(
         &self,
         member: &str,
@@ -1069,7 +1142,10 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if index.meta.contains_key(target) || !index.meta.contains_key(parent) {
+        if member.ends_with('/')
+            || index.meta.contains_key(target)
+            || !index.meta.contains_key(parent)
+        {
             return Err(SparqError::Backend(
                 "Conflict: restore target or parent".into(),
             ));

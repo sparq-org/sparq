@@ -71,7 +71,7 @@ fn item(
     original: &str,
     modified: Option<std::time::SystemTime>,
 ) -> Value {
-    json!({"id": id, "type": "DataResource", "etag":meta.etag, "modified":date(modified), "mementoDatetime":date(meta.last_modified), "original":original})
+    json!({"id": id, "type": if original.ends_with('/') { "Container" } else { "DataResource" }, "etag":meta.etag, "modified":date(modified), "mementoDatetime":date(meta.last_modified), "original":original})
 }
 fn listing(
     base: &str,
@@ -235,6 +235,9 @@ pub(crate) async fn serve<C: Context>(
             .version_entry(&member)
             .await?
             .ok_or(ServerError::NotFound)?;
+        if v.original.starts_with(history::TRASH) {
+            return Err(ServerError::NotFound);
+        }
         ctx.read(&v.original).await?;
         if linkset {
             return retained_linkset(
@@ -282,7 +285,16 @@ pub(crate) async fn serve<C: Context>(
             let path = resource
                 .strip_prefix(base.trim_end_matches('/'))
                 .filter(|p| p.starts_with('/') && !p.starts_with("//"))
-                .filter(|_| history::data_resource(resource))
+                .filter(|_| {
+                    history::data_resource(resource)
+                        || (lws
+                            && resource.ends_with('/')
+                            && history::data_resource(resource.trim_end_matches('/'))
+                            && headers
+                                .get("depth")
+                                .and_then(|h| h.to_str().ok())
+                                .is_some_and(|d| d.trim().eq_ignore_ascii_case("infinity")))
+                })
                 .ok_or(ServerError::NotFound)?;
             let uri: axum::http::Uri = path
                 .parse()
@@ -315,7 +327,7 @@ pub(crate) async fn serve<C: Context>(
             &format!("{}/", base.trim_end_matches('/')),
         )
         .ok_or_else(|| ServerError::Conflict("original parent is absent".into()))?;
-        let target = if lws {
+        let target = if lws && !t.member.ends_with('/') {
             history::mint(&parent).map_err(|e| ServerError::Storage(e.to_string()))?
         } else {
             t.fields.original.clone()
@@ -326,17 +338,29 @@ pub(crate) async fn serve<C: Context>(
         return Ok(r);
     }
     let member = format!("{}{tail}", history::TRASH);
-    let t = ctx
+    let root = history::trash_root(&member);
+    let mut t = ctx
         .store()
-        .trash_entry(&member)
+        .trash_entry(root)
         .await?
         .ok_or(ServerError::NotFound)?;
-    if method == Method::DELETE && !linkset {
+    if method == Method::DELETE && !linkset && member == root {
         ctx.purge(&t).await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
     if !ctx.trash(&t).await? {
         return Err(ServerError::Forbidden);
+    }
+    if member != root {
+        if !lws || crate::lws::names_record(&member) {
+            return Err(ServerError::NotFound);
+        }
+        t.fields.original.push_str(&member[root.len()..]);
+        t.meta = ctx
+            .store()
+            .meta(&member)
+            .await?
+            .ok_or(ServerError::NotFound)?;
     }
     if linkset {
         if method != Method::GET && method != Method::HEAD {
@@ -354,6 +378,30 @@ pub(crate) async fn serve<C: Context>(
     }
     if method != Method::GET && method != Method::HEAD {
         return Err(ServerError::MethodNotAllowed);
+    }
+    if member.ends_with('/') {
+        let mut items = Vec::new();
+        for child in ctx.store().list_children(&member).await? {
+            let child = child.as_str();
+            if crate::lws::names_record(child) {
+                continue;
+            }
+            let suffix = child.strip_prefix(&member).ok_or(ServerError::NotFound)?;
+            let meta = ctx
+                .store()
+                .meta(child)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            items.push(item(
+                public_url(&base, lws, child, false),
+                &meta,
+                &format!("{}{suffix}", t.fields.original),
+                Some(t.fields.trashed_at),
+            ));
+        }
+        let mut r = listing(&base, &url, items, lws, headers)?;
+        crate::lws::add_link(r.headers_mut(), &t.fields.original, "original", None);
+        return Ok(r);
     }
     let mut r = bytes(ctx, &member, &t.meta, &t.fields.original, false).await?;
     if let Some(d) = crate::http_date::format(t.fields.trashed_at) {
@@ -453,6 +501,10 @@ impl<S: Store> Context for Solid<'_, S> {
         .await
     }
     async fn trash(&self, entry: &TrashEntry) -> ServerResult<bool> {
+        // A retained LWS tree needs the LWS per-container restore checks.
+        if entry.member.ends_with('/') {
+            return Ok(false);
+        }
         Ok(self
             .state
             .authorize_iri(

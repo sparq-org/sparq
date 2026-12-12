@@ -1,11 +1,11 @@
 # Version history and trash
 
-The native server can retain data resource states and move deleted data resources to a trash container. Both services are off by default. They require the memory or embedded index backend; an HTTP index with either service enabled is refused at startup.
+The native server can retain data resource states and move deleted data resources or entire LWS subtrees to a trash container. Both services are off by default. They require the memory or embedded index backend; an HTTP index with either service enabled is refused at startup.
 
 | Environment variable | Default | Effect |
 |---|---|---|
 | `SOLID_SERVER_VERSIONS` | unset | `1` retains superseded data resource states and mounts version routes. |
-| `SOLID_SERVER_TRASH` | unset | `1` moves deleted data resources to the trash container. |
+| `SOLID_SERVER_TRASH` | unset | `1` moves deleted data resources and recursive LWS deletes to trash. |
 | `SOLID_SERVER_VERSIONS_MAX` | `20` | Positive maximum retained states per resource, excluding its live state. |
 | `SOLID_SERVER_VERSIONS_RETENTION` | `P30D` | Positive day/time XSD duration for retained versions. |
 | `SOLID_SERVER_TRASH_RETENTION` | `P30D` | Positive day/time XSD duration for trash entries. |
@@ -51,16 +51,24 @@ Content-Type: application/json
 {"restore":"https://pod.example/.trash/<id>"}
 ```
 
-The response is `201 Created` with `Location` pointing to the original resource in Solid mode, or a fresh identifier under the original parent in LWS mode. The target must be absent and its parent must already exist; otherwise restore returns `409 Conflict`. Restore also requires create permission on the parent. Solid restore additionally requires Write on the target, using its inherited permissions. LWS restore takes the create path's locks. Parents are not created during restore.
+The response is `201 Created` with `Location` pointing to the original resource in Solid mode, or a fresh identifier under the original parent for an individual LWS data resource. The target must be absent and its parent must already exist; otherwise restore returns `409 Conflict`. Restore also requires create permission on the parent. Solid restore additionally requires Write on the target, using its inherited permissions. LWS restore takes the create path's locks. Parents are not created during restore.
 
 DELETE of a trash member purges it. Purge and permanent resource deletion also remove that resource's retained history. History follows the resource through trash. A move emits a live Delete notification; restore emits Create; purge emits no live notification.
 
 Trash entries are visible to a Solid caller with Control on the storage root, or the LWS owner. A deleting agent may also access its own entry when it could read the resource at deletion time. Listings apply the same permissions as member reads, restore and purge.
 
-Trash covers data resources only. Empty-container deletion remains permanent. Recursive LWS deletion with `Depth: infinity` is permanent until #7236; the catalog continues to advertise the independent `ssd:RecursiveDelete` capability.
+### Recursive LWS deletion
+
+With trash enabled, send `DELETE /folder/` with `Depth: infinity` to move a container and all its descendants into one trash member. A POST to `/.lws/trash/` with the same header and `{"resource":"https://pod.example/folder/"}` also returns the member URL in `Location`. Without the header, a nonempty container returns `409` and an empty container is deleted permanently. The catalog advertises `ssd:RecursiveDelete` independently of trash.
+
+Delete requires Delete on every resource and Read on every container. The owner can see the entire trash member. A deleting agent can see it only if they could read every resource at deletion. GET the member to browse its contained resources. Restore and purge operate only on the top-level member, and expiration purges the entire tree.
+
+POST the member URL as `restore` to return the tree to its original URLs. This preserves linkset anchors, creators, types, links, content validators and retained version history. Restore requires Create on the original parent and on each restored container receiving children. A missing original parent or an occupied destination returns `409` and leaves the entry intact. On success the response is `201` with the original container URL in `Location`. A committed move announces Delete for each resource, descendants first. A committed restore announces Create, parents first.
 
 ## Storage API
 
-`Store::trash_resource` returns the private member IRI committed by the atomic move; protocol adapters translate it to the public `Location` without listing trash. `HistoryConfig` configures `CompositeStore::with_history` before router assembly. The builder returns a result and refuses enabled history over an index that is not exclusively held, including the HTTP backend. The index trait exposes `replace_meta_retaining`, `move_to_trash` and `restore_from_trash`; their defaults return `SparqError::Unsupported`, with no sequence of ordinary writes substituted. Memory performs each operation under its index lock; embedded storage commits every effect through one journal transaction. `replace_meta_retaining` returns `Vec<String>` containing only blob keys pruned by its committed transaction, including the superseded key when no retained slot is available. The composite store reclaims those keys. `VersionEntry` and `TrashEntry` carry typed side fields without changing `ResourceMeta`. Private index IRIs are not HTTP resources or containment members.
+`Store::trash_resource` returns the private member IRI committed by the atomic move; protocol adapters translate it to the public `Location` without listing trash. `HistoryConfig` configures `CompositeStore::with_history` before router assembly. The builder returns a result and refuses enabled history over an index that is not exclusively held, including the HTTP backend. The index trait exposes `replace_meta_retaining`, `move_to_trash` and `restore_from_trash`; their defaults return `SparqError::Unsupported`, with no sequence of ordinary writes substituted. Memory performs each operation under its index lock; embedded storage commits every effect through one journal transaction. `replace_meta_retaining` returns `Vec<String>` containing only blob keys pruned by its committed transaction, including the superseded key when no retained slot is available. The composite store reclaims those keys. `VersionEntry` and `TrashEntry` carry typed side fields without changing `ResourceMeta`. Private index IRIs stay outside live containment and map to public URLs on the history routes.
 
 Permanent deletion also returns its retired history keys from the same index transaction through `delete_resource_retiring`, so `CompositeStore` can reclaim them without a separate history lookup, including when the services are disabled after an earlier run. Backends without history support retain their existing delete path while both services are off.
+
+For native LWS subtrees use `history::Subtree::capture` with the locked live member IRIs in descendant-first order. `Store::change_subtree` delegates the complete `SubtreeOp` to `SparqClient::change_subtree`. Both supported indexes check the captured pointers and edges before applying the operation. Only the root carries trash fields. The private container holds its children under relative names and the metadata records remain separate from membership. Moving or restoring reuses the existing blob references and content quota slots. `Subtree::retained` loads the private tree for restore or purge. `Store::restore_trash` and `Store::purge_trash` also accept the subtree member. A purge returns the retired blob keys from the index for reclamation after commit.

@@ -1379,7 +1379,7 @@ What the server exposes, all discoverable from the storage description
   tasks and have no cross-commit delivery-order guarantee; stream cursors follow publication
   order. Trash moves (through DELETE or POST) and trash restores use the same commit capture,
   background selection and admission handoff. A move retains the resource's pre-delete state;
-  a restore captures the new resource's creator and format. The internal CRDT room-create feed
+  a restore captures each restored resource's creator and format. The internal CRDT room-create feed
   also runs on that task, including when the subscription notification service is halted.
   Content-only PATCH reuses the metadata read by its locked Read authorization check;
   open mode needs no LWS metadata lookup because every subscriber may read. Closed-mode owner
@@ -1400,7 +1400,7 @@ What the server exposes, all discoverable from the storage description
   wrapped-key bookkeeping map capacity refusals to `507`.
   A recursive delete too large to put back is refused before any of its
   notifications is prepared.
-- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a `DELETE`
+- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a permanent `DELETE`
   (a whole `Depth: infinity` subtree included) record what each store step replaced and put it
   all back when a later step fails, so content, metadata, listings and validators (`ETag`,
   `Last-Modified`) are as they were. A recursive delete too large to put back is refused with
@@ -1468,7 +1468,7 @@ What the server exposes, all discoverable from the storage description
   refuses if that keeps happening. A write's container is touched by the task that runs its store
   calls, so a client that goes away mid-write cannot leave the container's date behind. A
   create whose store reply was lost is removed whole the same way. A write that changes
-  metadata and a recursive delete first store a durable intent: what each resource it will
+  metadata and a permanent recursive delete first store a durable intent: what each resource it will
   change holds now, kept as a member of a `urn:` container outside the storage (no request can
   name it). The intent is cleared once the change is put back, or once it is kept and its
   container's date has been moved on (until then it names that container); one a process stop
@@ -1804,9 +1804,9 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 
 ## Optional versions and trash
 
-`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources only. Empty-container deletion remains permanent; recursive LWS `Depth: infinity` deletes are permanent until #7236.
+`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources and LWS container deletes with `Depth: infinity`. Each recursive delete creates one browsable trash member. Restore returns its whole subtree to the original URLs, including containment, metadata and retained versions. Deleting an empty container without that header remains permanent.
 
-History follows the resource through trash. Solid restore also requires Write on the target; LWS restore takes the create path's locks. Access-control documents ending in `.acl` or `.acr` are excluded.
+History follows the resource through trash. Solid restore also requires Write on the target; LWS subtree restore locks each target and the original parent. `Store::change_subtree` and `SparqClient::change_subtree` commit a captured `history::Subtree` with `SubtreeOp::Trash`, `Restore` or `Purge` in one index transaction. Access-control documents ending in `.acl` or `.acr` are excluded.
 
 POST to the trash endpoint with `{"resource":"<absolute-resource-URL>"}` moves a resource to trash and returns `201 Created` with the member URL in `Location`. DELETE-to-trash remains available. In LWS mode it returns a bare `204 No Content`, including for a caller with Delete but without Read; a settled-absent DELETE for that caller has the same response. POST retains its member `Location` response. POST with `{"restore":"<trash-member-URL>"}` restores; provide exactly one of `resource` or `restore`. Enabled services advertise `ssd:Versioning` / `ssd:Trash`; the version service has an IRI endpoint and a separate literal `ssd:listingTemplate`. RDF listings use the IANA `original` relation.
 

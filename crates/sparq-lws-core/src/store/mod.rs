@@ -286,6 +286,18 @@ pub trait Store: Send + Sync {
         let _ = (iri, parent, fields);
         Err(ServerError::Storage("atomic trash unsupported".into()))
     }
+    /// Commit the complete locked subtree or leave every record unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        let _ = (tree, op);
+        Err(ServerError::Storage(
+            "atomic subtree trash unsupported".into(),
+        ))
+    }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
         let _ = (member, target, parent);
         Err(ServerError::Storage("atomic restore unsupported".into()))
@@ -882,29 +894,35 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     async fn body_scope(&self, iri: &str) -> ServerResult<BlobScope> {
         // Retained records keep their original body's pod identity. Their internal
         // member IRIs identify index records, not a new scope for those bytes.
-        let original = if self.blob.requires_envelope() && iri.starts_with(history::VERSIONS) {
-            Some(
-                self.sparq
-                    .version_entry(iri)
-                    .await
-                    .map_err(map_sparq)?
-                    .ok_or(ServerError::NotFound)?
-                    .original,
-            )
-        } else if self.blob.requires_envelope() && iri.starts_with(history::TRASH) {
-            Some(
-                self.sparq
-                    .trash_entry(iri)
-                    .await
-                    .map_err(map_sparq)?
-                    .ok_or(ServerError::NotFound)?
-                    .fields
-                    .original,
-            )
-        } else {
-            None
-        };
-        Ok(self.blob_scope.scope(original.as_deref().unwrap_or(iri)))
+        if !self.blob.requires_envelope() {
+            return Ok(self.blob_scope.scope(iri));
+        }
+        let version;
+        let mut original = iri;
+        if iri.starts_with(history::VERSIONS) {
+            version = self
+                .sparq
+                .version_entry(iri)
+                .await
+                .map_err(map_sparq)?
+                .ok_or(ServerError::NotFound)?;
+            original = &version.original;
+        }
+        if original.starts_with(history::TRASH) {
+            let root = history::trash_root(original);
+            let entry = self
+                .sparq
+                .trash_entry(root)
+                .await
+                .map_err(map_sparq)?
+                .ok_or(ServerError::NotFound)?;
+            return Ok(self.blob_scope.scope(&format!(
+                "{}{}",
+                entry.fields.original,
+                &original[root.len()..]
+            )));
+        }
+        Ok(self.blob_scope.scope(original))
     }
 
     async fn maybe_fold_appends(&self, iri: &str, meta: &ResourceMeta, body: &Bytes) {
@@ -1410,7 +1428,45 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .map_err(map_sparq)?;
         Ok(member)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        if !self.history.trash && op != history::SubtreeOp::Purge {
+            return Err(ServerError::Forbidden);
+        }
+        let retired = self
+            .sparq
+            .change_subtree(tree, op)
+            .await
+            .map_err(|e| match e {
+                SparqError::Backend(reason) if reason.starts_with("Conflict:") => {
+                    ServerError::Conflict(reason)
+                }
+                e => map_sparq(e),
+            })?;
+        for key in retired {
+            self.reclaim_blob(&key).await;
+        }
+        Ok(())
+    }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if member.ends_with('/') {
+            let entry = self
+                .trash_entry(member)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            let tree = history::Subtree::retained(self, entry).await?;
+            if tree.entry.fields.original != target || tree.parent != parent {
+                return Err(ServerError::Conflict("subtree restore location".into()));
+            }
+            return self
+                .change_subtree(&tree, history::SubtreeOp::Restore)
+                .await;
+        }
         self.sparq
             .restore_from_trash(member, target, parent)
             .await
@@ -1422,6 +1478,18 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             })
     }
     async fn purge_trash(&self, member: &str) -> ServerResult<()> {
+        if !member.starts_with(history::TRASH) || history::trash_root(member) != member {
+            return Err(ServerError::NotFound);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if member.ends_with('/') {
+            let entry = self
+                .trash_entry(member)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            let tree = history::Subtree::retained(self, entry).await?;
+            return self.change_subtree(&tree, history::SubtreeOp::Purge).await;
+        }
         self.delete(member, None).await
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {

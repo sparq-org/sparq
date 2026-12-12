@@ -21,6 +21,7 @@ use bytes::Bytes;
 
 use super::{resources, META_SUFFIX};
 use crate::error::ServerResult;
+use crate::store::history;
 use crate::store::sparq::{DeleteOutcome, ResourceMeta};
 use crate::store::{Fence, ReadPlan, Resource, Store, ValidatedChildIri};
 
@@ -243,6 +244,15 @@ impl<S: Store> Store for Tracked<S> {
     ) -> ServerResult<String> {
         let _m = self.gens.mutating(&[iri]);
         self.inner.trash_resource(iri, parent, fields).await
+    }
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        let keys: Vec<_> = tree.nodes.iter().map(|node| node.live.as_str()).collect();
+        let _m = self.gens.mutating(&keys);
+        self.inner.change_subtree(tree, op).await
     }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
         let _m = self.gens.mutating(&[target, parent]);

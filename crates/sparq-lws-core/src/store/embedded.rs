@@ -920,6 +920,15 @@ impl SparqClient for EmbeddedSparqClient {
         })
         .await
     }
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        let tree = tree.clone();
+        self.dispatch(move |g| history_ops::change_subtree(g, &tree, op))
+            .await
+    }
     async fn restore_from_trash(
         &self,
         member: &str,

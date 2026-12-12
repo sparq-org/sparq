@@ -368,6 +368,18 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         self.counters.count_update();
         self.inner.move_to_trash(iri, parent, member, fields).await
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.change_subtree");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner.change_subtree(tree, op).await
+    }
     async fn restore_from_trash(
         &self,
         member: &str,

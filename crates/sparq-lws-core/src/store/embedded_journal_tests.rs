@@ -1948,3 +1948,147 @@ async fn public_write_and_read_results_wait_for_group_commit() {
         assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta(key));
     }
 }
+
+#[tokio::test]
+async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() {
+    use crate::lws::meta_key;
+    use crate::store::history::{HistoryConfig, Subtree, SubtreeOp, TrashFields};
+    use bytes::Bytes;
+    const ROOT: &str = "https://pod.example/";
+    let dir = Directory::empty();
+    let open = |blob| {
+        CompositeStore::new(dir.open(), blob)
+            .with_history(HistoryConfig {
+                versions: true,
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let mut store = open(InMemoryBlobStore::new());
+    store
+        .write(ROOT, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .create_in_container(ROOT, PARENT, Bytes::new(), "application/lws+json")
+        .await
+        .unwrap();
+    store
+        .create_in_container(PARENT, CHILD, Bytes::from_static(b"first"), "text/plain")
+        .await
+        .unwrap();
+    for body in ["middle", "last"] {
+        store
+            .write(CHILD, Bytes::from_static(body.as_bytes()), "text/plain")
+            .await
+            .unwrap();
+    }
+    for name in [PARENT, CHILD] {
+        store
+            .write(
+                &meta_key(name),
+                Bytes::copy_from_slice(name.as_bytes()),
+                "application/json",
+            )
+            .await
+            .unwrap();
+    }
+    let original = store.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(original.len(), 2);
+    let keys = store.sparq.referenced_blob_keys().await.unwrap();
+    for op in [
+        SubtreeOp::Trash,
+        SubtreeOp::Restore,
+        SubtreeOp::Trash,
+        SubtreeOp::Purge,
+    ] {
+        for fail in [true, false] {
+            let tree = if op == SubtreeOp::Trash {
+                Subtree::capture(
+                    &store,
+                    ROOT,
+                    &[CHILD.into(), PARENT.into()],
+                    TrashFields {
+                        original: PARENT.into(),
+                        trashed_at: std::time::UNIX_EPOCH,
+                        deleted_by: None,
+                        deleter_could_read: false,
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                Subtree::retained(&store, store.trash_entries().await.unwrap().remove(0))
+                    .await
+                    .unwrap()
+            };
+            if fail {
+                store
+                    .sparq
+                    .dispatch(|graph| {
+                        graph.apply_failure = Some(sparq_engine::ApplyError {
+                            applied: false,
+                            message: "refuse the subtree transaction".into(),
+                        });
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            let before = store.sparq.engine_round_trips();
+            let result = store.change_subtree(&tree, op).await;
+            assert_eq!(result.is_err(), fail, "{op:?}: {result:?}");
+            if fail || op != SubtreeOp::Purge {
+                assert_eq!(store.sparq.engine_round_trips() - before, 1);
+            }
+            let CompositeStore { sparq, blob, .. } = store;
+            drop(sparq);
+            store = open(Arc::try_unwrap(blob).ok().unwrap());
+            let listing = store.sparq.list_children(ROOT).await.unwrap();
+            let entries = store.trash_entries().await.unwrap();
+            if op == SubtreeOp::Purge && !fail {
+                assert!(entries.is_empty() && listing.is_empty());
+                assert!(store.versions(None).await.unwrap().is_empty());
+                assert_eq!(store.sparq.referenced_blob_keys().await.unwrap().len(), 1);
+                assert_eq!(store.blob.usage().unwrap().resource_count, 1);
+                continue;
+            }
+            assert_eq!(store.sparq.referenced_blob_keys().await.unwrap(), keys);
+            let live = (op == SubtreeOp::Trash && fail) || (op == SubtreeOp::Restore && !fail);
+            let private = format!("{}item", tree.member());
+            let (parent, child) = if live {
+                assert_eq!(listing, [PARENT]);
+                assert!(entries.is_empty());
+                assert_eq!(store.versions(None).await.unwrap(), original);
+                (PARENT, CHILD)
+            } else {
+                assert!(listing.is_empty());
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].member, tree.member());
+                assert!(store.versions(Some(CHILD)).await.unwrap().is_empty());
+                (tree.member(), private.as_str())
+            };
+            assert_eq!(store.sparq.list_children(parent).await.unwrap(), [child]);
+            assert_eq!(store.read(child).await.unwrap().body, "last");
+            assert_eq!(store.read(&meta_key(child)).await.unwrap().body, CHILD);
+            assert_eq!(store.read(&meta_key(parent)).await.unwrap().body, PARENT);
+            for key in if live {
+                [tree.member(), private.as_str()]
+            } else {
+                [PARENT, CHILD]
+            } {
+                assert!(!store.exists(key).await.unwrap());
+                assert!(!store.exists(&meta_key(key)).await.unwrap());
+                assert!(store.sparq.list_children(key).await.unwrap().is_empty());
+            }
+            let versions = store.versions(Some(child)).await.unwrap();
+            assert_eq!(versions.len(), 2);
+            assert_eq!(store.versions(None).await.unwrap(), versions);
+            for (v, body) in versions.iter().zip(["first", "middle"]) {
+                assert_eq!(v.original, child);
+                assert_eq!(store.read(&v.member).await.unwrap().body, body);
+            }
+        }
+    }
+}
