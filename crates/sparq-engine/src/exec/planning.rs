@@ -87,22 +87,28 @@ pub(super) fn bgp_estimate_seeded(
         // bound the q-error treats like any other estimate).
         return Ok(prepared.iter().map(|p| p.est).min().unwrap_or(0) as f64);
     }
-    let mut cs_ctx = CsCtx::new(&prepared);
-    let seed = goo_seed(&prepared);
-    let mut cur_card = prepared[seed].est as f64;
-    let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
+    Ok(visit_goo_order(graph, &prepared, |_| {}))
+}
+
+/// Replay the greedy order without materializing intermediate relations.
+/// EXPLAIN needs its final estimate, capped index probes need the scan order.
+pub(super) fn visit_goo_order(graph: &Graph, prepared: &[Prepared], mut visit: impl FnMut(usize)) -> f64 {
+    let mut cs_ctx = CsCtx::new(prepared);
     let mut done = vec![false; prepared.len()];
-    done[seed] = true;
-    cs_ctx.note_done(seed);
-    record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
-    for _ in 2..=prepared.len() {
-        let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
-        cur_card = new_card;
+    let mut var_ndv = FxHashMap::default();
+    let mut i = goo_seed(prepared);
+    let mut card = prepared[i].est as f64;
+    for step in 0..prepared.len() {
+        visit(i);
+        if step + 1 == prepared.len() {
+            break;
+        }
         done[i] = true;
         cs_ctx.note_done(i);
-        record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
+        record_pattern_ndv(graph, prepared, i, card, &mut var_ndv, &cs_ctx);
+        (i, card, _) = goo_pick(graph, prepared, &done, &var_ndv, card, &cs_ctx);
     }
-    Ok(cur_card.max(0.0))
+    card.max(0.0)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.

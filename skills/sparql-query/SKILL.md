@@ -1006,21 +1006,23 @@ SPARQL Update `USING` identity behavior.
   interfere. The counters are **not semver-stable** — external callers must not build stable logic on
   them; they exist only for the acceptance gate in `tests/differentials/vectorized_byte_identity.rs`
   (T1–T4) and `tests/differentials/chunk_select_tri_mask.rs` (sq-y5ew5 T1–T5).
-- **Sideways information passing (SIP) — correlated graph-pattern join** is a DEFAULT-ON,
-  semantics-preserving optimisation (bead `sq-7d3dj.30.3`; research/sp2bench-complex-shape-deficit.md
-  §2.2). When a `Join(A, B)` is evaluated and the already-evaluated side `A` is **small** (≤ 64 rows),
-  the executor evaluates the big child `B` **correlated** on A's bindings instead of cold: for each
-  distinct binding of A's variables that are **certainly bound** in `B` and bound to an **IRI** in `A`,
-  that IRI is substituted as a constant into `B`'s patterns — pushing *into UNION branches, BGP scans,
-  property paths and filters* — so a scan seeds from the constant rather than running blind. Results are
-  recombined preserving **multiplicity** (bag semantics). It is **conservative**: it fires only for
-  IRI-valued correlation variables that are certain in `B` (never a variable that a solution may leave
-  unbound — e.g. inside an OPTIONAL right side, or MINUS, or a projecting sub-`SELECT`), and any
-  scope/threshold failure falls back to the **cold** evaluation bit-for-bit. The answer is identical
-  either way (proven on-vs-off by `tests/sip_join.rs`, incl. an anti-vacuity trace assertion that the
-  correlated child actually collapsed). SP2Bench q08/q12b: the 1-row `?erdoes` side seeds the Union's
-  `?document dc:creator ?erdoes` scan instead of a whole-corpus creator self-join. Payoff on complex-shape
-  workloads is a measurable hypothesis for the canonical perf host, not a baked-in number.
+- **Sideways information passing (SIP)** is enabled by default. A small materialized left
+  input (up to 64 rows) can drive the right side of a join. A trailing `VALUES` table can
+  also drive a flat, acyclic basic graph pattern (BGP) on its left. The executor checks
+  the raw table before changing the evaluation order. Only shared columns bound in every
+  input row can seed scans.
+  - **Direct index probes** use exact term IDs, including IRIs, literals and blank nodes.
+    For longer BGPs the executor keeps the ordinary plan when multiple scans could
+    multiply rows on join keys before later patterns restrict the result. A star with
+    the same bound subject in every pattern can still use indexed scans under a row or
+    byte budget. For eligible `ASK` and `LIMIT` queries the probes stop once enough
+    complete, compatible solutions have been found.
+  - **Algebra substitution** requires IRI keys and variables guaranteed bound in the
+    affected scopes. For example, a known `?erdoes` IRI can restrict the
+    `?document dc:creator ?erdoes` scan inside each eligible `UNION` branch.
+  - Both paths evaluate distinct keys and rejoin the matching input rows, preserving
+    duplicates and `UNDEF` compatibility. See `tests/sip_join.rs` for comparisons with
+    SIP disabled.
 - **Correlated (theta) anti-join for `OPTIONAL … FILTER(!bound)`** is a DEFAULT-ON,
   semantics-preserving optimisation (bead `sq-7d3dj.30.9`, SP2Bench q06). The negation idiom
   `Filter(!bound(?nb), LeftJoin(A, B, F))` — where `?nb` is **certain** in `B` and **absent** from `A` —
@@ -1180,8 +1182,9 @@ SPARQL Update `USING` identity behavior.
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met; `OPTIONAL` caps its left side (no
-  left row is ever dropped by OPTIONAL); `Join(A, B)` probes with a capped `A` through the SIP
-  correlated path and falls back when the probe misses. Under ASK the plan is additionally
+  left row is ever dropped by OPTIONAL). Eligible `VALUES` tables on either side of a BGP
+  seed capped index probes directly. Other joins probe with a capped left input and fall
+  back when the probe misses. Under ASK the plan is additionally
   simplified where provably emptiness-neutral: `ORDER BY` and `DISTINCT` are stripped along the top
   modifier spine only — NEVER below a `Slice` (`DISTINCT` under `OFFSET` changes the visible count)
   and NEVER touching aggregation/HAVING (an empty-group aggregate still yields a solution). It is

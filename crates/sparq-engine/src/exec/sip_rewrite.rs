@@ -441,7 +441,7 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 /// Check the same limit before commuting VALUES and after materializing a
 /// driver. Substituted EXISTS domains and recorded scan inputs need the
 /// original operator boundaries.
-pub(super) fn can_drive_sip(local: &LocalVocab, rows: usize) -> bool {
+fn can_drive_sip(local: &LocalVocab, rows: usize) -> bool {
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return false;
@@ -486,6 +486,111 @@ pub(super) fn eval_seeded_bgp<'a>(
     })
 }
 
+/// After binding the keys, two scans that can expand a join key can
+/// produce a many-to-many intermediate before a selective pattern runs.
+/// With just two patterns the only join is already the final BGP result.
+/// Count possible expansions conservatively, in either join direction.
+fn bounded_fanout(graph: &Graph, patterns: &[TriplePattern], push: &[&Variable]) -> bool {
+    if patterns.len() <= 2 {
+        return true;
+    }
+    let mut expanding = false;
+    for (i, tp) in patterns.iter().enumerate() {
+        let Ok((ids, mut vars, _)) = prepare_pattern(graph, tp) else {
+            return false;
+        };
+        for var in &mut vars {
+            if var.as_ref().is_some_and(|v| push.contains(&v)) {
+                *var = None;
+            }
+        }
+        // A scan with just one free slot is unique on that slot. A
+        // disconnected scan participates only in the deferred product.
+        if vars.iter().flatten().count() < 2 {
+            continue;
+        }
+        let stat = ids[1].and_then(|p| graph.store().pred_stat(p));
+        for (pos, var) in vars.iter().enumerate() {
+            let Some(v) = var else { continue };
+            if !is_witness_variable(v)
+                && !patterns
+                    .iter()
+                    .enumerate()
+                    .any(|(j, t)| j != i && pattern_var_pos(t, v).is_some())
+            {
+                continue;
+            }
+            // Base statistics need not describe pending updates.
+            if !graph.store().has_overlay()
+                && stat
+                    .is_some_and(|s| (pos == 0 && s.count == s.ndv_subj) || (pos == 2 && s.count == s.ndv_obj))
+            {
+                continue;
+            }
+            if expanding {
+                return false;
+            }
+            expanding = true;
+            break;
+        }
+    }
+    true
+}
+
+/// Decide whether to commute a trailing table before interning any VALUES
+/// terms. Even an unused local id consumes the query's byte budget.
+pub(super) fn try_values_bgp(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    bgp: &GraphPattern,
+    values: &GraphPattern,
+    cap: Option<usize>,
+) -> Result<Option<Bindings>, String> {
+    let GraphPattern::Values { variables, bindings } = values else {
+        return Ok(None);
+    };
+    if !can_drive_sip(local, bindings.len()) {
+        return Ok(None);
+    }
+    let Some(patterns) = seedable_bgp(bgp) else {
+        return Ok(None);
+    };
+    let Some(cols) = seed_columns(graph, patterns, variables, |col| {
+        bindings
+            .iter()
+            .all(|row| row.get(col).is_some_and(Option::is_some))
+    }) else {
+        return Ok(None);
+    };
+    let table = if cap == Some(0) {
+        // LIMIT 0 needs only the schema, even under a zero-row budget.
+        Bindings::unsorted(variables.clone(), vec![])
+    } else {
+        eval_graph_pattern(graph, local, values)?
+    };
+    if let Some(cap) = cap {
+        return capped_values_join(graph, patterns, &table, &cols, cap).map(Some);
+    }
+    eval_sip_groups(graph, local, &table, bgp, Some(patterns), &cols)
+}
+
+fn seed_columns(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    vars: &[Variable],
+    bound: impl Fn(usize) -> bool,
+) -> Option<SmallVec<[Option<usize>; 2]>> {
+    let mut cols = SmallVec::new();
+    let mut push = SmallVec::<[_; 2]>::new();
+    for (col, v) in vars.iter().enumerate() {
+        if patterns.iter().any(|tp| pattern_var_pos(tp, v).is_some()) && bound(col) {
+            cols.push(Some(col));
+            push.push(v);
+        }
+    }
+    (!push.is_empty() && bounded_fanout(graph, patterns, &push)).then_some(cols)
+}
+
 /// Attempts sideways-information-passing evaluation of `Join(left, right)` given the
 /// already-evaluated `left`. Returns `Ok(Some(result))` when correlated evaluation
 /// fired (bag-equivalent to the cold join), or `Ok(None)` to fall back to cold. See
@@ -499,44 +604,59 @@ pub(super) fn try_sip_join(
     if !can_drive_sip(local, left.rows.len()) || matches!(right, GraphPattern::Values { .. }) {
         return Ok(None);
     }
-    // With a third pattern, re-planning can put a many-to-many join before
-    // a selective scan and exceed a previously sufficient working-set cap.
-    // Decline both id seeding and IRI substitution in that case. With just
-    // two patterns the only join produces the restricted BGP result itself.
-    if matches!(right, GraphPattern::Bgp { patterns } if patterns.len() > 2 && budget::working_set_limited()) {
-        return Ok(None);
+    if let Some(patterns) = seedable_bgp(right) {
+        let Some(cols) = seed_columns(graph, patterns, &left.vars, |col| {
+            left.rows.iter().all(|row| row[col] != NO_ID)
+        }) else {
+            return Ok(None);
+        };
+        return eval_sip_groups(graph, local, left, right, Some(patterns), &cols);
     }
-    // Variables that are certain in `right` — the only ones safe to substitute.
+    // Keep the original scope-checked IRI substitution for wider algebra.
     let mut cert = FxHashSet::default();
     certain_vars(right, &mut cert);
-    if cert.is_empty() {
-        return Ok(None);
-    }
-    // An exact natural join on a flat BGP can bind every term kind by id.
-    // For more general algebra keep the scope-checked IRI rewrite. A partially
-    // bound column must stay in the compatibility join (UNDEF is a wildcard).
-    let patterns = seedable_bgp(right);
-    let pushable = |id| {
-        id != NO_ID
-            && (patterns.is_some() || matches!(term_of(graph, local, id), Some(Term::NamedNode(_))))
-    };
-    let mut push = SmallVec::<[_; 2]>::new();
     let mut cols = SmallVec::<[_; 2]>::new();
     for (col, v) in left.vars.iter().enumerate() {
-        if cert.contains(v) && left.rows.iter().all(|row| pushable(row[col])) {
-            push.push(v);
+        if cert.contains(v)
+            && left
+                .rows
+                .iter()
+                .all(|row| matches!(term_of(graph, local, row[col]), Some(Term::NamedNode(_))))
+        {
             cols.push(Some(col));
         }
     }
-    if push.is_empty() {
+    if cols.is_empty() {
         return Ok(None);
     }
+    eval_sip_groups(graph, local, left, right, None, &cols)
+}
+
+fn seed_bindings<'a>(
+    table: &'a Bindings,
+    cols: &'a [Option<usize>],
+    key: &'a [Id],
+) -> impl Iterator<Item = (&'a Variable, Id)> {
+    cols.iter()
+        .flatten()
+        .map(|&c| &table.vars[c])
+        .zip(key.iter().copied())
+}
+
+fn eval_sip_groups(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    left: &Bindings,
+    right: &GraphPattern,
+    patterns: Option<&[TriplePattern]>,
+    cols: &[Option<usize>],
+) -> Result<Option<Bindings>, String> {
     // Evaluate each distinct tuple once, then reattach every member of its bag.
-    let (keys, groups) = build_groups(left, &cols);
+    let (keys, groups) = build_groups(left, cols);
     let mut result: Option<Bindings> = None;
     let mut total_child_rows = 0usize;
     for (key, members) in keys.iter().zip(groups) {
-        let bindings = push.iter().copied().zip(key.iter().copied());
+        let bindings = seed_bindings(left, cols, key);
         let b_prime = if let Some(patterns) = patterns {
             eval_seeded_bgp(graph, local, right, patterns, bindings)?
         } else {
@@ -574,5 +694,94 @@ pub(super) fn try_sip_join(
         result = Some(merged);
     }
     sip::record(total_child_rows, keys.len());
+    Ok(result)
+}
+
+/// ASK and LIMIT need only a prefix of the *compatible* solutions. Probe
+/// successive indexes depth first so even a single hot key need not build a
+/// whole block. The stack holds the scan and input row at each join depth.
+fn capped_values_join(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    table: &Bindings,
+    cols: &[Option<usize>],
+    cap: usize,
+) -> Result<Bindings, String> {
+    let bgp = Bindings::unsorted(collect_vars(patterns), vec![]);
+    let (vars, shared, right_only) = join_layout(table, &bgp);
+    let mut result = Bindings::unsorted(vars, vec![]);
+    let (keys, groups) = build_groups(table, cols);
+    for (key, members) in keys.iter().zip(groups) {
+        budget::check(0)?;
+        // VALUES already looked up every cell in this graph. Local terms
+        // in a required column cannot match any stored triple.
+        if key.iter().any(|&id| is_local(id)) {
+            sip::record(0, 1);
+            continue;
+        }
+        let seeds: SmallVec<[_; 2]> = seed_bindings(table, cols, key).collect();
+        let prepared = prepare_bgp_seeded(graph, patterns, &seeds)?;
+        if prepared.iter().any(|p| p.unsatisfiable) {
+            sip::record(0, 1);
+            continue;
+        }
+        let mut order = Vec::with_capacity(patterns.len());
+        visit_goo_order(graph, &prepared, |i| {
+            let p = &prepared[i];
+            let slots = p.pos_vars.each_ref().map(|v| v.as_ref().and_then(|v| bgp.col(v)));
+            order.push((p.id_pat, slots));
+        });
+        let mut initial: Row = smallvec::smallvec![NO_ID; bgp.vars.len()];
+        for &(v, id) in &seeds {
+            initial[bgp.col(v).unwrap()] = id;
+        }
+        let mut stack = vec![(graph.store().scan(&order[0].0), 0usize, initial)];
+        let mut matched = 0;
+        while let Some((scan, next, input)) = stack.last_mut() {
+            let Some(triple) = scan.rows.get(*next) else {
+                stack.pop();
+                continue;
+            };
+            if *next & 4095 == 0 {
+                budget::check(0)?;
+            }
+            *next += 1;
+            let spo = scan.to_spo(triple);
+            let mut row = input.clone();
+            let depth = stack.len();
+            // Repeated occurrences of a variable must agree within a triple.
+            if !order[depth - 1].1.iter().zip(spo).all(|(&slot, id)| {
+                let Some(col) = slot else { return true };
+                if row[col] == NO_ID {
+                    row[col] = id;
+                }
+                row[col] == id
+            }) {
+                continue;
+            }
+            if let Some(&(mut pat, slots)) = order.get(depth) {
+                for (slot, col) in pat.iter_mut().zip(slots) {
+                    if let Some(c) = col.filter(|&c| row[c] != NO_ID) {
+                        *slot = Some(row[c]);
+                    }
+                }
+                stack.push((graph.store().scan(&pat), 0, row));
+                continue;
+            }
+            matched += 1;
+            for &ri in &members {
+                let left = &table.rows[ri];
+                if compatible(left, &row, &shared) {
+                    result.rows.push(merge_rows(left, &row, &shared, &right_only));
+                    budget::check_with_width(result.rows.len(), result.vars.len())?;
+                    if result.rows.len() == cap {
+                        sip::record(matched, 1);
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+        sip::record(matched, 1);
+    }
     Ok(result)
 }
