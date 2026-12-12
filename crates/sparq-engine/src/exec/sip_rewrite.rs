@@ -59,19 +59,41 @@ pub(super) fn can_seed_focus(graph: &Graph, left: &GraphPattern, right: &GraphPa
         keys.push(iri);
     }
     let id = |iri: &oxrdf::NamedNode| graph.id_of(&Term::NamedNode(iri.clone()));
-    let (Some(p), Some(q), Some(object)) = (id(p), id(q), id(object)) else {
+    let Some(p) = id(p) else {
         return false;
     };
-    // The predicate count can rule out the swap without decoding either
-    // range. It describes only the base, so include any pending updates.
+    // Beyond the first match per group, each membership probe can decode
+    // another block. It skips building and joining the other rows in that
+    // block, so charge a quarter block of full join work per extra probe.
+    let compressed = store.has_compressed_indexes();
+    let max_matches = SIP_MAX_SMALL_ROWS - bindings.len();
+    let compressed_cost = |matches: usize| {
+        let extra = matches.saturating_sub(groups);
+        setup + extra * (sparq_core::compress::BLOCK / 4)
+    };
+    // On compressed indexes even estimating ranges decodes boundary
+    // blocks. Use mean fanout to decline early only if an eligible set
+    // of probes could outweigh the scan. Statistics omit pending updates.
     let edges = if store.has_overlay() {
         store.estimate(&[None, Some(p), None])
     } else {
-        store.pred_stat(p).map_or(0, |stat| stat.count)
+        let Some(stat) = store.pred_stat(p) else {
+            return false;
+        };
+        if compressed && stat.count <= compressed_cost(max_matches) {
+            let mean = stat.count / stat.ndv_subj.max(1);
+            if compressed_cost(mean * groups) >= stat.count {
+                return false;
+            }
+        }
+        stat.count
     };
     if edges <= setup {
         return false;
     }
+    let (Some(q), Some(object)) = (id(q), id(object)) else {
+        return false;
+    };
     let checks = store.estimate(&[None, Some(q), Some(object)]);
     // Substitution bounds the edge scan, but the prepass would materialize
     // the unchanged check relation for every group.
@@ -82,15 +104,20 @@ pub(super) fn can_seed_focus(graph: &Graph, left: &GraphPattern, right: &GraphPa
     if checks <= setup {
         return false;
     }
-    let mut probes = bindings.len();
+    let smaller = edges.min(checks);
+    // Check the actual keys too, since a few may have many more matches
+    // than the mean. Counting duplicate keys separately is conservative.
+    let mut matches = 0usize;
     for iri in keys {
         if let Some(s) = id(iri) {
-            probes = probes.saturating_add(store.estimate(&[Some(s), Some(p), None]));
+            matches = matches.saturating_add(store.estimate(&[Some(s), Some(p), None]));
+            if matches > max_matches || (compressed && compressed_cost(matches) >= smaller) {
+                return false;
+            }
         }
     }
-    // Use the binary planner's bind-join margin against BOTH possible
-    // starting scans. Counting duplicate keys separately is conservative.
-    probes <= SIP_MAX_SMALL_ROWS && probes * 8 < edges.min(checks)
+    // Keep the binary planner's bind-join margin against either starting scan.
+    (bindings.len() + matches) * 8 < smaller
 }
 
 /// Certain (always-bound) REAL variables of a graph pattern — a sound

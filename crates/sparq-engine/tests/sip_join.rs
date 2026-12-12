@@ -349,6 +349,85 @@ fn trailing_focus_charges_for_distinct_iri_groups() {
 }
 
 #[test]
+fn trailing_focus_accounts_for_compressed_membership_probes() {
+    for (teams, members, keys) in [
+        (36, 15, 4),
+        (40, 15, 4),
+        (20, 15, 2),
+        (150, 7, 8),
+        (9, 60, 1),
+    ] {
+        let mut ttl = String::new();
+        let mut expected = Table::new();
+        for i in 0..teams * members {
+            let team = i % teams;
+            ttl.push_str(&format!(
+                "ex:team{team} ex:member ex:e{i} . ex:e{i} a ex:Employee .\n"
+            ));
+            if team < keys {
+                expected.push(vec![
+                    Some(format!("<http://example.org/team{team}>")),
+                    Some(format!("<http://example.org/e{i}>")),
+                ]);
+            }
+        }
+        expected.sort();
+        let select = |n| {
+            let values = (0..n).map(|i| format!("ex:team{i} ")).collect::<String>();
+            format!(
+                "SELECT ?team ?employee WHERE {{ ?team ex:member ?employee . \
+                     ?employee a ex:Employee . VALUES ?team {{ {values} }} }}"
+            )
+        };
+        let graph = load(&ttl);
+        let q = select(keys);
+        sip_testing::reset_stats();
+        assert_eq!(multiset(&graph, &q), expected);
+        assert_eq!(sip_testing::stats(), (true, keys * members, keys));
+
+        let compressed = graph.into_compressed();
+        sip_testing::reset_stats();
+        assert_eq!(multiset(&compressed, &q), expected);
+        assert_eq!(sip_testing::stats(), (false, 0, 0), "{teams} teams, {q}");
+
+        if teams == 36 {
+            expected.retain(|row| row[0].as_deref() == Some("<http://example.org/team0>"));
+            sip_testing::reset_stats();
+            assert_eq!(multiset(&compressed, &select(1)), expected);
+            assert_eq!(sip_testing::stats(), (true, members, 1));
+        }
+    }
+}
+
+#[test]
+fn trailing_focus_cost_handles_skewed_compressed_ranges() {
+    // Most subjects have a single match. For the requested subjects the
+    // extra probes and setup fit separately, but exceed the range together.
+    let mut ttl = focus_pairs(540);
+    for i in 0..4 {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:v4 .\n"));
+    }
+    let q = format!("SELECT ?s ?v WHERE {{ {FOCUS} VALUES ?s {{ ex:s0 ex:s1 ex:s2 ex:s3 }} }}");
+    sip_testing::reset_stats();
+    let (off, on) = on_off(&load(&ttl).into_compressed(), &q);
+    assert_eq!(on, off);
+    assert_eq!(on.len(), 8);
+    assert_eq!(sip_testing::stats(), (false, 0, 0));
+
+    // A single high-degree neighbour must not disqualify a selective key
+    // when the full ranges dwarf even the largest eligible probe set.
+    let mut ttl = String::from("ex:s0 ex:p ex:v0 .\n");
+    for i in 0..2400 {
+        ttl.push_str(&format!("ex:large ex:p ex:v{i} . ex:v{i} a ex:T .\n"));
+    }
+    let q = format!("SELECT ?v WHERE {{ {FOCUS} VALUES ?s {{ ex:s0 }} }}");
+    sip_testing::reset_stats();
+    let (off, on) = on_off(&load(&ttl).into_compressed(), &q);
+    assert_eq!(on, off);
+    assert_eq!(sip_testing::stats(), (true, 1, 1));
+}
+
+#[test]
 fn trailing_focus_reuses_leading_iri_probes() {
     let g = load(&(focus_data() + "ex:s0 ex:p ex:v1, ex:untyped ."));
     let table = "VALUES ?s { ex:s0 ex:missing ex:s0 ex:s2 }";

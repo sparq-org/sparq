@@ -194,6 +194,10 @@ cargo build -p sparq-cli --features hdt
 
 ## Key APIs
 
+`graph.store().has_compressed_indexes()` returns `true` if any base permutation is
+block-compressed. It reads only the index layout. Pending updates leave the hint
+unchanged. Check it again after decompressing the indexes.
+
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
 Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.

@@ -1001,6 +1001,14 @@ impl TripleStore {
         self.overlay.is_some()
     }
 
+    /// Whether any base permutation is block-compressed. Planners can check
+    /// this without decoding a block, even when updates overlay the base.
+    pub fn has_compressed_indexes(&self) -> bool {
+        self.perms
+            .iter()
+            .any(|perm| matches!(perm, PermData::Compressed(_)))
+    }
+
     /// (sq-5lf) Strong-reference count of the `Arc`-shared base permutation
     /// indexes — i.e. how many stores currently SHARE this exact base storage. 1 for a
     /// freshly built / just-compacted store; bumps by one for each live
@@ -2058,7 +2066,11 @@ mod tests {
             triples.push([1 + rng() % 800, 1 + rng() % 12, 1 + rng() % 5000]);
         }
         let raw = TripleStore::from_triples(triples.clone());
-        let cmp = TripleStore::from_triples_compressed(triples);
+        let mut cmp = TripleStore::from_triples_compressed(triples);
+        crate::compress::DECODED_BLOCKS.set(0);
+        assert!(!raw.has_compressed_indexes());
+        assert!(cmp.has_compressed_indexes());
+        assert_eq!(crate::compress::DECODED_BLOCKS.get(), 0);
         assert_eq!(raw.len(), cmp.len());
 
         let dump = |s: &Scan| {
@@ -2086,6 +2098,10 @@ mod tests {
         for p in 1..=13 {
             assert_eq!(raw.pred_stat(p), cmp.pred_stat(p), "pred_stat differs for {p}");
         }
+        cmp.apply_delta(&[[1, 14, 1]], &[]);
+        assert!(cmp.has_overlay() && cmp.has_compressed_indexes());
+        cmp.decompress_to_ram();
+        assert!(!cmp.has_compressed_indexes());
     }
 
     /// sq-559dp — the IN-RAM compressed profile honours the SPQCPRM2 emit gate.
