@@ -2,7 +2,7 @@ use super::*;
 use spargebra::SparqlParser;
 
 /// Extracts the BGP triple patterns from a simple `SELECT * WHERE { ... }`.
-fn bgp(sparql: &str) -> Vec<TriplePattern> {
+pub(super) fn bgp(sparql: &str) -> Vec<TriplePattern> {
     let q = SparqlParser::new().parse_query(sparql).unwrap();
     let spargebra::Query::Select { pattern, .. } = q else { panic!() };
     let mut patterns = Vec::new();
@@ -173,4 +173,99 @@ fn yannakakis_cost_gate_falls_back_below_threshold() {
     let binary = eval_bgp_binary(&g, &patterns, &[]).unwrap();
     assert_eq!(rowset(&prepass), rowset(&binary), "fallback below the gate is result-identical");
     assert_eq!(prepass.rows.len(), 1); // only s1 has both a and b
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_merge_uses_parent_key_and_declines_conflicting_scan_order() {
+    use sparq_core::store::{Perm, BUILT};
+    let g = Graph::load_str(
+        "@prefix ex: <http://ex/> .
+        ex:a ex:p ex:x ; ex:q ex:x .
+        ex:b ex:p ex:y ; ex:q ex:x .
+        ex:x ex:r 3, 1 . ex:y ex:r 2 .",
+        "turtle",
+    )
+    .unwrap();
+    let patterns = bgp("PREFIX ex: <http://ex/> SELECT * WHERE {
+        ?s ex:p ?key . ?s ex:q ?key . ?key ex:r ?score }");
+    // The two-key child can merge on either ?s or ?key. Choosing ?key
+    // also allows the parent to merge when the last scan can supply PSO.
+    let prepared = prepare_bgp(&g, &patterns).unwrap();
+    let cfg = crate::dp::active().unwrap();
+    let (_, sorts) = plan_bgp_dp(&g, &prepared, &[], cfg).unwrap();
+    assert_eq!(sorts, [Some(2), Some(2), Some(0)]);
+    let merged = eval_bgp_binary(&g, &patterns, &[]).unwrap();
+    let key = Variable::new("key").unwrap();
+    assert_eq!(merged.sorted_by, BUILT.contains(&Perm::Pso).then_some(key));
+    assert_eq!(merged.rows.len(), 2);
+    assert_eq!(
+        rowset(&merged),
+        rowset(&eval_bgp_wcoj(&g, &patterns).unwrap())
+    );
+
+    let filters = [None, None, Some((2, ScanCmp::Num(NumCmp::Gt(1.0))))];
+    let (_, sorts) = plan_bgp_dp(&g, &prepared, &filters, cfg).unwrap();
+    assert_eq!(sorts, [Some(0), Some(0), None]);
+    let filtered = eval_bgp_binary(&g, &patterns, &filters).unwrap();
+    assert!(filtered.sorted_by.is_none(), "score order requires hash");
+    assert_eq!(filtered.rows.len(), 1);
+    let score = filtered.col(&Variable::new("score").unwrap()).unwrap();
+    assert_eq!(g.numeric_value(filtered.rows[0][score]), Some(3.0));
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_empty_branch_skips_wide_sibling_and_keeps_unseeded_columns() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:a ex:seed ex:tag ; ex:rank 1 .\n");
+    for i in 0..4200 {
+        ttl.push_str(&format!("ex:n{i} ex:wide {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let patterns = bgp("PREFIX ex: <http://ex/> SELECT * WHERE {
+        ?s ex:wide ?w . ?s ex:rank ?r . ?s ex:seed ?tag }");
+    let tag = Variable::new("tag").unwrap();
+    let value = g
+        .id_of(&Term::NamedNode(
+            oxrdf::NamedNode::new("http://ex/tag").unwrap(),
+        ))
+        .unwrap();
+    let filters = [None, Some((2, ScanCmp::Num(NumCmp::Gt(1.0)))), None];
+    let limit = crate::QueryBudget {
+        max_rows: Some(8),
+        ..Default::default()
+    };
+    let empty = budget::with_budget(&limit, || {
+        let result = eval_bgp_binary_seeded(&g, &patterns, &filters, &[(&tag, value)])?;
+        budget::check(result.rows.len())?;
+        Ok::<_, String>(result)
+    })
+    .unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(
+        empty.vars.iter().map(Variable::as_str).collect::<Vec<_>>(),
+        ["s", "w", "r"]
+    );
+}
+
+#[cfg(feature = "semijoin-bitmap")]
+#[test]
+fn balanced_merge_skips_membership_build_only_for_distinct_uncapped_keys() {
+    let key = Variable::new("k").unwrap();
+    let mut b = Bindings {
+        vars: vec![key.clone()],
+        sorted_by: Some(key),
+        rows: vec![Row::from_slice(&[1]), Row::from_slice(&[3])],
+    };
+    assert!(scan_prefilter(&b, 0, true, 2).is_none());
+    let wider = scan_prefilter(&b, 0, true, 3).unwrap();
+    assert!(wider.contains(3) && !wider.contains(2));
+    assert!(scan_prefilter(&b, 0, false, 2).is_some());
+    let cap = crate::QueryBudget {
+        max_rows: Some(2),
+        ..Default::default()
+    };
+    budget::with_budget(&cap, || assert!(scan_prefilter(&b, 0, true, 2).is_some()));
+    b.rows.push(Row::from_slice(&[3]));
+    assert!(scan_prefilter(&b, 0, true, 3).is_some());
 }

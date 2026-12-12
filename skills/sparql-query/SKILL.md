@@ -1258,17 +1258,25 @@ SPARQL Update `USING` identity behavior.
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  It is **ORDER-ONLY**: a BGP is a commutative/associative natural join, so every tree yields the SAME
-  bindings — the DP changes join order, never the answer (proven by the on-vs-off differential suite
-  `tests/query_features/dp_planner_differential.rs`, which runs in BOTH feature states). DPccp is worst-case
-  exponential, so the enumerator counts connected subgraphs first and **falls back to greedy GOO** when
-  the count exceeds `DpConfig::max_subgraphs`, on a **disconnected** BGP (a cross-product query or an
-  all-constant pattern), and for BGPs with fewer than 3 patterns (for n≤2, greedy is already optimal
-  and carries less overhead than the full enumeration path). Cyclic BGPs already route to LFTJ, so the
-  DP only ever governs binary-plan BGPs. Its payoff on adversarial BGP shapes is a measurable hypothesis
-  for the canonical perf host, not a baked-in number. Hypergraph **DPhyp** and interesting-orders-in-
-  the-DP-table are NOT implemented. When off, zero DP code compiles, the default build is byte-identical,
-  and no new dependencies are added (no `unsafe`).
+  Each shared variable is a hyperedge connecting all patterns that bind it. Any two
+  incident patterns can join. The DP table retains the common single-variable merge
+  orders for each subset. These orders share the same minimum-`Cout` split. A parent
+  can choose its key before the executor requests the corresponding index scans.
+  This covers BGP equality joins. Residual expressions stay outside the hypergraph.
+
+  A selective subtree can drive an index bind join against a single pattern. Other
+  connected scans can use the optional `semijoin-bitmap` prefilter. For a merge
+  candidate, the executor skips the filter when all driver keys are sorted and
+  distinct, the driver has at least as many rows as the scan estimate, and no
+  row or byte cap applies. Both children of a bushy fork keep their DP grouping.
+  Matching actual scan orders allow a merge. A conflicting filter or index order
+  can lead to a hash join. Both planners
+  preserve solution multiplicity and check intermediate join budgets before filtering.
+
+  DPccp falls back to greedy GOO for fewer than three patterns, disconnected BGPs
+  (including constant-only patterns), or when the pattern, connected-subgraph or
+  pair limit is exceeded. Cyclic BGPs keep their Leapfrog Triejoin path.
+  See `tests/query_features/dp_planner_differential.rs` for result comparisons.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the

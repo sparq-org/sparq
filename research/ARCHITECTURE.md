@@ -68,8 +68,9 @@ The decisions, and why:
   (GOO) join ordering by DEFAULT.** An OPT-IN `dp-planner` feature (bead `sq-iywur`)
   adds a connected-subgraph-complement-pair (DPccp) DP that finds a `Cout`-optimal
   *bushy* tree, falling back to GOO above a connected-subgraph-count budget (and on
-  disconnected BGPs); it is order-only (result-identical to GOO) and OFF by default.
-  Hypergraph DPhyp and interesting-orders-in-the-DP-table (below) remain future work.
+  disconnected BGPs). Each shared variable connects its incident patterns as one
+  hyperedge. The table keeps common merge orders, and the executor applies the
+  same bind, optional semijoin and merge/hash choices as GOO.
   Connected components are planned independently and combined by cartesian product.
   Cardinality comes from block-metadata counts (free, exact for small
   scans), per-relation multiplicities (stored at build), and **characteristic
