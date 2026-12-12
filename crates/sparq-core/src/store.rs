@@ -1101,61 +1101,48 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
-    /// Chooses the permutation whose sort order places all bound pattern
-    /// positions as a contiguous prefix, so the matches form one range. Returns
-    /// the permutation and the number of leading bound columns.
-    fn choose(pattern: &Pattern) -> (Perm, usize) {
-        // Prefer an order where every bound position precedes every unbound one.
-        let bound = |i: usize| pattern[i].is_some();
-        for &perm in BUILT {
-            let order = perm.order();
-            // count leading bound columns
-            let mut lead = 0;
-            while lead < 3 && bound(order[lead]) {
-                lead += 1;
-            }
-            // valid if all bound positions are within the leading prefix
-            let total_bound = (0..3).filter(|&i| bound(i)).count();
-            if lead == total_bound {
-                return (perm, lead);
-            }
-        }
-        (Perm::Spo, 0)
+    // A compact writer leaves empty slots for SOP, PSO and OPS even when
+    // this reader builds all six. Compare base lengths before slicing a
+    // range, since a complete index can legitimately have no matches.
+    #[inline]
+    fn complete_index(&self, perm: Perm) -> bool {
+        self.perms[perm as usize].len() == self.perms[Perm::Spo as usize].len()
     }
 
-    /// Like [`choose`], but among the permutations whose sort order places every
-    /// bound position as a prefix, prefers one whose first *unbound* column is
-    /// `sort_col` (a position 0..3 into a canonical triple). This makes the scan
-    /// output sorted by that column, enabling a merge join on it.
-    fn choose_sorted(pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
-        let bound = |i: usize| pattern[i].is_some();
-        let total_bound = (0..3).filter(|&i| bound(i)).count();
-        // Prefer: bound positions form the leading prefix AND column `sort_col`
-        // is the first column after the prefix.
+    /// Select a complete index with all constants first and, if requested,
+    /// the given unbound column immediately after them.
+    fn matching_index(&self, pattern: &Pattern, sort_col: Option<usize>) -> Option<(Perm, usize)> {
+        let lead = pattern.iter().flatten().count();
         for &perm in BUILT {
             let order = perm.order();
-            let mut lead = 0;
-            while lead < 3 && bound(order[lead]) {
-                lead += 1;
+            if sort_col.is_some_and(|col| order.get(lead) != Some(&col)) {
+                continue;
             }
-            if lead == total_bound && lead < 3 && order[lead] == sort_col {
-                return (perm, lead);
+            if order[..lead].iter().all(|&i| pattern[i].is_some()) && self.complete_index(perm) {
+                return Some((perm, lead));
             }
         }
-        Self::choose(pattern)
+        None
+    }
+
+    /// Even the compact set has a prefix index for every pattern.
+    fn choose(&self, pattern: &Pattern) -> (Perm, usize) {
+        self.matching_index(pattern, None).unwrap_or((Perm::Spo, 0))
     }
 
     /// Returns the contiguous slice of rows (in `perm` order) matching the bound
     /// prefix of the pattern, together with the chosen permutation.
     pub fn scan(&self, pattern: &Pattern) -> Scan<'_> {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         self.scan_with(pattern, perm, lead)
     }
 
     /// Scans choosing a permutation whose output is sorted by canonical column
     /// `sort_col` (when possible), for merge joins.
     pub fn scan_sorted(&self, pattern: &Pattern, sort_col: usize) -> Scan<'_> {
-        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
+        let (perm, lead) = self
+            .matching_index(pattern, Some(sort_col))
+            .unwrap_or_else(|| self.choose(pattern));
         self.scan_with(pattern, perm, lead)
     }
 
@@ -1164,14 +1151,11 @@ impl TripleStore {
     /// batch of keys without materializing the whole range.
     ///
     /// Returns `None` before decoding or merging if the chosen index is compressed,
-    /// there are pending updates, or no built index gives the requested order.
+    /// there are pending updates, or no complete index gives the requested order.
     /// The requested column must be unbound.
     pub fn scan_sorted_borrowed(&self, pattern: &Pattern, sort_col: usize) -> Option<Scan<'_>> {
-        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
-        if perm.order().get(lead) != Some(&sort_col)
-            || self.has_overlay()
-            || matches!(self.perms[perm as usize], PermData::Compressed(_))
-        {
+        let (perm, lead) = self.matching_index(pattern, Some(sort_col))?;
+        if self.has_overlay() || matches!(self.perms[perm as usize], PermData::Compressed(_)) {
             return None;
         }
         Some(self.scan_with(pattern, perm, lead))
@@ -1185,19 +1169,11 @@ impl TripleStore {
     /// (so a contiguous range scan is impossible). The returned rows are identical to what
     /// `scan`/`scan_sorted` would yield had they chosen `perm` — only the choice differs.
     pub fn scan_perm(&self, pattern: &Pattern, perm: Perm) -> Option<Scan<'_>> {
-        if !BUILT.contains(&perm) {
+        if !BUILT.contains(&perm) || !self.complete_index(perm) {
             return None;
         }
-        let order = perm.order();
-        let bound = |i: usize| pattern[i].is_some();
-        let total_bound = (0..3).filter(|&i| bound(i)).count();
-        let mut lead = 0;
-        while lead < 3 && bound(order[lead]) {
-            lead += 1;
-        }
-        // Every bound position must be within the leading prefix, else this permutation
-        // cannot answer the pattern with one contiguous range.
-        if lead != total_bound {
+        let lead = pattern.iter().flatten().count();
+        if perm.order()[..lead].iter().any(|&i| pattern[i].is_none()) {
             return None;
         }
         Some(self.scan_with(pattern, perm, lead))
@@ -1249,7 +1225,7 @@ impl TripleStore {
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
     pub fn estimate(&self, pattern: &Pattern) -> usize {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
@@ -1634,6 +1610,8 @@ mod tests {
         assert_eq!(scan.perm, Perm::Pos);
         assert!(matches!(scan.rows, std::borrow::Cow::Borrowed(_)));
         assert_eq!(&*scan.rows, &[[2, 3, 2], [2, 4, 1]]);
+        let miss = store.scan_sorted_borrowed(&[None, Some(9), None], 2).unwrap();
+        assert!(miss.rows.is_empty());
         assert_eq!(store.scan_sorted_borrowed(&pat, 0).is_some(), BUILT.contains(&Perm::Pso));
         assert!(store.scan_sorted_borrowed(&pat, 1).is_none());
         assert!(store.scan_sorted_borrowed(&pat, 3).is_none());
@@ -1643,6 +1621,21 @@ mod tests {
         assert!(store.scan_sorted_borrowed(&pat, 2).is_none());
         let compressed = TripleStore::from_triples_compressed(triples);
         assert!(compressed.scan_sorted_borrowed(&pat, 2).is_none());
+    }
+
+    #[test]
+    #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
+    fn incomplete_permutation_cannot_answer_a_scan() {
+        let mut store = TripleStore::from_triples(vec![[1, 2, 4], [2, 2, 5]]);
+        // A nonempty partial PSO would return only one of the two subjects.
+        std::sync::Arc::get_mut(&mut store.perms).unwrap()[Perm::Pso as usize] =
+            PermData::Owned(vec![[2, 1, 4]]);
+        let pat = [None, Some(2), None];
+        assert!(store.scan_sorted_borrowed(&pat, 0).is_none());
+        assert!(store.scan_perm(&pat, Perm::Pso).is_none());
+        assert_eq!(store.estimate(&pat), 2);
+        assert_eq!(store.scan(&pat).rows.len(), 2);
+        assert_eq!(store.scan_sorted(&pat, 0).rows.len(), 2);
     }
 
     /// (sq-7d3dj.30.4) `scan_perm` returns the rows for a SPECIFIC built

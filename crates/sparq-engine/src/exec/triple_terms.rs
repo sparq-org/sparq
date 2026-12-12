@@ -308,7 +308,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
-            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
+            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;

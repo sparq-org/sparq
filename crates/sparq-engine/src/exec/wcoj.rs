@@ -549,6 +549,12 @@ fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
     start + rows[start..end].partition_point(|row| row[col] < key)
 }
 
+fn sort_bind_rows(rows: &mut [Row], rk: usize) {
+    rows.sort_unstable_by_key(|row| row[rk]);
+    #[cfg(test)]
+    bind_join_run_grouping::observe_sort();
+}
+
 /// Index-nested-loop join on one shared variable. Seek the result's ascending
 /// key runs in a single borrowed index range when available, otherwise use
 /// individual bound scans. The pattern must have distinct variables.
@@ -560,7 +566,7 @@ pub(super) fn bind_join(
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
-) -> Bindings {
+) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
     let new_positions: SmallVec<[usize; 2]> = (0..3)
@@ -578,10 +584,8 @@ pub(super) fn bind_join(
         .as_ref()
         .is_some_and(|sv| out_vars.get(rk) == Some(sv))
         && result.rows.is_sorted_by_key(|row| row[rk]);
-    #[cfg(test)]
-    bind_join_run_grouping::observe_strategy(presorted);
     if !presorted {
-        result.rows.sort_unstable_by_key(|row| row[rk]);
+        sort_bind_rows(&mut result.rows, rk);
     }
 
     // A single key already has an exact bound scan. For multiple keys, the
@@ -639,11 +643,14 @@ pub(super) fn bind_join(
             sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
         }
     }
+    // The last run has no following poll. Charge the full intermediate
+    // before a residual filter or another join can shrink it.
+    budget::check_with_width(out_rows.len(), out_vars.len())?;
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);
     }
-    Bindings::unsorted(out_vars, out_rows)
+    Ok(Bindings::unsorted(out_vars, out_rows))
 }
 
 

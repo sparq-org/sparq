@@ -36,7 +36,9 @@ follows the constant prefix. Use `scan.to_spo(row)` to recover canonical triples
 An empty `scan.rows` means the pattern has no matches.
 On `None`, bind each key in the pattern and call `scan` separately. The borrowed
 path declines pending updates, compressed indexes, unavailable orders and invalid
-or bound columns before materializing any rows.
+or bound columns before materializing any rows. A six-index reader skips the
+orders omitted by a `compact-index` writer. An index whose base row count differs
+from SPO's cannot supply a borrowed range.
 
 ## Literal validity and cache eligibility
 
