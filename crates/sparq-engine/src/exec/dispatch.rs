@@ -2226,7 +2226,7 @@ pub(super) fn count_single_filtered(
     // is the COUNT-mode hot path for cached-numeric FILTERs).
     let scan = graph.store().scan(id_pat);
     let total = match cmps[..] {
-        [(pos, ScanCmp::Num(cmp))] => {
+        [(pos, ScanCmp::Num(mut cmp))] => {
             // Resolve the stored column once, outside the numeric comparison loop.
             let col = scan.perm.order().iter().position(|&c| c == pos)?;
             scan.rows.iter().filter(|row| cmp.test_id(graph, row[col])).count()
@@ -2243,7 +2243,7 @@ pub(super) fn count_single_filtered(
             .iter()
             .filter(|row| {
                 let spo = scan.to_spo(row);
-                cmps.iter().all(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
+                cmps.iter_mut().all(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
             })
             .count(),
     };

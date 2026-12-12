@@ -232,9 +232,9 @@ pub(super) fn single_pattern_scan_json_emit(
             return ControlFlow::Break(());
         }
         let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
-        let matching = |row: &[Id; 3]| {
+        let matching = |filter: &mut Option<(usize, ScanCmp)>, row: &[Id; 3]| {
             let spo = scan.to_spo(row);
-            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
+            filter.as_mut().is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
                 .then_some(spo)
         };
 
@@ -253,7 +253,8 @@ pub(super) fn single_pattern_scan_json_emit(
                         let mut n = 0;
                         let mut fragment = String::new();
                         if !limits.hit(0) {
-                            for spo in part.iter().filter_map(matching) {
+                            let mut filter = filt;
+                            for spo in part.iter().filter_map(|row| matching(&mut filter, row)) {
                                 if n != 0 {
                                     fragment.push(',');
                                 }
@@ -281,11 +282,12 @@ pub(super) fn single_pattern_scan_json_emit(
             }
         }
 
+        let mut filter = filt;
         for (i, row) in rows.iter().enumerate() {
             if i != 0 && i & 1023 == 0 && budget::exhausted(written) {
                 return ControlFlow::Break(());
             }
-            let Some(spo) = matching(row) else { continue };
+            let Some(spo) = matching(&mut filter, row) else { continue };
             if written != 0 {
                 s.push(',');
             }

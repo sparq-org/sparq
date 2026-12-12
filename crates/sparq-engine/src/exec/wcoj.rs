@@ -273,7 +273,7 @@ pub(super) fn scan_to_bindings(
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     sort_col: Option<usize>,
-    filter: Option<(usize, ScanCmp)>,
+    mut filter: Option<(usize, ScanCmp)>,
     limit: Option<usize>,
     // (sq-gr8mb / §A3) Optional semi-join prefilter: `(canonical position of
     // the connecting variable, membership filter over the other side's join keys)`. A
@@ -306,7 +306,7 @@ pub(super) fn scan_to_bindings(
     // Per-row builder: apply the semi-join prefilter (if any) and the pushed-down
     // filter, then project (with the repeated-variable consistency check); `None`
     // drops the row.
-    let build_row = |row: &[Id; 3]| -> Option<Row> {
+    let build_row = |filter: &mut Option<(usize, ScanCmp)>, row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
         // (sq-gr8mb / §A3) Semi-join prefilter: drop a row whose connecting-
         // variable id is absent from the other side's join-key set — it cannot survive the
@@ -319,7 +319,7 @@ pub(super) fn scan_to_bindings(
             }
         }
         if let Some((fpos, cmp)) = filter {
-            if !cmp.test_id(graph, spo[fpos]) {
+            if !cmp.test_id(graph, spo[*fpos]) {
                 return None;
             }
         }
@@ -342,7 +342,7 @@ pub(super) fn scan_to_bindings(
     if crate::zk::enabled() {
         let kept: Vec<[Id; 3]> = scan_rows
             .iter()
-            .filter(|r| build_row(r).is_some())
+            .filter(|r| build_row(&mut filter, r).is_some())
             .map(|r| scan.to_spo(r))
             .collect();
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &kept, false);
@@ -352,7 +352,7 @@ pub(super) fn scan_to_bindings(
     #[cfg(feature = "parallel")]
     if limit.is_none() && scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        let rows: Vec<Row> = scan_rows.par_iter().filter_map(build_row).collect();
+        let rows: Vec<Row> = scan_rows.par_iter().map_with(filter, build_row).flatten_iter().collect();
         return Bindings { vars, rows, sorted_by };
     }
 
@@ -365,7 +365,7 @@ pub(super) fn scan_to_bindings(
         if i & 4095 == 0 && budget::exhausted(rows.len()) {
             break;
         }
-        if let Some(out) = build_row(row) {
+        if let Some(out) = build_row(&mut filter, row) {
             rows.push(out);
             // LIMIT early-termination: stop scanning once we have enough rows.
             if let Some(n) = limit {
@@ -540,7 +540,7 @@ pub(super) fn bind_join(
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
-    filt: Option<(usize, ScanCmp)>,
+    mut filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -612,8 +612,8 @@ pub(super) fn bind_join(
         };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
-            if let Some((fpos, cmp)) = filt {
-                if !cmp.test_id(graph, pspo[fpos]) {
+            if let Some((fpos, cmp)) = &mut filt {
+                if !cmp.test_id(graph, pspo[*fpos]) {
                     continue;
                 }
             }

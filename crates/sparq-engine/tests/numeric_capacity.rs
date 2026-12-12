@@ -14,6 +14,35 @@ fn query(expression: &str) -> String {
 }
 
 #[test]
+fn numeric_filter_preserves_temporal_operand_capacity_error() {
+    let graph = Graph::load_str(
+        r#"<urn:date> <urn:p> "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> .
+           <urn:decimal> <urn:p> 1.000000000000000001 ."#,
+        "turtle",
+    )
+    .unwrap();
+    let years = QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    let select = "SELECT ?s { ?s <urn:p> ?v FILTER(?v = 1) }";
+    let ask = "ASK { ?s <urn:p> ?v FILTER(?v = 1) }";
+    let aggregate = "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v FILTER(?v = 1) }";
+    for g in [&graph, &graph.fork().into_compressed()] {
+        assert_eq!(sparq_engine::count(g, select).unwrap(), 0);
+        for error in [
+            sparq_engine::query_with_budget(g, select, &years).unwrap_err(),
+            sparq_engine::query_json_with_budget(g, select, &years).unwrap_err(),
+            sparq_engine::ask_with_budget(g, ask, &years).unwrap_err(),
+            sparq_engine::count_with_budget(g, select, &years).unwrap_err(),
+            sparq_engine::query_with_budget(g, aggregate, &years).unwrap_err(),
+        ] {
+            assert_eq!(error, "query evaluation capacity exceeded (temporal-year)");
+        }
+    }
+}
+
+#[test]
 fn numeric_capacity_survives_expression_error_handling() {
     let graph = Graph::load_str("", "n-triples").unwrap();
     let expressions = [

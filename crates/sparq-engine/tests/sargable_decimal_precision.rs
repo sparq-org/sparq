@@ -147,12 +147,7 @@ fn shacl_range_table_values_compare_exactly() {
     }
 }
 
-/// Stored precision hazards must neither disable pushdown nor change the bag of
-/// matching subjects. BIND evaluates the same comparison outside the scan.
-#[test]
-fn mixed_numeric_scans_match_bind() {
-    use std::fmt::Write;
-
+fn assert_scan_matches_bind(g: &Graph, expr: &str) -> Vec<String> {
     fn subjects(g: &Graph, q: &str) -> Vec<String> {
         let mut rows: Vec<_> = query(g, q)
             .unwrap()
@@ -166,6 +161,64 @@ fn mixed_numeric_scans_match_bind() {
         rows.sort_unstable();
         rows
     }
+
+    let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
+    let scan = select(&format!("FILTER({expr})"));
+    let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
+    let plan = sparq_engine::explain(g, &scan).unwrap();
+    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
+    let expected = subjects(g, &bind);
+    assert_eq!(subjects(g, &scan), expected, "{scan}");
+    assert_eq!(sparq_engine::count(g, &scan).unwrap(), expected.len(), "{scan}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&sparq_engine::query_json(g, &scan).unwrap()).unwrap();
+    let mut actual: Vec<_> = json["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["s"]["value"].as_str().unwrap())
+        .collect();
+    actual.sort_unstable();
+    assert_eq!(actual, expected, "JSON {scan}");
+    expected
+}
+
+#[test]
+fn double_bound_promotes_minimum_signed_mantissa_on_cache_miss() {
+    let graph = Graph::load_str(
+        r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+           <urn:below> <urn:p> "-170141183460469231731687303715884105729"^^xsd:integer .
+           <urn:min> <urn:p> "-170141183460469231731687303715884105728"^^xsd:integer .
+           <urn:above> <urn:p> "-170141183460469231731687303715884105727"^^xsd:integer .
+           <urn:scaled> <urn:p> "-1.70141183460469231731687303715884105728"^^xsd:decimal ."#,
+        "turtle",
+    )
+    .unwrap();
+    // A plain double spelling exercises pushdown. Exponent notation stays residual.
+    let expr = r#"?v < "0"^^<http://www.w3.org/2001/XMLSchema#double>"#;
+    let scaled = r#""-2"^^<http://www.w3.org/2001/XMLSchema#double> < ?v"#;
+    for g in [&graph, &graph.fork().into_compressed()] {
+        assert_eq!(
+            assert_scan_matches_bind(g, expr),
+            ["urn:above", "urn:min", "urn:scaled"]
+        );
+        assert_eq!(assert_scan_matches_bind(g, scaled), ["urn:scaled"]);
+        let aggregate = format!("SELECT (COUNT(*) AS ?n) {{ ?s <urn:p> ?v FILTER({expr}) }}");
+        assert_eq!(
+            query(g, &aggregate).unwrap().rows[0][0],
+            Some(oxrdf::Literal::from(3).into())
+        );
+        let ask = format!("ASK {{ <urn:min> <urn:p> ?v FILTER({expr}) }}");
+        assert!(sparq_engine::ask(g, &ask).unwrap());
+    }
+}
+
+/// Stored precision hazards must neither disable pushdown nor change the bag of
+/// matching subjects. BIND evaluates the same comparison outside the scan.
+#[test]
+fn mixed_numeric_scans_match_bind() {
+    use std::fmt::Write;
 
     let mut ttl = String::from("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n");
     // A tiny cached value can share zero's f64 even with one significant digit.
@@ -201,29 +254,7 @@ fn mixed_numeric_scans_match_bind() {
         ] {
             for op in ["=", ">", "<", ">=", "<="] {
                 for expr in [format!("?v {op} {bound}"), format!("{bound} {op} ?v")] {
-                    let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
-                    let scan = select(&format!("FILTER({expr})"));
-                    let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
-                    let plan = sparq_engine::explain(g, &scan).unwrap();
-                    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
-                    let expected = subjects(g, &bind);
-                    assert_eq!(subjects(g, &scan), expected, "{scan}");
-                    assert_eq!(
-                        sparq_engine::count(g, &scan).unwrap(),
-                        expected.len(),
-                        "{scan}"
-                    );
-
-                    let json: serde_json::Value =
-                        serde_json::from_str(&sparq_engine::query_json(g, &scan).unwrap()).unwrap();
-                    let mut actual: Vec<_> = json["results"]["bindings"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|row| row["s"]["value"].as_str().unwrap())
-                        .collect();
-                    actual.sort_unstable();
-                    assert_eq!(actual, expected, "JSON {scan}");
+                    assert_scan_matches_bind(g, &expr);
                 }
             }
         }

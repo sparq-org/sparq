@@ -243,6 +243,30 @@ fn float_promotion_delegates_only_possible_ties() {
     );
 }
 
+#[test]
+fn union_delegates_unbound_rows_and_decimal_tie() {
+    let mut ttl = String::from("<urn:x> <urn:q> 1.000000000000000001 .");
+    for i in 0..270 {
+        ttl.push_str(&format!("\n<urn:s{i}> <urn:p> {i} ."));
+    }
+    let g = sparq_core::Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "SELECT ?s { { ?s <urn:q> ?n } UNION { ?s <urn:p> ?p } FILTER(?n > 1) }";
+    reset_stats();
+    let json = query_json(&g, q).unwrap();
+    assert_eq!(stats_snapshot().rows_delegated, 271);
+    let budget = QueryBudget {
+        max_rows: Some(1_000),
+        ..Default::default()
+    };
+    reset_stats();
+    let scalar = query_json_with_budget(&g, q, &budget).unwrap();
+    assert_eq!(stats_snapshot().chunks_built, 0);
+    assert_eq!(json, scalar);
+    let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(result["results"]["bindings"].as_array().unwrap().len(), 1);
+    assert_eq!(result["results"]["bindings"][0]["s"]["value"], "urn:x");
+}
+
 // ==== T3: operator sweep over the mixed column ===================================
 
 /// T3 (sq-y5ew5): all five comparison operators × boundary constants over a mixed column.

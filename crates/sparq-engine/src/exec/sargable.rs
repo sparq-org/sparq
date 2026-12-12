@@ -2,14 +2,18 @@ use super::*;
 
 // ---- Sargable numeric filters (pushed into the scan) -------------------------
 
-/// A numeric scan bound. Only exact constants need a lexical recheck. A double
-/// constant promotes every cached operand to double.
+/// A numeric scan bound. Exact constants need a lexical recheck on possible
+/// ties. Double constants promote every cached operand directly.
 #[derive(Clone, Copy)]
 pub(crate) struct NumCmp<'a> {
     op: CmpOp,
     threshold: f64,
     float_threshold: f64,
     exact: Option<&'a str>,
+    // Each scan (or parallel partition) takes its own copy. Only a lexical
+    // recheck replaces this entry, so distinct nonmatches don't evict it.
+    last_id: Id,
+    last_pass: bool,
 }
 
 impl<'a> NumCmp<'a> {
@@ -33,10 +37,9 @@ impl<'a> NumCmp<'a> {
         // once from the lexical, avoiding double rounding through the f64 cache.
         let float_threshold = f64::from(literal.value().parse::<f32>().ok()?);
         Some(Self {
-            op,
-            threshold,
             float_threshold,
             exact: Some(literal.value()),
+            ..Self::double(op, threshold)
         })
     }
 
@@ -46,6 +49,8 @@ impl<'a> NumCmp<'a> {
             threshold,
             float_threshold: threshold,
             exact: None,
+            last_id: NO_ID,
+            last_pass: false,
         }
     }
 
@@ -56,16 +61,21 @@ impl<'a> NumCmp<'a> {
 
     // Keep the cache probe in the scan loop even with link-time optimization.
     #[inline(always)]
-    pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
+    pub(super) fn test_id(&mut self, graph: &Graph, id: Id) -> bool {
         let cached = graph.numeric_value(id);
         if let Some(x) = cached {
             // Rounding is monotone. Only a tie at either precision can change
             // the verdict. Inline integers are exact and never float operands.
-            if !self.may_tie(x) || dict::is_inline(id) {
+            if !self.may_tie(x) || dict::is_inline(id) || self.exact.is_none() {
                 return self.test(x);
             }
         }
-        self.recheck(graph, id, cached)
+        if id == self.last_id {
+            return self.last_pass;
+        }
+        self.last_pass = self.recheck(graph, id, cached);
+        self.last_id = id;
+        self.last_pass
     }
 
     #[inline]
@@ -83,22 +93,29 @@ impl<'a> NumCmp<'a> {
     // arithmetic tower. Borrow its lexical just as for an f64 collision (sq-lr2ii).
     #[inline(never)]
     fn recheck(&self, graph: &Graph, id: Id, cached: Option<f64>) -> bool {
-        if let Some(bound) = self.exact {
-            if let dict::TermParts::Lit {
-                value,
-                datatype,
-                lang: None,
-            } = graph.dict().term_parts(id)
-            {
-                if datatype == xsd::FLOAT.as_str() {
-                    return cached
-                        .and_then(|x| x.partial_cmp(&self.float_threshold))
-                        .is_some_and(|ord| self.op.eval(ord));
-                }
-                if sparq_core::exact_numeric_literal_valid(value, datatype) {
-                    return cmp_decimal_str(value, bound).is_some_and(|ord| self.op.eval(ord));
-                }
-            }
+        #[cfg(test)]
+        tests::RECHECKS.set(tests::RECHECKS.get() + 1);
+        let dict::TermParts::Lit {
+            value,
+            datatype,
+            lang: None,
+        } = graph.dict().term_parts(id)
+        else {
+            return false;
+        };
+        let Some(bound) = self.exact else {
+            // A signed i128::MIN mantissa fits Num even though its positive
+            // magnitude overflows the cache parser. Promote only values that
+            // the scalar arithmetic tower accepts.
+            return Num::of_parts(value, datatype).is_some_and(|n| self.test(n.f64()));
+        };
+        if datatype == xsd::FLOAT.as_str() {
+            return cached
+                .and_then(|x| x.partial_cmp(&self.float_threshold))
+                .is_some_and(|ord| self.op.eval(ord));
+        }
+        if sparq_core::exact_numeric_literal_valid(value, datatype) {
+            return cmp_decimal_str(value, bound).is_some_and(|ord| self.op.eval(ord));
         }
         cached.is_some_and(|x| self.test(x))
     }
@@ -165,10 +182,10 @@ impl ScanCmp<'_> {
     /// Evaluates the pushed-down predicate against one scanned column id, through the
     /// numeric cache or exact borrowed temporal key; no term is materialised.
     #[inline]
-    pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
-        match *self {
+    pub(super) fn test_id(&mut self, graph: &Graph, id: Id) -> bool {
+        match self {
             ScanCmp::Num(c) => c.test_id(graph, id),
-            ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
+            ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, *t, *approx).is_some_and(|o| op.eval(o)),
         }
     }
 }
@@ -256,6 +273,11 @@ pub(super) fn extract_sargable(e: &Expression) -> Option<(Variable, ScanCmp<'_>)
             continue;
         };
         if let Some(cmp) = NumCmp::new(op, l) {
+            // A numeric cache miss may be a date outside the allowed years.
+            // The residual evaluator checks both operands before comparison.
+            if budget::temporal_capacity_active() {
+                return None;
+            }
             return Some((v.clone(), ScanCmp::Num(cmp)));
         }
         if let Some(t) = temporal_of_lit(l) {
@@ -312,4 +334,36 @@ pub(crate) fn split_sargable<'a>(patterns: &[TriplePattern], filters: &'a [Expre
         residual.push(f.clone());
     }
     (pat_filters, residual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        pub(super) static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn scans_reuse_ambiguous_id_across_distinct_nonmatches() {
+        let query = "SELECT ?s { ?s <urn:p> ?v FILTER(?v = 1.25) }";
+        for (term, expected) in [("1.25", 16), ("<urn:iri>", 0), ("1.250000000000000001", 0)] {
+            let mut ttl = String::new();
+            for i in 0..16 {
+                ttl.push_str(&format!("<urn:a{i}> <urn:p> {term} . <urn:b{i}> <urn:p> {i}.5 .\n"));
+            }
+            let graph = Graph::load_str(&ttl, "turtle").unwrap();
+            RECHECKS.set(0);
+            assert_eq!(crate::count(&graph, query).unwrap(), expected);
+            assert_eq!(RECHECKS.get(), 1, "count: {term}");
+            RECHECKS.set(0);
+            assert_eq!(crate::query(&graph, query).unwrap().rows.len(), expected);
+            assert_eq!(RECHECKS.get(), 1, "select: {term}");
+            RECHECKS.set(0);
+            let json: serde_json::Value =
+                serde_json::from_str(&crate::query_json(&graph, query).unwrap()).unwrap();
+            assert_eq!(json["results"]["bindings"].as_array().unwrap().len(), expected);
+            assert_eq!(RECHECKS.get(), 1, "json: {term}");
+        }
+    }
 }

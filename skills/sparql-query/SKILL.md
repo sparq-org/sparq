@@ -798,9 +798,13 @@ SPARQL Update `USING` identity behavior.
   compares exact integer and decimal lexicals when needed. For example,
   `"1.000000000000000001"^^xsd:decimal` passes `FILTER(?v > 1)` even though its
   cached value equals `1`. Valid exact values outside the cache also compare by
-  lexical value against exact bounds. Invalid terms remain excluded. Float constants,
+  lexical value against exact bounds. For a double bound, an uncached literal must
+  fit the evaluator's numeric representation before promotion. Each scan can reuse
+  the last rechecked ID's result for the same comparison. Float constants,
   constants with more than 15 significant digits, and nonzero decimal bounds that
-  round to zero stay with the general evaluator, as do strict numeric capacity checks.
+  round to zero stay with the general evaluator. Setting `strict_numeric_capacity`
+  or `temporal_year_range` also keeps numeric comparisons there so a capacity
+  error on either operand reaches the caller.
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -952,7 +956,7 @@ SPARQL Update `USING` identity behavior.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,
-  `f64::NAN` sentinel for a non-numeric cell, with a gather-free fast path for an all-inline-integer
+  `f64::NAN` sentinel for unbound or uncached cells, with a gather-free fast path for an all-inline-integer
   column — the SIMD enabler, M4 Phase 2 `sq-pntvh.2`), a numeric FILTER comparison kernel
   (`DataChunk::select_numeric` → a `SelVec`), a **compare-over-decoded-column** kernel
   (`DataChunk::select_decoded`, the contiguous-memory, auto-vectorisable compare that consumes the
