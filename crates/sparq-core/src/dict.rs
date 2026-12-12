@@ -2690,17 +2690,22 @@ pub struct ShardedDict {
 }
 
 impl ShardedDict {
+    /// Exclusive upper bound for a local ID, reserving one extra shard for triple terms.
+    pub(super) fn stride_for(n: usize) -> Id {
+        let stride = INLINE_BASE / (n.max(1) as u32 + 1);
+        #[cfg(all(test, feature = "parallel", feature = "native-ttl"))]
+        let stride = stride.min(crate::tests::TEST_SHARD_STRIDE.get());
+        stride
+    }
+
     pub fn new(n: usize) -> ShardedDict {
         let n_leaf = n.max(1);
-        // `n_leaf` leaf shards + 1 triple-term shard. `stride = INLINE_BASE / (n_leaf + 1)`
-        // reserves the top stride-band for the triple shard so its temp ids stay below
-        // INLINE_BASE; leaf shards' FINAL ids are unaffected (final = base + local).
         ShardedDict {
             // `0..(n_leaf + 1)` (== `0..=n_leaf`) — `n_leaf` leaf shards plus the
             // one trailing triple-term shard. Parenthesised so the bound reads unambiguously.
             shards: (0..(n_leaf + 1)).map(|_| Dict::new()).collect(),
             n_leaf,
-            stride: INLINE_BASE / (n_leaf as u32 + 1),
+            stride: Self::stride_for(n_leaf),
         }
     }
 

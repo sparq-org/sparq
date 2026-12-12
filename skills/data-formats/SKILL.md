@@ -208,9 +208,9 @@ inserts in the store's cached permutation order.
 
 ```rust
 // In-memory, whole document in a &str. Parallel-chunked for N-Triples & Turtle
-// when the `parallel` feature is on (default native); on ≥2 threads both fan the
-// per-chunk dictionaries into one sharded-dict merge (the serial `merge_remap`
-// loop is kept only on a single thread). Output is identical to the serial parse.
+// when the `parallel` feature is on (default native). The dictionaries merge
+// serially on one thread or when their combined sizes could exhaust a shard's
+// temporary IDs. Otherwise the merge runs in parallel across shards.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 // For Turtle with a document base, enable both `native-ttl` and `parallel` for
 // chunked parsing of large inputs. Each worker starts with the supplied base

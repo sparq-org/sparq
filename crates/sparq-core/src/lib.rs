@@ -1420,8 +1420,8 @@ impl Graph {
     /// (sq-25r3) Chunk-parallel N-Quads dataset loader. Splits the buffer at newline
     /// boundaries, parses each range into per-graph partial dicts + local-id triples (no shared
     /// state), then — PER GRAPH — merges the partials through the same dict-merge the N-Triples
-    /// fast path uses (sharded on ≥2 threads, serial `merge_remap` otherwise / when triple terms
-    /// are present). Graphs are emitted in first-occurrence document order, byte-identical to
+    /// fast path uses (sharded on ≥2 threads when temporary IDs fit, serial `merge_remap`
+    /// otherwise). Graphs are emitted in first-occurrence document order, byte-identical to
     /// [`load_dataset_serial`]. Cross-chunk blank-node identity (S/P/O AND graph names) survives:
     /// labels are kept verbatim and unify by label in each graph's dict merge, exactly as the
     /// serial dataset-scoped parse does.
@@ -9529,25 +9529,22 @@ fn parse_ntriples_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String>
     Ok(merge_partials(parse_block(bytes)?))
 }
 
-/// (sq-25r3) Consolidates a set of per-chunk partial dicts + local-id triples into one
-/// global `Dict` + remapped triples — the merge stage shared by the in-memory N-Triples loader
-/// ([`parse_ntriples_parallel`]) and the per-graph N-Quads loader ([`Graph::load_nquads_parallel`],
-/// which calls this once per graph). Sharded on ≥2 threads (the parallel dict consolidation that
-/// breaks the measured serial-`merge_remap` ceiling); serial `merge_remap` on one thread.
+/// Merge chunk dictionaries in document order for the in-memory Turtle and N-Triples
+/// loaders and once per graph for TriG and N-Quads.
 #[cfg(feature = "parallel")]
 fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
-    let total: usize = partials.iter().map(|(_, t)| t.len()).sum();
-    // (sq-87bq) RDF 1.2 triple terms are now consolidated by the SHARDED merge
-    // too: `ShardedDict::intern_partials` interns them structurally into a dedicated triple
-    // shard (a serial second pass keyed on their components' already-routed temp ids — see
-    // `intern_triple_terms`), preserving the cross-shard term↔id bijection. This is the SAME
-    // machinery the sharded external builder (sq-t3rt, #91) and the pipelined in-RAM loader
-    // (`load_ntriples_pipelined`) already use successfully with triple terms; the earlier
-    // `has_triple_terms ⇒ serial` guard here (added by sq-hxgb before that path was wired in)
-    // is therefore stale and removed, so triple-term bulk loads keep full parse parallelism.
-    // One rayon thread: the sharded merge would only add routing/consolidation overhead —
-    // keep the proven serial merge (also the byte-reference the differential tests pin).
-    if rayon::current_num_threads() <= 1 {
+    // Local IDs start at one and must stay below the stride. The sum before
+    // deduplication bounds every shard, including the single shard for all
+    // triple terms. Counting rows would miss nested triple terms.
+    let (total, max_terms) = partials
+        .iter()
+        .fold((0, 0usize), |(rows, terms), (dict, triples)| {
+            (rows + triples.len(), terms.saturating_add(dict.len()))
+        });
+    let shards = default_shards();
+    if rayon::current_num_threads() <= 1
+        || max_terms >= dict::ShardedDict::stride_for(shards) as usize
+    {
         let cap = partials.iter().map(|(d, _)| d.len()).max().unwrap_or(0);
         let mut global = Dict::with_capacity(cap);
         let mut all = Vec::with_capacity(total);
@@ -9559,9 +9556,7 @@ fn merge_partials(partials: ChunkPartials) -> (Dict, Vec<[Id; 3]>) {
         }
         return (global, all);
     }
-    // ≥2 threads: SHARDED parallel dict consolidation (the measured serial `merge_remap`
-    // ceiling — load plateaued at ~1.8× on 4 identical cores — was exactly this stage).
-    let mut sd = dict::ShardedDict::new(default_shards());
+    let mut sd = dict::ShardedDict::new(shards);
     let mut all: Vec<[Id; 3]> = Vec::with_capacity(total);
     // (sq-87bq) `sharded_extend` (well-formed input, incl. RDF 1.2 triple terms)
     // only `Err`s on a MALFORMED triple term — a component id out of the partial's range or
@@ -10180,18 +10175,9 @@ fn parse_turtle_chunked(
         Ok(p) => p,
         Err(_) => return worker(bytes), // retry on the original bytes for document-relative errors
     };
-    // (sq-eq26, T4) Consolidate the per-chunk partial dicts through the SHARED
-    // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
-    // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
-    // N-Triples loaders already use — the parallel dict consolidation that breaks the
-    // serial-`merge_remap` ceiling. Each worker emits fully resolved terms, preserving
-    // written labels and generating distinct blank nodes across the document, so
-    // a partial here is structurally identical to an N-Triples block's partial: the merge
-    // sees only ground terms and labelled blank nodes and unifies them by term equality,
-    // exactly as the serial `merge_remap` loop did. RDF-1.2 triple terms are consolidated by
-    // the sharded merge too (sq-87bq), so triple-term Turtle stays eligible. The output
-    // (term + triple set) is identical to the serial merge — pinned by the
-    // `parallel_turtle_*_match_serial` differential oracles below.
+    // Workers fully resolve terms, preserve written labels and generate distinct
+    // blank nodes across the document. Both merge strategies can unify by term
+    // equality just as they do for N-Triples.
     #[cfg(all(test, feature = "native-ttl"))]
     tests::TURTLE_MERGED_CHUNKS.set(partials.len());
     Ok(merge_partials(partials))
@@ -11949,6 +11935,41 @@ mod tests {
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
     std::thread_local! {
         pub(super) static TURTLE_MERGED_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static TEST_SHARD_STRIDE: std::cell::Cell<Id> = const { std::cell::Cell::new(Id::MAX) };
+    }
+
+    #[cfg(all(feature = "parallel", feature = "native-ttl"))]
+    #[test]
+    fn parallel_turtle_with_base_respects_shard_capacity() {
+        let base = "https://example.org/data/";
+        let doc = format!(
+            "#{}\n@prefix : <vocab/> .\n\
+             <log> :event <<(:dev :seq <<(:dev :seq 0)>>)>> .\n\
+             <log> :event <<(:dev :seq <<(:dev :seq 1)>>)>> .\n\
+             <log> :event <<(:dev :seq <<(:dev :seq 2)>>)>> .\n\
+             <last> :event <<(:dev :seq <<(:dev :seq 3)>>)>> .\n",
+            "x".repeat(530_000)
+        );
+        let mut serial = Dict::new();
+        let expected = ttl::parse(doc.as_bytes(), Some(base), &mut serial).unwrap();
+        assert_eq!(expected.len(), 4);
+        assert_eq!(serial.len(), 13);
+        two_worker_pool().install(|| {
+            // Eight distinct triple terms share one shard. The two dictionaries
+            // contain eight and nine entries including their common leaves.
+            for (stride, sharded) in [(8, false), (17, false), (18, true)] {
+                TURTLE_MERGED_CHUNKS.set(0);
+                TEST_SHARD_STRIDE.set(stride);
+                let (dict, rows) = Graph::parse_to_triples_with_base(&doc, "ttl", base).unwrap();
+                TEST_SHARD_STRIDE.set(Id::MAX);
+                assert_eq!(TURTLE_MERGED_CHUNKS.get(), 2);
+                assert_eq!(dict.len(), serial.len());
+                assert_eq!(canon_bnodes(&dict, &rows), canon_bnodes(&serial, &expected));
+                // Only sharded consolidation puts every leaf (even <last>)
+                // before the first triple term in the final dictionary.
+                assert_eq!(rows[3][0] < rows[0][2], sharded, "stride {stride}");
+            }
+        });
     }
 
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
