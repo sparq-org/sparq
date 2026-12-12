@@ -294,7 +294,10 @@ Extension functions (SPARQL 17.6) and dataset views:
   `ROWS`/`RANGE` frames, and a reusable named `WINDOW w AS (…)` clause (sq-hqhc)).
 
 Introspection: `explain(&Graph, &str)` (plan-only) and `explain_analyze(&Graph, &str)` (plan + per-
-operator execution trace) return human-readable TEXT (the default).
+operator execution trace) return human-readable TEXT (the default). Dry plans follow ASK
+simplification, including removal of an outer ORDER BY when only existence matters.
+For `GRAPH <g>`, planning uses the visible named graph's indexes and dictionary. For
+`GRAPH ?g`, the graph-specific scans and estimates are deferred to execution.
 
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree
@@ -1312,14 +1315,17 @@ SPARQL Update `USING` identity behavior.
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
   A mandatory residual equality such as `FILTER(?name = "Alice")` or `FILTER(true = ?flag)`
   can also seed index scans for an object variable in a group of one or two patterns.
-  Larger groups retain their join order to avoid expanding a join before a selective branch.
+  Larger groups and groups with a pushed scan predicate keep their original join order
+  so a literal lookup cannot displace a selective range scan. For a component join, only
+  filters local to that component can seed it. A filter such as
+  `FILTER(?v = ?w && ?v = "active")` spanning two components runs after the join.
   Strings use a dictionary lookup. Booleans probe both spellings of the value. For numeric
   and language-tagged keys, the planner can inspect distinct object IDs in its smallest
-  pattern. It skips enumeration if that scan already has a pushed predicate and falls back
-  if the candidate set grows too large. Text EXPLAIN shows the bound scans for direct lookups
-  and labels the fallback plan for runtime enumeration. ANALYZE records the probes with
-  their stored terms and IDs. The original FILTER rechecks candidates, so decimals that round to the
-  same floating-point value stay distinct. A projected variable retains its stored term, e.g.
+  pattern and falls back if the candidate set grows too large. Text EXPLAIN shows bound scans
+  for direct lookups and labels the fallback plan for runtime enumeration. ANALYZE records
+  the stored terms and IDs and distinguishes an empty enumeration from a dictionary miss.
+  The original FILTER rechecks candidates, so decimals that round to the same floating-point
+  value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
   Both optimizations require mandatory equality conjuncts, filters without function calls or
   EXISTS, no triple-term patterns, and no active budget or proof trace. Literal seeding also

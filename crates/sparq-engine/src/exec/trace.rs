@@ -81,7 +81,7 @@ pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
 pub(super) fn literal_seed(graph: &super::Graph, plan: &super::eqjoin::LiteralSeed) {
     NODES.with_borrow_mut(|nodes| {
         if let Some(node) = nodes.last_mut() {
-            plan.describe(graph, &mut node.label);
+            plan.describe_probes(graph, &mut node.label);
         }
     });
 }

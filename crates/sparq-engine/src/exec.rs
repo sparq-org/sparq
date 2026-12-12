@@ -60,7 +60,7 @@ use std::cmp::Ordering;
 #[path = "eqjoin.rs"]
 mod eqjoin;
 #[cfg(feature = "value-join")]
-pub(crate) use eqjoin::literal_seed_plan;
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;

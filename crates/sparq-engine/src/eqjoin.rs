@@ -139,25 +139,34 @@ fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
         && filters.iter().all(expr_total)
 }
 
-/// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
-/// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
-/// of the group (residual filters already applied). See the module docs for the
-/// eligibility conditions and the soundness argument.
-pub(super) fn try_eq_component_join(
-    graph: &Graph,
-    local: &mut LocalVocab,
+#[derive(Default)]
+pub(crate) struct Component {
+    pub(crate) patterns: Vec<TriplePattern>,
+    pub(crate) filters: Vec<Expression>,
+}
+
+pub(crate) struct ComponentJoin {
+    pub(crate) components: Vec<Component>,
+    pub(crate) residual: Vec<Expression>,
+    var_comp: FxHashMap<Variable, usize>,
+    edges: Vec<(Variable, Variable)>,
+}
+
+/// Partition before looking for literal seeds. An equality inside a filter
+/// spanning components stays residual, even if one conjunct is local.
+pub(crate) fn component_join_plan(
     patterns: &[TriplePattern],
     filters: &[Expression],
-) -> Result<Option<Bindings>, String> {
+) -> Option<ComponentJoin> {
     if patterns.len() < 2 || filters.is_empty() || !eligible(patterns, filters) {
-        return Ok(None);
+        return None;
     }
 
     // Connected components of the pattern set (patterns sharing a variable join
     // anyway; only DISCONNECTED components cross-product today).
     let (comp_of_pattern, n_comps) = pattern_components(patterns);
     if n_comps < 2 {
-        return Ok(None);
+        return None;
     }
     let mut comp_vars: Vec<FxHashSet<Variable>> = vec![FxHashSet::default(); n_comps];
     let mut var_comp: FxHashMap<Variable, usize> = FxHashMap::default();
@@ -182,38 +191,66 @@ pub(super) fn try_eq_component_join(
         }
     }
     if edges.is_empty() {
-        return Ok(None);
+        return None;
     }
-
-    // Committed: everything below returns `Some`.
-    FIRED.with(|f| f.set(f.get() + 1));
 
     // Split the filters: a filter whose variables all live in one component is
     // evaluated WITH that component (sargable pushdown included); everything else —
     // the join equalities, cross-component filters, variable-free filters and
     // filters over variables bound nowhere — stays residual. Totality (checked
     // above) makes this split order-invariant.
-    let mut comp_filters: Vec<Vec<Expression>> = vec![Vec::new(); n_comps];
+    let mut components: Vec<_> = (0..n_comps).map(|_| Component::default()).collect();
+    for (tp, ci) in patterns.iter().zip(comp_of_pattern) {
+        components[ci].patterns.push(tp.clone());
+    }
     let mut residual: Vec<Expression> = Vec::new();
     for f in filters {
         let mut vs = FxHashSet::default();
         expr_vars(f, &mut vs);
         match (0..n_comps).find(|&i| !vs.is_empty() && vs.is_subset(&comp_vars[i])) {
-            Some(ci) => comp_filters[ci].push(f.clone()),
+            Some(ci) => components[ci].filters.push(f.clone()),
             None => residual.push(f.clone()),
         }
     }
 
-    // Evaluate each component through exactly the machinery the whole group uses.
+    Some(ComponentJoin {
+        components,
+        residual,
+        var_comp,
+        edges,
+    })
+}
+
+/// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
+/// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
+/// of the group (residual filters already applied). See the module docs for the
+/// eligibility conditions and the soundness argument.
+pub(super) fn try_eq_component_join(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+) -> Result<Option<Bindings>, String> {
+    let Some(ComponentJoin {
+        components,
+        residual,
+        var_comp,
+        edges,
+    }) = component_join_plan(patterns, filters)
+    else {
+        return Ok(None);
+    };
+    FIRED.with(|f| f.set(f.get() + 1));
+
+    let n_comps = components.len();
     let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
-    for (ci, cf) in comp_filters.into_iter().enumerate() {
-        let pats: Vec<TriplePattern> = patterns
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| comp_of_pattern[*i] == ci)
-            .map(|(_, tp)| tp.clone())
-            .collect();
-        clusters.push(Some(eval_flat_conjunctive(graph, local, &pats, cf)?));
+    for component in components {
+        clusters.push(Some(eval_flat_conjunctive(
+            graph,
+            local,
+            &component.patterns,
+            component.filters,
+        )?));
     }
 
     // Merge clusters along the equality edges (each merge is one value join). An
@@ -534,6 +571,19 @@ impl LiteralSeed<'_> {
                 label,
                 " [fallback plan (literal seed {var} requires runtime enumeration)]"
             );
+        } else {
+            self.describe_probes(graph, label);
+        }
+    }
+
+    pub(super) fn describe_probes(&self, graph: &Graph, label: &mut String) {
+        use std::fmt::Write;
+        let var = self.var;
+        if self.ids.is_empty() && self.runs.is_some() {
+            let _ = write!(
+                label,
+                " [literal seed {var} enumerated objects (no candidate probes)]"
+            );
         } else if self.ids.is_empty() {
             let _ = write!(
                 label,
@@ -554,14 +604,14 @@ pub(crate) fn literal_seed_plan<'a>(
     pat_filters: &[Option<(usize, ScanCmp)>],
     residual: &'a [Expression],
 ) -> Result<Option<LiteralSeed<'a>>, String> {
-    // A single join cannot move ahead of a more selective branch. With more
-    // patterns even one matching ID can introduce a many-to-many intermediate
-    // by changing the join order. Keep the original planner for those groups.
+    // With multiple joins, changing their order can introduce a many-to-many
+    // intermediate even for one matching ID.
     if patterns.len() > 2 || residual.is_empty() || view::default_is_empty() {
         return Ok(None);
     }
-    // With every scan already filtered, keep the pushed plan directly.
-    if pat_filters.iter().all(Option::is_some) {
+    // Estimates precede range pruning. Even a direct lookup can displace
+    // a much smaller filtered scan on the other side of a join.
+    if pat_filters.iter().any(Option::is_some) {
         return Ok(None);
     }
     let Some((var, lit)) = residual
@@ -603,10 +653,7 @@ pub(crate) fn literal_seed_plan<'a>(
             let prepared = prepare_bgp(graph, patterns)?;
             let i = goo_seed(&prepared);
             let anchor = &prepared[i];
-            if pat_filters[i].is_some()
-                || anchor.unsatisfiable
-                || anchor.pos_vars[2].as_ref() != Some(var)
-            {
+            if anchor.unsatisfiable || anchor.pos_vars[2].as_ref() != Some(var) {
                 return Ok(None);
             }
             plan.runs = Some((anchor.id_pat, key));
@@ -631,11 +678,11 @@ pub(super) fn try_literal_seed(
     let Some(mut plan) = literal_seed_plan(graph, patterns, pat_filters, residual)? else {
         return Ok(None);
     };
-    if let Some((anchor, key)) = plan.runs.take() {
-        let mut groups = GroupStream::new(graph, &anchor, 2);
+    if let Some((anchor, key)) = &plan.runs {
+        let mut groups = GroupStream::new(graph, anchor, 2);
         while let Some((id, _)) = groups.next() {
             let candidate = key_of(graph, id);
-            if candidate == key || candidate == JKey::Hard {
+            if candidate == *key || candidate == JKey::Hard {
                 // Bound repeated probes without truncating a value bucket.
                 if plan.ids.len() == plan.ids.inline_size() {
                     return Ok(None);
@@ -941,6 +988,218 @@ mod tests {
     }
 
     #[test]
+    fn literal_seed_keeps_a_pushed_range_on_the_other_pattern_first() {
+        let mut ttl = String::from("PREFIX : <urn:>\n");
+        for i in 0..1000 {
+            let status = if i % 2 == 0 { "closed" } else { "active" };
+            ttl.push_str(&format!(":s{i} :rank {i} ; :status \"{status}\" .\n"));
+            if i % 2 == 1 {
+                ttl.push_str(&format!(":extra{i} :status \"closed\" .\n"));
+            }
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let q = r#"PREFIX : <urn:> SELECT ?s WHERE {
+            { ?s :rank ?r FILTER(?r >= 999) }
+            ?s :status ?v . FILTER(?v = "active")
+        }"#;
+        let run = || with_scans(|| bag(&g, q));
+        #[cfg(feature = "dp-planner")]
+        let run = || crate::without_dp_planner(run);
+        PEAK_ROWS.set(0);
+        let (rows, scans) = run();
+        assert_eq!(rows, vec![vec!["?s=<urn:s999>"]]);
+        assert_eq!(scans[0], [None, Some(iri_id(&g, "urn:rank")), None]);
+        // With exactly one join, its input is the first scan's output.
+        assert_eq!(PEAK_ROWS.get(), 1);
+        let dry = crate::explain(&g, q).unwrap();
+        assert!(dry.contains("1. scan ?s <urn:rank> ?r"), "{dry}");
+        assert!(!dry.contains("literal seed"), "{dry}");
+    }
+
+    #[test]
+    fn literal_seed_explain_uses_the_visible_named_graph() {
+        let g = Graph::load_dataset(
+            r#"PREFIX : <urn:> :default :status "closed" .
+                :g { :a :status "active" . }
+                :other { :b :status "closed" . }"#,
+            "trig",
+        )
+        .unwrap();
+        let name = Term::NamedNode(oxrdf::NamedNode::new("urn:g").unwrap());
+        let q = r#"PREFIX : <urn:> SELECT ?s WHERE {
+            GRAPH :g { ?s :status ?v FILTER(?v = "active") }
+        }"#;
+        let check = |query: &str| {
+            let (dry, scans) = with_scans(|| crate::explain(&g, query).unwrap());
+            assert!(scans.is_empty());
+            let (analyzed, scans) = with_scans(|| crate::explain_analyze(&g, query).unwrap());
+            // FROM NAMED rebuilds the dictionary. Compare the dry ID with the
+            // probe in that active graph, even when it differs from the store.
+            let [[None, Some(_), Some(active)]] = scans[..] else {
+                panic!("expected one bound status probe, got {scans:?}");
+            };
+            let label = format!(r#"literal seed ?v = "active" (ID {active})"#);
+            assert!(dry.contains(&label), "{dry}");
+            assert!(dry.contains(r#"1. scan ?s <urn:status> "active""#), "{dry}");
+            assert_eq!(analyzed.matches(&label).count(), 2, "{analyzed}");
+            assert_eq!(bag(&g, query), vec![vec!["?s=<urn:a>"]]);
+            #[cfg(feature = "explain-json")]
+            {
+                let dry = crate::explain_plan(&g, query).unwrap();
+                let actual = crate::explain_plan_analyze(&g, query).unwrap();
+                let bgp = |mut node: &crate::PlanNode| {
+                    while !node.children.is_empty() {
+                        node = &node.children[0];
+                    }
+                    assert!(node.operator.contains(&label), "{node:?}");
+                    assert_eq!(node.estimated, Some(1.0));
+                };
+                bgp(&dry);
+                bgp(&actual);
+                assert_eq!(actual.actual, Some(1));
+            }
+        };
+        check(q);
+        check(&q.replace("WHERE", "FROM NAMED :g WHERE"));
+        check(
+            r#"PREFIX : <urn:> SELECT ?s WHERE {
+            GRAPH :other { GRAPH :g { ?s :status ?v FILTER(?v = "active") } }
+        }"#,
+        );
+        let view = crate::DatasetView {
+            base: &g,
+            named: [name].into_iter().collect::<FxHashSet<_>>().into(),
+            default: crate::DefaultGraphMode::Empty,
+        };
+        crate::with_view(&view, || check(q));
+        let hidden = q.replace("WHERE", "FROM NAMED :other WHERE");
+        let check_absent = |query: &str| {
+            let (text, scans) = with_scans(|| crate::explain_analyze(&g, query).unwrap());
+            assert!(scans.is_empty());
+            assert!(!text.contains(r#"literal seed ?v = "active""#), "{text}");
+            assert!(text.contains("Total: 0 result"), "{text}");
+            #[cfg(feature = "explain-json")]
+            assert_eq!(
+                crate::explain_plan(&g, query).unwrap().children[0].children[0].estimated,
+                Some(0.0)
+            );
+        };
+        check_absent(&hidden);
+        let hidden_view = crate::DatasetView {
+            named: Default::default(),
+            ..view
+        };
+        crate::with_view(&hidden_view, || check_absent(q));
+    }
+
+    #[test]
+    fn literal_seed_explain_defers_variable_graph_ids() {
+        let g = Graph::load_dataset(
+            r#"PREFIX : <urn:> :default :status "active" .
+                :g { :a :status "active" . } :other { :b :status "closed" . }"#,
+            "trig",
+        )
+        .unwrap();
+        let q = r#"SELECT ?s WHERE { GRAPH ?g { ?s <urn:status> ?v FILTER(?v = "active") } }"#;
+        let dry = crate::explain(&g, q).unwrap();
+        assert!(!dry.contains("literal seed"), "{dry}");
+        assert!(dry.contains("deferred"), "{dry}");
+        let (analyzed, scans) = with_scans(|| crate::explain_analyze(&g, q).unwrap());
+        assert_eq!(scans.len(), 1);
+        assert!(scans[0][2].is_some());
+        assert_eq!(analyzed.matches(r#"literal seed ?v = "active""#).count(), 1);
+        assert_eq!(bag(&g, q), vec![vec!["?s=<urn:a>"]]);
+        #[cfg(feature = "explain-json")]
+        {
+            let dry = crate::explain_plan(&g, q).unwrap();
+            let bgp = &dry.children[0].children[0];
+            assert_eq!(bgp.estimated, None);
+            assert!(!bgp.operator.contains("literal seed"));
+            let actual = crate::explain_plan_analyze(&g, q).unwrap();
+            assert_eq!(actual.actual, Some(1));
+            assert_eq!(actual.children.len(), 2);
+        }
+    }
+
+    #[test]
+    fn literal_seed_explain_respects_component_filter_scope() {
+        let g = Graph::load_str(
+            r#"PREFIX : <urn:> :a :status "active" ; :user "a" . :b :status "closed" ."#,
+            "turtle",
+        )
+        .unwrap();
+        let active = g
+            .id_of(&Term::Literal(Literal::new_simple_literal("active")))
+            .unwrap();
+        for (body, object) in [
+            (
+                r#"?s :status ?v . ?k :user ?w FILTER(?v = ?w && ?v = "active")"#,
+                None,
+            ),
+            (
+                r#"{ ?s :status ?v FILTER(?v = "active") } ?k :user ?w FILTER(?v = ?w)"#,
+                Some(active),
+            ),
+        ] {
+            let q = format!("PREFIX : <urn:> SELECT ?s WHERE {{ {body} }}");
+            let dry = crate::explain(&g, &q).unwrap();
+            let (analyzed, scans) = with_scans(|| crate::explain_analyze(&g, &q).unwrap());
+            assert_eq!(
+                scans,
+                [
+                    [None, Some(iri_id(&g, "urn:status")), object],
+                    [None, Some(iri_id(&g, "urn:user")), None],
+                ]
+            );
+            assert!(assert_on_off_equal(&g, &q).is_empty());
+            let label = r#"literal seed ?v = "active""#;
+            assert!(dry.contains("component value join"), "{dry}");
+            assert_eq!(dry.contains(label), object.is_some(), "{dry}");
+            assert_eq!(
+                analyzed.matches(label).count(),
+                2 * usize::from(object.is_some()),
+                "{analyzed}"
+            );
+            #[cfg(feature = "explain-json")]
+            {
+                let dry = crate::explain_plan(&g, &q).unwrap();
+                let actual = crate::explain_plan_analyze(&g, &q).unwrap();
+                for node in [&dry.children[0], &actual] {
+                    assert!(node.operator.contains("component value join"), "{node:?}");
+                    assert_eq!(node.operator.contains(label), object.is_some(), "{node:?}");
+                    assert_eq!(
+                        node.estimated,
+                        Some(if object.is_some() { 1.0 } else { 2.0 })
+                    );
+                }
+                assert_eq!(actual.actual, Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_seed_explain_distinguishes_enumeration_from_a_dictionary_miss() {
+        let g = Graph::load_str(r#"<urn:s> <urn:label> "x"@en, "y"@en ."#, "turtle").unwrap();
+        for (tag, enumerated) in [("@en", true), ("", false)] {
+            let q =
+                format!(r#"SELECT ?s WHERE {{ ?s <urn:label> ?v FILTER(?v = "missing"{tag}) }}"#);
+            let text = crate::explain_analyze(&g, &q).unwrap();
+            let (_, trace) = text.split_once("Execution trace").unwrap();
+            let check = |s: &str| {
+                assert_eq!(s.contains("no scans run"), !enumerated, "{s}");
+                assert_eq!(s.contains("no candidate probes"), enumerated, "{s}");
+            };
+            check(trace);
+            #[cfg(feature = "explain-json")]
+            {
+                let actual = crate::explain_plan_analyze(&g, &q).unwrap();
+                check(&actual.operator);
+                assert_eq!(actual.actual, Some(0));
+            }
+        }
+    }
+
+    #[test]
     fn literal_seed_explain_replays_the_bound_scan_and_respects_budgets() {
         let g = Graph::load_str(
             r#"PREFIX : <urn:> :a :p "x" ; :q 1 . :b :p "y" ; :q 2 . :c :p "z" ."#,
@@ -964,13 +1223,20 @@ mod tests {
             assert!(!plan.contains("1. scan ?s <urn:q>"), "{plan}");
         }
         // ASK and LIMIT use the capped join chain, which keeps the original scan.
-        for capped in [format!("{q} LIMIT 1"), q.replace("SELECT ?s", "ASK")] {
+        let ask = q.replace("SELECT ?s", "ASK");
+        for capped in [format!("{q} LIMIT 1"), format!("{ask} ORDER BY ?s"), ask] {
             let (plan, scans) = with_scans(|| crate::explain_analyze(&g, &capped).unwrap());
             assert_eq!(scans[0], [None, Some(iri_id(&g, "urn:q")), None]);
             assert!(plan.contains("1. scan ?s <urn:q> ?n"), "{plan}");
             assert!(!plan.contains("literal seed"), "{plan}");
+            assert!(!crate::explain(&g, &capped)
+                .unwrap()
+                .contains("literal seed"));
             #[cfg(feature = "explain-json")]
-            assert!(!crate::explain_plan(&g, &capped).unwrap().to_json().contains("literal seed"));
+            assert!(!crate::explain_plan(&g, &capped)
+                .unwrap()
+                .to_json()
+                .contains("literal seed"));
         }
         let missing = q.replace(r#""x""#, r#""absent""#);
         let (empty, scans) = with_scans(|| crate::explain_analyze(&g, &missing).unwrap());

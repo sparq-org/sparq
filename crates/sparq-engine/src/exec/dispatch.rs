@@ -2359,12 +2359,7 @@ pub(super) fn eval_graph_named_pref(
             // A graph outside an installed dataset view takes the absent-graph
             // branch below: non-visible must be INDISTINGUISHABLE from absent
             // (the L1 view's security property).
-            let sub = if view::allows(&target) {
-                dataset.named_graph(&target)
-            } else {
-                None
-            };
-            match sub {
+            match view::named_graph(dataset, &target) {
                 Some(sub) => eval_translated(
                     graph,
                     local,
@@ -2534,7 +2529,7 @@ fn eval_graph_pattern_traced(
     _seeds: &[(&Variable, Id)],
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
-    let idx = trace::enter(trace_label(p));
+    let idx = trace::enter(trace_label(p, _seeds.is_empty()));
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2558,21 +2553,20 @@ fn eval_graph_pattern_traced(
     r
 }
 
-/// Crate-internal accessor for [`trace_label`], used by the structured EXPLAIN
-/// (`explain-json`) to label planning-only tree nodes with the SAME operator labels
-/// the text ANALYZE trace prints. sq-u4lgr
-#[cfg(feature = "explain-json")]
-pub(crate) fn trace_label_pub(p: &GraphPattern) -> String {
-    trace_label(p)
-}
-
-/// The operator label an EXPLAIN ANALYZE trace node carries (only built while tracing).
-pub(super) fn trace_label(p: &GraphPattern) -> String {
+/// Shared by the dry plan and the execution trace. Capped and externally
+/// seeded evaluations bypass the component-join dispatch.
+pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
         let plan = if bgp_uses_binary(&patterns) { "binary GOO" } else { "worst-case-optimal (LFTJ)" };
+        #[cfg(feature = "value-join")]
+        let plan = if _allow_components && component_join_plan(&patterns, &filters).is_some() {
+            "component value join"
+        } else {
+            plan
+        };
         return format!("BGP [{plan}] ({} patterns, {} filters)", patterns.len(), filters.len());
     }
     match p {

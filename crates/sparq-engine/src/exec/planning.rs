@@ -70,30 +70,62 @@ pub(crate) fn bgp_estimate(
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
+    #[cfg(feature = "value-join")]
+    if !_capped && seeds.is_empty() {
+        if let Some(plan) = component_join_plan(&patterns, &filters) {
+            // As in GOO, disconnected inputs multiply before residual filters.
+            // Only the filters of each component can seed its scans.
+            let mut label = _dry_label;
+            let mut total = 1.0;
+            for component in plan.components {
+                total *= estimate_flat(
+                    graph,
+                    &component.patterns,
+                    &component.filters,
+                    &[],
+                    false,
+                    label.as_deref_mut(),
+                )?;
+            }
+            return Ok(total);
+        }
+    }
+    estimate_flat(graph, &patterns, &filters, seeds, _capped, _dry_label)
+}
+
+#[cfg(feature = "explain-json")]
+fn estimate_flat(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    _filters: &[Expression],
+    seeds: &[(&Variable, Id)],
+    _capped: bool,
+    _dry_label: Option<&mut String>,
+) -> Result<f64, String> {
     if patterns.is_empty() {
         return Ok(0.0);
     }
-    let prepared = prepare_bgp_seeded(graph, &patterns, seeds)?;
+    let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(0.0);
     }
-    if !bgp_uses_binary(&patterns) {
+    if !bgp_uses_binary(patterns) {
         // WCOJ (cyclic) path: the dry run does not print a single final estimate, so
         // approximate with the smallest single-pattern estimate (a conservative lower
         // bound the q-error treats like any other estimate).
         return Ok(prepared.iter().map(|p| p.est).min().unwrap_or(0) as f64);
     }
     #[cfg(feature = "value-join")]
-    if !_capped && seeds.is_empty() && !filters.is_empty() && !budget::active() {
-        let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
-        if let Some(plan) = literal_seed_plan(graph, &patterns, &pat_filters, &residual)? {
+    if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters);
+        if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
             if let Some(label) = _dry_label {
                 plan.describe(graph, label);
             }
             if let Some(ids) = plan.direct_ids() {
                 let mut total = 0.0;
                 for &id in ids {
-                    let bound = prepare_bgp_seeded(graph, &patterns, &[(plan.var, id)])?;
+                    let bound = prepare_bgp_seeded(graph, patterns, &[(plan.var, id)])?;
                     total += estimate_binary(graph, &bound);
                 }
                 return Ok(total);
