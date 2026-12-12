@@ -5,8 +5,8 @@ Opt-in, unpublished Rust backend for authenticated query plans. Research grade a
 Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
 Prepare a fresh key with pinned `bb` and verify the full answer with `Compiler::verify`. Paired runs also need pinned `nargo`.
 Propagate `Unsupported` or `Capacity` for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
-`emit` applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
-Validity needs both signed endpoints. For status, omit `statusSize` and use the signed row and canonical field words. Otherwise omit status evidence.
+`emit` checks subject and predicate IRI byte lengths against the plan's resource limit and applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
+Validity needs both signed endpoints. For status, omit `statusSize` and use the signed revocation row and canonical field words. Otherwise omit status evidence.
 Include computed SUM and AVG literals in the [result vocabulary](../../skills/zk-query-proofs/references/query-method-contracts.md#result-vocabulary).
 
 | Noir source or gadget | Direct emitter |

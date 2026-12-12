@@ -157,10 +157,10 @@ pub(crate) fn dataset(
             let live = c.lt(c.constant(j), qcount, 32);
             flags.push(live);
             c.section.set("term");
-            let (s, subject) =
-                term::resource(c, q.map(|q| Term::from(q.subject.clone())).as_ref())?;
-            let (p, predicate) =
-                term::resource(c, q.map(|q| Term::from(q.predicate.clone())).as_ref())?;
+            let resource =
+                |t: Option<Term>| term::resource(c, t.as_ref(), limits.resource as usize);
+            let (s, subject) = resource(q.map(|q| q.subject.clone().into()))?;
+            let (p, predicate) = resource(q.map(|q| q.predicate.clone().into()))?;
             c.forbid(live, c.eq(predicate[2], c.constant(assertion.identity)));
             let o = term::object(c, q.map(|q| &q.object), limits.object as usize)?;
             if let Some(q) = q {

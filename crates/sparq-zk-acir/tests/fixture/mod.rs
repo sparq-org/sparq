@@ -104,6 +104,8 @@ impl Fixture {
         let plan = plan(x)?;
         let mut credentials = vec![];
         let mut policy = PolicyInput::default();
+        let purpose =
+            oxrdf::Literal::new_simple_literal(x["statusPurpose"].as_str().unwrap_or("revocation"));
         // The issuer-scoped controls pin the verifier's complete roster,
         // including the other trusted bank, before signing any document.
         let roster = x["roster"].as_object();
@@ -142,7 +144,7 @@ impl Fixture {
                 source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
             }
             if plan.envelope_features().status {
-                source+=&format!("<urn:vc> <{VC}credentialStatus> <urn:entry> .\n<urn:entry> <{TYPE}> <{STATUS}BitstringStatusListEntry> .\n<urn:entry> <{STATUS}statusListCredential> <urn:list:{i}> .\n<urn:entry> <{STATUS}statusPurpose> \"revocation\" .\n<urn:entry> <{STATUS}statusListIndex> \"0\" .\n");
+                source+=&format!("<urn:vc> <{VC}credentialStatus> <urn:entry> .\n<urn:entry> <{TYPE}> <{STATUS}BitstringStatusListEntry> .\n<urn:entry> <{STATUS}statusListCredential> <urn:list:{i}> .\n<urn:entry> <{STATUS}statusPurpose> {purpose} .\n<urn:entry> <{STATUS}statusListIndex> \"0\" .\n");
                 for (kind, year) in [("validFrom", 2020), ("validUntil", 2030)] {
                     source+=&format!("<urn:vc> <{VC}{kind}> \"{year}-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
                 }
@@ -184,7 +186,7 @@ impl Fixture {
                 .map(|w| Fr::from_be_bytes_mod_order(w))
                 .collect();
         }
-        let evidence = make_evidence(&plan, &credentials, &mut policy)?;
+        let evidence = make_evidence(&plan, &credentials, &mut policy, purpose)?;
         let dataset = credential::assemble_dataset(&cells, &issuers, DIGEST)?;
         let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
         let mut fixture = Self {
@@ -424,6 +426,7 @@ fn make_evidence(
     plan: &Plan,
     creds: &[Credential],
     policy: &mut PolicyInput,
+    purpose: oxrdf::Literal,
 ) -> Result<EnvelopeWitness, Error> {
     use sparq_zk_query::{
         envelope_policy::{AcceptedSnapshots, HolderBinding},
@@ -455,7 +458,7 @@ fn make_evidence(
     }
     let root = poseidon::field_bytes(node);
     let encoded = |t| poseidon::field_bytes(poseidon::term_cell(&t, 0).unwrap().enc);
-    let purpose = encoded(oxrdf::Literal::new_simple_literal("revocation").into());
+    let purpose = encoded(purpose.into());
     let mut digests = Vec::new();
     for i in 0..creds.len() {
         let list = encoded(oxrdf::NamedNode::new_unchecked(format!("urn:list:{i}")).into());

@@ -433,6 +433,35 @@ fn assert_both_refuse(f: &Fixture, error: Error) {
     assert_eq!(f.noir_toml().err(), Some(error));
 }
 
+#[test]
+fn standalone_resource_limits_count_bytes_in_both_positions() {
+    use sparq_zk_query::capacity::OpeningProfile::{Extended, LongObjects, Solid};
+    for len in [64, 65] {
+        let iri = format!("urn:{}é", "a".repeat(len - "urn:é".len()));
+        for (s, p) in [(iri.as_str(), "urn:p"), ("urn:s", iri.as_str())] {
+            // Prepare the signed trace before selecting the compact profile.
+            // Fixture::new would otherwise refuse it before emit runs.
+            let mut case = catalogue("bgp");
+            case["query"] = "ASK { ?s ?p ?o }".into();
+            case["sources"][0] = format!("<{s}> <{p}> <urn:o> .").into();
+            case["envelope"] = serde_json::json!({"openingProfile": "extended"});
+            let mut f = Fixture::new(&case).unwrap();
+            for profile in [Extended, Solid, LongObjects] {
+                f.plan = f.plan.with_opening_profile(profile);
+                f.reconstruct().unwrap();
+                if len == 65 && profile != Extended {
+                    assert_both_refuse(&f, Error::Capacity("opening profile lexical bytes".into()));
+                } else {
+                    f.noir_toml().unwrap();
+                    let solved = emit(&f.plan, Some(f.input())).unwrap();
+                    assert!(solved.witness.is_some());
+                    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+                }
+            }
+        }
+    }
+}
+
 fn empty_presentation() -> Fixture {
     let mut case = catalogue("authenticated-smoke");
     case["envelope"] = serde_json::json!({"holder": true});
@@ -502,11 +531,7 @@ fn status_evidence_requires_an_enabled_status_consumer_in_both_backends() {
     }
 }
 
-#[test]
-fn status_words_must_be_canonical_in_both_backends() {
-    use ark_ff::{BigInteger, PrimeField};
-    use sparq_zk::Fr;
-    let mut f = Fixture::new(&envelope_case()).unwrap();
+fn add_snapshot(f: &mut Fixture) {
     let set = &mut f.policy.accepted_snapshots.as_mut().unwrap().digests;
     set.push([1; 32]);
     let (_, index, path) =
@@ -514,8 +539,16 @@ fn status_words_must_be_canonical_in_both_backends() {
     let status = &mut f.evidence.credentials[0].statuses[0];
     status.accepted_index = index;
     status.accepted_siblings = path;
-    let canonical = status.clone();
     f.reconstruct().unwrap();
+}
+
+#[test]
+fn status_words_must_be_canonical_in_both_backends() {
+    use ark_ff::{BigInteger, PrimeField};
+    use sparq_zk::Fr;
+    let mut f = Fixture::new(&envelope_case()).unwrap();
+    add_snapshot(&mut f);
+    let canonical = f.evidence.credentials[0].statuses[0].clone();
     f.noir_toml().unwrap();
     emit(&f.plan, Some(f.input())).unwrap();
     for i in 0..3 {
@@ -655,6 +688,90 @@ fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
             Some(Error::Invalid("ACIR constraint in validity".into()))
         );
     }
+}
+
+#[test]
+fn status_profile_refuses_only_the_signed_suspension_purpose() {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    case["sources"][0] =
+        r#"<urn:other> <https://www.w3.org/ns/credentials/status#statusPurpose> "suspension" ."#
+            .into();
+    let revocation = Fixture::new(&case).unwrap();
+    let compiled = emit(&revocation.plan, None).unwrap();
+    let solved = emit(&revocation.plan, Some(revocation.input())).unwrap();
+    assert_eq!(compiled.artifact, solved.artifact);
+
+    case["sources"][0] = "".into();
+    case["statusPurpose"] = "suspension".into();
+    let mut f = Fixture::new(&case).unwrap();
+    assert_eq!(f.plan.hash(), revocation.plan.hash());
+    let refused = Some(Error::Unsupported("ACIR suspension status purpose".into()));
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), refused);
+
+    let mut altered = f.credentials.clone();
+    altered[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+    let input = BackendWitness {
+        credentials: &altered,
+        ..f.input()
+    };
+    assert_eq!(
+        emit(&f.plan, Some(input)).err(),
+        Some(Error::Invalid("ACIR constraint in signature".into()))
+    );
+
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    f.policy.accepted_snapshots = revocation.policy.accepted_snapshots;
+    f.reconstruct().unwrap();
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+
+    case["statusPurpose"] = "Suspension".into();
+    let unknown = Fixture::new(&case).unwrap();
+    assert_eq!(emit(&unknown.plan, Some(unknown.input())).err(), invalid);
+
+    case["statusPurpose"] = "suspension".into();
+    for (name, value) in [
+        ("statusSize", typed("2", "integer")),
+        ("statusListIndex", "\"1\"".into()),
+    ] {
+        case["sources"][0] =
+            format!("<urn:entry> <https://www.w3.org/ns/credentials/status#{name}> {value} .")
+                .into();
+        let malformed = Fixture::new(&case).unwrap();
+        assert_eq!(
+            emit(&malformed.plan, Some(malformed.input())).err(),
+            invalid
+        );
+    }
+}
+
+#[test]
+fn suspension_refusal_requires_valid_status_evidence() {
+    let mut case = envelope_case();
+    case["statusPurpose"] = "suspension".into();
+    let mut f = Fixture::new(&case).unwrap();
+    let refused = Some(Error::Unsupported("ACIR suspension status purpose".into()));
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    let original = f.evidence.clone();
+    // The snapshot set has depth zero. Unused siblings and index bits must be zero.
+    for (index, byte, expected) in [(0, 0, &refused), (1, 0, &invalid), (0, 1, &invalid)] {
+        let status = &mut f.evidence.credentials[0].statuses[0];
+        status.accepted_index = index;
+        status.accepted_siblings = vec![[byte; 32]];
+        assert_eq!(&emit(&f.plan, Some(f.input())).err(), expected);
+    }
+    f.evidence.clone_from(&original);
+    f.evidence.credentials[0].statuses[0].path[0][31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+    f.evidence.clone_from(&original);
+    f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+    f.evidence = original;
+    add_snapshot(&mut f);
+    f.noir_toml().unwrap();
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), refused);
+    f.evidence.credentials[0].statuses[0].accepted_siblings[0][31] ^= 1;
+    assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
 }
 
 #[test]

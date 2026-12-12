@@ -95,15 +95,22 @@ class Campaign(unittest.TestCase):
                 "ASK {}", [""], 1, 4, created=DATE, envelope={"validity": True}
             ),
             "size": case("ASK {}", [size], 1, 16, envelope={"status": True}),
+            "suspension": case(
+                "ASK {}",
+                [""],
+                1,
+                16,
+                envelope={"status": True},
+                statusPurpose="suspension",
+            ),
         }
         manifest = self.out / "coverage.json"
         entries = []
         for name in fixtures:
-            reason = (
-                "ACIR explicit statusSize"
-                if name == "size"
-                else "ACIR validity requires both endpoints"
-            )
+            reason = {
+                "size": "ACIR explicit statusSize",
+                "suspension": "ACIR suspension status purpose",
+            }.get(name, "ACIR validity requires both endpoints")
             entries.append(
                 dict(
                     id=name, reason=reason + " is not yet supported by the query method"

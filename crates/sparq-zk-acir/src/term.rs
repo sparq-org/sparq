@@ -50,11 +50,15 @@ pub(crate) fn fixed(c: &Circuit, t: &suite::TermCell) -> TermWire {
     ]
     .map(|f| c.constant(f))
 }
-pub(crate) fn resource(c: &Circuit, t: Option<&Term>) -> Result<(W, TermWire), Error> {
+pub(crate) fn resource(c: &Circuit, t: Option<&Term>, cap: usize) -> Result<(W, TermWire), Error> {
     let framed = match t {
         None => ZERO,
-        Some(Term::NamedNode(_)) => {
-            suite::resource_digest(t.unwrap()).map_err(|e| Error::Invalid(e.to_string()))?
+        Some(term @ Term::NamedNode(iri)) => {
+            // Only the digest enters the circuit, so bound the IRI here.
+            if iri.as_str().len() > cap {
+                return Err(Error::Capacity("opening profile lexical bytes".into()));
+            }
+            suite::resource_digest(term).map_err(|e| Error::Invalid(e.to_string()))?
         }
         _ => return Err(Error::Unsupported("ACIR blank resource".into())),
     };

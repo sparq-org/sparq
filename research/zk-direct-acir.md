@@ -58,7 +58,8 @@ depends only on table shape.
 The active prefix of each credential slot is bounded by its public limit. The circuit
 opens every active quad with its suite domains, strictly orders quad hashes, derives
 leaf salts, and selects the padded Merkle root for the actual count. Subject and
-predicate resource digests match the Noir digest-opening ABI. Object frames use
+predicate resource digests match the Noir digest-opening ABI. Witness preparation
+checks those IRIs against the plan's resource byte limit before hashing them. Object frames use
 a prefix of bounded bytes, a unique end position, typed suffixes and the suite's
 chunk alignment. Long-object profiles derive one-hot chunk and offset selectors
 from the same end marker. Subtracting the one-hot end markers from one gives
@@ -105,7 +106,7 @@ Validity requires both signed endpoints. Inclusive containment implies their ord
 Freshness requires a checked creation time. Omitted consumers require their disabled
 public words. The profile admits no issuer exceptions or missing-status exception.
 Witness preparation returns `Unsupported` for issuer-scoped holder binding,
-status `allowMissing`, explicit integer status size one and valid intervals
+status `allowMissing`, suspension with matching evidence, explicit integer status size one and valid intervals
 with missing endpoints. Empty presentations require empty holder evidence.
 Status evidence selects the signed credentialStatus
 row and uses canonical field encodings for its root and both sibling paths.

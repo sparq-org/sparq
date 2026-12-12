@@ -254,17 +254,19 @@ impl Slot<'_> {
             .unwrap()
             .enc
         };
-        let purpose = c.constant(string("revocation"));
-        for (name, expected) in [
-            ("statusPurpose", purpose),
-            ("statusListIndex", c.constant(string("0"))),
-        ] {
-            c.implies(
-                self.active,
-                self.get(entry, &format!("{STATUS}{name}")).1,
-                expected,
-            );
+        let revocation = c.constant(string("revocation"));
+        let zero_index = c.constant(string("0"));
+        let purpose = self.get(entry, &format!("{STATUS}statusPurpose")).1;
+        let suspension = c.val(self.active) == ONE
+            && c.val(purpose) != c.val(revocation)
+            && c.val(purpose) == string("suspension");
+        if suspension {
+            // Preserve earlier errors, including non-unique signed properties.
+            c.check()?;
         }
+        c.implies(self.active, purpose, revocation);
+        let index = self.get(entry, &format!("{STATUS}statusListIndex")).1;
+        c.implies(self.active, index, zero_index);
         let size = property(
             c,
             self.rows,
@@ -290,22 +292,43 @@ impl Slot<'_> {
         }
         let supplied = c.input(root_word);
         c.implies(self.active, root, supplied);
-        let snapshot = c.hash(&[
-            c.constant(0x5643515f45534e50u64),
-            enc,
-            purpose,
-            c.one(),
-            c.constant(32),
-            root,
-        ]);
-        let accepted = crypto::set_root(
-            c,
-            snapshot,
-            p[12],
-            status.map_or(0, |s| u64::from(s.accepted_index)),
-            &path,
-        );
+        let snapshot_root = |c: &Circuit, list, purpose, root, depth| {
+            let snapshot = c.hash(&[
+                c.constant(0x5643515f45534e50u64),
+                list,
+                purpose,
+                c.one(),
+                c.constant(32),
+                root,
+            ]);
+            crypto::set_root(
+                c,
+                snapshot,
+                depth,
+                status.map_or(0, |s| u64::from(s.accepted_index)),
+                &path,
+            )
+        };
+        let accepted = snapshot_root(c, enc, revocation, root, p[12]);
         c.implies(self.active, accepted, p[11]);
+
+        // The program always requires revocation. Replay the snapshot checks
+        // separately to distinguish suspension from invalid evidence without
+        // adding any witness-dependent wires to the program.
+        if suspension
+            && status.is_some()
+            && c.val(index) == c.val(zero_index)
+            && c.val(size[0]) == ZERO
+            && c.val(root) == root_word
+        {
+            let diagnostic = Circuit::default();
+            let [list, purpose, root, depth] =
+                [enc, purpose, root, p[12]].map(|w| diagnostic.input(c.val(w)));
+            let accepted = snapshot_root(&diagnostic, list, purpose, root, depth);
+            if diagnostic.check().is_ok() && diagnostic.val(accepted) == c.val(p[11]) {
+                return Err(Error::Unsupported("ACIR suspension status purpose".into()));
+            }
+        }
         Ok(())
     }
 }
