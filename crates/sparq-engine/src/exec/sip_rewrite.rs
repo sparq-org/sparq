@@ -408,12 +408,12 @@ fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
 
 struct Skippable {
     strict_numeric: bool,
+    temporal: bool,
 }
 
 impl Skippable {
-    fn for_probe() -> Option<Self> {
-        // Temporal checks can also fire on interning, even without expressions.
-        (!budget::temporal_capacity_active()).then(|| Self { strict_numeric: budget::strict_numeric() })
+    fn for_probe() -> Self {
+        Self { strict_numeric: budget::strict_numeric(), temporal: budget::temporal_capacity_active() }
     }
 }
 
@@ -422,18 +422,42 @@ impl crate::algebra_walk::Visitor for Skippable {
         use GraphPattern as G;
         match p {
             G::Service { .. } | G::Lateral { .. } => false,
-            // COUNT(*) has no callback. The walk still checks its entire input.
-            G::Group { aggregates, .. } => plain_count_var(aggregates).is_some(),
+            // GRAPH can import arbitrary literals into the local vocabulary.
+            // A BGP only looks up dictionary IDs. VALUES and concrete path
+            // endpoints can intern terms even without an expression.
+            G::Graph { .. } => !self.temporal,
+            G::Values { bindings, .. } => !self.temporal
+                || !bindings.iter().flatten().flatten().any(|t| matches!(t, GroundTerm::Literal(_))),
             // Even an empty left input must preserve path resolution errors.
-            G::Path { subject, object, .. } => !has_triple_endpoint(subject, object),
+            G::Path { subject, object, .. } => !has_triple_endpoint(subject, object)
+                && !(self.temporal && [subject, object].iter().any(|t| matches!(t, TermPattern::Literal(_)))),
             _ => true,
         }
     }
 
+    // The walker checks the entire input and each argument separately.
+    // Only scalar, non-distinct COUNT(*) qualifies for count pushdown.
+    fn aggregate(&mut self, a: &AggregateExpression) -> bool {
+        matches!(
+            a,
+            AggregateExpression::CountSolutions { .. }
+                | AggregateExpression::FunctionCall { name: AggregateFunction::Count, .. }
+        )
+    }
+
     fn expression(&mut self, e: &Expression) -> bool {
+        // Even a variable read can evaluate an out-of-range temporal literal.
+        if self.temporal {
+            return false;
+        }
         if self.strict_numeric {
-            // Copying a binding (including the alias of COUNT(*)) does no arithmetic.
-            return matches!(e, Expression::Variable(_));
+            // STR reads the original lexical form. Its argument still has
+            // to pass this check, so STR cannot hide arithmetic overflow.
+            return matches!(
+                e,
+                Expression::Variable(_) | Expression::NamedNode(_) | Expression::Literal(_)
+                    | Expression::FunctionCall(spargebra::algebra::Function::Str, _)
+            );
         }
         match e {
             Expression::Exists(_) => false,
@@ -446,13 +470,13 @@ impl crate::algebra_walk::Visitor for Skippable {
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {
-    Skippable::for_probe().is_some_and(|mut visitor| crate::algebra_walk::all_expr(expr, &mut visitor))
+    crate::algebra_walk::all_expr(expr, &mut Skippable::for_probe())
 }
 
 /// An empty left prefix can skip the right input. A failed probe can
 /// evaluate either input again, including calls nested inside a subquery.
 pub(super) fn can_probe_join(p: &GraphPattern) -> bool {
-    Skippable::for_probe().is_some_and(|mut visitor| crate::algebra_walk::all_pattern(p, &mut visitor))
+    crate::algebra_walk::all_pattern(p, &mut Skippable::for_probe())
 }
 
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {

@@ -1,13 +1,7 @@
 use super::*;
+use std::cell::Cell;
 
 // ---- Algebra dispatch ---------------------------------------------------------
-
-pub(super) fn plain_count_var(aggregates: &[(Variable, AggregateExpression)]) -> Option<&Variable> {
-    match aggregates {
-        [(var, AggregateExpression::CountSolutions { distinct: false })] => Some(var),
-        _ => None,
-    }
-}
 
 pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     // Pin NOW() for this execution (SPARQL 1.1 §17.4.5.1). Outermost call samples
@@ -88,7 +82,9 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // COUNT(*) pushdown: a whole-dataset COUNT over a single pattern is the
             // scan range size — no need to materialise the solutions just to count
             // them (QLever counts lazily too; this is the q02-style win).
-            if let Some(av) = plain_count_var(aggregates).filter(|_| variables.is_empty()) {
+            if let ([], [(av, AggregateExpression::CountSolutions { distinct: false })]) =
+                (variables.as_slice(), aggregates.as_slice())
+            {
                 // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
                 // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                 // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
@@ -1395,15 +1391,26 @@ pub(super) fn probe_anchor_distinct(
 }
 
 #[derive(Clone, Copy)]
-enum CapUse {
+enum CapUse<'a> {
     Slice,
-    JoinProbe,
+    // Remember whether LFTJ actually stopped at the cap, even through
+    // projection or UNION. Existing binary probes keep their seeded lookup.
+    JoinProbe(&'a Cell<bool>),
+    // A speculative right input must stop at the cap in every visited arm.
+    Unseeded,
     // An enclosing expression can raise a whole-query error on a later
     // solution. Preserve the original OPTIONAL matches and cyclic join.
     CheckedExpression,
 }
 
-impl CapUse {
+impl<'a> CapUse<'a> {
+    fn cyclic_prefix(self) -> Option<&'a Cell<bool>> {
+        match self {
+            Self::JoinProbe(cyclic) => Some(cyclic),
+            _ => None,
+        }
+    }
+
     fn through_expression(self, expr: &Expression) -> Self {
         if can_skip_expression(expr) {
             self
@@ -1448,7 +1455,7 @@ fn try_capped(
     local: &mut LocalVocab,
     inner: &GraphPattern,
     cap: usize,
-    usage: CapUse,
+    usage: CapUse<'_>,
 ) -> Result<Option<Bindings>, String> {
     // zk-trace: early termination would consume only part of each scan range,
     // recording a TRUNCATED input set — but the completeness witness (the
@@ -1462,6 +1469,27 @@ fn try_capped(
     if view::default_is_empty() {
         return Ok(None); // empty-default view: the general path short-circuits at the BGP
     }
+    if matches!(usage, CapUse::Unseeded) {
+        // Require a bound at every visited operator, including the extra
+        // columns of a UNION. Only scans and filter-free LFTJ stop exactly
+        // at the cap. The binary join below can emit a whole final block.
+        let width = match inner {
+            GraphPattern::Bgp { patterns } => {
+                let vars = collect_vars(patterns);
+                // Blank node witnesses take space in UNION rows but are
+                // absent from the enclosing syntactic scope.
+                if vars.iter().any(is_witness_variable) {
+                    return Ok(None);
+                }
+                vars.len()
+            }
+            GraphPattern::Union { .. } => in_scope_vars(inner).len(),
+            _ => return Ok(None),
+        };
+        if !budget::fits(cap, width) {
+            return Ok(None);
+        }
+    }
     let result = try_capped_inner(graph, local, inner, cap, usage)?;
     if let Some(b) = &result {
         // Charge every materialized batch at the operator boundary, before
@@ -1471,16 +1499,16 @@ fn try_capped(
     Ok(result)
 }
 
-fn capped_or_full(
+fn capped_union_arm(
     graph: &Graph,
     local: &mut LocalVocab,
     input: &GraphPattern,
     cap: usize,
-    usage: CapUse,
-) -> Result<Bindings, String> {
+    usage: CapUse<'_>,
+) -> Result<Option<Bindings>, String> {
     match try_capped(graph, local, input, cap, usage)? {
-        Some(b) => Ok(b),
-        None => eval_graph_pattern(graph, local, input),
+        None if !matches!(usage, CapUse::Unseeded) => eval_graph_pattern(graph, local, input).map(Some),
+        result => Ok(result),
     }
 }
 
@@ -1489,7 +1517,7 @@ fn try_capped_inner(
     local: &mut LocalVocab,
     inner: &GraphPattern,
     cap: usize,
-    usage: CapUse,
+    usage: CapUse<'_>,
 ) -> Result<Option<Bindings>, String> {
     match inner {
         GraphPattern::Project { inner, variables } => {
@@ -1503,6 +1531,11 @@ fn try_capped_inner(
             if patterns.is_empty() {
                 return Ok(None); // the unit relation: nothing to cap
             }
+            if patterns.iter().any(has_quoted_triple_term)
+                && !extract_quoted_constraints(&patterns).1.is_empty()
+            {
+                return Ok(None); // structural unification can reject a match even for one scan
+            }
             if patterns.len() == 1 {
                 let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
                 if residual.is_empty() {
@@ -1510,11 +1543,6 @@ fn try_capped_inner(
                     // SCAN itself at `cap` rows (the cheapest capped form).
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
-            }
-            if patterns.iter().any(has_quoted_triple_term)
-                && !extract_quoted_constraints(&patterns).1.is_empty()
-            {
-                return Ok(None); // structural unification can reject a match
             }
             if !bgp_uses_binary(&patterns) {
                 // LFTJ emits complete assignments in the full plan's order.
@@ -1526,9 +1554,12 @@ fn try_capped_inner(
                 // Check the prefix at its full width before projection or OFFSET.
                 return eval_operator(graph, p, &[], || {
                     budget::check(0)?;
-                    eval_bgp_wcoj_capped(graph, &patterns, cap)
+                    eval_bgp_wcoj_capped(graph, &patterns, cap, usage.cyclic_prefix())
                 })
                 .map(Some);
+            }
+            if matches!(usage, CapUse::Unseeded) {
+                return Ok(None);
             }
             eval_bgp_binary_capped(graph, local, &patterns, &filters, cap).map(Some)
         }
@@ -1536,7 +1567,9 @@ fn try_capped_inner(
             // Left branch first; the right branch is only touched when the left did
             // not already satisfy the cap (the ASK short-circuit: a non-empty left
             // branch answers the query alone).
-            let l = capped_or_full(graph, local, left, cap, usage)?;
+            let Some(l) = capped_union_arm(graph, local, left, cap, usage)? else {
+                return Ok(None);
+            };
             if l.rows.len() >= cap {
                 // The rows are genuine union solutions (right-only variables are
                 // unbound); align the header with the un-evaluated right branch's
@@ -1545,13 +1578,12 @@ fn try_capped_inner(
             }
             // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
             // contract): the union needs only `cap - |l|` further rows.
-            let r = capped_or_full(graph, local, right, cap - l.rows.len(), usage)?;
-            Ok(Some(union_bindings(l, r)))
+            Ok(capped_union_arm(graph, local, right, cap - l.rows.len(), usage)?.map(|r| union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
             // Check both subtrees before any speculative work. A nested
             // probe has already passed this walk at the enclosing Join.
-            if !matches!(usage, CapUse::JoinProbe)
+            if usage.cyclic_prefix().is_none()
                 && (!usage.can_probe(local) || !can_probe_join(inner))
             {
                 return Ok(None);
@@ -1559,7 +1591,8 @@ fn try_capped_inner(
             // Either input can intern terms before we know whether the probe
             // will succeed. A retry must start with the original vocabulary.
             let mark = local.savepoint();
-            let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe)? {
+            let cyclic = Cell::new(false);
+            let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe(&cyclic))? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1573,7 +1606,8 @@ fn try_capped_inner(
             // The walk ruled out capacity-sensitive expressions in both inputs.
             // SIP separately checks substitution. Independent inputs such as
             // VALUES and grouped counts are evaluated in full.
-            let join = if l_complete { SipJoin::Inner } else { SipJoin::Probe };
+            let cyclic_prefix = cyclic.get() && !l_complete;
+            let join = if cyclic_prefix { SipJoin::Probe } else { SipJoin::Inner };
             let joined = match try_sip_join(graph, local, &l, right, join)? {
                 SipResult::Joined(j) => j,
                 SipResult::Declined => join_bindings(l, eval_graph_pattern(graph, local, right)?),
@@ -1581,11 +1615,17 @@ fn try_capped_inner(
                     // Substitution can break a cycle, but the full unseeded
                     // input can also exceed the working set. Probe its original
                     // order and retry the whole join on a miss on either side.
-                    let r = capped_or_full(graph, local, right, cap, CapUse::JoinProbe)?;
+                    let Some(r) = try_capped(graph, local, right, cap, CapUse::Unseeded)? else {
+                        local.rollback_to(mark);
+                        return Ok(None);
+                    };
                     join_bindings(l, r)
                 }
             };
             if l_complete || joined.rows.len() >= cap {
+                if let (true, Some(parent)) = (cyclic_prefix, usage.cyclic_prefix()) {
+                    parent.set(true);
+                }
                 return Ok(Some(joined));
             }
             // A prefix yielded too few matches. Check for a real error before

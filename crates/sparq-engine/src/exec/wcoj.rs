@@ -77,19 +77,28 @@ pub(super) fn build_trie(
 }
 
 pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
-    eval_bgp_wcoj_capped(graph, patterns, usize::MAX)
+    eval_bgp_wcoj_capped(graph, patterns, usize::MAX, None)
 }
 
 // LFTJ polls the output length at every level. Reaching the slice boundary
 // unwinds the recursion without setting the query's sticky budget error.
-struct LftjBudget {
+struct LftjBudget<'a> {
     cap: usize,
+    stopped: Option<&'a std::cell::Cell<bool>>,
 }
 
-impl sjoin::Budget for LftjBudget {
+impl sjoin::Budget for LftjBudget<'_> {
     #[inline]
     fn exhausted(&self, rows: usize) -> bool {
-        rows >= self.cap || budget::exhausted(rows)
+        if rows < self.cap {
+            return budget::exhausted(rows);
+        }
+        // The recursion polls before visiting another key. If the last
+        // solution fills the cap and every iterator ends, no poll fires.
+        if let Some(stopped) = self.stopped {
+            stopped.set(true);
+        }
+        true
     }
 }
 
@@ -97,6 +106,7 @@ pub(super) fn eval_bgp_wcoj_capped(
     graph: &Graph,
     patterns: &[TriplePattern],
     cap: usize,
+    stopped: Option<&std::cell::Cell<bool>>,
 ) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
@@ -162,7 +172,7 @@ pub(super) fn eval_bgp_wcoj_capped(
     let rows = if cap == usize::MAX {
         lftj_rows(&tries, &parts_at_level, &EngineBudget)
     } else {
-        lftj_rows(&tries, &parts_at_level, &LftjBudget { cap })
+        lftj_rows(&tries, &parts_at_level, &LftjBudget { cap, stopped })
     };
 
     // Output rows are produced in global-order lexicographic order.

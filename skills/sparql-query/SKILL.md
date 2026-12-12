@@ -1198,15 +1198,19 @@ SPARQL Update `USING` identity behavior.
   `Join(A, B)` can probe with a capped `A` and fall back when the probe misses.
   On a miss the engine discards terms and byte charges from both inputs before
   retrying. A budget error during the probe still fails the query. SIP checks
-  separately whether it can substitute keys in `B`. With a row or byte limit,
-  if substituting the first keys could expand intermediate results early,
-  the engine can probe a prefix of the original right plan instead, including
-  inside UNION. A miss on either side retries the whole join.
-  VALUES and plain `COUNT(*)` subqueries with or without GROUP BY can run in
-  full alongside a bounded scan. Strict numeric capacity permits variable
-  aliases. The probe declines captured bindings, temporal year limits,
-  capacity-sensitive expressions, SERVICE, extension calls and paths with
-  triple-term endpoints. A direct SERVICE on the right of OPTIONAL keeps
+  separately whether it can substitute keys in `B`. A capped scan can seed a
+  lookup even if its key occurs late in `B`. With a row or byte limit, keys
+  from a cyclic prefix can change the right join order and expand intermediate
+  results. In that case the engine tries an unseeded prefix only for scans,
+  filter-free cyclic patterns and UNION arms that can stop within the budget.
+  An unsupported arm or a missed prefix sends the join back to ordinary evaluation.
+  VALUES and built-in COUNT subqueries, including `COUNT(DISTINCT ?v)` with
+  GROUP BY, can run in full alongside a bounded scan. The probe checks each
+  aggregate argument. Strict numeric capacity permits variable aliases and
+  `STR(?x)`. A temporal year limit permits scans and paths with variable endpoints
+  when no expression or term interning can trigger a year check.
+  The probe declines captured bindings, capacity-sensitive expressions, SERVICE,
+  extension calls and paths with triple-term endpoints. A direct SERVICE on the right of OPTIONAL keeps
   the ordinary binding-aware join.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
