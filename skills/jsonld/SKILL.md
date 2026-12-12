@@ -44,9 +44,10 @@ For documents that share a vocabulary and repeat nested or scoped contexts,
 enable `sparq-jsonld`'s `context-cache` Cargo feature (off by default).
 The same `expand`, `flatten`, `compact` and `frame` calls then reuse successful
 self-contained context applications on the same thread. The cache keeps up to
-eight additional entries, including their parent term maps. Contexts that need
-a document loader still resolve on each application. The existing root context
-cache works with either setting.
+eight additional entries, including their parent term maps. It excludes contexts
+with remote references or imports and results that change the previous context
+link. Compaction can still reuse matching scopes within a call. The existing
+root context cache works with either setting.
 
 The value type is the crate's own tiny `Json` AST (no `serde_json`). Parse with
 `Json::parse(&str)`, render with `value.write(&mut String)`. `Json::parse` rejects arrays

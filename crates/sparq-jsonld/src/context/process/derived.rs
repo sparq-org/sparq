@@ -23,6 +23,10 @@ thread_local! {
     static CACHE: RefCell<Lru<Entry>> = const { RefCell::new(Lru::new()) };
 }
 
+fn same_reversion(a: &ActiveContext, b: &ActiveContext) -> bool {
+    a.previous_context.as_ref().map(Arc::as_ptr) == b.previous_context.as_ref().map(Arc::as_ptr)
+}
+
 // Holding the parent keeps both allocations alive. Copy-on-write gives a changed
 // term table a new identity, but changing a default alone can share the table.
 fn same_parent(a: &ActiveContext, b: &ActiveContext) -> bool {
@@ -32,8 +36,7 @@ fn same_parent(a: &ActiveContext, b: &ActiveContext) -> bool {
         && a.vocabulary_mapping == b.vocabulary_mapping
         && a.default_language == b.default_language
         && a.default_base_direction == b.default_base_direction
-        && a.previous_context.as_ref().map(Arc::as_ptr)
-            == b.previous_context.as_ref().map(Arc::as_ptr)
+        && same_reversion(a, b)
 }
 
 pub(super) fn process(
@@ -68,6 +71,11 @@ pub(super) fn process(
     }
 
     let result = process_inner(parent, local, override_protected, propagate, &mut env)?;
+    // Compaction keys reversions by Arc identity. Keep links created by a
+    // non-propagating scope or a null reset local to that application.
+    if !same_reversion(parent, &result) {
+        return Ok(result);
+    }
     CACHE.with(|cache| {
         cache.borrow_mut().insert(Entry {
             parent: parent.clone(),
@@ -233,6 +241,29 @@ mod tests {
             .code(),
             JsonLdErrorCode::LoadingRemoteContextFailed
         );
+    }
+
+    #[test]
+    fn scoped_folds_inherit_their_own_reversion_link_until_a_null_reset() {
+        let options = JsonLdOptions::default();
+        let p = parent();
+        let local = parse(r#"{"@propagate":false}"#);
+        let scope = || p.process(&local, None, &NoopLoader, &options).unwrap();
+        let apply = |scoped: &ActiveContext, local: &Json| {
+            scoped
+                .process_scoped(local, None, false, false, &NoopLoader, &options)
+                .unwrap()
+                .previous_context
+                .unwrap()
+        };
+        let (a, b) = (scope(), scope());
+        let inherited = a.previous_context.as_ref().unwrap();
+        assert!(Arc::ptr_eq(inherited, &apply(&a, &Json::obj())));
+        assert!(!Arc::ptr_eq(inherited, &apply(&b, &Json::obj())));
+        let first = apply(&a, &Json::null());
+        let second = apply(&a, &Json::null());
+        assert!(!Arc::ptr_eq(inherited, &first));
+        assert!(!Arc::ptr_eq(&first, &second));
     }
 
     #[test]
