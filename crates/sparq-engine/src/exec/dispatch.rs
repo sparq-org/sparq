@@ -1821,7 +1821,7 @@ pub(super) fn eval_bgp_binary_capped(
                 capped_rhs_tests::observe(3);
                 #[cfg(test)]
                 capped_rhs_tests::step(start, i, "bind", None, false, None);
-                result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
+                result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
             } else {
                 let filt = pfilter(i);
                 let merge_var = result.sorted_by.clone().filter(|sv| prepared[i].var_pos(sv).is_some());
@@ -1863,6 +1863,9 @@ pub(super) fn eval_bgp_binary_capped(
                     capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = cross_product_ref(&result, rhs);
                 }
+                // As in eval_bgp_binary, charge the completed join before
+                // residual filters can shrink this block to the requested cap.
+                budget::check_with_width(result.rows.len(), result.vars.len())?;
             }
             if result.rows.is_empty() {
                 break;
