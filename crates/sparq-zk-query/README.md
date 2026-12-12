@@ -60,10 +60,10 @@ Use `prepare_with_opening_profile` and
 `Request::new_authenticated_with_opening_profile` with the same profile for larger openings; `new_authenticated_with_envelope_and_profile` retains typed envelope
 properties as well. `prepare_with_envelope_features` selects the optional consumers required by the stored policy; ordinary preparation selects issuer authorization alone. Oversized lexical forms receive a capacity refusal.
 
-The current suite profile opens complete credentials and checks canonical
-trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
-The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer,
-and consumes the shared challenge after proof verification and a final validity check.
+The current suite profile opens complete credentials and checks canonical trust-member membership. Source identities are key-independent. Value consumers check complete active inputs, including rejected rows. Released RDF clears value-key metadata. Overflow refuses.
+The verifier reconstructs the plan and constants from its stored request, re-encodes the released RDF answer, and consumes the shared challenge after proof verification and a final validity check.
+Existing constructors use listed issuers. For a digest-pinned list or open disclosure use `Request::new_authenticated_with_issuer_policy`.
+Both parties validate detached bytes with `with_issuer_evidence`. Open requires `Compiler::verify_with_issuer_decision` over all signing keys. See [issuer policy](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy).
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
 
 The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.

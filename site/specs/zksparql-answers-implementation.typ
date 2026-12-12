@@ -32,7 +32,9 @@ an external cryptographic audit.
     has no `trustedIssuers`],
   [`urn:sparq:vcq:method:` \ `risc0-authenticated-rdf:v5` (RISC Zero program)], [The full
     result of SELECT, ASK and CONSTRUCT queries in its fragment], [`eddsa-rdfc-2022` against
-    `IssuerKeys`, inside the proof],
+    listed keys, or open issuers in revealed mode through the low-level host],
+  [`urn:sparq:vcq:method:` \ `noir-query:v1` (Noir)], [Bounded exact ASK and SELECT],
+    [Listed, trust-list reference and open in Rust],
   [`urn:sparq:vcq:method:` \ `noir-selected-support-unsigned:v2` (Noir circuits)], [Only that
     returned solutions are solutions: ASK when `true`, and SELECT over basic graph patterns
     with integer FILTERs; not usable with the data model yet (@sec-impl)], [Schnorr
@@ -156,8 +158,9 @@ credentials; how holder and verifier agree on the same version of the list, for 
 the verifier resolving it at a stated time and putting a digest of the sorted key set in the
 request; and how a proof shows that each credential's key is in that set, for example by a
 Merkle membership proof against that digest, which also keeps hidden which listed issuer
-signed. Until then a verifier that trusts the issuers on a list can resolve the list itself
-and send the result as `IssuerKeys` entries. A vocabulary for verifier trust policies is
+signed. A verifier can already resolve these sources into `IssuerKeys` or pin a snapshot
+in a supported proof method's list format using `TrustListReference`. The latter does
+not define how to interpret a particular framework's entries. A vocabulary for verifier trust policies is
 also planned by the W3C Verifiable Credentials Working Group ("Verifiable Issuers and
 Verifiers"); a later version of the data model should reuse it.
 
@@ -211,6 +214,22 @@ order. The verifier checks each disclosed signature before verifying the proof. 
 program binds the messages and keys to the same openings and trust set that supply the reserved
 issuer graph. Hidden mode checks signatures inside the circuit. The modes share the compiled
 program and verification key, and the request digest binds the selected mode.
+
+The research-grade, externally unaudited Rust query method keeps the original parameters
+for listed issuers. For a reference its canonical parameters add `issuerPolicy` set to
+`trustList`, `trustListUrl` and `trustListDigest` (unpadded base64url). For open issuers
+they add `issuerPolicy` set to `open` and select revealed mode. Both forms reserve zero
+issuer root and depth in the request. The verifier derives the actual public words from
+detached evidence as specified in the credential statement profile. This leaves the
+plan and verification key unchanged. The Node package uses listed issuers.
+
+The V5 zkVM host supports only listed and open issuers. `OpenIssuerRequest` derives a
+separate guest nonce for open mode and uses the unchanged revealed guest. Its request
+digest binds the disclosed table. Any verifier-agreed dataset commitment must cover
+that table and revealed mode. The verifier checks each signature against the method
+named by the receipt, rejects unused table entries and applies its decision in journal
+order. The low-level host consumes the original nonce on acceptance. The separate
+`vcq-authenticated` adapter remains listed only.
 
 The envelope uses the following public group,
 after the result and before `credential_quad_bounds`, with exactly this declaration order:

@@ -512,7 +512,55 @@ sealed suite cells never enter the ABI. `StatusWitness.depth` is the actual priv
 bit-tree depth and must match the supplied sibling count before bounded padding.
 The shared bounded consumer binds that depth to the snapshot and path; active
 paths constrain unused siblings to zero. The public accepted-snapshot set depth
-is separate. Public policy, roots and signature mode come from the stored request.
+is separate. The stored request selects the signature mode and how to derive the policy roots.
+
+### Issuer policy
+
+Research grade and externally unaudited. The native Rust compiler keeps
+`request::IssuerPolicy::Listed` as the default for authenticated constructors.
+`Request::new_authenticated_with_issuer_policy(stored, bounds, key, policy,
+issuers, quad_bounds)` also accepts a reference or open issuers. Leave
+`policy.trust_members` empty for those two forms. The policy selector and
+any URL and SHA-256 digest enter the request digest. All three use the same
+plan, key and membership circuit.
+
+For a reference, pin the exact published bytes independently. The list is a
+UTF-8 JSON array with one to sixteen entries, each a three-string array of
+absolute issuer IRI, absolute verification-method IRI and lowercase compressed
+suite public key hex without a prefix. `issuer_policy::encode_trust_list(&members)`
+produces these bytes. Use `IssuerPolicy::TrustList { url, sha256 }` with an
+HTTP(S) `NamedNode` and a 32-byte digest. No network lookup occurs. The holder
+sends the original bytes alongside the presentation. Each side calls
+`request.clone().with_issuer_evidence(&content)?` before `prove` or `verify`.
+The verifier starts with its own request. The method checks the digest before
+decoding and recomputes the canonical root and depth. Hidden mode stays the
+default. The verifier sees the whole list, and a singleton identifies the signer.
+
+For `IssuerPolicy::Open` the holder sends
+`issuer_policy::disclose_issuers(&credentials)?` alongside the presentation.
+Use the same evidence attachment step. The array contains one entry per slot,
+including repeated keys. Its set constrains issuer and method names but supplies
+no trust decision. Only the keys have a proof-bound slot order. The verifier
+always learns the signing keys, signatures, messages and credential count.
+Detached evidence counts toward the presentation byte limit. Ordinary `verify`
+refuses open requests. Pass the verifier's decision explicitly, for example
+
+```rust
+let checked = stored_open.clone().with_issuer_evidence(&content)?;
+let answer = compiler.verify_with_issuer_decision(
+    &checked, &presentation, &audience, &store, now,
+    |keys| !keys.is_empty() && keys.iter().all(|key| trusted_keys.contains(key)),
+)?;
+```
+
+The callback runs after proof verification and before final freshness and
+challenge consumption. An empty dataset has no signatures and passes an empty
+slice. Use a local policy that rejects that case if credentials are required.
+The Node API remains listed only.
+
+The separate research-grade V5 zkVM host supports listed and open issuers only.
+See [the evaluator guide](../../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
+for `OpenIssuerRequest` and the distinction from the listed VCQ adapter.
 
 ### Holder row bucket policy
 

@@ -269,7 +269,7 @@ class EvidenceGuards(unittest.TestCase):
         source = (Path(__file__).parents[2]
                   / "zk/sparql-evaluator/host/tests/actual_authenticated_rdf.rs").read_text()
         reasons = re.findall(r'#\[ignore = "([^"]+)"\]', source)
-        self.assertEqual(len(reasons), 4)
+        self.assertEqual(len(reasons), 5)
         for reason in reasons:
             self.assertIn("creates no receipt", reason)
         # Executor only: no prover, presentation, proof job or receipt export.
@@ -312,7 +312,7 @@ class EvidenceGuards(unittest.TestCase):
         workflow = (root / ".github/workflows/zk-exact-evaluator.yml").read_text()
         self.assertIn("python3 scripts/ci_exact_evaluator_evidence.py", workflow)
         self.assertIn("if-no-files-found: error", workflow)
-        self.assertIn("actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a", workflow)
+        self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", workflow)
         runner = (root / "scripts/ci_exact_evaluator_evidence.py").read_text()
         self.assertIn('"--nocapture", "--test-threads=1"', runner)
         # zkp-14.6: once, for the direct V5 executor target only (see above).
