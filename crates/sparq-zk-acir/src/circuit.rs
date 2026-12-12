@@ -378,6 +378,7 @@ pub(crate) struct Rom {
 }
 impl Circuit {
     pub fn rom(&self, words: Vec<W>) -> Rom {
+        assert!(!words.is_empty(), "a ROM must have at least one entry");
         let id = self.blocks.get();
         self.blocks.set(id + 1);
         let mut p = self.opcode("MemoryInit");
@@ -388,9 +389,20 @@ impl Circuit {
         Rom { id, words }
     }
     pub fn read(&self, rom: &Rom, index: W) -> W {
-        let position = self.word(index) as usize;
-        let selected = rom.words.get(position);
-        self.require(selected.is_some() && self.val(index) == Fr::from(position as u64));
+        let len = rom.words.len();
+        if len == 1 {
+            self.fix(index, ZERO);
+        } else {
+            let last = len - 1;
+            let bits = last.ilog2() + 1;
+            self.range(index, bits);
+            if !len.is_power_of_two() {
+                // Both terms fit in a machine word, so their sum cannot wrap in Fr.
+                let remaining = self.linear(&[(-ONE, index)], Fr::from(last as u64));
+                self.range(remaining, bits);
+            }
+        }
+        let selected = rom.words.get(self.word(index) as usize);
         let result = self.wire(selected.map_or(ZERO, |&w| self.val(w)));
         let mut p = self.opcode("MemoryOp");
         p.array(2);
@@ -530,15 +542,38 @@ mod tests {
     }
 
     #[test]
-    fn read_only_memory_checks_index_and_value() {
-        for index in [Fr::from(2), pow2(usize::BITS) + ONE, -ONE] {
-            let c = Circuit::default();
-            let rom = c.rom(vec![c.input(11), c.input(13)]);
-            let x = c.read(&rom, c.input(1));
-            c.fix(x, 13);
-            c.check().unwrap();
-            c.read(&rom, c.input(index));
-            assert!(c.check().is_err());
+    #[should_panic(expected = "a ROM must have at least one entry")]
+    fn empty_rom_is_rejected_at_construction() {
+        Circuit::default().rom(Vec::new());
+    }
+
+    #[test]
+    fn read_emits_exact_index_bounds_independent_of_the_witness() {
+        for (len, ranges, identities) in [(1u32, 0, 1), (2, 1, 0), (3, 2, 1), (5, 2, 1)] {
+            let read = |index: Fr| {
+                let c = Circuit::default();
+                let rom = c.rom((0..len).map(|i| c.input(11 + i)).collect());
+                let value = c.read(&rom, c.input(index));
+                (c, value)
+            };
+            let (first, value) = read(ZERO);
+            first.check().unwrap();
+            assert_eq!(first.val(value), Fr::from(11));
+            let program = first.bytecode().0;
+            let (last, value) = read(Fr::from(len - 1));
+            last.check().unwrap();
+            assert_eq!(last.val(value), Fr::from(10 + len));
+            assert_eq!(last.bytecode().0, program);
+            for index in [Fr::from(len), -ONE, pow2(usize::BITS) + ONE] {
+                let (bad, _) = read(index);
+                assert!(bad.check().is_err(), "len={len}, index={index}");
+                assert_eq!(bad.bytecode().0, program);
+            }
+            // Only read emits arithmetic or range checks in this fixture.
+            let ops = first.stats.borrow();
+            assert_eq!(ops.get("RANGE").copied().unwrap_or(0), ranges);
+            assert_eq!(ops.get("AssertZero").copied().unwrap_or(0), identities);
+            assert_eq!(ops["MemoryOp"], 1);
         }
     }
 }

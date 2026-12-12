@@ -6,7 +6,7 @@ Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a
 Prepare a fresh key with pinned `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`.
 Propagate `Unsupported` or `Capacity` for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
 `emit` checks subject and predicate IRI byte lengths against the plan's resource limit and applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
-Use `xsd:dateTime` for optional creation metadata. Validity needs both signed endpoints. For status, use the signed revocation row, the exact string `"0"` as index and canonical field words. Omit `statusSize` and leave status evidence empty when disabled.
+Use `xsd:dateTime` for optional creation metadata. Validity needs both signed endpoints. For status, use the signed revocation row, the exact string `"0"` as index and canonical field words. Malformed or nonzero signed indices return `Invalid("ACIR status index")`. Omit `statusSize` and leave status evidence empty when disabled.
 Include computed SUM and AVG literals in the [result vocabulary](../../skills/zk-query-proofs/references/query-method-contracts.md#result-vocabulary).
 
 | Noir source or gadget | Direct emitter |

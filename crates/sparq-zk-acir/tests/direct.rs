@@ -777,7 +777,11 @@ fn status_profile_distinguishes_padded_zero_from_invalid_indices() {
         for index in ["1", "01", "", "+0", "0 "] {
             case["statusIndex"] = index.into();
             let f = Fixture::new(&case).unwrap();
-            assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid, "{index:?}");
+            assert_eq!(
+                emit(&f.plan, Some(f.input())).err(),
+                Some(Error::Invalid("ACIR status index".into())),
+                "{index:?}"
+            );
         }
         case["statusIndex"] = "0".repeat(21).into();
         let over = Fixture::new(&case).unwrap();

@@ -53,6 +53,11 @@ tables with enough candidates a single routing index reads the reverse source an
 each column from ROM. Other shapes use direct conditional equality. The selection
 depends only on table shape.
 
+For routing and signature lookups, every memory index is bounded in-circuit.
+A singleton requires index zero. Larger tables use the bit width of the last
+valid index. When the length is not a power of two, the distance to the last
+entry must also fit in that width.
+
 ## Authentication and assembly
 
 The active prefix of each credential slot is bounded by its public limit. The circuit

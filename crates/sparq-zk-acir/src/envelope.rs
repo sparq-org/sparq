@@ -283,18 +283,15 @@ impl Slot<'_> {
         let suspension = c.val(self.active) == ONE
             && c.val(purpose) != c.val(revocation)
             && c.val(purpose) == string("suspension");
-        if suspension {
-            // Preserve earlier errors, including non-unique signed properties.
-            c.check()?;
-        }
-        c.implies(self.active, purpose, revocation);
         let (cell, index) = self.get(entry, &format!("{STATUS}statusListIndex"));
         // Only diagnose an alternate spelling of zero on the selected signed
         // entry. Match its full encoding, including the key, before classifying it.
         let padded = c.val(self.active) == ONE && c.val(index) != c.val(zero_index);
-        if padded && !suspension {
+        if padded || suspension {
+            // Preserve earlier errors, including non-unique signed properties.
             c.check()?;
         }
+        c.implies(self.active, purpose, revocation);
         c.implies(self.active, index, zero_index);
         if padded {
             let literal = self.reads.literal_hint(c, cell).filter(|l| {
@@ -302,7 +299,7 @@ impl Slot<'_> {
                     && string(l.value()) == c.val(index)
             });
             let Some(literal) = literal else {
-                return c.check();
+                return Err(Error::Invalid("ACIR status index".into()));
             };
             // Match the backing array in the Noir status witness.
             if literal.value().len() > 20 {

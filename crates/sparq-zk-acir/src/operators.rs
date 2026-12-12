@@ -1184,6 +1184,34 @@ mod tests {
     }
 
     #[test]
+    fn routing_rejects_a_target_past_the_last_destination() {
+        for set in [false, true] {
+            for target in [4u32, 0] {
+                let c = Circuit::default();
+                // The first source and its entire payload are zero. Even a
+                // zero-valued read satisfies all the other routing equations.
+                let rows = [true, false, false, false].map(|live| Row {
+                    live: c.bit(live),
+                    cells: vec![[c.zero(); 8]],
+                });
+                check_indices(
+                    &c,
+                    &rows,
+                    &rows,
+                    set,
+                    vec![0, 4, 4, 4],
+                    [target, 0, 0, 0].map(|i| c.input(i)).to_vec(),
+                );
+                assert_eq!(c.check().is_ok(), target == 0, "set={set}");
+                if !set {
+                    // Bag routing needs no other range checks.
+                    assert!(c.stats.borrow().contains_key("RANGE"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn routing_binds_inactive_targets_and_every_live_identity() {
         for live in [false, true] {
             let c = Circuit::default();
