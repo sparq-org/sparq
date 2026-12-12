@@ -1690,7 +1690,7 @@ pub(super) struct CappedChain<'a> {
     patterns: &'a [TriplePattern],
     prepared: Vec<Prepared>,
     pat_filters: Vec<Option<(usize, ScanCmp<'a>)>>,
-    residual: Vec<Expression>,
+    pub(super) residual: Vec<Expression>,
     seed: usize,
 }
 

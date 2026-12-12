@@ -207,10 +207,15 @@ pub(super) fn try_eq_component_join(
     // above) makes this split order-invariant.
     let mut comp_filters: Vec<Vec<Expression>> = vec![Vec::new(); n_comps];
     let mut residual: Vec<Expression> = Vec::new();
-    for f in filters {
+    let filter_component = |f: &Expression| {
         let mut vs = FxHashSet::default();
         expr_vars(f, &mut vs);
-        match (0..n_comps).find(|&i| !vs.is_empty() && vs.is_subset(&comp_vars[i])) {
+        comp_vars
+            .iter()
+            .position(|vars| !vs.is_empty() && vs.is_subset(vars))
+    };
+    for f in filters {
+        match filter_component(f) {
             Some(ci) => comp_filters[ci].push(f.clone()),
             None => residual.push(f.clone()),
         }
@@ -239,7 +244,19 @@ pub(super) fn try_eq_component_join(
         });
         let mut index = None;
         let probe_patterns = component_patterns(probe);
-        let chain = CappedChain::new(graph, &probe_patterns, &comp_filters[probe])?;
+        let mut chain = CappedChain::new(graph, &probe_patterns, &comp_filters[probe])?;
+        // A group can combine a probe-only condition and the equality in
+        // one FILTER. Check mandatory probe conjuncts before the lazy build.
+        // The seed scan already ran, so these must stay block residuals.
+        let conjuncts = residual
+            .iter()
+            .filter(|f| matches!(f, Expression::And(..)))
+            .flat_map(top_conjuncts);
+        chain.residual.extend(
+            conjuncts
+                .filter(|c| filter_component(c) == Some(probe))
+                .cloned(),
+        );
         let result = eval_capped_blocks(graph, local, chain, rows, cap, |block, remaining| {
             let right = right.as_ref().map_err(Clone::clone)?;
             if right.rows.is_empty() {
@@ -464,6 +481,8 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
         dict::TermParts::Triple(_) => JKey::Hard,
         dict::TermParts::Lit { value, datatype, lang } => {
             if let Some(tag) = lang {
+                // Match lit_kind's language() even when the dictionary stores lang--dir.
+                let tag = dict::split_lang_dir(tag).0;
                 return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
             }
             if datatype == xsd::STRING.as_str() {
@@ -829,6 +848,74 @@ mod tests {
                 assert_on_off_equal(&g, &format!("{query} LIMIT 2")),
                 expected
             );
+        }
+    }
+
+    fn directional_literals() -> Graph {
+        Graph::load_str(
+            r#"@prefix : <http://ex/> .
+               :l :p "مرحبا"@ar .
+               :ltr :p "مرحبا"@ar--ltr .
+               :r :q "مرحبا"@ar--rtl .
+               :other :q "مرحبا"@fa--rtl ."#,
+            "turtle",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn capped_ask_ignores_direction_but_compares_language() {
+        let g = directional_literals();
+        for (right, expected) in [("r", true), ("other", false)] {
+            let q = format!("{PFX} ASK {{ ex:l ex:p ?x . ex:{right} ex:q ?y FILTER(?x = ?y) }}");
+            let oracle = q.replace("?x = ?y", "!(?x != ?y)");
+            assert_eq!(crate::ask(&g, &oracle).unwrap(), expected);
+            let before = fired();
+            assert_eq!(crate::ask(&g, &q).unwrap(), expected, "{q}");
+            assert_eq!(fired(), before + 1);
+        }
+    }
+
+    #[test]
+    fn capped_limit_preserves_directional_bindings() {
+        let g = directional_literals();
+        for left in ["l", "ltr"] {
+            let q = format!(
+                "{PFX} SELECT * WHERE {{ ex:{left} ex:p ?x . ?r ex:q ?y FILTER(?y = ?x) }}"
+            );
+            let expected = assert_declines(&g, &q.replace("?y = ?x", "!(?y != ?x)"));
+            assert_eq!(expected.len(), 1);
+            let limited = format!("{q} LIMIT 2");
+            CAPPED_PAIRS.set(0);
+            assert_eq!(bag(&g, &limited), expected, "{limited}");
+            assert_eq!(CAPPED_PAIRS.get(), 1, "only the matching language bucket");
+            assert_eq!(assert_on_off_equal(&g, &q), expected);
+        }
+    }
+
+    #[test]
+    fn capped_mixed_filter_checks_the_probe_before_building() {
+        let g = Graph::load_str(
+            "@prefix : <http://ex/> . :l :p 1 . :b :q 1, 2 ; :t 3, 4 .",
+            "turtle",
+        )
+        .unwrap();
+        for (predicate, rows, builds) in [
+            ("?x < 0", 0, 0),
+            ("?x / 0 > 0", 0, 0),
+            ("?x > 0", 2, 1),
+            ("?z = 4", 1, 1),
+            ("?x < 0 || ?z = 4", 1, 1),
+        ] {
+            let q = format!(
+                "{PFX} SELECT * WHERE {{
+                    ex:l ex:p ?x . FILTER({predicate})
+                    ?b ex:q ?y ; ex:t ?z . FILTER(?x = ?y)
+                }} LIMIT 3"
+            );
+            CAPPED_BUILDS.set(0);
+            assert_eq!(assert_on_off_equal(&g, &q).len(), rows, "{q}");
+            assert_eq!(CAPPED_BUILDS.get(), builds, "{q}");
         }
     }
 
