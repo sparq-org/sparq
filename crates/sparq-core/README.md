@@ -63,10 +63,10 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 - **Opt-in native Turtle parser** — the `native-ttl` feature (OFF by default) replaces the oxttl
   Turtle path with a hand-rolled byte-level tokenizer/parser (full grammar: prefixes/base,
   collections, blank-node property lists, predicate-object lists, numeric/boolean/triple-quoted
-  literals, RDF 1.2 reifiers/triple-terms/annotations). It is a byte-identical drop-in — IRI
-  resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
-  full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
-  ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
+  literals, RDF 1.2 reifiers, triple terms and annotations). Both parsers use `oxiri` for IRI
+  resolution. Differential tests and the W3C rdf-turtle suite check parity up to anonymous
+  blank node labels. With `parallel`, large Turtle loads can also use multiple threads when
+  `load_str_with_base` or `parse_to_triples_with_base` supplies the initial base IRI.
 - **Triple-pattern scans** — `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch.
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply

@@ -13,10 +13,8 @@
 //! only permitted difference is the *labels* of ANONYMOUS blank nodes (`[]`, collections `()`, and
 //! `[ … ]` property lists): oxttl mints those as random 128-bit ids, so two oxttl parses of the
 //! same document already differ there — every differential/conformance comparison is therefore
-//! blank-node **isomorphic**. This parser mints labels with a process-global monotonic
-//! seed so independently minted anonymous nodes remain distinct. Turtle does not reserve that
-//! internal label spelling, however, so a deliberately matching user-written `_:label` could
-//! collide in principle.
+//! blank-node **isomorphic**. All chunks of a document share one source of generated labels
+//! whose stem is absent from the document's written blank node labels.
 //!
 //! # How byte-identity is achieved, not re-derived
 //!
@@ -39,7 +37,9 @@
 use crate::dict::{Dict, Id};
 use oxiri::Iri;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDF_FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
@@ -61,11 +61,65 @@ const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#di
 /// bound. Applies to the ONE construct that recurses (nested anonymous blank nodes / collections).
 const MAX_NEST_DEPTH: usize = 128;
 
-/// Parse a whole Turtle document `bytes` into `dict`, resolving relative IRIs against `base`
-/// (`None` = no base; a relative IRI is then an error, matching oxttl). Returns the id-triples or a
-/// parse error carrying a byte offset. This is the entry point the `native-ttl` build routes both
-/// the serial per-chunk worker AND `parse_to_triples_with_base` through.
-pub fn parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
+/// One namespace for the whole document, including all chunks and any serial retry.
+/// Documents without generated blank nodes never need to search for a free stem.
+pub(super) struct BlankNodes<'a> {
+    document: &'a [u8],
+    stem: OnceLock<String>,
+    next: AtomicU64,
+}
+
+impl<'a> BlankNodes<'a> {
+    pub(super) fn new(document: &'a [u8]) -> Self {
+        Self {
+            document,
+            stem: OnceLock::new(),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    fn fresh(&self) -> String {
+        let stem = self.stem.get_or_init(|| {
+            // Written labels have no escapes. Collect possible seed spellings in
+            // one pass, even if many consecutive seeds are taken. Matches inside
+            // strings, comments or IRIs only reserve an extra seed.
+            const PREFIX: &str = "__ttl_anon_";
+            let taken: HashSet<_> = self
+                .document
+                .split(|&c| c == b':')
+                .filter_map(|s| {
+                    s.strip_prefix(PREFIX.as_bytes())?
+                        .split(|&c| c == b'_')
+                        .next()
+                })
+                .collect();
+            static SEED: AtomicU64 = AtomicU64::new(1);
+            loop {
+                let seed = SEED.fetch_add(1, Ordering::Relaxed).to_string();
+                if !taken.contains(seed.as_bytes()) {
+                    break format!("{PREFIX}{seed}_");
+                }
+            }
+        });
+        format!("{stem}{}", self.next.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Parse a whole Turtle document into a fresh blank node scope.
+pub(super) fn parse(
+    bytes: &[u8],
+    base: Option<&str>,
+    dict: &mut Dict,
+) -> Result<Vec<[Id; 3]>, String> {
+    parse_chunk(bytes, base, dict, &BlankNodes::new(bytes))
+}
+
+pub(super) fn parse_chunk(
+    bytes: &[u8],
+    base: Option<&str>,
+    dict: &mut Dict,
+    blanks: &BlankNodes<'_>,
+) -> Result<Vec<[Id; 3]>, String> {
     let base = match base {
         Some(b) => Some(Iri::parse(b.to_string()).map_err(|e| format!("Turtle: invalid base IRI: {}", e))?),
         None => None,
@@ -77,7 +131,7 @@ pub fn parse(bytes: &[u8], base: Option<&str>, dict: &mut Dict) -> Result<Vec<[I
         prefixes: HashMap::new(),
         dict,
         out: Vec::with_capacity(bytes.len() / 40 + 1),
-        bnode_counter: 0,
+        blanks,
     };
     p.document()?;
     Ok(p.out)
@@ -87,13 +141,15 @@ struct Parser<'a, 'd> {
     b: &'a [u8],
     i: usize,
     base: Option<Iri<String>>,
-    prefixes: HashMap<String, String>,
+    // Labels borrow the document or chunk. Namespace IRIs are resolved at
+    // declaration time and must outlive subsequent changes to the running base.
+    prefixes: HashMap<&'a str, String>,
     dict: &'d mut Dict,
     out: Vec<[Id; 3]>,
-    bnode_counter: u64,
+    blanks: &'d BlankNodes<'a>,
 }
 
-impl Parser<'_, '_> {
+impl<'a> Parser<'a, '_> {
     // ---- lexer primitives -------------------------------------------------
 
     #[inline]
@@ -103,19 +159,7 @@ impl Parser<'_, '_> {
 
     /// Skip whitespace and `#`-comments (Turtle comments run to end-of-line).
     fn skip_ws(&mut self) {
-        let n = self.b.len();
-        loop {
-            while self.i < n && matches!(self.b[self.i], b' ' | b'\t' | b'\r' | b'\n') {
-                self.i += 1;
-            }
-            if self.i < n && self.b[self.i] == b'#' {
-                while self.i < n && self.b[self.i] != b'\n' {
-                    self.i += 1;
-                }
-            } else {
-                return;
-            }
-        }
+        self.i = crate::skip_ws_comments(self.b, self.i);
     }
 
     fn err(&self, msg: &str) -> String {
@@ -130,26 +174,17 @@ impl Parser<'_, '_> {
             match self.peek() {
                 None => return Ok(()),
                 Some(b'@') => self.at_directive()?,
-                Some(c) if (c == b'P' || c == b'p') && self.looks_like_sparql_kw(b"prefix") => {
+                Some(b'P' | b'p') if crate::turtle_keyword(&self.b[self.i..], b"prefix") => {
                     self.i += 6; // "PREFIX"
                     self.sparql_prefix()?;
                 }
-                Some(c) if (c == b'B' || c == b'b') && self.looks_like_sparql_kw(b"base") => {
+                Some(b'B' | b'b') if crate::turtle_keyword(&self.b[self.i..], b"base") => {
                     self.i += 4; // "BASE"
                     self.sparql_base()?;
                 }
                 _ => self.statement()?,
             }
         }
-    }
-
-    /// Is the token at the cursor the SPARQL keyword `kw` (case-insensitive) followed by whitespace
-    /// or a `<`/`#`? Used to disambiguate `PREFIX`/`BASE` from a prefixed name like `prefix:x`.
-    fn looks_like_sparql_kw(&self, kw: &[u8]) -> bool {
-        let end = self.i + kw.len();
-        end <= self.b.len()
-            && self.b[self.i..end].eq_ignore_ascii_case(kw)
-            && matches!(self.b.get(end), Some(b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'#'))
     }
 
     /// Exact-case (NOT case-insensitive) keyword match at the cursor, not followed by a name char.
@@ -541,7 +576,7 @@ impl Parser<'_, '_> {
     /// Read the raw (escape-decoded, unresolved) content of an `IRIREF` `<…>`, advancing past `>`.
     /// Rejects the characters the Turtle IRIREF production forbids unescaped (control chars,
     /// spaces, `<>"{}|^\` and backtick), matching oxttl.
-    fn iriref_raw(&mut self) -> Result<String, String> {
+    fn iriref_raw(&mut self) -> Result<Cow<'a, str>, String> {
         if self.peek() != Some(b'<') {
             return Err(self.err("expected '<' to start an IRIREF"));
         }
@@ -556,9 +591,9 @@ impl Parser<'_, '_> {
                     let raw = &self.b[start..self.i];
                     self.i += 1;
                     return match out {
-                        Some(s) => Ok(s),
+                        Some(s) => Ok(Cow::Owned(s)),
                         None => std::str::from_utf8(raw)
-                            .map(|s| s.to_owned())
+                            .map(Cow::Borrowed)
                             .map_err(|_| self.err("invalid UTF-8 in IRIREF")),
                     };
                 }
@@ -610,7 +645,7 @@ impl Parser<'_, '_> {
     /// char (if any) must be a PN_CHARS_BASE (not `_`/digit/`-`/`.`), interior `.` is allowed, but
     /// the label MUST NOT end in `.` — so `invalid.:` is rejected (W3C
     /// `turtle-syntax-bad-missing-ns-dot-end`), matching oxttl.
-    fn pname_ns(&mut self) -> Result<String, String> {
+    fn pname_ns(&mut self) -> Result<&'a str, String> {
         let start = self.i;
         // Empty prefix (`:`) is legal (the default namespace).
         if self.peek() != Some(b':') {
@@ -637,8 +672,7 @@ impl Parser<'_, '_> {
             return Err(self.err("expected ':' terminating a prefix name"));
         }
         let ns = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?
-            .to_owned();
+            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?;
         self.i += 1; // ':'
         Ok(ns)
     }
@@ -649,7 +683,7 @@ impl Parser<'_, '_> {
         let local = self.pn_local()?;
         let namespace = self
             .prefixes
-            .get(&ns)
+            .get(ns)
             .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
         // The expanded IRI is `namespace + local` — Turtle does NOT re-resolve prefixed names against
         // the base (the namespace was already resolved when the @prefix was declared), matching oxttl.
@@ -791,23 +825,8 @@ impl Parser<'_, '_> {
         Ok(self.dict.intern_blank(label))
     }
 
-    /// Mint a fresh anonymous blank node id. The label embeds a PROCESS-GLOBAL monotonic
-    /// seed (not just a per-parse counter) so that two chunks parsed independently by the parallel
-    /// loader — each a fresh [`Parser`] — never mint the SAME anon label and get wrongly unified by
-    /// the label-based dict merge. Its spelling uses legal Turtle `PN_CHARS`, so it is not
-    /// structurally disjoint from a deliberately matching user-written `_:label`. This mirrors
-    /// oxttl's random-128-bit anonymous ids for the operational requirement: distinct anon nodes
-    /// stay distinct across chunk boundaries, and no anon node crosses a chunk boundary anyway (a
-    /// `[]`/`()` nest is confined to one statement). Two ground-equal documents parsed twice differ
-    /// only in these labels, exactly as two oxttl parses do — every comparison is
-    /// blank-node-isomorphic.
     fn fresh_blank(&mut self) -> Id {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEED: AtomicU64 = AtomicU64::new(0);
-        let g = SEED.fetch_add(1, Ordering::Relaxed);
-        self.bnode_counter += 1;
-        let label = format!("__ttl_anon_{}_{}", g, self.bnode_counter);
-        self.dict.intern_blank(&label)
+        self.dict.intern_blank(&self.blanks.fresh())
     }
 
     /// `blankNodePropertyList ::= '[' predicateObjectList ']'` and the bare `[]` anon node. Returns
@@ -1000,7 +1019,7 @@ impl Parser<'_, '_> {
                 let local = self.pn_local()?;
                 let namespace = self
                     .prefixes
-                    .get(&ns)
+                    .get(ns)
                     .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
                 Ok(format!("{}{}", namespace, local))
             }
