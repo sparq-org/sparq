@@ -24,6 +24,8 @@ record under each suite. The paper's Q1 asks whether **any** payment was
 returned. The complete June–August 2026 record yields false. The positive ASK
 with a numeric filter yields true. The record contains the bank's completeness
 assertion. Q1 itself tests payment status and does not establish completeness.
+The zkRDF row refuses Q1 with `ZkRdf(FalseAsk)` because a disclosed view cannot
+establish absence. It accepts the positive ASK with the amount hidden.
 
 Each query has one request. Each row models a separate verifier experiment so
 each can accept the same challenge once. The byte column measures the entire
@@ -40,6 +42,7 @@ All method names below have prefix `urn:sparq:vcq:method:`.
 | `risc0-authenticated-rdf:v5` | `ZkVm::new` | Hidden, pinned image and succinct receipt, default graph only |
 | `full-disclosure:v1` | `FullDisclosure` | Disclosed, complete `eddsa-rdfc-2022` credentials |
 | `selective-disclosure:v1` | `SelectiveDisclosure` | Disclosed, derived `ecdsa-sd-2023` statements |
+| `zkrdf:v1` | `ZkRdf` | Disclosed, BBS-authenticated view with hidden terms and range proofs |
 | `development-replay:v5` | `ZkVm::development` | Disclosed, native guest relation replay with the entire witness, no receipt |
 
 To enable receipts, build the local helper with the
@@ -65,7 +68,7 @@ encoded size before parsing, the SHA-256 digest of RDFC-1.0 request RDF, validit
 window, challenge, audience, method, key and parameters, optional commitment,
 mode, result form and row bound. It checks the evidence and time before consuming
 the challenge. The circuit checks revealed signatures through its native verifier.
-The outer digest serves as the circuit's inner challenge and the guest's nonce.
+The outer digest serves as the circuit and zkRDF challenge and the guest's nonce.
 The circuit uses its compiled verification key and a digest of plan and bounds.
 The guest pin contains eight little-endian image ID words. The disclosure
 methods use the request's issuer keys directly and an empty method key.
@@ -75,7 +78,9 @@ rejects additional required checks. ASK and unordered SELECT use a restricted
 SPARQL fragment with basic patterns, joins, unions and comparisons. SELECT cells
 are RDF term strings or null. Backend admission and capacity limits also apply.
 
-Both disclosure methods authenticate each credential before local evaluation.
+### Full disclosure and ECDSA selective disclosure
+
+These methods authenticate each credential before local evaluation.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
@@ -97,3 +102,18 @@ world. A nonempty SELECT can omit other solutions. This method refuses negative
 ASK answers, empty SELECT results and absence-sensitive algebra such as MINUS,
 OPTIONAL, NOT EXISTS and aggregation with `RequiresCompleteDataset`. Neither
 disclosure method supplies zero knowledge or holder authentication.
+
+### zkRDF
+
+Use [`sparq_zkrdf::issue`](../../crates/sparq-zkrdf/README.md) on ground N-Triples
+and put the credentials in `Wallet::zkrdf`. Supply trusted `Key::Bbs` keys in
+the request. The adapter orders these keys by verification method IRI for the
+view's issuer indices. It passes the audience, query and limits to the native
+verifier and compares the verified result and view commitment with the envelope.
+
+The method supports positive basic graph patterns over the default graph,
+including hidden joins and integer or date bounds. The verifier learns statement
+positions, issuer indices, predicates, visible terms, equality patterns and bounds.
+SELECT preserves the projected bag over the holder-selected view. Hidden claims
+can add solutions. The commitment covers only that view, including its fresh
+placeholders. `Options::salt` has no effect on it.
