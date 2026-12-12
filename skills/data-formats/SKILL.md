@@ -26,32 +26,6 @@ loaders live in `sparq-core`; the binary HDT archive format (including content-s
 > formatter) and JSON-LD (`graph_to_jsonld_pretty`); the N-Triples writer (`triples_to_ntriples`)
 > is always on. See recipe 6.
 
-## Ordered index scans
-
-For a batch of sorted dictionary IDs, call `graph.store().scan_sorted_borrowed(&pattern, col)`.
-Use a pattern of three `Option<Id>` values in subject, predicate, object order.
-Leave the batch column unbound (`None`) and pass its position (0, 1 or 2) as `col`.
-On `Some(scan)`, the rows are borrowed in index order. The batch column immediately
-follows the constant prefix. Use `scan.to_spo(row)` to recover canonical triples.
-An empty `scan.rows` means the pattern has no matches.
-On `None`, bind each key in the pattern and call `scan` separately. The borrowed
-path declines pending updates, compressed indexes, unavailable orders and invalid
-or bound columns before materializing any rows.
-
-`graph.store().scan_order(&pattern, Some(col))` returns the permutation that
-`scan_sorted` would use, including its fallback when that order is unavailable.
-Pass `None` for the ordinary `scan` order. This reads only index metadata.
-
-With `mmap`, SPO, POS and OSP must agree on the base row count. A compact writer
-leaves the other slots empty. Current writers append `SPQPERM1` after the counted
-records in `predstats.bin`. Without this marker, readers use only the three
-required orders because earlier compact updates could leave obsolete optional
-orders of the same length. A full writer restores all six orders on save or
-base rewrite, deriving missing orders from the required indexes one at a time.
-This adds sorting and temporary memory during migration. To prepare a legacy
-store for use by an older full reader, use a full build to save it into a fresh
-directory.
-
 ## Literal validity and cache eligibility
 
 RDF ingestion preserves ill-typed literals. To check numeric datatype

@@ -68,7 +68,3 @@ rustc-hash.workspace = true
 [dev-dependencies]
 proptest = "1"
 serde_json = "1"
-
-# Exercise scan-order fallback on persisted legacy graphs in native tests.
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-sparq-core = { path = "../sparq-core", version = "0.1.8", features = ["mmap"] }

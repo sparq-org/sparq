@@ -5,36 +5,22 @@ use sparq_core::store::{Perm, BUILT};
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
-    static OBSERVED: std::cell::Cell<(usize, usize)> = const {
-        std::cell::Cell::new((0, 0))
+    static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
+        std::cell::RefCell::new((0, Vec::new()))
     };
 }
 
 pub(super) fn observe_sort() {
-    OBSERVED.with(|state| {
-        let (sorts, scans) = state.get();
-        state.set((sorts + 1, scans));
-    });
+    OBSERVED.with_borrow_mut(|state| state.0 += 1);
 }
 
-pub(super) fn observe_scan() {
-    OBSERVED.with(|state| {
-        let (sorts, scans) = state.get();
-        state.set((sorts, scans + 1));
-    });
+pub(super) fn observe_scan(perm: Perm) {
+    OBSERVED.with_borrow_mut(|state| state.1.push(perm));
 }
 
 fn take_observed() -> (usize, usize) {
-    OBSERVED.with(|state| state.replace((0, 0)))
-}
-
-// A predicate-bound range can be borrowed in subject order only with PSO.
-fn subject_scans(distinct: usize) -> usize {
-    if BUILT.contains(&Perm::Pso) {
-        distinct.min(1)
-    } else {
-        distinct
-    }
+    let (sorts, scans) = OBSERVED.take();
+    (sorts, scans.len())
 }
 
 /// `ex:n2` carries TWO ages, so one run must fan out to two matches.
@@ -86,7 +72,7 @@ fn scrambled_result_is_sorted_in_place_and_preserves_the_bag() {
     let rows: Vec<Row> = subjects.iter().map(|&s| Row::from_slice(&[s])).collect();
     take_observed();
     let got = run(&g, rows, None);
-    assert_eq!(take_observed(), (1, subject_scans(3)));
+    assert_eq!(take_observed(), (1, 3));
     assert!(got.is_sorted_by_key(|row| row.0));
 
     assert_eq!(got.len(), 5, "n1 twice, n2 twice (two ages), n3 once: {:?}", got);
@@ -102,7 +88,7 @@ fn presorted_result_takes_the_no_sort_path_with_the_same_bag() {
     let rows: Vec<Row> = subjects.iter().map(|&s| Row::from_slice(&[s])).collect();
     take_observed();
     let got = run(&g, rows, Some(Variable::new("k").unwrap()));
-    assert_eq!(take_observed(), (0, subject_scans(3)));
+    assert_eq!(take_observed(), (0, 3));
 
     let mut sorted = got.clone();
     sorted.sort_unstable();
@@ -121,7 +107,7 @@ fn stale_sorted_by_sorts_before_grouping() {
     let rows = subjects.iter().map(|&s| Row::from_slice(&[s])).collect();
     take_observed();
     let mut got = run(&g, rows, Some(Variable::new("k").unwrap()));
-    assert_eq!(take_observed(), (1, subject_scans(2)));
+    assert_eq!(take_observed(), (1, 2));
     got.sort_unstable();
     assert_eq!(got, expected(&g, &subjects));
 }
@@ -155,83 +141,27 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
     take_observed();
     let sorted = crate::query(&g, SORTED_QUERY).unwrap();
     // Only PSO can sort the predicate-bound seed by its shared subject key.
-    let expected = if BUILT.contains(&Perm::Pso) { (0, 1) } else { (1, 32) };
-    assert_eq!(take_observed(), expected, "seed grouping must match the available index order");
+    // The bound payload probe uses SPO in both builds, so it stays per key.
+    let expected = (usize::from(!BUILT.contains(&Perm::Pso)), 32);
+    assert_eq!(
+        take_observed(),
+        expected,
+        "seed grouping must match the available index order"
+    );
     assert_eq!(sorted.rows.len(), 64, "each seed has two payload matches");
     take_observed();
     let filtered = crate::query(&g, FILTER_QUERY).unwrap();
-    assert_eq!(take_observed(), (1, subject_scans(32)), "rank-filter seed must be sorted");
+    assert_eq!(take_observed(), (1, 32), "rank-filter seed must be sorted");
     assert_eq!(query_bag(sorted), query_bag(filtered));
 }
 
 #[test]
-fn compact_archive_declines_missing_ops_and_probes_both_predicates() {
-    check_archive(false);
-}
-
-#[test]
-fn legacy_compact_replacement_does_not_batch_stale_ops() {
-    check_archive(true);
-}
-
-fn check_archive(replace: bool) {
-    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:root ex:wants ex:p, ex:q .\n");
-    let mut expected = Vec::new();
+fn predicate_runs_keep_bound_pos_probes_even_when_ops_is_available() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:root ex:wants ex:p, ex:q, ex:r .\n");
     for i in 0..32 {
-        ttl.push_str(&format!("ex:s{i} ex:p ex:o ; ex:q ex:o .\n"));
-        for prop in ["p", "q"] {
-            let subject = if replace && prop == "p" && i == 0 {
-                "new".to_owned()
-            } else {
-                format!("s{i}")
-            };
-            expected.push((format!("<http://ex/{prop}>"), format!("<http://ex/{subject}>")));
-        }
+        ttl.push_str(&format!("ex:s{i} ex:p ex:o ; ex:q ex:o ; ex:r ex:o .\n"));
     }
-    expected.sort_unstable();
-    let tmp = std::env::temp_dir().join(format!("sparq-bind-compact-{}-{replace}", std::process::id()));
-    std::fs::create_dir(&tmp).unwrap();
-    let dir = tmp.join("store");
-    let mut graph = Graph::load_str(&ttl, "turtle").unwrap();
-    let optional = [Perm::Sop, Perm::Pso, Perm::Ops];
-    if replace {
-        // Reproduce the old compact updater's image, including its unversioned
-        // statistics and the previous full writer's unchanged optional orders.
-        let original = tmp.join("original");
-        graph.save(&original).unwrap();
-        let triple = |s: &str| {
-            [s, "p", "o"].map(|v| Term::NamedNode(NamedNode::new(format!("http://ex/{v}")).unwrap()))
-        };
-        graph.apply_delta(&[triple("new")], &[triple("s0")]).unwrap();
-        graph.save(&dir).unwrap();
-        check_archive_pairs(&dir, &expected, BUILT.contains(&Perm::Ops));
-        let base_len = std::fs::metadata(dir.join("perm0.bin")).unwrap().len();
-        for perm in optional {
-            let file = format!("perm{}.bin", perm as usize);
-            let copied = std::fs::copy(original.join(&file), dir.join(file)).unwrap();
-            assert_eq!(copied, if BUILT.contains(&perm) { base_len } else { 0 });
-        }
-        use_legacy_stats(&dir);
-    } else {
-        graph.save(&dir).unwrap();
-        for perm in optional {
-            std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
-        }
-    }
-    check_archive_pairs(&dir, &expected, false);
-    std::fs::remove_dir_all(tmp).unwrap();
-}
-
-fn use_legacy_stats(dir: &std::path::Path) {
-    let stats = dir.join("predstats.bin");
-    let bytes = std::fs::read(&stats).unwrap();
-    let count = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-    std::fs::write(stats, &bytes[..8 + 28 * count]).unwrap();
-}
-
-fn check_archive_pairs(dir: &std::path::Path, expected: &[(String, String)], batch: bool) {
-    let g = Graph::open(dir).unwrap();
-    let o = id(&g, "http://ex/o");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
     take_observed();
     let result = crate::query(
         &g,
@@ -239,6 +169,11 @@ fn check_archive_pairs(dir: &std::path::Path, expected: &[(String, String)], bat
         ex:root ex:wants ?prop . ?subject ?prop ex:o . }",
     )
     .unwrap();
+    assert_eq!(
+        OBSERVED.take().1,
+        [Perm::Pos; 3],
+        "each predicate needs its own POS probe"
+    );
     let mut got: Vec<_> = result
         .rows
         .iter()
@@ -250,9 +185,51 @@ fn check_archive_pairs(dir: &std::path::Path, expected: &[(String, String)], bat
         })
         .collect();
     got.sort_unstable();
+    let mut expected = Vec::new();
+    for prop in ["p", "q", "r"] {
+        for i in 0..32 {
+            expected.push((format!("<http://ex/{prop}>"), format!("<http://ex/s{i}>")));
+        }
+    }
+    expected.sort_unstable();
     assert_eq!(got, expected);
-    assert_eq!(g.store().scan_sorted_borrowed(&[None, None, Some(o)], 1).is_some(), batch);
-    assert_eq!(take_observed().1, if batch { 1 } else { 2 }, "OPS batch or two POS probes");
+}
+
+#[test]
+fn identity_projection_reuses_join_rows_only_for_the_same_columns() {
+    let g = Graph::load_str(TTL, "turtle").unwrap();
+    let key = Variable::new("key").unwrap();
+    let value = Variable::new("value").unwrap();
+    let missing = Variable::new("missing").unwrap();
+    let n2 = id(&g, "http://ex/n2");
+    let input = Bindings::unsorted(vec![key.clone()], vec![Row::from_slice(&[n2]); 2]);
+    let joined = bind_join(
+        &g,
+        input,
+        &[None, Some(id(&g, "http://ex/age")), None],
+        &[Some(key.clone()), None, Some(value.clone())],
+        0,
+        0,
+        None,
+    )
+    .unwrap();
+    let buffer = joined.rows.as_ptr();
+    let same = project_bindings(joined, &[key.clone(), value.clone()]);
+    assert_eq!(same.rows.as_ptr(), buffer);
+    assert_eq!(same.rows.len(), 4);
+    let expected: Vec<_> = same
+        .rows
+        .iter()
+        .map(|row| Row::from_slice(&[row[1], n2]))
+        .collect();
+    let swapped = project_bindings(same, &[value, key.clone()]);
+    assert_eq!(swapped.rows, expected);
+    let repeated = project_bindings(swapped, &[key.clone(), key.clone()]);
+    assert_eq!(repeated.rows, vec![Row::from_slice(&[n2, n2]); 4]);
+    let extended = project_bindings(repeated, &[key.clone(), missing]);
+    assert_eq!(extended.rows, vec![Row::from_slice(&[n2, NO_ID]); 4]);
+    let reduced = project_bindings(extended, &[key]);
+    assert_eq!(reduced.rows, vec![Row::from_slice(&[n2]); 4]);
 }
 
 #[test]
@@ -267,13 +244,32 @@ fn last_run_is_budgeted_at_join_width_before_residual_filter() {
     let query = "PREFIX ex: <http://ex/> SELECT ?key ?rank ?value WHERE {
         { ?key ex:seed ?rank . FILTER(?rank >= 0) }
         ?key ex:payload ?value . FILTER(?value = ?rank) }";
-    for (g, scans) in [
-        (Graph::load_str(&ttl, "turtle").unwrap(), subject_scans(2)),
-        (Graph::load_str_compressed(&ttl, "turtle").unwrap(), 2),
+    for g in [
+        Graph::load_str(&ttl, "turtle").unwrap(),
+        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
     ] {
         assert!(id(&g, "http://ex/a") < id(&g, "http://ex/b"));
-        check_join_budget(&g, query, 33, 3, 10, scans);
+        check_join_budget(&g, query, 33, 3, 10, 2);
     }
+}
+
+#[test]
+fn last_batched_object_run_is_budgeted_before_residual_filter() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> .
+        ex:a ex:seed ex:s0 . ex:b ex:seed ex:s0 . ex:c ex:seed ex:s1 .
+        ex:s2 ex:payload ex:a, ex:b .\n",
+    );
+    for i in 1..=32 {
+        ttl.push_str(&format!("ex:s{i} ex:payload ex:c .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let last = id(&g, "http://ex/c");
+    assert!(id(&g, "http://ex/a") < last && id(&g, "http://ex/b") < last);
+    let query = "PREFIX ex: <http://ex/> SELECT ?key ?rank ?value WHERE {
+        ?key ex:seed ?rank . ?value ex:payload ?key . FILTER(?value = ?rank) }";
+    // Three keys use one bound POS probe and one borrowed POS range.
+    check_join_budget(&g, query, 34, 3, 10, 2);
 }
 
 #[test]
@@ -291,12 +287,12 @@ fn hash_after_bind_charges_the_last_probe_before_filtering() {
         { ?s ex:seed ?rank . FILTER(?rank >= 0) }
         ?s ex:payload ?key . ?key ex:other ?v . FILTER(?rank = ?v) }";
     // The bind produces 17 rows. The final ex:y probe takes 92 rows to 104.
-    for (g, scans) in [
-        (Graph::load_str(&ttl, "turtle").unwrap(), subject_scans(2)),
-        (Graph::load_str_compressed(&ttl, "turtle").unwrap(), 2),
+    for g in [
+        Graph::load_str(&ttl, "turtle").unwrap(),
+        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
     ] {
         // The DP tree uses generic joins and never runs the bind kernel.
-        let check = || check_join_budget(&g, query, 104, 4, 96, scans);
+        let check = || check_join_budget(&g, query, 104, 4, 96, 2);
         #[cfg(feature = "dp-planner")]
         crate::without_dp_planner(check);
         #[cfg(not(feature = "dp-planner"))]
@@ -305,24 +301,17 @@ fn hash_after_bind_charges_the_last_probe_before_filtering() {
 }
 
 #[test]
-fn legacy_hash_instead_of_subject_merge_charges_the_whole_join() {
-    let tmp = std::env::temp_dir().join(format!("sparq-legacy-budget-{}", std::process::id()));
-    std::fs::create_dir(&tmp).unwrap();
-    let dir = tmp.join("store");
-    let graph = Graph::load_str(
+fn object_filtered_seed_forces_hash_and_charges_the_whole_join() {
+    let g = Graph::load_str(
         "@prefix ex: <http://ex/> .
         ex:a ex:p 1,2,3,4,5 ; ex:q 1,2,3,4,5 . ex:b ex:p 0 ; ex:q 0 .",
         "ttl",
     )
     .unwrap();
-    graph.save(&dir).unwrap();
-    use_legacy_stats(&dir);
-    let g = Graph::open(&dir).unwrap();
+    // Sorting the seed by ?x prevents a merge on ?s in either index layout.
     let query = "PREFIX ex: <http://ex/> SELECT ?s ?x ?y WHERE {
-        ?s ex:p ?x . ?s ex:q ?y . FILTER(?x + ?y = 0) }";
+        ?s ex:p ?x . ?s ex:q ?y . FILTER(?x >= 0) FILTER(?x + ?y = 0) }";
     check_join_budget(&g, query, 26, 3, 22, 0);
-    drop(g);
-    std::fs::remove_dir_all(tmp).unwrap();
 }
 
 fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usize, scans: usize) {
@@ -361,7 +350,7 @@ fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
         take_observed();
         let err = crate::query_with_budget(&g, query, &limit).unwrap_err();
         assert_eq!(err, "query budget exceeded (max-rows)");
-        assert_eq!(take_observed(), (sorts, subject_scans(21)));
+        assert_eq!(take_observed(), (sorts, 21));
         assert_eq!(
             crate::query(&g, query).unwrap().rows.len(),
             64,
@@ -525,7 +514,7 @@ fn randomized_differential_vs_naive_reference() {
         assert_eq!(run_multiset(&g, rows.clone(), age, true), want, "claimed-sorted branch, seed {}", seed);
         assert_eq!(
             take_observed(),
-            (usize::from(!is_sorted), subject_scans(distinct))
+            (usize::from(!is_sorted), distinct)
         );
         stale_cases += usize::from(!is_sorted);
 
@@ -571,16 +560,18 @@ fn filtered_object_runs_decline_compression_and_pending_updates() {
     // POS is built even in compact mode. Duplicate age 20 must fan out
     // across both subjects after the update. Filter out n3's age 30.
     for (g, scans, changed) in [
-        (Graph::load_str(TTL, "turtle").unwrap(), 1, false),
-        (Graph::load_str_compressed(TTL, "turtle").unwrap(), 3, false),
-        (updated, 3, true),
+        (Graph::load_str(TTL, "turtle").unwrap(), 2, false),
+        (Graph::load_str_compressed(TTL, "turtle").unwrap(), 4, false),
+        (updated, 4, true),
     ] {
         let key = Variable::new("age").unwrap();
         let subject = Variable::new("person").unwrap();
         let ten = g.id_of(&Literal::from(10).into()).unwrap();
         let twenty = g.id_of(&Literal::from(20).into()).unwrap();
         let thirty = g.id_of(&Literal::from(30).into()).unwrap();
-        let rows = [twenty, thirty, ten, twenty].map(|v| Row::from_slice(&[v]));
+        // The first probe misses, so even the updated graph lends that
+        // empty range. Later keys intersect the pending changes.
+        let rows = [twenty, thirty, NO_ID, ten, twenty].map(|v| Row::from_slice(&[v]));
         let result = Bindings::unsorted(vec![key.clone()], rows.into());
         let pat = [None, Some(id(&g, "http://ex/age")), None];
         #[cfg(feature = "zk")]
@@ -666,15 +657,22 @@ fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
             take_observed();
             let mut out = bind_join(&g, result, &pat, &pos_vars, 0, pp, None).unwrap();
             let prefix = pat.iter().flatten().count();
-            let ordered = BUILT.iter().any(|perm| {
-                let order = perm.order();
-                order[prefix] == pp && order[..prefix].iter().all(|&i| pat[i].is_some())
-            });
+            // Use an actual bound probe as the order oracle. The batch
+            // may only widen its range if the key follows all constants.
+            let mut bound = pat;
+            bound[pp] = Some(hit[pp]);
+            let perm = g.store().scan(&bound).perm;
             keys.sort_unstable();
             keys.dedup();
+            let scans = if perm.order()[prefix] == pp {
+                2
+            } else {
+                keys.len()
+            };
             assert_eq!(
-                take_observed(),
-                (1, if ordered { 1 } else { keys.len() })
+                OBSERVED.take(),
+                (1, vec![perm; scans]),
+                "key {pp}, pattern {pat:?}"
             );
             out.rows.sort_unstable();
             want.sort_unstable();

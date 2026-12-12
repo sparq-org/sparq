@@ -26,7 +26,7 @@ pub enum Perm {
     Ops,
 }
 
-/// Built orders (see [`TripleStore::scan_order`] for availability). All six give every triple
+/// The permutations actually built and searched. The full six give every triple
 /// pattern a sorted scan in the order any merge join wants. The `compact-index` set
 /// {SPO, POS, OSP} still answers EVERY triple pattern from one index (SPO→S*/SP*,
 /// POS→P*/PO*, OSP→O*/OS*) at half the memory, at the cost of some merge joins (and
@@ -37,7 +37,7 @@ pub enum Perm {
 #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
 pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
 #[cfg(any(target_arch = "wasm32", feature = "compact-index"))]
-pub const BUILT: &[Perm] = REQUIRED;
+pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
 
 impl Perm {
     pub const ALL: [Perm; 6] = [Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
@@ -497,14 +497,6 @@ fn radix_sort_rows_by_col0(v: &mut Vec<[Id; 3]>) {
     }
 }
 
-#[cfg(any(feature = "mmap", target_arch = "wasm32", feature = "compact-index"))]
-const REQUIRED: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
-
-// Appended after the counted predstats records. Old readers ignore the tail and
-// old writers replace this file on every base rewrite, dropping the guarantee.
-#[cfg(feature = "mmap")]
-const PERM_VERSION: u64 = u64::from_le_bytes(*b"SPQPERM1");
-
 /// The DERIVATION PLAN (sq-dzfzq): waves of `(source, destination)` permutation pairs.
 /// SPO is built once by the full 12-digit [`radix_sort_rows`] + the ONE dedup; every other
 /// [`BUILT`] permutation is then DERIVED from an already-materialised one by a column
@@ -752,7 +744,7 @@ impl TripleStore {
     /// under its lock, through [`Graph::save`](crate::Graph::save) and the builders.
     #[cfg(feature = "mmap")]
     pub(crate) fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.save_with(dir, false, None)
+        self.save_with(dir, false)
     }
 
     /// Like [`save`](Self::save) but writes each permutation BLOCK-COMPRESSED (the
@@ -761,76 +753,31 @@ impl TripleStore {
     /// raw directories keep working and the two formats can be mixed.
     #[cfg(feature = "mmap")]
     pub(crate) fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.save_with(dir, true, None)
-    }
-
-    /// Copy unchanged indexes verbatim during clean migration. Reconstruct
-    /// any missing orders in the same storage mode as the required base.
-    #[cfg(feature = "mmap")]
-    pub(crate) fn copy_base_permutations(
-        &self,
-        base: &std::path::Path,
-        staged: &std::path::Path,
-    ) -> std::io::Result<()> {
-        debug_assert!(self.overlay.is_none());
-        let compressed = matches!(self.perms[Perm::Spo as usize], PermData::Compressed(_));
-        self.save_with(staged, compressed, Some(base))
+        self.save_with(dir, true)
     }
 
     #[cfg(feature = "mmap")]
-    fn save_with(
-        &self,
-        dir: &std::path::Path,
-        compressed: bool,
-        copy_from: Option<&std::path::Path>,
-    ) -> std::io::Result<()> {
+    fn save_with(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        for perm in Perm::ALL {
-            let name = format!("perm{}.bin", perm as usize);
-            let path = dir.join(&name);
-            if !BUILT.contains(&perm) {
-                crate::write_fresh(&path, &[])?;
-                continue;
-            }
-            let source = if self.complete_index(perm) {
-                // On an empty base even an ignored slot has the right length
-                // in memory. Its file can still contain obsolete rows.
-                if let Some(base) = copy_from.filter(|_| self.perms[perm as usize].len() != 0) {
-                    let mut file = std::fs::File::open(base.join(name))?;
-                    let mut target = crate::FreshFile::create(&path)?;
-                    std::io::copy(&mut file, &mut target)?;
-                    target.commit()?;
-                    continue;
-                }
-                perm
-            } else {
-                // Old full readers trust all six slots. Rebuild an unavailable
-                // order from a required index with the same trailing column
-                // order, then fold in the overlay exactly once.
-                match perm {
-                    Perm::Sop => Perm::Osp,
-                    Perm::Pso => Perm::Spo,
-                    Perm::Ops => Perm::Pos,
-                    _ => unreachable!("required indexes are complete at open"),
-                }
-            };
+        for (i, p) in self.perms.iter().enumerate() {
             // Raw modes borrow zero-copy; a compressed perm is decoded back to raw rows so
             // `save` is total (e.g. a `load_str_compressed` graph can still be persisted).
-            let p = &self.perms[source as usize];
             let rows: std::borrow::Cow<[[Id; 3]]> = match p {
                 PermData::Compressed(c) => std::borrow::Cow::Owned(c.decode_all()),
                 _ => std::borrow::Cow::Borrowed(p.as_slice()),
             };
-            let rows = if source == perm {
-                rows
-            } else {
-                std::borrow::Cow::Owned(Self::derive_perm(&rows, source, perm))
+            // A pending delta-overlay is FOLDED into every BUILT permutation on save, so
+            // the persisted base always reflects the full current state (unbuilt perms
+            // stay empty). The in-memory overlay is untouched (`save` takes `&self`).
+            let rows: std::borrow::Cow<[[Id; 3]]> = match &self.overlay {
+                Some(ov) if BUILT.contains(&Perm::ALL[i]) => {
+                    std::borrow::Cow::Owned(ov.merge(&rows, Perm::ALL[i], [Id::MIN; 3], [Id::MAX; 3]))
+                }
+                _ => rows,
             };
-            let rows = match &self.overlay {
-                Some(ov) => std::borrow::Cow::Owned(ov.merge(&rows, perm, [Id::MIN; 3], [Id::MAX; 3])),
-                None => rows,
-            };
+            let path = dir.join(format!("perm{i}.bin"));
             if compressed && !rows.is_empty() {
+                // Unbuilt (empty) permutations stay raw-empty so `open` skips them by size.
                 // sq-7d3dj.32.2.7: `encode_emit` honours the emit-format config gate —
                 // `SPQCPRM1` by default, `SPQCPRM2` only when a `spqcprm2` build has opted in.
                 let mut w = std::io::BufWriter::new(crate::FreshFile::create(&path)?);
@@ -845,6 +792,24 @@ impl TripleStore {
         self.save_pred_stats(dir)
     }
 
+    /// Copies the unchanged indexes into a staged base without decoding them.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn copy_base_permutations(
+        &self,
+        base: &std::path::Path,
+        staged: &std::path::Path,
+    ) -> std::io::Result<()> {
+        debug_assert!(self.overlay.is_none());
+        for i in 0..Perm::ALL.len() {
+            let name = format!("perm{i}.bin");
+            let mut source = std::fs::File::open(base.join(&name))?;
+            let mut target = crate::FreshFile::create(&staged.join(name))?;
+            std::io::copy(&mut source, &mut target)?;
+            target.commit()?;
+        }
+        self.save_pred_stats(staged)
+    }
+
     /// Persists per-predicate statistics in ascending predicate-ID order.
     ///
     /// This lets `open` avoid re-scanning the POS/PSO indexes
@@ -854,7 +819,7 @@ impl TripleStore {
     /// # Errors
     /// Returns an error if creating, writing, or flushing the statistics file fails.
     #[cfg(feature = "mmap")]
-    fn save_pred_stats(&self, dir: &std::path::Path) -> std::io::Result<()> {
+    pub(crate) fn save_pred_stats(&self, dir: &std::path::Path) -> std::io::Result<()> {
         use std::io::Write;
         let mut w = std::io::BufWriter::new(crate::FreshFile::create(&dir.join("predstats.bin"))?);
         w.write_all(&(self.pred_stats.len() as u64).to_le_bytes())?;
@@ -868,14 +833,13 @@ impl TripleStore {
             w.write_all(&(s.ndv_subj as u64).to_le_bytes())?;
             w.write_all(&(s.ndv_obj as u64).to_le_bytes())?;
         }
-        w.write_all(&PERM_VERSION.to_le_bytes())?;
         crate::commit_fresh(w)
     }
 
-    /// Load the counted records and whether the writer maintained optional
-    /// indexes. A missing trailer still leaves usable statistics.
+    /// Loads persisted per-predicate stats (written by [`save_pred_stats`]); `None` if the
+    /// file is absent (an older saved dir) so the caller falls back to recomputing.
     #[cfg(feature = "mmap")]
-    fn load_pred_stats(dir: &std::path::Path) -> Option<(FxHashMap<Id, PredStat>, bool)> {
+    fn load_pred_stats(dir: &std::path::Path) -> Option<FxHashMap<Id, PredStat>> {
         use std::io::Read;
         let mut r = std::io::BufReader::new(std::fs::File::open(dir.join("predstats.bin")).ok()?);
         fn rd8(r: &mut impl Read) -> Option<u64> {
@@ -915,51 +879,22 @@ impl TripleStore {
             let ndv_obj = rd8(&mut r)? as usize;
             stats.insert(p, PredStat { count, ndv_subj, ndv_obj });
         }
-        Some((stats, rd8(&mut r) == Some(PERM_VERSION)))
-    }
-
-    /// Finalize an external sort from its freshly written orders, even when
-    /// replacing an existing image with different indexes or statistics.
-    #[cfg(feature = "mmap")]
-    pub(crate) fn finish_external(dir: &std::path::Path) -> std::io::Result<()> {
-        for perm in Perm::ALL {
-            if !BUILT.contains(&perm) {
-                crate::write_fresh(&dir.join(format!("perm{}.bin", perm as usize)), &[])?;
-            }
-        }
-        Self::open_base(dir, None, None, BUILT)?.save_pred_stats(dir)
+        Some(stats)
     }
 
     /// Opens permutations from `dir` (written by [`Graph::save`](crate::Graph::save)),
     /// owning small files and mapping larger files. For mapped indexes the OS
     /// pages in only the ranges a query touches, so datasets larger than RAM are
-    /// queryable. Missing per-predicate statistics are recomputed from the indexes.
+    /// queryable. Per-predicate stats are recomputed from the mapped POS/PSO indexes.
     ///
     /// Crate-internal: a store's files are opened only by its [`Graph`](crate::Graph), under the
     /// directory's lock, and `pin` (that lock) is kept with the mappings for as long as they,
     /// or any fork of them, live.
     #[cfg(feature = "mmap")]
     pub(crate) fn open(dir: &std::path::Path, pin: crate::dir_lock::Pin) -> std::io::Result<Self> {
-        // Old compact updaters could leave SOP, PSO and OPS from the
-        // previous base even after a replacement preserved the row count.
-        let (stats, orders) = match Self::load_pred_stats(dir) {
-            Some((stats, true)) => (Some(stats), BUILT),
-            Some((stats, false)) => (Some(stats), REQUIRED),
-            None => (None, REQUIRED),
-        };
-        Self::open_base(dir, pin, stats, orders)
-    }
-
-    #[cfg(feature = "mmap")]
-    fn open_base(
-        dir: &std::path::Path,
-        pin: crate::dir_lock::Pin,
-        stats: Option<FxHashMap<Id, PredStat>>,
-        orders: &[Perm],
-    ) -> std::io::Result<Self> {
         let mut perms: [PermData; 6] = std::array::from_fn(|_| PermData::default());
-        for &perm in orders {
-            let path = dir.join(format!("perm{}.bin", perm as usize));
+        for (i, slot) in perms.iter_mut().enumerate() {
+            let path = dir.join(format!("perm{i}.bin"));
             let backing = crate::backing::Backing::open(&path)?;
             if backing.is_empty() {
                 continue; // an empty (unbuilt, e.g. compact-index) permutation
@@ -970,17 +905,11 @@ impl TripleStore {
             // sq-7d3dj.32.2.7: both magics route to `from_backing`, which re-checks the
             // magic and picks the V1/V2 decode reader — a V1 file decodes byte-identically
             // forever. Compressed perms are served lazily, block-wise from the backing.
-            perms[perm as usize] = if backing.len() >= 8
+            *slot = if backing.len() >= 8
                 && (backing[..8] == crate::compress::FILE_MAGIC || backing[..8] == crate::compress::FILE_MAGIC_V2)
             {
                 PermData::Compressed(crate::compress::CompressedPerm::from_backing(backing)?)
             } else {
-                if !backing.len().is_multiple_of(12) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("partial {perm:?} row"),
-                    ));
-                }
                 match backing.decode::<12, _>(|b| std::array::from_fn(|i| {
                     Id::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap())
                 })) {
@@ -989,16 +918,9 @@ impl TripleStore {
                 }
             };
         }
-        let count = perms[Perm::Spo as usize].len();
-        for &perm in REQUIRED {
-            if perms[perm as usize].len() != count {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{perm:?} index row count differs from SPO"),
-                ));
-            }
-        }
-        let pred_stats = stats.unwrap_or_else(|| Self::compute_pred_stats(&perms));
+        // Use the persisted stats if present (no POS/PSO re-scan — keeps open fast and the
+        // resident set small); else recompute (backward compatible with older saved dirs).
+        let pred_stats = Self::load_pred_stats(dir).unwrap_or_else(|| Self::compute_pred_stats(&perms));
         Ok(TripleStore {
             perms: std::sync::Arc::new(perms),
             pred_stats: std::sync::Arc::new(pred_stats),
@@ -1031,19 +953,6 @@ impl TripleStore {
                 i += 1;
             }
             stats.insert(p, PredStat { count, ndv_subj: count, ndv_obj: ndv_o });
-        }
-        // With no stats file there is no version marker either. Recover
-        // distinct subjects from contiguous (S,P) groups in the required SPO.
-        #[cfg(feature = "mmap")]
-        if !pos.is_empty() && pso.is_empty() && BUILT.contains(&Perm::Pso) {
-            for stat in stats.values_mut() {
-                stat.ndv_subj = 0;
-            }
-            let spo = perms[Perm::Spo as usize].rows_in([Id::MIN; 3], [Id::MAX; 3]);
-            for group in spo.chunk_by(|a, b| a[..2] == b[..2]) {
-                stats.entry(group[0][1]).or_default().ndv_subj += 1;
-            }
-            return stats;
         }
         // PSO (when built): exact distinct S per P.
         let mut i = 0;
@@ -1212,69 +1121,62 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
-    // Unavailable orders are empty at open. Check the whole base before
-    // slicing, since a complete index can legitimately have no matches.
-    #[inline]
-    fn complete_index(&self, perm: Perm) -> bool {
-        self.perms[perm as usize].len() == self.perms[Perm::Spo as usize].len()
-    }
-
-    /// Select a complete index with all constants first and, if requested,
-    /// the given unbound column immediately after them.
-    fn matching_index(&self, pattern: &Pattern, sort_col: Option<usize>) -> Option<(Perm, usize)> {
-        let lead = pattern.iter().flatten().count();
+    /// Chooses the permutation whose sort order places all bound pattern
+    /// positions as a contiguous prefix, so the matches form one range. Returns
+    /// the permutation and the number of leading bound columns.
+    fn choose(pattern: &Pattern) -> (Perm, usize) {
+        // Prefer an order where every bound position precedes every unbound one.
+        let bound = |i: usize| pattern[i].is_some();
         for &perm in BUILT {
             let order = perm.order();
-            if sort_col.is_some_and(|col| order.get(lead) != Some(&col)) {
-                continue;
+            // count leading bound columns
+            let mut lead = 0;
+            while lead < 3 && bound(order[lead]) {
+                lead += 1;
             }
-            if order[..lead].iter().all(|&i| pattern[i].is_some()) && self.complete_index(perm) {
-                return Some((perm, lead));
+            // valid if all bound positions are within the leading prefix
+            let total_bound = (0..3).filter(|&i| bound(i)).count();
+            if lead == total_bound {
+                return (perm, lead);
             }
         }
-        None
+        (Perm::Spo, 0)
     }
 
-    fn choose(&self, pattern: &Pattern, sort_col: Option<usize>) -> (Perm, usize) {
-        self.matching_index(pattern, sort_col)
-            .or_else(|| self.matching_index(pattern, None))
-            .expect("SPO, POS and OSP cover every bound prefix")
-    }
-
-    /// Returns the permutation that [`scan`](Self::scan) (no sort column)
-    /// or [`scan_sorted`](Self::scan_sorted) would choose, using only index
-    /// metadata. An unavailable sort order falls back to a matching prefix.
-    pub fn scan_order(&self, pattern: &Pattern, sort_col: Option<usize>) -> Perm {
-        self.choose(pattern, sort_col).0
+    /// Like [`choose`], but among the permutations whose sort order places every
+    /// bound position as a prefix, prefers one whose first *unbound* column is
+    /// `sort_col` (a position 0..3 into a canonical triple). This makes the scan
+    /// output sorted by that column, enabling a merge join on it.
+    fn choose_sorted(pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
+        let bound = |i: usize| pattern[i].is_some();
+        let total_bound = (0..3).filter(|&i| bound(i)).count();
+        // Prefer: bound positions form the leading prefix AND column `sort_col`
+        // is the first column after the prefix.
+        for &perm in BUILT {
+            let order = perm.order();
+            let mut lead = 0;
+            while lead < 3 && bound(order[lead]) {
+                lead += 1;
+            }
+            if lead == total_bound && lead < 3 && order[lead] == sort_col {
+                return (perm, lead);
+            }
+        }
+        Self::choose(pattern)
     }
 
     /// Returns the contiguous slice of rows (in `perm` order) matching the bound
     /// prefix of the pattern, together with the chosen permutation.
     pub fn scan(&self, pattern: &Pattern) -> Scan<'_> {
-        let (perm, lead) = self.choose(pattern, None);
+        let (perm, lead) = Self::choose(pattern);
         self.scan_with(pattern, perm, lead)
     }
 
     /// Scans choosing a permutation whose output is sorted by canonical column
     /// `sort_col` (when possible), for merge joins.
     pub fn scan_sorted(&self, pattern: &Pattern, sort_col: usize) -> Scan<'_> {
-        let (perm, lead) = self.choose(pattern, Some(sort_col));
+        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
         self.scan_with(pattern, perm, lead)
-    }
-
-    /// Borrows a range whose first column after the bound prefix is `sort_col`
-    /// (subject = 0, predicate = 1, object = 2). Useful for seeking a sorted
-    /// batch of keys without materializing the whole range.
-    ///
-    /// Returns `None` before decoding or merging if the chosen index is compressed,
-    /// there are pending updates, or no complete index gives the requested order.
-    /// The requested column must be unbound.
-    pub fn scan_sorted_borrowed(&self, pattern: &Pattern, sort_col: usize) -> Option<Scan<'_>> {
-        let (perm, lead) = self.matching_index(pattern, Some(sort_col))?;
-        if self.has_overlay() || matches!(self.perms[perm as usize], PermData::Compressed(_)) {
-            return None;
-        }
-        Some(self.scan_with(pattern, perm, lead))
     }
 
     /// Visit nonempty borrowed batches in the order of [`Self::scan`] or, with a
@@ -1291,7 +1193,10 @@ impl TripleStore {
     ) -> ControlFlow<()> {
         use crate::compress::BLOCK;
 
-        let (perm, lead) = self.choose(pattern, sort_col);
+        let (perm, lead) = match sort_col {
+            Some(c) => Self::choose_sorted(pattern, c),
+            None => Self::choose(pattern),
+        };
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = &self.perms[perm as usize];
         let mut emit = |rows: &[[Id; 3]]| {
@@ -1359,16 +1264,24 @@ impl TripleStore {
     /// (sq-7d3dj.30.4) Scans a SPECIFIC permutation `perm`, for callers that
     /// need a particular SECONDARY column order rather than just a primary sort column
     /// (e.g. the DISTINCT loose skip-scan wants the layout `[..bound.., P, J, ..]` so each
-    /// `P`-block is `J`-sorted). Returns `None` when `perm` is unavailable (e.g. on a compact
-    /// or legacy image) or the pattern's bound positions do not form a leading prefix of `perm`
+    /// `P`-block is `J`-sorted). Returns `None` when `perm` is not built (e.g. the compact
+    /// index) or when the pattern's bound positions do not form a leading prefix of `perm`
     /// (so a contiguous range scan is impossible). The returned rows are identical to what
     /// `scan`/`scan_sorted` would yield had they chosen `perm` — only the choice differs.
     pub fn scan_perm(&self, pattern: &Pattern, perm: Perm) -> Option<Scan<'_>> {
-        if !BUILT.contains(&perm) || !self.complete_index(perm) {
+        if !BUILT.contains(&perm) {
             return None;
         }
-        let lead = pattern.iter().flatten().count();
-        if perm.order()[..lead].iter().any(|&i| pattern[i].is_none()) {
+        let order = perm.order();
+        let bound = |i: usize| pattern[i].is_some();
+        let total_bound = (0..3).filter(|&i| bound(i)).count();
+        let mut lead = 0;
+        while lead < 3 && bound(order[lead]) {
+            lead += 1;
+        }
+        // Every bound position must be within the leading prefix, else this permutation
+        // cannot answer the pattern with one contiguous range.
+        if lead != total_bound {
             return None;
         }
         Some(self.scan_with(pattern, perm, lead))
@@ -1420,7 +1333,7 @@ impl TripleStore {
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
     pub fn estimate(&self, pattern: &Pattern) -> usize {
-        let (perm, lead) = self.choose(pattern, None);
+        let (perm, lead) = Self::choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
@@ -1795,53 +1708,6 @@ mod tests {
                 b,
                 a.as_secs_f64() / b.as_secs_f64()
             );
-        }
-    }
-
-    #[test]
-    fn borrowed_scan_requires_exact_order_and_flat_storage() {
-        let triples = vec![[1, 2, 4], [1, 3, 5], [2, 2, 3]];
-        let mut store = TripleStore::from_triples(triples.clone());
-        let pat = [None, Some(2), None];
-        let scan = store.scan_sorted_borrowed(&pat, 2).unwrap();
-        assert_eq!(scan.perm, Perm::Pos);
-        assert!(matches!(scan.rows, std::borrow::Cow::Borrowed(_)));
-        assert_eq!(&*scan.rows, &[[2, 3, 2], [2, 4, 1]]);
-        let miss = store.scan_sorted_borrowed(&[None, Some(9), None], 2).unwrap();
-        assert!(miss.rows.is_empty());
-        assert_eq!(store.scan_sorted_borrowed(&pat, 0).is_some(), BUILT.contains(&Perm::Pso));
-        assert!(store.scan_sorted_borrowed(&pat, 1).is_none());
-        assert!(store.scan_sorted_borrowed(&pat, 3).is_none());
-        assert!(store.scan_sorted_borrowed(&[Some(1), Some(2), Some(4)], 0).is_none());
-
-        store.apply_delta(&[[3, 2, 5]], &[]);
-        assert!(store.scan_sorted_borrowed(&pat, 2).is_none());
-        let compressed = TripleStore::from_triples_compressed(triples);
-        assert!(compressed.scan_sorted_borrowed(&pat, 2).is_none());
-    }
-
-    #[test]
-    #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
-    fn incomplete_permutation_cannot_answer_a_scan() {
-        let mut store = TripleStore::from_triples(vec![[1, 2, 4], [2, 2, 5]]);
-        // A nonempty partial PSO would return only one of the two subjects.
-        std::sync::Arc::get_mut(&mut store.perms).unwrap()[Perm::Pso as usize] =
-            PermData::Owned(vec![[2, 1, 4]]);
-        let pat = [None, Some(2), None];
-        assert!(store.scan_sorted_borrowed(&pat, 0).is_none());
-        assert!(store.scan_perm(&pat, Perm::Pso).is_none());
-        assert_eq!(store.estimate(&pat), 2);
-        assert_eq!(store.scan(&pat).rows.len(), 2);
-        assert_eq!(store.scan_sorted(&pat, 0).rows.len(), 2);
-        for sort in [None, Some(0)] {
-            let mut rows = Vec::new();
-            let flow = store.scan_batches(&pat, sort, |batch| {
-                assert_eq!(batch.perm, Perm::Pos);
-                rows.extend_from_slice(&batch.rows);
-                ControlFlow::Continue(())
-            });
-            assert!(flow.is_continue());
-            assert_eq!(rows, [[2, 4, 1], [2, 5, 2]]);
         }
     }
 
@@ -2347,9 +2213,8 @@ mod tests {
         let store = TripleStore::from_triples(triples);
         let dir = std::env::temp_dir().join(format!("sparq_predstats_{}", std::process::id()));
         store.save(&dir).unwrap();
-        let (loaded, current) = TripleStore::load_pred_stats(&dir)
+        let loaded = TripleStore::load_pred_stats(&dir)
             .expect("persisted predstats.bin must load, not fall back to a POS+PSO re-scan");
-        assert!(current);
         assert_eq!(loaded, *store.pred_stats, "loaded pred stats must equal the saved ones");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2373,11 +2238,6 @@ mod tests {
                 expected.extend_from_slice(&(value as u64).to_le_bytes());
             }
         }
-        let mut legacy = expected[..8].to_vec();
-        for record in expected[8..].chunks_exact(28).rev() {
-            legacy.extend_from_slice(record);
-        }
-        expected.extend_from_slice(b"SPQPERM1");
         let dir = std::env::temp_dir().join(format!("sparq_predstats_order_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("predstats.bin");
@@ -2396,8 +2256,7 @@ mod tests {
                     expected,
                     "capacity {capacity}, order {order:?}"
                 );
-                let (loaded, current) = TripleStore::load_pred_stats(&dir).unwrap();
-                assert!(current);
+                let loaded = TripleStore::load_pred_stats(&dir).unwrap();
                 assert_eq!(loaded, *store.pred_stats);
                 store.pred_stats = std::sync::Arc::new(loaded);
                 store.save_pred_stats(&dir).unwrap();
@@ -2405,9 +2264,12 @@ mod tests {
             }
         }
         // Existing files need not already be ordered: read compatibility is unchanged.
+        let mut legacy = expected[..8].to_vec();
+        for record in expected[8..].chunks_exact(28).rev() {
+            legacy.extend_from_slice(record);
+        }
         std::fs::write(&path, legacy).unwrap();
-        let (loaded, current) = TripleStore::load_pred_stats(&dir).unwrap();
-        assert!(!current);
+        let loaded = TripleStore::load_pred_stats(&dir).unwrap();
         assert_eq!(loaded, records.into_iter().collect::<FxHashMap<_, _>>());
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)] // sq-emay: crate has zero `unsafe`
 
 use oxrdf::{NamedNode, Term};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
+#[cfg(feature = "multi-hop")]
+use rustc_hash::FxHashSet;
 use sparq_core::dict::{self, Id, NO_ID};
 use sparq_core::store::Pattern;
 use sparq_core::Graph;
@@ -501,16 +503,14 @@ impl<'g> Sim<'g> {
             if self.graph.store().estimate(&pattern) > self.max_pair_frequency {
                 continue; // hub element: skipped (documented approximation)
             }
-            // A predicate scan can fall back from PSO to POS, interleaving
-            // subjects across objects. Only allocate a set when the actual
-            // order doesn't group candidates after the bound prefix.
+            // `scan_sorted` orders rows by the candidate column, so duplicates (one
+            // subject with many objects under p, etc.) are consecutive — dedup as we go
+            // so each candidate receives this element's weight exactly once.
             let scan = self.graph.store().scan_sorted(&pattern, sorted_by);
-            let grouped = scan.perm.order()[pattern.iter().flatten().count()] == sorted_by;
-            let mut seen = FxHashSet::default();
             let mut last: Option<Id> = None;
             for row in scan.rows.iter() {
                 let cand = scan.to_spo(row)[sorted_by];
-                if last == Some(cand) || (!grouped && !seen.insert(cand)) {
+                if last == Some(cand) {
                     continue;
                 }
                 last = Some(cand);
@@ -1536,45 +1536,6 @@ mod tests {
         assert_eq!(pred_only.similarity(&iri("a"), &iri("b")), 1.0);
         let full = unweighted(&g);
         assert_eq!(full.similarity(&iri("a"), &iri("b")), 0.0);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn legacy_predicate_scan_keeps_the_unique_perfect_match() {
-        let mut ttl = String::from(":source :p :a ; :q :b . :match :p :c ; :q :d .");
-        // Enough partial matches to fill the entire shortlist if a subject
-        // receives credit for :p once per object in the POS fallback.
-        for i in 0..64 {
-            ttl.push_str(&format!(" :s{i} :p 1,2,3,4,5,6,7,8,9,10 ."));
-        }
-        let g = graph(&ttl);
-        let tmp = std::env::temp_dir().join(format!("sparq-sim-legacy-{}", std::process::id()));
-        std::fs::create_dir(&tmp).unwrap();
-        for compressed in [false, true] {
-            let dir = tmp.join(if compressed { "compressed" } else { "raw" });
-            if compressed {
-                g.save_compressed(&dir).unwrap();
-            } else {
-                g.save(&dir).unwrap();
-            }
-            let stats = dir.join("predstats.bin");
-            let bytes = std::fs::read(&stats).unwrap();
-            std::fs::write(&stats, bytes.strip_suffix(b"SPQPERM1").unwrap()).unwrap();
-            let reopened = Graph::open(&dir).unwrap();
-            let sim = Sim::with_config(
-                &reopened,
-                SimConfig {
-                    mode: SignatureMode::Predicates,
-                    ..SimConfig::default()
-                },
-            );
-            assert_eq!(sim.similarity(&iri("source"), &iri("match")), 1.0);
-            assert_eq!(
-                sim.most_similar(&iri("source"), 1),
-                vec![(iri("match"), 1.0)]
-            );
-        }
-        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

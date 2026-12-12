@@ -530,9 +530,9 @@ fn sort_bind_rows(rows: &mut [Row], rk: usize) {
     bind_join_run_grouping::observe_sort();
 }
 
-/// Index-nested-loop join on one shared variable. Seek the result's ascending
-/// key runs in a single borrowed index range when available, otherwise use
-/// individual bound scans. The pattern must have distinct variables.
+/// Index-nested-loop join on one shared variable. Seek ascending key runs
+/// in the bound probe's index when it groups them after the fixed prefix.
+/// The pattern must have distinct variables.
 pub(super) fn bind_join(
     graph: &Graph,
     mut result: Bindings,
@@ -563,25 +563,15 @@ pub(super) fn bind_join(
         sort_bind_rows(&mut result.rows, rk);
     }
 
-    // A single key already has an exact bound scan. For multiple keys, the
-    // borrowed scan guarantees that the join column follows the fixed prefix.
-    let batch = match result.rows.as_slice() {
-        [first, .., last] if first[rk] != last[rk] => {
-            graph.store().scan_sorted_borrowed(id_pat, pp)
-        }
-        _ => None,
-    };
-    #[cfg(test)]
-    if batch.is_some() {
-        bind_join_run_grouping::observe_scan();
-    }
+    let store = graph.store();
+    let mut batch: Option<sparq_core::store::Scan<'_>> = None;
     let col = id_pat.iter().flatten().count();
     let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
     // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
-    for run in result.rows.chunk_by(|a, b| a[rk] == b[rk]) {
+    for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         if budget::exhausted(out_rows.len()) {
             break;
         }
@@ -599,9 +589,26 @@ pub(super) fn bind_join(
         } else {
             let mut bound = *id_pat;
             bound[pp] = Some(val);
+            let probe = store.scan(&bound);
             #[cfg(test)]
-            bind_join_run_grouping::observe_scan();
-            graph.store().scan(&bound)
+            bind_join_run_grouping::observe_scan(probe.perm);
+            // All keys have the same bound positions, so the first probe
+            // determines the exact permutation for every subsequent probe.
+            // Removing the key leaves a valid prefix in that permutation
+            // only if the key followed all constants. Otherwise scan_perm
+            // declines and we keep making individual bound probes.
+            if i == 0
+                && run.len() < result.rows.len()
+                && !store.has_overlay()
+                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
+            {
+                batch = store.scan_perm(id_pat, probe.perm);
+                #[cfg(test)]
+                if let Some(source) = &batch {
+                    bind_join_run_grouping::observe_scan(source.perm);
+                }
+            }
+            probe
         };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
