@@ -148,13 +148,13 @@ class MapValidityTests(unittest.TestCase):
             for c in e.get("crates", []) or []:
                 self.assertIn(c, members, f"map references unknown crate {c!r}")
 
-    def test_query_catalogue_change_is_attributed_to_both_readers(self):
+    def test_query_catalogue_change_is_attributed_to_every_reader(self):
         entries = _real_map_entries()
         kind, owners = cs.apply_ownership_map(
             "js/zk-query/assets/catalogue.json", entries
         )
         self.assertEqual(kind, "crates")
-        self.assertCountEqual(owners, ["sparq-zk-query", "sparq-zk-query-wasm"])
+        self.assertCountEqual(owners, ["sparq-zk-query", "sparq-zk-query-wasm", "sparq-zk-acir"])
         self.assertEqual(
             cs.apply_ownership_map("js/zk-query/index.js", entries),
             ("crates", ["sparq-zk-query-wasm"]),
