@@ -37,7 +37,7 @@ for other library consumers.
 Blank nodes from separate credentials remain distinct.
 Join implements compatibility on bound shared variables, including VALUES UNDEF.
 
-### OPTIONAL with an existence condition
+## OPTIONAL with an existence condition
 
 The parser lifts a top-level FILTER in the optional group into the LeftJoin
 condition. When that condition contains EXISTS or NOT EXISTS, the compiler
@@ -64,7 +64,7 @@ wiring. Each intermediate and the final bag must fit their bounds. Changing
 the left input bucket of an unrolled OPTIONAL requires lowering again.
 Ordinary LeftJoin conditions keep their direct expression wiring.
 
-### Expressions and value reads
+## Expressions and value reads
 
 The expression bridge delegates typed comparison, boolean connectives and
 membership to the shared expression library. It derives scalar values from
