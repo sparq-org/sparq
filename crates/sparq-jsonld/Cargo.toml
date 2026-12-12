@@ -33,6 +33,8 @@ test = true
 
 [features]
 default = []
+# Reuse self-contained local and scoped contexts applied to a populated active context.
+context-cache = []
 # HTML script extraction is opt-in; native JSON processing and lean wasm stay dependency-free.
 html = ["dep:html5ever", "dep:quick-xml"]
 

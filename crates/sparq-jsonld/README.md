@@ -66,6 +66,19 @@ links for JSON media types other than `application/ld+json`; it ignores them for
 JSON-LD and HTML/XHTML. Unsupported types and invalid JSON raise
 `loading document failed`. Missing content type preserves the JSON-LD default.
 
+### Context reuse
+
+The processor already reuses self-contained root contexts. Enable the optional
+`context-cache` Cargo feature to also reuse local and scoped contexts applied
+to a populated active context. This helps when documents share a vocabulary and
+repeat the same property or type scopes. The feature is off by default and
+adds no dependencies.
+
+Each thread keeps up to eight additional successful results, including their
+parent contexts and local JSON. This limits the entry count, so the memory
+retained until eviction or thread exit depends on context size. Remote references
+and imports still go through the caller's loader on every application.
+
 ### Optional HTML extraction
 
 The `html` Cargo feature is **off by default**. It uses html5ever's tokenizer and tree builder for
