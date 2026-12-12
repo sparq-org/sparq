@@ -1262,13 +1262,10 @@ SPARQL Update `USING` identity behavior.
   `unsafe`).
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
-  It enumerates every **connected-subgraph / connected-complement pair** of the BGP join graph
-  and fills a DP table `best[S]` = the minimum-`Cout` **bushy** join tree over pattern set `S`,
-  finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
-  cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
-  variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
-  for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
+  The library leaves the feature off by default. When compiled, DP is active on
+  eligible binary groups with at least three patterns. It chooses a bushy tree
+  minimizing estimated intermediate cardinalities (`Cout`) within the planning
+  budget. Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1278,17 +1275,20 @@ SPARQL Update `USING` identity behavior.
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  It is **ORDER-ONLY**: a BGP is a commutative/associative natural join, so every tree yields the SAME
-  bindings — the DP changes join order, never the answer (proven by the on-vs-off differential suite
-  `tests/query_features/dp_planner_differential.rs`, which runs in BOTH feature states). DPccp is worst-case
-  exponential, so the enumerator counts connected subgraphs first and **falls back to greedy GOO** when
-  the count exceeds `DpConfig::max_subgraphs`, on a **disconnected** BGP (a cross-product query or an
-  all-constant pattern), and for BGPs with fewer than 3 patterns (for n≤2, greedy is already optimal
-  and carries less overhead than the full enumeration path). Cyclic BGPs already route to LFTJ, so the
-  DP only ever governs binary-plan BGPs. Its payoff on adversarial BGP shapes is a measurable hypothesis
-  for the canonical perf host, not a baked-in number. Hypergraph **DPhyp** and interesting-orders-in-
-  the-DP-table are NOT implemented. When off, zero DP code compiles, the default build is byte-identical,
-  and no new dependencies are added (no `unsafe`).
+  A top-level SELECT projection directly over a plain BGP can execute the
+  winning splits with ordered scans and index bind joins. Each split must
+  share exactly one variable, and each pattern must have distinct variable
+  slots. A selective subtree can drive a leaf lookup. Other scans can use
+  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
+  merge join. Other connected inputs use a hash join.
+
+  Any active query limit or capacity check, FILTER, expression projection,
+  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
+  and tracing also keep their existing plans. A declined optimization leaves
+  the original generic DP executor available. DP falls back to greedy GOO
+  for fewer than three patterns, disconnected groups or exhausted enumeration
+  budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
+  in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the
