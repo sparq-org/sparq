@@ -297,15 +297,19 @@ impl RangeMemo {
         let Some((pos, ScanCmp::Range(_))) = filter else {
             return Self::default();
         };
-        // Never pay for a dictionary sweep on a selective scan.
-        if rows.len() < 256 || rows.len() < graph.dict().len() / 4 {
+        // Avoid a dictionary sweep before emitting a selective result batch.
+        if rows.len() < graph.dict().len() / 4 {
             return Self::default();
         }
         let col = scan.perm.order().iter().position(|&c| c == pos).unwrap();
-        if dict::is_inline(rows[0][col]) {
+        Self::for_column(graph, rows, col)
+    }
+
+    pub(super) fn for_column(graph: &Graph, rows: &[[Id; 3]], col: usize) -> Self {
+        if rows.len() < 256 || dict::is_inline(rows[0][col]) {
             return Self::default();
         }
-        // Sample adjacent IDs across a broad scan. Long runs benefit from
+        // Sample adjacent IDs across the column. Long runs benefit from
         // the last verdict, but many different misses favour the graph's
         // memoized precision check. A sample alone never rules out a match.
         let misses = rows
@@ -542,7 +546,7 @@ mod tests {
     use super::*;
     use crate::{count_with_budget, query_json_with_budget, query_with_budget, QueryBudget};
 
-    fn check_range_rechecks(g: &Graph, bound: u32, expected: &[&str], checks: usize) {
+    fn check_range_rechecks(g: &Graph, bound: u32, expected: &[&str], checks: [usize; 3]) {
         let q = crate::PreparedQuery::parse(&format!(
             "SELECT ?missing ?s {{ ?s <urn:p> ?v FILTER(?v > {bound}) }}"
         ))
@@ -581,7 +585,7 @@ mod tests {
         assert_eq!(subjects, expected);
         assert_eq!(
             [select_checks, count_checks, RANGE_RECHECKS.replace(0)],
-            [checks; 3]
+            checks
         );
     }
 
@@ -596,7 +600,7 @@ mod tests {
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
         for graph in [&g, &g.fork().into_compressed()] {
-            check_range_rechecks(graph, 1, &["urn:a", "urn:b"], 3);
+            check_range_rechecks(graph, 1, &["urn:a", "urn:b"], [3; 3]);
         }
     }
 
@@ -612,21 +616,61 @@ mod tests {
             ttl.push_str(&format!(" :s{i} :p 'pending-{i}' ."));
         }
         let mut g = Graph::load_str(&ttl, "turtle").unwrap();
-        check_range_rechecks(&g, 0, &["urn:price", "urn:tiny"], 1);
+        check_range_rechecks(&g, 0, &["urn:price", "urn:tiny"], [1; 3]);
         // A later uncached exact number must survive even after a safe scan.
         crate::update_in_place(
             &mut g,
             "INSERT DATA { <urn:large> <urn:p> 999999999999999999999999999999999999999999 . }",
         )
         .unwrap();
-        check_range_rechecks(&g, 0, &["urn:large", "urn:price", "urn:tiny"], 514);
+        check_range_rechecks(&g, 0, &["urn:large", "urn:price", "urn:tiny"], [514; 3]);
 
-        // The same predicate covers only a small part of this dictionary.
+        // Only count samples this selective column. It still checks the tie.
         for i in 0..1024 {
             ttl.push_str(&format!(" :item{i} :other {i}.25 ."));
         }
         let narrow = Graph::load_str(&ttl, "turtle").unwrap();
-        check_range_rechecks(&narrow, 0, &["urn:price", "urn:tiny"], 513);
+        check_range_rechecks(&narrow, 0, &["urn:price", "urn:tiny"], [513, 1, 513]);
+    }
+
+    #[test]
+    fn repeated_range_counts_with_unrelated_metadata() {
+        let mut dict = dict::Dict::new();
+        let discount = dict.intern_iri("urn:discount");
+        let mut triples = Vec::new();
+        for i in 0..1024 {
+            let s = dict.intern_iri(&format!("urn:item{i}"));
+            let value = if i % 2 == 0 {
+                dict.intern_lit(&format!("pending-{i}"), xsd::STRING.as_str(), None)
+            } else {
+                dict.intern_lit(&format!("{i}.25"), xsd::DECIMAL.as_str(), None)
+            };
+            triples.push([s, discount, value]);
+        }
+        // The same mixed column should stay cheap as the catalogue grows.
+        for name in ["description", "sku", "page"] {
+            let p = dict.intern_iri(&format!("urn:{name}"));
+            for i in 0..1024 {
+                let s = triples[i][0];
+                let value = dict.intern_iri(&format!("urn:{name}/{i}"));
+                triples.push([s, p, value]);
+            }
+        }
+        let mut g = Graph::from_parts(dict, triples);
+        let q = crate::PreparedQuery::parse("SELECT ?s { ?s <urn:discount> ?v FILTER(?v > 0) }")
+            .unwrap();
+        RANGE_RECHECKS.set(0);
+        let checks = [(); 3].map(|_| {
+            assert_eq!(crate::count_prepared(&g, &q).unwrap(), 512);
+            RANGE_RECHECKS.replace(0)
+        });
+        assert_eq!(checks, [0; 3]);
+        crate::update_in_place(
+            &mut g,
+            "INSERT DATA { <urn:large> <urn:discount> 999999999999999999999999999999999999999999 . }",
+        )
+        .unwrap();
+        assert_eq!(crate::count_prepared(&g, &q).unwrap(), 513);
     }
 
     fn check_plan(g: &Graph, query: &str, budget: &QueryBudget, expected: usize) {

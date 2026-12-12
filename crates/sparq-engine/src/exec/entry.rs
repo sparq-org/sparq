@@ -652,7 +652,9 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         if sort == Some(2) && rows.first().is_some_and(|row| dict::is_inline(row[col])) {
             return Ok(rows.len());
         }
-        let mut memo = RangeMemo::for_scan(graph, &scan, Some(plan.filter()));
+        // Count consumes the entire column. Unrelated dictionary entries
+        // shouldn't prevent reuse of the precision guard on mixed columns.
+        let mut memo = RangeMemo::for_column(graph, rows, col);
         return Ok(rows
             .iter()
             .filter(|row| plan.range.test_id(graph, row[col], &mut memo))
