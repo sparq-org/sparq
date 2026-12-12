@@ -271,34 +271,25 @@ fn empty_result_equivalence() {
 
 /// Regression: intra-triple repeated variable must NOT push down.
 ///
-/// Pattern `?x ?p ?x` requires subject == object; the skip-scan helpers enumerate
-/// predicates without checking that constraint, so they over-approximate. This test
-/// checks that the pushdown DECLINES (does not fire), the fallback answer is correct
-/// (only the self-loop predicate ex:knows qualifies), and on == off.
-///
-/// Counterexample data: `ex:a ex:knows ex:a` (self-loop) + `ex:b ex:likes ex:c`
-/// (no self-loop). Correct DISTINCT ?p = {ex:knows}; an unguarded skip-scan would
-/// return {ex:knows, ex:likes}.
+/// Repeating a variable or a blank node label requires a self-loop. Different
+/// labels impose no such constraint and should still allow the skip scan.
 #[test]
 fn intra_triple_repeated_var_fallback() {
     let g = load("ex:a ex:knows ex:a . ex:b ex:likes ex:c .");
-    let q = "SELECT DISTINCT ?p WHERE { ?x ?p ?x }";
-
-    // pushdown OFF gives the oracle (enforces ?x==?x via build_row)
-    let (off, on) = on_off(&g, q);
-    assert_eq!(off, on, "repeated-var query must give the same answer on vs off");
-
-    // The correct answer contains only ex:knows (ex:b ex:likes ex:c has subject != object)
-    let expected: Vec<Vec<Option<String>>> =
-        vec![vec![Some("<http://example.org/knows>".to_string())]];
-    assert_eq!(on, expected, "only the self-loop predicate qualifies");
-
-    // Crucially: the pushdown must NOT fire (the guard declines it)
-    distinct_pushdown_testing::reset_stats();
-    distinct_pushdown_testing::set_enabled(true);
-    let _ = query(&g, &format!("{PFX}{q}")).expect("query failed");
-    let (fired, _, _) = distinct_pushdown_testing::stats();
-    assert!(!fired, "pushdown must not fire on a pattern with a repeated variable (?x ?p ?x)");
+    let knows = vec![Some("<http://example.org/knows>".to_owned())];
+    let likes = vec![Some("<http://example.org/likes>".to_owned())];
+    for (pattern, expected, fired) in [
+        ("?x ?p ?x", vec![knows.clone()], false),
+        ("_:x ?p _:x", vec![knows.clone()], false),
+        ("_:x ?p _:y", vec![knows, likes], true),
+    ] {
+        let q = format!("SELECT DISTINCT ?p WHERE {{ {pattern} }}");
+        distinct_pushdown_testing::reset_stats();
+        let (full, on) = on_off(&g, &q);
+        assert_eq!(full, expected, "{q}");
+        assert_eq!(on, full, "{q}");
+        assert_eq!(distinct_pushdown_testing::stats().0, fired, "{q}");
+    }
 }
 
 /// Regression (W3C sparql12 eval-triple-terms/pattern-10): a DISTINCT projection over a
@@ -577,6 +568,38 @@ mod incidence {
         let on = table(g, q);
         anchor_incidence_testing::set_enabled(prev);
         (off, on)
+    }
+
+    #[test]
+    fn repeated_blank_node_anchor_declines_bound_probes() {
+        // Without the self-loop constraint the anchor is large enough for a block scan.
+        let mut ttl = String::from("ex:a ex:t ex:a . ex:b ex:t ex:o .\n");
+        for i in 0..255 {
+            ttl.push_str(&format!("ex:s{i} ex:t ex:o .\n"));
+        }
+        for (person, pred) in [("a", "good"), ("b", "bad"), ("o", "miss")] {
+            ttl.push_str(&format!(
+                "ex:{person} ex:{pred} ex:target . ex:target ex:{pred} ex:{person} .\n"
+            ));
+        }
+        let g = load(&ttl);
+        let expected = vec![vec![Some("<http://example.org/good>".to_owned())]];
+        for probe in ["_:x ?p ex:target", "ex:target ?p _:x"] {
+            let q = format!("SELECT DISTINCT ?p WHERE {{ _:x ex:t _:x . {probe} }}");
+            let prev = distinct_pushdown_testing::set_enabled(false);
+            let full = table(&g, &q);
+            distinct_pushdown_testing::set_enabled(true);
+            distinct_pushdown_testing::reset_stats();
+            anchor_incidence_testing::reset_stats();
+            let (exact, pruned) = incidence_on_off(&g, &q);
+            distinct_pushdown_testing::set_enabled(prev);
+
+            assert_eq!(full, expected, "{q}");
+            assert_eq!(exact, full, "{q}");
+            assert_eq!(pruned, full, "{q}");
+            assert!(!distinct_pushdown_testing::stats().0, "{q}");
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0), "{q}");
+        }
     }
 
     /// The load-bearing invariant: on the q09 shape the incidence-pruned path and the exact

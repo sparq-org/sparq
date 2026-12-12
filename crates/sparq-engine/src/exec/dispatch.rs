@@ -858,11 +858,13 @@ pub(super) fn skipscan_distinct(graph: &Graph, id_pat: &IdPattern, target_pos: u
     Some((out, scanned))
 }
 
-/// Returns `true` when the same query variable occupies more than one of the subject,
-/// predicate, or object slots in `tp` (e.g. `?x ?p ?x`). The fallback path enforces
-/// positional equality for repeated variables via `build_row`; the skip-scan helpers do
-/// not, so we must decline to push down any branch that contains such a pattern.
+/// Returns whether a variable or blank node label repeats within the triple.
+/// Skip scans bypass `build_row`, which enforces equality between repeated positions.
 pub(super) fn has_intra_triple_repeated_var(tp: &TriplePattern) -> bool {
+    // `prepare_pattern` gives equal blank node labels the same synthetic variable.
+    if let (TermPattern::BlankNode(s), TermPattern::BlankNode(o)) = (&tp.subject, &tp.object) {
+        return s == o;
+    }
     let sv = if let TermPattern::Variable(v) = &tp.subject {
         Some(v)
     } else {
@@ -1341,7 +1343,8 @@ pub(super) fn probe_anchor_distinct(
         // NOT contain this predicate, the (anchor ⋈ probe-on-`pv_id`) branch is provably empty
         // — skip the whole block WITHOUT the clip+gallop scan (one metadata consultation counts
         // as one unit of examination). A `pv_id` IN the set falls through to the exact block
-        // scan below, so the emitted answer is bit-for-bit identical to the feature-off path.
+        // scan below. Toggling incidence preserves this scan's row order. Across builds
+        // the DISTINCT set is the same, but row order may differ without ORDER BY.
         #[cfg(feature = "cs-anchor-incidence")]
         if let Some(inc) = incidence {
             if !inc.contains(&pv_id) {
