@@ -77,6 +77,10 @@ const OFF: Limits = Limits {
 };
 
 impl Limits {
+    pub(super) fn working_set_limited(&self) -> bool {
+        self.on && (self.max_rows != usize::MAX || self.max_bytes != usize::MAX)
+    }
+
     /// `rows × byte_width + extra_bytes`, saturating — the estimated working-set
     /// byte size compared against `max_bytes`. (sq-s5is)
     #[inline]
@@ -273,14 +277,13 @@ pub(crate) fn add_bytes(n: usize) {
     });
 }
 
-/// Snapshot of the installed limits, for the rayon-parallel branches.
+/// Snapshot of the installed limits for local planning and Rayon workers.
 ///
 /// This lifetime-free Copy is trusted only inside exec. It must
 /// not escape its owning with_budget frame or enter detached work. The four
-/// consumers are scan SELECT-JSON, bindings SELECT-JSON, parallel hash join,
+/// parallel consumers are scan SELECT-JSON, bindings SELECT-JSON, parallel hash join,
 /// and the parallel residual anti-join; all join before returning. A new
 /// consumer must establish the same owner lifetime and scoped-join invariant.
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
 #[inline]
 pub(in crate::exec) fn snapshot() -> Limits {
     ACTIVE.with(|a| a.get())
@@ -313,7 +316,7 @@ pub(in crate::exec) fn snapshot() -> Limits {
 pub(in crate::exec) fn parallel_json_fanout() -> Option<Limits> {
     ACTIVE.with(|a| {
         let l = a.get();
-        if l.on && (l.max_rows != usize::MAX || l.max_bytes != usize::MAX) {
+        if l.working_set_limited() {
             None // a row/byte cap the fan-out cannot enforce mid-serialize → serial loop
         } else {
             Some(l)
@@ -439,6 +442,15 @@ pub(crate) fn check(rows: usize) -> Result<(), String> {
         return Err(format!("query budget exceeded ({why})"));
     }
     Ok(())
+}
+
+/// A planner estimate must not trip the sticky budget before a scan runs.
+pub(super) fn fits(rows: usize, width_in_ids: usize) -> bool {
+    ACTIVE.with(|c| {
+        let mut limits = c.get();
+        limits.byte_width = width_in_ids.max(1).saturating_mul(BYTES_PER_ID);
+        rows <= limits.max_rows && limits.bytes(rows) <= limits.max_bytes
+    })
 }
 
 /// Checks materialized rows at their own width and restores the caller's width.

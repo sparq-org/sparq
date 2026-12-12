@@ -1,0 +1,5 @@
+{
+  "pr": 7478,
+  "date": "2026-12-12",
+  "reason": "The default engine groups bind joins by sorted key runs, reuses the bound probe's index when its prefix permits batching and checks the materialized join against the query budget. These paths also compile into the lean WebAssembly build."
+}
