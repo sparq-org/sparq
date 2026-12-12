@@ -58,7 +58,6 @@ pub(super) fn try_join(
     };
     if !crate::dp::eligible(patterns.len(), cfg.max_subgraphs)
         || patterns.iter().any(has_quoted_triple_term)
-        || pattern_components(patterns, |_| false).1 < 2
     {
         return Ok(None);
     }

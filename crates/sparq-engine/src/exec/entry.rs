@@ -536,12 +536,12 @@ pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
-    if let Some(n) = try_count(graph, &simplified) {
+    let mut local = LocalVocab::for_dataset(graph);
+    if let Some(n) = try_count(graph, &local, &simplified)? {
         budget::check(0)?;
         return Ok(n > 0);
     }
     let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
-    let mut local = LocalVocab::for_dataset(graph);
     let b = eval_modified(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
@@ -586,19 +586,23 @@ pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
 /// projection / LIMIT — like QLever's lazy count) it short-circuits; otherwise it
 /// evaluates and counts the rows.
 pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, String> {
-    if let Some(n) = try_count(graph, pattern) {
+    let mut local = LocalVocab::for_dataset(graph);
+    if let Some(n) = try_count(graph, &local, pattern)? {
         budget::check(0)?;
         return Ok(n);
     }
-    let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }
 
-/// The solution count without materialising, for shapes whose count is exact from
-/// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
-pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
+/// Count without materializing. Checked filters must propagate evaluation
+/// errors separately from declining an unsupported shape.
+pub(super) fn try_count(
+    graph: &Graph,
+    local: &LocalVocab,
+    p: &GraphPattern,
+) -> Result<Option<usize>, String> {
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -606,24 +610,39 @@ pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
     // changes (zk module docs: "result-preserving plan changes").
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
-        return None;
+        return Ok(None);
     }
     if view::default_is_empty() {
-        return None; // empty-default view: the index ranges are not the active dataset
+        return Ok(None); // empty-default view: the index ranges are not the active dataset
     }
-    match p {
-        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner),
-        GraphPattern::Slice { inner, start, length } => try_count(graph, inner).map(|n| {
+    Ok(match p {
+        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => {
+            try_count(graph, local, inner)?
+        }
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => try_count(graph, local, inner)?.map(|n| {
             let after_offset = n.saturating_sub(*start);
             length.map_or(after_offset, |l| after_offset.min(l))
         }),
         // OPTIONAL: count the left join without materialising (Σ over the join var).
-        GraphPattern::LeftJoin { left, right, expression } => {
-            count_leftjoin(graph, left, right, expression.as_ref())
+        GraphPattern::LeftJoin {
+            left,
+            right,
+            expression,
+        } => count_leftjoin(graph, left, right, expression.as_ref()),
+        // Counting a whole product here would defeat ASK and LIMIT. For a
+        // single scan, every operand must be checked even for a short slice.
+        GraphPattern::Filter { inner, expr }
+            if budget::evaluation_capacity_active()
+                && matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.len() == 1) =>
+        {
+            try_checked_count(graph, local, inner, expr)?
         }
-        // A single-pattern, filter-free BGP: the range size is the exact count.
         _ => count_pushdown(graph, p),
-    }
+    })
 }
 
 /// The single triple pattern of a filter-free one-pattern BGP, else `None`.

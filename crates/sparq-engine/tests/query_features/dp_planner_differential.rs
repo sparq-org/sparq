@@ -572,12 +572,30 @@ fn dp_cheaper_partial_edge_cannot_drop_a_later_comparison() {
 }
 
 #[cfg(feature = "dp-planner")]
-#[test]
-fn dp_selective_natural_join_precedes_broad_comparison() {
+fn assert_greedy_bag(
+    g: &Graph,
+    q: &sparq_engine::PreparedQuery,
+    budget: &sparq_engine::QueryBudget,
+    count: usize,
+) {
     use sparq_engine::{
         count_prepared_with_budget, query_json_prepared_with_budget, query_prepared_with_budget,
-        without_dp_planner, PreparedQuery, QueryBudget,
+        without_dp_planner,
     };
+    let run = || sorted_bag(query_prepared_with_budget(g, q, budget).unwrap());
+    let expected = without_dp_planner(run);
+    assert_eq!(expected.len(), count);
+    assert_eq!(run(), expected);
+    assert_eq!(count_prepared_with_budget(g, q, budget).unwrap(), count);
+    let json = query_json_prepared_with_budget(g, q, budget).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), count);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_selective_natural_join_precedes_broad_comparison() {
+    use sparq_engine::{PreparedQuery, QueryBudget};
 
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
     for i in 0..1024 {
@@ -605,14 +623,138 @@ fn dp_selective_natural_join_precedes_broad_comparison() {
                 "{PFX} SELECT ?p ?award ?office WHERE {{ {body} FILTER(?x = ?z) }}"
             ))
             .unwrap();
-            let run = || sorted_bag(query_prepared_with_budget(&g, &q, &budget).unwrap());
-            let expected = without_dp_planner(run);
-            assert_eq!(expected.len(), 80);
-            assert_eq!(run(), expected);
-            assert_eq!(count_prepared_with_budget(&g, &q, &budget).unwrap(), 80);
-            let json = query_json_prepared_with_budget(&g, &q, &budget).unwrap();
-            let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
-            assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), 80);
+            assert_greedy_bag(&g, &q, &budget, 80);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_natural_comparison_charges_materialized_scans_before_reduction() {
+    use sparq_engine::PreparedQuery;
+
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> . ex:gold ex:minimum 20 . ex:silver ex:minimum 10 .\n",
+    );
+    for i in 0..256 {
+        ttl.push_str(&format!(
+            "ex:p{i} ex:score 20 . ex:p{} ex:threshold 19 .\n",
+            i + 255
+        ));
+    }
+    let q = PreparedQuery::parse(&format!(
+        "{PFX} SELECT ?p ?medal WHERE {{
+            ?p ex:score ?x . ?p ex:threshold ?y . ?medal ex:minimum ?z
+            FILTER(?x > ?y && ?x = ?z)
+        }}"
+    ))
+    .unwrap();
+    // A bitmap can prune the second scan but the driver still has
+    // two columns. The last cap would fit a one-column driver.
+    assert_scan_limits(&ttl, &q, "p255", "gold", &[128, 1024]);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_partial_overlap_restricts_people_before_pairing_scores() {
+    use sparq_engine::{PreparedQuery, QueryBudget};
+
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> . ex:gold ex:minimum 15 . ex:silver ex:minimum 10 .\n",
+    );
+    for i in 0..100 {
+        ttl.push_str(&format!(
+            "ex:p{i} ex:score 20,21,22,23,24,25,26,27,28,29 . ex:p{} ex:award ex:a0,ex:a1,ex:a2 .\n",
+            i + 90
+        ));
+    }
+    let q = PreparedQuery::parse(&format!(
+        "{PFX} SELECT ?p ?a ?medal WHERE {{
+            ?p ex:score ?x . ?p ex:award ?a . ?medal ex:minimum ?threshold
+            FILTER(?x > ?threshold)
+        }}"
+    ))
+    .unwrap();
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for (max_rows, max_bytes) in [(Some(1500), None), (None, Some(16000))] {
+            let budget = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            assert_greedy_bag(&g, &q, &budget, 600);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_charges_rhs_before_a_second_key_prunes_it() {
+    use sparq_engine::PreparedQuery;
+
+    // The driver fits. All the extra RHS rows pass a subject bitmap, but
+    // none has the required object. The final comparison keeps one score.
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:gold ex:minimum 14 .\n");
+    for i in 0..16 {
+        ttl.push_str(&format!(
+            "ex:p{i} ex:score {i} ; ex:other 100,101,102,103 .\n"
+        ));
+    }
+    let q = PreparedQuery::parse(&format!(
+        "{PFX} SELECT ?p ?kind WHERE {{
+            ?p ex:score ?x . ?p ?kind ?x . ?medal ex:minimum ?z FILTER(?x > ?z)
+        }}"
+    ))
+    .unwrap();
+    assert_scan_limits(&ttl, &q, "p15", "score", &[192]);
+}
+
+#[cfg(feature = "dp-planner")]
+fn assert_scan_limits(
+    ttl: &str,
+    q: &sparq_engine::PreparedQuery,
+    person: &str,
+    value: &str,
+    byte_caps: &[usize],
+) {
+    use sparq_engine::{
+        count_prepared_with_budget, query_json_prepared_with_budget,
+        query_prepared_with_budget_detailed, BudgetExceeded, QueryBudget, QueryFailure,
+    };
+
+    for compressed in [false, true] {
+        let g = Graph::load_str(ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        let run = |b: &QueryBudget| query_prepared_with_budget_detailed(&g, q, b);
+        assert_eq!(
+            pair_bag(run(&QueryBudget::unlimited()).unwrap()),
+            [(
+                format!("<http://ex/{person}>"),
+                format!("<http://ex/{value}>")
+            )]
+        );
+        let row_cap = (Some(16), None, BudgetExceeded::Rows);
+        let bytes = byte_caps
+            .iter()
+            .map(|&n| (None, Some(n), BudgetExceeded::Bytes));
+        for (max_rows, max_bytes, cause) in std::iter::once(row_cap).chain(bytes) {
+            let budget = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            let error = QueryFailure::Budget(cause);
+            assert_eq!(run(&budget).unwrap_err(), error);
+            assert_eq!(
+                count_prepared_with_budget(&g, q, &budget).unwrap_err(),
+                error.to_string()
+            );
+            assert_eq!(
+                query_json_prepared_with_budget(&g, q, &budget).unwrap_err(),
+                error.to_string()
+            );
         }
     }
 }

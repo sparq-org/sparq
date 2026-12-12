@@ -524,6 +524,9 @@ pub(super) fn requires_capacity_check(right: &GraphPattern) -> bool {
         use GraphPattern as G;
         match p {
             G::Bgp { .. } => true,
+            G::Filter { inner, expr } => {
+                !budget::temporal_capacity_active() && type_test_var(expr).is_some() && plain_scans(inner)
+            }
             G::Path {
                 subject, object, ..
             } => [subject, object].iter().all(|end| {
@@ -556,7 +559,6 @@ pub(super) fn try_sip_join(
     if !sip::enabled()
         || left.rows.is_empty()
         || left.rows.len() > SIP_MAX_SMALL_ROWS
-        || requires_capacity_check(right)
     {
         return Ok(None);
     }
@@ -597,6 +599,14 @@ pub(super) fn try_sip_join(
         && optional_seed_may_expand_early(right, |v| push.iter().any(|(key, ..)| key == v))
     {
         return Ok(None);
+    }
+    if requires_capacity_check(right) {
+        // An unmatched operand can still fail. Validate the original group
+        // without retaining any rows before substituting the left keys.
+        let GraphPattern::Filter { inner, expr } = right else { return Ok(None) };
+        if try_checked_filter_scan(graph, local, inner, expr, Some(0))?.is_none() {
+            return Ok(None);
+        }
     }
     // Group left rows by their pushed-value combination `C` (dedup for EVALUATION,
     // never for the join result). `key_of` builds the ordered IRI-string key.

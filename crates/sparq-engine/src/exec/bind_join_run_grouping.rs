@@ -842,3 +842,45 @@ fn dp_comparison_on_a_natural_join_keeps_bound_probes() {
         }
     }
 }
+
+#[test]
+fn fully_bound_probes_preserve_driver_bags_under_scan_caps() {
+    // Every subject survives the one-key bitmap. Materializing the full
+    // relation would cross a scan poll before checking the second key.
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..4200 {
+        ttl.push_str(&format!("ex:s{} ex:p ex:o{i} .\n", i % 4));
+    }
+    let patterns = wcoj_tests::bgp("PREFIX ex: <http://ex/> SELECT * WHERE { ?s ex:p ?o }");
+    let mut state = 2918_u32;
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        let p = &prepare_bgp(&g, &patterns).unwrap()[0];
+        let mut expected = Vec::new();
+        let mut rows = Vec::new();
+        for i in 0..64 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let obj = (state >> 16) % 100;
+            let subj = i % 4;
+            let row = Row::from_slice(&[
+                id(&g, &format!("http://ex/s{subj}")),
+                id(&g, &format!("http://ex/o{obj}")),
+            ]);
+            for _ in 0..2 {
+                rows.push(row.clone());
+                if subj == obj % 4 {
+                    expected.push(row.clone());
+                }
+            }
+        }
+        assert!(!expected.is_empty() && expected.len() < rows.len());
+        let limit = crate::QueryBudget {
+            max_rows: Some(rows.len()),
+            ..Default::default()
+        };
+        let driver = Bindings::unsorted(collect_vars(&patterns), rows);
+        let result = budget::with_budget(&limit, || join_pattern(&g, driver, p, None)).unwrap();
+        assert_eq!(result.rows, expected);
+    }
+}

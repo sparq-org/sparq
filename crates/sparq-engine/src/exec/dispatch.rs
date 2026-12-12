@@ -87,7 +87,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
                     // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                     // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
                     // no longer materialises the whole left-join just to count it.
-                    if let Some(n) = try_count(graph, inner) {
+                    if let Some(n) = try_count(graph, local, inner)? {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
                         return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
@@ -1404,6 +1404,31 @@ impl CapUse {
     }
 }
 
+/// An alias or STR of a mandatory subject/predicate cannot consume a
+/// numeric value or an out-of-range literal on a later solution.
+fn safe_checked_projection(inner: &GraphPattern, expression: &Expression) -> bool {
+    let var = match expression {
+        Expression::Variable(v) => v,
+        Expression::FunctionCall(spargebra::algebra::Function::Str, args) => {
+            let [Expression::Variable(v)] = args.as_slice() else {
+                return false;
+            };
+            v
+        }
+        _ => return false,
+    };
+    let GraphPattern::Filter { inner, .. } = inner else {
+        return false;
+    };
+    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
+        return false;
+    };
+    patterns.iter().any(|p| {
+        matches!(&p.subject, TermPattern::Variable(v) if v == var)
+            || nnp_var_ref(&p.predicate) == Some(var)
+    })
+}
+
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
 /// contract every arm preserves (and the `Slice` caller relies on): the returned
 /// rows are a sub-multiset of the full result, and a return of FEWER than `cap`
@@ -1615,7 +1640,14 @@ fn try_capped(
         GraphPattern::Extend { inner, variable, expression } => {
             // Ordinary BIND errors leave the variable unbound. Hard failures
             // must still be observed on every match of a capped OPTIONAL.
-            let usage = usage.through_expression(expression);
+            let usage = if matches!(usage, CapUse::Slice)
+                && budget::evaluation_capacity_active()
+                && safe_checked_projection(inner, expression)
+            {
+                usage
+            } else {
+                usage.through_expression(expression)
+            };
             let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),

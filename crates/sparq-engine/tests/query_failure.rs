@@ -531,3 +531,225 @@ fn checked_star_matches_randomized_nested_loops_and_declines_a_second_key() {
         assert_eq!(checked_column(&g, &two_keys, &budget), residual);
     }
 }
+
+const LATE_DATE: &str = r#""3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#;
+
+fn checked_budgets(rows: usize, bytes: usize) -> [QueryBudget; 2] {
+    [(Some(rows), None), (None, Some(bytes))].map(|(max_rows, max_bytes)| QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        max_rows,
+        max_bytes,
+        ..QueryBudget::unlimited()
+    })
+}
+
+fn checked_graphs(data: &str) -> impl Iterator<Item = Graph> + '_ {
+    [false, true].into_iter().map(move |compressed| {
+        let g = Graph::load_str(&format!("@prefix ex: <http://ex/> .\n{data}"), "turtle").unwrap();
+        if compressed {
+            g.into_compressed()
+        } else {
+            g
+        }
+    })
+}
+
+fn checked_query(body: &str) -> PreparedQuery {
+    PreparedQuery::parse(&format!("PREFIX ex: <http://ex/> SELECT {body}")).unwrap()
+}
+
+fn assert_late_date(g: &Graph, q: &PreparedQuery, b: &QueryBudget) {
+    let error = QueryFailure::Capacity(EvaluationCapacity::TemporalYear);
+    assert_eq!(
+        query_prepared_with_budget_detailed(g, q, b).unwrap_err(),
+        error
+    );
+    assert_eq!(
+        sparq_engine::count_prepared_with_budget(g, q, b).unwrap_err(),
+        error.to_string()
+    );
+    assert_eq!(
+        sparq_engine::query_json_prepared_with_budget(g, q, b).unwrap_err(),
+        error.to_string()
+    );
+}
+
+#[test]
+fn checked_chain_requires_a_complete_match_before_testing_the_operand() {
+    let mut ttl = format!("ex:other ex:p {LATE_DATE} ; ex:q ex:missing .\n");
+    for i in 0..60 {
+        ttl.push_str(&format!(
+            "ex:person ex:p {i} ; ex:q ex:a{i} . ex:a{i} ex:r true .\n"
+        ));
+    }
+    let mut expected: Vec<_> = (0..60).map(|i| format!("<http://ex/a{i}>")).collect();
+    expected.sort();
+    let q = checked_query("?a WHERE { ?s ex:p ?n . ?s ex:q ?a . ?a ex:r true FILTER(?n < 1) }");
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(100, 1024) {
+            assert_eq!(checked_column(&g, &q, &b), expected);
+        }
+    }
+    ttl.push_str("ex:missing ex:r true .");
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(100, 1024) {
+            assert_late_date(&g, &q, &b);
+        }
+    }
+}
+
+#[test]
+fn checked_star_counts_complete_solutions_toward_the_slice() {
+    let mut ttl = String::new();
+    for i in 0..500 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:score 0,1,2,3 ; ex:article ex:a0,ex:a1,ex:a2,ex:a3 .\n"
+        ));
+    }
+    let q = checked_query("?s ?n ?a WHERE { ?s ex:score ?n . ?s ex:article ?a FILTER(?n >= 0) } LIMIT 100 OFFSET 1000");
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(4100, 50000) {
+            assert_eq!(checked_column(&g, &q, &b).len(), 100);
+            let rows = query_prepared_with_budget(&g, &q, &b).unwrap().rows;
+            assert_eq!(
+                rows.iter().collect::<std::collections::HashSet<_>>().len(),
+                100
+            );
+        }
+    }
+    ttl.push_str(&format!("ex:z ex:score {LATE_DATE} ; ex:article ex:late ."));
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(4100, 50000) {
+            assert_late_date(&g, &q, &b);
+        }
+    }
+}
+
+fn integer_scores() -> String {
+    (0..256).map(|i| format!("ex:s{i} ex:p {i} .\n")).collect()
+}
+
+#[test]
+fn checked_subject_projections_keep_the_filter_prefix() {
+    let mut ttl = integer_scores();
+    for (projection, prefix) in [("STR(?s)", "\"http://ex/s"), ("?s", "<http://ex/s")] {
+        let q = checked_query(&format!(
+            "({projection} AS ?id) WHERE {{ ?s ex:p ?n FILTER(?n >= 0) }} LIMIT 1"
+        ));
+        for g in checked_graphs(&ttl) {
+            for b in checked_budgets(16, 512) {
+                let rows = checked_column(&g, &q, &b);
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].starts_with(prefix));
+            }
+        }
+    }
+    ttl.push_str(&format!("ex:z ex:p {LATE_DATE} ."));
+    for g in checked_graphs(&ttl) {
+        let q = checked_query("(STR(?s) AS ?id) WHERE { ?s ex:p ?n FILTER(?n >= 0) } LIMIT 1");
+        assert_late_date(&g, &q, &checked_budgets(16, 512)[0]);
+        // A different object column is not proven safe by the filter.
+        let object =
+            checked_query("(STR(?n) AS ?id) WHERE { ?s ex:p ?n FILTER(isIRI(?s)) } LIMIT 1");
+        let year_only = QueryBudget {
+            temporal_year_range: Some((1900, 2100)),
+            ..QueryBudget::unlimited()
+        };
+        assert_late_date(&g, &object, &year_only);
+    }
+}
+
+#[test]
+fn checked_filtered_counts_do_not_store_passing_rows() {
+    let mut ttl = integer_scores();
+    let count = checked_query("(COUNT(*) AS ?c) WHERE { ?s ex:p ?n FILTER(?n >= 0) }");
+    let plain = checked_query("?s WHERE { ?s ex:p ?n FILTER(?n >= 0) }");
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(16, 128) {
+            assert_eq!(
+                checked_column(&g, &count, &b),
+                [r#""256"^^<http://www.w3.org/2001/XMLSchema#integer>"#]
+            );
+            assert_eq!(
+                sparq_engine::count_prepared_with_budget(&g, &plain, &b).unwrap(),
+                256
+            );
+        }
+    }
+    ttl.push_str(&format!("ex:z ex:p {LATE_DATE} ."));
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(16, 128) {
+            assert_late_date(&g, &count, &b);
+            assert_eq!(
+                sparq_engine::count_prepared_with_budget(&g, &plain, &b).unwrap_err(),
+                QueryFailure::Capacity(EvaluationCapacity::TemporalYear).to_string()
+            );
+        }
+    }
+}
+
+#[test]
+fn checked_iri_test_keeps_values_lookup_and_checks_unmatched_dates() {
+    let mut ttl: String = (0..256)
+        .map(|i| format!("ex:s{i} ex:article ex:a{i} .\n"))
+        .collect();
+    ttl.push_str("ex:s1 ex:article 0 .");
+    let q =
+        checked_query("?a WHERE { VALUES ?s { ex:s1 } { ?s ex:article ?a FILTER(isIRI(?a)) } }");
+    for g in checked_graphs(&ttl) {
+        for mut b in checked_budgets(16, 128) {
+            assert_eq!(checked_column(&g, &q, &b), ["<http://ex/a1>"]);
+            b.temporal_year_range = None;
+            b.strict_numeric_capacity = true;
+            assert_eq!(checked_column(&g, &q, &b), ["<http://ex/a1>"]);
+        }
+    }
+    ttl.push_str(&format!("ex:z ex:article {LATE_DATE} ."));
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(16, 128) {
+            assert_late_date(&g, &q, &b);
+        }
+    }
+}
+
+#[test]
+fn checked_chain_matches_randomized_nested_loops_with_duplicates() {
+    let mut state = 2918_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state >> 16
+    };
+    let mut ttl = String::new();
+    let mut expected = Vec::new();
+    for i in 0..24 {
+        let scores = 10 + next() % 8;
+        for n in 0..scores {
+            ttl.push_str(&format!("ex:p{i} ex:score {n} .\n"));
+        }
+        for j in 0..next() % 5 {
+            ttl.push_str(&format!("ex:a{i}_{j} ex:author ex:p{i} .\n"));
+            let tags = next() % 4;
+            for t in 0..tags {
+                ttl.push_str(&format!("ex:a{i}_{j} ex:tag {t} .\n"));
+                for n in 0..scores {
+                    if n < 2 {
+                        expected.push(format!("<http://ex/a{i}_{j}>"));
+                    }
+                }
+            }
+        }
+    }
+    expected.sort();
+    assert!(!expected.is_empty());
+    let q = checked_query(
+        "?a WHERE { { ?a ex:tag ?t } { ?p ex:score ?n . ?a ex:author ?p } FILTER(2 > ?n) }",
+    );
+    for g in checked_graphs(&ttl) {
+        for b in checked_budgets(
+            expected.len(),
+            expected.len() * 4 * std::mem::size_of::<sparq_core::dict::Id>(),
+        ) {
+            assert_eq!(checked_column(&g, &q, &b), expected);
+        }
+    }
+}

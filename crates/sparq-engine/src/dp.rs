@@ -344,7 +344,7 @@ impl QueryGraph {
     }
 
     /// Whether the sub-graph induced by `mask` is connected (single component).
-    fn is_connected(&self, mask: u64) -> bool {
+    pub(crate) fn is_connected(&self, mask: u64) -> bool {
         if mask == 0 {
             return true;
         }
@@ -671,12 +671,18 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<Plan> {
             },
         );
     }
+    // Distinct counts cannot predict partial overlap. Under a working-set
+    // cap, finish each natural component before materializing matches of
+    // a keyless comparison with another component.
+    let complete_components = !qg.predicates.is_empty() && crate::exec::budget::working_set_limited();
     for (s1, s2) in pairs {
         let s = s1 | s2;
         let (Some(a), Some(b)) = (best.get(&s1), best.get(&s2)) else {
             continue;
         };
-        if !qg.legal_split(s1, s2) {
+        if !qg.legal_split(s1, s2)
+            || (complete_components && !qg.shares_key(s1, s2) && qg.shares_key(s, full ^ s))
+        {
             continue;
         }
         let children = a.cost + b.cost;

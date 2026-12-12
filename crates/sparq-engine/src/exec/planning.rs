@@ -433,6 +433,11 @@ pub(super) fn plan_bgp_dp(
         .collect::<Option<Vec<_>>>()?;
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    // Check the natural edges before adding comparisons. Reuse the planner's
+    // variable masks instead of building a separate component map.
+    if !edges.is_empty() && qg.is_connected((1u64 << n) - 1) {
+        return None;
+    }
     qg.predicates = edges;
     // A pushed predicate fixes the scan order even when its column is
     // private to this pattern. Restrict the orders offered to the parent.

@@ -216,6 +216,27 @@ fn dp_merge_uses_parent_key_and_declines_conflicting_scan_order() {
 
 #[cfg(feature = "dp-planner")]
 #[test]
+fn dp_connected_chain_keeps_its_residual_comparison() {
+    let g = Graph::load_str(
+        "@prefix ex: <http://ex/> . ex:p ex:score 10, 30 ; ex:link ex:q . ex:q ex:min 20 .",
+        "turtle",
+    )
+    .unwrap();
+    let body = "?p ex:score ?x . ?p ex:link ?q . ?q ex:min ?y";
+    let prefix = "PREFIX ex: <http://ex/> SELECT ?x WHERE";
+    let patterns = bgp(&format!("{prefix} {{ {body} }}"));
+    let prepared = prepare_bgp(&g, &patterns).unwrap();
+    let var = |name| Box::new(Expression::Variable(Variable::new(name).unwrap()));
+    let comparison = Expression::Greater(var("x"), var("y"));
+    let cfg = crate::dp::active().unwrap();
+    assert!(plan_bgp_dp(&g, &prepared, &[], cfg, &[&comparison]).is_none());
+    let query = format!("{prefix} {{ {body} FILTER(?x > ?y) }}");
+    let result = crate::query(&g, &query).unwrap();
+    assert_eq!(result.rows, [vec![Some(Term::Literal(30.into()))]]);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
 fn dp_empty_branch_skips_wide_sibling_and_keeps_unseeded_columns() {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:a ex:seed ex:tag ; ex:rank 1 .\n");
     for i in 0..4200 {

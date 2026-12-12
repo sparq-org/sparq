@@ -546,7 +546,7 @@ pub(in crate::exec) fn evaluation_capacity_active() -> bool {
     ACTIVE.with(|a| a.get().temporal_year_range.is_some() || a.get().strict_numeric_capacity)
 }
 
-pub(in crate::exec) fn working_set_limited() -> bool {
+pub(crate) fn working_set_limited() -> bool {
     ACTIVE.with(|a| {
         let limits = a.get();
         limits.max_rows != usize::MAX || limits.max_bytes != usize::MAX

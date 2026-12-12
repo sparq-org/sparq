@@ -179,9 +179,21 @@ fn comparison_parts(e: &Expression) -> Option<(&Expression, &Expression, CmpOp, 
     })
 }
 
-/// Check a local column comparison on every matching triple, even under
-/// LIMIT. A numeric cache miss can itself be an out-of-range date. Compile
-/// the exact FILTER against the one input column and project only survivors.
+/// A type test reads the term (including its temporal capacity check)
+/// without consuming it as a number. Only accept a direct variable.
+pub(super) fn type_test_var(expr: &Expression) -> Option<&Variable> {
+    use spargebra::algebra::Function as F;
+    if let Expression::FunctionCall(F::IsIri | F::IsBlank | F::IsLiteral | F::IsTriple, args) = expr
+    {
+        if let [Expression::Variable(v)] = args.as_slice() {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Stream complete matches, retaining at most the requested solution prefix.
+/// A full prefix still needs one completion per later seed to check its operand.
 pub(super) fn try_checked_filter_scan(
     graph: &Graph,
     local: &LocalVocab,
@@ -189,23 +201,151 @@ pub(super) fn try_checked_filter_scan(
     expr: &Expression,
     limit: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
+    let mut rows = Vec::new();
+    let cap = limit.unwrap_or(usize::MAX);
+    let vars = visit_checked_filter(graph, local, inner, expr, |row| {
+        if rows.len() < cap {
+            rows.push(row.clone());
+            if rows.len().is_multiple_of(1024) {
+                budget::check_with_width(rows.len(), row.len())?;
+            }
+        }
+        Ok(rows.len() < cap)
+    })?;
+    let Some(vars) = vars else { return Ok(None) };
+    budget::check_with_width(rows.len(), vars.len())?;
+    Ok(Some(Bindings::unsorted(vars, rows)))
+}
+
+pub(super) fn try_checked_count(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    expr: &Expression,
+) -> Result<Option<usize>, String> {
+    let mut count = 0;
+    let vars = visit_checked_filter(graph, local, inner, expr, |_| {
+        count += 1;
+        Ok(true)
+    })?;
+    Ok(vars.map(|_| count))
+}
+
+/// Each remaining pattern binds one slot from a previously matched column.
+/// Record the slots to append in the same order as the output header.
+struct CheckedStep {
+    pattern: IdPattern,
+    column: usize,
+    slot: usize,
+    append: SmallVec<[usize; 2]>,
+}
+
+fn checked_steps(mut rest: Vec<Prepared>, vars: &mut Vec<Variable>) -> Option<Vec<CheckedStep>> {
+    let mut steps = Vec::with_capacity(rest.len());
+    rest.sort_by_key(|p| p.est);
+    while !rest.is_empty() {
+        let (i, column, slot) = rest.iter().enumerate().find_map(|(i, p)| {
+            vars.iter()
+                .enumerate()
+                .find_map(|(col, v)| p.var_pos(v).map(|pos| (i, col, pos)))
+        })?;
+        let p = rest.remove(i);
+        let mut append = SmallVec::new();
+        for (pos, v) in p.pos_vars.into_iter().enumerate() {
+            if let Some(v) = v {
+                if pos != slot {
+                    if vars.contains(&v) {
+                        return None; // a second shared key requires unification
+                    }
+                    vars.push(v);
+                    append.push(pos);
+                }
+            }
+        }
+        steps.push(CheckedStep {
+            pattern: p.id_pat,
+            column,
+            slot,
+            append,
+        });
+    }
+    Some(steps)
+}
+
+/// A false return stops this range, including any remaining compressed batches.
+fn visit_triples(
+    graph: &Graph,
+    pattern: &IdPattern,
+    sort: Option<usize>,
+    mut visit: impl FnMut([Id; 3]) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let mut status = Ok(true);
+    let _ = graph.store().scan_batches(pattern, sort, |scan| {
+        for (i, triple) in scan.rows.iter().enumerate() {
+            if i % 1024 == 0 {
+                if let Err(e) = budget::check(0) {
+                    status = Err(e);
+                    return ControlFlow::Break(());
+                }
+            }
+            status = visit(scan.to_spo(triple));
+            if status != Ok(true) {
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    status
+}
+
+fn visit_completions(
+    graph: &Graph,
+    steps: &[CheckedStep],
+    row: &mut Row,
+    emit: &mut impl FnMut(&Row) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let Some((step, rest)) = steps.split_first() else {
+        return emit(row);
+    };
+    let mut bound = step.pattern;
+    bound[step.slot] = Some(row[step.column]);
+    let prefix = row.len();
+    visit_triples(graph, &bound, None, |spo| {
+        row.truncate(prefix);
+        row.extend(step.append.iter().map(|&pos| spo[pos]));
+        visit_completions(graph, rest, row, emit)
+    })
+}
+
+/// Only a complete solution makes a checked operand observable. The filter
+/// depends on one seed column, so a rejection skips all its other completions.
+fn visit_checked_filter(
+    graph: &Graph,
+    local: &LocalVocab,
+    inner: &GraphPattern,
+    expr: &Expression,
+    mut emit: impl FnMut(&Row) -> Result<bool, String>,
+) -> Result<Option<Vec<Variable>>, String> {
     let var = match comparison_parts(expr) {
         Some((Expression::Variable(v), Expression::Literal(_), ..))
         | Some((Expression::Literal(_), Expression::Variable(v), ..)) => v,
-        _ => return Ok(None),
+        _ => match type_test_var(expr) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
     };
     let mut flat = Vec::new();
     let patterns = match inner {
         GraphPattern::Bgp { patterns } => patterns,
-        // Under capacity checks a conjunctive child consists only of
-        // triple patterns. Never absorb a nested FILTER into this group.
         GraphPattern::Join { .. } if is_conjunctive(inner) => {
             flatten_conjunction(inner, &mut flat, &mut Vec::new());
             &flat
         }
         _ => return Ok(None),
     };
-    if patterns.iter().any(has_quoted_triple_term)
+    // Bound the depth of nested batch visitors independently of query size.
+    if patterns.len() > 16
+        || patterns.iter().any(has_quoted_triple_term)
         || !local.correlation.is_empty()
         || local.substitute_exists_domains
     {
@@ -215,7 +355,7 @@ pub(super) fn try_checked_filter_scan(
     if crate::zk::enabled() {
         return Ok(None);
     }
-    let prepared = prepare_bgp(graph, patterns)?;
+    let mut prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| !distinct_pattern_vars(&p.pos_vars)) {
         return Ok(None);
     }
@@ -226,85 +366,60 @@ pub(super) fn try_checked_filter_scan(
     else {
         return Ok(None);
     };
-    let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
     if prepared.iter().any(|p| p.unsatisfiable) || view::default_is_empty() {
-        return Ok(Some(empty()));
+        return Ok(Some(collect_vars(patterns)));
     }
-    // A checked expression must never see a dangling triple. In a star
-    // the other arms join independently at the center, so nonempty bound
-    // ranges prove that this triple participates in a complete solution.
-    let mut arms = Vec::new();
-    let key_pos = if prepared.len() == 1 {
-        None
-    } else {
-        let Some(key) = star_center(prepared.iter().map(|p| &p.pos_vars)) else {
-            return Ok(None);
-        };
-        for (i, p) in prepared.iter().enumerate() {
-            if i != seed {
-                arms.push((p, p.var_pos(key).expect("center occurs in every arm")));
-            }
-        }
-        arms.sort_by_key(|(p, _)| p.est);
-        prepared[seed].var_pos(key)
+
+    let center = star_center(prepared.iter().map(|p| &p.pos_vars))
+        .and_then(|key| prepared[seed].var_pos(key));
+    let seed = prepared.remove(seed);
+    let mut vars = seed.pos_vars.iter().flatten().cloned().collect();
+    let Some(steps) = checked_steps(prepared, &mut vars) else {
+        return Ok(None);
     };
-    let seed = &prepared[seed];
-    let mut last_key = None;
-    let mut matched = false;
-    let vars = &seed.pos_vars;
-    let mut out = Bindings::unsorted(vars.iter().flatten().cloned().collect(), Vec::new());
     let input = Bindings::unsorted(vec![var.clone()], Vec::new());
     let condition = compile_expr(expr, &input, local);
-    let mut status: Result<(), String> = Ok(());
-    let _ = graph.store().scan_batches(&seed.id_pat, key_pos, |scan| {
-        status = scan.rows.iter().enumerate().try_for_each(|(i, triple)| {
-            if i % 1024 == 0 {
-                budget::check_with_width(out.rows.len(), out.vars.len())?;
+    let mut last_key = None;
+    let mut matched = false;
+    let mut row = Row::with_capacity(vars.len());
+    visit_triples(graph, &seed.id_pat, center, |spo| {
+        // In a star the arms are independent. Rule out missing arms before
+        // walking a potentially large product of the other ranges.
+        if let Some(col) = center {
+            let key = spo[col];
+            if last_key != Some(key) {
+                last_key = Some(key);
+                matched = steps.iter().all(|step| {
+                    let mut bound = step.pattern;
+                    bound[step.slot] = Some(key);
+                    graph.store().estimate(&bound) != 0
+                });
             }
-            let spo = scan.to_spo(triple);
-            if let Some(col) = key_pos {
-                let key = spo[col];
-                if last_key != Some(key) {
-                    last_key = Some(key);
-                    matched = arms.iter().all(|&(p, slot)| {
-                        let mut bound = p.id_pat;
-                        bound[slot] = Some(key);
-                        graph.store().estimate(&bound) != 0
-                    });
-                }
-                if !matched {
-                    return Ok(());
-                }
+            if !matched {
+                return Ok(true);
             }
-            let value = eval_compiled(graph, local, &input, &[spo[pos]], &condition)?;
-            if effective_boolean(&value, local.ebv_semantics)
-                && limit.is_none_or(|n| out.rows.len() < n)
-            {
-                let row = vars
-                    .iter()
-                    .zip(spo)
-                    .filter_map(|(v, id)| v.as_ref().map(|_| id));
-                out.rows.push(row.collect());
-            }
-            Ok(())
-        });
-        if status.is_err() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
         }
-    });
-    status?;
-    budget::check_with_width(out.rows.len(), out.vars.len())?;
-    if out.rows.is_empty() {
-        return Ok(Some(empty()));
-    }
-    // Every retained seed has at least one completion. Expand only the
-    // passing rows, preserving the multiplicity of each remaining arm.
-    for (pattern, _) in arms {
-        out = join_pattern(graph, out, pattern, None)?;
-    }
-    Ok(Some(out))
+        row.clear();
+        row.extend(
+            seed.pos_vars
+                .iter()
+                .zip(spo)
+                .filter_map(|(v, id)| v.as_ref().map(|_| id)),
+        );
+        let mut tested = false;
+        visit_completions(graph, &steps, &mut row, &mut |solution| {
+            if !tested {
+                let value = eval_compiled(graph, local, &input, &[spo[pos]], &condition)?;
+                if !effective_boolean(&value, local.ebv_semantics) {
+                    return Ok(false);
+                }
+                tested = true;
+            }
+            emit(solution)
+        })?;
+        Ok(true)
+    })?;
+    Ok(Some(vars))
 }
 
 /// Recognises a FILTER of the form `?v OP constant` (or the symmetric

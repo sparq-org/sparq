@@ -390,13 +390,63 @@ pub(super) fn scan_seed(
     )
 }
 
+/// When all slots are bound, each driver row can match at most one
+/// triple. Use membership probes if the full scan might exceed the cap.
+/// Repeated variables and proof recording retain the ordinary scan.
+fn probe_complete_triples(
+    graph: &Graph,
+    driver: &mut Bindings,
+    pattern: &Prepared,
+) -> Result<bool, String> {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(false);
+    }
+    let width = pattern.pos_vars.iter().flatten().count();
+    if budget::fits(pattern.est, width) || !distinct_pattern_vars(&pattern.pos_vars) {
+        return Ok(false);
+    }
+    let columns = pattern
+        .pos_vars
+        .each_ref()
+        .map(|v| v.as_ref().and_then(|v| driver.col(v)));
+    if columns.iter().flatten().count() != width {
+        return Ok(false);
+    }
+    let mut kept = 0;
+    for i in 0..driver.rows.len() {
+        if i % 1024 == 0 {
+            budget::check(0)?;
+        }
+        let row = &driver.rows[i];
+        let triple = std::array::from_fn(|i| {
+            columns[i]
+                .map(|col| row[col])
+                .or(pattern.id_pat[i])
+                .expect("fully bound slot")
+        });
+        if graph.store().contains(triple) {
+            driver.rows.swap(kept, i);
+            kept += 1;
+        }
+    }
+    driver.rows.truncate(kept);
+    Ok(true)
+}
+
 /// Extend a fully bound BGP result by one connected pattern, in either planner.
 pub(super) fn join_pattern(
     graph: &Graph,
-    result: Bindings,
+    mut result: Bindings,
     pattern: &Prepared,
     filter: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
+    // A scan can finish between coarse polls, or on a parallel worker.
+    // Charge the actual driver even if a bound probe finds no matches.
+    let limited = budget::working_set_limited();
+    if limited {
+        budget::check_with_width(result.rows.len(), result.vars.len())?;
+    }
     let mut shared = result
         .vars
         .iter()
@@ -420,6 +470,10 @@ pub(super) fn join_pattern(
         );
     }
 
+    if limited && filter.is_none() && probe_complete_triples(graph, &mut result, pattern)? {
+        return Ok(result);
+    }
+
     let sort = filter
         .map(|(c, _)| c)
         .or_else(|| result.sorted_by.as_ref().and_then(|v| pattern.var_pos(v)));
@@ -437,6 +491,10 @@ pub(super) fn join_pattern(
         #[cfg(feature = "semijoin-bitmap")]
         keys.as_ref().map(|keys| (pos, keys)),
     );
+    // Only the fully materialized path has a second input to charge.
+    if limited {
+        budget::check_with_width(rhs.rows.len(), rhs.vars.len())?;
+    }
     join_connected(result, rhs)
 }
 

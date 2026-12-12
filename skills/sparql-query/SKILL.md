@@ -183,6 +183,13 @@ Invalid numeric/boolean lexical EBV is false under SPARQL 1.1 §17.2.2;
 arithmetic on invalid numeric terms still errors. Constrained expression work
 stays on the calling thread. See the [numeric capacity contract](../zk-query-proofs/references/numeric-capacity.md).
 
+When either capacity check is active, a comparison against a literal or a
+direct term type test such as `isIRI(?a)` can run as matches arrive. Eligible
+stars and chains count complete solutions toward `LIMIT` and `OFFSET`. The
+scan still checks later operands, including those on solutions that a
+subsequent join would discard. A filtered single scan can answer `COUNT(*)`
+without storing the passing rows.
+
 `query_prepared_with_budget_detailed`, `construct_prepared_with_budget_detailed`
 and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 `Budget(BudgetExceeded::{Rows, Bytes, Deadline, Cancelled})`,
@@ -1269,10 +1276,13 @@ SPARQL Update `USING` identity behavior.
   of variables, constants and arithmetic, including conjunctions. At a keyless
   split, a nested loop evaluates the compiled comparisons before storing matches.
   With shared keys, the executor runs and charges the natural join first, so a
-  selective input can still drive indexed probes. The cost model
-  ignores FILTER selectivity. Unsupported expressions, incomplete endpoints
-  and active proof recording keep the ordinary residual-filter path. Temporal
-  and strict numeric capacity checks keep filters in their original groups.
+  selective input can still drive indexed probes. With `max_rows` or `max_bytes`,
+  DP completes the natural joins in each component before pairing components by
+  comparison. It charges materialized scans at their actual width. A bound probe
+  only pays for rows it materializes. The cost model ignores FILTER selectivity.
+  Unsupported expressions, incomplete endpoints and active proof recording keep
+  the ordinary residual-filter path. Temporal and strict numeric capacity checks
+  keep filters in their original groups.
 
   A selective subtree can drive an index bind join against a single pattern. Other
   connected scans can use the optional `semijoin-bitmap` prefilter. For a merge
