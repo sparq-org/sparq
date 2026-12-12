@@ -130,6 +130,12 @@
   features: "txn"
   test: true
 
+# Exercise both the flat FILTER/BIND programs and their tree oracle.
+- name: "sparq-engine (scalar-program)"
+  crate: "sparq-engine"
+  features: "scalar-program"
+  test: true
+
 # sq-bif.12: vectorized (columnar / vector-at-a-time) primitives. The
 # `chunk` module (`pub mod chunk` + the `DataChunk`/`VecCmp`/`SelVec` re-exports),
 # its 9 in-src unit tests AND the new end-to-end differential suite

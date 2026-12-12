@@ -974,6 +974,13 @@ SPARQL Update `USING` identity behavior.
   let _g2 = update_prepared(&graph, &pu)?;
   # Ok::<(), String>(())
   ```
+- **Scalar expression programs** are opt-in. Add `features = ["scalar-program"]` to the
+  `sparq-engine` dependency to compile eligible FILTER and BIND expressions once per
+  operator. Calls to `query` and prepared queries use the same API. The program preserves
+  short-circuit evaluation, RDF terms and unbound cells. It runs after any vectorized
+  FILTER attempt. Empty and single-row inputs, strict numeric or temporal capacity
+  checks, arithmetic comparisons, expressions needing too many temporary slots and
+  some lazy builtin arguments use the tree evaluator. The feature is off by default.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,

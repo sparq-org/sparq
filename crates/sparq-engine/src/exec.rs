@@ -857,3 +857,10 @@ mod exact_temporal_sort_cache_tests;
 /// registry back, on normal return and on unwind alike.
 #[cfg(test)]
 mod scoped_registry_tests;
+
+#[cfg(feature = "scalar-program")]
+mod scalar_program;
+#[cfg(feature = "scalar-program")]
+use self::scalar_program::eval_scalar;
+#[cfg(not(feature = "scalar-program"))]
+use self::compiled::eval_compiled as eval_scalar;
