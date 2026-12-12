@@ -103,6 +103,11 @@ impl<'a> NumCmp<'a> {
         else {
             return false;
         };
+        // A cache miss can be an out-of-range temporal. check_temporal
+        // records the sticky failure observed by the enclosing query.
+        if cached.is_none() && budget::check_temporal(value, datatype).is_err() {
+            return false;
+        }
         let Some(bound) = self.exact else {
             // A signed i128::MIN mantissa fits Num even though its positive
             // magnitude overflows the cache parser. Promote only values that
@@ -281,11 +286,6 @@ pub(super) fn extract_sargable<'a>(
             return None;
         }
         if let Some(cmp) = NumCmp::new(op, l) {
-            // A numeric cache miss may be a date outside the allowed years.
-            // The residual evaluator checks both operands before comparison.
-            if budget::temporal_capacity_active() {
-                return None;
-            }
             return Some((v.clone(), ScanCmp::Num(cmp)));
         }
         if let Some(t) = temporal_of_lit(l) {
@@ -339,8 +339,18 @@ pub(super) fn split_sargable_in_scope<'a>(
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
-    for f in filters {
+    for (index, f) in filters.iter().enumerate() {
         if let Some((var, cmp)) = extract_sargable(f, local) {
+            // With year checks, probing a numeric column can itself fail.
+            // Only test rows that would reach the comparison after matching.
+            if matches!(cmp, ScanCmp::Num(_)) && budget::temporal_capacity_active() {
+                let simple = matches!(patterns, [tp]
+                    if !has_intra_triple_repeated_var(tp) && !needs_triple_decomposition(tp));
+                if index != 0 || !simple || local.is_some_and(|l| !l.correlation.is_empty()) {
+                    residual.extend_from_slice(&filters[index..]);
+                    break;
+                }
+            }
             if let Some((i, pos)) = patterns
                 .iter()
                 .enumerate()
@@ -349,6 +359,12 @@ pub(super) fn split_sargable_in_scope<'a>(
                 pat_filters[i] = Some((pos, cmp));
                 continue;
             }
+        }
+        // A later comparison must not discard the only row that would
+        // invoke a failing function in this residual FILTER.
+        if !can_skip_expression(f) {
+            residual.extend_from_slice(&filters[index..]);
+            break;
         }
         residual.push(f.clone());
     }

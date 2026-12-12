@@ -591,3 +591,107 @@ fn result_cache_keys_on_semantic_capacity_limits() {
         .unwrap();
     assert!(cache.get_or_eval(&graph, dated.query(), 0, &years).is_err());
 }
+
+#[test]
+fn year_limit_keeps_selective_numeric_scans_within_working_set() {
+    use std::fmt::Write;
+    let mut data = String::new();
+    for i in 0..5000 {
+        writeln!(data, "<urn:s{i}> <urn:amount> {i}.25 .").unwrap();
+    }
+    let graph = Graph::load_str(&data, "turtle").unwrap();
+    let body = "{ ?s <urn:amount> ?v FILTER(?v = 123.25) }";
+    let expected = oxrdf::NamedNode::new("urn:s123").unwrap();
+    for g in [&graph, &graph.fork().into_compressed()] {
+        for (max_rows, max_bytes) in [
+            (Some(100), None),
+            (None, Some(1024)),
+            (Some(100), Some(1024)),
+        ] {
+            let limits = QueryBudget {
+                max_rows,
+                max_bytes,
+                temporal_year_range: Some((1900, 2100)),
+                ..QueryBudget::unlimited()
+            };
+            for slice in ["", "LIMIT 1"] {
+                let q = format!("SELECT ?s {body} {slice}");
+                let result = sparq_engine::query_with_budget(g, &q, &limits).unwrap();
+                assert_eq!(result.rows, [vec![Some(expected.clone().into())]]);
+                assert_eq!(sparq_engine::count_with_budget(g, &q, &limits).unwrap(), 1);
+                let json: serde_json::Value = serde_json::from_str(
+                    &sparq_engine::query_json_with_budget(g, &q, &limits).unwrap(),
+                )
+                .unwrap();
+                let rows = json["results"]["bindings"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["s"]["value"], expected.as_str());
+            }
+            assert!(sparq_engine::ask_with_budget(g, &format!("ASK {body}"), &limits).unwrap());
+            let agg = format!("SELECT (COUNT(*) AS ?n) {body}");
+            let result = sparq_engine::query_with_budget(g, &agg, &limits).unwrap();
+            assert_eq!(result.rows, [vec![Some(oxrdf::Literal::from(1).into())]]);
+        }
+    }
+}
+
+#[test]
+fn numeric_limit_checks_late_dates_only_on_matching_rows() {
+    let graph = Graph::load_str(
+        r#"<urn:ok> <urn:p> 1.25 ; <urn:listed> true ; <urn:cost> 1.25 .
+           <urn:date> <urn:cost> 2.25 .
+           <urn:date> <urn:p> "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> ."#,
+        "turtle",
+    )
+    .unwrap();
+    let years = QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    for g in [&graph, &graph.fork().into_compressed()] {
+        let q = "SELECT ?s { ?s <urn:p> ?v FILTER(?v > 1) } LIMIT 1";
+        let err = sparq_engine::query_with_budget(g, q, &years).unwrap_err();
+        assert_eq!(err, "query evaluation capacity exceeded (temporal-year)");
+        // Both prices pass. Only the requested slice should be retained.
+        let one = QueryBudget {
+            max_rows: Some(1),
+            ..years.clone()
+        };
+        let q = "SELECT ?s { ?s <urn:cost> ?v FILTER(?v > 1) } LIMIT 1";
+        assert_eq!(
+            sparq_engine::query_with_budget(g, q, &one)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+
+        // The price scan itself is numeric, but its consumer can still fail.
+        for consumer in [
+            "BIND(IF(?s = <urn:ok>, 1, YEAR(?date)) AS ?y)",
+            "OPTIONAL { ?s <urn:cost> ?v FILTER(?s = <urn:ok> || YEAR(?date) > 0) }",
+        ] {
+            let q =
+                format!("SELECT ?s {{ {{ ?s <urn:cost> ?v FILTER(?v > 1) }} {consumer} }} LIMIT 1")
+                    .replace(
+                        "?date",
+                        r#""3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#,
+                    );
+            let err = sparq_engine::query_with_budget(g, &q, &years).unwrap_err();
+            assert_eq!(err, "query evaluation capacity exceeded (temporal-year)");
+        }
+        for body in [
+            "?s <urn:p> ?v ; <urn:listed> true",
+            "{ ?s <urn:p> ?v FILTER(?s = <urn:ok>) }",
+        ] {
+            let q = format!("SELECT ?s {{ {body} FILTER(?v > 1) }} LIMIT 1");
+            assert_eq!(
+                sparq_engine::query_with_budget(g, &q, &years)
+                    .unwrap()
+                    .rows
+                    .len(),
+                1
+            );
+        }
+    }
+}

@@ -1160,3 +1160,17 @@ fn limit_zero_through_capped_shapes() {
         assert!(r.rows.is_empty(), "LIMIT 0 must be empty for: {q}");
     }
 }
+
+#[test]
+fn filtered_scan_preserves_late_optional_and_bind_errors() {
+    let graph = load(":a :price 1.000000000000000001 . :q :price 0.99 .");
+    for g in [&graph, &graph.fork().into_compressed()] {
+        for consumer in [
+            "OPTIONAL { ?s :price ?v FILTER(?s = :a || :isValid(?v)) }",
+            "BIND(IF(?s = :a, true, :isValid(?v)) AS ?ok)",
+        ] {
+            let body = format!("{{ ?s :price ?v FILTER(?v > 0) }} {consumer}");
+            assert_unsupported(g, &body, 1, "Custom(http://ex/isValid)");
+        }
+    }
+}

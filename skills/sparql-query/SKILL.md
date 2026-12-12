@@ -441,7 +441,9 @@ connecting the same endpoints yield one mapping per direction. A forward/reverse
 alternative still combines its two directional result sets with bag semantics.
 
 `FILTER EXISTS` and `FILTER NOT EXISTS` evaluate inner expressions with bound outer
-terms, including variables that occur only inside an inner `FILTER`. This also preserves
+terms, including variables that occur only inside an inner `FILTER`. A basic graph
+pattern binding a captured variable must match the same RDF term before an
+`OPTIONAL`, projection, slice or aggregate consumes its rows. This also preserves
 blank-node identity and computed literal values across the inner vocabulary boundary.
 These fixes do not establish complete conformance for every correlated algebra form.
 
@@ -803,8 +805,10 @@ SPARQL Update `USING` identity behavior.
   the last rechecked ID's result for the same comparison. Float constants,
   constants with more than 15 significant digits, and nonzero decimal bounds that
   round to zero stay with the general evaluator. Setting `strict_numeric_capacity`
-  or `temporal_year_range` also keeps numeric comparisons there so a capacity
-  error on either operand reaches the caller.
+  also keeps numeric comparisons there. With `temporal_year_range`, a simple
+  numeric scan checks cache misses for out-of-range dates, even after filling a
+  `LIMIT` slice. A later comparison stays residual if moving it ahead of an
+  earlier filter could hide a query-wide error.
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`

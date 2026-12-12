@@ -273,7 +273,7 @@ pub(super) fn scan_to_bindings(
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     sort_col: Option<usize>,
-    mut filter: Option<(usize, ScanCmp)>,
+    filter: Option<(usize, ScanCmp)>,
     limit: Option<usize>,
     // (sq-gr8mb / §A3) Optional semi-join prefilter: `(canonical position of
     // the connecting variable, membership filter over the other side's join keys)`. A
@@ -300,6 +300,7 @@ pub(super) fn scan_to_bindings(
         Some(c) => graph.store().scan_sorted(id_pat, c),
         None => graph.store().scan(id_pat),
     };
+    let mut filter = filter;
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
@@ -360,18 +361,22 @@ pub(super) fn scan_to_bindings(
     // allocate for the whole relation (the point of early termination).
     let cap = limit.map_or(scan_rows.len(), |n| n.min(scan_rows.len()));
     let mut rows: Vec<Row> = Vec::with_capacity(budget::cap_alloc(cap));
+    // A numeric comparison can encounter an out-of-range date after
+    // LIMIT. Keep testing the input in that case, without retaining more rows.
+    let check_tail = limit.is_some()
+        && matches!(filter, Some((_, ScanCmp::Num(_))))
+        && budget::temporal_capacity_active();
     for (i, row) in scan_rows.iter().enumerate() {
         // Coarse budget check every 4096 scanned rows.
         if i & 4095 == 0 && budget::exhausted(rows.len()) {
             break;
         }
         if let Some(out) = build_row(&mut filter, row) {
-            rows.push(out);
-            // LIMIT early-termination: stop scanning once we have enough rows.
-            if let Some(n) = limit {
-                if rows.len() >= n {
-                    break;
-                }
+            if limit != Some(rows.len()) {
+                rows.push(out);
+            }
+            if !check_tail && limit == Some(rows.len()) {
+                break;
             }
         }
     }

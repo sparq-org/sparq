@@ -127,7 +127,14 @@ pub(super) fn eval_projected_set(
     result
 }
 
-/// Filters exact captured terms, then removes their solution-domain columns.
+/// Shortcuts that bypass the BGP evaluator must also check hidden captures.
+/// A subquery can project away a variable before its caller sees any rows.
+pub(super) fn uses_capture(local: &LocalVocab, pattern: &GraphPattern) -> bool {
+    local.correlation.keys().any(|v| super::pattern_has_var(pattern, v))
+}
+
+/// Match captured RDF terms before a parent can consume the bindings.
+/// Only the domain-sensitive MINUS path also removes the captured columns.
 pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings) -> Bindings {
     let captured: Vec<_> = bindings
         .vars
@@ -152,6 +159,9 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
             .iter()
             .all(|&(column, expected)| expected == Some(row[column]))
     });
+    if !local.substitute_exists_domains {
+        return bindings;
+    }
     let remaining: Vec<_> = bindings
         .vars
         .iter()

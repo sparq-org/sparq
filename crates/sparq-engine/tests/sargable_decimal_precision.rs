@@ -372,3 +372,129 @@ fn capped_scan_decomposes_triple_term_before_filtering() {
         }
     }
 }
+
+#[test]
+fn captured_price_requires_same_term_before_optional_and_subqueries() {
+    // The captured price passes. Only the last offer has the same RDF term.
+    for (offer, matches) in [("1.25", false), ("0.990", false), ("0.99", true)] {
+        let ttl = format!(
+            "@prefix : <urn:> .
+             :a :price 0.99 ; :listed true ; :offer :q .
+             :q :price {offer} ."
+        );
+        let graph = Graph::load_str(&ttl, "turtle").unwrap();
+        for g in [&graph, &graph.fork().into_compressed()] {
+            for (inner, exists) in [
+                (
+                    "?s :listed true
+                  OPTIONAL { ?s :offer ?o { ?o :price ?v FILTER(?v < 1) } }
+                  FILTER(!BOUND(?o))",
+                    !matches,
+                ),
+                (
+                    "SELECT (:q AS ?o) { :q :price ?v FILTER(?v < 1) } LIMIT 1",
+                    matches,
+                ),
+                (
+                    "SELECT ?o { ?o :price ?v . ?a :offer ?o FILTER(?v < 1) } LIMIT 1",
+                    matches,
+                ),
+                (
+                    "{ SELECT (COUNT(*) AS ?n) { :q :price ?v FILTER(?v < 1) } }
+                  FILTER(?n > 0)",
+                    matches,
+                ),
+            ] {
+                for (op, passes) in [("EXISTS", exists), ("NOT EXISTS", !exists)] {
+                    let expected = if passes {
+                        vec!["urn:a".to_owned()]
+                    } else {
+                        vec![]
+                    };
+                    for condition in ["?v < 1", "1 > ?v"] {
+                        let inner = inner.replace("?v < 1", condition);
+                        let body = format!("?s :listed true ; :price ?v FILTER {op} {{ {inner} }}");
+                        assert_subjects(
+                            g,
+                            &format!("PREFIX : <urn:> SELECT ?s {{ {body} }}"),
+                            &expected,
+                        );
+                        let ask = format!("PREFIX : <urn:> ASK {{ {body} }}");
+                        assert_eq!(sparq_engine::ask(g, &ask).unwrap(), passes, "{offer} {ask}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn later_numeric_filter_preserves_earlier_function_error() {
+    let graph = Graph::load_str(
+        "@prefix : <urn:> . :a :price 1.000000000000000001 . :q :price 0.99 .",
+        "turtle",
+    )
+    .unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s {
+        { ?s :price ?v FILTER(?v < 1 || :isValid(?v)) }
+        FILTER(?v < 1)
+    }";
+    for g in [&graph, &graph.fork().into_compressed()] {
+        for error in [
+            query(g, q).unwrap_err(),
+            sparq_engine::query_json(g, q).unwrap_err(),
+            sparq_engine::count(g, q).unwrap_err(),
+            sparq_engine::ask(g, &q.replace("SELECT ?s", "ASK")).unwrap_err(),
+        ] {
+            assert_eq!(error, "unsupported SPARQL function: Custom(urn:isValid)");
+        }
+    }
+}
+
+#[test]
+fn filtered_counts_reopen_compact_indexes() {
+    use sparq_core::store::Perm;
+    let root = std::env::temp_dir().join(format!(
+        "sparq-count-{}",
+        oxrdf::BlankNode::default().as_str()
+    ));
+    let graph = Graph::load_str(
+        "@prefix : <urn:> . :a :price 1.25 ; :tax 0.25 . :b :price 2.25 .",
+        "turtle",
+    )
+    .unwrap();
+    for compressed in [false, true] {
+        let dir = root.join(if compressed { "compressed" } else { "raw" });
+        if compressed {
+            graph.save_compressed(&dir).unwrap();
+        } else {
+            graph.save(&dir).unwrap();
+        }
+        // Compact writers leave these three files empty. Reopen with the
+        // reader's compiled index set, which can include all six orders.
+        for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+            std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+        }
+        let g = Graph::open(&dir).unwrap();
+        let body = "{ <urn:a> ?p ?v FILTER(?v > 1) }";
+        assert_eq!(
+            sparq_engine::count(&g, &format!("SELECT ?p {body}")).unwrap(),
+            1
+        );
+        assert!(sparq_engine::ask(&g, &format!("ASK {body}")).unwrap());
+        let agg = format!("SELECT (COUNT(*) AS ?n) {body}");
+        assert_eq!(
+            query(&g, &agg).unwrap().rows[0][0],
+            Some(oxrdf::Literal::from(1).into())
+        );
+        let mut fork = g.fork();
+        sparq_engine::update_in_place(&mut fork, "INSERT DATA { <urn:a> <urn:extra> 3.25 }")
+            .unwrap();
+        assert!(fork.store().has_overlay());
+        assert_eq!(
+            sparq_engine::count(&fork, &format!("SELECT ?p {body}")).unwrap(),
+            2
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
