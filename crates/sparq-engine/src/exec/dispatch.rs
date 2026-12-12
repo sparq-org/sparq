@@ -2382,10 +2382,20 @@ pub(super) fn eval_graph_named_pref(
 /// the evaluator — the only cost on the normal path is one thread-local flag read
 /// per *operator* (the same class of check `budget::check` already does here).
 pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p))
+}
+
+/// Keep ordinary and id-seeded scans under the same trace and output budget.
+pub(super) fn eval_operator(
+    graph: &Graph,
+    p: &GraphPattern,
+    seeds: &[(&Variable, Id)],
+    eval: impl FnOnce() -> Result<Bindings, String>,
+) -> Result<Bindings, String> {
     let b = if trace::enabled() {
-        eval_graph_pattern_traced(graph, local, p)?
+        eval_graph_pattern_traced(graph, p, seeds, eval)?
     } else {
-        eval_graph_pattern_inner(graph, local, p)?
+        eval()?
     };
     // (sq-s5is) Price this operator's output at its materialized row width.
     budget::check_with_width(b.rows.len(), b.vars.len())?;
@@ -2396,8 +2406,13 @@ pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &Grap
 /// row count and wall time. `#[cold]` keeps it (and the `Instant` plumbing) off
 /// the normal path entirely.
 #[cold]
-pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    let idx = trace::enter(trace_label(p));
+fn eval_graph_pattern_traced(
+    _graph: &Graph,
+    p: &GraphPattern,
+    seeds: &[(&Variable, Id)],
+    eval: impl FnOnce() -> Result<Bindings, String>,
+) -> Result<Bindings, String> {
+    let idx = trace::enter(trace_label(p, !seeds.is_empty()));
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2405,13 +2420,13 @@ pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate(graph, p) {
+        if let Ok(est) = bgp_estimate_seeded(_graph, p, seeds) {
             trace::set_est(idx, est);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
     let start = std::time::Instant::now();
-    let r = eval_graph_pattern_inner(graph, local, p);
+    let r = eval();
     #[cfg(not(target_arch = "wasm32"))]
     let nanos = start.elapsed().as_nanos() as u64;
     // `Instant` is unusable on wasm32-unknown-unknown (it panics): rows only there.
@@ -2426,16 +2441,20 @@ pub(super) fn eval_graph_pattern_traced(graph: &Graph, local: &mut LocalVocab, p
 /// the text ANALYZE trace prints. sq-u4lgr
 #[cfg(feature = "explain-json")]
 pub(crate) fn trace_label_pub(p: &GraphPattern) -> String {
-    trace_label(p)
+    trace_label(p, false)
 }
 
 /// The operator label an EXPLAIN ANALYZE trace node carries (only built while tracing).
-pub(super) fn trace_label(p: &GraphPattern) -> String {
+fn trace_label(p: &GraphPattern, seeded: bool) -> String {
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
-        let plan = if bgp_uses_binary(&patterns) { "binary GOO" } else { "worst-case-optimal (LFTJ)" };
+        let plan = if seeded || bgp_uses_binary(&patterns) {
+            "binary GOO"
+        } else {
+            "worst-case-optimal (LFTJ)"
+        };
         return format!("BGP [{plan}] ({} patterns, {} filters)", patterns.len(), filters.len());
     }
     match p {
@@ -2528,7 +2547,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // `Filter(!bound(?nb), LeftJoin(A, B, Some(F)))` with an OPTIONAL condition
             // that references OUTER variables (SP2Bench q06) — the #1735 rewrite declines
             // it (it needs `expression: None`). This recognises the shape, seeds the right
-            // scan sideways with the outer correlation IRI, and evaluates a correlated
+            // scan sideways with the outer correlation term, and evaluates a correlated
             // anti-join with the residual theta re-checked verbatim. Any miss returns
             // `None` and falls through to the identical cold `Filter{LeftJoin}` plan below.
             if let Some(b) = try_theta_antijoin(graph, local, expr, inner)? {

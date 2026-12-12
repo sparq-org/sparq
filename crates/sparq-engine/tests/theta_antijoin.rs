@@ -527,9 +527,12 @@ fn assert_small_term_seed(first: &str, second: &str, identical: bool) {
         ]
     };
     assert_eq!(on, expected, "term identity changed for {first} / {second}");
-    // Each seed returns only its own documents; an unseeded B returns all
-    // 22 documents per group. Exact counts also witness RDF 1.1 normalization.
-    assert_eq!(theta_antijoin_testing::stats(), (true, 2, if identical { 1 } else { 2 }));
+    // The seeded child returns just the selected documents across all groups.
+    // An unseeded scan would include every noise document for each key.
+    assert_eq!(
+        theta_antijoin_testing::stats(),
+        (true, 2, if identical { 1 } else { 2 })
+    );
 }
 
 #[test]
@@ -574,20 +577,144 @@ fn sameterm_small_blank_subject_seed_keeps_query_blank_scope() {
 }
 
 #[test]
-fn sameterm_small_seed_declines_unsupported_scope() {
-    let g = load("ex:d0 ex:key \"hello\"; ex:rank 5 . ex:d1 ex:key \"hello\"; ex:rank 3 .");
-    let q = "SELECT ?d WHERE {
-        ?d ex:key ?k; ex:rank ?r
+fn sameterm_small_mixed_keys_seed_every_occurrence() {
+    let g = load(
+        r#"ex:d ex:key "a"; ex:owner _:a .
+           ex:x ex:key "a"; ex:owner _:a; ex:mirror "a" .
+           ex:y ex:key "a"; ex:owner _:b; ex:mirror "a" .
+           ex:z ex:key "a"; ex:owner _:a; ex:mirror "b" ."#,
+    );
+    let q = "SELECT ?k WHERE {
+        ex:d ex:key ?k; ex:owner ?owner
         OPTIONAL {
-          { SELECT ?k2 ?r2 WHERE { ?d2 ex:key ?k2; ex:rank ?r2 } ORDER BY ?r2 LIMIT 1 }
-          FILTER (sameTerm(?k, ?k2) && ?r2 < ?r)
-        } FILTER(!bound(?k2))
+          ?w ex:key ?inner; ex:owner ?other; ex:mirror ?inner
+          FILTER(sameTerm(?inner, ?k) && ?owner = ?other && isBlank(?other))
+        } FILTER(!bound(?w))
     }";
     theta_antijoin_testing::reset_stats();
     let (off, on) = on_off(&g, q);
-    assert_eq!(off, on);
-    assert_eq!(on, vec![vec![Some("<http://example.org/d1>".to_string())]]);
+    assert_eq!(on, off);
+    assert!(on.is_empty());
     assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+}
+
+#[test]
+fn sameterm_small_local_miss_and_conflicting_keys() {
+    let g = load(r#"ex:d ex:key ex:a, ex:b, "b" ."#);
+    // A later constraint on the same inner slot must not overwrite the first.
+    // The absent literal has a query-local id and cannot match a graph row.
+    let q = r#"SELECT ?a WHERE {
+        VALUES (?a ?b) { (ex:a ex:b) ("missing" "b") ("b" "b") }
+        OPTIONAL {
+          ?w ex:key ?k FILTER(sameTerm(?a, ?k) && sameTerm(?b, ?k))
+        } FILTER(!bound(?w))
+    }"#;
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(on, off);
+    assert_eq!(
+        on,
+        vec![
+            vec![Some("\"missing\"".to_owned())],
+            vec![Some("<http://example.org/a>".to_owned())]
+        ]
+    );
+    assert_eq!(theta_antijoin_testing::stats(), (true, 2, 3));
+    let trace = sparq_engine::explain_analyze(&g, &format!("{PFX}{q}")).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|l| l.trim_start().starts_with("BGP") && l.contains("rows=0 ")),
+        "{trace}"
+    );
+}
+
+#[test]
+fn sameterm_small_seed_respects_scope_and_triple_terms() {
+    let g = load(
+        r#"ex:d0 ex:key "hello"; ex:rank 5 .
+           ex:d1 ex:key "hello"; ex:rank 3 .
+           ex:other ex:key "other"; ex:rank 1 .
+           ex:d1 ex:fact <<( ex:x ex:rank 3 )>> .
+           ex:other ex:fact <<( ex:y ex:rank 1 )>> ."#,
+    );
+    // The global winner has a different key. Seeding below LIMIT would
+    // incorrectly pick d1 and eliminate d0, just as the flat BGP does.
+    for (right, survives, rows) in [
+        ("?d2 ex:key ?k2; ex:rank ?r2", false, 2),
+        // The triple term binds ?r2 through structural decomposition.
+        ("?d2 ex:key ?k2; ex:fact <<( ?x ex:rank ?r2 )>>", false, 2),
+        (
+            "{ SELECT ?k2 ?r2 WHERE { ?d2 ex:key ?k2; ex:rank ?r2 } ORDER BY ?r2 LIMIT 1 }",
+            true,
+            1,
+        ),
+    ] {
+        let q = format!(
+            "SELECT ?d WHERE {{
+            VALUES ?d {{ ex:d0 }} ?d ex:key ?k; ex:rank ?r
+            OPTIONAL {{ {right} FILTER (sameTerm(?k, ?k2) && ?r2 < ?r) }}
+            FILTER(!bound(?k2))
+        }}"
+        );
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(off, on);
+        assert_eq!(on.len(), usize::from(survives));
+        assert_eq!(theta_antijoin_testing::stats(), (true, rows, 1));
+    }
+}
+
+#[test]
+fn sameterm_seed_respects_captured_operand() {
+    for (stored, captured) in [(r#""a""#, r#""b""#), ("ex:a", "ex:b")] {
+        let g = load(&format!("ex:d ex:key {stored} ."));
+        let q = format!(
+            "SELECT ?k2 WHERE {{
+            VALUES ?k2 {{ {captured} }}
+            FILTER EXISTS {{
+                ?d ex:key ?k
+                OPTIONAL {{ ?w ex:key ?k2 FILTER(sameTerm(?k, ?k2)) }}
+                FILTER(!bound(?w))
+            }}
+        }}"
+        );
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(off.len(), 1);
+        assert_eq!(on, off, "captured {captured}");
+    }
+}
+
+#[test]
+fn sameterm_seed_keeps_temporal_capacity_checks() {
+    let mut ttl = String::from(r#"ex:d ex:key "3000-01-01T00:00:00Z"^^xsd:dateTime ."#);
+    let budget = sparq_engine::QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..sparq_engine::QueryBudget::unlimited()
+    };
+    let q = format!(
+        "{PFX}SELECT ?d {{
+        ?d ex:key ?k OPTIONAL {{ ?w ex:key ?k2 FILTER(sameTerm(?k, ?k2)) }}
+        FILTER(!bound(?k2))
+    }}"
+    );
+    // Both the small seed and the large hash probe can elide the comparison.
+    for large in [false, true] {
+        if large {
+            for i in 0..70 {
+                ttl.push_str(&format!("\nex:d{i} ex:key {i} ."));
+            }
+        }
+        let g = load(&ttl);
+        let prev = theta_antijoin_testing::set_enabled(false);
+        let off = sparq_engine::query_with_budget(&g, &q, &budget);
+        theta_antijoin_testing::set_enabled(true);
+        let on = sparq_engine::query_with_budget(&g, &q, &budget);
+        theta_antijoin_testing::set_enabled(prev);
+        let error = off.unwrap_err();
+        assert!(error.contains("temporal-year"));
+        assert_eq!(on.unwrap_err(), error);
+    }
 }
 
 #[test]
@@ -729,7 +856,8 @@ fn randomised_differential() {
         // (> 64 authors), and between IRI-typed and BLANK-NODE authors, so both
         // strategies AND both id-hashable term kinds are fuzzed against the cold path.
         let big = trial % 2 == 0;
-        let bnode_authors = trial % 3 == 0;
+        // Vary term kind independently of the strategy and comparison below.
+        let bnode_authors = (trial / 6) % 2 == 0;
         // Rotate the correlation relation across the three detector arms (sq-3cmr4).
         let rel = match trial % 3 {
             0 => "?author = ?author2",

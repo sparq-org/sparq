@@ -181,6 +181,17 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
 /// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
+    eval_bgp_binary_seeded(graph, patterns, pat_filters, &[])
+}
+
+/// Seed only flat basic graph patterns. A seed becomes an indexed constant
+/// before cardinality estimation and join ordering.
+pub(super) fn eval_bgp_binary_seeded(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+) -> Result<Bindings, String> {
     if patterns.is_empty() {
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
     }
@@ -201,7 +212,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     }
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
-    let prepared = prepare_bgp(graph, patterns)?;
+    let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         // zk-trace: an unsatisfiable constant (a term absent from the
         // dictionary) is a PROVABLY-EMPTY input set — the per-property proof
@@ -248,8 +259,13 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     // DECLINES (returns None → unchanged greedy plan) on any non-matching shape. The
     // whole block compiles away when the feature is off (default + wasm byte-identical).
     #[cfg(feature = "cluster-materialize")]
-    if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| pfilter(i).is_some()) {
-        return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+    if seeds.is_empty() {
+        // Cluster materialisation re-plans the original, unseeded patterns.
+        if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| {
+            pfilter(i).is_some()
+        }) {
+            return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+        }
     }
 
     let var_pos = |i: usize, v: &Variable| -> Option<usize> { prepared[i].var_pos(v) };

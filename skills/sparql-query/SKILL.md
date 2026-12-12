@@ -1040,8 +1040,12 @@ SPARQL Update `USING` identity behavior.
   returns **false**, a type error arising only when both arguments are literals, and false and error alike
   mean **no match**, which an id non-match reproduces); a **literal**-valued `=` correlation (the
   `sq-lr2ii` value-equality class) routes through a **value-correct** scan that re-checks with SPARQL `=`.
-  A **`sameTerm`** correlation is **term identity** for every kind, so a literal key is itself id-probeable
-  and any value-correct scan re-checks with `sameTerm`, never `=`. Each surviving row is emitted **once**
+  For **`sameTerm`**, small sets of blank node or literal keys seed flat basic graph patterns
+  directly by term ID. For example, `"1"^^xsd:integer` and `"01"^^xsd:integer` seed separate scans.
+  This keeps stored blank nodes distinct from blank node labels in the query. Triple-term patterns
+  and scoped operands such as a subquery with `LIMIT` retain ordinary evaluation for these keys.
+  The optimizer also preserves the original condition for captured `EXISTS` bindings and active
+  temporal year limits. Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
   correlation) **declines** to the identical prior plan. Proven on-vs-off by `tests/theta_antijoin.rs`
   (type-error-survives, literal value-equality, blank-node, large-cardinality hash, `sameTerm`/`IN`
