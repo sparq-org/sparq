@@ -11,5 +11,7 @@ import Sparql.Examples
 #print axioms Sparql.absence
 #print axioms Sparql.composition
 #print axioms Sparql.ask_composition
+#print axioms Sparql.optional_filter
+#print axioms Sparql.optional_exists
 #print axioms Sparql.Query.lowering
 #print axioms Sparql.Query.checked_answer

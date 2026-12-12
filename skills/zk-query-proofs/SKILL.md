@@ -70,7 +70,11 @@ cover portable planning, canonical envelope policy, verifier-selected capacities
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
-RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
+RDF integers within the public row bound. The Noir compiler accepts
+`OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
+`NOT EXISTS` variant. The condition sees both the left binding of `?x` and
+the candidate `?y`. It can combine these tests with other supported filters.
+In an enclosing EXISTS or NOT EXISTS, keep outer
 variables used by a subquery in its projection and keep outer references out of
 OPTIONAL right operands. Its subprocess driver
 remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)

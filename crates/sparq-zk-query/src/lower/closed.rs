@@ -103,6 +103,11 @@ impl Builder {
             | Operator::Distinct(a)
             | Operator::Closed(
                 C::Filter { input: a, .. }
+                | C::Capture {
+                    input: a,
+                    parent: None,
+                    ..
+                }
                 | C::Extend { input: a, .. }
                 | C::BindBoolean { input: a, .. },
             ) => self.certain(*a),
@@ -114,7 +119,7 @@ impl Builder {
     /// A FILTER's top-level AND/OR tree, where error and false both reject:
     /// `?v = c` and `?v IN (c...)` over IRIs and simple literals become identity
     /// membership. BIND and NOT keep the value comparison.
-    pub(super) fn filter_predicate(
+    fn filter_predicate(
         &mut self,
         e: &Expression,
         input: NodeId,
@@ -159,6 +164,16 @@ impl Builder {
             _ => self.closed_predicate(e, input, context, graph),
         }
     }
+    fn capture(
+        &mut self,
+        input: NodeId,
+        row: u32,
+        parent: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        let vars = parent.map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
+        self.closed_push(C::Capture { input, row, parent }, vars)
+    }
+
     pub(super) fn closed_predicate(
         &mut self,
         e: &Expression,
@@ -174,16 +189,7 @@ impl Builder {
                 }
                 let mut rights = vec![];
                 for row in 0..self.plan.capacity.rows_per_table {
-                    let vars = context
-                        .map_or_else(|| self.schema(input), |p| self.merged_schema(input, p));
-                    let capture = self.closed_push(
-                        C::Capture {
-                            input,
-                            row,
-                            parent: context,
-                        },
-                        vars,
-                    )?;
+                    let capture = self.capture(input, row, context)?;
                     rights.push(self.closed_in(body, Some(capture), graph)?);
                 }
                 Predicate::Exists(rights)
@@ -212,6 +218,80 @@ impl Builder {
             _ => Predicate::Expression(self.expression(e)?),
         })
     }
+    pub(super) fn closed_filter(
+        &mut self,
+        input: NodeId,
+        expr: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<NodeId, Error> {
+        let predicate = self.filter_predicate(expr, input, context, graph)?;
+        self.closed_push(
+            C::Filter {
+                input,
+                predicate,
+                context,
+            },
+            self.schema(input),
+        )
+    }
+
+    fn left_join(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        condition: Option<Expr>,
+        context: Option<NodeId>,
+    ) -> Result<NodeId, Error> {
+        self.closed_push(
+            C::LeftJoin {
+                left,
+                right,
+                condition,
+                context,
+            },
+            self.merged_schema(left, right),
+        )
+    }
+
+    fn union_branch(&mut self, previous: Option<NodeId>, right: NodeId) -> Result<NodeId, Error> {
+        let Some(left) = previous else {
+            return Ok(right);
+        };
+        self.closed_push(C::Union { left, right }, self.merged_schema(left, right))
+    }
+
+    /// Filter compatible merges per left occurrence. Rejoining a surviving
+    /// extension to its own singleton is the identity, and an empty selection
+    /// produces exactly that singleton. A padded capture contributes nothing.
+    fn optional_exists(
+        &mut self,
+        left: NodeId,
+        right: NodeId,
+        expr: &Expression,
+        context: Option<NodeId>,
+        graph: Option<u32>,
+    ) -> Result<NodeId, Error> {
+        let slots = match &self.plan.nodes[left as usize].operator {
+            Operator::Unit | Operator::Closed(C::Unit { .. }) => 1,
+            Operator::Values(rows) if rows.len() <= 1 => 1,
+            _ => self.plan.capacity.rows_per_table,
+        };
+        let mut output = None;
+        for row in 0..slots {
+            let one = if slots == 1 {
+                left
+            } else {
+                self.capture(left, row, None)?
+            };
+            let merged = self.join(one, right)?;
+            let passing = self.closed_filter(merged, expr, context, graph)?;
+            let branch = self.left_join(one, passing, None, None)?;
+            output = Some(self.union_branch(output, branch)?);
+        }
+        Ok(output.expect("positive row capacity"))
+    }
+
     pub(super) fn closed_pattern(
         &mut self,
         pattern: &GraphPattern,
@@ -263,19 +343,14 @@ impl Builder {
                         ));
                     }
                 }
+                if let Some(e) = expression.as_ref().filter(|e| has_exists(e)) {
+                    return self.optional_exists(a, b, e, context, graph);
+                }
                 let condition = expression
                     .as_ref()
                     .map(|e| self.expression(e))
                     .transpose()?;
-                self.closed_push(
-                    C::LeftJoin {
-                        left: a,
-                        right: b,
-                        condition,
-                        context,
-                    },
-                    self.merged_schema(a, b),
-                )
+                self.left_join(a, b, condition, context)
             }
             G::Minus { left, right } | G::Union { left, right } => {
                 let a = self.closed_in(left, context, graph)?;
@@ -283,7 +358,7 @@ impl Builder {
                 if matches!(pattern, G::Minus { .. }) {
                     self.closed_push(C::Minus { left: a, right: b }, self.schema(a))
                 } else {
-                    self.closed_push(C::Union { left: a, right: b }, self.merged_schema(a, b))
+                    self.union_branch(Some(a), b)
                 }
             }
             G::Extend {
@@ -335,15 +410,7 @@ impl Builder {
             }
             G::Filter { inner, expr } => {
                 let input = self.closed_in(inner, context, graph)?;
-                let predicate = self.filter_predicate(expr, input, context, graph)?;
-                self.closed_push(
-                    C::Filter {
-                        input,
-                        predicate,
-                        context,
-                    },
-                    self.schema(input),
-                )
+                self.closed_filter(input, expr, context, graph)
             }
             G::Project { inner, variables } => {
                 let input = self.closed_in(inner, context, graph)?;
@@ -375,14 +442,7 @@ impl Builder {
                     Some(c) => c,
                     None => {
                         let unit = self.push(Operator::Unit, vec![])?;
-                        self.closed_push(
-                            C::Capture {
-                                input: unit,
-                                row: 0,
-                                parent: None,
-                            },
-                            vec![],
-                        )?
+                        self.capture(unit, 0, None)?
                     }
                 };
                 let mut output = None;
@@ -414,16 +474,7 @@ impl Builder {
                         },
                         vars,
                     )?;
-                    output = Some(match output {
-                        None => branch,
-                        Some(left) => self.closed_push(
-                            C::Union {
-                                left,
-                                right: branch,
-                            },
-                            self.merged_schema(left, branch),
-                        )?,
-                    });
+                    output = Some(self.union_branch(output, branch)?);
                 }
                 Ok(output.expect("credential capacity"))
             }

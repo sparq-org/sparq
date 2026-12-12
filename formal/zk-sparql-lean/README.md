@@ -40,6 +40,10 @@ EXISTS. A graph selector is shared across the chain. `Body.independent` proves
 that restricting each match by the outer mapping equals restricting the joined
 result. `Query.lowering`, `Query.lower_ask` and `Query.checked_answer` connect
 source evaluation, the lowered plan and the checked result.
+`optional_filter` proves the per-occurrence composition of join, filter,
+unconditional left join and bag union for an arbitrary predicate on merged rows.
+`optional_exists` specializes this equality to a semi-join with either polarity
+for local bodies. These are bag identities before physical sorting and padding.
 
 ## Assumptions and limits
 
@@ -78,4 +82,4 @@ with `#print axioms` (names prefixed by `Sparql.`).
 | Theorems | Output |
 | --- | --- |
 | `Network.sound` | `[propext, Quot.sound]` |
-| `match_iff`, `indexed_iff`, `pair_iff`, `graphScan_iff`, `Unary.check_iff`, `Binary.check_iff`, `key_filter_iff`, `absence`, `composition`, `ask_composition`, `Query.lowering`, `Query.checked_answer` | `[propext, Classical.choice, Quot.sound]` |
+| `match_iff`, `indexed_iff`, `pair_iff`, `graphScan_iff`, `Unary.check_iff`, `Binary.check_iff`, `key_filter_iff`, `absence`, `composition`, `ask_composition`, `optional_filter`, `optional_exists`, `Query.lowering`, `Query.checked_answer` | `[propext, Classical.choice, Quot.sound]` |
