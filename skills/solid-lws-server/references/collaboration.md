@@ -77,7 +77,8 @@ confirmed batch revision; newer queued edits remain pending. Records older than
 the current snapshot cutoff must still be persisted again. A failed refresh keeps
 the batch queued and backs off without another create. Reconciliation runs before
 the replay and file capacity checks; an already stored batch needs no extra copy.
-Retries wait when another retained resource would exceed a replay or file bound.
+If a listing omits the attempted update and another copy would exceed a replay
+or file bound, the relay keeps the envelope key and checks again after backoff.
 A persistence retry must still pass the ordinary access check. Internal create notifications
 bring log-mode appends into live rooms; no periodic container scan is used.
 Queued updates are timestamped at least as late as the newest observed log header
@@ -150,7 +151,9 @@ Replies to one binary message share a byte budget equal to `DOCUMENT_BYTES` plus
 `MESSAGE_BYTES`; exceeding it ends the connection with the capacity code.
 Ticket request bodies are limited to 8192 bytes as they are read. Pending authors
 reserve log entries before their updates are admitted, including an additional
-entry when an update overlaps that author's in-progress flush.
+entry when an update overlaps that author's in-progress flush. After a create
+error, admission still reserves space for the attempted write alongside newer
+edits until the log accounts for it or the relay retries the write.
 
 The crate `sparq-lws-ysync` is internal and has no HTTP framework dependency.
 Its store/authorizer traits are supplied by the native server adapter; standalone

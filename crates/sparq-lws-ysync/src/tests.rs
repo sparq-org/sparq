@@ -163,6 +163,36 @@ async fn failed_flush_retries_and_keeps_pending_data() {
     relay.leave(&session).await;
 }
 
+async fn join_writer(relay: &Relay<Memory>, id: u8, subject: &str) -> Session {
+    let agent = Agent {
+        subject: subject.into(),
+        client: None,
+        origin: None,
+    };
+    relay.ticket([id; 32], "room", agent).await.unwrap();
+    relay.join([id; 32], "room").await.unwrap()
+}
+
+fn update_frame(doc: &Doc) -> Vec<u8> {
+    let update = doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    Message::Sync(SyncMessage::Update(update)).encode_v1()
+}
+
+async fn flush_tick() {
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    tokio::task::yield_now().await;
+}
+
+fn assert_snapshot(store: &Memory, expected: &str) {
+    let files = store.files.lock().unwrap();
+    assert_eq!(files.len(), 1, "live compaction must finish");
+    let snapshot = LogFile::decode(files.values().next().unwrap()).unwrap();
+    assert_eq!(snapshot.kind, LogKind::Snapshot);
+    assert_eq!(restored_text(&snapshot.update), expected);
+}
+
 #[tokio::test(start_paused = true)]
 async fn committed_failed_batch_reconciles_before_compaction() {
     for quiet in [false, true] {
@@ -190,19 +220,7 @@ async fn committed_failed_batch_reconciles_before_compaction() {
             .encode(),
         );
         let relay = Relay::new(store.clone(), limits.clone(), store.changes.clone());
-        relay
-            .ticket(
-                [71; 32],
-                "room",
-                Agent {
-                    subject: "writer".into(),
-                    client: None,
-                    origin: None,
-                },
-            )
-            .await
-            .unwrap();
-        let session = relay.join([71; 32], "room").await.unwrap();
+        let session = join_writer(&relay, 71, "writer").await;
         text.push(&mut doc.transact_mut(), &"x".repeat(20));
         let update = doc
             .transact()
@@ -214,10 +232,7 @@ async fn committed_failed_batch_reconciles_before_compaction() {
             )
             .await
             .unwrap();
-        tokio::time::advance(std::time::Duration::from_millis(500)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        flush_tick().await;
         assert_eq!(store.calls.load(Ordering::SeqCst), 1);
         let retained_bytes: usize = store.files.lock().unwrap().values().map(Vec::len).sum();
         assert_eq!(store.files.lock().unwrap().len(), 2);
@@ -225,91 +240,163 @@ async fn committed_failed_batch_reconciles_before_compaction() {
             retained_bytes + update.len() + 16 > limits.document_bytes * 3 - 16,
             "another copy would exceed the ordinary flush budget"
         );
+        // A new revision would have to flush alongside the committed update,
+        // even when no notification has revealed that update yet.
+        text.push(&mut doc.transact_mut(), "!");
+        let frame = update_frame(&doc);
+        assert_eq!(relay.handle(&session, &frame).await, Err(Fault::Capacity));
         store.fail_after_create.store(false, Ordering::SeqCst);
-        tokio::time::advance(std::time::Duration::from_millis(500)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
+        flush_tick().await;
         assert_eq!(
             store.calls.load(Ordering::SeqCst),
             2,
             "one update and one snapshot"
         );
-        let files = store.files.lock().unwrap();
-        assert_eq!(
-            files.len(),
-            1,
-            "the reconciled batch must allow live compaction"
-        );
-        let snapshot = LogFile::decode(files.values().next().unwrap()).unwrap();
-        assert_eq!(snapshot.kind, LogKind::Snapshot);
-        assert_eq!(restored_text(&snapshot.update), "x".repeat(100));
+        assert_snapshot(&store, &"x".repeat(100));
+        relay.handle(&session, &frame).await.unwrap();
+        flush_tick().await;
+        assert_snapshot(&store, &format!("{}!", "x".repeat(100)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_create_reconciles_after_stale_listing_at_capacity() {
+    let store = Memory::default();
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    store.quiet_create.store(true, Ordering::SeqCst);
+    let limits = Limits {
+        document_bytes: 128,
+        compact_after: 1,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits.clone(), store.changes.clone());
+    let session = join_writer(&relay, 76, "writer").await;
+    let doc = Doc::with_client_id(9760);
+    let text = "x".repeat(96);
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), &text);
+    relay.handle(&session, &update_frame(&doc)).await.unwrap();
+    flush_tick().await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    store.fail_after_create.store(false, Ordering::SeqCst);
+
+    // The first listing only sees two external appends with different keys.
+    // Together they leave room for a snapshot, but no ordinary retry.
+    let (name, body) = {
+        let mut files = store.files.lock().unwrap();
+        let (name, body) = files.drain().next().unwrap();
+        let original = LogFile::decode(&body).unwrap();
+        let mut external = original.clone();
+        external.nonce ^= 1;
+        files.insert("other-suffix".into(), external.encode());
+        external = original;
+        external.millis ^= 1;
+        files.insert("other-time".into(), external.encode());
+        assert!(3 * body.len() > limits.document_bytes * 3 - 16);
+        assert!(4 * body.len() <= limits.document_bytes * 4);
+        (name, body)
+    };
+    flush_tick().await;
+    assert_eq!(store.lists.load(Ordering::SeqCst), 2);
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+
+    store.files.lock().unwrap().insert(name, body);
+    flush_tick().await;
+    assert_eq!(
+        store.lists.load(Ordering::SeqCst),
+        2,
+        "respect retry backoff"
+    );
+    flush_tick().await;
+    assert_eq!(
+        store.calls.load(Ordering::SeqCst),
+        2,
+        "only the snapshot should be created"
+    );
+    assert_snapshot(&store, &text);
+}
+
+fn two_slot_room(quiet: bool) -> (Memory, Relay<Memory>) {
+    let store = Memory::default();
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    store.quiet_create.store(quiet, Ordering::SeqCst);
+    let limits = Limits {
+        max_log_files: 2,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    (store, relay)
+}
+
+fn assert_two_updates(store: &Memory, expected: &str) {
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    let files = store.files.lock().unwrap();
+    assert_eq!(files.len(), 2);
+    let logs = files
+        .values()
+        .map(|body| {
+            let file = LogFile::decode(body).unwrap();
+            assert_eq!(file.kind, LogKind::Update);
+            file
+        })
+        .collect();
+    let restored = load(logs, Limits::default().document_bytes).unwrap();
+    assert_eq!(restored_text(&restored), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_create_reserves_one_slot_until_reconciled() {
+    for quiet in [false, true] {
+        let (store, relay) = two_slot_room(quiet);
+        let writer = join_writer(&relay, 77, "writer").await;
+        let other = join_writer(&relay, 78, "other").await;
+        let doc = Doc::with_client_id(9770);
+        let text = doc.get_or_insert_text("text");
+        text.push(&mut doc.transact_mut(), "first");
+        relay.handle(&writer, &update_frame(&doc)).await.unwrap();
+        flush_tick().await;
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        store.fail_after_create.store(false, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        text.push(&mut doc.transact_mut(), "-other");
+        relay.handle(&other, &update_frame(&doc)).await.unwrap();
+        flush_tick().await;
+        assert_eq!(store.lists.load(Ordering::SeqCst), 2);
+        assert_two_updates(&store, "first-other");
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn failed_create_reconciliation_keeps_newer_edits() {
-    let store = Memory::default();
-    store.fail_after_create.store(true, Ordering::SeqCst);
-    store.pause_create.store(true, Ordering::SeqCst);
-    store.quiet_create.store(true, Ordering::SeqCst);
-    let relay = Relay::new(store.clone(), Limits::default(), store.changes.clone());
-    relay
-        .ticket(
-            [74; 32],
-            "room",
-            Agent {
-                subject: "writer".into(),
-                client: None,
-                origin: None,
-            },
-        )
-        .await
-        .unwrap();
-    let session = relay.join([74; 32], "room").await.unwrap();
-    let doc = Doc::with_client_id(9750);
-    let text = doc.get_or_insert_text("text");
-    text.push(&mut doc.transact_mut(), "first");
-    let first = doc
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default());
-    relay
-        .handle(
-            &session,
-            &Message::Sync(SyncMessage::Update(first)).encode_v1(),
-        )
-        .await
-        .unwrap();
-    store.entered.notified().await;
-    text.push(&mut doc.transact_mut(), "-later");
-    let latest = doc
-        .transact()
-        .encode_state_as_update_v1(&StateVector::default());
-    relay
-        .handle(
-            &session,
-            &Message::Sync(SyncMessage::Update(latest.clone())).encode_v1(),
-        )
-        .await
-        .unwrap();
-    store.pause_create.store(false, Ordering::SeqCst);
-    store.released.notify_one();
-    store.committed.notified().await;
-    store.fail_after_create.store(false, Ordering::SeqCst);
-    tokio::time::advance(std::time::Duration::from_millis(500)).await;
-    for _ in 0..10 {
+    for quiet in [false, true] {
+        let (store, relay) = two_slot_room(quiet);
+        store.pause_create.store(true, Ordering::SeqCst);
+        let session = join_writer(&relay, 74, "writer").await;
+        let doc = Doc::with_client_id(9750);
+        let text = doc.get_or_insert_text("text");
+        text.push(&mut doc.transact_mut(), "first");
+        relay.handle(&session, &update_frame(&doc)).await.unwrap();
+        store.entered.notified().await;
+        text.push(&mut doc.transact_mut(), "-later");
+        relay.handle(&session, &update_frame(&doc)).await.unwrap();
+        store.pause_create.store(false, Ordering::SeqCst);
+        store.released.notify_one();
+        store.committed.notified().await;
+        store.fail_after_create.store(false, Ordering::SeqCst);
         tokio::task::yield_now().await;
+        // The first revision and its replacement need both slots. Further edits
+        // by this writer can still coalesce into the replacement.
+        text.push(&mut doc.transact_mut(), "-again");
+        relay.handle(&session, &update_frame(&doc)).await.unwrap();
+        let other = join_writer(&relay, 75, "other").await;
+        text.push(&mut doc.transact_mut(), "-extra");
+        assert_eq!(
+            relay.handle(&other, &update_frame(&doc)).await,
+            Err(Fault::Capacity)
+        );
+        flush_tick().await;
+        assert_two_updates(&store, "first-later-again");
     }
-    assert_eq!(store.calls.load(Ordering::SeqCst), 2);
-    let logs = store
-        .files
-        .lock()
-        .unwrap()
-        .values()
-        .map(|body| LogFile::decode(body).unwrap())
-        .collect();
-    let restored = load(logs, Limits::default().document_bytes).unwrap();
-    assert_eq!(restored_text(&restored), "first-later");
 }
 
 #[tokio::test(start_paused = true)]
