@@ -11,6 +11,22 @@ JSON, W3C-vocabulary Turtle, or plain text). Covers the full SHACL Core componen
 SHACL-SPARQL (`sh:sparql`, §5.2), and custom SPARQL-based constraint components
 (`sh:ConstraintComponent`, §6).
 
+In SHACL 1.2, use `sh:condition` on a node or property shape to validate only focus nodes that
+conform to every condition shape. The check uses the same focus node and severity
+policy as the enclosing validation. Failed checks surface through `validate_strict`
+and contribute only diagnostics in `validate`, including when another logical
+member already determines the Boolean result. Only conforming candidates qualify
+for `sh:targetWhere` in validation and focus counting. In disjoint qualified
+cardinality, a candidate that conforms to the qualified shape is checked against
+every sibling shape and any processing failure surfaces.
+With `shacl-af`, `sparq_shacl::conforms(data, shapes, shape_node)` treats any
+result as nonconforming. `conforms_shacl12` uses `sh:conformanceDisallows` or the
+default SHACL 1.2 severity set. Both return a `ConformanceCheck` whose `holds`
+method returns `false` on evaluation failure. Use strict validation for admission
+failures. `validate_strict_shacl10`, `conforms` and legacy `apply_rules` ignore
+shape-owned conditions during shape evaluation. `apply_rules` still checks
+conditions on rules and uses SHACL 1.0 conformance for node-expression filters.
+
 `sparq-shacl` is an **opt-in** crate: depending on it is what turns on SHACL. It is
 NOT a dependency of any other sparq crate by default, so the core engine and the
 default wasm bundle carry zero SHACL code/cost unless you pull it in. The browser/JS
@@ -135,7 +151,7 @@ pub fn validate_with_model(data: &Graph, model: &ShapesModel) -> ValidationRepor
 pub fn validate_strict(data: &Graph, shapes: &Graph) -> Result<ValidationReport, ShaclFailure>;
 
 // SHACL 1.0 Appendix A admission: also reject local VALUES and subqueries
-// omitting a pre-bound name. validate_strict uses the SHACL 1.2 rules.
+// omitting a pre-bound name. Any result breaks conformance at any severity.
 pub fn validate_strict_shacl10(data: &Graph, shapes: &Graph) -> Result<ValidationReport, ShaclFailure>;
 // ShaclFailure.pre_binding carries admission failures and runtime solution-
 // declared failures; its historical field name is retained.
@@ -157,7 +173,9 @@ pub fn sparql_constraint_executions() -> u64;
 `ValidationReport::conforms` honours a shapes-graph `sh:conformanceDisallows`
 declaration (SHACL 1.2 Core §3.9, sq-5q76d) — e.g. a graph that disallows only
 `sh:Violation` conforms despite a `sh:Warning` result — falling back to the default
-{Violation, Warning, Info} set. `sh:reifierShape` / `sh:reificationRequired` validate
+{Violation, Warning, Info} set in SHACL 1.2. In `validate_strict_shacl10`, any
+result breaks conformance, including nested results with custom severity IRIs.
+`sh:reifierShape` / `sh:reificationRequired` validate
 the RDF-1.2 reifiers of a value's asserted triple, and `sh:uniqueLang` keys on the
 `rdf:dirLangString` base direction (`@ar`, `@ar--ltr`, `@ar--rtl` are distinct keys).
 
@@ -398,8 +416,11 @@ SHACL instance of ANY listed class, subclass-aware). The comparand of `sh:equals
 (path value set ⊆ comparand value set) — is a full SHACL property PATH (often an
 RDF-list sequence `( ex:p ex:q )`), not just a predicate IRI; a bare IRI parses to a
 trivial predicate path, so the SHACL-1.0 forms stay unchanged. `sh:someValue [ shape ]`
-is EXISTENTIAL (at least one value node must conform to the nested shape; one result on
-the focus/path when none do). `sh:singleLine true` flags string values containing a
+checks whether any value node conforms to the nested shape. If one conforms, the
+constraint succeeds even when another candidate produces a processing failure. If none
+conform, processing failures surface through `validate_strict`, or an ordinary
+violation is reported on the focus and path when every check completed.
+`sh:singleLine true` flags string values containing a
 line break (LF/CR/FF/VT). `sh:rootClass C` requires each value node to be `C` or a
 transitive `rdfs:subClassOf`-descendant of it. A list-valued `sh:rootClass`
 accepts an IRI equal to or below any listed class. Each nonconforming reifier
@@ -515,7 +536,8 @@ The node-expression evaluation APIs are available in both feature states.
 preserve order and duplicates where the operator does; they are not universally
 deduplicated. Custom expression bodies and SPARQL function calls use the same
 evaluator during validation and rule execution. Evaluated list arguments retain
-their RDF values; named arguments remain expressions.
+their RDF values; named arguments remain expressions. Use `sparql:encode-for-uri`
+for SPARQL `ENCODE_FOR_URI`. Shapes using `sparql:encode` remain supported.
 
 See [Advanced Features](references/advanced-features.md) for SHACL-AF rules,
 SHACL 1.2 inference rules and declared rule entailment, node-expression APIs and graph scopes, and [validation details](references/validation-details.md)
