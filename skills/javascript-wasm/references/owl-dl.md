@@ -8,7 +8,10 @@ import { checkOwlDl, SparqStore } from '@sparq-org/sparq';
 
 const result = await checkOwlDl(tboxTurtle, aboxTurtle, {
   format: 'turtle',                         // 'turtle' (default) | 'ntriples' | 'nquads' | 'trig'
-  budget: { maxSteps: 100_000 },  // optional: maxSteps / maxNodes; omitted members keep Budget::default()
+  budget: { maxSteps: 100_000 },
+  inferred: 'direct',
+  datatypeMap: 'extended',
+  justifications: true,
 });
 if (result.consistent === 'unknown') console.log(result.reason);
 
@@ -32,6 +35,31 @@ are not plain objects, an unknown key, a `format` other than `turtle` / `ntriple
 non-negative integer — never a silent fall-back to the defaults), or if the DL bundle cannot be
 loaded. A graph the OWL mapping refuses
 is **not** a rejection: it resolves with `consistent: "unknown"` and the refusal as `reason`.
+
+## Options
+
+- `inferred: 'all'` is the default and returns every entailed pair between distinct
+  satisfiable named classes except those directly asserted. `inferred: 'direct'` groups
+  mutually subsuming classes, takes strict covers between those groups, and removes each
+  pair reachable through asserted named `rdfs:subClassOf` or `owl:equivalentClass` axioms.
+  Each remaining cover is expanded to its named-class pairs.
+- `datatypeMap: 'extended'` adds XSD 1.1 `date`, `time`, `gYear`, `gYearMonth`, and
+  `duration` for reasoning. These work in named data ranges, enumerations, Boolean
+  combinations and literal assertions. Ill-typed logical literals make the ontology
+  inconsistent. The extension preserves timezone offsets as part of value identity.
+  Facet restrictions on the added datatypes return `DatatypeUnknown`. The default
+  `'owl2'` uses the standard OWL 2 map. Profile validation always uses the standard map.
+- `justifications: true` adds one subset-minimal logical axiom set for an inconsistency
+  or for each unsatisfiable named class the reasoner can explain. Each explanation
+  contains the chosen axioms as N-Triples in `triples` and separate RDF typing context
+  in `declarations`, including any declarations synthesized from inferred entity kinds.
+  Replay `[...proof.declarations, ...proof.triples].join('\n')` with
+  `format: 'ntriples'` and the original `datatypeMap`. The reasoner verifies the
+  serialized explanation through reverse mapping. `budget.maxJustificationChecks`
+  limits the additional checks across the whole report (default 256). Missing
+  explanations have a null `inconsistency` or no entry for that class.
+
+The same options work on a session or a store. A store always uses Turtle as its input format.
 
 ## Lazy loading
 
@@ -59,7 +87,8 @@ last decided version's (the
 answer is returned without reasoning), `'extension'` when they are a superset (OWL 2 is
 monotone, so the old inconsistency, unsatisfiable classes and subsumptions carry over and only
 the rest is tested; such an answer may be decided where a fresh check would run out of budget or abstain), and
-`'none'` otherwise (a removed or changed axiom, or nothing decided kept). Axioms are compared by
+`'none'` otherwise (a removed or changed axiom, a changed datatype map, or nothing decided kept).
+Direct inference and requested explanations use the current document even when the session reuses a verdict. Axioms are compared by
 the terms they name, an anonymous individual by its blank-node label, so `[]` nodes (which get
 fresh labels on every parse) make every version count as changed. A version that is refused,
 undecided or does not parse leaves the kept answer as it was, and the session holds only the
@@ -81,12 +110,16 @@ kept version's terms. The raw glue class is `OwlDlSession`
     | { kind: 'Unparsed' | 'Malformed' | 'Ambiguous' | 'Unsupported', detail: string, triples: string[] },
   profile: {
     dl: true | false | 'unknown',            // true only with no violation AND nothing unchecked
-    violations: { kind: OwlDlViolationKind, detail: string, triples: string[] }[],
+    violations: { kind: OwlDlViolationKind, detail: string, triples: string[], annotationOnly: boolean }[],
     unchecked: { rule: string, triples: string[] }[],
   },
   unsatisfiable: string[],                   // named-class IRIs, sorted
-  inferredSubClassOf: [string, string][],    // entailed [sub, super], not asserted, sorted
+  inferredSubClassOf: [string, string][],    // filtered by inferred, sorted
   classification: 'complete' | { unknown: 'ResourceBudget' | 'DatatypeUnknown' | 'Unconfirmed' } | null,  // null unless consistent
+  justifications?: {
+    inconsistency: { triples: string[], declarations: string[] } | null,
+    unsatisfiable: { classIri: string, triples: string[], declarations: string[] }[],
+  },
 }
 ```
 
@@ -108,6 +141,11 @@ kept version's terms. The raw glue class is `OwlDlSession`
   ontology as the OWL 2 RDF mapping reads it: an assertion with an undeclared (e.g. misspelt)
   property is read as an annotation and plays no part in consistency, so check
   `profile.violations` for `Undeclared` / `ExtractionNote` when you pass a separate ABox.
+- `annotationOnly: true` covers established annotation uses, including ontology header
+  metadata, reified annotations and uses of known annotation properties. These diagnostics
+  still count toward the strict `profile.dl` verdict. An unresolved ordinary assertion
+  predicate stays visible after filtering by `annotationOnly`, even if the extractor
+  reads the assertion as an annotation.
 - `unsatisfiable` and `inferredSubClassOf` are empty unless `classification` is
   `'complete'`. An inconsistent ontology has `classification: null` (it entails everything).
   A consistent one whose classification could not finish has `{ unknown: kind }`:
@@ -139,7 +177,7 @@ Keys (`hasKey`) are decided over named individuals; a key whose data values are 
 fixed to literals answers `'Unconfirmed'`. **Keys on a non-simple object property (transitive,
 or implied by a chain or a transitive sub-property), a property hierarchy whose automaton
 would exceed a fixed size,
-datatypes and literals outside the OWL 2 datatype map, and a property used as both an
+datatypes and literals outside the selected datatype map, and a property used as both an
 object and a data property currently answer `consistent: 'unknown'` with
 `reason.kind: 'OutOfFragment'`** and the triples of the axiom that uses them; a datatype
 question the reasoner does not decide (for example an XSD pattern with a block escape)

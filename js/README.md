@@ -334,7 +334,11 @@ entry to prefer in an app.
 ```js
 import { checkOwlDl } from '@sparq-org/sparq';
 
-const r = await checkOwlDl(tboxTurtle, aboxTurtle); // options: { format, budget: { maxSteps, maxNodes } }
+const r = await checkOwlDl(tboxTurtle, aboxTurtle, {
+  inferred: 'direct',
+  datatypeMap: 'extended',
+  justifications: true,
+});
 r.consistent;          // true | false | 'unknown'
 r.reason;              // null, or { kind: 'OutOfFragment' | 'NotInDl' | 'ResourceBudget' | …, triples: [...] }
 r.profile.dl;          // OWL 2 DL profile: true | false | 'unknown', with violations[] + unchecked[]
@@ -346,7 +350,13 @@ r.classification;      // 'complete' | { unknown: … } | null (not consistent)
 The TBox and ABox are merged into one graph. The reasoner lives in its own wasm
 bundle (`wasm-dl/`, from `crates/sparq-dl-wasm`) which `checkOwlDl` imports
 dynamically on its first call, so importing `@sparq-org/sparq` never loads it.
-`store.checkOwlDl(abox?, { budget })` uses a store's default graph as the TBox.
+`store.checkOwlDl(abox?, options)` uses a store's default graph as the TBox.
+Direct inference returns strict covers beyond the asserted named hierarchy. The extended
+map adds five XSD temporal datatypes for reasoning. The profile remains strict OWL 2 DL,
+with annotation-only violations marked by `annotationOnly`. Diagnostics for unresolved
+ordinary assertion predicates remain visible after filtering those violations. Requested
+justifications contain subset-minimal logical `triples` and separate typing `declarations`.
+Join both arrays as N-Triples and use the same datatype map to replay an explanation.
 To recheck a draft as it is edited, `const s = await openOwlDlSession()` and call
 `s.check(tbox, abox?, options?)` per version: the same result plus `reuse`
 (`'none' | 'identical' | 'extension'`), reusing the last decided answer when the new

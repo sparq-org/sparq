@@ -13,6 +13,7 @@
 //! answer is kept: a refused or undecided version leaves the kept answer as it was. A
 //! reused answer may be decided where a fresh check would run out of budget or abstain.
 
+use super::datatypes::DatatypeMap;
 use super::dl_profile::check_dl;
 use super::model::{Axiom, MapIds, Ontology};
 use super::reasoner::{Budget, Classification, Consistency, DlReport, Known, Reasoner};
@@ -40,6 +41,7 @@ pub struct IncrementalChecker {
 }
 
 struct Last {
+    map: DatatypeMap,
     axioms: FxHashSet<Axiom>,
     imports: FxHashSet<Id>,
     decided: Decided,
@@ -60,6 +62,18 @@ impl IncrementalChecker {
     /// Checks `onto` as [`super::check`] does, reusing the previous check where its axioms
     /// allow, and says what was reused.
     pub fn check(&mut self, dict: &Dict, onto: &Ontology, budget: Budget) -> (DlReport, Reuse) {
+        self.check_with_datatype_map(dict, onto, budget, DatatypeMap::Owl2)
+    }
+
+    /// As [`Self::check`], with the selected datatype map for reasoning. A change of map
+    /// requires a fresh check. The profile remains strict OWL 2 DL.
+    pub fn check_with_datatype_map(
+        &mut self,
+        dict: &Dict,
+        onto: &Ontology,
+        budget: Budget,
+        map: DatatypeMap,
+    ) -> (DlReport, Reuse) {
         let own = &mut self.dict;
         let mut ours = |id: Id| own.intern(&dict.term(id));
         let axioms: FxHashSet<Axiom> = onto
@@ -70,7 +84,7 @@ impl IncrementalChecker {
             .collect();
         let imports: FxHashSet<Id> = onto.imports.iter().map(|&i| ours(i)).collect();
         let profile = check_dl(dict, onto);
-        let reasoner = match Reasoner::with_profile(dict, onto, &profile, budget) {
+        let reasoner = match Reasoner::with_profile(dict, onto, &profile, budget, map) {
             Ok(r) => r,
             Err(reason) => {
                 self.compact();
@@ -83,7 +97,7 @@ impl IncrementalChecker {
                 return (report, Reuse::None);
             }
         };
-        let reuse = match &self.last {
+        let reuse = match self.last.as_ref().filter(|l| l.map == map) {
             Some(l) if l.axioms == axioms && l.imports == imports => Reuse::Identical,
             Some(l) if l.axioms.is_subset(&axioms) && l.imports.is_subset(&imports) => {
                 Reuse::Extension
@@ -142,6 +156,7 @@ impl IncrementalChecker {
         // An undecided version, like a refused one, keeps the kept answer.
         if let Some(decided) = kept {
             self.last = Some(Last {
+                map,
                 axioms,
                 imports,
                 decided,
@@ -164,6 +179,7 @@ impl IncrementalChecker {
         let new = &mut self.dict;
         let mut f = |id: Id| new.intern(&old.term(id));
         self.last = self.last.take().map(|l| Last {
+            map: l.map,
             axioms: l.axioms.iter().map(|a| a.map_ids(&mut f)).collect(),
             imports: l.imports.iter().map(|&i| f(i)).collect(),
             decided: match l.decided {

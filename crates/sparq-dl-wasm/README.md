@@ -22,7 +22,7 @@ cd js && npm run build:wasm:dl   # wasm-pack build ../crates/sparq-dl-wasm --tar
 import init, { checkOwlDl } from "./sparq_dl_wasm.js";
 await init();
 // tbox, abox (or undefined), format ("turtle" | "ntriples" | "nquads" | "trig"),
-// options JSON (or undefined): {"budget":{"maxSteps":N,"maxNodes":N}}
+// options JSON (or undefined): {"inferred":"direct","datatypeMap":"extended","justifications":true}
 const result = JSON.parse(checkOwlDl(tbox, abox, "turtle", undefined));
 ```
 
@@ -42,22 +42,31 @@ Most callers want the typed wrapper instead: `import { checkOwlDl } from '@sparq
                    | { "kind": "DatatypeUnknown", "triples" } | { "kind": "Unconfirmed" }
                    | { "kind": "ImportsNotLoaded", "imports" }
                    | { "kind": "Unparsed" | "Malformed" | "Ambiguous" | "Unsupported", "detail", "triples" },
-    "profile": { "dl": true | false | "unknown", "violations": [{ "kind", "detail", "triples" }],
+    "profile": { "dl": true | false | "unknown", "violations": [{ "kind", "detail", "triples", "annotationOnly" }],
                  "unchecked": [{ "rule", "triples" }] },
     "unsatisfiable": [iri], "inferredSubClassOf": [[sub, super]],
-    "classification": "complete" | { "unknown": kind } | null }
+    "classification": "complete" | { "unknown": kind } | null,
+    "justifications"?: { "inconsistency": { "triples", "declarations" } | null,
+                         "unsatisfiable": [{ "classIri", "triples", "declarations" }] } }
   ```
 
-  `triples` are the input triples behind each answer as N-Triples lines (blank-node labels may be renamed or generated). Field-by-field semantics:
+  The defaults are `inferred: "all"`, `datatypeMap: "owl2"` and `justifications: false`.
+  Direct inference selects strict covers beyond the asserted named hierarchy. The extended
+  map checks the five added XSD temporal datatypes while the profile remains strict OWL 2 DL.
+  The optional `budget` has `maxSteps`, `maxNodes` and `maxJustificationChecks` (256 by default).
+  `triples` are the input triples behind each answer as N-Triples lines (blank-node labels
+  may be renamed or generated). Replay a justification with its `triples` and
+  `declarations` together under the same datatype map. Profile diagnostics for unresolved
+  ordinary assertion predicates have `annotationOnly: false`. Field-by-field semantics:
   [`skills/javascript-wasm/references/owl-dl.md`](../../skills/javascript-wasm/references/owl-dl.md).
 - **A session for drafts.** `new OwlDlSession()` and `.check(tbox, abox, format, optionsJson)`
   answer as `checkOwlDl` with a `"reuse"` key (`"none"`, `"identical"`, `"extension"`),
-  reusing the last decided answer when the next version has the same or more axioms
+  reusing the last decided answer when the datatype map matches and the next version has the same or more axioms
   (`owl2dl::IncrementalChecker`).
 - **Fail-closed.** An ontology the reverse mapping refuses is a result
   (`"consistent": "unknown"` with the refusal as `reason`), not an error; only a parse error
   or malformed options throw. The top and bottom properties,
-  datatypes outside the OWL 2 map and object/data property punning are outside the decided
+  datatypes outside the selected map and object/data property punning are outside the decided
   fragment (SROIQ(D) without them) and answer `"unknown"` with reason `OutOfFragment`; an undecided
   datatype question answers `DatatypeUnknown`, and a model with nominals the reasoner
   cannot confirm `Unconfirmed`.
