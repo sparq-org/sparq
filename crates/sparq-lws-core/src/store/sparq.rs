@@ -1113,7 +1113,8 @@ impl SparqClient for InMemorySparqClient {
                 index.rekey_version(entry, &to);
             }
         }
-        if op != SubtreeOp::Purge {
+        if let Some(parent_meta) = plan.parent {
+            index.meta.insert(tree.parent.clone(), parent_meta);
             for (parent, child) in plan.edges {
                 index.children.entry(parent).or_default().push(child);
             }

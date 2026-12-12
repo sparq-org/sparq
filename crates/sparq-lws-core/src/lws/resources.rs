@@ -427,6 +427,12 @@ fn epoch_ms(t: SystemTime) -> u64 {
         .unwrap_or_default()
 }
 
+// Subtree moves date the index record atomically. Ordinary touches date
+// the sidecar. Both the listing and its parent must use the later time.
+fn container_modified(sidecar: &ResourceMeta, stored: &crate::store::ResourceMeta) -> Option<u64> {
+    sidecar.modified_ms.max(stored.last_modified.map(epoch_ms))
+}
+
 fn now_ms() -> u64 {
     epoch_ms(SystemTime::now())
 }
@@ -881,13 +887,20 @@ async fn touch_after<S: Store + 'static, L>(state: &LwsState<S>, locks: L, conta
     touch_container(state, container).await;
 }
 
-/// Move the container's modification time and version on: whether that landed. Metadata that
-/// cannot be read is left as it is, not replaced by a default; a container set aside meanwhile
-/// is not waited on.
+/// Advance the listing date and version. A removed container needs no update.
+/// Return whether the obligation is complete. Leave unreadable metadata
+/// alone and skip containers set aside meanwhile.
 async fn touch<S: Store + 'static>(state: &LwsState<S>, container: &str) -> bool {
     let Some(_guard) = state.locks.read(container).await else {
         return false;
     };
+    // A queued delete can remove this container before the touch takes
+    // its lock. The obligation is then complete, including during recovery.
+    match state.store.exists(container).await {
+        Ok(false) => return true,
+        Err(_) => return false,
+        Ok(true) => {}
+    }
     let Ok(_listing) = listing_guard(state, container).await else {
         return false;
     };
@@ -1287,7 +1300,7 @@ async fn members<S: Store + 'static>(
             // A time that is not known is not listed (it SHOULD be present, not must), rather
             // than listed as the epoch: the listing's own date rests on its members' (see
             // [`listing`]).
-            if let Some(modified) = cmeta.modified_ms.or(meta.last_modified.map(epoch_ms)) {
+            if let Some(modified) = container_modified(&cmeta, &meta) {
                 item.insert(
                     "modified".into(),
                     Value::String(format_rfc3339(to_secs(modified) as i64)),
@@ -1410,7 +1423,7 @@ async fn listing<S: Store + 'static>(
                 .and_then(|t| u64::try_from(t).ok())
         })
         .collect();
-    let own = cmeta.modified_ms.or(meta.last_modified.map(epoch_ms));
+    let own = container_modified(&cmeta, meta);
     let modified = (!untouched)
         .then_some(())
         .zip(own.zip(times))
@@ -4042,6 +4055,11 @@ async fn change_tree<S: Store + 'static, L: Send + 'static>(
     locks: L,
     op: SubtreeOp,
 ) -> Result<(), ServerError> {
+    // The transaction also dates the parent, which appears in its own
+    // container's listing. Protect conditional creates against that change.
+    let listing = listing_guard(state, &tree.parent)
+        .await
+        .map_err(|_| ServerError::ResourceChanged)?;
     let trash = op == SubtreeOp::Trash;
     let mut notices = Vec::with_capacity(tree.nodes.len());
     let mut priors = std::collections::HashMap::with_capacity(tree.nodes.len());
@@ -4079,7 +4097,9 @@ async fn change_tree<S: Store + 'static, L: Send + 'static>(
         priors.insert(
             node.live.clone(),
             super::Prior {
-                existed: Some(trash),
+                // A restore can still collide. The locked live resource then
+                // stays unchanged, so readers may use its stored metadata.
+                existed: Some(trash || state.store.exists(&node.live).await?),
                 meta: trash.then(|| meta.clone()),
                 format: trash.then(|| Some(format.clone())),
             },
@@ -4136,9 +4156,15 @@ async fn change_tree<S: Store + 'static, L: Send + 'static>(
             (outcome, None)
         }
     };
-    hold_locks(state, locks, req.admission.clone(), after, writes)
-        .await?
-        .0
+    hold_locks(
+        state,
+        (locks, listing),
+        req.admission.clone(),
+        after,
+        writes,
+    )
+    .await?
+    .0
 }
 
 async fn delete<S: Store + 'static>(
@@ -4263,6 +4289,7 @@ async fn delete<S: Store + 'static>(
         return match change_tree(state, req, agent, tree, (guards, listing), SubtreeOp::Trash).await
         {
             Ok(()) => crate::history_http::moved(&state.cfg.base_url, true, &member, trash_post),
+            Err(ServerError::Forbidden) => state.deny(agent),
             Err(e) => store_error(e),
         };
     }
@@ -7673,6 +7700,92 @@ mod tests {
         assert!(st.store.exists(&sub).await.unwrap());
     }
 
+    async fn subtree_delayed_touch<S: crate::store::SparqClient + 'static>(index: S) {
+        use crate::lws::{route, LwsConfig};
+        use crate::store::{history::HistoryConfig, BackendCounters, CountingBlobStore};
+        let counters = BackendCounters::new();
+        let blob = CountingBlobStore::new(InMemoryBlobStore::new(), counters.clone());
+        let store = CompositeStore::new(index, blob)
+            .with_history(HistoryConfig {
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let mut cfg = LwsConfig::new(BASE);
+        cfg.open = true;
+        let st = LwsState::new(store, cfg).await.unwrap();
+        for (parent, slug, header) in [
+            ("/", "tree", ("link", CONTAINER_LINK)),
+            ("/tree/", "note", ("content-type", "text/plain")),
+            ("/tree/", "other", ("content-type", "text/plain")),
+        ] {
+            let req = request("POST", parent, &[("slug", slug), header], "");
+            assert_eq!(route(&st, req).await.status(), StatusCode::CREATED);
+        }
+        let tree = st.cfg.absolute("/tree/");
+        let key = meta_key(&format!("{tree}note"));
+        let blob = st.store.meta(&key).await.unwrap().unwrap().blob_key;
+        let (entered, resume) = counters.pause_next("blob.delete", &blob);
+        let child = tokio::spawn({
+            let st = st.clone();
+            async move { route(&st, request("DELETE", "/tree/note", &[], "")).await }
+        });
+        tokio::time::timeout(crate::lws::records::LOCK_WAIT, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        // The child has detached and still holds the listing lock. Once the
+        // other child is locked, the recursive delete is queued ahead of its touch.
+        let parent = tokio::spawn({
+            let st = st.clone();
+            async move {
+                route(
+                    &st,
+                    request("DELETE", "/tree/", &[("depth", "infinity")], ""),
+                )
+                .await
+            }
+        });
+        let sibling = format!("{tree}other");
+        tokio::time::timeout(crate::lws::records::LOCK_WAIT, async {
+            while st.locks.try_read(&sibling).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(child.await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(parent.await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert!(!st.store.exists(&meta_key(&tree)).await.unwrap());
+        let list = json_of(route(&st, request("GET", "/.lws/trash/", &[], "")).await).await;
+        let member = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["original"] == tree)
+            .unwrap();
+        let body = json!({"restore": member["id"]}).to_string();
+        let restore = request("POST", "/.lws/trash/", &[("content-type", JSON)], &body);
+        assert_eq!(route(&st, restore).await.status(), StatusCode::CREATED);
+        assert_eq!(
+            st.store.list_children(&tree).await.unwrap()[0].as_str(),
+            sibling
+        );
+        assert!(!st.store.exists(&format!("{tree}note")).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn subtree_delayed_touch_memory() {
+        subtree_delayed_touch(InMemorySparqClient::new()).await;
+    }
+
+    #[cfg(feature = "embedded-sparq")]
+    #[tokio::test]
+    async fn subtree_delayed_touch_embedded() {
+        subtree_delayed_touch(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+    }
+
     #[tokio::test]
     async fn recursive_delete_holds_the_subtree_locks() {
         let st = state().await;
@@ -8042,10 +8155,19 @@ mod tests {
             .await,
             "location",
         );
-        // Make the container's modified time old, so a change now is visible at second precision.
+        // Backdate both sources of the listing time so a change now is
+        // visible at HTTP date precision.
+        let mut stored = st.store.meta(&c).await.unwrap().unwrap();
+        stored.last_modified = Some(UNIX_EPOCH + Duration::from_secs(1000));
+        st.store
+            .restore(&c, None, Bytes::new(), &stored)
+            .await
+            .unwrap();
         let mut meta = st.resource_meta(&c).await.unwrap();
         meta.modified_ms = Some(1_000_000);
         st.put_resource_meta(&c, &meta).await.unwrap();
+        let old = call(&st, "GET", path_of(&c), &[("accept", LWS_JSON)], "").await;
+        assert_eq!(hdr(&old, "last-modified"), http_date(1000));
         let root_tag = hdr(
             &call(&st, "GET", "/", &[("accept", LWS_JSON)], "").await,
             "etag",

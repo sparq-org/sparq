@@ -167,11 +167,16 @@ pub struct ExpiredEntry {
 }
 
 pub(crate) fn data_resource(iri: &str) -> bool {
+    !iri.ends_with('/') && trash_eligible(iri)
+}
+
+/// Keep the trailing slash when classifying access-control documents. A
+/// container can have an .acl or .acr slug and still hold ordinary resources.
+pub(crate) fn trash_eligible(iri: &str) -> bool {
     (iri.starts_with("http://") || iri.starts_with("https://"))
-        && !iri.ends_with('/')
         && !crate::authz::mode::is_acl_resource(iri)
-        && !iri.rsplit('/').next().is_some_and(|s| s.ends_with(".acr"))
-        && !iri.ends_with(".meta")
+        && !iri.ends_with(".acr")
+        && !iri.trim_end_matches('/').ends_with(".meta")
         && !iri.split('/').any(|s| {
             matches!(
                 s,
@@ -550,6 +555,16 @@ mod tests {
     fn data_resources_exclude_access_control_documents() {
         for name in [".acl", "note.acl", ".acr", "note.acr"] {
             assert!(!data_resource(&format!("{ROOT}{name}")), "{name}");
+            assert!(!trash_eligible(&format!("{ROOT}{name}")), "{name}");
+        }
+        for name in [
+            ".lws/trash/",
+            ".versions/",
+            "a/.trash/",
+            "a.meta",
+            "a.meta/",
+        ] {
+            assert!(!trash_eligible(&format!("{ROOT}{name}")), "{name}");
         }
         assert!(data_resource(IRI));
         assert!(data_resource(&format!("{ROOT}folder.acr/note")));

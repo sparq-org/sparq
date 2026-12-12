@@ -1,6 +1,6 @@
 //! One private container per recursive delete. Only its root has trash fields.
 //! Relative names preserve containment and keep each version directory independent.
-use super::{data_resource, mint, version_dir, TrashEntry, TrashFields, VersionEntry, TRASH};
+use super::{mint, trash_eligible, version_dir, TrashEntry, TrashFields, VersionEntry, TRASH};
 use crate::error::{ServerError, ServerResult};
 use crate::lws::{meta_key, names_record, resources::parent_of};
 use crate::store::{ResourceMeta, SparqError, Store};
@@ -117,7 +117,7 @@ impl Subtree {
             let container = parent_of(iri, parent).ok_or_else(invalid)?;
             if !seen.insert(iri)
                 || names_record(iri)
-                || !data_resource(iri.trim_end_matches('/'))
+                || !trash_eligible(iri)
                 || crate::store::in_service_pool(iri)
             {
                 return Err(invalid());
@@ -167,12 +167,17 @@ impl Subtree {
             return Err(SparqError::NotFound);
         }
         let root = &self.entry.fields.original;
-        if !purge
-            && (meta(&self.parent)?.is_none() || children(&self.parent)?.contains(root) != trash)
-        {
-            return Err(conflict());
-        }
         let mut plan = Plan::default();
+        if !purge {
+            let mut parent = meta(&self.parent)?.ok_or_else(conflict)?;
+            if children(&self.parent)?.contains(root) != trash {
+                return Err(conflict());
+            }
+            // The listing changed even if the process stops before the LWS
+            // sidecar touch, or quota leaves no space for that write.
+            parent.last_modified = Some(crate::clock::now());
+            plan.parent = Some(parent);
+        }
         let mut expected = HashMap::<&str, HashSet<&str>>::new();
         let mut dirs = HashMap::new();
         let mut destinations = HashSet::new();
@@ -293,6 +298,7 @@ impl Subtree {
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub parent: Option<ResourceMeta>,
     pub records: Vec<(String, String, ResourceMeta)>,
     pub versions: Vec<(VersionEntry, String)>,
     pub edges: Vec<(String, String)>,
@@ -375,9 +381,19 @@ mod tests {
         assert_eq!((usage.resource_count, usage.total_bytes), (6, 10));
         let keys = store.sparq.referenced_blob_keys().await.unwrap();
         let before = store.versions(Some(FILE)).await.unwrap();
+        let mut undated = store.sparq.get_meta(ROOT).await.unwrap();
+        undated.last_modified = None;
         for expire in [false, true] {
             let tree = capture(&store).await;
+            store.sparq.put_meta(ROOT, undated.clone()).await.unwrap();
             store.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+            assert!(store
+                .sparq
+                .get_meta(ROOT)
+                .await
+                .unwrap()
+                .last_modified
+                .is_some());
             assert_eq!(store.sparq.referenced_blob_keys().await.unwrap(), keys);
             assert_eq!(store.blob.usage().unwrap(), usage);
             assert!(store.versions(Some(FILE)).await.unwrap().is_empty());
@@ -402,10 +418,18 @@ mod tests {
                 let now = UNIX_EPOCH + Duration::from_secs(31 * 86400);
                 assert_eq!(store.sweep_history(now, 1).await.unwrap(), 1);
             } else {
+                store.sparq.put_meta(ROOT, undated.clone()).await.unwrap();
                 store
                     .change_subtree(&tree, SubtreeOp::Restore)
                     .await
                     .unwrap();
+                assert!(store
+                    .sparq
+                    .get_meta(ROOT)
+                    .await
+                    .unwrap()
+                    .last_modified
+                    .is_some());
                 assert_eq!(store.versions(Some(FILE)).await.unwrap(), before);
                 assert_eq!(store.blob.usage().unwrap(), usage);
                 assert_eq!(store.sparq.referenced_blob_keys().await.unwrap(), keys);

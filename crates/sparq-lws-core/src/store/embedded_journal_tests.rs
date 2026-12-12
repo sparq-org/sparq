@@ -2036,6 +2036,7 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
                     .await
                     .unwrap();
             }
+            let parent_before = store.meta(ROOT).await.unwrap();
             let before = store.sparq.engine_round_trips();
             let result = store.change_subtree(&tree, op).await;
             assert_eq!(result.is_err(), fail, "{op:?}: {result:?}");
@@ -2046,6 +2047,9 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
             drop(sparq);
             store = open(Arc::try_unwrap(blob).ok().unwrap());
             let listing = store.sparq.list_children(ROOT).await.unwrap();
+            if fail || op == SubtreeOp::Purge {
+                assert_eq!(store.meta(ROOT).await.unwrap(), parent_before);
+            }
             let entries = store.trash_entries().await.unwrap();
             if op == SubtreeOp::Purge && !fail {
                 assert!(entries.is_empty() && listing.is_empty());
@@ -2090,5 +2094,96 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
                 assert_eq!(store.read(&v.member).await.unwrap().body, body);
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn subtree_parent_date_survives_reopen_at_full_quota() {
+    use crate::lws::{self, test_store, Agent, LwsConfig, LwsState, LWS_JSON};
+    use crate::store::{history::HistoryConfig, InMemoryStoreLimits};
+    use axum::http::{header, Method, StatusCode};
+    use bytes::Bytes;
+
+    let dir = Directory::empty();
+    let mut cfg = LwsConfig::new("https://pod.example");
+    cfg.open = true;
+    let open = |blob| {
+        CompositeStore::new(dir.open(), blob)
+            .with_history(HistoryConfig {
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    // The original sidecar fills the byte quota. The ordinary listing
+    // touch cannot allocate a new blob to replace it.
+    let sidecar = lws::ResourceMeta {
+        modified_ms: Some(1),
+        ..Default::default()
+    };
+    let limit = lws::encode_meta(&sidecar).unwrap().len();
+    let mut store = open(InMemoryBlobStore::with_limits(InMemoryStoreLimits::new(
+        limit, 32,
+    )));
+    let mut st = LwsState::new(store.clone(), cfg.clone()).await.unwrap();
+    let tree = format!("{PARENT}tree/");
+    store
+        .create_in_container(&cfg.storage(), PARENT, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    store
+        .create_in_container(PARENT, &tree, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    st.put_resource_meta(PARENT, &sidecar).await.unwrap();
+    assert_eq!(store.blob.usage().unwrap().total_bytes, limit);
+
+    for trash in [true, false] {
+        let before = test_store::call(&st, "GET", "/c/", None, "").await;
+        let date = before.headers()[header::LAST_MODIFIED].to_str().unwrap();
+        let get = test_store::request(Method::GET, "/c/", &[("if-modified-since", date)], "");
+        let agent = Agent::anonymous();
+        assert_eq!(
+            lws::resources::handle(&st, &get, &agent).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        if trash {
+            let delete =
+                test_store::request(Method::DELETE, "/c/tree/", &[("depth", "infinity")], "");
+            assert_eq!(
+                lws::resources::handle(&st, &delete, &agent).await.status(),
+                StatusCode::NO_CONTENT
+            );
+        } else {
+            let entries =
+                test_store::body_json(test_store::call(&st, "GET", "/.lws/trash/", None, "").await)
+                    .await;
+            let restore = serde_json::json!({"restore": entries["items"][0]["id"]}).to_string();
+            assert_eq!(
+                test_store::call(&st, "POST", "/.lws/trash/", None, &restore)
+                    .await
+                    .status(),
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(st.resource_meta(PARENT).await.unwrap().modified_ms, Some(1));
+        assert_eq!(
+            lws::resources::handle(&st, &get, &agent).await.status(),
+            StatusCode::OK
+        );
+        drop(st);
+        store.lifecycle().wait_for_release("subtree reopen").await;
+        let CompositeStore { sparq, blob, .. } = store;
+        drop(sparq);
+        store = open(Arc::try_unwrap(blob).ok().unwrap());
+        st = LwsState::new(store.clone(), cfg.clone()).await.unwrap();
+        let response = lws::resources::handle(&st, &get, &agent).await;
+        assert_eq!(response.status(), StatusCode::OK, "trash = {trash}");
+        assert_ne!(response.headers()[header::LAST_MODIFIED], date);
+        assert_eq!(
+            test_store::body_json(response).await["totalItems"],
+            usize::from(!trash)
+        );
     }
 }

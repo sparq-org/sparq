@@ -372,7 +372,8 @@ pub(super) fn change_subtree(
             rekey_version(&mut updates, &entry, &to)?;
         }
     }
-    if op != SubtreeOp::Purge {
+    if let Some(parent_meta) = plan.parent {
+        updates.push(meta_update(&tree.parent, &parent_meta)?);
         let mut edges = plan.edges;
         let root = &tree.entry.fields.original;
         if op == SubtreeOp::Trash {

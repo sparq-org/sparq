@@ -56,6 +56,8 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 pub struct BackendCounters {
     #[cfg(test)]
     methods: Mutex<Vec<&'static str>>,
+    #[cfg(test)]
+    pause: Mutex<Option<Pause>>,
 
     /// SPARQL Protocol **query** requests (SELECT / ASK / CONSTRUCT) the live client would issue.
     sparql_queries: AtomicU64,
@@ -138,6 +140,50 @@ impl CounterSnapshot {
             + self.blob_gets
             + self.blob_puts
             + self.blob_others
+    }
+}
+
+/// Pause one matching backend call until the test releases it.
+#[cfg(test)]
+#[derive(Debug)]
+struct Pause {
+    method: &'static str,
+    key: String,
+    entered: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl BackendCounters {
+    pub(crate) fn pause_next(
+        &self,
+        method: &'static str,
+        key: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        *self.pause.lock().unwrap() = Some(Pause {
+            method,
+            key: key.into(),
+            entered,
+            resume,
+        });
+        (reached, release)
+    }
+
+    async fn pause_if_requested(&self, method: &str, key: &str) {
+        let pause = self
+            .pause
+            .lock()
+            .unwrap()
+            .take_if(|p| p.method == method && p.key == key);
+        if let Some(p) = pause {
+            let _ = p.entered.send(());
+            let _ = p.resume.await;
+        }
     }
 }
 
@@ -376,6 +422,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     ) -> Result<Vec<String>, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.change_subtree");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.change_subtree", tree.member())
+            .await;
         let _g = self.counters.op_guard();
         self.counters.count_update();
         self.inner.change_subtree(tree, op).await
@@ -446,6 +496,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.get_meta");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.get_meta", iri)
+            .await;
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.get_meta(iri).await
@@ -811,6 +865,8 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
     async fn delete(&self, key: &str) -> Result<(), BlobError> {
         #[cfg(test)]
         self.counters.record_method("blob.delete");
+        #[cfg(test)]
+        self.counters.pause_if_requested("blob.delete", key).await;
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner.delete(key).await

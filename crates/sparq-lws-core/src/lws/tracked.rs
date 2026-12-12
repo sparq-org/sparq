@@ -250,7 +250,12 @@ impl<S: Store> Store for Tracked<S> {
         tree: &history::Subtree,
         op: history::SubtreeOp,
     ) -> ServerResult<()> {
-        let keys: Vec<_> = tree.nodes.iter().map(|node| node.live.as_str()).collect();
+        let keys: Vec<_> = tree
+            .nodes
+            .iter()
+            .map(|node| node.live.as_str())
+            .chain(std::iter::once(tree.parent.as_str()))
+            .collect();
         let _m = self.gens.mutating(&keys);
         self.inner.change_subtree(tree, op).await
     }
