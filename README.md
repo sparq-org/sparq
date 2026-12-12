@@ -186,6 +186,7 @@ standard it implements.
   The separate [Merkle credential suite](skills/merkle-credentials/SKILL.md) adds
   native issuance and Noir credential openings; research grade and externally unaudited.
   The [Rust answer comparison](skills/zk-answers/SKILL.md) runs a common request through circuit, zkVM and disclosure methods. It is research grade and externally unaudited.
+- **[zkRDF selective disclosure](skills/zkrdf/SKILL.md)** *(research grade, externally unaudited)* — open-world SPARQL answers with hidden joins and integer or date bounds.
 - **Federated MPC** *(research scaffold — no security guarantee yet)* — model evaluating SPARQL
   across parties with multi-party computation ([guide](skills/mpc/SKILL.md)); honest-majority
   semi-honest, **not** maliciously secure ([SECURITY.md](SECURITY.md)). <!-- privacy-claims-allow: negative caveat ("not maliciously secure"); sq-toze.35 -->

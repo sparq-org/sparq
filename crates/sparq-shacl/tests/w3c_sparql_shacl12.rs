@@ -34,8 +34,8 @@ const MF: &str = "http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#";
 const SHT: &str = "http://www.w3.org/ns/shacl-test#";
 const SH: &str = "http://www.w3.org/ns/shacl#";
 
-/// Measured at 04ecbb4 (2026-11-12), in both feature states.
-const BASELINE_PASS: usize = 98;
+/// Measured at the SHACL suite pin in both feature states.
+const BASELINE_PASS: usize = 100;
 const BASELINE_GAP: usize = 0;
 
 fn suite_root() -> PathBuf {

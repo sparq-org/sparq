@@ -10,12 +10,24 @@ use support::Outcome;
 
 #[test]
 fn w3c_sparql_rl_shacl12() {
-    let root = root("sparql-rl");
+    let reporting = std::env::var_os("SPARQ_EARL_OUT").is_some();
+    let root = if reporting {
+        root("sparql-rl")
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl")
+    };
     if !root.exists() {
         eprintln!("SKIP: suite not fetched: {}", root.display());
         return;
     }
     let mut score = Score::default();
+    if reporting {
+        // Follow the report revision's manifest, including cases outside the pinned gate.
+        score.walk(&root.join("manifest-sparql-rl.ttl"), "sparql-rl", run);
+        score.finish(None);
+        return;
+    }
     for group in [
         "eval",
         "eval2",
@@ -42,7 +54,7 @@ fn w3c_sparql_rl_shacl12() {
             assert!(counts[1] <= fail, "{group} failure ceiling {fail}");
             assert_eq!(counts[2], 0, "{group} skip ceiling");
         }
-        score.finish(342, 339, 3, 0);
+        score.finish(Some([342, 339, 3, 0]));
     }
     #[cfg(not(feature = "sparql-rl"))]
     {
@@ -60,7 +72,7 @@ fn w3c_sparql_rl_shacl12() {
             assert!(counts[1] <= total, "{group} failure ceiling {total}");
             assert_eq!(counts[2], 0, "{group} skip ceiling");
         }
-        score.finish(342, 0, 342, 0);
+        score.finish(Some([342, 0, 342, 0]));
     }
 }
 fn run(_graph: &Graph, view: &GraphView, entry: &Term) -> Result<Outcome, String> {

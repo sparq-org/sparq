@@ -1163,8 +1163,8 @@ jobs:
     # slice. The full core manifest tree (w3c_core_full_shacl12 — complex / misc /
     # node / path / property / targets / validation-reports), the 1.2 SPARQL suite
     # (w3c_sparql_shacl12, including the 7 `mf:result sht:Failure` rejection
-    # entries), and the node-expr suites (w3c_node_expr{,_constraints}) each carry
-    # their own ratchet floor and run in BOTH feature states (default + shacl-af).
+    # entries), the node-expr suites (w3c_node_expr{,_constraints}) and inference
+    # rules carry their own ratchets and run in both feature states.
     # See research/shacl12-conformance-gap.md for the per-category gap map.
     name: W3C SHACL conformance (ratchet — core >= 98, sparql >= 5; full 1.2 ratchets in-runner)
     runs-on: ubuntu-latest
@@ -1225,7 +1225,7 @@ jobs:
             echo "::warning::SHACL conformance attempt $attempt failed (exit $rc) — retrying once (sq-shacl-flake transient self-heal: most often a transient crates.io download hiccup before any test ran)."
             attempt=$((attempt + 1))
           done
-      - name: Run FULL W3C SHACL 1.2 suites (core / sparql / node-expr, both feature states)
+      - name: Run W3C SHACL 1.2 validation, node expressions and rules
         # sq-6glcr: gate the FULL vendored SHACL 1.2 tree. Each runner
         # carries its own pinned ratchet floor (pass must not drop, gap must not
         # grow) and self-SKIPs when the fixtures are absent, so this step is the
@@ -1239,7 +1239,7 @@ jobs:
         # runner remains gated by `shacl-af`.
         run: |
           set -uo pipefail
-          SHACL12_TESTS="--test w3c_core_full_shacl12 --test w3c_sparql_shacl12 --test w3c_node_expr --test w3c_node_expr_constraints"
+          SHACL12_TESTS="--test w3c_core_full_shacl12 --test w3c_sparql_shacl12 --test w3c_node_expr --test w3c_node_expr_constraints --test w3c_inference_rules_shacl12"
           echo "::group::SHACL 1.2 — default features"
           cargo test -p sparq-shacl $SHACL12_TESTS -- --nocapture \
             | tee -a shacl-conformance.out
@@ -1259,7 +1259,7 @@ jobs:
         # job has the pinned fixtures and enforces every language-stage census.
         run: |
           set -euo pipefail
-          test -f crates/sparq-shacl/tests/shacl/data-shapes/shacl12-test-suite/tests/sparql-rl/syntax/manifest.ttl
+          test -f crates/sparq-shacl/tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl/syntax/manifest.ttl
           cargo test -p sparq-shacl --features sparql-rl --test w3c_sparql_rl_shacl12 -- --nocapture \
             | tee -a shacl-conformance.out
       - name: Enforce ratchet (pass counts must not regress)
