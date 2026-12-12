@@ -113,7 +113,7 @@ pub(super) fn columnar_filter(
     b: &Bindings,
     expr: &Expression,
 ) -> Result<Option<Vec<Row>>, String> {
-    use crate::chunk::{DataChunk, VecCmp};
+    use crate::chunk::DataChunk;
     use crate::chunk_select;
     use crate::vec_dispatch;
 
@@ -131,9 +131,9 @@ pub(super) fn columnar_filter(
     }
 
     // Operator-shape check: only a single sargable NUMERIC comparison is eligible.
-    // NOTE: do NOT use `extract_sargable(graph, expr)?` — the `?` operator returns None without
+    // NOTE: do NOT use `extract_sargable(expr)?` — the `?` operator returns None without
     // recording the decline, making the I5 counter miss non-sargable expressions.
-    let (var, cmp) = match extract_sargable(graph, expr) {
+    let (var, cmp) = match extract_sargable(expr) {
         None => {
             vec_dispatch::record_decline();
             return Ok(None);
@@ -143,21 +143,6 @@ pub(super) fn columnar_filter(
             vec_dispatch::record_decline();
             return Ok(None);
         }
-    };
-
-    // Decline a NaN threshold: all lanes would be Unknown → 100% delegation, no benefit.
-    // Also ensures the tri-mask tie check (x == c) is well-defined (NaN == anything is false).
-    let veccmp = match cmp {
-        NumCmp::Gt(t) if t.is_nan() => { vec_dispatch::record_decline(); return Ok(None); }
-        NumCmp::Ge(t) if t.is_nan() => { vec_dispatch::record_decline(); return Ok(None); }
-        NumCmp::Lt(t) if t.is_nan() => { vec_dispatch::record_decline(); return Ok(None); }
-        NumCmp::Le(t) if t.is_nan() => { vec_dispatch::record_decline(); return Ok(None); }
-        NumCmp::Eq(t) if t.is_nan() => { vec_dispatch::record_decline(); return Ok(None); }
-        NumCmp::Gt(t) => VecCmp::Gt(t),
-        NumCmp::Ge(t) => VecCmp::Ge(t),
-        NumCmp::Lt(t) => VecCmp::Lt(t),
-        NumCmp::Le(t) => VecCmp::Le(t),
-        NumCmp::Eq(t) => VecCmp::Eq(t),
     };
 
     let col_idx = match b.col(&var) {
@@ -203,7 +188,7 @@ pub(super) fn columnar_filter(
         // Tri-mask pass: classify each lane as Confident (unambiguous f64 verdict) or
         // Delegated (tie or unknown). Returns confident-passes and delegated indices
         // in ascending order.
-        let tri = chunk_select::tri_mask_select(&decoded, veccmp);
+        let tri = chunk_select::tri_mask_select(&decoded, cmp);
 
         // Record I5 counters for this morsel.
         vec_dispatch::record_chunk(morsel_len);

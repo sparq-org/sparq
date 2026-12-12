@@ -21,8 +21,8 @@
 //!   auto-vectorise;
 //! * a **comparison kernel** ([`DataChunk::select_numeric`]) that scans one column
 //!   through the graph's f64 value cache and produces a [`SelVec`] (the indices that
-//!   pass) — never materialising a term, mirroring the row evaluator's sargable
-//!   numeric pushdown (`ScanCmp::Num` in the internal `exec` module);
+//!   pass) without materialising a term. The query engine separately resolves
+//!   ambiguous comparisons using the original operands;
 //! * a **selection / gather kernel** ([`DataChunk::apply_selection`]) that compacts a
 //!   chunk down to the surviving rows, the vector-at-a-time analogue of dropping
 //!   filtered rows.
@@ -41,17 +41,13 @@
 //! round-trip [`DataChunk::from_rows`] → [`DataChunk::to_rows`] preserves the ids and their
 //! row/column order (see the tests — it is `==` the input only for `Vec<Id>` rows, since
 //! `from_rows` accepts any `AsRef<[Id]>` row while `to_rows` materialises `Vec<Vec<Id>>`),
-//! and `select_numeric` selects exactly the rows a row-at-a-time numeric
-//! filter over the same column would keep. This is what lets the vector path be wired
-//! into the evaluator later (roadmap T1.3 morsel-driven pipelining) without changing
-//! query results.
+//! and `select_numeric` selects exactly the rows a direct f64 comparison over
+//! the same cached values would keep.
 
 use sparq_core::dict::{is_inline, Id, INLINE_BASE};
 use sparq_core::Graph;
 
-/// A numeric comparison operator for the vectorized FILTER kernel. Mirrors the
-/// row evaluator's `NumCmp` (`crate::exec`) so a column filtered here keeps exactly
-/// the rows the scalar path would. `NaN` (a non-numeric or unparseable cell) never
+/// A comparison operator over cached f64 values. `NaN` (a cache miss) never
 /// passes any comparison, matching the scalar `f64` operators (`NaN < t`, `NaN == t`,
 /// … are all `false`) and the engine's treatment of a non-numeric FILTER operand as a
 /// type error → row excluded.
@@ -235,8 +231,8 @@ impl DataChunk {
 
     /// **Vectorized comparison kernel.** Scans column `c` through the graph's f64 value
     /// cache and returns the [`SelVec`] of row positions whose value passes `cmp`. A
-    /// non-numeric / unparseable cell (the cache yields `None`) never passes — the row
-    /// evaluator's `ScanCmp::Num` semantics (a FILTER type error excludes the row).
+    /// cache miss never passes. SPARQL FILTER evaluation additionally checks possible
+    /// rounding ties and valid exact values outside the cache.
     /// Returns an empty [`SelVec`] if `c` is out of range.
     ///
     /// This is one tight loop over a contiguous column (the compiler is free to

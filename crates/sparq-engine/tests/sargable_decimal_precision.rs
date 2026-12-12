@@ -2,16 +2,15 @@
 //! high-precision `xsd:decimal` value onto its (lossy) f64 image.
 //!
 //! The engine pushes a `?v OP constant` numeric FILTER over a single pattern down into the
-//! scan, deciding each row via the O(1) f64 `numerics` cache (`exec::extract_sargable` ->
+//! scan, first probing the f64 `numerics` cache (`exec::extract_sargable` ->
 //! `ScanCmp::Num`). For a decimal whose value CANNOT be represented exactly in f64 — e.g.
 //! `"1.000000000000000001"^^xsd:decimal`, whose nearest f64 is exactly `1.0` — the f64
 //! verdict is wrong: `?v = 1` wrongly matches, `?v > 1` wrongly misses. The EXPRESSION path
 //! (`BIND((?v = 1) AS ?b)`) is correct (it does the exact `cmp_decimal_str` recheck), so the
 //! two paths DIVERGED on the same data — the load-bearing invariant these tests pin.
 //!
-//! The fix DECLINES the sargable fast path whenever the graph holds an f64-inexact decimal,
-//! routing the comparison to the exact general evaluator (which the BIND oracle below shows
-//! is correct). These assertions are RED before the fix and GREEN after.
+//! sq-aghft keeps the comparison in the scan and resolves collisions from the
+//! original lexicals. BIND remains an independent path through the evaluator.
 
 use sparq_core::Graph;
 use sparq_engine::query;
@@ -145,5 +144,116 @@ fn shacl_range_table_values_compare_exactly() {
         let g = graph_with(&value);
         assert_eq!(sargable_count(&g, &cond) == 1, want, "FILTER({cond}) on {value}");
         assert_eq!(oracle_true(&g, &cond), want, "BIND({cond}) on {value}");
+    }
+}
+
+/// Stored precision hazards must neither disable pushdown nor change the bag of
+/// matching subjects. BIND evaluates the same comparison outside the scan.
+#[test]
+fn mixed_numeric_scans_match_bind() {
+    use std::fmt::Write;
+
+    fn subjects(g: &Graph, q: &str) -> Vec<String> {
+        let mut rows: Vec<_> = query(g, q)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| match r[0].as_ref().unwrap() {
+                oxrdf::Term::NamedNode(s) => s.as_str().to_owned(),
+                term => panic!("unexpected subject {term}"),
+            })
+            .collect();
+        rows.sort_unstable();
+        rows
+    }
+
+    let mut ttl = String::from("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n");
+    // A tiny cached value can share zero's f64 even with one significant digit.
+    writeln!(ttl, "<urn:tiny> <urn:p> 0.{}1 .", "0".repeat(330)).unwrap();
+    let mut seed = 3113_u64;
+    for i in 0..192 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let n = (seed >> 32) % 9 + 1;
+        let term = match seed % 12 {
+            0 => format!("{n}.00000000000000000{n}"),
+            1 => format!("{}.99999999999999999{n}", n - 1),
+            2 => format!("\"0.{n}\"^^xsd:float"),
+            3 => format!("\"0.{n}\"^^xsd:double"),
+            4 => format!("\"{n}{}\"^^xsd:integer", "0".repeat(40)),
+            5 => format!("\"-{n}.{}1\"^^xsd:decimal", "3".repeat(40)),
+            6 => "\"256\"^^xsd:unsignedByte".into(),
+            7 => "\"NaN\"^^xsd:double".into(),
+            8 => "<urn:iri>".into(),
+            9 => format!("\"+0{n}\"^^xsd:int"),
+            10 => format!("0.{n}"),
+            _ => n.to_string(),
+        };
+        writeln!(ttl, "<urn:s{i}> <urn:p> {term} .").unwrap();
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    for g in [&graph, &graph.fork().into_compressed()] {
+        for bound in [
+            "0",
+            "1",
+            "7",
+            "0.1",
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#double>",
+        ] {
+            for op in ["=", ">", "<", ">=", "<="] {
+                for expr in [format!("?v {op} {bound}"), format!("{bound} {op} ?v")] {
+                    let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
+                    let scan = select(&format!("FILTER({expr})"));
+                    let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
+                    let plan = sparq_engine::explain(g, &scan).unwrap();
+                    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
+                    let expected = subjects(g, &bind);
+                    assert_eq!(subjects(g, &scan), expected, "{scan}");
+                    assert_eq!(
+                        sparq_engine::count(g, &scan).unwrap(),
+                        expected.len(),
+                        "{scan}"
+                    );
+
+                    let json: serde_json::Value =
+                        serde_json::from_str(&sparq_engine::query_json(g, &scan).unwrap()).unwrap();
+                    let mut actual: Vec<_> = json["results"]["bindings"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["s"]["value"].as_str().unwrap())
+                        .collect();
+                    actual.sort_unstable();
+                    assert_eq!(actual, expected, "JSON {scan}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn unsafe_constants_stay_residual_even_on_inline_columns() {
+    let g = graph_with("0");
+    // The last threshold is nonzero even though its f64 image is zero.
+    for (bound, want) in [
+        ("1.000000000000000001".to_owned(), 1),
+        (
+            "\"1\"^^<http://www.w3.org/2001/XMLSchema#float>".to_owned(),
+            1,
+        ),
+        (
+            "\"1.5\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_owned(),
+            0,
+        ),
+        (format!("0.{}1", "0".repeat(330)), 1),
+    ] {
+        let cond = format!("?v < {bound}");
+        let q = format!(
+            "SELECT ?v {{ <http://example.org/n> <http://example.org/val> ?v FILTER({cond}) }}"
+        );
+        let plan = sparq_engine::explain(&g, &q).unwrap();
+        assert!(!plan.contains("pushed into scan"), "{q}\n{plan}");
+        assert_eq!(usize::from(oracle_true(&g, &cond)), want, "{q}");
+        assert_eq!(query(&g, &q).unwrap().rows.len(), want, "{q}");
+        assert_eq!(sparq_engine::count(&g, &q).unwrap(), want, "{q}");
     }
 }

@@ -2,44 +2,109 @@ use super::*;
 
 // ---- Sargable numeric filters (pushed into the scan) -------------------------
 
-/// A numeric comparison `value OP threshold` that can be pushed down into a
-/// pattern scan (FILTER predicate evaluated inline, in the column's sorted order,
-/// so the numeric access is sequential rather than a random dictionary gather —
-/// the layout fix the hardware research measured as an 8–15× win).
+/// A numeric scan bound. Only exact constants need a lexical recheck. A double
+/// constant promotes every cached operand to double.
 #[derive(Clone, Copy)]
-pub(crate) enum NumCmp {
-    Gt(f64),
-    Ge(f64),
-    Lt(f64),
-    Le(f64),
-    Eq(f64),
+pub(crate) struct NumCmp<'a> {
+    op: CmpOp,
+    threshold: f64,
+    float_threshold: f64,
+    exact: Option<&'a str>,
 }
 
-impl NumCmp {
-    /// Human-readable comparison for EXPLAIN output, e.g. `> 28`.
-    pub(crate) fn render(&self) -> String {
-        match *self {
-            NumCmp::Gt(t) => format!("> {t}"),
-            NumCmp::Ge(t) => format!(">= {t}"),
-            NumCmp::Lt(t) => format!("< {t}"),
-            NumCmp::Le(t) => format!("<= {t}"),
-            NumCmp::Eq(t) => format!("= {t}"),
+impl<'a> NumCmp<'a> {
+    fn new(op: CmpOp, literal: &'a Literal) -> Option<Self> {
+        // Validate the raw lexical and datatype facets before using either image.
+        let threshold = numeric_cache_f64(literal)?;
+        let digits = sig_digits(literal.value());
+        // Inline range pruning needs a reliable integer boundary, including at
+        // zero. A float constant would require promoting every scanned operand.
+        if !threshold.is_finite()
+            || digits > 15
+            || (threshold == 0.0 && digits != 0)
+            || literal.datatype() == xsd::FLOAT
+        {
+            return None;
+        }
+        if literal.datatype() == xsd::DOUBLE {
+            return Some(Self::double(op, threshold));
+        }
+        // XPath promotes an exact bound to float against xsd:float rows. Round
+        // once from the lexical, avoiding double rounding through the f64 cache.
+        let float_threshold = f64::from(literal.value().parse::<f32>().ok()?);
+        Some(Self {
+            op,
+            threshold,
+            float_threshold,
+            exact: Some(literal.value()),
+        })
+    }
+
+    pub(crate) fn double(op: CmpOp, threshold: f64) -> Self {
+        Self {
+            op,
+            threshold,
+            float_threshold: threshold,
+            exact: None,
         }
     }
 
     #[inline]
-    pub(super) fn test(&self, x: f64) -> bool {
-        match *self {
-            NumCmp::Gt(t) => x > t,
-            NumCmp::Ge(t) => x >= t,
-            NumCmp::Lt(t) => x < t,
-            NumCmp::Le(t) => x <= t,
-            NumCmp::Eq(t) => x == t,
+    pub(crate) fn may_tie(&self, x: f64) -> bool {
+        x == self.threshold || x == self.float_threshold
+    }
+
+    // Keep the cache probe in the scan loop even with link-time optimization.
+    #[inline(always)]
+    pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
+        let cached = graph.numeric_value(id);
+        if let Some(x) = cached {
+            // Rounding is monotone. Only a tie at either precision can change
+            // the verdict. Inline integers are exact and never float operands.
+            if !self.may_tie(x) || dict::is_inline(id) {
+                return self.test(x);
+            }
         }
+        self.recheck(graph, id, cached)
+    }
+
+    #[inline]
+    pub(crate) fn test(&self, x: f64) -> bool {
+        match self.op {
+            CmpOp::Gt => x > self.threshold,
+            CmpOp::Ge => x >= self.threshold,
+            CmpOp::Lt => x < self.threshold,
+            CmpOp::Le => x <= self.threshold,
+            CmpOp::Eq => x == self.threshold,
+        }
+    }
+
+    // A cache miss can still be a valid integer or decimal beyond the bounded
+    // arithmetic tower. Borrow its lexical just as for an f64 collision (sq-lr2ii).
+    #[inline(never)]
+    fn recheck(&self, graph: &Graph, id: Id, cached: Option<f64>) -> bool {
+        if let Some(bound) = self.exact {
+            if let dict::TermParts::Lit {
+                value,
+                datatype,
+                lang: None,
+            } = graph.dict().term_parts(id)
+            {
+                if datatype == xsd::FLOAT.as_str() {
+                    return cached
+                        .and_then(|x| x.partial_cmp(&self.float_threshold))
+                        .is_some_and(|ord| self.op.eval(ord));
+                }
+                if sparq_core::exact_numeric_literal_valid(value, datatype) {
+                    return cmp_decimal_str(value, bound).is_some_and(|ord| self.op.eval(ord));
+                }
+            }
+        }
+        cached.is_some_and(|x| self.test(x))
     }
 }
 
-/// A comparison operator, for the temporal pushed-down predicate.
+/// A comparison operator shared by numeric and temporal scan predicates.
 #[derive(Clone, Copy)]
 pub(crate) enum CmpOp {
     Gt,
@@ -77,7 +142,7 @@ impl CmpOp {
 /// temporal constant).
 #[derive(Clone, Copy)]
 pub(crate) enum ScanCmp<'a> {
-    Num(NumCmp),
+    Num(NumCmp<'a>),
     /// `value OP temporal-constant`. A row passes when the comparison is DECIDABLE and
     /// satisfies the operator; an indeterminate (mixed-timezone window), cross-family
     /// (dateTime vs date) or non-temporal operand is a FILTER type error — the row is
@@ -92,7 +157,7 @@ impl ScanCmp<'_> {
     /// Human-readable comparison for EXPLAIN output, e.g. `> 28`.
     pub(crate) fn render(&self) -> String {
         match *self {
-            ScanCmp::Num(c) => c.render(),
+            ScanCmp::Num(c) => format!("{} {}", c.op.render(), c.threshold),
             ScanCmp::Temp(op, t, _) => format!("{} exact temporal {:?}", op.render(), t.timeline),
         }
     }
@@ -102,7 +167,7 @@ impl ScanCmp<'_> {
     #[inline]
     pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
         match *self {
-            ScanCmp::Num(c) => graph.numeric_value(id).is_some_and(|x| c.test(x)),
+            ScanCmp::Num(c) => c.test_id(graph, id),
             ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
         }
     }
@@ -119,12 +184,13 @@ pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
         ScanCmp::Temp(..) => return None,
     };
     let max = (dict::INLINE_BASE - 1) as i64;
-    let (lo, hi): (i64, i64) = match cmp {
-        NumCmp::Gt(t) => (t.floor() as i64 + 1, max),
-        NumCmp::Ge(t) => (t.ceil() as i64, max),
-        NumCmp::Lt(t) => (0, t.ceil() as i64 - 1),
-        NumCmp::Le(t) => (0, t.floor() as i64),
-        NumCmp::Eq(t) => {
+    let t = cmp.threshold;
+    let (lo, hi): (i64, i64) = match cmp.op {
+        CmpOp::Gt => (t.floor() as i64 + 1, max),
+        CmpOp::Ge => (t.ceil() as i64, max),
+        CmpOp::Lt => (0, t.ceil() as i64 - 1),
+        CmpOp::Le => (0, t.floor() as i64),
+        CmpOp::Eq => {
             if t.fract() != 0.0 || t < 0.0 || t > max as f64 {
                 return None;
             }
@@ -170,61 +236,11 @@ pub(super) fn pruned_scan_rows<'a>(
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
 ///
-/// (sq-lr2ii) A NUMERIC comparison is DECLINED (returns `None`) when the graph
-/// holds an uncached valid exact numeric or an f64-inexact decimal
-/// ([`Graph::has_high_precision_decimal`]): the f64 `numerics`
-/// cache the scan probes could then decide `=`/`<`/`>`/`<=`/`>=` wrongly for that value (e.g.
-/// `"1.000000000000000001"^^xsd:decimal` collapses onto the f64 `1.0`), so such comparisons
-/// fall back to the exact general evaluator instead. Temporal pushdown is unaffected, and a
-/// graph whose exact numerics are cache-safe keeps the numeric fast path.
-pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(Variable, ScanCmp<'a>)> {
-    if budget::strict_numeric() { return None; }
-    // (threshold, whether the float tier could round it) — see the decline below.
-    fn lit_num(e: &Expression) -> Option<(f64, bool)> {
-        match e {
-            Expression::Literal(l) if is_numeric_dt(l) => {
-                // sq-6b1lj: datatype-aware, verbatim-validated constant (`numeric_cache_f64`).
-                // A datatype-ill-formed threshold (`"1.5"^^xsd:integer`) yields `None`, so
-                // `extract_sargable` DECLINES the numeric fast path and the FILTER takes the
-                // exact general comparison — which type-errors the ill-formed constant,
-                // matching the reference semantics (a sargable f64 threshold would instead
-                // compare against it, over-including).
-                let v: f64 = numeric_cache_f64(l)?;
-                // A threshold f64 can't represent precisely (> 15 significant digits —
-                // large integers or high-precision decimals) makes the sargable f64 scan
-                // unsafe; decline so the filter takes the exact general comparison path.
-                if sig_digits(l.value()) > 15 {
-                    return None;
-                }
-                // XPath compares an `xs:float` against a non-double operand in the FLOAT tier,
-                // which the untyped f64 cache cannot reproduce (`"0.1"^^xsd:float = 0.1` is
-                // true; their f64 images differ). A FLOAT constant is never pushed down (any
-                // integer/decimal row would need f32 promotion); an integer/decimal constant
-                // is unsafe only if it is not exactly an `f32`, and only against a float row.
-                // A double constant promotes every row to double: the f64 compare is exact.
-                let dt = l.datatype();
-                if dt == xsd::FLOAT {
-                    return None;
-                }
-                Some((v, dt != xsd::DOUBLE && f64::from(v as f32) != v))
-            }
-            _ => None,
-        }
-    }
-    // A well-formed dateTime/dateTimeStamp/date constant: its cached-comparable value.
-    // (The runtime compare through the cache is bit-identical to the per-row parse, so
-    // no precision guard is needed — unlike the f64 numeric threshold above.)
-    fn lit_temp(e: &Expression) -> Option<ExactTemporal<'_>> {
-        match e {
-            Expression::Literal(l) => temporal_of_lit(l),
-            _ => None,
-        }
-    }
-    fn var_of(e: &Expression) -> Option<Variable> {
-        match e {
-            Expression::Variable(v) => Some(v.clone()),
-            _ => None,
-        }
+/// Eligibility depends only on the expression and budget. Numeric precision
+/// checks are local to the scanned IDs, so planning never walks the dictionary.
+pub(super) fn extract_sargable(e: &Expression) -> Option<(Variable, ScanCmp<'_>)> {
+    if budget::strict_numeric() {
+        return None;
     }
     // (left, right, op-if-var-on-left, op-if-var-on-right)
     let (l, r, on_left, on_right): (&Expression, &Expression, CmpOp, CmpOp) = match e {
@@ -235,34 +251,16 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
         Expression::Equal(l, r) => (l, r, CmpOp::Eq, CmpOp::Eq),
         _ => return None,
     };
-    let num_cmp = |op: CmpOp, t: f64| -> ScanCmp {
-        ScanCmp::Num(match op {
-            CmpOp::Gt => NumCmp::Gt(t),
-            CmpOp::Ge => NumCmp::Ge(t),
-            CmpOp::Lt => NumCmp::Lt(t),
-            CmpOp::Le => NumCmp::Le(t),
-            CmpOp::Eq => NumCmp::Eq(t),
-        })
-    };
     for (var, konst, op) in [(l, r, on_left), (r, l, on_right)] {
-        let Some(v) = var_of(var) else { continue };
-        if let Some((c, float_tier_rounds)) = lit_num(konst) {
-            // sq-lr2ii: decline the f64 numeric fast path when the graph holds an f64-inexact
-            // decimal or an uncached exact numeric — the scan could miscompare or drop it. A numeric
-            // constant is never also a temporal one, so declining here yields `None` for this
-            // orientation; the exact general evaluator handles the residual FILTER correctly.
-            // Likewise when a float row would compare against an `f32`-rounded constant.
-            if !graph.has_high_precision_decimal() && !(float_tier_rounds && graph.has_float_literal()) {
-                return Some((v, num_cmp(op, c)));
-            }
+        let (Expression::Variable(v), Expression::Literal(l)) = (var, konst) else {
             continue;
+        };
+        if let Some(cmp) = NumCmp::new(op, l) {
+            return Some((v.clone(), ScanCmp::Num(cmp)));
         }
-        if let Some(t) = lit_temp(konst) {
-            let approx = match konst {
-                Expression::Literal(l) => Temporal::of_lit(l.value(), l.datatype().as_str()),
-                _ => None,
-            };
-            return Some((v, ScanCmp::Temp(op, t, approx)));
+        if let Some(t) = temporal_of_lit(l) {
+            let approx = Temporal::of_lit(l.value(), l.datatype().as_str());
+            return Some((v.clone(), ScanCmp::Temp(op, t, approx)));
         }
     }
     None
@@ -286,7 +284,7 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
 /// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
 /// scan of the first pattern that binds the variable) and the residual filters
 /// (applied normally afterwards).
-pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filters: &'a [Expression]) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
+pub(crate) fn split_sargable<'a>(patterns: &[TriplePattern], filters: &'a [Expression]) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
     // zk-trace: a sargable FILTER pushed into the scan would make the scan
     // record only the POST-filter rows (the rows that PASSED), losing the
     // FILTER obligation and under-capturing the input set — the proof must
@@ -301,7 +299,7 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
     for f in filters {
-        if let Some((var, cmp)) = extract_sargable(graph, f) {
+        if let Some((var, cmp)) = extract_sargable(f) {
             if let Some((i, pos)) = patterns
                 .iter()
                 .enumerate()

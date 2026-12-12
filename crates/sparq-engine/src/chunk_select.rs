@@ -11,13 +11,11 @@
 //! One columnar pass over the decoded f64 column classifies every lane into exactly
 //! one of three buckets:
 //!
-//! 1. **Confident** — `decoded[i]` is **finite** AND `decoded[i] != c` (bit-exact).
-//!    By the monotone-rounding lemma, the f64 verdict on a non-tie lane is unambiguous:
-//!    `f64(x) < f64(c) ⇒ exact(x) < exact(c)`, and so on for all six operators.
-//!    The comparison `cmp.test(decoded[i])` gives the correct exact answer.
-//! 2. **Tie** — `decoded[i]` is finite AND `decoded[i] == c` (also catches +0.0/−0.0).
-//!    The f64 verdict is ambiguous: the exact value of `x` could be strictly less than,
-//!    equal to, or strictly greater than the exact constant. **Delegated.**
+//! 1. **Confident** — the cached value differs from both threshold images.
+//!    Rounding is monotone, so the f64 verdict agrees with the scalar path.
+//! 2. **Tie** — the cached value equals the threshold as f64 or after float
+//!    promotion. The scalar evaluator resolves lexical collisions and checks
+//!    the actual operand types. **Delegated.**
 //! 3. **Unknown** — `decoded[i]` is `NaN` (non-numeric term, derived/local-vocab id,
 //!    `NO_ID` unbound, or a genuine `NaN`-valued double — all conflate safely).
 //!    No f64 verdict is possible. **Delegated.**
@@ -57,7 +55,7 @@
 //! (registered in `lib.rs` under the same gate). When the feature is OFF, zero code
 //! from here compiles and the default native + wasm builds are byte-identical.
 
-use crate::chunk::VecCmp;
+use crate::exec::NumCmp;
 
 // ---- Tri-mask lane classification ------------------------------------------
 
@@ -71,7 +69,7 @@ pub(crate) struct TriMaskResult {
     /// Morsel-local row indices that pass the comparison with a confident (unambiguous)
     /// f64 verdict. Ascending. These rows do NOT need scalar delegation.
     pub confident_passes: Vec<usize>,
-    /// Morsel-local row indices whose verdict is ambiguous (Tie: `x == c` as f64)
+    /// Morsel-local row indices whose verdict is ambiguous (a possible tie)
     /// or impossible (Unknown: `x` is NaN). Ascending. The caller must evaluate the
     /// full scalar predicate on each delegated row and collect the passes.
     pub delegated: Vec<usize>,
@@ -79,55 +77,17 @@ pub(crate) struct TriMaskResult {
 
 /// Classify each lane in a pre-decoded f64 column against the comparison `cmp`.
 ///
-/// The threshold `c` is the f64 value embedded in `cmp` (identical for all five
-/// comparison operators). A lane is classified as:
-///
-/// - **Unknown** if `decoded[i].is_nan()` — NaN sentinel; delegated.
-/// - **Tie** if `decoded[i] == c` (IEEE-754 bit-equality, also catches +0.0/−0.0);
-///   delegated.
-/// - **Confident pass** if `decoded[i]` is finite, `!= c`, and `cmp.test(x)` is true.
-/// - **Confident fail** if `decoded[i]` is finite, `!= c`, and `cmp.test(x)` is false.
-///   (Confident fails are not tracked — they are simply absent from both lists.)
-///
-/// Both output vectors are ascending; their union is the complete delegated + pass set
-/// for this morsel. Caller merges `confident_passes` with the delegated-pass set after
-/// scalar evaluation to get the full morsel-local survivor list.
-///
-/// ## Inline gather-free fast path
-///
-/// This function does not special-case the all-inline column; the inline gather-free
-/// fast path was already executed by `DataChunk::decode_numeric_column` before this
-/// call. For an all-inline column the decoded column contains no NaN sentinels; the
-/// only delegated lanes are exact ties (`x == c` as f64), which for inline integers
-/// means `exact(x) == exact(c)` (no ambiguity either way — delegate is safe and
-/// correct). In practice, inline integers are dense-valued and a threshold that
-/// matches one exactly means the tie case is always delegated safely.
-pub(crate) fn tri_mask_select(decoded: &[f64], cmp: VecCmp) -> TriMaskResult {
-    // Extract the threshold from the VecCmp so we can test for the tie condition.
-    // This is the f64 constant the filter compares against.
-    let c = match cmp {
-        VecCmp::Gt(t) | VecCmp::Ge(t) | VecCmp::Lt(t) | VecCmp::Le(t) | VecCmp::Eq(t) => t,
-    };
-
+/// Delegate cache misses and possible ties to the scalar evaluator. The
+/// remaining rows can use the same direct comparison as a pattern scan.
+pub(crate) fn tri_mask_select(decoded: &[f64], cmp: NumCmp<'_>) -> TriMaskResult {
     let mut confident_passes: Vec<usize> = Vec::new();
     let mut delegated: Vec<usize> = Vec::new();
 
     for (i, &x) in decoded.iter().enumerate() {
-        if x.is_nan() {
-            // Unknown: NaN sentinel (non-numeric term, unbound, local-vocab id, genuine NaN).
-            // Delegate to scalar predicate.
+        if x.is_nan() || cmp.may_tie(x) {
             delegated.push(i);
-        } else if x == c {
-            // Tie: f64-equal to the constant (also catches +0.0 vs −0.0 since IEEE-754 ==
-            // treats them as equal). The exact comparison could go any way; delegate.
-            delegated.push(i);
-        } else {
-            // Confident: `x` is finite and `x != c`. By the monotone-rounding lemma
-            // (§3 of the completion-design record), the f64 verdict is unambiguous.
-            if cmp.test(x) {
-                confident_passes.push(i);
-            }
-            // Confident fail: not added to either list.
+        } else if cmp.test(x) {
+            confident_passes.push(i);
         }
     }
 
@@ -161,7 +121,7 @@ pub(crate) fn merge_ascending(a: &[usize], b: &[usize]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chunk::VecCmp;
+    use crate::exec::CmpOp;
 
     /// `tri_mask_select` over a column with no NaN and no tie: every lane is either a
     /// confident pass or a confident fail. Delegated list must be empty.
@@ -169,7 +129,7 @@ mod tests {
     fn no_nan_no_tie_all_confident() {
         let decoded = [1.0f64, 3.0, 5.0, 7.0, 9.0];
         // FILTER(?x > 4.0): 5.0, 7.0, 9.0 pass (indices 2, 3, 4); no ties, no NaN.
-        let r = tri_mask_select(&decoded, VecCmp::Gt(4.0));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Gt, 4.0));
         assert_eq!(r.confident_passes, vec![2, 3, 4]);
         assert!(r.delegated.is_empty(), "no NaN or tie => delegated must be empty");
     }
@@ -179,7 +139,7 @@ mod tests {
     #[test]
     fn nan_lanes_go_to_delegated() {
         let decoded = [1.0f64, f64::NAN, 5.0, f64::NAN, 9.0];
-        let r = tri_mask_select(&decoded, VecCmp::Ge(0.0));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Ge, 0.0));
         // Confident passes: 1.0, 5.0, 9.0 (indices 0, 2, 4)
         assert_eq!(r.confident_passes, vec![0, 2, 4]);
         // Delegated: NaN at indices 1 and 3
@@ -194,7 +154,7 @@ mod tests {
         // Threshold is 5.0; lanes with value 5.0 are ties.
         let decoded = [1.0f64, 5.0, 9.0];
         // FILTER(?x <= 5.0): 1.0 is confident pass; 5.0 is a tie; 9.0 is confident fail.
-        let r = tri_mask_select(&decoded, VecCmp::Le(5.0));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Le, 5.0));
         assert_eq!(r.confident_passes, vec![0]);
         assert_eq!(r.delegated, vec![1], "tie lane must go to delegated");
     }
@@ -205,7 +165,7 @@ mod tests {
     fn eq_operator_tie_is_delegated_nonties_are_confident_fail() {
         let decoded = [1.0f64, 5.0, 9.0];
         // FILTER(?x = 5.0): only the tie (5.0) is delegated; others are confident fails.
-        let r = tri_mask_select(&decoded, VecCmp::Eq(5.0));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Eq, 5.0));
         assert!(r.confident_passes.is_empty(), "x=1 and x=9 are confident fails for Eq(5)");
         assert_eq!(r.delegated, vec![1]);
     }
@@ -215,7 +175,7 @@ mod tests {
     #[test]
     fn pos_neg_zero_are_ties() {
         let decoded = [1.0f64, 0.0f64]; // +0.0
-        let r = tri_mask_select(&decoded, VecCmp::Lt(-0.0f64)); // constant is -0.0
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Lt, -0.0f64)); // constant is -0.0
         // 1.0 > -0.0, not a tie, confident fail for Lt(-0)
         assert!(r.confident_passes.is_empty());
         // +0.0 == -0.0, so index 1 is a tie -> delegated
@@ -245,7 +205,7 @@ mod tests {
         // Lane 4: NaN  → unknown/delegated
         // Lane 5: 9.0  → confident pass
         let decoded = [1.0f64, f64::NAN, 5.0, 7.0, f64::NAN, 9.0];
-        let r = tri_mask_select(&decoded, VecCmp::Ge(5.0));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Ge, 5.0));
         assert_eq!(r.confident_passes, vec![3, 5]);
         assert_eq!(r.delegated, vec![1, 2, 4]);
     }
@@ -275,7 +235,7 @@ mod tests {
         );
         let decoded = [v_f64];
         // FILTER(?x < c): c_f64 == v_f64, so this is a TIE, not a confident fail.
-        let r = tri_mask_select(&decoded, VecCmp::Lt(c_f64));
+        let r = tri_mask_select(&decoded, NumCmp::double(CmpOp::Lt, c_f64));
         assert!(
             r.confident_passes.is_empty(),
             "2^53 lane vs 2^53+1 constant must be a TIE, not a confident pass or fail"

@@ -1480,7 +1480,7 @@ fn try_capped(
                 return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
+                let (pat_filters, residual) = split_sargable(&patterns, &filters);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1735,7 +1735,7 @@ pub(super) fn eval_bgp_binary_capped(
     if !constraints.is_empty() {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable(graph, patterns, filters);
+    let (pat_filters, residual) = split_sargable(patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
@@ -2194,7 +2194,7 @@ pub(super) fn count_single_filtered(
     // Resolve every filter to (canonical position, comparison); all must be sargable.
     let mut cmps: Vec<(usize, ScanCmp)> = Vec::with_capacity(filters.len());
     for f in filters {
-        let (var, cmp) = extract_sargable(graph, f)?;
+        let (var, cmp) = extract_sargable(f)?;
         let pos = pos_vars.iter().position(|v| v.as_ref() == Some(&var))?;
         cmps.push((pos, cmp));
     }
@@ -2226,11 +2226,11 @@ pub(super) fn count_single_filtered(
     // is the COUNT-mode hot path for cached-numeric FILTERs).
     let scan = graph.store().scan(id_pat);
     let total = match cmps[..] {
-        [(pos, ScanCmp::Num(cmp))] => scan
-            .rows
-            .iter()
-            .filter(|row| graph.numeric_value(scan.to_spo(row)[pos]).is_some_and(|x| cmp.test(x)))
-            .count(),
+        [(pos, ScanCmp::Num(cmp))] => {
+            // Resolve the stored column once, outside the numeric comparison loop.
+            let col = scan.perm.order().iter().position(|&c| c == pos)?;
+            scan.rows.iter().filter(|row| cmp.test_id(graph, row[col])).count()
+        }
         [(pos, ScanCmp::Temp(op, t, approx))] => scan
             .rows
             .iter()
@@ -2934,7 +2934,7 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
-        let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
+        let (pat_filters, residual) = split_sargable(patterns, &filters);
         // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
         // prepass before the binary join when the opt-in `yannakakis` feature is on
         // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the

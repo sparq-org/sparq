@@ -791,21 +791,16 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTER comparisons are VALUE-EXACT, incl. high-precision `xsd:decimal`** (`sq-lr2ii`).
-  A single-pattern `?v OP const` numeric FILTER is normally pushed into the scan and decided via the
-  O(1) f64 `numerics` cache (`extract_sargable`). Because an f64 cannot represent a decimal with
-  `> 15` significant digits exactly (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0`
-  with the integer `1`), that fast path is **declined** whenever the graph holds such a decimal
-  or any valid integer/decimal literal missing from the numeric cache
-  (`Graph::has_high_precision_decimal`), OR the constant itself has `> 15` significant digits — the
-  comparison then falls back to the exact evaluator (`=`/`<`/`>`/`<=`/`>=` decided by exact decimal
-  string arithmetic, matching the `BIND((?v = c) AS ?b)` expression path). The decline is
-  graph-wide/conservative: a graph carrying one high-precision decimal or uncached exact numeric skips the
-  numeric-pushdown optimisation for all its numeric FILTERs, never the wrong answer.
-  Forks inherit the safety verdict and scanned dictionary watermark. After a write
-  to a graph proved safe, this gate checks only appended IDs and memoizes the
-  result for the next numeric FILTER. A newly inserted uncached exact value still
-  disables pushdown, including through UPDATE and transactions.
+- **Numeric FILTER comparisons** (`sq-lr2ii`, `sq-aghft`). A pattern scan can evaluate
+  `?v OP constant` and its reverse without inspecting the graph's dictionary up front.
+  The scan compares cached values directly unless they could tie the bound as a
+  double or after float promotion. It resolves ties using the stored datatype and
+  compares exact integer and decimal lexicals when needed. For example,
+  `"1.000000000000000001"^^xsd:decimal` passes `FILTER(?v > 1)` even though its
+  cached value equals `1`. Valid exact values outside the cache also compare by
+  lexical value against exact bounds. Invalid terms remain excluded. Float constants,
+  constants with more than 15 significant digits, and nonzero decimal bounds that
+  round to zero stay with the general evaluator, as do strict numeric capacity checks.
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -971,8 +966,8 @@ SPARQL Update `USING` identity behavior.
   (`sq-pntvh.3`): a **columnar residual-FILTER seam** inside `apply_filter` (Seam A) that, for an
   eligible single sargable-numeric residual `?v OP const`, decodes the column once and runs the
   **hybrid tri-mask** (`src/chunk_select.rs`, bead `sq-y5ew5`): each lane is classified Confident
-  (finite f64, `v != c` — f64 verdict is unambiguous by the monotone-rounding lemma), Tie (`v == c`
-  as f64), or Unknown (NaN sentinel for non-numeric / unbound / local-vocab ids). Tie + Unknown lanes
+  (a cached value distinct from both threshold images), Tie (possible equality as double or
+  float), or Unknown (NaN sentinel for missing values). Tie + Unknown lanes
   are **delegated** to the full scalar `eval_expr` predicate (which handles the exact-lexical recheck
   for ties); confident-passes and delegated-passes are merged in ascending order. This is provably
   byte-identical by construction (design record §3). The seam **declines** entirely to the row path
