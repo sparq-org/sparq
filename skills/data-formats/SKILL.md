@@ -196,11 +196,13 @@ cargo build -p sparq-cli --features hdt
 
 To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
 Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
-Each `Scan` batch borrows its rows for the duration of the callback. Use `batch.to_spo(row)`
+Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
+If nothing matches, the scan returns `Continue(())` without calling `visit`. Use `batch.to_spo(row)`
 on each element of `batch.rows.iter()` to recover canonical IDs. Return
 `std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
-block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer,
-and pending inserts use the store's cached permutation order.
+block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
+Overlay merges deliver surviving rows before reading the next block and keep pending
+inserts in the store's cached permutation order.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 
