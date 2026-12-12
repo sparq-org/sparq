@@ -23,7 +23,10 @@
 //!   * `public_toggle_and_stats`      — the `sip_testing` public surface.
 
 use sparq_core::Graph;
-use sparq_engine::{ask, ask_with_budget, query, query_with_budget, sip_testing, QueryBudget};
+use sparq_engine::{
+    ask, ask_with_budget, query, query_json_with_budget, query_with_budget, sip_testing,
+    QueryBudget,
+};
 
 const PFX: &str = "PREFIX ex: <http://example.org/>\n\
                    PREFIX foaf: <http://xmlns.com/foaf/0.1/>\n\
@@ -416,24 +419,36 @@ fn selective_star_keeps_its_seed_under_row_and_byte_caps() {
     }
 }
 
-fn check_selective_seed(
+fn json_bag(g: &Graph, query: &str, budget: &QueryBudget) -> serde_json::Value {
+    let json = query_json_with_budget(g, query, budget).unwrap();
+    let mut result: serde_json::Value = serde_json::from_str(&json).unwrap();
+    result["results"]["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .sort_by_cached_key(ToString::to_string);
+    result
+}
+
+fn check_join_results(
     g: &Graph,
     body: &str,
     budget: &QueryBudget,
     rows: usize,
-    child_rows: usize,
-    keys: usize,
+    seeded: Option<(usize, usize)>,
 ) {
     let sel = format!("{PFX}SELECT * WHERE {body}");
     let prev = sip_testing::set_enabled(false);
     let expected = query(g, &sel).unwrap();
+    let json = json_bag(g, &sel, &QueryBudget::unlimited());
     sip_testing::set_enabled(prev);
     assert_eq!(expected.len(), rows);
     sip_testing::reset_stats();
     let result = query_with_budget(g, &sel, budget).unwrap();
     assert_eq!(result.vars, expected.vars);
     assert_eq!(sorted_rows(&result), sorted_rows(&expected));
-    assert_eq!(sip_testing::stats(), (true, child_rows, keys));
+    let (used, child_rows, keys) = sip_testing::stats();
+    assert_eq!(used.then_some((child_rows, keys)), seeded);
+    assert_eq!(json_bag(g, &sel, budget), json);
     assert_eq!(
         ask_with_budget(g, &format!("{PFX}ASK {body}"), budget),
         Ok(true)
@@ -443,34 +458,45 @@ fn check_selective_seed(
     assert!(expected.rows.contains(&limited.rows[0]));
 }
 
-fn working_set_caps() -> [(QueryBudget, &'static str); 2] {
-    [(Some(16), None, "max-rows"), (None, Some(256), "max-bytes")].map(
-        |(max_rows, max_bytes, cause)| {
-            (
-                QueryBudget {
-                    max_rows,
-                    max_bytes,
-                    ..QueryBudget::unlimited()
-                },
-                cause,
+fn working_set_caps(rows: usize, bytes: usize) -> [(QueryBudget, &'static str); 2] {
+    [
+        (Some(rows), None, "max-rows"),
+        (None, Some(bytes), "max-bytes"),
+    ]
+    .map(|(max_rows, max_bytes, cause)| {
+        (
+            QueryBudget {
+                max_rows,
+                max_bytes,
+                ..QueryBudget::unlimited()
+            },
+            cause,
+        )
+    })
+}
+
+fn course_graph() -> Graph {
+    let mut ttl: String = (0..100)
+        .map(|i| {
+            format!(
+                "ex:s{i} ex:enrolled ex:c{i} . ex:c{i} a ex:Course ; ex:hasStudent ex:s{i} ;
+                 ex:teacher ex:t1, ex:t2 ; ex:label \"en\", \"fr\" ; ex:topic ex:math, ex:logic .\n"
             )
-        },
-    )
+        })
+        .collect();
+    // Make a course property cheaper than either unrestricted enrollment scan.
+    for i in 100..300 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:enrolled ex:c99 . ex:c99 ex:hasStudent ex:s{i} .\n"
+        ));
+    }
+    ttl.push_str("ex:s2 ex:enrolled ex:c3 .");
+    load(&ttl)
 }
 
 #[test]
 fn selective_course_seed_survives_a_final_many_to_many_join() {
-    let mut ttl: String = (0..100)
-        .map(|i| {
-            format!("ex:s{i} ex:enrolled ex:c{i} . ex:c{i} ex:teacher ex:t1, ex:t2 ; ex:label \"en\", \"fr\" ; ex:topic ex:math, ex:logic .\n")
-        })
-        .collect();
-    // The ordinary plan now starts at a course property. The leading
-    // student still identifies just one course.
-    for i in 100..300 {
-        ttl.push_str(&format!("ex:s{i} ex:enrolled ex:c99 .\n"));
-    }
-    let g = load(&ttl);
+    let g = course_graph();
     let budget = QueryBudget {
         max_rows: Some(8),
         ..QueryBudget::unlimited()
@@ -485,12 +511,12 @@ fn selective_course_seed_survives_a_final_many_to_many_join() {
             2,
         ),
     ] {
-        check_selective_seed(&g, &body, &budget, rows, 4, keys);
+        check_join_results(&g, &body, &budget, rows, Some((4, keys)));
     }
     for driver in ["VALUES ?s { ex:s1 }", "BIND(ex:s1 AS ?s)"] {
         let body = format!("{{ {driver} {bgp} ?c ex:topic ?topic . }}");
-        for (budget, _) in working_set_caps() {
-            check_selective_seed(&g, &body, &budget, 8, 8, 1);
+        for (budget, _) in working_set_caps(16, 256) {
+            check_join_results(&g, &body, &budget, 8, Some((8, 1)));
         }
     }
     // A capped leading table can stop before building the other combinations.
@@ -503,6 +529,81 @@ fn selective_course_seed_survives_a_final_many_to_many_join() {
         sorted_rows(&result),
         vec![vec![Some("<http://example.org/c1>".into())]]
     );
+}
+
+fn check_course_lookup(lookup: &str, rows: usize) {
+    let g = course_graph();
+    for driver in ["VALUES ?s { ex:s2 }", "BIND(ex:s2 AS ?s)"] {
+        let body =
+            format!("{{ {driver} {lookup} ?c ex:teacher ?t ; ex:label ?l ; ex:topic ?topic . }}");
+        for (budget, _) in working_set_caps(16, 512) {
+            check_join_results(&g, &body, &budget, rows, Some((rows, 1)));
+        }
+    }
+}
+
+#[test]
+fn leading_iri_can_identify_multiple_courses() {
+    check_course_lookup("?s ex:enrolled ?c .", 16);
+    check_course_lookup("?s ex:enrolled ?c . ?c a ex:Course .", 16);
+}
+
+#[test]
+fn leading_iri_can_identify_a_course_via_the_object_slot() {
+    check_course_lookup("?c ex:hasStudent ?s .", 8);
+}
+
+#[test]
+fn missing_mandatory_property_precedes_the_course_product() {
+    let mut ttl =
+        String::from("ex:focus ex:pick _:u0, _:u1 . ex:c1 ex:exam ex:e0, ex:e1, ex:e2 .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!(
+            "_:u{i} ex:enrolled ex:c{i} . ex:c{i} ex:student ex:s{i} ; ex:lesson ex:l{i} .
+             ex:c0 ex:student ex:s{i} ; ex:lesson ex:l{i} .\n"
+        ));
+    }
+    let g = load(&ttl);
+    // The first key has many students and lessons but no exam. Only the
+    // second key contributes solutions, including for ASK and LIMIT.
+    let body = "{ { SELECT ?u WHERE { ex:focus ex:pick ?u } }
+        ?u ex:enrolled ?c . ?c ex:student ?s ; ex:lesson ?l ; ex:exam ?e . }";
+    for (budget, _) in working_set_caps(128, 2048) {
+        check_join_results(&g, body, &budget, 3, Some((3, 2)));
+    }
+    // A single lookup can also find both courses. Check the later subject
+    // even when the first subject has all properties and no budget is set.
+    ttl.push_str("ex:focus ex:pair _:u1 . _:u1 ex:enrolled ex:c0 .");
+    let body = body.replace("ex:pick", "ex:pair");
+    check_join_results(&load(&ttl), &body, &QueryBudget::unlimited(), 3, Some((3, 1)));
+}
+
+#[test]
+fn leading_literal_preserves_selective_type_check_under_working_set_caps() {
+    let mut ttl = String::from("ex:a1 a ex:Eligible . ex:b a ex:Eligible .\n");
+    for i in 0..100 {
+        ttl.push_str(&format!(
+            "ex:c{i} ex:id {i} ; ex:code ex:k{i} ; ex:student ex:a{i}, ex:b{i} .
+             ex:c1 ex:student ex:a{i} .\n"
+        ));
+        if i < 50 {
+            ttl.push_str(&format!("ex:a{i} a ex:Registered .\n"));
+        }
+    }
+    let g = load(&ttl);
+    for driver in ["VALUES ?id { 1 }", "BIND(1 AS ?id)"] {
+        let body = format!("{{ {driver} ?c ex:id ?id ; ex:student ?st . ?st a ex:Eligible . }}");
+        for (budget, _) in working_set_caps(16, 256) {
+            check_join_results(&g, &body, &budget, 1, None);
+        }
+    }
+    // The original IRI substitution already starts at the course. Disabling
+    // that lookup would materialize the whole registration list.
+    let body = "{ VALUES ?id { ex:k2 ex:missing }
+        ?c ex:code ?id ; ex:student ?st . ?st a ex:Registered . }";
+    for (budget, _) in working_set_caps(16, 512) {
+        check_join_results(&g, body, &budget, 1, Some((1, 2)));
+    }
 }
 
 #[test]
@@ -519,7 +620,7 @@ fn trailing_seed_preserves_selective_type_check_under_working_set_caps() {
         ?s ex:enrolled ?c . ?c ex:student ?st . ?st a ex:Eligible . VALUES ?s {{ ex:s1 }}
     }}"
     );
-    for (budget, _) in working_set_caps() {
+    for (budget, _) in working_set_caps(16, 256) {
         let result = query_with_budget(&g, &q, &budget).unwrap();
         assert_eq!(
             sorted_rows(&result),
@@ -554,7 +655,7 @@ fn seeded_scans_are_charged_before_a_selective_join() {
             sorted_rows(&expected),
             vec![vec![Some("<http://example.org/a1>".into())]]
         );
-        for (budget, cause) in working_set_caps() {
+        for (budget, cause) in working_set_caps(16, 256) {
             assert_eq!(
                 query_with_budget(&g, &select, &budget).unwrap_err(),
                 format!("query budget exceeded ({cause})")
@@ -646,6 +747,41 @@ fn single_scan_uses_residual_bindings_only_for_singleton_groups() {
         // unrestricted probe, and t's absent object misses.
         assert_eq!(sip_testing::stats(), (true, 2, 3));
     }
+}
+
+#[test]
+fn limit_zero_preserves_temporal_checks_only_for_reached_values() {
+    let g = load("ex:a ex:p 1 .");
+    let values = r#"VALUES (?s ?d) { (ex:a "1890-01-01"^^xsd:date) }"#;
+    let budget = QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    for (left, right) in [
+        (values, "?s ex:p ?v ."),
+        ("?s ex:p ?v .", values),
+        (values, "?s ex:missing ?v ."),
+    ] {
+        let q = format!("{PFX}SELECT * WHERE {{ {left} {right} }} LIMIT 0");
+        let error = "query evaluation capacity exceeded (temporal-year)";
+        assert_eq!(query_with_budget(&g, &q, &budget).unwrap_err(), error);
+        assert_eq!(query_json_with_budget(&g, &q, &budget).unwrap_err(), error);
+    }
+    let q = format!("{PFX}SELECT * WHERE {{ ?s ex:missing ?v . {values} }} LIMIT 0");
+    assert!(query_with_budget(&g, &q, &budget).unwrap().is_empty());
+    assert_eq!(
+        json_bag(&g, &q, &budget)["results"]["bindings"],
+        serde_json::json!([])
+    );
+
+    // In-range dates still allow a schema-only result under a zero-row cap.
+    let zero = QueryBudget {
+        max_rows: Some(0),
+        ..budget
+    };
+    let valid = values.replace("1890", "1990");
+    let q = format!("{PFX}SELECT * WHERE {{ ?s ex:p ?v . {valid} }} LIMIT 0");
+    assert!(query_with_budget(&g, &q, &zero).unwrap().is_empty());
 }
 
 #[test]
@@ -815,7 +951,7 @@ fn selective_seed_restricts_every_prefix_of_an_expanding_chain() {
     let chain = "?u ex:follows ?a . ?a ex:follows ?b . ?b ex:follows ?c . ?c ex:follows ?d .";
     for driver in ["VALUES ?u { ex:n0 }", "BIND(ex:n0 AS ?u)"] {
         let body = format!("{{ {driver} {chain} }}");
-        check_selective_seed(&g, &body, &budget, 16, 16, 1);
+        check_join_results(&g, &body, &budget, 16, Some((16, 1)));
     }
     // The tag scan still comes last, but fixing ?u disconnects it.
     // Fixing only the tag leaves the entire leading chain unrestricted.

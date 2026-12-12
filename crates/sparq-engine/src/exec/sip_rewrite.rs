@@ -530,21 +530,25 @@ fn expanding_scans(
     if patterns.len() <= 2 {
         return Some(expanding);
     }
+    // Count free slots before resolving constants or cloning variables.
+    // A single free slot is unique on that slot, even across an overlay.
+    let free = |term: &TermPattern| match term {
+        TermPattern::Variable(v) => !push.contains(&v),
+        TermPattern::BlankNode(_) => true,
+        _ => false,
+    };
     for (i, tp) in patterns.iter().enumerate() {
-        let (ids, mut vars, _) = prepare_pattern(graph, tp).ok()?;
-        for var in &mut vars {
-            if var.as_ref().is_some_and(|v| push.contains(&v)) {
-                *var = None;
-            }
-        }
-        // A scan with just one free slot is unique on that slot. A
-        // disconnected scan participates only in the deferred product.
-        if vars.iter().flatten().count() < 2 {
+        let predicate = nnp_var_ref(&tp.predicate).is_some_and(|v| !push.contains(&v));
+        if (free(&tp.subject) as u8 + predicate as u8 + free(&tp.object) as u8) < 2 {
             continue;
         }
+        let (ids, vars, _) = prepare_pattern(graph, tp).ok()?;
         let stat = ids[1].and_then(|p| graph.store().pred_stat(p));
         for (pos, var) in vars.iter().enumerate() {
             let Some(v) = var else { continue };
+            if push.contains(&v) {
+                continue;
+            }
             if !is_witness_variable(v)
                 && !patterns
                     .iter()
@@ -570,28 +574,43 @@ fn expanding_scans(
     Some(expanding)
 }
 
-/// A leading lookup that fixes one subject can extend it with independent
-/// properties even if the unbound plan would start at a different leaf.
-/// A repeated object or a constant object could instead filter a prefix.
-fn single_subject_star(prepared: &[Prepared], first: usize) -> bool {
-    let [None, None, Some(subject)] = &prepared[first].pos_vars else {
-        return false;
-    };
-    if prepared[first].est != 1 {
-        return false;
-    }
-    let mut objects = FxHashSet::default();
-    prepared.iter().enumerate().all(|(i, p)| {
-        i == first
-            || matches!(
-                &p.pos_vars,
-                [Some(s), None, Some(o)] if s == subject && o != subject && objects.insert(o)
-            )
-    })
+fn star_properties(prepared: &[Prepared], first: usize) -> impl Iterator<Item = &Prepared> {
+    prepared[..first].iter().chain(&prepared[first + 1..])
 }
 
-enum SeedUse {
-    Materialized,
+/// A bounded lookup in either direction can identify the subjects of a
+/// star. Once the required properties are present, distinct object
+/// variables ensure that no later join can shrink their product.
+pub(super) fn star_subject_slot(prepared: &[Prepared], first: usize) -> Option<usize> {
+    let lookup = &prepared[first];
+    if prepared.len() < 3 || lookup.est > SIP_MAX_SMALL_ROWS {
+        return None;
+    }
+    let (subject, slot) = match &lookup.pos_vars {
+        [None, None, Some(s)] => (s, 2),
+        [Some(s), None, None] => (s, 0),
+        _ => return None,
+    };
+    let mut objects = FxHashSet::default();
+    for p in star_properties(prepared, first) {
+        match &p.pos_vars {
+            [Some(s), None, Some(o)] if s == subject && o != subject && objects.insert(o) => {}
+            [Some(s), None, None] if s == subject => {}
+            _ => return None,
+        }
+    }
+    Some(slot)
+}
+
+/// Reject a missing leaf before multiplying any of the others. The store
+/// counts the matching index range, including pending updates.
+pub(super) fn has_star_properties(graph: &Graph, prepared: &[Prepared], first: usize, subject: Id) -> bool {
+    star_properties(prepared, first)
+        .all(|p| graph.store().estimate(&[Some(subject), p.id_pat[1], p.id_pat[2]]) != 0)
+}
+
+enum SeedUse<'a> {
+    Materialized(&'a LocalVocab<'a>),
     Trailing,
     Capped { leading: bool },
 }
@@ -638,6 +657,17 @@ pub(super) fn try_values_bgp(
         return Ok(None);
     };
     let table = if cap == Some(0) {
+        // The ordinary plan checks local dates only if it reaches VALUES.
+        // An empty left probe can skip a trailing table entirely.
+        if budget::temporal_capacity_active()
+            && bindings.iter().flatten().flatten().any(|term| {
+                matches!(term, GroundTerm::Literal(l)
+                    if !budget::temporal_fits(l.value(), l.datatype().as_str())
+                        && graph.id_of(&ground_to_term(term)).is_none())
+            })
+        {
+            return Ok(None);
+        }
         // LIMIT 0 needs only the schema, even under a zero-row budget.
         Bindings::unsorted(variables.clone(), vec![])
     } else {
@@ -664,7 +694,7 @@ fn seed_columns<R>(
     patterns: &[TriplePattern],
     vars: &[Variable],
     rows: &[R],
-    usage: SeedUse,
+    usage: SeedUse<'_>,
     bound: impl Fn(&R, usize) -> bool,
     id: impl Fn(&R, usize) -> Id,
 ) -> Option<SmallVec<[Option<usize>; 2]>> {
@@ -686,13 +716,27 @@ fn seed_columns<R>(
         return None;
     }
     let expanding = expanding_scans(graph, patterns, &push)?;
-    // Commuting a trailing table can move even a single expansion ahead
-    // of a selective scan. Only the uncapped executor buffers that prefix.
-    let protect_prefix = matches!(usage, SeedUse::Trailing) && budget::working_set_limited();
-    if expanding.len() >= 2 || (protect_prefix && !expanding.is_empty()) {
+    if expanding.is_empty() {
+        return Some(cols);
+    }
+    // Only all-IRI columns were already substituted in the materialized
+    // plan. A new key can move even a single expansion ahead of a selective
+    // scan. Depth-first probes don't buffer that prefix.
+    let protect_prefix = expanding.len() <= 2
+        && budget::working_set_limited()
+        && match usage {
+            SeedUse::Trailing => true,
+            SeedUse::Capped { .. } => false,
+            SeedUse::Materialized(local) => cols.iter().flatten().any(|&col| {
+                rows.iter().any(|row| {
+                    !matches!(term_of(graph, local, id(row, col)), Some(Term::NamedNode(_)))
+                })
+            }),
+        };
+    if expanding.len() >= 2 || protect_prefix {
         let leading = matches!(
             usage,
-            SeedUse::Materialized | SeedUse::Capped { leading: true }
+            SeedUse::Materialized(_) | SeedUse::Capped { leading: true }
         );
         let mut ordinary = Vec::new();
         // Different keys can lead to different greedy orders.
@@ -704,7 +748,14 @@ fn seed_columns<R>(
                 .iter()
                 .flatten()
                 .chain(partial.iter().filter(|&&c| bound(row, c)))
-                .map(|&c| (&vars[c], id(row, c)))
+                .map(|&c| {
+                    let key = id(row, c);
+                    let key = match usage {
+                        SeedUse::Materialized(local) => store_id(graph, local, key),
+                        _ => key,
+                    };
+                    (&vars[c], key)
+                })
                 .collect();
             let prepared = prepare_bgp_seeded(graph, patterns, &seeds).ok()?;
             if prepared.iter().any(|p| p.unsatisfiable) {
@@ -721,7 +772,7 @@ fn seed_columns<R>(
             let tail = if protect_prefix { expanding.len() } else { 1 };
             let final_join = expanding.len() <= 2
                 && order.iter().rev().take(tail).all(|i| expanding.contains(i));
-            if final_join || (leading && single_subject_star(&prepared, order[0])) {
+            if final_join || (leading && star_subject_slot(&prepared, order[0]).is_some()) {
                 continue;
             }
             // Fixing the entire key in the first scan partitions every
@@ -821,9 +872,9 @@ pub(super) fn try_sip_join(
             patterns,
             &left.vars,
             &left.rows,
-            SeedUse::Materialized,
+            SeedUse::Materialized(local),
             |row, col| row[col] != NO_ID,
-            |row, col| store_id(graph, local, row[col]),
+            |row, col| row[col],
         ) else {
             return Ok(None);
         };
@@ -1102,7 +1153,11 @@ impl CappedValues<'_> {
             return Ok(0);
         }
         let mut order = Vec::with_capacity(patterns.len());
+        let mut star = None;
         visit_goo_order(graph, &prepared, |i, connected| {
+            if order.is_empty() {
+                star = star_subject_slot(&prepared, i).map(|slot| (i, slot));
+            }
             let p = &prepared[i];
             let slots = p.pos_vars.each_ref().map(|v| v.as_ref().and_then(|v| bgp.col(v)));
             order.push(CappedStep {
@@ -1116,7 +1171,8 @@ impl CappedValues<'_> {
         for &(v, id) in seeds {
             initial[bgp.col(v).unwrap()] = id;
         }
-        let mut stack = vec![(graph.store().scan(&order[0].pattern), 0usize, initial)];
+        let mut stack = Vec::with_capacity(order.len());
+        stack.push((graph.store().scan(&order[0].pattern), 0usize, initial));
         let mut matched = 0;
         let start = self.result.rows.len();
         // Reuse the row buffer across failed probes, including rows too
@@ -1144,6 +1200,11 @@ impl CappedValues<'_> {
             let spo = scan.to_spo(triple);
             row.clone_from(input);
             let depth = stack.len();
+            if depth == 1
+                && star.is_some_and(|(i, slot)| !has_star_properties(graph, &prepared, i, spo[slot]))
+            {
+                continue;
+            }
             // Repeated occurrences of a variable must agree within a triple.
             if !order[depth - 1].slots.iter().zip(spo).all(|(&slot, id)| {
                 let Some(col) = slot else { return true };

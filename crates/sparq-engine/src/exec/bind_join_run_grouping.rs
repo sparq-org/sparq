@@ -109,6 +109,31 @@ fn take_observed() -> (usize, usize) {
 }
 
 #[test]
+fn capped_course_lookup_skips_incomplete_subjects_before_expansion() {
+    let mut ttl = String::from("PREFIX : <urn:> :s :takes :empty, :full . :full :exam 1, 2, 3 .\n");
+    for i in 0..32 {
+        ttl.push_str(&format!(
+            ":empty :student :s{i} ; :lesson :l{i} . :c{i} :student :s{i} ; :lesson :l{i} .\n"
+        ));
+    }
+    ttl.push_str(":full :student :a ; :lesson :b .");
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    // Exhaust the lookup even if the complete subject is visited first.
+    let q = "PREFIX : <urn:> SELECT ?c ?e WHERE {
+        VALUES ?s { :s } ?s :takes ?c . ?c :student ?st ; :lesson ?l ; :exam ?e .
+    } LIMIT 4";
+    take_observed();
+    sip::reset_stats();
+    let rows = crate::query(&graph, q).unwrap().rows;
+    let probes = take_observed().1;
+    assert_eq!(sip::stats(), (true, 3, 1));
+    assert!(rows.iter().all(|row| row[0].as_ref().unwrap().to_string() == "<urn:full>"));
+    assert_eq!(rows.iter().map(|row| &row[1]).collect::<FxHashSet<_>>().len(), 3);
+    // Only the complete subject needs child scans, even if exams come first.
+    assert!(probes <= 7, "{probes} child scans");
+}
+
+#[test]
 fn values_seed_drives_index_probes_through_a_star() {
     let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
     for i in 0..40 {

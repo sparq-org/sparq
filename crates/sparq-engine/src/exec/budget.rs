@@ -552,11 +552,16 @@ pub(in crate::exec) fn fail_capacity(reason: EvaluationCapacity) -> Result<(), S
     Err(format!("query evaluation capacity exceeded ({reason})"))
 }
 
+/// Planning may inspect a term that evaluation will never reach.
+pub(super) fn temporal_fits(value: &str, datatype: &str) -> bool {
+    ACTIVE.with(|a| a.get().temporal_year_range).is_none_or(|(min, max)| {
+        sparq_core::temporal::year_within_capacity(value, datatype, min, max)
+    })
+}
+
 pub(in crate::exec) fn check_temporal(value: &str, datatype: &str) -> Result<(), String> {
-    if let Some((min, max)) = ACTIVE.with(|a| a.get().temporal_year_range) {
-        if !sparq_core::temporal::year_within_capacity(value, datatype, min, max) {
-            return fail_capacity(EvaluationCapacity::TemporalYear);
-        }
+    if !temporal_fits(value, datatype) {
+        return fail_capacity(EvaluationCapacity::TemporalYear);
     }
     Ok(())
 }

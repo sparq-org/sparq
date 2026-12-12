@@ -317,8 +317,14 @@ pub(super) fn eval_flat_binary(
     if limited_seed {
         budget::check_with_width(result.rows.len(), result.vars.len())?;
     }
-    if !seeds.is_empty() && result.rows.is_empty() {
-        return Ok(Some(result));
+    if !seeds.is_empty() {
+        // A star lookup has just one free slot, the subject of its leaves.
+        if star_subject_slot(&prepared, seed).is_some() {
+            result.rows.retain(|row| has_star_properties(graph, &prepared, seed, row[0]));
+        }
+        if result.rows.is_empty() {
+            return Ok(Some(result));
+        }
     }
     let mut done = SmallVec::<[bool; 8]>::from_elem(false, prepared.len());
     let mut previous = seed;

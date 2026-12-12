@@ -1022,13 +1022,17 @@ SPARQL Update `USING` identity behavior.
     For longer BGPs the executor guards against moving a selective scan behind
     a many-to-many join. Longer chains can use probes when the first scan binds
     the entire key and the connected scan order stays the same. A leading lookup
-    that identifies a single subject can seed its independent properties.
-    Under a row or byte budget, moving a trailing table ahead of the BGP also
-    requires checking for an expansion before a later selective scan. The engine
-    charges materialized scan results before a seeded join can discard rows
+    in either direction can identify a small set of subjects. Before combining
+    independent property values, the engine drops subjects missing a required
+    property or constant value.
+    Under a row or byte budget, the engine also checks whether a trailing table
+    or a materialized key with non-IRI terms would move an expansion ahead of
+    a selective scan. It charges materialized scan results before a seeded join can discard rows
     and can probe an index to avoid an oversized right input. A trailing table
     stays after the BGP if it exceeds the available rows or bytes, or would
-    add local terms under a byte or year limit.
+    add local terms under a byte or year limit. With `LIMIT 0`, a local date
+    outside the year limit still raises a capacity error if evaluation reaches
+    the table. An empty left input can skip a trailing table.
   - For eligible `ASK` and `LIMIT` queries the probes stop once enough complete,
     compatible solutions have been found. For multiple patterns, rows with the
     same key are grouped by their other shared cells so each probe can apply
