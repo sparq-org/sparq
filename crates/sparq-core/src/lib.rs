@@ -1235,16 +1235,15 @@ impl Graph {
                     // Seed the parser before replaying any relative directives. Use at
                     // most one coarse chunk per worker to amortize dictionary merging,
                     // and keep typical manifests and shapes graphs off the pool.
-                    let parse = |chunk: &[u8], dict: &mut Dict| ttl::parse(chunk, Some(base), dict);
                     #[cfg(feature = "parallel")]
                     {
                         let max_chunks = bytes.len() / (256 * 1024);
                         if max_chunks > 1 {
                             let target = rayon::current_num_threads().min(max_chunks);
-                            return parse_turtle_chunked(bytes, target, parse);
+                            return parse_turtle_chunked(bytes, target, Some(base));
                         }
                     }
-                    triples = parse(bytes, &mut dict)?;
+                    triples = ttl::parse(bytes, Some(base), &mut dict)?;
                 }
                 #[cfg(not(feature = "native-ttl"))]
                 {
@@ -9726,7 +9725,7 @@ fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
     }
 }
 
-/// Serial Turtle parse of `bytes` into `dict` — the fallback and the per-chunk worker.
+/// Serial base-less Turtle parse and the oxttl worker for chunked loads.
 ///
 /// (T1) Interns each S/P/O directly from oxttl's already-parsed BORROWED term views
 /// (`intern_subject_ref` / `intern_iri` / `intern_object_ref`) instead of first materializing an
@@ -9735,13 +9734,7 @@ fn intern_object_ref(dict: &mut Dict, o: &Term) -> Id {
 /// heap churn between oxttl's output and the dict.
 #[cfg(feature = "parallel")]
 fn parse_turtle_chunk(bytes: &[u8], dict: &mut Dict) -> Result<Vec<[Id; 3]>, String> {
-    // (sq-jocpn) When the opt-in `native-ttl` feature is on, parse this chunk with the
-    // native byte-level Turtle parser instead of oxttl. It is a byte-identical drop-in (same
-    // resolved terms — IRI resolution is delegated to the same `oxiri` automaton oxttl uses — same
-    // triple set, same accept/reject), pinned by the `native_ttl_matches_oxttl` differential and
-    // the W3C TurtleTests ratchet. Anonymous blank-node LABELS differ (as they already do between
-    // two oxttl runs), which the blank-node-isomorphic differential/merge accommodates.
-    // This worker is for documents without a caller-supplied base.
+    // Native parallel loads use ttl::parse_chunk with a document-wide blank node scope.
     #[cfg(feature = "native-ttl")]
     {
         ttl::parse(bytes, None, dict)
@@ -9791,7 +9784,8 @@ fn estimate_turtle_triples(byte_len: usize) -> usize {
 }
 
 /// Skip whitespace and `#`-comments from `i`, returning the next significant byte offset.
-#[cfg(feature = "parallel")]
+#[cfg(any(feature = "parallel", feature = "native-ttl"))]
+#[inline]
 fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
     let n = bytes.len();
     loop {
@@ -9799,7 +9793,7 @@ fn skip_ws_comments(bytes: &[u8], mut i: usize) -> usize {
             i += 1;
         }
         if i < n && bytes[i] == b'#' {
-            while i < n && bytes[i] != b'\n' {
+            while i < n && !matches!(bytes[i], b'\r' | b'\n') {
                 i += 1;
             }
         } else {
@@ -9891,46 +9885,20 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
     let mut i = start;
+    let mut bound = start;
     while i < n {
-        // (T2) SIMD-skip the uninteresting run to the next byte that can change the
-        // scan state. At top level only `. < # " ' \` matter — every other byte is copied
-        // through. The body-of-the-whole-document terminator pre-scan walks each byte exactly
-        // once, so this inner advance is pure critical-path latency; `memchr` runs it at
-        // ~tens-of-GB/s instead of one byte/iteration. The structured handlers below
-        // (string / IRI / comment skipping, the `.`-terminator and `\`-escape tests) are
-        // UNCHANGED, so behaviour — including the review-1398 PN_LOCAL_ESC `\#` fix — is
-        // identical; this only fast-forwards over the runs the old `_ => i += 1` arm crawled.
-        //
-        // (sq-98w7z.1 hang fix) The scan-byte set has SIX members but `memchr` tops
-        // out at three needles, so this needs two passes. The earlier form ran BOTH `memchr3`
-        // calls over the SAME full tail `bytes[i..]` and took `x.min(y)` — which is O(tail) work
-        // per state-change even when one class of byte is entirely absent. On a document with no
-        // string literals or PN_LOCAL escapes (e.g. an all-IRI N-Triples-shaped body), the
-        // quote/backslash `memchr3` found NOTHING and re-walked the whole remaining buffer once
-        // per `<`/`.`, making `next_terminator` O(statement · tail) ⇒ the whole parse O(n²) and a
-        // 55k-triple load hang for minutes. Fix: find the FIRST `. < #` (the class that ends a
-        // scan region), then look for a quote/backslash ONLY in the window BEFORE it. Each byte
-        // is now examined by the bounded second pass at most once, restoring O(n).
-        let a = memchr::memchr3(b'.', b'<', b'#', &bytes[i..]);
-        // Second pass is bounded: if `a` found a byte at offset `x`, a quote/backslash can only
-        // matter if it occurs strictly before `x` (otherwise `a`'s byte wins the `min`); if `a`
-        // found nothing, the region to the end is the whole tail (unchanged behaviour, but now it
-        // is the ONLY full-tail scan and it terminates the statement search via `None`).
-        let bound = a.map_or(bytes.len() - i, |x| x);
-        let b = memchr::memchr3(b'"', b'\'', b'\\', &bytes[i..i + bound]);
-        i += match (a, b) {
-            (None, None) => return None, // no interesting byte before EOF → incomplete statement
-            (Some(x), None) => x,
-            (None, Some(y)) => y,
-            (Some(x), Some(y)) => x.min(y),
-        };
-        match bytes[i] {
-            b'#' => {
-                match memchr::memchr(b'\n', &bytes[i..]) {
-                    Some(off) => i += off + 1,
-                    None => i = n,
-                }
-            }
+        // Search the two sets of special bytes in linear time. Bound the quote/escape
+        // search by the next dot, IRI or comment. Keep that bound across earlier
+        // strings and escapes so a long object list never rescans the same tail.
+        if i >= bound {
+            bound = memchr::memchr3(b'.', b'<', b'#', &bytes[i..]).map_or(n, |off| i + off);
+            #[cfg(test)]
+            tests::TURTLE_SEARCH_BYTES
+                .set(tests::TURTLE_SEARCH_BYTES.get() + (bound - i) + usize::from(bound < n));
+        }
+        i = memchr::memchr3(b'"', b'\'', b'\\', &bytes[i..bound]).map_or(bound, |off| i + off);
+        match *bytes.get(i)? {
+            b'#' => i = skip_ws_comments(bytes, i),
             // Scan the contents of RDF 1.2 triple terms normally. Their first
             // `>` might be inside a string, not the end of an IRI.
             b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
@@ -10051,6 +10019,9 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 /// which differ run-to-run even between two serial parses.
 #[cfg(feature = "parallel")]
 fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
+    // Two statements require at least two dots. Avoid tokenizing a single
+    // long object list just to discover that it cannot be split.
+    memchr::memchr_iter(b'.', bytes).nth(1)?;
     let n = bytes.len();
 
     // A parsed statement: its byte span `[start, end)` and how many `@`-directive spans precede
@@ -10142,7 +10113,7 @@ fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
         return parse_turtle_chunk(bytes, &mut dict).map(|t| (dict, t));
     }
     let target = (threads * 4).min(bytes.len() / 8192 + 1).max(1);
-    parse_turtle_chunked(bytes, target, parse_turtle_chunk)
+    parse_turtle_chunked(bytes, target, None)
 }
 
 /// Shared by both Turtle loaders. Use the same parser for each snapshot and
@@ -10151,12 +10122,20 @@ fn parse_turtle_parallel(bytes: &[u8]) -> Result<(Dict, Vec<[Id; 3]>), String> {
 fn parse_turtle_chunked(
     bytes: &[u8],
     target: usize,
-    parse: impl Fn(&[u8], &mut Dict) -> Result<Vec<[Id; 3]>, String> + Sync,
+    base: Option<&str>,
 ) -> Result<(Dict, Vec<[Id; 3]>), String> {
     use rayon::prelude::*;
+    #[cfg(feature = "native-ttl")]
+    let blanks = ttl::BlankNodes::new(bytes);
+    #[cfg(not(feature = "native-ttl"))]
+    debug_assert!(base.is_none());
     let worker = |chunk: &[u8]| {
         let mut dict = Dict::new();
-        parse(chunk, &mut dict).map(|t| (dict, t))
+        #[cfg(feature = "native-ttl")]
+        let triples = ttl::parse_chunk(chunk, base, &mut dict, &blanks);
+        #[cfg(not(feature = "native-ttl"))]
+        let triples = parse_turtle_chunk(chunk, &mut dict);
+        triples.map(|t| (dict, t))
     };
     if target <= 1 {
         return worker(bytes);
@@ -10175,10 +10154,8 @@ fn parse_turtle_chunked(
     // `merge_partials`: serial `merge_remap` on one thread (proven byte-reference the
     // differential oracles pin), but on ≥2 threads the SHARDED `ShardedDict` merge the
     // N-Triples loaders already use — the parallel dict consolidation that breaks the
-    // serial-`merge_remap` ceiling. Turtle's per-chunk parser ([`parse_turtle_chunk`])
-    // resets prefix/base/blank-node scope at each chunk boundary and emits FULLY-RESOLVED
-    // terms + per-chunk-unique blank-node labels into each partial `Dict` (turtle_chunks
-    // only splits where directive snapshots are shared and blank labels can't collide), so
+    // serial-`merge_remap` ceiling. Each worker emits fully resolved terms, preserving
+    // written labels and generating distinct blank nodes across the document, so
     // a partial here is structurally identical to an N-Triples block's partial: the merge
     // sees only ground terms and labelled blank nodes and unifies them by term equality,
     // exactly as the serial `merge_remap` loop did. RDF-1.2 triple terms are consolidated by
@@ -10360,7 +10337,9 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
     if cur_graph.is_some() {
         return None;
     }
-    if stmts.len() < 2 {
+    // A trailing directive would have no following graph or statement to
+    // replay it. Let the serial parser validate the entire dataset in that case.
+    if stmts.len() < 2 || stmts.last()?.dirs_before < dirs.len() {
         return None;
     }
 
@@ -11542,6 +11521,34 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "parallel")]
+    std::thread_local! {
+        pub(super) static TURTLE_SEARCH_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_literal_list_scans_each_region_once() {
+        let list = "\"x\", ".repeat(8192);
+        let doc = format!("<s> <p> {list}\"z\" .");
+        TURTLE_SEARCH_BYTES.set(0);
+        assert!(turtle_chunks(doc.as_bytes(), 2).is_none());
+        assert_eq!(TURTLE_SEARCH_BYTES.get(), 0, "only one possible terminator");
+
+        // A dot inside a literal defeats the cheap decline. The full scan
+        // still needs to find the correct terminator in linear work.
+        let doc = format!("<s> <p> \".\", {list}\"z\" .");
+        assert_eq!(next_terminator(doc.as_bytes(), 0), Some(doc.len()));
+        let searched = TURTLE_SEARCH_BYTES.get();
+        // Count bytes up to each first-pass match. The final dot should be
+        // found just once, even when the list has no other punctuation of interest.
+        assert!(
+            (list.len()..=doc.len()).contains(&searched),
+            "searched {searched} bytes in a document of length {}",
+            doc.len()
+        );
+    }
+
     // (sq-wrn61) The Turtle triple-Vec / Dict pre-sizing (`estimate_turtle_triples`)
     // is a PURE capacity hint. These pin its two load-bearing invariants: (a) it never returns
     // zero (a zero capacity would defeat the hint but not corrupt output) and never SHRINKS with
@@ -11636,7 +11643,7 @@ mod tests {
                 let c = chunks.expect("quoted-triple doc must fan out, not bail to serial");
                 assert!(c.len() > 1, "doc must split into multiple chunks (boundaries between triple-term statements)");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, parse_turtle_chunk).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, None).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
             assert_eq!(
@@ -11803,11 +11810,66 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_comment_line_endings_preserve_rows() {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        for eol in ["\r", "\n", "\r\n"] {
+            let doc = format!(
+                "#{}\n<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> .\n\
+                 <urn:c> <urn:p> <urn:o> . # end{eol}<urn:d> <urn:p> <urn:o> .\n\
+                 <urn:e> <urn:p> <urn:o> .\n<urn:f> <urn:p> <urn:o> .\n",
+                " ".repeat(9000)
+            );
+            let (dict, rows) = pool.install(|| Graph::parse_to_triples(&doc, "ttl").unwrap());
+            let decoded: Vec<_> = rows.iter().map(|row| row.map(|id| dict.term(id))).collect();
+            let expected = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:e", "urn:f"]
+                .map(|s| [iri(s), iri("urn:p"), iri("urn:o")]);
+            assert_eq!(decoded, expected, "line ending {eol:?}");
+
+            // The serial parser must also resume after an in-statement comment.
+            let inline = format!("<s> <p> # before object{eol}<o> .");
+            let (dict, rows) =
+                Graph::parse_to_triples_with_base(&inline, "ttl", "https://example.org/").unwrap();
+            assert_eq!(dict.term(rows[0][2]), iri("https://example.org/o"));
+        }
+    }
+
     // Observe successful merges on the calling pool thread. Equality alone would
     // also pass if the public loader always ran serially or retried every chunk.
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
     std::thread_local! {
         pub(super) static TURTLE_MERGED_CHUNKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(all(feature = "parallel", feature = "native-ttl"))]
+    #[test]
+    fn parallel_turtle_triple_term_keeps_following_base() {
+        let doc = format!(
+            "#{}\n@prefix v: <https://example.net/> .\n\
+             <a> <p> <<( v:s v:q \"> # inside\" )>> . @base <after/> .\n\
+             <b> <p> <o> .\n<c> <p> <o> .\n",
+            "x".repeat(530_000)
+        );
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                TURTLE_MERGED_CHUNKS.set(0);
+                let (dict, rows) =
+                    Graph::parse_to_triples_with_base(&doc, "ttl", "https://example.org/dir/doc")
+                        .unwrap();
+                assert_eq!(TURTLE_MERGED_CHUNKS.get(), 2);
+                assert_eq!(rows.len(), 3);
+                assert_eq!(
+                    dict.term(rows[2][0]),
+                    iri("https://example.org/dir/after/c")
+                );
+            });
     }
 
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
@@ -11923,7 +11985,7 @@ mod tests {
         let differential = |ttl: &str, target: usize| {
             let chunks = turtle_chunks(ttl.as_bytes(), target).expect("doc must fan out");
             assert!(chunks.len() > 1, "doc must split into multiple chunks");
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, parse_turtle_chunk).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, None).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
             assert_eq!(
@@ -12037,7 +12099,7 @@ mod tests {
                 rayon::current_num_threads() > 1,
                 "pool must expose the sharded path"
             );
-            parse_turtle_chunked(ttl.as_bytes(), target, parse_turtle_chunk).unwrap()
+            parse_turtle_chunked(ttl.as_bytes(), target, None).unwrap()
         });
 
         // Serial reference: the single-chunk parser, no sharding.
@@ -12075,7 +12137,7 @@ mod tests {
         // The escaped-`#` doc must still split (no spurious comment-eating of terminators)…
         assert!(turtle_chunks(clean.as_bytes(), 32).is_some(), "escaped # must not break the split");
         // …and parse identically to the serial parser.
-        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32, parse_turtle_chunk).unwrap();
+        let (pd, pt) = parse_turtle_chunked(clean.as_bytes(), 32, None).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(clean.as_bytes(), &mut sd).unwrap();
         assert_eq!(canon_bnodes(&pd, &pt), canon_bnodes(&sd, &st), "escaped-# chunked parse must equal serial");
@@ -12103,7 +12165,7 @@ mod tests {
         let chunks = turtle_chunks(interspersed.as_bytes(), 32)
             .expect("T3: interspersed @base no longer forces serial");
         assert!(chunks.len() > 1, "must fan out across the interspersed @base");
-        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32, parse_turtle_chunk).unwrap();
+        let (pd, pt) = parse_turtle_chunked(interspersed.as_bytes(), 32, None).unwrap();
         let mut sd = Dict::new();
         let st = parse_turtle_chunk(interspersed.as_bytes(), &mut sd).unwrap();
         assert_eq!(
@@ -12127,7 +12189,7 @@ mod tests {
                 let c = chunks.expect("T3: interspersed @-directives must fan out, not bail");
                 assert!(c.len() > 1, "must split into multiple chunks");
             }
-            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, parse_turtle_chunk).unwrap();
+            let (pd, pt) = parse_turtle_chunked(ttl.as_bytes(), target, None).unwrap();
             let mut sd = Dict::new();
             let st = parse_turtle_chunk(ttl.as_bytes(), &mut sd).unwrap();
             assert_eq!(
@@ -12674,10 +12736,17 @@ mod tests {
             "@prefix : <http://ex/> .\n:a :p :b\n:c :d :e .\n:f :g :h .\n",
             // An undefined prefix used inside a block (`undef:` was never declared).
             "@prefix : <http://ex/> .\n:a :p :b .\nGRAPH :g { :x undef:y :z . }\n:c :d :e .\n",
+            // Trailing directives have no later statement to replay them.
+            "<urn:a> { <urn:s> <urn:p> <urn:o> . }\n<urn:b> { <urn:s> <urn:p> <urn:o> . }\nBASE<bad iri>",
+            "<urn:a> { <urn:s> <urn:p> <urn:o> . }\n<urn:b> <urn:p> <urn:o> .@base invalid .",
         ];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
         for src in cases {
             let serial_err = Graph::load_dataset_serial(src, "trig").is_err();
-            let public_err = Graph::load_dataset(src, "trig").is_err();
+            let public_err = pool.install(|| Graph::load_dataset(src, "trig").is_err());
             assert_eq!(public_err, serial_err, "rejection parity differs for {src:?}");
             assert!(serial_err, "case was expected to be invalid TriG: {src:?}");
         }
@@ -12771,7 +12840,7 @@ mod tests {
             // bail then serial), at several fan-out targets.
             for target in [1usize, 2, 8, 32] {
                 assert!(
-                    parse_turtle_chunked(src.as_bytes(), target, parse_turtle_chunk).is_err(),
+                    parse_turtle_chunked(src.as_bytes(), target, None).is_err(),
                     "case {k} target {target}: parallel path must reject malformed Turtle"
                 );
             }
@@ -12887,14 +12956,14 @@ mod tests {
     #[cfg(feature = "parallel")]
     #[test]
     fn next_terminator_memchr_matches_scalar() {
-        // The exact pre-T2 scalar scanner, kept here as the oracle.
+        // Independent byte-at-a-time scanner for the cases below.
         fn scalar(bytes: &[u8], start: usize) -> Option<usize> {
             let n = bytes.len();
             let mut i = start;
             while i < n {
                 match bytes[i] {
                     b'#' => {
-                        while i < n && bytes[i] != b'\n' {
+                        while i < n && !matches!(bytes[i], b'\r' | b'\n') {
                             i += 1;
                         }
                     }
@@ -12970,6 +13039,7 @@ mod tests {
             "ex:s ex:p ex:a\\.b .\n",                       // PN_LOCAL_ESC \. — \. is NOT a term
             ":s :p :o .# trailing comment\n:s2 :p :o2 .\n", // comment right after terminator
             "# leading comment with . inside\n:s :p :o .\n",
+            ":s :p # comment\r:o .\n:s2 :p :o .\n",
             ":s :p :o",                                     // no terminator, no EOF dot → None
             ":s :p \"unterminated",                         // unterminated string → None
             ":s :p <unterminated",                          // unterminated IRI → None
