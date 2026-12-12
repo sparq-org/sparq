@@ -1,0 +1,298 @@
+//! Research-grade, externally unaudited SPARQL answer methods.
+//! Use [`prove`] and [`verify`] for the protocol. A backend checks only its own evidence.
+
+mod circuit;
+mod disclosure;
+mod query;
+mod request;
+pub mod sd;
+mod vm;
+
+pub use circuit::Circuit;
+pub use disclosure::{FullDisclosure, SelectiveDisclosure, sign_ed25519};
+pub use request::{IssuerKey, Key, Request};
+pub use sparq_proved_evaluator_model::authenticated_rdf::SignedCredential;
+pub use sparq_query_protocol::{
+    Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
+};
+pub use vm::ZkVm;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sparq_zk_query::credential::Credential;
+use std::collections::BTreeMap;
+
+pub type Digest = [u8; 32];
+pub type Outcome<T> = Result<T, Rejection>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejection {
+    PresentationSize,
+    Malformed,
+    InvalidRequest,
+    RequestDigest,
+    Window,
+    Challenge,
+    Audience,
+    Replay,
+    Store,
+    Method,
+    Pin,
+    Commitment,
+    Mode,
+    Issuer,
+    Credential,
+    UnsupportedChecks,
+    UnsupportedQuery,
+    RequiresCompleteDataset,
+    ResultForm,
+    ResultSize,
+    ResultMismatch,
+    InvalidProof,
+    Capacity,
+    BackendUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Hidden,
+    Revealed,
+    Disclosed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Disclosure {
+    OnlyResult,
+    Signatures,
+    Credentials,
+    MatchingStatements,
+}
+
+/// Scope of the common ASK/SELECT fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueryProfile {
+    CredentialGraphs,
+    DefaultGraph,
+    PositiveDisclosed,
+}
+
+/// Verifier-owned method configuration. Each IRI occurs once in a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declaration {
+    pub iri: &'static str,
+    pub verification_key: Vec<u8>,
+    pub parameters: BTreeMap<&'static str, String>,
+    pub profile: QueryProfile,
+    pub suite: &'static str,
+    pub mode: Mode,
+    pub disclosure: Disclosure,
+}
+
+/// Each method reads only its credential suite. No private input is serialized by default.
+#[derive(Default)]
+pub struct Wallet {
+    pub ed25519: Vec<SignedCredential>,
+    pub selective: Vec<sd::BaseCredential>,
+    pub circuit: Vec<Credential>,
+}
+
+/// Local typed encoding. SELECT cells contain N-Triples terms or an unbound value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Answer {
+    Ask(bool),
+    Select {
+        variables: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnswerPresentation {
+    pub method: String,
+    pub request_digest: Digest,
+    pub challenge: Digest,
+    pub audience: String,
+    pub mode: Mode,
+    pub commitment: Digest,
+    pub result: Answer,
+    /// Multibase base64url, without padding.
+    pub proof: String,
+}
+
+impl AnswerPresentation {
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("serializable answer")
+    }
+}
+
+pub struct Verifier<'a> {
+    pub audience: &'a str,
+    pub now: &'a dyn Fn() -> u64,
+    /// Share one durable atomic store across every method and verifier instance.
+    pub challenges: &'a dyn ChallengeStore,
+}
+
+pub struct Options<'a> {
+    pub now: &'a dyn Fn() -> u64,
+    /// Supply the agreed salt only when re-opening a prior commitment.
+    pub salt: Option<Digest>,
+}
+
+pub struct Evidence {
+    pub result: Answer,
+    pub commitment: Digest,
+    pub proof: Vec<u8>,
+}
+
+/// A trusted local backend. Only the protocol entry point [`verify`] accepts answers.
+pub trait ProofMethod {
+    fn declaration(&self) -> Declaration;
+
+    fn make_evidence(
+        &self,
+        request: &Request,
+        digest: Digest,
+        wallet: &Wallet,
+        salt: Digest,
+        now: &dyn Fn() -> u64,
+    ) -> Outcome<Evidence>;
+
+    /// Check the proof against *both* the commitment and result, using only stored policy.
+    fn check_evidence(
+        &self,
+        request: &Request,
+        answer: &AnswerPresentation,
+        proof: &[u8],
+        now: &dyn Fn() -> u64,
+    ) -> Outcome<()>;
+}
+
+fn admit(request: &Request, local: &Declaration, iri: &str) -> Outcome<()> {
+    let stored = request
+        .methods
+        .iter()
+        .find(|d| d.iri == iri)
+        .ok_or(Rejection::Method)?;
+    if local.iri != iri {
+        return Err(Rejection::Method);
+    }
+    if stored != local {
+        return Err(Rejection::Pin);
+    }
+    if !request.keys.iter().any(|k| k.key.suite() == local.suite) {
+        return Err(Rejection::Issuer);
+    }
+    Ok(())
+}
+
+fn check_statement(
+    request: &Request,
+    declaration: &Declaration,
+    p: &AnswerPresentation,
+) -> Outcome<()> {
+    if request.commitment.is_some_and(|k| k != p.commitment) {
+        return Err(Rejection::Commitment);
+    }
+    if p.mode != declaration.mode || !request.modes.contains(&p.mode) {
+        return Err(Rejection::Mode);
+    }
+    query::check(request, declaration, Some(&p.result))?;
+    Ok(())
+}
+
+/// Prepare a presentation using the same admission rules as the relying party.
+pub fn prove(
+    method: &dyn ProofMethod,
+    request: &Request,
+    wallet: &Wallet,
+    options: &Options<'_>,
+) -> Outcome<AnswerPresentation> {
+    let digest = request.digest()?;
+    let declaration = method.declaration();
+    admit(request, &declaration, declaration.iri)?;
+    request.check_time((options.now)())?;
+    if !request.modes.contains(&declaration.mode) {
+        return Err(Rejection::Mode);
+    }
+    query::check(request, &declaration, None)?;
+    let salt = options.salt.unwrap_or_else(|| {
+        let mut salt = [0; 32];
+        OsRng.fill_bytes(&mut salt);
+        salt
+    });
+    let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
+    let answer = AnswerPresentation {
+        method: declaration.iri.into(),
+        request_digest: digest,
+        challenge: request.challenge,
+        audience: request.audience.clone(),
+        mode: declaration.mode,
+        commitment: evidence.commitment,
+        result: evidence.result,
+        proof: multibase(&evidence.proof),
+    };
+    check_statement(request, &declaration, &answer)?;
+    if answer.encode().len() > request.max_presentation_bytes as usize {
+        return Err(Rejection::PresentationSize);
+    }
+    Ok(answer)
+}
+
+/// Algorithm 2 for the local JSON carrier. Limit bytes before decoding anything.
+/// The final clock check and atomic consumption apply even to slow backends.
+pub fn verify(
+    method: &dyn ProofMethod,
+    request: &Request,
+    bytes: &[u8],
+    verifier: &Verifier<'_>,
+) -> Outcome<AnswerPresentation> {
+    if bytes.len() > request.max_presentation_bytes as usize {
+        return Err(Rejection::PresentationSize);
+    }
+    let p: AnswerPresentation = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    if p.request_digest != request.digest()? {
+        return Err(Rejection::RequestDigest);
+    }
+    request.check_time((verifier.now)())?;
+    if p.challenge != request.challenge {
+        return Err(Rejection::Challenge);
+    }
+    if p.audience != request.audience || p.audience != verifier.audience {
+        return Err(Rejection::Audience);
+    }
+    let declaration = method.declaration();
+    admit(request, &declaration, &p.method)?;
+    check_statement(request, &declaration, &p)?;
+    let proof = decode(&p.proof)?;
+    method.check_evidence(request, &p, &proof, verifier.now)?;
+    request.check_time((verifier.now)())?;
+    let challenge = Challenge32::new(request.challenge).map_err(|_| Rejection::InvalidRequest)?;
+    match verifier
+        .challenges
+        .consume(&challenge)
+        .map_err(|_| Rejection::Store)?
+    {
+        ChallengeOutcome::Fresh => {
+            // A durable store may have blocked until after the deadline.
+            request.check_time((verifier.now)())?;
+            Ok(p)
+        }
+        ChallengeOutcome::AlreadyConsumed => Err(Rejection::Replay),
+    }
+}
+
+fn multibase(bytes: &[u8]) -> String {
+    format!("u{}", URL_SAFE_NO_PAD.encode(bytes))
+}
+
+fn decode(text: &str) -> Outcome<Vec<u8>> {
+    URL_SAFE_NO_PAD
+        .decode(text.strip_prefix('u').ok_or(Rejection::Malformed)?)
+        .map_err(|_| Rejection::Malformed)
+}

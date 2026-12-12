@@ -19,6 +19,9 @@ use crate::json::Json;
 use crate::loader::DocumentLoader;
 use crate::options::{JsonLdOptions, ProcessingMode};
 
+#[cfg(feature = "context-cache")]
+mod derived;
+
 /// A processor-defined ceiling on the depth of remote-context dereferencing, guarding the
 /// `context overflow` error condition (JSON-LD 1.1 API §4.1.2 step 5.2).
 const MAX_REMOTE_CONTEXTS: usize = 100;
@@ -63,18 +66,13 @@ impl ActiveContext {
                 && e.local == *local_context
         };
         if cacheable {
-            if let Some(hit) = PROCESSED_CACHE.with(|cache| cache.borrow_mut().get(key).map(|e| e.result.clone())) {
+            if let Some(hit) =
+                PROCESSED_CACHE.with(|cache| cache.borrow_mut().get(key).map(|e| e.result.clone()))
+            {
                 return Ok(hit);
             }
         }
-        let mut env = Env {
-            loader,
-            mode: options.processing_mode,
-            base_url: base_url.map(str::to_string),
-            remote_contexts: Vec::new(),
-            validate_scoped: true,
-        };
-        let result = super::budget::with_budget(|| process_inner(self, local_context, false, true, &mut env))?;
+        let result = self.process_scoped(local_context, base_url, false, true, loader, options)?;
         if cacheable {
             PROCESSED_CACHE.with(|cache| {
                 cache.borrow_mut().insert(ProcessedContext {
@@ -126,7 +124,13 @@ impl ActiveContext {
             remote_contexts: Vec::new(),
             validate_scoped: true,
         };
-        process_inner(self, local_context, override_protected, propagate, &mut env)
+        super::budget::with_budget(|| {
+            #[cfg(feature = "context-cache")]
+            if !self.is_initial() && crate::compact::self_contained(local_context) {
+                return derived::process(self, local_context, override_protected, propagate, env);
+            }
+            process_inner(self, local_context, override_protected, propagate, &mut env)
+        })
     }
 }
 

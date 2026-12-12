@@ -1,0 +1,60 @@
+---
+name: zkrdf
+description: Issue ground RDF credentials and present or verify an open-world SPARQL answer with BBS selective disclosure, hidden joins and integer or date bounds in the opt-in Rust sparq-zkrdf crate. Research grade and externally unaudited.
+---
+
+# zkRDF selective disclosure
+
+Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
+a disclosed view. The verifier sees the issuer indices, statement positions,
+predicates, projected terms, constants, repeated placeholders and tested bounds.
+The holder chooses the contributing statements. A successful SELECT describes
+the view only. Choose a different method when completeness or absence matters.
+
+Run `cargo run -p sparq-zkrdf --example eligibility` for the
+[two-issuer join](../../crates/sparq-zkrdf/examples/eligibility.rs).
+For a single-issuer existence check, the three roles can use the following flow.
+
+```rust
+use sparq_zkrdf::{bbs::SecretKey, declaration, issue, prove, verify, Answer,
+                  Error, Presentation, QueryRequest};
+
+fn example(challenge: [u8; 32]) -> Result<(), Error> {
+    let issuer = SecretKey::generate();
+    let credential = issue(&issuer,
+        r#"<urn:person> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#)?;
+
+    let request = QueryRequest {
+        query: "ASK { ?s <urn:age> ?age FILTER (?age >= 18) }".into(),
+        trusted_issuers: vec![issuer.public_key()],
+        domain: "https://verifier.example".into(),
+        challenge,
+        max_result_size: 1,
+        max_presentation_bytes: 1_000_000,
+    };
+    declaration().admit(&request.query)?;
+    let bytes = prove(&request, &[credential])?.encode()?;
+    let answer = Presentation::decode(&request, &bytes)?;
+    verify(&request, &answer)?;
+    assert_eq!(answer.result, Answer::Ask(true));
+    Ok(())
+}
+```
+
+- Use the verifier's original request and independently trusted public keys.
+  Import a compressed G2 key with `bbs::PublicKey::from_bytes`. The method IRI is
+  `urn:sparq:vcq:method:zkrdf:v1`, signature mode `disclosed`.
+- Supply fresh random challenge bytes. The calling service must check expiry
+  and atomically consume the challenge once before relying on an answer.
+- Use ground N-Triples, canonical signed 64-bit `xsd:integer` or timezone-free
+  `xsd:date` in four-digit positive years. Project the terms to disclose.
+  Unprojected subjects and objects can share blank-node placeholders. Predicates
+  and terms required visibly elsewhere stay visible.
+- Use a single BGP and conjunctive variable-versus-constant FILTERs. The
+  [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
+  Handle `AbsenceDependent`, `FalseAsk`, `NoSolutions`, `Aggregate`,
+  `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
+  a verified negative answer.
+- The draft byte API (`bbs::sign`, `verify`, `proof_gen`, `proof_verify`) is
+  separate from the RDF profile. For RDF use `issue` and the crate-level
+  `prove` and `verify` so that all term slots and bounds are bound together.
