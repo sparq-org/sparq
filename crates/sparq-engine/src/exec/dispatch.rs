@@ -2,12 +2,9 @@ use super::*;
 
 // ---- Algebra dispatch ---------------------------------------------------------
 
-pub(super) fn scalar_count_var<'a>(
-    variables: &[Variable],
-    aggregates: &'a [(Variable, AggregateExpression)],
-) -> Option<&'a Variable> {
+pub(super) fn plain_count_var(aggregates: &[(Variable, AggregateExpression)]) -> Option<&Variable> {
     match aggregates {
-        [(var, AggregateExpression::CountSolutions { distinct: false })] if variables.is_empty() => Some(var),
+        [(var, AggregateExpression::CountSolutions { distinct: false })] => Some(var),
         _ => None,
     }
 }
@@ -91,7 +88,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // COUNT(*) pushdown: a whole-dataset COUNT over a single pattern is the
             // scan range size — no need to materialise the solutions just to count
             // them (QLever counts lazily too; this is the q02-style win).
-            if let Some(av) = scalar_count_var(variables, aggregates) {
+            if let Some(av) = plain_count_var(aggregates).filter(|_| variables.is_empty()) {
                 // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
                 // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                 // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
@@ -1474,6 +1471,19 @@ fn try_capped(
     Ok(result)
 }
 
+fn capped_or_full(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    input: &GraphPattern,
+    cap: usize,
+    usage: CapUse,
+) -> Result<Bindings, String> {
+    match try_capped(graph, local, input, cap, usage)? {
+        Some(b) => Ok(b),
+        None => eval_graph_pattern(graph, local, input),
+    }
+}
+
 fn try_capped_inner(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -1526,10 +1536,7 @@ fn try_capped_inner(
             // Left branch first; the right branch is only touched when the left did
             // not already satisfy the cap (the ASK short-circuit: a non-empty left
             // branch answers the query alone).
-            let l = match try_capped(graph, local, left, cap, usage)? {
-                Some(b) => b,
-                None => eval_graph_pattern(graph, local, left)?,
-            };
+            let l = capped_or_full(graph, local, left, cap, usage)?;
             if l.rows.len() >= cap {
                 // The rows are genuine union solutions (right-only variables are
                 // unbound); align the header with the un-evaluated right branch's
@@ -1538,10 +1545,7 @@ fn try_capped_inner(
             }
             // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
             // contract): the union needs only `cap - |l|` further rows.
-            let r = match try_capped(graph, local, right, cap - l.rows.len(), usage)? {
-                Some(b) => b,
-                None => eval_graph_pattern(graph, local, right)?,
-            };
+            let r = capped_or_full(graph, local, right, cap - l.rows.len(), usage)?;
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
@@ -1552,6 +1556,9 @@ fn try_capped_inner(
             {
                 return Ok(None);
             }
+            // Either input can intern terms before we know whether the probe
+            // will succeed. A retry must start with the original vocabulary.
+            let mark = local.savepoint();
             let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -1565,20 +1572,26 @@ fn try_capped_inner(
             }
             // The walk ruled out capacity-sensitive expressions in both inputs.
             // SIP separately checks substitution. Independent inputs such as
-            // VALUES and scalar COUNT(*) are evaluated in full.
-            let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
-                Some(j) => j,
-                None => {
-                    let r = eval_graph_pattern(graph, local, right)?;
+            // VALUES and grouped counts are evaluated in full.
+            let join = if l_complete { SipJoin::Inner } else { SipJoin::Probe };
+            let joined = match try_sip_join(graph, local, &l, right, join)? {
+                SipResult::Joined(j) => j,
+                SipResult::Declined => join_bindings(l, eval_graph_pattern(graph, local, right)?),
+                SipResult::ProbeUnseeded => {
+                    // Substitution can break a cycle, but the full unseeded
+                    // input can also exceed the working set. Probe its original
+                    // order and retry the whole join on a miss on either side.
+                    let r = capped_or_full(graph, local, right, cap, CapUse::JoinProbe)?;
                     join_bindings(l, r)
                 }
             };
             if l_complete || joined.rows.len() >= cap {
                 return Ok(Some(joined));
             }
-            // The capped-left probe joined to fewer than `cap` rows, but more left
-            // rows might join: decline, the caller runs the full path.
+            // A prefix yielded too few matches. Check for a real error before
+            // discarding the probe and letting the caller run the full path.
             budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            local.rollback_to(mark);
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
@@ -1641,7 +1654,7 @@ fn try_capped_inner(
             };
             if candidate {
                 let join = SipJoin::CappedOptional { expression: expression.as_ref(), cap };
-                if let Some(joined) = try_sip_join(graph, local, &l, right, join)? {
+                if let SipResult::Joined(joined) = try_sip_join(graph, local, &l, right, join)? {
                     return Ok(Some(joined));
                 }
             }
@@ -1682,7 +1695,7 @@ pub(super) fn try_single_scan(
     max_range: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
     let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
-    if unsat {
+    if unsat || limit == Some(0) {
         let vars = collect_vars(std::slice::from_ref(tp));
         return Ok(Some(Bindings::unsorted(vars, vec![])));
     }
@@ -2841,7 +2854,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
-            if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
+            if let SipResult::Joined(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 return Ok(joined);
             }
             let r = eval_graph_pattern(graph, local, right)?;
@@ -3081,8 +3094,7 @@ pub(super) fn eval_service(
     let mut id_rows: Vec<Row> = Vec::new();
     // (sq-my8wd.4) Savepoint the local vocab + byte budget BEFORE streaming so
     // a SILENT error can roll the partially-interned rows back out — see the SILENT arm.
-    let vocab_mark = local.savepoint();
-    let byte_mark = budget::byte_savepoint();
+    let mark = local.savepoint();
     let fetched = service_reader_transport::with(|t| {
         sparq_engine_service::service::eval_remote_into_read(t, &endpoint, &query, &mut |row| {
             id_rows.push(intern_remote_row(graph, local, &row));
@@ -3102,8 +3114,7 @@ pub(super) fn eval_service(
             // "query budget exceeded" error. (sq-my8wd.4)
             let _ = e;
             id_rows.clear();
-            local.rollback_to(vocab_mark);
-            budget::restore_bytes(byte_mark);
+            local.rollback_to(mark);
             Ok(identity())
         }
         Err(e) => Err(e),
@@ -3181,8 +3192,7 @@ pub(super) fn try_local_service(
         patterns: &patterns,
     };
 
-    let vocab_mark = local.savepoint();
-    let byte_mark = budget::byte_savepoint();
+    let mark = local.savepoint();
     let produced = handler(&req).and_then(|rows| {
         rows.validate()
             .and_then(|()| {
@@ -3209,8 +3219,7 @@ pub(super) fn try_local_service(
         Ok(b) => Ok(Some(b)),
         Err(e) if silent => {
             let _ = e;
-            local.rollback_to(vocab_mark);
-            budget::restore_bytes(byte_mark);
+            local.rollback_to(mark);
             Ok(Some(Bindings::unsorted(Vec::new(), vec![Row::new()])))
         }
         Err(e) => Err(e),
@@ -3423,8 +3432,7 @@ pub(super) fn bound_join_to_endpoint(
     // a SILENT failure discards all blocks' rows together (see the SILENT arm), so the
     // interns must all be rolled back too, or the discarded stream would retain memory
     // and charge `max_bytes`.
-    let vocab_mark = local.savepoint();
-    let byte_mark = budget::byte_savepoint();
+    let mark = local.savepoint();
 
     for chunk in tuples.chunks(block) {
         let values = sparq_engine_service::service::render_values_block(&join_vars, chunk);
@@ -3458,8 +3466,7 @@ pub(super) fn bound_join_to_endpoint(
             // survives the discard. sq-my8wd.4)
             Err(_) if silent => {
                 acc_rows.clear();
-                local.rollback_to(vocab_mark);
-                budget::restore_bytes(byte_mark);
+                local.rollback_to(mark);
                 return Ok(Some(Bindings::unsorted(Vec::new(), vec![Row::new()])));
             }
             Err(e) => return Err(e),

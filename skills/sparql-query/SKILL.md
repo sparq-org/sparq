@@ -1193,14 +1193,18 @@ SPARQL Update `USING` identity behavior.
   that could raise a query error on a later match, including EXISTS and extension calls.
   SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
   `Join(A, B)` can probe with a capped `A` and fall back when the probe misses.
-  SIP checks separately whether it can substitute keys in `B`. Independent inputs
-  such as VALUES and a plain scalar `COUNT(*)` can still run in full alongside a
-  bounded scan under strict numeric capacity. The probe declines captured bindings,
-  temporal year limits, capacity-sensitive expressions, SERVICE, extension calls
-  and paths with triple-term endpoints. With a byte limit it also declines GRAPH
-  unless the inner pattern is a plain BGP, since retrying GRAPH can charge computed
-  terms twice. A direct SERVICE on the right of OPTIONAL keeps the ordinary
-  binding-aware join.
+  On a miss the engine discards terms and byte charges from both inputs before
+  retrying. A budget error during the probe still fails the query. SIP checks
+  separately whether it can substitute keys in `B`. With a row or byte limit,
+  if substituting the first keys could expand intermediate results early,
+  the engine can probe a prefix of the original right plan instead, including
+  inside UNION. A miss on either side retries the whole join.
+  VALUES and plain `COUNT(*)` subqueries with or without GROUP BY can run in
+  full alongside a bounded scan. Strict numeric capacity permits variable
+  aliases. The probe declines captured bindings, temporal year limits,
+  capacity-sensitive expressions, SERVICE, extension calls and paths with
+  triple-term endpoints. A direct SERVICE on the right of OPTIONAL keeps
+  the ordinary binding-aware join.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below

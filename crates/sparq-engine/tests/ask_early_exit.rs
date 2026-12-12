@@ -130,7 +130,7 @@ fn ask_join_early_exit_fires_under_budget() {
 }
 
 fn assert_capped_scan_join(right: &str, projection: &str, expected: &[Option<oxrdf::Term>]) {
-    let g = load(":a :p :a . :b :p :b .");
+    let g = load(":a :p :c . :b :p :c . :c :q 2 .");
     let body = format!("?x :p ?y {right}");
     let select = format!("{PFX}SELECT {projection} {{ {body} }} LIMIT 1");
     for strict_numeric_capacity in [false, true] {
@@ -154,11 +154,11 @@ fn capped_scan_joins_values_with_strict_capacity() {
 #[test]
 fn capped_scan_can_still_seed_an_expression_free_path() {
     let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
-    assert_capped_scan_join(
-        ". ?x :p+ ?z",
-        "?x ?z",
-        &[Some(a.clone().into()), Some(a.into())],
-    );
+    let c = oxrdf::NamedNode::new("http://ex/c").unwrap();
+    let expected = [Some(a.into()), Some(c.into())];
+    assert_capped_scan_join(". ?x :p+ ?z", "?x ?z", &expected);
+    assert_capped_scan_join(". ?x :p+ ?z", "(?x AS ?who) ?z", &expected);
+    assert_capped_scan_join(". ?x :p+ ?z BIND(?x AS ?who)", "?who ?z", &expected);
 }
 
 #[test]
@@ -171,6 +171,19 @@ fn capped_scan_joins_complete_scalar_count() {
     ] {
         assert_capped_scan_join(right, "?x ?n", &expected);
     }
+}
+
+#[test]
+fn capped_scan_joins_count_on_a_shared_group_key() {
+    let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
+    let right = "{ SELECT ?y (COUNT(*) AS ?n) { ?y :q ?v } GROUP BY ?y }";
+    let one = oxrdf::Literal::from(1);
+    assert_capped_scan_join(right, "?x ?n", &[Some(a.into()), Some(one.clone().into())]);
+
+    // A scalar count would include the other group as well.
+    let g = load(":a :p :c . :c :q 2 . :d :q 3, 4 .");
+    let body = format!("?x :p ?y {right}");
+    assert_first_binding(&g, &body, 3, "n", one.into());
 }
 
 /// Capped-UNION revert-witness: the LEFT branch satisfies the cap from a cheap
@@ -1100,7 +1113,12 @@ fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
         ..Default::default()
     };
     let scan = "SELECT * WHERE { ?s ?p ?o }";
-    for (select, expected) in [(text.as_str(), &full), (scan, &query(&g, scan).unwrap())] {
+    let repeated = "SELECT * WHERE { ?s ?p ?s }";
+    for (select, expected) in [
+        (text.as_str(), &full),
+        (scan, &query(&g, scan).unwrap()),
+        (repeated, &query(&g, repeated).unwrap()),
+    ] {
         let empty = query_with_budget(&g, &format!("{select} LIMIT 0"), &zero).unwrap();
         assert!(empty.rows.is_empty());
         assert_eq!(empty.vars, expected.vars);
@@ -1186,6 +1204,7 @@ fn cyclic_empty_join_preserves_right_error() {
     for right in [
         "{ BIND(:unknown(1) AS ?oops) }",
         "{ SELECT (COUNT(*) AS ?n) { BIND(:unknown(1) AS ?oops) } }",
+        "{ SELECT ?x (COUNT(*) AS ?n) { ?x :p ?y BIND(:unknown(1) AS ?oops) } GROUP BY ?x }",
     ] {
         let body = format!("{TRIANGLE} {right}");
         assert_unsupported(&g, &body, 1, "Custom(http://ex/unknown)");
@@ -1224,6 +1243,91 @@ fn cyclic_empty_join_preserves_path_endpoint_error() {
     );
 }
 
+fn assert_cyclic_join_key(g: &Graph, body: &str, budget: &QueryBudget, key: &str, copies: usize) {
+    let select = format!("{PFX}SELECT ?x {{ {body} }}");
+    let full = query_with_budget(g, &select, budget).unwrap();
+    let matched = oxrdf::NamedNode::new(format!("http://ex/{key}")).unwrap();
+    assert_eq!(full.rows, vec![vec![Some(matched.into())]; copies]);
+    let ask = ask_with_budget(g, &format!("{PFX}ASK {{ {body} }}"), budget);
+    let limited = query_with_budget(g, &format!("{select} LIMIT 1"), budget);
+    assert_eq!(ask, Ok(true), "{body}, LIMIT returned {limited:?}");
+    assert_eq!(limited.unwrap().rows, full.rows[..1]);
+}
+
+#[test]
+fn cyclic_join_discards_values_terms_before_retry() {
+    let g = load(":a :p :a, :b . :b :p :a, :b .");
+    let budget = QueryBudget {
+        max_bytes: Some(256),
+        ..Default::default()
+    };
+    // The first triangle binds :a. On a miss, the full triangle fits only
+    // before VALUES interns the absent IRI.
+    for key in ["a", "b"] {
+        let body = format!("{TRIANGLE} VALUES ?x {{ :{key} :missing }}");
+        assert_cyclic_join_key(&g, &body, &budget, key, 4);
+    }
+
+    // A projected left input can also intern a term before the miss.
+    let left = format!("{{ SELECT ?x (:missing AS ?w) {{ {{ SELECT ?x {{ {TRIANGLE} }} }} }} }}");
+    let body = format!("{left} VALUES ?x {{ :b }}");
+    assert_cyclic_join_key(&g, &body, &budget, "b", 4);
+
+    // On retry, the absent IRI must be charged again alongside the four
+    // three-column matches. Refunding bytes alone would leave its ID cached.
+    let iri_bytes = 2 * (std::mem::size_of::<oxrdf::Term>() + "http://ex/missing".len());
+    let bytes = iri_bytes + 4 * 3 * std::mem::size_of::<sparq_core::dict::Id>();
+    let tight = QueryBudget {
+        max_bytes: Some(bytes - 1),
+        ..Default::default()
+    };
+    let miss = format!("{TRIANGLE} VALUES ?x {{ :b :missing }}");
+    assert_ask_limit_failure(
+        &g,
+        &miss,
+        1,
+        &tight,
+        QueryFailure::Budget(BudgetExceeded::Bytes),
+    );
+}
+
+fn joined_triangles() -> String {
+    format!("{TRIANGLE} . {{ {{ ?x :q ?u . ?u :r ?v . ?v :s ?x }} UNION {{ ?x :other ?v }} }}")
+}
+
+#[test]
+fn cyclic_join_probe_preserves_the_right_triangle_under_union() {
+    // The prefix can seed :a, but the complete left side includes a blank.
+    // Substitution breaks the cycle and expands ?v before checking :s.
+    let g = load(":a :p :a . _:b :p _:b . :a :q :u . :u :r :v, :v1, :v2, :v3 . :v :s :a .");
+    let body = joined_triangles();
+    let rows = QueryBudget {
+        max_rows: Some(2),
+        ..Default::default()
+    };
+    let bytes = QueryBudget {
+        max_bytes: Some(6 * std::mem::size_of::<sparq_core::dict::Id>()),
+        ..Default::default()
+    };
+    for budget in [&rows, &bytes] {
+        assert_cyclic_join_key(&g, &body, budget, "a", 1);
+    }
+
+    // Here the intact right triangle has more matches than fit. A prefix
+    // can match :a immediately, but must retry for a later key. LIMIT 2
+    // sees a complete left input and can use ordinary SIP directly.
+    for key in ["a", "c"] {
+        let g = load(&format!(
+            ":a :q :u . :b :q :u . :c :q :u . :u :r :v . :v :s :a, :b, :c . :{key} :p :{key} ."
+        ));
+        assert_cyclic_join_key(&g, &body, &rows, key, 1);
+        let q = format!("{PFX}SELECT ?x {{ {body} }} LIMIT 2");
+        let expected = oxrdf::NamedNode::new(format!("http://ex/{key}")).unwrap();
+        let result = query_with_budget(&g, &q, &rows).unwrap();
+        assert_eq!(result.rows, vec![vec![Some(expected.into())]]);
+    }
+}
+
 #[test]
 fn cyclic_join_charges_named_graph_computation_once() {
     // The first triangle binds :a. If only :b joins, retrying GRAPH with
@@ -1233,20 +1337,17 @@ fn cyclic_join_charges_named_graph_computation_once() {
         ..Default::default()
     };
     let body = format!("{TRIANGLE} GRAPH :g {{ ?x :q ?v BIND(STR(?x) AS ?s) }}");
-    let select = format!("{PFX}SELECT ?x {{ {body} }}");
     for key in ["a", "b"] {
         let data = format!("@prefix : <http://ex/> . :a :p :a . :b :p :b . :g {{ :{key} :q 3 . }}");
         let g = Graph::load_dataset(&data, "trig").unwrap();
-        let full = query_with_budget(&g, &select, &budget).unwrap();
-        let matched = oxrdf::NamedNode::new(format!("http://ex/{key}")).unwrap();
-        assert_eq!(full.rows, vec![vec![Some(matched.into())]]);
+        assert_cyclic_join_key(&g, &body, &budget, key, 1);
         if key == "a" {
-            // A plain BGP needs no computed terms in the graph's vocabulary.
             let one = QueryBudget {
                 max_rows: Some(1),
                 max_bytes: budget.max_bytes,
                 ..Default::default()
             };
+            assert_budget_witness(&g, &one, &body, true);
             assert_budget_witness(
                 &g,
                 &one,
@@ -1254,10 +1355,6 @@ fn cyclic_join_charges_named_graph_computation_once() {
                 true,
             );
         }
-        let ask = ask_with_budget(&g, &format!("{PFX}ASK {{ {body} }}"), &budget);
-        let limited = query_with_budget(&g, &format!("{select} LIMIT 1"), &budget);
-        assert_eq!(ask, Ok(true), "{key}, LIMIT returned {limited:?}");
-        assert_eq!(limited.unwrap().rows, full.rows);
     }
 }
 
@@ -1396,6 +1493,39 @@ fn cyclic_join_charges_final_batch_before_slice() {
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    #[test]
+    fn cyclic_join_probe_matches_naive_union_bag(
+        edges in proptest::collection::btree_set((0..6u8, 0..4u8), 0..22),
+        limit in 1..6usize,
+        offset in 0..3usize,
+    ) {
+        // Each IRI loop joins once per returning edge. The other UNION
+        // branch can duplicate a binding. The blank prevents ordinary SIP.
+        let mut ttl = String::from(":n0 :other :v0 .");
+        let term = |name: &str| Some(oxrdf::Term::from(oxrdf::NamedNode::new(format!("http://ex/{name}")).unwrap()));
+        let mut expected = vec![vec![term("n0"), term("v0")]];
+        for x in 0..4 {
+            ttl.push_str(&format!(" :n{x} :p :n{x} ; :q :u ."));
+        }
+        ttl.push_str(" _:b :p _:b .");
+        for (x, v) in edges {
+            ttl.push_str(&format!(" :n{x} :q :u . :u :r :v{v} . :v{v} :s :n{x} ."));
+            if x < 4 {
+                expected.push(vec![term(&format!("n{x}")), term(&format!("v{v}"))]);
+            }
+        }
+        // Only the seeded binary plan expands the dead ends.
+        for i in 0..40 {
+            ttl.push_str(&format!(" :u :r :dead{i} ."));
+        }
+        let g = load(&ttl);
+        let budget = QueryBudget { max_rows: Some(32), ..Default::default() };
+        let body = joined_triangles();
+        let q = format!("{PFX}SELECT ?x ?v {{ {body} }} LIMIT {limit} OFFSET {offset}");
+        let got = query_with_budget(&g, &q, &budget).unwrap();
+        assert_slice_bag(&got, &expected, limit, offset, &q);
+    }
 
     #[test]
     fn cyclic_cap_matches_naive_triangle_bag(

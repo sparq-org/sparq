@@ -332,9 +332,6 @@ pub(super) fn scan_to_bindings(
             }
         }
     }
-    if limit == Some(0) {
-        return Bindings::unsorted(vars, vec![]);
-    }
     let scan = match sort_col {
         Some(c) => graph.store().scan_sorted(id_pat, c),
         None => graph.store().scan(id_pat),
