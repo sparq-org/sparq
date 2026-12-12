@@ -9,7 +9,7 @@
 //! `!bound(?doc4)` with NO seedable correlation, so the recogniser would evaluate the
 //! (dominant, expensive) mandatory LEFT side, discover `correlations.is_empty()`, and DECLINE
 //! — after which the cold `Filter{LeftJoin}` fallback RE-EVALUATES that same left side. The
-//! feature adds a purely STATIC pre-check (`cond_has_seedable_correlation`, over the left/right
+//! feature adds a purely STATIC pre-check (`seedable_inner_vars`, over the left/right
 //! variable SETS, no graph access) so the recogniser declines BEFORE the left side is touched,
 //! removing the redundant second evaluation.
 //!
