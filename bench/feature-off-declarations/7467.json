@@ -1,0 +1,5 @@
+{
+  "pr": 7467,
+  "date": "2026-12-12",
+  "reason": "The shared basic graph pattern planner and bind joins now select an index per occurrence for SPARQL-RL delta evaluation. Ordinary queries use the graph's own index through the same engine code in the default WebAssembly build."
+}

@@ -600,6 +600,16 @@ use self::expr::*;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+
+/// Whether a unary call to this IRI is an XSD constructor handled by the
+/// engine before consulting the extension function registry.
+pub fn is_builtin_cast(iri: &str) -> bool {
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
+}
+
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).
 ///
 /// The old arm drew `uuid::Uuid::new_v4()` — an OS-RNG syscall — PER ROW. SPARQL
