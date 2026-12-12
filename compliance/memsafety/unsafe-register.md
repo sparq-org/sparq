@@ -49,9 +49,9 @@ register distinguishes two trust classes of `unsafe`:
 
 ## Register
 
-**126 `unsafe` sites** across 12 crates (the other crates contain no first-party `unsafe`).
-Counts and the file:line list are produced by `scripts/unsafe-gate.py --list` and
-must equal `bench/unsafe-snapshot.json`. Two crates are special allocator cases:
+Run `python3 scripts/unsafe-gate.py --list` for current locations and the total.
+`--check` reports each crate's live count alongside its ceiling in
+`bench/unsafe-snapshot.json`. Two crates are special allocator cases:
 **`sparq-lws-core`** (sq-gg0qq.2) ships a `forbid(unsafe_code)` lib + bin
 with its 12 sites confined to the counting allocators of two **example benchmark harnesses** and
 one **integration test**, which
@@ -91,8 +91,8 @@ Recurring invariant shorthands used below:
 | `src/lib.rs:10650` | `MmapMut::map_mut` | own-for-lifetime; freshly-written perm file | read-write map of a perm file of whole `[u32;3]` rows we just wrote. |
 | `src/lib.rs:10654` | mut slice reinterpret | page-align; POD-bytes | `len/4` u32; exclusively owned (the `MmapMut`); rayon writes are disjoint by index. |
 | `src/lib.rs:9635` | slice reinterpret (read) | page-align; whole `[u32;3]` rows; map outlives the slice | `compress_perm_file_in_place` (sq-vkz7). `extsort::map_perm` returns `(Mmap, n)` with `n = len/12`, so the `n` `[u32;3]` rows are fully in-bounds and the base is ≥ 4-byte u32-aligned (page-aligned mmap). The raw SPO perm was written by this build (whole rows, sorted+deduped) and is read-only here — the `Mmap` (`map`) is held for the whole row-streaming loop and is not mutated through any other alias for the slice's lifetime; it is `drop`ped only *after* the slice's last use, before the file is renamed. `n==0` (empty perm) returns early without forming the slice. |
-| `src/lib.rs:13736` | `std::env::set_var` | single-threaded test; var restored before return | TEST-only (`#[test] external_quads_fd_*`): sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded-writer-pool path; no other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
-| `src/lib.rs:13740` | `std::env::remove_var` | same test; restores the env | TEST-only: removes the var set by this test before returning so the process env is left clean. Edition-2024 `unsafe`. |
+| `src/lib.rs:13736` | `std::env::set_var` | single-threaded test that removes the variable before normal return | The `build_external_quads_bounded_open_writers` test sets `SPARQ_QUADS_SPILL_MAX_OPEN` to exercise the bounded writer pool. No other thread reads the env in the test. Edition-2024 made `set_var` `unsafe`. |
+| `src/lib.rs:13740` | `std::env::remove_var` | same single-threaded test, variable removed before normal return | The test removes the variable after the build call without saving or restoring any prior value. Edition-2024 made `remove_var` `unsafe`. |
 | `src/store.rs:109` | slice reinterpret (read) | page-align; whole `[u32;3]` triples | `n = len/12`; mmap base ≥ 4-byte u32 align. |
 | `src/store.rs:795` | slice reinterpret (write) | POD-bytes | reinterpret contiguous `[u32;3]` rows as bytes for `crate::write_fresh`. |
 | `src/backing.rs:78` | `MmapOptions::map` | own-for-lifetime | Shared read-only map site for dictionary, cache and permutation files above the internal threshold; existing directory pins retain ownership. Small files are decoded into owned typed vectors. |
@@ -129,8 +129,8 @@ Recurring invariant shorthands used below:
 (sq-vopxw.) This section previously listed **13** rows against a live/snapshot count of **12**.
 The extra row was a stale duplicate: `VectorStore::open` and `DiskAnnIndex::open` used to each
 carry their own `Mmap::map`, and sq-98c unified both behind the single `store::open_backing`
-helper + the `Bytes` backing enum, so the `.spqv` and `.spqg` loaders now share **one** map site
-(`store.rs:291`). On `wasm32` (memmap2 target-gated out) `open_backing` takes the owned
+helper + the `Bytes` backing enum, so the `.spqv` and `.spqg` loaders now share **one** map site.
+On `wasm32` (memmap2 target-gated out) `open_backing` takes the owned
 `AlignedBytes` branch instead, which contains no `unsafe` of its own. Every file:line below was
 re-derived from `scripts/unsafe-gate.py --list`. [OPUS-5]
 
@@ -216,7 +216,7 @@ pointer cleanup. [GPT-5.6]
 | `src/exec/budget.rs:25` | `unsafe impl Send for CancelPtr` | `AtomicBool: Sync`; allocation remains live | moving the shared pointer to a worker is sound because `Guard<'a>` borrows the owning `QueryBudget` through every scoped rayon join and the pointer is only atomically loaded. |
 | `src/exec/budget.rs:29` | `unsafe impl Sync for CancelPtr` | `AtomicBool: Sync`; all shared access is atomic | no mutation or non-atomic access occurs through the pointer; the lifetime-bound guard keeps the allocation live. |
 | `src/exec/budget.rs:116` | `NonNull::as_ref` in `Limits::why` (called by `Limits::hit`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
-| `src/exec/budget.rs:426` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
+| `src/exec/budget.rs:411` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
 
 (sq-my8wd.4.) The other 4 sites live entirely in one integration test,
 `tests/federation_features/service_stream_bounded.rs`, which pins the DoS-relevant invariant of streaming
@@ -405,8 +405,8 @@ standard toolchain. Miri does not model a `#[global_allocator]` that calls `Syst
 
 ## NEEDS-REVIEW
 
-**None.** Every one of the 126 sites now carries a literal `// SAFETY:` comment
-immediately preceding the `unsafe` block/impl, mechanically enforced by
+**None.** The requirement for a `// SAFETY:` comment above each `unsafe`
+block or implementation is enforced by
 `clippy::undocumented_unsafe_blocks` (MS-G2 closed, sq-8wbn, [OPUS-4.8]) — set
 at crate root on unsafe-bearing libraries (including `sparq-lws-wasm`, sq-wubkf)
 and file-local on the `sparq-engine`, `sparq-reason`, `sparq-solid` and `sparq-mpc`
@@ -444,8 +444,13 @@ the separate `unsafe report (cargo-geiger, informational)` lane remains visibili
 A change that adds an `unsafe` site requires a register row here, a `// SAFETY:` comment
 in source, and a snapshot re-seed — all three changes land in the same reviewable diff.
 
-The site check uses the exact census printed by `--list`. Crate-relative paths resolve
-under the enclosing crate heading; `crates/...` paths resolve from the repository root.
-A feature suffix such as `` `src/simd.rs:98` (`approx-ann`) `` does not exempt that site. The check
-reports all mismatches in one run. Moving a site requires updating its File:line cell,
-and removing a site requires removing its row, even when the count ratchet still passes.
+The site check uses the exact census printed by `--list`. Give each site its own row
+in a `File:line` table. Leave a blank line after any preceding prose. Follow the header
+immediately with a delimiter row that has the same number of columns.
+Tables inside HTML comments or code blocks do not count.
+The first cell contains one backticked location and may include
+a feature suffix, as in `` `src/simd.rs:98` (`approx-ann`) ``. Crate-relative paths resolve
+under the enclosing crate heading. Paths starting with `crates/` resolve from the
+repository root. The check reports all mismatches in one run. Moving a site requires
+updating its File:line cell, and removing a site requires removing its row, even when
+the count ratchet still passes.

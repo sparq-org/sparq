@@ -23,7 +23,7 @@ use super::*;
 /// of those variables (sorted ascending). Repeated-variable patterns keep only
 /// rows where all positions of a variable agree.
 pub(super) fn build_trie(
-    graph: &Graph,
+    (_graph, store): (&Graph, &sparq_core::store::TripleStore),
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     var_levels: &FxHashMap<Variable, usize>,
@@ -41,7 +41,7 @@ pub(super) fn build_trie(
     var_positions.sort_by_key(|(v, _)| var_levels[v]);
     let levels: Vec<usize> = var_positions.iter().map(|(v, _)| var_levels[v]).collect();
 
-    let scan = graph.store().scan(id_pat);
+    let scan = store.scan(id_pat);
     let mut tuples: Vec<Vec<Id>> = Vec::with_capacity(scan.rows.len());
     // zk-trace hook: the WCOJ path's per-pattern input set is the trie's
     // source scan (the consistency-passing rows), recorded pre-projection.
@@ -69,15 +69,88 @@ pub(super) fn build_trie(
     }
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
-        crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, false);
+        crate::zk::record_scan_ids(_graph, id_pat, pos_vars, &zk_matched, false);
     }
-    tuples.sort_unstable();
-    tuples.dedup();
-    (sjoin::Trie { tuples }, levels)
+    (sorted_trie(tuples), levels)
 }
 
-pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
-    eval_bgp_wcoj_capped(graph, patterns, usize::MAX, None)
+fn sorted_trie(mut tuples: Vec<Vec<Id>>) -> sjoin::Trie {
+    tuples.sort_unstable();
+    tuples.dedup();
+    sjoin::Trie { tuples }
+}
+
+/// Can the first connecting scan supply a strict subset of the input keys?
+pub(super) fn split_input_keys(patterns: &[TriplePattern], input: &Bindings) -> bool {
+    if patterns.len() < 2 || input.vars.len() < 2 {
+        return false;
+    }
+    let mut keys = collect_vars(patterns);
+    keys.retain(|v| input.col(v).is_some());
+    keys.len() > 1
+        && patterns.iter().any(|tp| {
+            let vars = [
+                tp_var(&tp.subject),
+                nnp_var(&tp.predicate),
+                tp_var(&tp.object),
+            ];
+            let matches = keys
+                .iter()
+                .filter(|v| vars.iter().flatten().any(|x| x == *v))
+                .count();
+            matches > 0 && matches < keys.len()
+        })
+}
+
+/// Project a relation in global trie order. UNDEF is a wildcard, so a
+/// column with even one unbound value must wait for the compatibility join.
+fn binding_trie(table: &Bindings, order: &[Variable]) -> Option<(sjoin::Trie, Vec<usize>)> {
+    let (levels, columns): (Vec<_>, Vec<_>) = order
+        .iter()
+        .enumerate()
+        .filter_map(|(level, v)| Some((level, table.col(v)?)))
+        .filter(|&(_, col)| table.rows.iter().all(|row| row[col] != NO_ID))
+        .unzip();
+    if columns.is_empty() {
+        return None;
+    }
+    let tuples = table
+        .rows
+        .iter()
+        .map(|row| columns.iter().map(|&col| row[col]).collect())
+        .collect();
+    Some((sorted_trie(tuples), levels))
+}
+
+// Share one store selector type so both paths compile the same trie builder.
+pub(super) fn wcoj_stores<'a>(
+    graph: &'a Graph,
+    alternate: Option<(usize, &'a sparq_core::store::TripleStore)>,
+) -> impl Fn(usize) -> &'a sparq_core::store::TripleStore {
+    move |i| match alternate {
+        Some((index, store)) if index == i => store,
+        _ => graph.store(),
+    }
+}
+
+pub(super) fn eval_bgp_wcoj<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    input: Option<&Bindings>,
+    constraints: &[QuotedConstraint],
+) -> Result<Bindings, String> {
+    eval_bgp_wcoj_inner(
+        graph,
+        patterns,
+        store_for,
+        input,
+        constraints,
+        LftjBudget {
+            cap: usize::MAX,
+            stopped: None,
+        },
+    )
 }
 
 // LFTJ polls the output length at every level. Reaching the slice boundary
@@ -108,6 +181,25 @@ pub(super) fn eval_bgp_wcoj_capped(
     cap: usize,
     stopped: Option<&std::cell::Cell<bool>>,
 ) -> Result<Bindings, String> {
+    // A later compatibility join could reject a prefix. Only cap standalone BGPs.
+    eval_bgp_wcoj_inner(
+        graph,
+        patterns,
+        wcoj_stores(graph, None),
+        None,
+        &[],
+        LftjBudget { cap, stopped },
+    )
+}
+
+fn eval_bgp_wcoj_inner<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    input: Option<&Bindings>,
+    constraints: &[QuotedConstraint],
+    limit: LftjBudget<'_>,
+) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -127,8 +219,11 @@ pub(super) fn eval_bgp_wcoj_capped(
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let order_vars = wcoj_global_order(graph, patterns, &prepared);
-    if cap == 0 {
+    let mut order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    for constraint in constraints {
+        collect_quoted_vars(&constraint.pattern, &mut order_vars);
+    }
+    if limit.cap == 0 {
         return Ok(Bindings::unsorted(order_vars, vec![]));
     }
     let n_levels = order_vars.len();
@@ -140,14 +235,15 @@ pub(super) fn eval_bgp_wcoj_capped(
     // for existence (empty range => empty BGP).
     let mut tries: Vec<sjoin::Trie> = Vec::new();
     let mut trie_levels: Vec<Vec<usize>> = Vec::new();
-    for (id_pat, pos_vars) in &prepared {
+    for (i, (id_pat, pos_vars)) in prepared.iter().enumerate() {
+        let store = store_for(i);
         if pos_vars.iter().all(|v| v.is_none()) {
-            if graph.store().estimate(id_pat) == 0 {
+            if store.estimate(id_pat) == 0 {
                 return Ok(Bindings::unsorted(order_vars, vec![]));
             }
             continue;
         }
-        let (trie, levels) = build_trie(graph, id_pat, pos_vars, &var_levels);
+        let (trie, levels) = build_trie((graph, store), id_pat, pos_vars, &var_levels);
         if trie.tuples.is_empty() {
             return Ok(Bindings::unsorted(order_vars, vec![]));
         }
@@ -160,6 +256,22 @@ pub(super) fn eval_bgp_wcoj_capped(
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
     }
 
+    // Each structural relation links the synthetic slot to its inner
+    // variables. They participate in the same intersection as the input.
+    for constraint in constraints {
+        let relation = quoted_relation(graph, constraint);
+        if relation.rows.is_empty() {
+            return Ok(Bindings::unsorted(order_vars, vec![]));
+        }
+        let (trie, levels) = binding_trie(&relation, &order_vars).expect("bound triple-term slot");
+        tries.push(trie);
+        trie_levels.push(levels);
+    }
+    if let Some((trie, levels)) = input.and_then(|table| binding_trie(table, &order_vars)) {
+        tries.push(trie);
+        trie_levels.push(levels);
+    }
+
     // Participating tries per global level.
     let mut parts_at_level: Vec<Vec<usize>> = vec![Vec::new(); n_levels];
     for (ti, levels) in trie_levels.iter().enumerate() {
@@ -169,15 +281,24 @@ pub(super) fn eval_bgp_wcoj_capped(
     }
 
     // Choose once so the uncapped recursion pays only its usual budget poll.
-    let rows = if cap == usize::MAX {
+    let rows = if limit.cap == usize::MAX {
         lftj_rows(&tries, &parts_at_level, &EngineBudget)
     } else {
-        lftj_rows(&tries, &parts_at_level, &LftjBudget { cap, stopped })
+        lftj_rows(&tries, &parts_at_level, &limit)
     };
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
-    Ok(Bindings { vars: order_vars, rows, sorted_by })
+    let bindings = Bindings {
+        vars: order_vars,
+        rows,
+        sorted_by,
+    };
+    if constraints.is_empty() {
+        Ok(bindings)
+    } else {
+        project_quoted_bindings(bindings)
+    }
 }
 
 fn lftj_rows(
@@ -189,15 +310,23 @@ fn lftj_rows(
     let mut out = Vec::new();
     let n_levels = parts_at_level.len();
     let mut current = vec![NO_ID; n_levels];
-    sjoin::lftj_recurse(&mut iters, parts_at_level, 0, n_levels, &mut current, budget, &mut out);
+    sjoin::lftj_recurse(
+        &mut iters,
+        parts_at_level,
+        0,
+        n_levels,
+        &mut current,
+        budget,
+        &mut out,
+    );
     out
 }
 
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first
 /// (highest pattern degree, ties broken by the smallest estimate among the
 /// patterns mentioning the variable). Shared by `eval_bgp_wcoj` and EXPLAIN.
-pub(crate) fn wcoj_global_order(
-    graph: &Graph,
+pub(crate) fn wcoj_global_order<'a>(
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
@@ -205,8 +334,9 @@ pub(crate) fn wcoj_global_order(
     let min_est = |v: &Variable| {
         prepared
             .iter()
-            .filter(|(_, pv)| pv.iter().flatten().any(|x| x == v))
-            .map(|(ip, _)| graph.store().estimate(ip))
+            .enumerate()
+            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
+            .map(|(i, (ip, _))| store_for(i).estimate(ip))
             .min()
             .unwrap_or(usize::MAX)
     };
@@ -314,6 +444,12 @@ pub(super) fn prepare_pattern(graph: &Graph, tp: &TriplePattern) -> Result<(IdPa
     Ok((id_pat, pos_vars, unsat))
 }
 
+// Use one function item for unfiltered scans so seed scans and ordinary
+// scans share a single specialization of the row builder.
+pub(super) fn accept_all_rows(_: [Id; 3]) -> bool {
+    true
+}
+
 pub(super) fn scan_to_bindings(
     graph: &Graph,
     id_pat: &IdPattern,
@@ -328,6 +464,22 @@ pub(super) fn scan_to_bindings(
     // (no false positives), so this never changes the RESULT — only fewer rows are kept.
     // Only present under the opt-in `semijoin-bitmap` feature, so the default build's
     // signature and per-row path are byte-identical.
+    #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
+) -> Bindings {
+    scan_to_bindings_from(
+        (graph, graph.store(), accept_all_rows), id_pat, pos_vars, sort_col, filter, limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        prefilter,
+    )
+}
+
+pub(super) fn scan_to_bindings_from(
+    (graph, store, accepts): (&Graph, &sparq_core::store::TripleStore, impl Fn([Id; 3]) -> bool + Sync),
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    sort_col: Option<usize>,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
     let mut vars: Vec<Variable> = Vec::new();
@@ -345,8 +497,8 @@ pub(super) fn scan_to_bindings(
     #[cfg(all(test, feature = "value-join"))]
     eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
-        Some(c) => graph.store().scan_sorted(id_pat, c),
-        None => graph.store().scan(id_pat),
+        Some(c) => store.scan_sorted(id_pat, c),
+        None => store.scan(id_pat),
     };
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
@@ -356,6 +508,9 @@ pub(super) fn scan_to_bindings(
     // drops the row.
     let build_row = |row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
+        if !accepts(spo) {
+            return None;
+        }
         // (sq-gr8mb / §A3) Semi-join prefilter: drop a row whose connecting-
         // variable id is absent from the other side's join-key set — it cannot survive the
         // downstream join. EXACT membership, so the result is unchanged (only this wasted
@@ -583,6 +738,18 @@ fn sort_bind_rows(rows: &mut [Row], rk: usize) {
 /// The pattern must have distinct variables.
 pub(super) fn bind_join(
     graph: &Graph,
+    result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    rk: usize,
+    pp: usize,
+    filt: Option<(usize, ScanCmp)>,
+) -> Result<Bindings, String> {
+    bind_join_from((graph, graph.store()), result, id_pat, pos_vars, rk, pp, filt)
+}
+
+pub(super) fn bind_join_from(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
@@ -611,7 +778,6 @@ pub(super) fn bind_join(
         sort_bind_rows(&mut result.rows, rk);
     }
 
-    let store = graph.store();
     let mut batch: Option<sparq_core::store::Scan<'_>> = None;
     let col = id_pat.iter().flatten().count();
     let mut cursor = 0;

@@ -1,0 +1,5 @@
+{
+  "pr": 7494,
+  "date": "2026-12-12",
+  "reason": "The default query engine stops eligible cyclic joins at the ASK or LIMIT prefix. The output budget and join probe changes compile into the WebAssembly bundle with vectorized disabled."
+}

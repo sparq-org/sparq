@@ -74,9 +74,8 @@ Background and the full per-surface analysis: `research/dict-id-order-determinis
 
 ### Every `unsafe` block needs a `// SAFETY:` comment and a register row
 
-`sparq`'s `unsafe` is confined to five crates (mmap loaders, the zero-copy dictionary,
-SIMD/FFI); the other twenty-six are `#![forbid(unsafe_code)]`. If you add an `unsafe` block,
-`fn`, `impl`, `trait`, or `extern`, you **must** in the same change:
+If you add an `unsafe` block, `fn`, `impl`, `trait`, or `extern` under `crates/`,
+complete all three steps in the same change.
 
 1. Put a **`// SAFETY:`** comment immediately above it stating the invariant it relies on
    and why that invariant holds (clippy's `undocumented_unsafe_blocks` is the local check).
@@ -86,9 +85,15 @@ SIMD/FFI); the other twenty-six are `#![forbid(unsafe_code)]`. If you add an `un
    a bead rather than fabricating one.
 3. Re-seed the count snapshot: `scripts/unsafe-gate.py --seed`.
 
-The **`unsafe-register (count ratchet)`** CI lane (a required gating check) fails the PR
-until all three are done — it counts first-party `unsafe` per crate and rejects any rise
-above `bench/unsafe-snapshot.json`. Run `scripts/unsafe-gate.py --check` locally first.
+When edits shift line numbers, use `python3 scripts/unsafe-gate.py --list` to update
+the affected `File:line` cells. A line move alone needs no snapshot change. Remove
+the row if you remove a site. Run the same checks as `ci-fast` locally.
+
+```sh
+python3 scripts/unsafe-gate.py --self-test
+python3 scripts/unsafe-gate.py --verify-register
+python3 scripts/unsafe-gate.py --check
+```
 
 ### Changing a public API → update the matching skill
 
