@@ -75,7 +75,8 @@ Leave status lists empty when status is disabled.
 For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its resource,
-literal and operand limits before proving. Use revocation for direct status checks.
+literal and operand limits before proving. Use `xsd:dateTime` for optional creation
+metadata and revocation with the exact string index `"0"` for direct status checks.
 Include computed SUM and AVG terms in the
 [result vocabulary](references/query-method-contracts.md#result-vocabulary). Its profile includes exact numeric AVG,
 canonical SAMPLE and negated property sets on the default graph. Default patterns read the

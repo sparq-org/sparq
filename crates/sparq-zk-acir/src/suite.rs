@@ -17,6 +17,8 @@ use sparq_zk_query::{
     Error,
 };
 
+pub(super) const VC_TYPE: &str = "https://www.w3.org/2018/credentials#VerifiableCredential";
+
 pub(crate) struct Quad {
     pub cells: [TermWire; 4],
     pub active: W,
@@ -198,7 +200,22 @@ pub(crate) fn dataset(
             meta.as_ref().and_then(|m| m.verification_method.as_ref()),
             limits.method as usize,
         )?;
-        let created = term::object(c, meta.as_ref().and_then(|m| m.created.as_ref()), 32)?;
+        let created = meta.as_ref().and_then(|m| m.created.as_ref());
+        if let Some((credential, Term::Literal(literal))) = cred.zip(created) {
+            if literal.datatype() != oxrdf::vocab::xsd::DATE_TIME {
+                // Check the original signature and opening limits only on this
+                // refusal path. The circuit below binds absence or a dateTime.
+                c.check()?;
+                credential.cells_with_profile(i as u32, plan.opening_profile())?;
+                if crate::envelope::needs_creation(plan, &rows) {
+                    return Err(Error::Invalid("creation time unavailable".into()));
+                }
+                return Err(Error::Unsupported(
+                    "ACIR creation requires xsd:dateTime".into(),
+                ));
+            }
+        }
+        let created = term::object(c, created, limits.created as usize)?;
         scalar::check(c, &created)?;
         c.fix(
             c.sub(
@@ -243,10 +260,7 @@ pub(crate) fn dataset(
         c.constrain(c.mul(released, key), public.revealed[1 + cap + i]);
         messages.push(c.mul(active, message));
         c.section.set("issuer");
-        let vc = term::fixed(
-            c,
-            &term::iri("https://www.w3.org/2018/credentials#VerifiableCredential"),
-        );
+        let vc = term::fixed(c, &term::iri(VC_TYPE));
         let subject = property(
             c,
             &quads,

@@ -240,6 +240,12 @@ impl Reads {
             self.hints.borrow_mut().insert(c.val(t[2]), value.clone());
         }
     }
+    pub fn literal_hint(&self, c: &Circuit, t: TermWire) -> Option<Literal> {
+        match self.hints.borrow().get(&c.val(t[2]))? {
+            Term::Literal(literal) => Some(literal.clone()),
+            _ => None,
+        }
+    }
     pub fn literal(&self, literal: Literal) {
         let t = Term::from(literal);
         let identity = sparq_merkle_suite::poseidon::term_cell(&t, 0)

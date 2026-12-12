@@ -131,7 +131,12 @@ impl Fixture {
             let method = x["methods"][i].as_str().unwrap_or("urn:method");
             let mut config=format!("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n");
             if let Some(date) = x["created"].as_str() {
-                config+=&format!("<urn:proof> <http://purl.org/dc/terms/created> \"{date}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
+                let datatype = x["createdDatatype"].as_str().unwrap_or("dateTime");
+                let datatype =
+                    oxrdf::NamedNode::new(format!("http://www.w3.org/2001/XMLSchema#{datatype}"))
+                        .unwrap();
+                let created = oxrdf::Literal::new_typed_literal(date, datatype);
+                config += &format!("<urn:proof> <http://purl.org/dc/terms/created> {created} .\n");
             }
             let seed = match roster {
                 Some(roster) => roster[issuer].as_u64().unwrap(),
@@ -144,7 +149,9 @@ impl Fixture {
                 source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
             }
             if plan.envelope_features().status {
-                source+=&format!("<urn:vc> <{VC}credentialStatus> <urn:entry> .\n<urn:entry> <{TYPE}> <{STATUS}BitstringStatusListEntry> .\n<urn:entry> <{STATUS}statusListCredential> <urn:list:{i}> .\n<urn:entry> <{STATUS}statusPurpose> {purpose} .\n<urn:entry> <{STATUS}statusListIndex> \"0\" .\n");
+                let index =
+                    oxrdf::Literal::new_simple_literal(x["statusIndex"].as_str().unwrap_or("0"));
+                source+=&format!("<urn:vc> <{VC}credentialStatus> <urn:entry> .\n<urn:entry> <{TYPE}> <{STATUS}BitstringStatusListEntry> .\n<urn:entry> <{STATUS}statusListCredential> <urn:list:{i}> .\n<urn:entry> <{STATUS}statusPurpose> {purpose} .\n<urn:entry> <{STATUS}statusListIndex> {index} .\n");
                 for (kind, year) in [("validFrom", 2020), ("validUntil", 2030)] {
                     source+=&format!("<urn:vc> <{VC}{kind}> \"{year}-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
                 }

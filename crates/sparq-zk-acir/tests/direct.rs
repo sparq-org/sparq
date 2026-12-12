@@ -691,6 +691,110 @@ fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
 }
 
 #[test]
+fn creation_profile_distinguishes_absence_and_signed_literal_types() {
+    let mut case = catalogue("authenticated-smoke");
+    let absent = Fixture::new(&case).unwrap();
+    let compiled = emit(&absent.plan, None).unwrap();
+    let timestamp = "2026-09-01T00:00:00Z";
+    case["created"] = timestamp.into();
+    let timed = Fixture::new(&case).unwrap();
+    assert_ne!(absent.public, timed.public);
+    for f in [&absent, &timed] {
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).unwrap().artifact,
+            compiled.artifact
+        );
+    }
+    let unsupported = Some(Error::Unsupported(
+        "ACIR creation requires xsd:dateTime".into(),
+    ));
+    for (value, datatype) in [(timestamp, "string"), ("2026-09-01", "date")] {
+        case["created"] = value.into();
+        case["createdDatatype"] = datatype.into();
+        let mut f = Fixture::new(&case).unwrap();
+        assert_eq!(f.plan.hash(), absent.plan.hash());
+        assert_ne!(f.public, timed.public);
+        assert_ne!(f.public, absent.public);
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), unsupported);
+        f.public[31] ^= 1;
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in statement".into()))
+        );
+        f.public[31] ^= 1;
+        f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+        assert_both_refuse(
+            &f,
+            Error::Invalid("credential suite signature or opening".into()),
+        );
+    }
+
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let unknown = Some(Error::Invalid("creation time unavailable".into()));
+    for (policy, subject, expected) in [
+        ("freshness", "urn:vc", &unknown),
+        ("validity", "urn:other", &unknown),
+        ("validity", "urn:vc", &unsupported),
+    ] {
+        case["envelope"] = serde_json::json!({(policy): true});
+        case["sources"][0] = format!(
+            "<{subject}> <https://www.w3.org/2018/credentials#validFrom> {} .",
+            typed(timestamp, "dateTime")
+        )
+        .into();
+        let f = Fixture::new(&case).unwrap();
+        assert_eq!(&emit(&f.plan, Some(f.input())).err(), expected);
+    }
+}
+
+#[test]
+fn status_profile_distinguishes_padded_zero_from_invalid_indices() {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    for (purpose, reason) in [
+        ("revocation", "ACIR padded status index"),
+        ("suspension", "ACIR suspension status purpose"),
+    ] {
+        case["statusPurpose"] = purpose.into();
+        for index in ["00", "00000000000000000000"] {
+            case["statusIndex"] = index.into();
+            let mut f = Fixture::new(&case).unwrap();
+            assert_eq!(
+                emit(&f.plan, Some(f.input())).err(),
+                Some(Error::Unsupported(reason.into()))
+            );
+            f.evidence.credentials[0].statuses[0].root[31] ^= 1;
+            assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
+        }
+        case["statusIndex"] = "00".into();
+        let mut f = Fixture::new(&case).unwrap();
+        f.credentials[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in signature".into()))
+        );
+        for index in ["1", "01", "", "+0", "0 "] {
+            case["statusIndex"] = index.into();
+            let f = Fixture::new(&case).unwrap();
+            assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid, "{index:?}");
+        }
+        case["statusIndex"] = "0".repeat(21).into();
+        let over = Fixture::new(&case).unwrap();
+        assert_both_refuse(&over, Error::Capacity("envelope lexical bytes".into()));
+    }
+    case["statusIndex"] = "00".into();
+    case["statusPurpose"] = "suspension".into();
+    case["sources"][0] =
+        r#"<urn:entry> <https://www.w3.org/ns/credentials/status#statusListIndex> "000" ."#.into();
+    let duplicate = Fixture::new(&case).unwrap();
+    assert_eq!(
+        emit(&duplicate.plan, Some(duplicate.input())).err(),
+        invalid
+    );
+}
+
+#[test]
 fn status_profile_refuses_only_the_signed_suspension_purpose() {
     let mut case = envelope_case();
     case["envelope"] = serde_json::json!({"status": true});

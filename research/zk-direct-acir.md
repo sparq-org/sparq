@@ -72,8 +72,11 @@ determine the exact SHA input length, padding and block count.
 
 The credential message includes the signed configuration limbs, metadata, root,
 salt and count. The metadata opening binds the method and canonical Multikey bytes
-to the issuer point and checks the optional creation time. The signed issuer and
-verification method, suite key and assertion purpose determine the trusted leaf.
+to the issuer point and checks the optional creation time. Direct preparation
+accepts absent creation metadata or an `xsd:dateTime` in whole-second UTC form
+when no time policy applies. Other signed creation datatypes then return
+`Unsupported` within the opening limits. The signed issuer, verification method,
+suite key and assertion purpose determine the trusted leaf.
 Ordered sibling paths use the public depth with zero high bits and padding.
 Synthetic graph names are scoped by request digest and slot. Only the reserved graph
 contributes verified issuer assertions. Default scans omit this graph.
@@ -99,9 +102,12 @@ and keys. A hidden signature is checked in the circuit.
 For the supported envelope profile, all active credentials share one required holder
 key when holder binding is requested. Its signed RDF chain fixes the key, and the
 signature covers the request digest. Status requires exactly one signed revocation
-entry per active credential, index zero, an absent size property, one bit and a
-depth-32 path. A clear bit and the supplied siblings derive the root. The list and
-purpose encodings, length, depth and root determine the accepted snapshot leaf.
+entry per active credential, the exact string index `"0"`, an absent size property,
+one bit and a depth-32 path. For a padded zero within the Noir index limit,
+preparation checks the original signed decimal string and snapshot evidence
+before returning `Unsupported`. A clear bit and the supplied siblings derive the
+root. The list and purpose encodings, length, depth and root determine the
+accepted snapshot leaf.
 Validity requires both signed endpoints. Inclusive containment implies their order.
 Freshness requires a checked creation time. Omitted consumers require their disabled
 public words. The profile admits no issuer exceptions or missing-status exception.

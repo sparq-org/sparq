@@ -15,6 +15,29 @@ const VC: &str = "https://www.w3.org/2018/credentials#";
 const STATUS: &str = "https://www.w3.org/ns/credentials/status#";
 const SECURITY: &str = "https://w3id.org/security#";
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const VALIDITY_ENDPOINTS: [(&str, bool); 2] = [
+    ("https://www.w3.org/2018/credentials#validFrom", true),
+    ("https://www.w3.org/2018/credentials#validUntil", false),
+];
+
+// Diagnose an unknown creation time before refusing its datatype. Validity
+// falls back to creation only when the credential itself has neither endpoint.
+pub(super) fn needs_creation(plan: &Plan, rows: &[oxrdf::Quad]) -> bool {
+    let features = plan.envelope_features();
+    if features.freshness || !features.validity {
+        return features.freshness;
+    }
+    let root = rows.iter().find(|q| {
+        q.predicate.as_str() == TYPE
+            && matches!(&q.object, oxrdf::Term::NamedNode(n) if n.as_str() == crate::suite::VC_TYPE)
+    });
+    !rows.iter().any(|q| {
+        root.is_some_and(|r| q.subject == r.subject)
+            && VALIDITY_ENDPOINTS
+                .iter()
+                .any(|(p, _)| q.predicate.as_str() == *p)
+    })
+}
 
 pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) -> Result<(), Error> {
     let f = plan.envelope_features();
@@ -163,8 +186,8 @@ impl Slot<'_> {
             let now = time(p[14]);
             let mut endpoints = 0;
             let mut valid = true;
-            for (name, start) in [("validFrom", true), ("validUntil", false)] {
-                let value = self.get(self.subject, &format!("{VC}{name}")).0;
+            for (predicate, start) in VALIDITY_ENDPOINTS {
+                let value = self.get(self.subject, predicate).0;
                 self.reads.check(c, value, self.active, self.plan)?;
                 c.implies(self.active, value[3], c.constant(3));
                 let outside = if start {
@@ -265,8 +288,27 @@ impl Slot<'_> {
             c.check()?;
         }
         c.implies(self.active, purpose, revocation);
-        let index = self.get(entry, &format!("{STATUS}statusListIndex")).1;
+        let (cell, index) = self.get(entry, &format!("{STATUS}statusListIndex"));
+        // Only diagnose an alternate spelling of zero on the selected signed
+        // entry. Match its full encoding, including the key, before classifying it.
+        let padded = c.val(self.active) == ONE && c.val(index) != c.val(zero_index);
+        if padded && !suspension {
+            c.check()?;
+        }
         c.implies(self.active, index, zero_index);
+        if padded {
+            let literal = self.reads.literal_hint(c, cell).filter(|l| {
+                sparq_merkle_suite::metadata::status_index(l) == Ok(0)
+                    && string(l.value()) == c.val(index)
+            });
+            let Some(literal) = literal else {
+                return c.check();
+            };
+            // Match the backing array in the Noir status witness.
+            if literal.value().len() > 20 {
+                return Err(Error::Capacity("envelope lexical bytes".into()));
+            }
+        }
         let size = property(
             c,
             self.rows,
@@ -312,12 +354,10 @@ impl Slot<'_> {
         let accepted = snapshot_root(c, enc, revocation, root, p[12]);
         c.implies(self.active, accepted, p[11]);
 
-        // The program always requires revocation. Replay the snapshot checks
-        // separately to distinguish suspension from invalid evidence without
-        // adding any witness-dependent wires to the program.
-        if suspension
+        // The program always requires revocation and the exact string "0".
+        // Replay the snapshot checks separately for excluded signed forms.
+        if (suspension || padded)
             && status.is_some()
-            && c.val(index) == c.val(zero_index)
             && c.val(size[0]) == ZERO
             && c.val(root) == root_word
         {
@@ -326,7 +366,12 @@ impl Slot<'_> {
                 [enc, purpose, root, p[12]].map(|w| diagnostic.input(c.val(w)));
             let accepted = snapshot_root(&diagnostic, list, purpose, root, depth);
             if diagnostic.check().is_ok() && diagnostic.val(accepted) == c.val(p[11]) {
-                return Err(Error::Unsupported("ACIR suspension status purpose".into()));
+                let reason = if suspension {
+                    "ACIR suspension status purpose"
+                } else {
+                    "ACIR padded status index"
+                };
+                return Err(Error::Unsupported(reason.into()));
             }
         }
         Ok(())

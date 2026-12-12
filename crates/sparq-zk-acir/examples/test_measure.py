@@ -81,7 +81,7 @@ class Campaign(unittest.TestCase):
                 self.assertEqual(row["status"], "refused")
                 self.assertIn("ORDER BY literal datatype or lexical form", row["error"])
 
-    def test_noir_solves_excluded_envelopes_and_resume_skips_direct_refusals(self):
+    def test_envelope_profile_controls_and_resume(self):
         start = typed("urn:vc", VC + "validFrom", "2020-01-01T00:00:00Z", "dateTime")
         size = typed(
             "urn:entry",
@@ -90,6 +90,18 @@ class Campaign(unittest.TestCase):
             "integer",
         )
         fixtures = {
+            "absent": case("ASK {}", [""], 1, 2),
+            "timestamp": case("ASK {}", [""], 1, 2, created=DATE),
+            "string": case(
+                "ASK {}", [""], 1, 2, created=DATE, createdDatatype="string"
+            ),
+            "date": case(
+                "ASK {}", [""], 1, 2, created="2026-09-01", createdDatatype="date"
+            ),
+            "zero": case("ASK {}", [""], 1, 16, envelope={"status": True}),
+            "padded": case(
+                "ASK {}", [""], 1, 16, envelope={"status": True}, statusIndex="00"
+            ),
             "from": case("ASK {}", [start], 1, 4, envelope={"validity": True}),
             "created": case(
                 "ASK {}", [""], 1, 4, created=DATE, envelope={"validity": True}
@@ -105,36 +117,60 @@ class Campaign(unittest.TestCase):
             ),
         }
         manifest = self.out / "coverage.json"
+        reasons = {
+            "string": "ACIR creation requires xsd:dateTime",
+            "date": "ACIR creation requires xsd:dateTime",
+            "padded": "ACIR padded status index",
+            "from": "ACIR validity requires both endpoints",
+            "created": "ACIR validity requires both endpoints",
+            "size": "ACIR explicit statusSize",
+            "suspension": "ACIR suspension status purpose",
+        }
         entries = []
         for name in fixtures:
-            reason = {
-                "size": "ACIR explicit statusSize",
-                "suspension": "ACIR suspension status purpose",
-            }.get(name, "ACIR validity requires both endpoints")
-            entries.append(
-                dict(
-                    id=name, reason=reason + " is not yet supported by the query method"
+            entry = dict(id=name)
+            if name in reasons:
+                entry["reason"] = (
+                    reasons[name] + " is not yet supported by the query method"
                 )
-            )
+            entries.append(entry)
         manifest.write_text(json.dumps({"cases": entries}))
         with patch.object(measure, "MANIFEST", manifest), patch.object(
             measure, "cases", return_value=fixtures.items()
         ):
-            self.run_cases(".*", "--controls")
-            rows = self.rows("controls.jsonl")
-            self.assertEqual(len(rows), 2 * len(fixtures))
-            for entry in entries:
-                direct, noir = [row for row in rows if row["case"] == entry["id"]]
-                self.assertEqual(
-                    (direct["path"], direct["status"]), ("acir", "refused")
-                )
-                self.assertEqual(direct["error"], entry["reason"])
-                self.assertEqual(
-                    (noir["path"], noir["controls"]), ("noir", measure.CONTROLS)
-                )
-            with patch.object(measure, "attempt") as retry:
-                self.run_cases(".*", "--controls")
-                retry.assert_not_called()
+            for mode in ("admission", "controls"):
+                self.run_cases(".*", "--" + mode)
+                rows = self.rows(mode + ".jsonl")
+                self.assertEqual(len(rows), 2 * len(fixtures))
+                for entry in entries:
+                    direct, noir = [row for row in rows if row["case"] == entry["id"]]
+                    self.assertEqual(
+                        (noir["path"], noir["status"]), ("noir", "admitted")
+                    )
+                    self.assertEqual(direct["path"], "acir")
+                    if "reason" in entry:
+                        self.assertEqual(direct["status"], "refused")
+                        self.assertEqual(direct["error"], entry["reason"])
+                    else:
+                        self.assertEqual(direct["status"], "admitted")
+                        self.assertEqual(
+                            direct["statement_sha256"], noir["statement_sha256"]
+                        )
+                    if mode == "controls":
+                        self.assertEqual(noir["controls"], measure.CONTROLS)
+                with patch.object(measure, "attempt") as retry:
+                    self.run_cases(".*", "--" + mode)
+                    retry.assert_not_called()
+
+            invalid = dict(fixtures["zero"], statusIndex="1")
+            for path, error in [
+                ("acir", "ACIR constraint in status"),
+                ("noir", "status index length"),
+            ]:
+                args = Namespace(admission=False, gates_only=False, controls=True)
+                with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        measure.attempt(Path(tmp), invalid, path, 1, args, {}, None)
 
     def test_feature_controls_require_the_operator_rejection(self):
         for diagnostic in [
