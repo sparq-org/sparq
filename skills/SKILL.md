@@ -57,6 +57,7 @@ Pick the surface that matches the task:
 - **[`academic-paper`](./academic-paper/SKILL.md)** — Use when turning a sparq contribution into an academic paper — identifying a genuinely-novel contribution (the re-runnable intake), classifying it and picking a venue (ISWC/ESWC Resource for the engine, PVLDB/SIGMOD/EDBT for DB-systems, arXiv/workshop for not-yet-sound ZK/MPC), drafting a single-source Typst (.typ) paper whose eval section binds to live benchmark data via --input/sys.inputs, building both a PDF and an in-site HTML page from that one source, and reviewing claims↔evidence under sparq's empirical-honesty mandate (canonical vs indicative numbers; the ZK/MPC not-yet-sound disclaimer). The paper-factory for epic sq-gum8.
 
 - **[`zk-result-javascript`](./zk-result-javascript/SKILL.md)** — Node successful-result proving and verification with bundled WebAssembly, circuit artifacts, canonical keys and CRS. Research grade, not externally audited.
+- **[`zk-answers`](./zk-answers/SKILL.md)** — Compare SPARQL answers from circuit, zkVM, full and selective disclosure methods in Rust. Research grade and externally unaudited.
 - **[`zk-query-javascript`](./zk-query-javascript/SKILL.md)** — Node authenticated query requests, issuance and verification with a pinned local native prover and optional WebAssembly backend. Research grade, not externally audited.
 
 ## Discoverability

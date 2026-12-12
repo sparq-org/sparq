@@ -279,6 +279,11 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
       - name: Check query execution profiles
         run: python3 scripts/tests/test_zk_query_ci.py
+      - name: Exercise the shared answer verifier with native proofs
+        env:
+          HARDWARE_CONCURRENCY: "2"
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers --test answers native_circuit_comparison -- --ignored --exact
       - name: Run hosted query profile
         run: python3 scripts/zk_query_ci.py hosted
       - name: Verify hosted query ledger

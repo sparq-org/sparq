@@ -2122,6 +2122,20 @@ featured = false
 status = "ok"
 
 [[benchmark]]
+id = "zk-answers-contracts"
+name = "SPARQL answer method contracts"
+category = "zk"
+measures = "method agreement, issuer verification and named refusals"
+invoke = "cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers"
+source = "proof-methods/answers/tests/answers.rs"
+dataset = "synthetic lender credentials and W3C disclosure vectors"
+quiet_box_sensitive = false
+pinning = "detached proof-methods lockfile and embedded fixtures"
+records_to = "test output"
+featured = false
+status = "ok"
+
+[[benchmark]]
 id = "zk-query-contracts"
 name = "Query method compiler contracts"
 category = "zk"
