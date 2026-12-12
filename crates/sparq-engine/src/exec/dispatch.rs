@@ -1425,8 +1425,10 @@ fn try_capped_cycle(graph: &Graph, inner: &GraphPattern, cap: usize) -> Result<O
 
     budget::check(0)?;
     let b = eval_bgp_wcoj(graph, patterns, None, None, &[], cap)?;
-    // Charge the prefix before projection or OFFSET can shrink it.
-    budget::check_with_width(b.rows.len(), b.vars.len())?;
+    // Projecting unbound variables adds cells to every row, including those
+    // discarded by OFFSET. Charge the wider of the two prefix tables.
+    let width = b.vars.len().max(projection.map_or(0, Vec::len));
+    budget::check_with_width(b.rows.len(), width)?;
     Ok(Some(match projection {
         Some(vars) => project_bindings(b, vars),
         None => b,

@@ -1255,8 +1255,6 @@ fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
     assert_budget_witness(&g, &one, TRIANGLE, true);
     assert_budget_witness(&g, &one, "?w :p ?x . ?x :p ?y . ?y :p ?z . ?z :p ?w", true);
 
-    // Projection and OFFSET shrink the returned rows, but the join must
-    // account for the entire prefix at its original width.
     let text = format!("{PFX}SELECT ?x WHERE {{ {TRIANGLE} }}");
     let full = query(&g, &text).unwrap();
     let zero = QueryBudget {
@@ -1274,35 +1272,70 @@ fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
         assert!(empty.rows.is_empty());
         assert_eq!(empty.vars, expected.vars);
     }
+}
 
-    let q = PreparedQuery::parse(&format!("{text} LIMIT 2 OFFSET 3")).unwrap();
-    let bytes = 5 * 3 * std::mem::size_of::<sparq_core::dict::Id>();
-    let exact = QueryBudget {
-        max_rows: Some(5),
-        max_bytes: Some(bytes),
-        ..Default::default()
-    };
-    let got = query_prepared_with_budget_detailed(&g, &q, &exact).unwrap();
-    assert_eq!(got.rows, full.rows[3..5]);
-    let limited = format!("{text} LIMIT 2 OFFSET 3");
-    assert_eq!(sparq_engine::count_with_budget(&g, &limited, &exact), Ok(2));
-    assert_eq!(
-        sparq_engine::query_json_with_budget(&g, &limited, &exact).unwrap(),
-        sparq_engine::query_json(&g, &limited).unwrap()
-    );
-    for (rows, bytes, cause) in [
-        (4, bytes, BudgetExceeded::Rows),
-        (5, bytes - 1, BudgetExceeded::Bytes),
+#[test]
+fn cyclic_prefix_budget_covers_join_and_projection_before_offset() {
+    use sparq_engine::{count_with_budget, query_json, query_json_with_budget};
+
+    let g = load(":a :p :a, :b . :b :p :a, :b .");
+    // Projection can drop join columns or add an unbound cell for ?label.
+    // Both tables include OFFSET rows, and the join can run out before LIMIT.
+    let wide = "?x ?y ?z ?label";
+    for (vars, slice, visible, width) in [
+        ("?x", "LIMIT 2 OFFSET 3", 3..5, 3),
+        (wide, "LIMIT 1", 0..1, 4),
+        (wide, "LIMIT 1 OFFSET 1", 1..2, 4),
+        (wide, "LIMIT 9 OFFSET 1", 1..8, 4),
     ] {
-        let budget = QueryBudget {
+        let select = format!("{PFX}SELECT {vars} WHERE {{ {TRIANGLE} }}");
+        let full = query(&g, &select).unwrap();
+        let text = format!("{select} {slice}");
+        let q = PreparedQuery::parse(&text).unwrap();
+        let rows = visible.end;
+        let bytes = rows * width * std::mem::size_of::<sparq_core::dict::Id>();
+        let exact = QueryBudget {
             max_rows: Some(rows),
             max_bytes: Some(bytes),
             ..Default::default()
         };
+        let got = query_prepared_with_budget_detailed(&g, &q, &exact).unwrap();
+        assert_eq!(count_with_budget(&g, &text, &exact), Ok(visible.len()));
+        assert_eq!(got.rows, full.rows[visible], "{text}");
+        if vars == wide {
+            assert!(got
+                .rows
+                .iter()
+                .all(|row| row.len() == 4 && row[3].is_none()));
+        }
         assert_eq!(
-            query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
-            QueryFailure::Budget(cause)
+            query_json_with_budget(&g, &text, &exact).unwrap(),
+            query_json(&g, &text).unwrap()
         );
+        for (max_rows, max_bytes, cause) in [
+            (Some(rows - 1), None, BudgetExceeded::Rows),
+            (None, Some(bytes - 1), BudgetExceeded::Bytes),
+        ] {
+            let budget = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            let error = QueryFailure::Budget(cause);
+            assert_eq!(
+                query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+                error,
+                "{text}"
+            );
+            assert_eq!(
+                count_with_budget(&g, &text, &budget),
+                Err(error.to_string())
+            );
+            assert_eq!(
+                query_json_with_budget(&g, &text, &budget),
+                Err(error.to_string())
+            );
+        }
     }
 }
 
