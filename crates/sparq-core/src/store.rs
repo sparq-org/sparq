@@ -11,6 +11,7 @@
 use crate::dict::Id;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::ControlFlow;
 
 /// The six permutations. Each names the order of (subject, predicate, object)
@@ -59,8 +60,6 @@ impl Perm {
 /// A triple pattern over ids: `None` is a variable (wildcard), `Some(id)` is
 /// bound.
 pub type Pattern = [Option<Id>; 3];
-
-use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-predicate statistics for cardinality estimation (a characteristic-set-lite
 /// summary): how many triples use the predicate, and how many *distinct* subjects
