@@ -1282,14 +1282,14 @@ pub(super) fn probe_anchor_distinct(
     // join variable (bounding the per-block existence scan). `scan_sorted(ppos)` only
     // pins the FIRST unbound column, so choose the exact permutation ourselves.
     let third = 3 - ppos - jpos;
-    let (order, kp, jk) = ([ppos, jpos, third], 0usize, 1usize);
     // With a constant, scan its range in predicate then join order. The runtime
     // incidence toggle compares pruning against this same exact block scan.
-    #[cfg(feature = "cs-anchor-incidence")]
-    let (order, kp, jk) = if ppos == 1 && probe_ip[third].is_some() {
-        ([third, ppos, jpos], 1usize, 2usize)
+    let conditioned =
+        cfg!(feature = "cs-anchor-incidence") && ppos == 1 && probe_ip[third].is_some();
+    let (order, kp, jk) = if conditioned {
+        ([third, ppos, jpos], 1, 2)
     } else {
-        (order, kp, jk)
+        ([ppos, jpos, third], 0, 1)
     };
     let want = perm_for_order(order).ok_or("no such permutation")?;
     let scan = match graph.store().scan_perm(probe_ip, want) {

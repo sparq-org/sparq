@@ -774,39 +774,41 @@ mod incidence {
         expected.sort();
 
         let prev = anchor_incidence_testing::set_enabled(false);
+        anchor_incidence_testing::reset_stats();
         distinct_pushdown_testing::reset_stats();
         let (full, exact) = on_off(g, &q);
         let exact_fired = distinct_pushdown_testing::stats().0;
-        assert_eq!(full, expected);
-        assert_eq!(exact, full, "exact block scan differs from the full join");
+        let disabled = anchor_incidence_testing::stats();
         anchor_incidence_testing::set_enabled(true);
         anchor_incidence_testing::reset_stats();
+        distinct_pushdown_testing::reset_stats();
         let pruned = table(g, &q);
         anchor_incidence_testing::set_enabled(prev);
+        assert_eq!(full, expected);
+        assert_eq!(exact, full, "exact block scan differs from the full join");
+        assert_eq!(disabled, (false, 0), "the exact scan must bypass incidence");
         assert_eq!(
             pruned, exact,
             "conditioned incidence differs from the exact path"
         );
+        // A branch may prune before a later UNION branch declines the entire pushdown.
+        assert_eq!(distinct_pushdown_testing::stats().0, exact_fired);
 
         // A bound object needs OPS for blocks and OSP for incidence. A bound
         // subject needs SPO and SOP respectively. Compact indexes lack OPS and SOP.
         let (built, skipped) = anchor_incidence_testing::stats();
-        if BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop) {
-            assert!(
-                exact_fired,
-                "disabling incidence should still exercise the block scan"
-            );
+        let full_index = BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop);
+        if full_index {
+            assert!(exact_fired, "both runs must complete the block scan");
+        }
+        if full_index && !g.store().has_overlay() {
             assert!(built, "conditioned incidence must build");
             assert!(
                 skipped > 0,
                 "conditioned incidence must prune a no-hit predicate"
             );
         } else {
-            assert_eq!(
-                (built, skipped),
-                (false, 0),
-                "missing permutation must decline incidence"
-            );
+            assert_eq!((built, skipped), (false, 0), "incidence must decline");
         }
     }
 
@@ -830,11 +832,23 @@ mod incidence {
 
     #[test]
     fn probe_with_extra_bound_subject_prunes() {
-        assert_conditioned(
-            &conditioned_dataset(),
-            "?person rdf:type foaf:Person . ex:target ?predicate ?person",
-            &["incomingHit"],
-        );
+        let mut g = conditioned_dataset();
+        let body = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        assert_conditioned(&g, body, &["incomingHit"]);
+        // Even a compact index has SPO for the exact scan. An overlay must
+        // expose both changes in that same subject range without using incidence.
+        assert!(distinct_pushdown_testing::stats().0);
+        sparq_engine::update_in_place(
+            &mut g,
+            &format!(
+                "{PFX}DELETE DATA {{ ex:target ex:incomingHit ex:p0 }}; \
+                 INSERT DATA {{ ex:target ex:incomingMiss ex:p1 }}"
+            ),
+        )
+        .unwrap();
+        assert!(g.store().has_overlay());
+        assert_conditioned(&g, body, &["incomingMiss"]);
+        assert!(distinct_pushdown_testing::stats().0);
     }
 
     #[test]
@@ -868,17 +882,15 @@ mod incidence {
     fn incidence_declines_non_predicate_projection() {
         let g = conditioned_dataset();
         for probe in [
-            "?subject ?predicate ?person",
-            "?subject ex:incomingHit ?person",
+            "?value ?predicate ?person",
+            "?person ?predicate ?value",
+            "?value ex:incomingHit ?person",
         ] {
             let q = format!(
-                "SELECT DISTINCT ?subject WHERE {{ ?person rdf:type foaf:Person . {probe} }}"
+                "SELECT DISTINCT ?value WHERE {{ ?person rdf:type foaf:Person . {probe} }}"
             );
             let (off, on) = incidence_on_off(&g, &q);
-            assert_eq!(
-                off, on,
-                "predicate incidence must not prune projected subjects"
-            );
+            assert_eq!(off, on, "incidence must only prune projected predicates");
             assert!(!on.is_empty());
             anchor_incidence_testing::reset_stats();
             assert_eq!(table(&g, &q), off);

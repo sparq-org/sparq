@@ -1137,9 +1137,9 @@ SPARQL Update `USING` identity behavior.
   (off by default). For large anchors, the DISTINCT semijoin builds a set of predicates that
   relate at least one anchor member at the join position. It skips absent predicates and checks
   the remaining blocks exactly. This works for SP2Bench q09 and for probes with a constant
-  subject or object. In `SELECT DISTINCT ?p WHERE { ?person a :Person . ?person ?p :target }`,
-  only triples with object `:target` contribute to the set. The same rule applies to
-  `:source ?p ?person` and to literal objects.
+  subject or object. In `SELECT DISTINCT ?p WHERE { ?person a <urn:Person> . ?person ?p <urn:target> }`,
+  only triples with object `<urn:target>` contribute to the set. The same rule applies to
+  `<urn:source> ?p ?person` and to literal objects.
   Each pushdown caches sets by anchor, join positions and probe pattern, so UNION branches
   with different constants get separate sets. For B keys and P distinct graph predicates,
   the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
