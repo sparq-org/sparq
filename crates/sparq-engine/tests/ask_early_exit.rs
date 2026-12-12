@@ -1174,3 +1174,40 @@ fn filtered_scan_preserves_late_optional_and_bind_errors() {
         }
     }
 }
+
+#[cfg(feature = "service-local")]
+#[test]
+fn capped_numeric_union_preserves_service_calls() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let graph = load(":a :price 1.000000000000000001 . :b :price 1 .");
+    let mut services = sparq_engine::LocalServiceRegistry::new();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    services.register("http://ex/lookup", move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Err("catalog unavailable".into())
+    });
+    sparq_engine::with_local_services(&services, || {
+        for g in [&graph, &graph.fork().into_compressed()] {
+            // A BIND above the UNION must not force the skipped arm to run.
+            let body = "{ { ?s :price ?v FILTER(?v > 1) } UNION
+                { SERVICE :lookup { ?s :stock ?x } } }
+                BIND(IF(?v > 1, true, :isValid(?v)) AS ?ok)";
+            calls.store(0, Ordering::Relaxed);
+            for result in optional_results(g, body, 1, &QueryBudget::default()) {
+                assert_eq!(result.unwrap().rows.len(), 1);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            // An empty left arm must still evaluate the right arm once per call.
+            let fallback = body.replace("?v > 1", "?v > 2");
+            assert_optional_failure(
+                g,
+                &fallback,
+                1,
+                &QueryBudget::default(),
+                QueryFailure::Evaluation("catalog unavailable".into()),
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        }
+    });
+}

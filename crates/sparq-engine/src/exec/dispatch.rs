@@ -26,7 +26,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // recorder needs the whole PRE-distinct input set, so the pushdown is
             // suppressed while armed (checked inside `try_distinct_pushdown`).
             // sq-7d3dj.30.4
-            if distinct_pushdown::enabled() && !exists_domain::uses_capture(local, inner) {
+            if distinct_pushdown::enabled() {
                 if let Some(b) = try_distinct_pushdown(graph, local, inner)? {
                     return Ok(b);
                 }
@@ -45,8 +45,8 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
-            if let Some(len) = length.filter(|_| !exists_domain::uses_capture(local, inner)) {
-                if let Some(cap) = start.checked_add(len) {
+            if let Some(len) = length {
+                if let Some(cap) = start.checked_add(*len) {
                     if let Some(mut b) = try_capped(graph, local, inner, cap, CapUse::Slice)? {
                         slice_bindings(&mut b, *start, *length);
                         return Ok(b);
@@ -81,13 +81,13 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // COUNT(*) pushdown: a whole-dataset COUNT over a single pattern is the
             // scan range size — no need to materialise the solutions just to count
             // them (QLever counts lazily too; this is the q02-style win).
-            if variables.is_empty() && aggregates.len() == 1 && !exists_domain::uses_capture(local, inner) {
+            if variables.is_empty() && aggregates.len() == 1 {
                 if let (av, AggregateExpression::CountSolutions { distinct: false }) = (&aggregates[0].0, &aggregates[0].1) {
                     // COUNT(*) == the inner pattern's solution count. Use `try_count`, not
                     // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                     // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
                     // no longer materialises the whole left-join just to count it.
-                    if let Some(n) = try_count(graph, inner, Some(local)) {
+                    if let Some(n) = try_count(graph, inner) {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
                         return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
@@ -1389,11 +1389,19 @@ pub(super) fn probe_anchor_distinct(
 enum CapUse {
     Slice,
     JoinProbe,
+    // Keep the original capped left block and evaluate all OPTIONAL matches
+    // when a consumer can raise a whole-query error on a later solution.
+    PreserveOptional,
 }
 
-// Even a supported builtin can signal a query-wide capacity failure.
-fn can_cap_before(expr: &Expression) -> bool {
-    !budget::evaluation_capacity_active() && can_skip_expression(expr)
+impl CapUse {
+    fn through_expression(self, expr: &Expression) -> Self {
+        if can_skip_expression(expr) {
+            self
+        } else {
+            Self::PreserveOptional
+        }
+    }
 }
 
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
@@ -1443,11 +1451,11 @@ fn try_capped(
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
             flatten_conjunction(p, &mut patterns, &mut filters);
-            if patterns.is_empty() || filters.iter().any(|f| !can_skip_expression(f)) {
-                return Ok(None); // unit relation or a hard error past the cap
+            if patterns.is_empty() {
+                return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable_in_scope(&patterns, &filters, Some(local));
+                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1481,7 +1489,11 @@ fn try_capped(
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe)? {
+            let probe = match usage {
+                CapUse::Slice => CapUse::JoinProbe,
+                other => other,
+            };
+            let l = match try_capped(graph, local, left, cap, probe)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1511,11 +1523,8 @@ fn try_capped(
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
-            // A hard error can occur on a later left row or OPTIONAL match.
-            // Decline before capping any input to the condition.
-            if expression.as_ref().is_some_and(|e| !can_cap_before(e)) {
-                return Ok(None);
-            }
+            // A condition also observes the matches of OPTIONALs on its left.
+            let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
             let mut l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -1523,7 +1532,8 @@ fn try_capped(
             // Checked expressions can fail the whole query, including on other
             // right keys or on a left row past the cap in the final block.
             // EXISTS captures also take precedence over same-named left keys.
-            if budget::evaluation_capacity_active()
+            if matches!(usage, CapUse::PreserveOptional)
+                || budget::evaluation_capacity_active()
                 || !local.correlation.is_empty()
                 || local.substitute_exists_domains
             {
@@ -1596,10 +1606,8 @@ fn try_capped(
         }
         GraphPattern::Extend { inner, variable, expression } => {
             // Ordinary BIND errors leave the variable unbound. Hard failures
-            // must still be observed on rows beyond the slice.
-            if !can_cap_before(expression) {
-                return Ok(None);
-            }
+            // must still be observed on every match of a capped OPTIONAL.
+            let usage = usage.through_expression(expression);
             let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -1620,11 +1628,6 @@ pub(super) fn try_single_scan(
     limit: Option<usize>,
     max_range: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
-    // A raw scan cannot bind variables inside a triple term. Let the
-    // full BGP evaluator decompose and unify it before applying the cap.
-    if needs_triple_decomposition(tp) {
-        return Ok(None);
-    }
     let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
     if unsat {
         let vars = collect_vars(std::slice::from_ref(tp));
@@ -1703,10 +1706,11 @@ pub(super) fn eval_bgp_binary_capped(
     if !bgp_uses_binary(patterns) {
         return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
     }
-    if patterns.iter().any(needs_triple_decomposition) {
+    let (_, constraints) = extract_quoted_constraints(patterns);
+    if !constraints.is_empty() {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable_in_scope(patterns, filters, Some(local));
+    let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
@@ -2161,12 +2165,11 @@ pub(super) fn count_single_filtered(
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     filters: &[Expression],
-    local: Option<&LocalVocab>,
 ) -> Option<usize> {
     // Resolve every filter to (canonical position, comparison); all must be sargable.
     let mut cmps: Vec<(usize, ScanCmp)> = Vec::with_capacity(filters.len());
     for f in filters {
-        let (var, cmp) = extract_sargable(f, local)?;
+        let (var, cmp) = extract_sargable(graph, f)?;
         let pos = pos_vars.iter().position(|v| v.as_ref() == Some(&var))?;
         cmps.push((pos, cmp));
     }
@@ -2176,7 +2179,7 @@ pub(super) fn count_single_filtered(
     // Requires the scan to be ACTUALLY sorted by the filter column (a reduced
     // permutation set may not deliver that order, in which case we fall through to the
     // count-scan below).
-    let scan = if let [(fpos, cmp)] = cmps[..] {
+    if let [(fpos, cmp)] = cmps[..] {
         let scan = graph.store().scan_sorted(id_pat, fpos);
         let sorted_by_f = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none()) == Some(fpos);
         if sorted_by_f && scan.rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
@@ -2190,23 +2193,19 @@ pub(super) fn count_single_filtered(
                 None => 0,
             });
         }
-        // Keep equal IDs together so a numeric recheck can serve the whole
-        // run. This also avoids decoding the range twice on compressed stores.
-        scan
-    } else {
-        graph.store().scan(id_pat)
-    };
+    }
 
     // General: scan once, count rows passing ALL comparisons via the value caches.
     // No solution row is built. The single-comparison shapes are specialised so the
     // per-row test is a direct cache probe with no predicate-kind dispatch (this loop
     // is the COUNT-mode hot path for cached-numeric FILTERs).
+    let scan = graph.store().scan(id_pat);
     let total = match cmps[..] {
-        [(pos, ScanCmp::Num(mut cmp))] => {
-            // Resolve the stored column once, outside the numeric comparison loop.
-            let col = scan.perm.order().iter().position(|&c| c == pos)?;
-            scan.rows.iter().filter(|row| cmp.test_id(graph, row[col])).count()
-        }
+        [(pos, ScanCmp::Num(cmp))] => scan
+            .rows
+            .iter()
+            .filter(|row| graph.numeric_value(scan.to_spo(row)[pos]).is_some_and(|x| cmp.test(x)))
+            .count(),
         [(pos, ScanCmp::Temp(op, t, approx))] => scan
             .rows
             .iter()
@@ -2219,24 +2218,20 @@ pub(super) fn count_single_filtered(
             .iter()
             .filter(|row| {
                 let spo = scan.to_spo(row);
-                cmps.iter_mut().all(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
+                cmps.iter().all(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
             })
             .count(),
     };
     Some(total)
 }
 
-/// Exact solution count of a conjunctive BGP without materialising the result.
-/// Handles a single pattern (optionally with scan filters) and a filter-free STAR
+/// Exact solution count of a filter-free conjunctive BGP without materialising the
+/// result, for two shapes: a single pattern (index range size) and an N-pattern STAR
 /// — every pattern sharing one common variable `v*`, with every other variable local
 /// to a single pattern — counted as `Σ_v Π_i c_i(v)` over per-pattern group sizes,
 /// streamed from the sorted indexes. Returns `None` (fall back to full evaluation)
 /// for non-star shapes (e.g. 3+-pattern chains, where the product formula overcounts).
-pub(super) fn count_pushdown(
-    graph: &Graph,
-    inner: &GraphPattern,
-    local: Option<&LocalVocab>,
-) -> Option<usize> {
+pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usize> {
     if !is_conjunctive(inner) {
         return None;
     }
@@ -2258,7 +2253,7 @@ pub(super) fn count_pushdown(
         // Single pattern + sargable numeric FILTER(s): count the passing rows without
         // materialising — a binary-searched range size on an all-inline column, else a
         // count-scan (still no Row built per solution).
-        return count_single_filtered(graph, &id_pat, &pos_vars, &filters, local);
+        return count_single_filtered(graph, &id_pat, &pos_vars, &filters);
     }
 
     // Multi-pattern star count is filter-free (a pushed filter changes the per-value
@@ -2908,7 +2903,7 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
-        let (pat_filters, residual) = split_sargable_in_scope(patterns, &filters, Some(local));
+        let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]
@@ -2927,16 +2922,6 @@ pub(super) fn eval_flat_conjunctive(
     } else {
         (eval_bgp(graph, patterns)?, filters)
     };
-    // An EXISTS expression reads the outer term. Reject incompatible
-    // pattern bindings before residual FILTERs, OPTIONAL or projection.
-    // Domain-sensitive MINUS already restricts at its operator boundary.
-    if !local.correlation.is_empty()
-        && !local.substitute_exists_domains
-        && b.vars.iter().any(|v| local.correlation.contains_key(v))
-    {
-        budget::check_with_width(b.rows.len(), b.vars.len())?;
-        b = exists_domain::restrict(graph, local, b);
-    }
     // (sq-1ivw7) The non-literal column set for the residual FILTERs of THIS fused BGP.
     // Its columns index `b`'s layout (the BGP variables); an object of a literal-free constant
     // predicate is proven non-literal by the snapshot-aware analysis, unblocking the id fast path

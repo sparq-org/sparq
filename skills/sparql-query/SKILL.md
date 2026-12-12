@@ -461,9 +461,7 @@ connecting the same endpoints yield one mapping per direction. A forward/reverse
 alternative still combines its two directional result sets with bag semantics.
 
 `FILTER EXISTS` and `FILTER NOT EXISTS` evaluate inner expressions with bound outer
-terms, including variables that occur only inside an inner `FILTER`. A basic graph
-pattern binding a captured variable must match the same RDF term before an
-`OPTIONAL`, projection, slice or aggregate consumes its rows. This also preserves
+terms, including variables that occur only inside an inner `FILTER`. This also preserves
 blank-node identity and computed literal values across the inner vocabulary boundary.
 These fixes do not establish complete conformance for every correlated algebra form.
 
@@ -813,22 +811,20 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTER comparisons** (`sq-lr2ii`, `sq-aghft`). A pattern scan can evaluate
-  `?v OP constant` and its reverse without inspecting the graph's dictionary up front.
-  The scan compares cached values directly unless they could tie the bound as a
-  double or after float promotion. It resolves ties using the stored datatype and
-  compares exact integer and decimal lexicals when needed. For example,
-  `"1.000000000000000001"^^xsd:decimal` passes `FILTER(?v > 1)` even though its
-  cached value equals `1`. Valid exact values outside the cache also compare by
-  lexical value against exact bounds. For a double bound, an uncached literal must
-  fit the evaluator's numeric representation before promotion. Each scan can reuse
-  the last rechecked ID's result for the same comparison. Float constants,
-  constants with more than 15 significant digits, and nonzero decimal bounds that
-  round to zero stay with the general evaluator. Setting `strict_numeric_capacity`
-  also keeps numeric comparisons there. With `temporal_year_range`, a simple
-  numeric scan checks cache misses for out-of-range dates, even after filling a
-  `LIMIT` slice. A later comparison stays residual if moving it ahead of an
-  earlier filter could hide a query-wide error.
+- **Numeric FILTER comparisons** (`sq-lr2ii`, `sq-aghft`). For a plain SELECT such as
+  `SELECT ?s { ?s <urn:price> ?v FILTER(?v > 1) }`, the engine can check just the
+  scanned object IDs. This also applies to the JSON and solution-count APIs.
+  The pattern needs a fixed predicate, a subject IRI or distinct subject variable,
+  and one range comparison (`<`, `<=`, `>`, `>=`) between the object variable and
+  an eligible integer or decimal literal, in either order. The scan checks possible
+  rounding ties and cache misses against the stored datatype and lexical form.
+  For example, `"1.000000000000000001"^^xsd:decimal` passes `?v > 1` even though
+  the cached double equals one.
+  Equality, floating-point bounds, extra operators, LIMIT, ASK, aggregates,
+  active budgets and proof recording keep the general plan. EXPLAIN and
+  EXPLAIN ANALYZE also use that plan. Its numeric pushdown checks the cached
+  dictionary property `Graph::has_high_precision_decimal()` and falls back to
+  exact evaluation for high-precision decimals or uncached exact values.
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -987,7 +983,7 @@ SPARQL Update `USING` identity behavior.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,
-  `f64::NAN` sentinel for unbound or uncached cells, with a gather-free fast path for an all-inline-integer
+  `f64::NAN` sentinel for a non-numeric cell, with a gather-free fast path for an all-inline-integer
   column — the SIMD enabler, M4 Phase 2 `sq-pntvh.2`), a numeric FILTER comparison kernel
   (`DataChunk::select_numeric` → a `SelVec`), a **compare-over-decoded-column** kernel
   (`DataChunk::select_decoded`, the contiguous-memory, auto-vectorisable compare that consumes the
@@ -1001,8 +997,8 @@ SPARQL Update `USING` identity behavior.
   (`sq-pntvh.3`): a **columnar residual-FILTER seam** inside `apply_filter` (Seam A) that, for an
   eligible single sargable-numeric residual `?v OP const`, decodes the column once and runs the
   **hybrid tri-mask** (`src/chunk_select.rs`, bead `sq-y5ew5`): each lane is classified Confident
-  (a cached value distinct from both threshold images), Tie (possible equality as double or
-  float), or Unknown (NaN sentinel for missing values). Tie + Unknown lanes
+  (finite f64, `v != c` — f64 verdict is unambiguous by the monotone-rounding lemma), Tie (`v == c`
+  as f64), or Unknown (NaN sentinel for non-numeric / unbound / local-vocab ids). Tie + Unknown lanes
   are **delegated** to the full scalar `eval_expr` predicate (which handles the exact-lexical recheck
   for ties); confident-passes and delegated-passes are merged in ascending order. This is provably
   byte-identical by construction (design record §3). The seam **declines** entirely to the row path

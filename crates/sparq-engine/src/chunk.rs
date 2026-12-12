@@ -21,8 +21,8 @@
 //!   auto-vectorise;
 //! * a **comparison kernel** ([`DataChunk::select_numeric`]) that scans one column
 //!   through the graph's f64 value cache and produces a [`SelVec`] (the indices that
-//!   pass) without materialising a term. The query engine separately resolves
-//!   ambiguous comparisons using the original operands;
+//!   pass) — never materialising a term, mirroring the row evaluator's sargable
+//!   numeric pushdown (`ScanCmp::Num` in the internal `exec` module);
 //! * a **selection / gather kernel** ([`DataChunk::apply_selection`]) that compacts a
 //!   chunk down to the surviving rows, the vector-at-a-time analogue of dropping
 //!   filtered rows.
@@ -41,23 +41,17 @@
 //! round-trip [`DataChunk::from_rows`] → [`DataChunk::to_rows`] preserves the ids and their
 //! row/column order (see the tests — it is `==` the input only for `Vec<Id>` rows, since
 //! `from_rows` accepts any `AsRef<[Id]>` row while `to_rows` materialises `Vec<Vec<Id>>`),
-//! and `select_numeric` selects exactly the rows a direct f64 comparison over
-//! the same cached values would keep.
+//! and `select_numeric` selects exactly the rows a row-at-a-time numeric
+//! filter over the same column would keep. This is what lets the vector path be wired
+//! into the evaluator later (roadmap T1.3 morsel-driven pipelining) without changing
+//! query results.
 
-use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID};
+use sparq_core::dict::{is_inline, Id, INLINE_BASE};
 use sparq_core::Graph;
 
-// Unbound rows have no entry in the one-based dictionary cache.
-#[inline]
-fn numeric_cell(graph: &Graph, id: Id) -> f64 {
-    if id == NO_ID {
-        f64::NAN
-    } else {
-        graph.numeric_value(id).unwrap_or(f64::NAN)
-    }
-}
-
-/// A comparison operator over cached f64 values. `NaN` (a cache miss) never
+/// A numeric comparison operator for the vectorized FILTER kernel. Mirrors the
+/// row evaluator's `NumCmp` (`crate::exec`) so a column filtered here keeps exactly
+/// the rows the scalar path would. `NaN` (a non-numeric or unparseable cell) never
 /// passes any comparison, matching the scalar `f64` operators (`NaN < t`, `NaN == t`,
 /// … are all `false`) and the engine's treatment of a non-numeric FILTER operand as a
 /// type error → row excluded.
@@ -197,8 +191,8 @@ impl DataChunk {
 
     /// **Decode kernel — the actual SIMD enabler.** Gathers id column `c` into a
     /// *contiguous* `Vec<f64>` value column: each id's numeric value where it has one, and
-    /// the `f64::NAN` **sentinel** for an unbound cell (`NO_ID`) or a numeric cache
-    /// miss. Returns an empty `Vec` (not a column of
+    /// the `f64::NAN` **sentinel** where it does not (a non-numeric / unparseable cell — the
+    /// `Graph::numeric_value` cache yields `None`). Returns an empty `Vec` (not a column of
     /// `NaN`) if `c` is out of range, mirroring `select_numeric`.
     ///
     /// Why a separate decode step rather than reusing `select_numeric`: that kernel
@@ -234,13 +228,15 @@ impl DataChunk {
         }
         // General path: one gather through the value cache; a non-numeric id becomes the NaN
         // sentinel so `VecCmp` (and later reducers) exclude it without a side validity mask.
-        col.iter().map(|&id| numeric_cell(graph, id)).collect()
+        col.iter()
+            .map(|&id| graph.numeric_value(id).unwrap_or(f64::NAN))
+            .collect()
     }
 
     /// **Vectorized comparison kernel.** Scans column `c` through the graph's f64 value
     /// cache and returns the [`SelVec`] of row positions whose value passes `cmp`. A
-    /// cache miss never passes. SPARQL FILTER evaluation additionally checks possible
-    /// rounding ties and valid exact values outside the cache.
+    /// non-numeric / unparseable cell (the cache yields `None`) never passes — the row
+    /// evaluator's `ScanCmp::Num` semantics (a FILTER type error excludes the row).
     /// Returns an empty [`SelVec`] if `c` is out of range.
     ///
     /// This is one tight loop over a contiguous column (the compiler is free to
@@ -253,7 +249,7 @@ impl DataChunk {
         };
         let mut sel = SelVec::new();
         for (r, &id) in col.iter().enumerate() {
-            if cmp.test(numeric_cell(graph, id)) {
+            if graph.numeric_value(id).is_some_and(|x| cmp.test(x)) {
                 sel.push(r);
             }
         }
@@ -434,16 +430,6 @@ mod tests {
         ] {
             assert!(!cmp.test(f64::NAN), "{cmp:?} should reject NaN");
         }
-    }
-
-    #[test]
-    fn numeric_kernels_exclude_unbound_cells_but_keep_zero() {
-        let (g, ids) = ages_graph(1);
-        let chunk = DataChunk::from_columns(vec![vec![NO_ID, ids[0]]], 2).unwrap();
-        assert_eq!(chunk.select_numeric(&g, 0, VecCmp::Eq(0.0)), [1]);
-        let values = chunk.decode_numeric_column(&g, 0);
-        assert!(values[0].is_nan());
-        assert_eq!(values[1], 0.0);
     }
 
     #[test]

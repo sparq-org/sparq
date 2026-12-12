@@ -117,7 +117,7 @@ fn estimate_flat(
     }
     #[cfg(feature = "value-join")]
     if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
-        let (pat_filters, residual) = split_sargable(patterns, _filters);
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters);
         if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
             if let Some(label) = _dry_label {
                 plan.describe(graph, label);

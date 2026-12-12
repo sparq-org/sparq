@@ -592,106 +592,158 @@ fn result_cache_keys_on_semantic_capacity_limits() {
     assert!(cache.get_or_eval(&graph, dated.query(), 0, &years).is_err());
 }
 
-#[test]
-fn year_limit_keeps_selective_numeric_scans_within_working_set() {
-    use std::fmt::Write;
-    let mut data = String::new();
-    for i in 0..5000 {
-        writeln!(data, "<urn:s{i}> <urn:amount> {i}.25 .").unwrap();
-    }
-    let graph = Graph::load_str(&data, "turtle").unwrap();
-    let body = "{ ?s <urn:amount> ?v FILTER(?v = 123.25) }";
-    let expected = oxrdf::NamedNode::new("urn:s123").unwrap();
-    for g in [&graph, &graph.fork().into_compressed()] {
-        for (max_rows, max_bytes) in [
-            (Some(100), None),
-            (None, Some(1024)),
-            (Some(100), Some(1024)),
-        ] {
-            let limits = QueryBudget {
-                max_rows,
-                max_bytes,
-                temporal_year_range: Some((1900, 2100)),
-                ..QueryBudget::unlimited()
-            };
-            for slice in ["", "LIMIT 1"] {
-                let q = format!("SELECT ?s {body} {slice}");
-                let result = sparq_engine::query_with_budget(g, &q, &limits).unwrap();
-                assert_eq!(result.rows, [vec![Some(expected.clone().into())]]);
-                assert_eq!(sparq_engine::count_with_budget(g, &q, &limits).unwrap(), 1);
-                let json: serde_json::Value = serde_json::from_str(
-                    &sparq_engine::query_json_with_budget(g, &q, &limits).unwrap(),
-                )
-                .unwrap();
-                let rows = json["results"]["bindings"].as_array().unwrap();
-                assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0]["s"]["value"], expected.as_str());
-            }
-            assert!(sparq_engine::ask_with_budget(g, &format!("ASK {body}"), &limits).unwrap());
-            let agg = format!("SELECT (COUNT(*) AS ?n) {body}");
-            let result = sparq_engine::query_with_budget(g, &agg, &limits).unwrap();
-            assert_eq!(result.rows, [vec![Some(oxrdf::Literal::from(1).into())]]);
-        }
-    }
-}
+const PREFIXES: &str = "PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
 
 #[test]
-fn numeric_limit_checks_late_dates_only_on_matching_rows() {
-    let graph = Graph::load_str(
-        r#"<urn:ok> <urn:p> 1.25 ; <urn:listed> true ; <urn:cost> 1.25 .
-           <urn:date> <urn:cost> 2.25 .
-           <urn:date> <urn:p> "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> ."#,
-        "turtle",
-    )
-    .unwrap();
+fn second_filter_checks_year_before_limit_and_ask() {
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:> .\n");
+    for i in 0..50 {
+        writeln!(data, ":x{i} :year 9999 .").unwrap();
+    }
+    // Cross the capped evaluator's block boundary. Sorting on the inner
+    // comparison would move every failing year past the first block.
+    for i in 0..1500 {
+        writeln!(data, ":s{i} :year 2024 .").unwrap();
+    }
+    data.push_str(":s3 :amount 1.000000000000000001 .");
+    let graph = Graph::load_str(&data, "turtle").unwrap();
     let years = QueryBudget {
         temporal_year_range: Some((1900, 2100)),
         ..QueryBudget::unlimited()
     };
+    let body = r#"{
+        { ?s :year ?v FILTER(?v > 0) }
+        FILTER(STRDT(CONCAT(STR(?v), "-01-01"), xsd:date) < "2030-01-01"^^xsd:date)
+    }"#;
+    let select = format!("{PREFIXES}SELECT ?s {body} LIMIT 1");
+    let ask = format!("{PREFIXES}ASK {body}");
     for g in [&graph, &graph.fork().into_compressed()] {
-        let q = "SELECT ?s { ?s <urn:p> ?v FILTER(?v > 1) } LIMIT 1";
-        let err = sparq_engine::query_with_budget(g, q, &years).unwrap_err();
-        assert_eq!(err, "query evaluation capacity exceeded (temporal-year)");
-        // Both prices pass. Only the requested slice should be retained.
-        let one = QueryBudget {
-            max_rows: Some(1),
-            ..years.clone()
-        };
-        let q = "SELECT ?s { ?s <urn:cost> ?v FILTER(?v > 1) } LIMIT 1";
-        assert_eq!(
-            sparq_engine::query_with_budget(g, q, &one)
-                .unwrap()
-                .rows
-                .len(),
-            1
-        );
-
-        // The price scan itself is numeric, but its consumer can still fail.
-        for consumer in [
-            "BIND(IF(?s = <urn:ok>, 1, YEAR(?date)) AS ?y)",
-            "OPTIONAL { ?s <urn:cost> ?v FILTER(?s = <urn:ok> || YEAR(?date) > 0) }",
+        for error in [
+            sparq_engine::query_with_budget(g, &select, &years).unwrap_err(),
+            sparq_engine::query_json_with_budget(g, &select, &years).unwrap_err(),
+            sparq_engine::count_with_budget(g, &select, &years).unwrap_err(),
+            sparq_engine::ask_with_budget(g, &ask, &years).unwrap_err(),
         ] {
-            let q =
-                format!("SELECT ?s {{ {{ ?s <urn:cost> ?v FILTER(?v > 1) }} {consumer} }} LIMIT 1")
-                    .replace(
-                        "?date",
-                        r#""3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#,
-                    );
-            let err = sparq_engine::query_with_budget(g, &q, &years).unwrap_err();
-            assert_eq!(err, "query evaluation capacity exceeded (temporal-year)");
+            assert_eq!(error, "query evaluation capacity exceeded (temporal-year)");
         }
-        for body in [
-            "?s <urn:p> ?v ; <urn:listed> true",
-            "{ ?s <urn:p> ?v FILTER(?s = <urn:ok>) }",
-        ] {
-            let q = format!("SELECT ?s {{ {body} FILTER(?v > 1) }} LIMIT 1");
+    }
+}
+
+fn one_match(
+    g: &Graph,
+    limits: &QueryBudget,
+    projection: &str,
+    body: &str,
+    slice: &str,
+) -> Vec<Option<oxrdf::Term>> {
+    let q = format!("{PREFIXES}SELECT {projection} {{ {body} }} {slice}");
+    let mut rows = sparq_engine::query_with_budget(g, &q, limits).unwrap().rows;
+    assert_eq!(rows.len(), 1, "{q}");
+    assert_eq!(
+        sparq_engine::count_with_budget(g, &q, limits).unwrap(),
+        1,
+        "{q}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&sparq_engine::query_json_with_budget(g, &q, limits).unwrap())
+            .unwrap();
+    assert_eq!(
+        json["results"]["bindings"].as_array().unwrap().len(),
+        1,
+        "{q}"
+    );
+    let ask = format!("{PREFIXES}ASK {{ {body} }}");
+    assert!(
+        sparq_engine::ask_with_budget(g, &ask, limits).unwrap(),
+        "{ask}"
+    );
+    rows.pop().unwrap()
+}
+
+#[test]
+fn working_set_limits_keep_bounded_scans_joins_and_captures() {
+    use std::fmt::Write;
+    let mut data = String::from("@prefix : <urn:> .\n");
+    for i in 0..5000 {
+        writeln!(data, ":s{i} :amount {i}.25 .").unwrap();
+    }
+    for i in 0..300 {
+        writeln!(data, ":s{i} :listed true .").unwrap();
+    }
+    data.push_str(":watch :target 1.25 .");
+    let graph = Graph::load_str(&data, "turtle").unwrap();
+    let expected = Some(oxrdf::NamedNode::new("urn:s123").unwrap().into());
+    for g in [&graph, &graph.fork().into_compressed()] {
+        for (max_rows, max_bytes) in [(Some(100), None), (None, Some(1024))] {
+            let limits = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..QueryBudget::unlimited()
+            };
+            let cast = "{ ?s :amount ?v FILTER(?v > 0) } BIND(xsd:decimal(?v) AS ?k)";
+            let row = one_match(g, &limits, "?s ?k", cast, "LIMIT 1");
+            let Some(oxrdf::Term::NamedNode(subject)) = &row[0] else {
+                panic!("missing subject")
+            };
+            let amount = format!("{}.25", subject.as_str().strip_prefix("urn:s").unwrap());
             assert_eq!(
-                sparq_engine::query_with_budget(g, &q, &years)
-                    .unwrap()
-                    .rows
-                    .len(),
-                1
+                row[1],
+                Some(oxrdf::Literal::new_typed_literal(amount, oxrdf::vocab::xsd::DECIMAL).into())
             );
+
+            let nested = "{ ?s :amount ?v FILTER(xsd:decimal(?v) > 0) } FILTER(?v = 123.25)";
+            assert_eq!(
+                one_match(g, &limits, "?s", nested, ""),
+                std::slice::from_ref(&expected)
+            );
+            for inner in [
+                "{ SELECT (COUNT(*) AS ?n) { ?s :amount ?v } } FILTER(?n > 0)",
+                "?s :amount ?v FILTER(?v < 10)",
+            ] {
+                let body = format!(":watch :target ?v FILTER EXISTS {{ {inner} }}");
+                let row = one_match(g, &limits, "?v", &body, "");
+                assert_eq!(
+                    row[0],
+                    Some(
+                        oxrdf::Literal::new_typed_literal("1.25", oxrdf::vocab::xsd::DECIMAL)
+                            .into()
+                    )
+                );
+            }
+            let years = QueryBudget {
+                temporal_year_range: Some((1900, 2100)),
+                ..limits.clone()
+            };
+            let strict = QueryBudget {
+                strict_numeric_capacity: true,
+                ..limits
+            };
+            for budget in [&years, &strict] {
+                let row = one_match(
+                    g,
+                    budget,
+                    "?s ?k",
+                    "?s :amount ?v BIND(STR(?s) AS ?k)",
+                    "LIMIT 1",
+                );
+                assert!(row[1].is_some());
+            }
+            for body in [
+                "?s :amount ?v FILTER(?v = 123.25)",
+                "?s :amount ?v ; :listed true FILTER(?v = 123.25)",
+                "{ ?s :amount ?v FILTER(isNumeric(?v)) } FILTER(?v = 123.25)",
+            ] {
+                for slice in ["", "LIMIT 1"] {
+                    assert_eq!(
+                        one_match(g, &years, "?s", body, slice),
+                        std::slice::from_ref(&expected)
+                    );
+                }
+                let agg = format!("{PREFIXES}SELECT (COUNT(*) AS ?n) {{ {body} }}");
+                let result = sparq_engine::query_with_budget(g, &agg, &years).unwrap();
+                assert_eq!(result.rows, [vec![Some(oxrdf::Literal::from(1).into())]]);
+            }
         }
     }
 }

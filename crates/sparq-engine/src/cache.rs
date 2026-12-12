@@ -318,7 +318,7 @@ fn eval(
     exec::budget::with_budget(budget, || {
         let _query_base = exec::set_query_base(query.base_iri().map(|b| b.as_str()));
         match query {
-            Query::Select { pattern, .. } => exec::eval_select(graph, pattern),
+            Query::Select { pattern, .. } => exec::eval_select_query(graph, pattern),
             Query::Ask { pattern, .. } => Ok(QueryResult {
                 vars: Vec::new(),
                 rows: if exec::eval_ask(graph, pattern)? {

@@ -1,5 +1,20 @@
 use super::*;
 
+/// Match the complete SELECT before entering the recursive evaluator.
+/// CONSTRUCT, DESCRIBE and UPDATE also use eval_select for their inputs.
+pub(crate) fn eval_select_query(
+    graph: &Graph,
+    pattern: &GraphPattern,
+) -> Result<QueryResult, String> {
+    if let Some(plan) = projected_range(pattern) {
+        if let Some(b) = try_single_scan(graph, plan.pattern, Some(plan.filter()), None, None)? {
+            let local = LocalVocab::for_dataset(graph);
+            return materialise_select(graph, &local, project_bindings(b, plan.variables));
+        }
+    }
+    eval_select(graph, pattern)
+}
+
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
@@ -181,11 +196,15 @@ pub(super) fn single_pattern_scan_json_emit(
         return None;
     }
     // Only pushed-down numeric or temporal comparisons can run inside the scan.
-    let (pat_filters, residual) = split_sargable(&patterns, &filters);
-    if !residual.is_empty() {
-        return None;
-    }
-    let filt: Option<(usize, ScanCmp)> = pat_filters[0];
+    let filt = if let Some(plan) = projected_range(pattern) {
+        Some(plan.filter())
+    } else {
+        let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
+        if !residual.is_empty() {
+            return None;
+        }
+        pat_filters[0]
+    };
 
     let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0]).ok()?;
     if !distinct_pattern_vars(&pos_vars) {
@@ -264,9 +283,9 @@ pub(super) fn single_pattern_scan_json_emit(
             return ControlFlow::Break(());
         }
         let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
-        let matching = |filter: &mut Option<(usize, ScanCmp)>, row: &[Id; 3]| {
+        let matching = |row: &[Id; 3]| {
             let spo = scan.to_spo(row);
-            filter.as_mut().is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[*pos]))
+            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
                 .then_some(spo)
         };
 
@@ -285,8 +304,7 @@ pub(super) fn single_pattern_scan_json_emit(
                         let mut n = 0;
                         let mut fragment = String::new();
                         if !limits.hit(0) {
-                            let mut filter = filt;
-                            for spo in part.iter().filter_map(|row| matching(&mut filter, row)) {
+                            for spo in part.iter().filter_map(matching) {
                                 if n != 0 {
                                     fragment.push(',');
                                 }
@@ -314,12 +332,11 @@ pub(super) fn single_pattern_scan_json_emit(
             }
         }
 
-        let mut filter = filt;
         for (i, row) in rows.iter().enumerate() {
             if i != 0 && i & 1023 == 0 && budget::exhausted(written) {
                 return ControlFlow::Break(());
             }
-            let Some(spo) = matching(&mut filter, row) else { continue };
+            let Some(spo) = matching(row) else { continue };
             if written != 0 {
                 s.push(',');
             }
@@ -570,7 +587,7 @@ pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
-    if let Some(n) = try_count(graph, &simplified, None) {
+    if let Some(n) = try_count(graph, &simplified) {
         budget::check(0)?;
         return Ok(n > 0);
     }
@@ -620,7 +637,20 @@ pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
 /// projection / LIMIT — like QLever's lazy count) it short-circuits; otherwise it
 /// evaluates and counts the rows.
 pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, String> {
-    if let Some(n) = try_count(graph, pattern, None) {
+    if let Some(plan) = projected_range(pattern) {
+        let (pat, _, unsat) = prepare_pattern(graph, plan.pattern)?;
+        if unsat {
+            return Ok(0);
+        }
+        let scan = graph.store().scan_sorted(&pat, 2);
+        let (sort, rows) = pruned_scan_rows(&scan, &pat, Some(plan.filter()));
+        let col = scan.perm.order().iter().position(|&c| c == 2).unwrap();
+        if sort == Some(2) && rows.first().is_some_and(|row| dict::is_inline(row[col])) {
+            return Ok(rows.len());
+        }
+        return Ok(rows.iter().filter(|row| plan.range.test_id(graph, row[col])).count());
+    }
+    if let Some(n) = try_count(graph, pattern) {
         budget::check(0)?;
         return Ok(n);
     }
@@ -632,12 +662,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
 
 /// The solution count without materialising, for shapes whose count is exact from
 /// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
-/// An aggregate inside EXISTS passes its vocabulary for captured FILTER operands.
-pub(super) fn try_count(
-    graph: &Graph,
-    p: &GraphPattern,
-    local: Option<&LocalVocab>,
-) -> Option<usize> {
+pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -651,8 +676,8 @@ pub(super) fn try_count(
         return None; // empty-default view: the index ranges are not the active dataset
     }
     match p {
-        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner, local),
-        GraphPattern::Slice { inner, start, length } => try_count(graph, inner, local).map(|n| {
+        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner),
+        GraphPattern::Slice { inner, start, length } => try_count(graph, inner).map(|n| {
             let after_offset = n.saturating_sub(*start);
             length.map_or(after_offset, |l| after_offset.min(l))
         }),
@@ -660,8 +685,8 @@ pub(super) fn try_count(
         GraphPattern::LeftJoin { left, right, expression } => {
             count_leftjoin(graph, left, right, expression.as_ref())
         }
-        // Try a filtered scan, index range size or star count.
-        _ => count_pushdown(graph, p, local),
+        // A single-pattern, filter-free BGP: the range size is the exact count.
+        _ => count_pushdown(graph, p),
     }
 }
 

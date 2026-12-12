@@ -1270,7 +1270,7 @@ pub fn query_prepared_with_budget_detailed(
     exec::budget::with_query_budget(budget, semantics, || {
         let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
         let result = (|| match q {
-            Query::Select { pattern, .. } => exec::eval_select(graph, pattern),
+            Query::Select { pattern, .. } => exec::eval_select_query(graph, pattern),
             // ASK as a QueryResult: zero variables, and one (empty) row iff the pattern
             // is satisfiable — the standard "unit row" encoding of a boolean result.
             Query::Ask { pattern, .. } => Ok(QueryResult {

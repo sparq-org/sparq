@@ -406,14 +406,13 @@ pub(super) fn scan_to_bindings_from(
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),
     };
-    let mut filter = filter;
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
     // Per-row builder: apply the semi-join prefilter (if any) and the pushed-down
     // filter, then project (with the repeated-variable consistency check); `None`
     // drops the row.
-    let build_row = |filter: &mut Option<(usize, ScanCmp)>, row: &[Id; 3]| -> Option<Row> {
+    let build_row = |row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
         if !accepts(spo) {
             return None;
@@ -429,7 +428,7 @@ pub(super) fn scan_to_bindings_from(
             }
         }
         if let Some((fpos, cmp)) = filter {
-            if !cmp.test_id(graph, spo[*fpos]) {
+            if !cmp.test_id(graph, spo[fpos]) {
                 return None;
             }
         }
@@ -452,7 +451,7 @@ pub(super) fn scan_to_bindings_from(
     if crate::zk::enabled() {
         let kept: Vec<[Id; 3]> = scan_rows
             .iter()
-            .filter(|r| build_row(&mut filter, r).is_some())
+            .filter(|r| build_row(r).is_some())
             .map(|r| scan.to_spo(r))
             .collect();
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &kept, false);
@@ -462,7 +461,7 @@ pub(super) fn scan_to_bindings_from(
     #[cfg(feature = "parallel")]
     if limit.is_none() && scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        let rows: Vec<Row> = scan_rows.par_iter().map_with(filter, build_row).flatten_iter().collect();
+        let rows: Vec<Row> = scan_rows.par_iter().filter_map(build_row).collect();
         return Bindings { vars, rows, sorted_by };
     }
 
@@ -470,22 +469,18 @@ pub(super) fn scan_to_bindings_from(
     // allocate for the whole relation (the point of early termination).
     let cap = limit.map_or(scan_rows.len(), |n| n.min(scan_rows.len()));
     let mut rows: Vec<Row> = Vec::with_capacity(budget::cap_alloc(cap));
-    // A numeric comparison can encounter an out-of-range date after
-    // LIMIT. Keep testing the input in that case, without retaining more rows.
-    let check_tail = limit.is_some()
-        && matches!(filter, Some((_, ScanCmp::Num(_))))
-        && budget::temporal_capacity_active();
     for (i, row) in scan_rows.iter().enumerate() {
         // Coarse budget check every 4096 scanned rows.
         if i & 4095 == 0 && budget::exhausted(rows.len()) {
             break;
         }
-        if let Some(out) = build_row(&mut filter, row) {
-            if limit != Some(rows.len()) {
-                rows.push(out);
-            }
-            if !check_tail && limit == Some(rows.len()) {
-                break;
+        if let Some(out) = build_row(row) {
+            rows.push(out);
+            // LIMIT early-termination: stop scanning once we have enough rows.
+            if let Some(n) = limit {
+                if rows.len() >= n {
+                    break;
+                }
             }
         }
     }
@@ -666,7 +661,7 @@ pub(super) fn bind_join_from(
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
     pp: usize,
-    mut filt: Option<(usize, ScanCmp)>,
+    filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
@@ -737,8 +732,8 @@ pub(super) fn bind_join_from(
         };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
-            if let Some((fpos, cmp)) = &mut filt {
-                if !cmp.test_id(graph, pspo[*fpos]) {
+            if let Some((fpos, cmp)) = filt {
+                if !cmp.test_id(graph, pspo[fpos]) {
                     continue;
                 }
             }

@@ -395,7 +395,7 @@ fn render_flat(
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let (pat_filters, residual) = exec::split_sargable(patterns, filters);
+    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",

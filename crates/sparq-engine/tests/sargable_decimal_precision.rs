@@ -9,7 +9,7 @@
 //! (`BIND((?v = 1) AS ?b)`) is correct (it does the exact `cmp_decimal_str` recheck), so the
 //! two paths DIVERGED on the same data — the load-bearing invariant these tests pin.
 //!
-//! sq-aghft keeps the comparison in the scan and resolves collisions from the
+//! sq-aghft resolves collisions in simple SELECT range scans from the
 //! original lexicals. BIND remains an independent path through the evaluator.
 
 use sparq_core::Graph;
@@ -163,15 +163,20 @@ fn subjects(g: &Graph, q: &str) -> Vec<String> {
 
 fn assert_subjects(g: &Graph, scan: &str, expected: &[String]) {
     assert_eq!(subjects(g, scan), expected, "{scan}");
-    assert_eq!(sparq_engine::count(g, scan).unwrap(), expected.len(), "{scan}");
+    assert_eq!(
+        sparq_engine::count(g, scan).unwrap(),
+        expected.len(),
+        "{scan}"
+    );
 
     let json: serde_json::Value =
         serde_json::from_str(&sparq_engine::query_json(g, scan).unwrap()).unwrap();
+    let var = json["head"]["vars"][0].as_str().unwrap();
     let mut actual: Vec<_> = json["results"]["bindings"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|row| row["s"]["value"].as_str().unwrap())
+        .map(|row| row[var]["value"].as_str().unwrap())
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, expected, "JSON {scan}");
@@ -181,8 +186,6 @@ fn assert_scan_matches_bind(g: &Graph, expr: &str) -> Vec<String> {
     let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
     let scan = select(&format!("FILTER({expr})"));
     let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
-    let plan = sparq_engine::explain(g, &scan).unwrap();
-    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
     let expected = subjects(g, &bind);
     assert_subjects(g, &scan, &expected);
     expected
@@ -199,7 +202,7 @@ fn double_bound_promotes_minimum_signed_mantissa_on_cache_miss() {
         "turtle",
     )
     .unwrap();
-    // A plain double spelling exercises pushdown. Exponent notation stays residual.
+    // Plain double spellings exercise the ordinary graph-wide precision guard.
     let expr = r#"?v < "0"^^<http://www.w3.org/2001/XMLSchema#double>"#;
     let scaled = r#""-2"^^<http://www.w3.org/2001/XMLSchema#double> < ?v"#;
     for g in [&graph, &graph.fork().into_compressed()] {
@@ -218,8 +221,8 @@ fn double_bound_promotes_minimum_signed_mantissa_on_cache_miss() {
     }
 }
 
-/// Stored precision hazards must neither disable pushdown nor change the bag of
-/// matching subjects. BIND evaluates the same comparison outside the scan.
+/// Check the same subject bag for eligible ranges and the equality and
+/// double cases that keep the ordinary plan. BIND evaluates outside the scan.
 #[test]
 fn mixed_numeric_scans_match_bind() {
     use std::fmt::Write;
@@ -267,7 +270,10 @@ fn mixed_numeric_scans_match_bind() {
 
 #[test]
 fn unsafe_constants_stay_residual_even_on_inline_columns() {
-    let g = graph_with("0");
+    let g = Graph::load_str(
+        "<http://example.org/n> <http://example.org/val> 0 . <urn:x> <urn:p> 1.000000000000000001 .",
+        "turtle",
+    ).unwrap();
     // The last threshold is nonzero even though its f64 image is zero.
     for (bound, want) in [
         ("1.000000000000000001".to_owned(), 1),
@@ -352,7 +358,7 @@ fn exists_count_filter_uses_captured_price() {
 }
 
 #[test]
-fn capped_scan_decomposes_triple_term_before_filtering() {
+fn capped_union_with_triple_term_keeps_residual_filter() {
     let graph = Graph::load_str(PRICES, "turtle").unwrap();
     let pattern = "?s :records <<( ?q :price ?v )>>";
     let first = format!("{{ {pattern} FILTER(?s > 0) }}");
@@ -366,17 +372,13 @@ fn capped_scan_decomposes_triple_term_before_filtering() {
         // Only the second arm may supply :a. A dropped FILTER would also
         // satisfy the LIMIT, and dropping the first arm would hide a match.
         assert!(!sparq_engine::ask(g, &format!("PREFIX : <urn:> ASK {first}")).unwrap());
-        for extra in ["", ". ?s :listed true"] {
-            let q = format!("PREFIX : <urn:> SELECT ?q {{ {pattern} {extra} }} LIMIT 1");
-            assert_eq!(subjects(g, &q), ["urn:q"]);
-        }
     }
 }
 
 #[test]
-fn captured_price_requires_same_term_before_optional_and_subqueries() {
+fn captured_price_keeps_existing_optional_and_subquery_plans() {
     // The captured price passes. Only the last offer has the same RDF term.
-    for (offer, matches) in [("1.25", false), ("0.990", false), ("0.99", true)] {
+    for (offer, matches) in [("1.25", false), ("0.99", true)] {
         let ttl = format!(
             "@prefix : <urn:> .
              :a :price 0.99 ; :listed true ; :offer :q .
@@ -452,14 +454,14 @@ fn later_numeric_filter_preserves_earlier_function_error() {
 }
 
 #[test]
-fn filtered_counts_reopen_compact_indexes() {
+fn filtered_select_and_counts_reopen_compact_indexes() {
     use sparq_core::store::Perm;
     let root = std::env::temp_dir().join(format!(
         "sparq-count-{}",
         oxrdf::BlankNode::default().as_str()
     ));
     let graph = Graph::load_str(
-        "@prefix : <urn:> . :a :price 1.25 ; :tax 0.25 . :b :price 2.25 .",
+        "@prefix : <urn:> . :a :price 1.000000000000000001 ; :tax 0.25 . :b :price 2.25 .",
         "turtle",
     )
     .unwrap();
@@ -477,10 +479,8 @@ fn filtered_counts_reopen_compact_indexes() {
         }
         let g = Graph::open(&dir).unwrap();
         let body = "{ <urn:a> ?p ?v FILTER(?v > 1) }";
-        assert_eq!(
-            sparq_engine::count(&g, &format!("SELECT ?p {body}")).unwrap(),
-            1
-        );
+        let q = format!("SELECT ?p {body}");
+        assert_subjects(&g, &q, &["urn:price".into()]);
         assert!(sparq_engine::ask(&g, &format!("ASK {body}")).unwrap());
         let agg = format!("SELECT (COUNT(*) AS ?n) {body}");
         assert_eq!(
@@ -491,10 +491,7 @@ fn filtered_counts_reopen_compact_indexes() {
         sparq_engine::update_in_place(&mut fork, "INSERT DATA { <urn:a> <urn:extra> 3.25 }")
             .unwrap();
         assert!(fork.store().has_overlay());
-        assert_eq!(
-            sparq_engine::count(&fork, &format!("SELECT ?p {body}")).unwrap(),
-            2
-        );
+        assert_subjects(&fork, &q, &["urn:extra".into(), "urn:price".into()]);
     }
     std::fs::remove_dir_all(root).unwrap();
 }

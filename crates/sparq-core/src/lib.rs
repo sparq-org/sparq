@@ -131,14 +131,17 @@ pub struct Graph {
     /// Lazy sparse exact keys. Fraction offsets borrow dictionary storage;
     /// no extra allocation is made for graphs that never query a temporal value.
     exact_temporals: std::sync::OnceLock<rustc_hash::FxHashMap<Id, temporal::ExactCacheCell>>,
-    /// Memoised dictionary property for [`Self::has_high_precision_decimal`].
-    /// The low two bits encode `0` = unknown, `1` = absent, `2` = present.
-    /// The upper bits hold the highest ID checked for an absent result. One
-    /// atomic gives forks a consistent snapshot during initialization.
+    /// (sq-lr2ii) Memoised guard against the engine's f64 sargable-FILTER fast
+    /// path deciding a comparison wrongly for an f64-inexact decimal or an uncached
+    /// valid exact numeric. The low two bits encode `0` = not computed, `1` = safe,
+    /// `2` = unsafe (decline pushdown). The upper bits hold the highest dictionary ID
+    /// proved safe. Packing both into one atomic gives forks a consistent snapshot,
+    /// even while another reader initializes the memo. A safe memo checks only appended
+    /// IDs on growth; an unsafe verdict is sticky because terms are never removed.
+    /// Interior-mutable so a shared `&Graph` can populate this correctness gate.
     high_precision_decimal: std::sync::atomic::AtomicU64,
-    /// Whether the dictionary holds a cached `xsd:float` literal (`0` = not computed,
-    /// `1` = absent, `2` = present). Dictionary growth resets only negative results.
-    /// Filled lazily by
+    /// Whether the graph holds any `xsd:float` literal (`0` = not computed,
+    /// `1` = absent, `2` = present); reset on dictionary growth. Filled lazily by
     /// [`has_float_literal`](Self::has_float_literal).
     float_literal: std::sync::atomic::AtomicU8,
     /// Named graphs (each a self-contained `Graph`), keyed by their name term. Empty for the
@@ -955,8 +958,11 @@ fn numeric_of(term: &Term) -> f64 {
     }
 }
 
-/// Checks the significant digits of a cached decimal for
-/// [`Graph::has_high_precision_decimal`].
+/// (sq-lr2ii) `true` iff dict id `id` is an `xsd:decimal` literal whose lexical
+/// form carries MORE than 15 significant digits — i.e. its f64 image may be inexact, so the
+/// engine's f64 sargable FILTER fast path is unsafe for it. Only `xsd:decimal` is checked:
+/// integer exactness is handled by the engine's constant-side guard and float/double values
+/// are their own f64. See [`Graph::has_high_precision_decimal`].
 fn is_high_precision_decimal(dict: &Dict, id: Id) -> bool {
     matches!(dict.term_parts(id),
         dict::TermParts::Lit { value, datatype, lang: None }
@@ -3505,15 +3511,28 @@ impl Graph {
         }
     }
 
-    /// Whether the dictionary contains a valid integer or decimal missing from
-    /// the numeric cache, or a cached `xsd:decimal` with more than 15 significant
-    /// digits. Ill-typed literals and floating-point values do not set this flag.
+    /// `true` if the graph holds a valid integer/decimal literal missing from the
+    /// numeric cache, or a cached `xsd:decimal` with more than 15 significant digits.
+    /// Missing entries include valid values beyond the arithmetic tower: a cache-only
+    /// scan would drop them before the exact evaluator can compare their lexicals.
+    /// A high-precision decimal is a value the f64 `numerics` cache cannot represent exactly,
+    /// so the engine's f64-based sargable FILTER fast path could decide `=`/`<`/`>`/`<=`/`>=`
+    /// WRONGLY for it (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0` with the
+    /// constant `1`, yet is not equal to it). The engine consults this at the sargable-decision
+    /// point to DECLINE that fast path and fall back to the exact general evaluator; a graph
+    /// without any such literal keeps the fast path (a decimal of `<= 15` significant digits
+    /// round-trips through f64 unambiguously, and a large-integer collision needs a `> 15`-digit
+    /// CONSTANT, which the engine already declines). Cached integers are exempt: their
+    /// exactness is the constant-side guard's job. Float/double values are their own f64;
+    /// ill-typed exact literals do not set this flag.
     ///
-    /// The first call scans dictionary IDs until it finds a match. Forks inherit
-    /// the cached result. After a negative result, updates check only appended IDs.
-    /// A positive result persists because deleting triples leaves dictionary entries
-    /// intact. The query engine resolves numeric FILTER comparisons per scanned ID
-    /// independently of this property.
+    /// Memoised (see `high_precision_decimal`): the first call scans the graph's dictionary
+    /// once (short-circuiting on the first offender); later calls are an atomic load. Forks
+    /// inherit the memo. When a delta appends terms to a graph proved safe, only the new IDs
+    /// are checked, retaining the scanned-prefix watermark. This is
+    /// a conservative, graph-wide gate — one offending literal declines the numeric fast path for
+    /// every comparison on the graph — chosen for safety (correctness is never at risk; only the
+    /// pushdown optimisation is skipped for affected graphs).
     #[inline]
     pub fn has_high_precision_decimal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3524,6 +3543,7 @@ impl Graph {
         }
     }
 
+    // Keep dictionary inspection out of the warmed numeric scan eligibility path.
     #[cold]
     fn compute_high_precision_decimal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3544,10 +3564,14 @@ impl Graph {
         found
     }
 
-    /// Whether the dictionary contains a cached `xsd:float` literal. The first
-    /// call scans dictionary IDs until it finds a match. A positive result persists.
-    /// After a negative result, dictionary growth invalidates the memo and the
-    /// next call checks the whole dictionary.
+    /// `true` if the graph holds any `xsd:float` literal. The engine's f64 sargable-FILTER
+    /// fast path compares a scanned value against the constant as two `f64`s, but XPath
+    /// compares an `xs:float` against an integer/decimal constant in the FLOAT tier (the
+    /// constant rounded to `f32`): `"0.1"^^xsd:float = 0.1` is true although the two `f64`
+    /// images differ. The engine consults this to decline that fast path for a constant the
+    /// float tier would round (one not exactly an `f32`). Memoised and reset when the
+    /// dictionary grows; unlike [`has_high_precision_decimal`](Self::has_high_precision_decimal),
+    /// this guard recomputes over the whole dictionary.
     pub fn has_float_literal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         match self.float_literal.load(Relaxed) {
@@ -14650,7 +14674,8 @@ mod tests {
         assert_eq!(decimal_significant_digits("abc"), usize::MAX);
     }
 
-    /// Cached `xsd:decimal` values with > 15 significant digits set the flag.
+    /// sq-lr2ii — `has_high_precision_decimal` is the engine's sargable-safety gate:
+    /// Cached `xsd:decimal` values with > 15 significant digits set the guard.
     /// Cached integers past 2^53, floats/doubles, and <=15-digit decimals do not.
     #[test]
     fn has_high_precision_decimal_flags_only_inexact_decimals() {

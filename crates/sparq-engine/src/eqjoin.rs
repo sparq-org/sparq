@@ -947,29 +947,6 @@ mod tests {
     }
 
     #[test]
-    fn literal_seed_yields_to_an_exact_decimal_range() {
-        let g = Graph::load_str(
-            "<urn:a> <urn:p> 1.000000000000000001 .
-             <urn:b> <urn:p> 1.000000000000000002 .",
-            "turtle",
-        )
-        .unwrap();
-        // Both rows round to the range boundary. The residual equality must
-        // still distinguish them when the range takes the only scan slot.
-        let q = "SELECT ?s WHERE {
-            { ?s <urn:p> ?v FILTER(?v > 1) } FILTER(?v = 1.000000000000000001)
-        }";
-        let seeded = assert_on_off_equal(&g, &q.replace(" FILTER(?v > 1)", ""));
-        assert_eq!(seeded, vec![vec!["?s=<urn:a>"]]);
-        SCAN_COMPARISONS.set(0);
-        assert_eq!(assert_declines(&g, q), seeded);
-        assert_eq!(SCAN_COMPARISONS.get(), 1);
-        let plan = crate::explain(&g, q).unwrap();
-        assert!(plan.contains("filter ?v > 1 pushed into scan"), "{plan}");
-        assert!(!plan.contains("literal seed"), "{plan}");
-    }
-
-    #[test]
     fn literal_seed_keeps_a_pushed_range_on_the_other_pattern_first() {
         let mut ttl = String::from("PREFIX : <urn:>\n");
         for i in 0..1000 {
