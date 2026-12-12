@@ -295,7 +295,7 @@ impl Compiler {
             request_digest: request.digest(),
             input_commitment,
             signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
+            result: presentation.result.encode_for_plan(&plan)?,
         };
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,
@@ -346,7 +346,6 @@ impl Compiler {
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
     ) -> Result<Answer, Error> {
-        let encoder = &SuiteEncoder;
         let envelope = request.envelope_inputs()?;
         if request.stored().audience() != expected_audience {
             return Err(Error::Invalid("request audience".into()));
@@ -368,7 +367,7 @@ impl Compiler {
             request_digest: request.digest(),
             input_commitment: presentation.input_commitment,
             signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
+            result: presentation.result.encode_for_plan(&plan)?,
         };
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,

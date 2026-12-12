@@ -27,6 +27,8 @@ mod paths;
 use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
 
+pub(crate) const MAX_PARAMETERS: usize = 1024;
+
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
     let capacity = bounds.capacity()?;
@@ -47,13 +49,17 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             "FROM".into()
         }));
     }
-    let (pattern, form) = match parsed {
+    let (mut pattern, form) = match parsed {
         spargebra::Query::Select { pattern, .. } => (pattern, ResultForm::Select),
         spargebra::Query::Ask { pattern, .. } => (pattern, ResultForm::Ask),
         spargebra::Query::Construct { .. } => return Err(Error::Unsupported("CONSTRUCT".into())),
         spargebra::Query::Describe { .. } => return Err(Error::Excluded("DESCRIBE".into())),
     };
     n0::check_exclusions(&pattern)?;
+    let mut disclosure = crate::disclosure::Disclosure::default();
+    if form == ResultForm::Select {
+        disclosure.order = crate::disclosure::order(&mut pattern)?;
+    }
     let mut builder = Builder {
         plan: Plan {
             bounds,
@@ -66,9 +72,11 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             variable_names: vec![],
             result: 0,
             form,
+            disclosure,
         },
     };
     builder.plan.result = builder.pattern(&pattern, true)?;
+    builder.plan.split_disclosure();
     Ok(builder.plan)
 }
 
@@ -90,8 +98,18 @@ impl Builder {
         self.plan.parameters.push(parameter);
         id
     }
-    fn push(&mut self, operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
-        if self.plan.nodes.len() >= 256 || variables.len() > 16 || self.plan.parameters.len() > 1024
+    fn push(&mut self, mut operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+        // All FILTER paths, including optimized GRAPH scans, arrive here.
+        match &mut operator {
+            Operator::Filter(_, expr) => crate::disclosure::fold(expr, &mut self.plan),
+            Operator::Closed(crate::plan_closed::ClosedOperator::Filter { predicate, .. }) => {
+                crate::disclosure::fold_closed(predicate, &mut self.plan);
+            }
+            _ => (),
+        }
+        if self.plan.nodes.len() >= 256
+            || variables.len() > 16
+            || self.plan.parameters.len() > MAX_PARAMETERS
         {
             return Err(Error::Capacity("plan structure".into()));
         }
@@ -174,7 +192,7 @@ impl Builder {
                     .collect();
                 self.push(Operator::Project(input), schema)
             }
-            G::Distinct { inner } => {
+            G::Distinct { inner } | G::Reduced { inner } => {
                 let input = self.pattern(inner, outer)?;
                 self.push(Operator::Distinct(input), self.schema(input))
             }
@@ -229,7 +247,6 @@ impl Builder {
                     G::Extend { .. } => "BIND / SELECT expression",
                     G::Minus { .. } => "MINUS",
                     G::OrderBy { .. } => "ORDER BY",
-                    G::Reduced { .. } => "REDUCED",
                     G::Group { .. } => "GROUP BY / aggregate / HAVING",
                     G::Lateral { .. } => "LATERAL",
                     _ => unreachable!("handled operator"),

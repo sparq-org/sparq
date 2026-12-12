@@ -306,7 +306,12 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             )
             .unwrap(),
             Operator::Distinct(a) => {
-                writeln!(source, "    ops_core::distinct(t{a}, t{i});").unwrap()
+                let gadget = if i == plan.result as usize && plan.released_set() {
+                    "released_set"
+                } else {
+                    "distinct"
+                };
+                writeln!(source, "    ops_core::{gadget}(t{a}, t{i});").unwrap()
             }
             Operator::Filter(a, expr) => {
                 let read_columns = read_columns(expr, &plan.nodes[*a as usize].output.variables);
@@ -379,6 +384,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let result = plan.result;
     match plan.form {
         ResultForm::Ask => writeln!(source, "    ops_core::ask(t{result}, result);").unwrap(),
+        ResultForm::Select if plan.released_set() => {
+            writeln!(source, "    core::table::assert_ordered(t{result}, result);").unwrap()
+        }
         ResultForm::Select => writeln!(source, "    ops_core::select(t{result}, result);").unwrap(),
     }
     let binder = match plan.form {
@@ -430,30 +438,13 @@ fn source_key_checks() -> bool {
 /// Static variable columns consumed by an expression, checked on its entire input.
 /// Parameter cells are public and reconstructed by the verifier from the request.
 pub(crate) fn read_columns(expr: &Expr, schema: &[Var]) -> Vec<usize> {
-    fn collect(expr: &Expr, schema: &[Var], columns: &mut std::collections::BTreeSet<usize>) {
-        match expr {
-            Expr::Term(Slot::Variable(v)) => {
-                // An absent variable remains unbound in the expression VM.
-                if let Some(column) = schema.iter().position(|a| a == v) {
-                    columns.insert(column);
-                }
-            }
-            Expr::Term(Slot::Parameter(_)) => {}
-            Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-                collect(a, schema, columns);
-                collect(b, schema, columns);
-            }
-            Expr::Not(a) | Expr::InList { value: a, .. } => collect(a, schema, columns),
-            Expr::In(a, list) => {
-                collect(a, schema, columns);
-                for b in list {
-                    collect(b, schema, columns);
-                }
-            }
-        }
-    }
     let mut columns = std::collections::BTreeSet::new();
-    collect(expr, schema, &mut columns);
+    expr.visit_variables(&mut |v| {
+        // An absent variable remains unbound in the expression VM.
+        if let Some(column) = schema.iter().position(|&a| a == v) {
+            columns.insert(column);
+        }
+    });
     columns.into_iter().collect()
 }
 
@@ -487,21 +478,9 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
 /// not key-checked; it compares with those constants as a type error, exactly as SPARQL.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
     fn all(e: &Expr, out: &mut BTreeMap<Var, u32>) {
-        match e {
-            Expr::Term(Slot::Variable(v)) => {
-                out.insert(*v, READ_ALL);
-            }
-            Expr::Term(Slot::Parameter(_)) => {}
-            Expr::Compare(_, a, b) | Expr::And(a, b) | Expr::Or(a, b) => {
-                all(a, out);
-                all(b, out);
-            }
-            Expr::Not(a) | Expr::InList { value: a, .. } => all(a, out),
-            Expr::In(a, list) => {
-                all(a, out);
-                list.iter().for_each(|b| all(b, out));
-            }
-        }
+        e.visit_variables(&mut |v| {
+            out.insert(v, READ_ALL);
+        });
     }
     let mut add = |v: Var, bits: u32| *out.entry(v).or_insert(0) |= bits;
     match expr {

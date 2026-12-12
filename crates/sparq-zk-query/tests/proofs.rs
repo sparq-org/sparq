@@ -2004,3 +2004,151 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn released_checks_complete_the_native_proof() {
+    let Some(gate) = support::gate(
+        "released_checks_complete_the_native_proof",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    for query in [
+        "SELECT DISTINCT ?k (?k = 'a'@en AS ?same)
+         WHERE { ?s <urn:p> 1 VALUES ?k { 'a'@en 'b'@en } } ORDER BY DESC(?k)",
+        "SELECT DISTINCT ?age (?age >= 2 AS ?adult) (?age AS ?copy) (2 > 1 AS ?yes)
+         WHERE { ?s <urn:p> ?age FILTER(1 < 2) } ORDER BY DESC(?age)",
+    ] {
+        check_native_release(query);
+    }
+    support::complete(gate);
+}
+
+fn check_native_release(query: &str) {
+    use sparq_zk_compose::driver::ProgramProver;
+    use sparq_zk_query::{codegen, credential, interp, witness};
+    let tmp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let crs = std::env::temp_dir().join("sparq_noir_query_crs");
+    let compiler = Compiler::new(tmp.path(), &zk).unwrap().with_crs_path(&crs);
+    let prepared = compiler.prepare(query, B).unwrap();
+    let plan = &prepared.plan;
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let request = authenticated_request(
+        stored(&prepared, query, 7, "urn:verifier", None),
+        B,
+        prepared.verification_key.clone(),
+    )
+    .unwrap();
+    let data = fixture();
+    let terms = &[integer(1), integer(2)];
+    let presentation = compiler
+        .prove(&request, &data, terms, &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    let store = Store::default();
+    let audience = id("urn:verifier");
+    let check = |p: &sparq_zk_query::method::Presentation| {
+        compiler.verify(&request, p, &FixtureEncoder, &audience, &store, || NOW)
+    };
+    for col in 0..plan.released_variables().len() {
+        let mut changed = presentation.clone();
+        let Answer::Select { rows, .. } = &mut changed.result else {
+            unreachable!()
+        };
+        let reason = if col == 0 {
+            rows.reverse();
+            "result order"
+        } else {
+            rows[0][col] = None;
+            "released expression"
+        };
+        assert_eq!(check(&changed).unwrap_err(), Error::Invalid(reason.into()));
+    }
+
+    let policy = canonical_policy();
+    let evaluate = |digest| {
+        let dataset =
+            credential::assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
+        interp::evaluate_dataset(plan, &dataset, &FixtureEncoder).unwrap()
+    };
+    let render = |trace: &interp::Trace, digest| {
+        witness::prover_toml_enveloped(
+            plan,
+            &data,
+            trace,
+            digest,
+            [3; 32],
+            witness::EnvelopeInput {
+                policy: &policy,
+                evidence: &Default::default(),
+                revealed: None,
+            },
+        )
+        .unwrap()
+    };
+    let pkg = codegen::generate(plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&pkg);
+    let prover = ProgramProver::new(&workspace.0, &pkg.name)
+        .unwrap()
+        .with_crs_path(&crs);
+    let digest = request.digest();
+    let trace = evaluate(digest);
+    fixture_support::assert_digest_refused(
+        &prover,
+        &render(&trace, digest),
+        &render(&evaluate([8; 32]), [8; 32]),
+    );
+    let mut changed = trace.clone();
+    changed.tables[0].rows.pop().unwrap();
+    fixture_support::assert_execution_refused(
+        &prover,
+        &render(&changed, digest),
+        "missing_input",
+        "scan completeness or capacity",
+    );
+    let mut changed = trace.clone();
+    let interp::ResultValue::Select { rows, .. } = &mut changed.result else {
+        unreachable!()
+    };
+    rows.pop();
+    fixture_support::assert_execution_refused(
+        &prover,
+        &render(&changed, digest),
+        "missing_result",
+        "operator length",
+    );
+
+    // Both inclusions still hold with a repeated binding. Verify that proof
+    // independently, then submit the matching repeated RDF answer.
+    let mut changed = trace;
+    let table = &mut changed.tables[plan.result_node() as usize].rows;
+    table.insert(0, table[0].clone());
+    let interp::ResultValue::Select { rows, .. } = &mut changed.result else {
+        unreachable!()
+    };
+    rows.insert(0, rows[0].clone());
+    let repeated_answer = Answer::release(&changed.result, plan, terms, &FixtureEncoder).unwrap();
+    let proof = prover
+        .prove(&render(&changed, digest), tmp.path(), "duplicate")
+        .unwrap();
+    assert!(prover
+        .verify_with(
+            &proof.proof,
+            &proof.public_inputs,
+            &prepared.verification_key,
+            tmp.path()
+        )
+        .unwrap());
+    let mut repeated = presentation.clone();
+    repeated.proof = proof.proof;
+    repeated.result = repeated_answer;
+    assert_eq!(
+        check(&repeated).unwrap_err(),
+        Error::Invalid("duplicate released binding".into())
+    );
+    assert!(store.0.lock().unwrap().is_empty());
+    assert_eq!(check(&presentation).unwrap(), presentation.result);
+}

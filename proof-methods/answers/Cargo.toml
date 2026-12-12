@@ -1,0 +1,35 @@
+[package]
+name = "sparq-zk-answers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Research proof methods for request-bound SPARQL answers"
+
+[dependencies]
+sparq-merkle-suite = { path = "../../crates/sparq-merkle-suite" }
+sparq-query-protocol = { path = "../../crates/sparq-query-protocol" }
+sparq-zk-query = { path = "../../crates/sparq-zk-query" }
+sparq-zkrdf = { path = "../../crates/sparq-zkrdf" }
+sparq-zk = { path = "../../crates/sparq-zk", features = ["vc-bridge"] }
+sparq-vc = { path = "../../crates/sparq-vc" }
+sparq-canon = { path = "../../crates/sparq-canon" }
+sparq-core = { path = "../../crates/sparq-core", default-features = false }
+sparq-engine = { path = "../../crates/sparq-engine", default-features = false }
+sparq-proved-evaluator-model = { path = "../../zk/sparql-evaluator/model", features = ["authenticated-rdf"] }
+oxrdf = { version = "0.3", features = ["rdf-12"] }
+oxttl = { version = "0.2", features = ["rdf-12"] }
+spargebra = { version = "=0.4.6", features = ["sparql-12", "sep-0006"] }
+base64 = "0.22"
+bs58 = "0.5"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+ciborium = "0.2"
+hmac = "0.12"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

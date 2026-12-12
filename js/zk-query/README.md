@@ -7,6 +7,13 @@ unless the verifier supplies an agreed dataset commitment. This does not establi
 that every credential available elsewhere was presented. Repeated questions can
 reveal more through their answers. Queries, capacities and released results are public.
 
+Use `verify` on the full RDF result. For eligible catalogue plans it
+recomputes projected bindings, checks unsliced order on disclosed keys
+and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+The `released-bindings` example combines these checks. Its constant filter
+is folded at plan time. Issue a fresh request for the updated catalogue key.
+Hidden inputs, removed rows and sliced results still require circuit checks.
+
 ## API
 
 ```js

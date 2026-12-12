@@ -35,8 +35,8 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
   reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
-  Nullable paths preserve constant seeds and variable node domains. Path substitution admits
-  positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
+  Nullable paths preserve constant seeds and variable node domains. Path substitution admits positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
+- **Correlated anti-joins** with a small set of `sameTerm` keys can use blank node and literal IDs to restrict indexed scans of flat, acyclic basic graph patterns. Row or byte caps preserve the original join plan for these keys. Supported unary XSD casts allow seeding. Conditions with extension callbacks keep these scans unseeded and retain the original `OPTIONAL` when correlations repeat an inner variable. Literal `=` still compares values.
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
   arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
