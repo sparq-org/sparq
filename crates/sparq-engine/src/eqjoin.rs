@@ -84,8 +84,8 @@
 //! and runs verbatim after the joins.
 //!
 //! For ASK and unordered slices over two binary-plan components, the smaller
-//! seed drives the existing capped block chain. A lone surviving probe scans
-//! the build rows until a multi-row block creates a reusable index.
+//! seed drives the existing capped block chain. Small probe blocks scan the
+//! build rows until enough probes justify a reusable index.
 //! Every pair, including those with unkeyable terms, must pass the original
 //! residual expressions before it can satisfy the cap. Exhausting the
 //! disjoint seed blocks therefore gives the complete bag on a short return.
@@ -271,6 +271,7 @@ pub(super) struct CappedProbe<'a> {
     pub(super) cap: usize,
     pub(super) usage: CapUse,
     pub(super) seed: usize,
+    pub(super) prepared: &'a [Prepared],
     pub(super) rows: &'a Bindings,
 }
 
@@ -285,6 +286,7 @@ pub(super) fn try_capped_component_join(
         cap,
         usage,
         seed,
+        prepared,
         rows,
     }: CappedProbe<'_>,
 ) -> Result<Option<Bindings>, String> {
@@ -332,10 +334,18 @@ pub(super) fn try_capped_component_join(
             CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
             // Only restrict a shared scan when no later block can need a
             // different key. Keep component filters on their usual plan.
-            if rows.rows.len() <= CAPPED_SEED_BLOCK && build.filters.is_empty() {
-                if let ([row], [pattern]) = (&block.rows[..], &build.patterns[..]) {
-                    let key = key_of(graph, row[block.col(lv).expect("probe key")]);
-                    return scan_for_probe(graph, pattern, rv, &key);
+            if rows.rows.len() <= CAPPED_SEED_BLOCK
+                && build.filters.is_empty()
+                && build.patterns.len() == 1
+            {
+                let i = comp_of_pattern
+                    .iter()
+                    .position(|&c| c != probe)
+                    .expect("build pattern");
+                let pattern = &prepared[i];
+                let probes = block.rows.len();
+                if probes <= pattern.est && !worth_indexing(probes, pattern.est) {
+                    return Ok(scan_for_probes(graph, pattern, rv, &block, lv));
                 }
             }
             eval_flat_conjunctive(
@@ -832,39 +842,52 @@ pub(super) fn try_literal_seed(
     Ok(Some(result.unwrap_or_else(empty)))
 }
 
-fn candidate_key(graph: &Graph, probe: &JKey, id: Id) -> bool {
-    if *probe == JKey::Hard {
+/// Compare direct pair checks with building an owned-key table and probing it.
+/// Charge a conservative scan per doubling in build size for allocation and
+/// locality. This bounds repeated scans even when a large catalog has no hits.
+fn worth_indexing(probes: usize, build: usize) -> bool {
+    let levels = (usize::BITS - build.leading_zeros()) as usize;
+    let scan_cost = probes.saturating_mul(build);
+    let index_cost = build.saturating_mul(levels).saturating_add(probes);
+    scan_cost > index_cost
+}
+
+/// A hard key on either side must reach the exact residual checks.
+fn candidate_key(graph: &Graph, probes: &[JKey], id: Id) -> bool {
+    if probes.contains(&JKey::Hard) {
         return true;
     }
     let key = key_of(graph, id);
-    key == JKey::Hard || key == *probe
+    key == JKey::Hard || probes.contains(&key)
 }
 
-/// Discard unrelated rows before the single-pattern scan materializes them.
-/// The cap still belongs after the exact residual checks.
-fn scan_for_probe(
+/// Discard unrelated rows before materializing the single-pattern scan.
+/// Classify each catalog key once against the short list of probe keys.
+fn scan_for_probes(
     graph: &Graph,
-    pattern: &TriplePattern,
+    pattern: &Prepared,
     rv: &Variable,
-    key: &JKey,
-) -> Result<Bindings, String> {
-    let (pat, vars, unsat) = prepare_pattern(graph, pattern)?;
-    debug_assert!(!unsat, "the capped driver already prepared every pattern");
-    let col = vars
+    block: &Bindings,
+    lv: &Variable,
+) -> Bindings {
+    let col = pattern.var_pos(rv).expect("build key");
+    let lc = block.col(lv).expect("probe key");
+    let keys: SmallVec<[JKey; 1]> = block
+        .rows
         .iter()
-        .position(|v| v.as_ref() == Some(rv))
-        .expect("build key");
-    let accepts = |spo: [Id; 3]| candidate_key(graph, key, spo[col]);
-    Ok(scan_to_bindings_from(
+        .map(|row| key_of(graph, row[lc]))
+        .collect();
+    let accepts = |spo: [Id; 3]| candidate_key(graph, &keys, spo[col]);
+    scan_to_bindings_from(
         (graph, graph.store(), accepts),
-        &pat,
-        &vars,
+        &pattern.id_pat,
+        &pattern.pos_vars,
         None,
         None,
         None,
         #[cfg(feature = "semijoin-bitmap")]
         None,
-    ))
+    )
 }
 
 /// Materialize the build rows once, but only index them for repeated lookups.
@@ -912,7 +935,7 @@ impl<'a> CappedBuild<'a> {
         };
         let direct = scan
             .iter()
-            .filter(move |row| candidate_key(graph, &key, row[self.col]));
+            .filter(move |row| candidate_key(graph, std::slice::from_ref(&key), row[self.col]));
         matches
             .into_iter()
             .flatten()
@@ -932,7 +955,7 @@ impl<'a> CappedBuild<'a> {
     ) -> Result<Bindings, String> {
         #[cfg(test)]
         PROBE_ROWS.set(PROBE_ROWS.get() + left.rows.len());
-        if left.rows.len() > 1 && self.index.is_none() {
+        if self.index.is_none() && worth_indexing(left.rows.len(), self.right.rows.len()) {
             self.index = Some(CappedValueIndex::new(graph, self.right, self.col));
         }
         let lc = left.col(lv).expect("probe key");
@@ -1860,35 +1883,110 @@ mod tests {
         assert_eq!(result.rows, [vec![Some(Term::from(Literal::from(2)))]]);
     }
 
-    #[test]
-    fn capped_lone_probe_scans_a_skewed_catalog_without_indexing() {
-        let mut ttl = String::from("PREFIX : <urn:> :incoming :externalId 4095 .\n");
+    fn catalog(probes: std::ops::Range<usize>) -> Graph {
+        let mut ttl = String::from("PREFIX : <urn:>\n");
+        for id in probes {
+            ttl.push_str(&format!(":incoming :externalId {id} .\n"));
+        }
         for i in 0..4096 {
             ttl.push_str(&format!(":i{i} :id {i} .\n"));
         }
-        let g = Graph::load_str(&ttl, "turtle").unwrap();
-        let body = ":incoming :externalId ?x . ?item :id ?y . FILTER(?x = ?y)";
-        INDEX_BUILDS.set(0);
-        PROBE_ROWS.set(0);
-        PEAK_ROWS.set(0);
-        assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {{ {body} }}")).unwrap());
-        assert_eq!(PROBE_ROWS.get(), 1);
-        assert_eq!(INDEX_BUILDS.get(), 0);
-        assert_eq!(PEAK_ROWS.get(), 1, "only materialize candidate rows");
+        Graph::load_str(&ttl, "turtle").unwrap()
+    }
 
-        let q = format!("PREFIX : <urn:> SELECT ?item WHERE {{ {body} }} LIMIT 1");
-        assert_eq!(assert_on_off_equal(&g, &q), [vec!["?item=<urn:i4095>"]]);
-        assert_eq!(INDEX_BUILDS.get(), 0);
+    #[test]
+    fn capped_small_probes_scan_a_skewed_catalog_without_indexing() {
+        let body = ":incoming :externalId ?x . ?item :id ?y . FILTER(?x = ?y)";
+        for probes in [1, 2, 8] {
+            let g = catalog(4095..4095 + probes);
+            INDEX_BUILDS.set(0);
+            PROBE_ROWS.set(0);
+            PEAK_ROWS.set(0);
+            assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {{ {body} }}")).unwrap());
+            assert_eq!(PROBE_ROWS.get(), probes);
+            assert_eq!(INDEX_BUILDS.get(), 0, "{probes} probes");
+            assert_eq!(PEAK_ROWS.get(), 1, "only materialize candidate rows");
+
+            let q = format!("PREFIX : <urn:> SELECT ?item WHERE {{ {body} }} LIMIT 1");
+            assert_eq!(assert_on_off_equal(&g, &q), [vec!["?item=<urn:i4095>"]]);
+            assert_eq!(INDEX_BUILDS.get(), 0);
+        }
+    }
+
+    #[test]
+    fn capped_index_cost_tracks_the_filtered_build_size() {
+        let g = catalog(0..8);
+        // The component filter keeps this on the shared materialized path.
+        // The same eight lookups justify indexing only the smaller build.
+        for (size, indexes) in [(32, 1), (4096, 0)] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT ?item WHERE {{
+                    :incoming :externalId ?x . {{ ?item :id ?y FILTER(?y < {size}) }}
+                    FILTER(?x = ?y)
+                }} LIMIT 9"
+            );
+            INDEX_BUILDS.set(0);
+            assert_eq!(assert_on_off_equal(&g, &q).len(), 8);
+            assert_eq!(INDEX_BUILDS.get(), indexes, "{size} build rows");
+        }
+    }
+
+    #[test]
+    fn capped_small_probes_keep_hard_keys_and_recheck_candidates() {
+        let mut ttl = String::from(
+            r#"PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+               :incoming :p 1.00000000000000001, 0.1, 2, 2.0 .
+               :collision :q 1.00000000000000002 .
+               :hard :q "0.1"^^xsd:float . :decimal :q 3.1 .
+               :match :q 2 . :excluded :q 2 ."#,
+        );
+        for i in 10..266 {
+            ttl.push_str(&format!(" :i{i} :q {i} ."));
+        }
+        for (extra, expected) in [("", 3), (r#" :incoming :p "3.1"^^xsd:float ."#, 4)] {
+            let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
+            let q = "PREFIX : <urn:> SELECT ?item WHERE {
+                :incoming :p ?x . ?item :q ?y . FILTER(?x = ?y && ?item != :excluded)
+            } LIMIT 10";
+            INDEX_BUILDS.set(0);
+            let rows = assert_on_off_equal(&g, q);
+            assert_eq!(rows.len(), expected);
+            assert_eq!(INDEX_BUILDS.get(), 0);
+        }
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn capped_union_traces_only_executed_arms() {
+        let q = "PREFIX : <urn:> SELECT ?x WHERE {
+            { :l :p ?x . :r :q ?y . FILTER(?x = ?y) }
+            UNION { VALUES ?x { 5 } }
+        } LIMIT 1";
+        for (rhs, hit) in [(2, false), (1, true)] {
+            let data = format!("PREFIX : <urn:> :l :p 1 . :r :q {rhs} . :s :other 5 .");
+            let g = Graph::load_str(&data, "turtle").unwrap();
+            let plan = crate::explain_plan_analyze(&g, q).unwrap();
+            assert_eq!(plan.operator, "Union");
+            assert_eq!(plan.actual, Some(1));
+            assert_eq!(plan.children.len(), if hit { 1 } else { 2 });
+            assert!(plan.children[0].operator.contains("component value join"));
+            assert_eq!(plan.children[0].actual, Some(usize::from(hit)));
+            if !hit {
+                assert_eq!(plan.children[1].operator, "Values");
+                assert_eq!(plan.children[1].actual, Some(1));
+            }
+        }
     }
 
     #[test]
     fn capped_single_survivor_defers_index_until_a_later_block() {
         let mut ttl = String::from("PREFIX : <http://ex/> :duplicate :q 0 .\n");
-        for i in 0..CAPPED_SEED_BLOCK + 2 {
+        for i in 0..CAPPED_SEED_BLOCK + 64 {
             ttl.push_str(&format!(":l :p {i} . :r :q {i} .\n"));
         }
         let g = Graph::load_str(&ttl, "turtle").unwrap();
         // The first block has one surviving probe and two matching items.
+        // The second has enough probes to justify indexing the shared scan.
         let body = format!(
             "ex:l ex:p ?x . ?item ex:q ?y .
              FILTER(?x = ?y && (?x = 0 || ?x >= {CAPPED_SEED_BLOCK}))"

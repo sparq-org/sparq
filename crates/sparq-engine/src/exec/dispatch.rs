@@ -1492,26 +1492,28 @@ fn try_capped(
             eval().map(Some)
         }
         GraphPattern::Union { left, right } => {
-            // Left branch first; the right branch is only touched when the left did
-            // not already satisfy the cap (the ASK short-circuit: a non-empty left
-            // branch answers the query alone).
-            let l = match try_capped(graph, local, left, cap, usage)? {
-                Some(b) => b,
-                None => eval_graph_pattern(graph, local, left)?,
+            let mut eval = || {
+                let mut arm =
+                    |p: &GraphPattern, limit| match try_capped(graph, local, p, limit, usage)? {
+                        Some(b) => Ok(b),
+                        None => eval_graph_pattern(graph, local, p),
+                    };
+                let l = arm(left, cap)?;
+                let r = if l.rows.len() >= cap {
+                    // Skip the right arm but keep its variables in the union header.
+                    Bindings::unsorted(in_scope_vars(right), vec![])
+                } else {
+                    // A short left result is complete. Only the remainder is needed.
+                    arm(right, cap - l.rows.len())?
+                };
+                Ok(union_bindings(l, r))
             };
-            if l.rows.len() >= cap {
-                // The rows are genuine union solutions (right-only variables are
-                // unbound); align the header with the un-evaluated right branch's
-                // in-scope variables, exactly as `union_bindings` would have.
-                return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
+            // Keep a traced capped BGP and a fallback arm under the same root.
+            #[cfg(feature = "value-join")]
+            if trace::enabled() {
+                return eval_graph_pattern_traced(graph, inner, &[], Some(usage), eval).map(Some);
             }
-            // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
-            // contract): the union needs only `cap - |l|` further rows.
-            let r = match try_capped(graph, local, right, cap - l.rows.len(), usage)? {
-                Some(b) => b,
-                None => eval_graph_pattern(graph, local, right)?,
-            };
-            Ok(Some(union_bindings(l, r)))
+            eval().map(Some)
         }
         GraphPattern::Join { left, right } => {
             let probe = usage.through_join();
@@ -1785,6 +1787,7 @@ pub(super) fn eval_bgp_binary_capped(
             cap,
             usage,
             seed,
+            prepared: &chain.prepared,
             rows: &seed_all,
         };
         if let Some(b) = eqjoin::try_capped_component_join(graph, local, patterns, filters, probe)?
