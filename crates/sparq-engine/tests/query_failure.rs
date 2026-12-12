@@ -219,20 +219,24 @@ fn check_selective_lookup(body: &str, budget: QueryBudget, expected: &[&str]) {
     for compressed in [false, true] {
         let g = Graph::load_str(&ttl, "turtle").unwrap();
         let g = if compressed { g.into_compressed() } else { g };
-        let result = query_prepared_with_budget_detailed(&g, &q, &budget).unwrap();
-        let mut actual: Vec<_> = result
-            .rows
-            .iter()
-            .map(|r| r[0].as_ref().unwrap().to_string())
-            .collect();
-        actual.sort();
-        assert_eq!(actual, expected);
-        let count = sparq_engine::count_prepared_with_budget(&g, &q, &budget).unwrap();
-        assert_eq!(count, expected.len());
-        let json = sparq_engine::query_json_prepared_with_budget(&g, &q, &budget).unwrap();
-        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), count);
+        assert_eq!(checked_column(&g, &q, &budget), expected);
     }
+}
+
+fn checked_column(g: &Graph, q: &PreparedQuery, budget: &QueryBudget) -> Vec<String> {
+    let result = query_prepared_with_budget_detailed(g, q, budget).unwrap();
+    let mut actual: Vec<_> = result
+        .rows
+        .iter()
+        .map(|r| r[0].as_ref().unwrap().to_string())
+        .collect();
+    actual.sort();
+    let count = sparq_engine::count_prepared_with_budget(g, q, budget).unwrap();
+    assert_eq!(count, actual.len());
+    let json = sparq_engine::query_json_prepared_with_budget(g, q, budget).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), count);
+    actual
 }
 
 #[test]
@@ -315,5 +319,215 @@ fn checked_scan_matches_residual_filter_and_checks_late_operands() {
             select("?p", "?n < 3", &budget).unwrap_err(),
             QueryFailure::Capacity(EvaluationCapacity::TemporalYear)
         );
+    }
+}
+
+#[test]
+fn checked_filter_before_star_fanout_requires_a_complete_match() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:person ex:r true .\n");
+    for i in 0..60 {
+        ttl.push_str(&format!("ex:person ex:p {i} ; ex:q ex:a{i} .\n"));
+    }
+    let budget = QueryBudget {
+        max_rows: Some(100),
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    let q = PreparedQuery::parse(
+        "PREFIX ex: <http://ex/> SELECT ?a WHERE {
+            ?s ex:p ?n . ?s ex:q ?a . ?s ex:r true FILTER(?n < 1)
+        }",
+    )
+    .unwrap();
+    let mut expected: Vec<_> = (0..60).map(|i| format!("<http://ex/a{i}>")).collect();
+    expected.sort();
+    // The checked literal becomes observable only when all three patterns join.
+    let date = r#""3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date>"#;
+    for (extra, should_fail) in [
+        (String::new(), false),
+        (format!("ex:other ex:p {date} ; ex:q ex:a0 ."), false),
+        (format!("ex:person ex:p {date} ."), true),
+    ] {
+        for compressed in [false, true] {
+            let g = Graph::load_str(&format!("{ttl}{extra}"), "turtle").unwrap();
+            let g = if compressed { g.into_compressed() } else { g };
+            if should_fail {
+                assert_eq!(
+                    query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+                    QueryFailure::Capacity(EvaluationCapacity::TemporalYear)
+                );
+            } else {
+                assert_eq!(checked_column(&g, &q, &budget), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn checked_scan_limits_storage_but_checks_operands_past_the_slice() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!("ex:s{i} ex:p {i} .\n"));
+    }
+    let budget = QueryBudget {
+        max_rows: Some(16),
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    let parse = |form: &str, slice: &str| {
+        PreparedQuery::parse(&format!(
+            "PREFIX ex: <http://ex/> {form} {{ ?s ex:p ?n FILTER(?n >= 0) }} {slice}"
+        ))
+        .unwrap()
+    };
+    let ask = parse("ASK", "");
+    let select = |slice| parse("SELECT ?s WHERE", slice);
+    for compressed in [false, true] {
+        let graph = |data: &str| {
+            let g = Graph::load_str(data, "turtle").unwrap();
+            if compressed {
+                g.into_compressed()
+            } else {
+                g
+            }
+        };
+        let g = graph(&ttl);
+        let mixed = graph(&format!(
+            r#"{ttl} ex:z ex:p "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> ."#
+        ));
+        let error = QueryFailure::Capacity(EvaluationCapacity::TemporalYear);
+        assert!(sparq_engine::ask_prepared_with_budget(&g, &ask, &budget).unwrap());
+        assert_eq!(
+            sparq_engine::ask_prepared_with_budget(&mixed, &ask, &budget).unwrap_err(),
+            error.to_string()
+        );
+        let full = query_prepared_with_budget(
+            &g,
+            &select(""),
+            &QueryBudget {
+                max_rows: None,
+                ..budget.clone()
+            },
+        )
+        .unwrap();
+        for (slice, expected) in [
+            ("LIMIT 1", &full.rows[..1]),
+            ("LIMIT 3 OFFSET 13", &full.rows[13..16]),
+            ("LIMIT 0", &full.rows[..0]),
+        ] {
+            let q = select(slice);
+            let mut subjects: Vec<_> = expected
+                .iter()
+                .map(|row| row[0].as_ref().unwrap().to_string())
+                .collect();
+            subjects.sort();
+            assert_eq!(checked_column(&g, &q, &budget), subjects);
+            assert_eq!(
+                query_prepared_with_budget_detailed(&mixed, &q, &budget).unwrap_err(),
+                error
+            );
+        }
+        // A later projection can itself fail. A checked scan beneath it
+        // must not discard bindings before that expression sees them.
+        let projection = parse(
+            "SELECT (IF(?n = 255, 9223372036854775807 + 1, 0) AS ?v) WHERE",
+            "LIMIT 1",
+        );
+        let strict = QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            query_prepared_with_budget_detailed(&g, &projection, &strict).unwrap_err(),
+            QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation)
+        );
+        let q = select("LIMIT 1 OFFSET 16");
+        assert_eq!(
+            query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Rows)
+        );
+    }
+}
+
+#[test]
+fn capacity_checks_keep_single_source_path_traversal() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..120 {
+        ttl.push_str(&format!("ex:s{i} ex:follows ex:s{} .\n", i + 1));
+    }
+    let q = PreparedQuery::parse(
+        "PREFIX ex: <http://ex/> SELECT ?n WHERE { ex:s118 ex:follows ?s . ?s ex:follows+ ?n }",
+    )
+    .unwrap();
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for strict_numeric_capacity in [false, true] {
+            let budget = QueryBudget {
+                max_rows: Some(32),
+                strict_numeric_capacity,
+                temporal_year_range: (!strict_numeric_capacity).then_some((1900, 2100)),
+                ..QueryBudget::unlimited()
+            };
+            assert_eq!(checked_column(&g, &q, &budget), ["<http://ex/s120>"]);
+        }
+    }
+}
+
+#[test]
+fn checked_star_matches_randomized_nested_loops_and_declines_a_second_key() {
+    let mut state = 2918_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state >> 16
+    };
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    let mut expected = Vec::new();
+    for s in 0..24 {
+        let values = 10 + next() % 6;
+        let articles = next() % 5;
+        let tags = next() % 4;
+        for n in 0..values {
+            ttl.push_str(&format!("ex:s{s} ex:p {n} .\n"));
+        }
+        for a in 0..articles {
+            ttl.push_str(&format!("ex:a{a} ex:q ex:s{s} .\n"));
+            for n in 0..values {
+                if n < 2 {
+                    for _ in 0..tags {
+                        expected.push(format!("<http://ex/a{a}>"));
+                    }
+                }
+            }
+        }
+        for t in 0..tags {
+            ttl.push_str(&format!("ex:s{s} ex:r {t} .\n"));
+        }
+    }
+    expected.sort();
+    assert!(!expected.is_empty());
+    let budget = QueryBudget {
+        max_rows: Some(expected.len()),
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    let parse = |body| {
+        PreparedQuery::parse(&format!(
+            "PREFIX ex: <http://ex/> SELECT ?a WHERE {{ {body} FILTER(2 > ?n) }}"
+        ))
+        .unwrap()
+    };
+    let star = parse("{ ?a ex:q ?s } { ?s ex:r ?t . ?s ex:p ?n }");
+    // Both arms have the same subject, but the second shared key cannot
+    // match. The date must never be evaluated as a FILTER operand.
+    ttl.push_str(r#"ex:z ex:p "3000-01-01"^^<http://www.w3.org/2001/XMLSchema#date> ; ex:r 1 ."#);
+    let two_keys = parse("?a ex:p ?n . ?a ex:r ?n");
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        assert_eq!(checked_column(&g, &star, &budget), expected);
+        let residual = checked_column(&g, &two_keys, &QueryBudget::unlimited());
+        assert!(!residual.is_empty());
+        assert_eq!(checked_column(&g, &two_keys, &budget), residual);
     }
 }

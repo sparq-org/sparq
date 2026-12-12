@@ -24,6 +24,21 @@ impl Prepared {
     }
 }
 
+/// For patterns with distinct slots, a single common key and otherwise
+/// private variables make the matches independent once the key is bound.
+pub(super) fn star_center<'a>(
+    patterns: impl ExactSizeIterator<Item = &'a [Option<Variable>; 3]>,
+) -> Option<&'a Variable> {
+    let count = patterns.len();
+    let mut occurrences = FxHashMap::default();
+    for var in patterns.flatten().flatten() {
+        *occurrences.entry(var).or_insert(0usize) += 1;
+    }
+    let mut shared = occurrences.into_iter().filter(|(_, n)| *n > 1);
+    let (key, n) = shared.next()?;
+    (n == count && shared.next().is_none()).then_some(key)
+}
+
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
 pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Vec<Prepared>, String> {
     prepare_bgp_seeded(graph, patterns, &[])
@@ -438,7 +453,8 @@ pub(super) fn eval_bgp_cluster(
 
 /// Preserve the DP splits. At a leaf pair, scan the cheaper pattern first.
 /// At a leaf/subtree join, the subtree drives the leaf regardless of which
-/// side DPccp enumerated first. Predicate joins need both complete inputs.
+/// side DPccp enumerated first. Only keyless comparisons need both inputs
+/// materialized before joining.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_bgp_dp(
     graph: &Graph,
@@ -451,9 +467,9 @@ pub(super) fn eval_bgp_dp(
     use crate::dp::JoinTree::{Join, Leaf, Theta};
     let eval = |child| eval_bgp_dp(graph, prepared, child, sort_cols, pat_filters, predicates);
     let filter = |i: usize| pat_filters.get(i).copied().flatten();
-    let (l, r) = match tree {
+    let (l, r, indices) = match tree {
         Leaf(i) => return Ok(scan_seed(graph, &prepared[*i], sort_cols[*i], filter(*i))),
-        Join(l, r) => (l.as_ref(), r.as_ref()),
+        Join(l, r, indices) => (l.as_ref(), r.as_ref(), indices),
         Theta(l, r, indices) => {
             let (local, exprs) = predicates.expect("predicate plan has expressions");
             let left = eval(l)?;
@@ -472,16 +488,25 @@ pub(super) fn eval_bgp_dp(
     if left.rows.is_empty() {
         return Ok(left);
     }
-    match other {
-        Leaf(i) => join_pattern(graph, left, &prepared[*i], filter(*i)),
+    let mut joined = match other {
+        Leaf(i) => join_pattern(graph, left, &prepared[*i], filter(*i))?,
         Join(..) | Theta(..) => {
             let right = eval(other)?;
             if right.rows.is_empty() {
                 return Ok(right);
             }
-            join_connected(left, right)
+            join_connected(left, right)?
+        }
+    };
+    // Both join paths have charged the complete intermediate. A comparison
+    // may discard rows, but must never hide an over-budget join.
+    if !indices.is_empty() {
+        let (local, exprs) = predicates.expect("predicate plan has expressions");
+        for &i in indices {
+            apply_filter(graph, local, &mut joined, exprs[i])?;
         }
     }
+    Ok(joined)
 }
 
 pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {

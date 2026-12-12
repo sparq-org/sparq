@@ -189,9 +189,9 @@ pub fn without_dp_planner<T>(f: impl FnOnce() -> T) -> T {
 pub(crate) enum JoinTree {
     /// Scan the BGP pattern at this index.
     Leaf(usize),
-    /// Natural-join the two sub-trees.
-    Join(Box<JoinTree>, Box<JoinTree>),
-    /// Indices into the group's deterministic comparison predicates.
+    /// Natural join, then apply any comparisons due at this split.
+    Join(Box<JoinTree>, Box<JoinTree>, Vec<usize>),
+    /// No shared key. The comparisons alone connect the two inputs.
     Theta(Box<JoinTree>, Box<JoinTree>, Vec<usize>),
 }
 
@@ -329,7 +329,11 @@ impl QueryGraph {
                 connected = true;
             }
         }
-        connected || self.vars.iter().any(|v| v.pats & a != 0 && v.pats & b != 0)
+        connected || self.shares_key(a, b)
+    }
+
+    fn shares_key(&self, a: u64, b: u64) -> bool {
+        self.vars.iter().any(|v| v.pats & a != 0 && v.pats & b != 0)
     }
 
     /// `{0,1,…,i}` — the nodes with index ≤ `i`.
@@ -597,8 +601,8 @@ fn materialize_tree(
         .enumerate()
         .filter_map(|(i, p)| p.connects(left, right).then_some(i))
         .collect();
-    Some(if predicates.is_empty() {
-        JoinTree::Join(l, r)
+    Some(if predicates.is_empty() || qg.shares_key(left, right) {
+        JoinTree::Join(l, r, predicates)
     } else {
         JoinTree::Theta(l, r, predicates)
     })
@@ -771,7 +775,7 @@ mod tests {
     fn tree_cost(qg: &QueryGraph, t: &JoinTree) -> (f64, u64) {
         match t {
             JoinTree::Leaf(i) => (0.0, 1u64 << i),
-            JoinTree::Join(l, r) | JoinTree::Theta(l, r, _) => {
+            JoinTree::Join(l, r, _) | JoinTree::Theta(l, r, _) => {
                 let (cl, sl) = tree_cost(qg, l);
                 let (cr, sr) = tree_cost(qg, r);
                 let s = sl | sr;
@@ -818,7 +822,7 @@ mod tests {
     #[test]
     fn only_the_winning_tree_is_materialized() {
         use JoinTree::Leaf;
-        let join = |l, r| JoinTree::Join(Box::new(l), Box::new(r));
+        let join = |l, r| JoinTree::Join(Box::new(l), Box::new(r), Vec::new());
 
         // Pin the original planner's child order for tied costs and for a
         // skewed cycle where later splits improve on earlier candidates.

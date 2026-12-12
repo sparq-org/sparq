@@ -794,3 +794,51 @@ fn dp_declines_repeated_variable_probe_and_preserves_filters() {
     };
     assert_eq!(budget::with_budget(&limit, run).map(|b| b.rows), expected);
 }
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_comparison_on_a_natural_join_keeps_bound_probes() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..128 {
+        ttl.push_str(&format!("ex:p{i} ex:age {} .\n", 20 + i % 60));
+        if i < 3 {
+            ttl.push_str(&format!(
+                "ex:p{i} ex:threshold {} . ex:o{i} ex:limit {} .\n",
+                19 + i,
+                20 + i
+            ));
+        }
+    }
+    let budget = crate::QueryBudget {
+        max_rows: Some(16),
+        ..Default::default()
+    };
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for arm in [
+            "?p ex:age ?a . ?p ex:threshold ?b",
+            "?p ex:threshold ?b . ?p ex:age ?a",
+        ] {
+            for (comparison, count) in [("?a > ?b", 3), ("?b >= ?a", 0)] {
+                let q = format!(
+                    "PREFIX ex: <http://ex/> SELECT ?p ?q WHERE {{
+                    {arm} . ?q ex:limit ?c FILTER({comparison} && ?a = ?c) }}"
+                );
+                let expected = crate::without_dp_planner(|| crate::query(&g, &q)).unwrap();
+                assert_eq!(expected.len(), count);
+                take_observed();
+                let actual = crate::query_with_budget(&g, &q, &budget).unwrap();
+                assert_eq!(take_observed().1, 3, "one age probe per threshold key");
+                assert_eq!(query_bag(actual), query_bag(expected));
+                assert_eq!(crate::count_with_budget(&g, &q, &budget).unwrap(), count);
+                let json = crate::query_json_with_budget(&g, &q, &budget).unwrap();
+                let result: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    result["results"]["bindings"].as_array().unwrap().len(),
+                    count
+                );
+            }
+        }
+    }
+}

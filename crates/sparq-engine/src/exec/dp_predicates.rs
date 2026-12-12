@@ -96,15 +96,7 @@ pub(super) fn join(
 ) -> Result<Bindings, String> {
     budget::check_with_width(left.rows.len(), left.vars.len())?;
     budget::check_with_width(right.rows.len(), right.vars.len())?;
-    // Other predicate edges can bring two patterns sharing a natural key
-    // to this split. Preserve the natural join and its budget in that case.
-    if left.vars.iter().any(|v| right.col(v).is_some()) {
-        let mut result = join_connected(left, right)?;
-        for &i in indices {
-            apply_filter(graph, local, &mut result, exprs[i])?;
-        }
-        return Ok(result);
-    }
+    debug_assert!(left.vars.iter().all(|v| right.col(v).is_none()));
     let width = left.vars.len() + right.vars.len();
     let mut out = Bindings::unsorted(left.vars, Vec::new());
     out.vars.extend(right.vars);

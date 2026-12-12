@@ -1200,6 +1200,11 @@ SPARQL Update `USING` identity behavior.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
+  With temporal or strict numeric checks, a single-pattern scan comparing a variable
+  to a literal can retain only the requested prefix, including the offset. It checks
+  later operands too. In a star with one shared key and otherwise independent arms,
+  the scan first verifies that each arm matches the key. It can then check the
+  comparison before expanding all combinations, without evaluating unmatched values.
   The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
   FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
   of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
@@ -1265,8 +1270,10 @@ SPARQL Update `USING` identity behavior.
   A comparison such as `FILTER(?x + ?y = ?z)` can connect otherwise disconnected
   components. The planner requires all patterns supplying each operand in one
   child and the other operand in its sibling. It considers top-level comparisons
-  of variables, constants and arithmetic, including conjunctions. A nested loop
-  evaluates the compiled comparisons before storing matches. The cost model
+  of variables, constants and arithmetic, including conjunctions. At a keyless
+  split, a nested loop evaluates the compiled comparisons before storing matches.
+  With shared keys, the executor runs and charges the natural join first, so a
+  selective input can still drive indexed probes. The cost model
   ignores FILTER selectivity. Unsupported expressions, incomplete endpoints
   and active proof recording keep the ordinary residual-filter path. Temporal
   and strict numeric capacity checks keep filters in their original groups.

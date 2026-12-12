@@ -517,13 +517,23 @@ fn optional_seed_may_expand_early(
 }
 
 /// Skipping a right group or restricting it to left keys can hide a checked
-/// operand on an unmatched row. BGPs and their positive combinations
-/// never evaluate expressions. Even a path can intern a checked endpoint.
+/// operand on an unmatched row. BGPs never evaluate expressions. A path
+/// can intern a literal endpoint, but seeding only introduces IRIs.
 pub(super) fn requires_capacity_check(right: &GraphPattern) -> bool {
     fn plain_scans(p: &GraphPattern) -> bool {
         use GraphPattern as G;
         match p {
             G::Bgp { .. } => true,
+            G::Path {
+                subject, object, ..
+            } => [subject, object].iter().all(|end| {
+                matches!(
+                    end,
+                    TermPattern::Variable(_)
+                        | TermPattern::NamedNode(_)
+                        | TermPattern::BlankNode(_)
+                )
+            }),
             G::Join { left, right } | G::Union { left, right } => {
                 plain_scans(left) && plain_scans(right)
             }

@@ -187,22 +187,25 @@ pub(super) fn try_checked_filter_scan(
     local: &LocalVocab,
     inner: &GraphPattern,
     expr: &Expression,
+    limit: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
-    let GraphPattern::Bgp { patterns } = inner else {
-        return Ok(None);
-    };
-    let [tp] = patterns.as_slice() else {
-        return Ok(None);
-    };
     let var = match comparison_parts(expr) {
         Some((Expression::Variable(v), Expression::Literal(_), ..))
         | Some((Expression::Literal(_), Expression::Variable(v), ..)) => v,
         _ => return Ok(None),
     };
-    let Some(pos) = pattern_var_pos(tp, var) else {
-        return Ok(None);
+    let mut flat = Vec::new();
+    let patterns = match inner {
+        GraphPattern::Bgp { patterns } => patterns,
+        // Under capacity checks a conjunctive child consists only of
+        // triple patterns. Never absorb a nested FILTER into this group.
+        GraphPattern::Join { .. } if is_conjunctive(inner) => {
+            flatten_conjunction(inner, &mut flat, &mut Vec::new());
+            &flat
+        }
+        _ => return Ok(None),
     };
-    if has_quoted_triple_term(tp)
+    if patterns.iter().any(has_quoted_triple_term)
         || !local.correlation.is_empty()
         || local.substitute_exists_domains
     {
@@ -212,25 +215,71 @@ pub(super) fn try_checked_filter_scan(
     if crate::zk::enabled() {
         return Ok(None);
     }
-    let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
-    if !distinct_pattern_vars(&vars) {
+    let prepared = prepare_bgp(graph, patterns)?;
+    if prepared.iter().any(|p| !distinct_pattern_vars(&p.pos_vars)) {
         return Ok(None);
     }
-    let mut out = Bindings::unsorted(vars.iter().flatten().cloned().collect(), Vec::new());
-    if unsat || view::default_is_empty() {
-        return Ok(Some(out));
+    let Some((seed, pos)) = prepared
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| p.var_pos(var).map(|pos| (i, pos)))
+    else {
+        return Ok(None);
+    };
+    let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
+    if prepared.iter().any(|p| p.unsatisfiable) || view::default_is_empty() {
+        return Ok(Some(empty()));
     }
+    // A checked expression must never see a dangling triple. In a star
+    // the other arms join independently at the center, so nonempty bound
+    // ranges prove that this triple participates in a complete solution.
+    let mut arms = Vec::new();
+    let key_pos = if prepared.len() == 1 {
+        None
+    } else {
+        let Some(key) = star_center(prepared.iter().map(|p| &p.pos_vars)) else {
+            return Ok(None);
+        };
+        for (i, p) in prepared.iter().enumerate() {
+            if i != seed {
+                arms.push((p, p.var_pos(key).expect("center occurs in every arm")));
+            }
+        }
+        arms.sort_by_key(|(p, _)| p.est);
+        prepared[seed].var_pos(key)
+    };
+    let seed = &prepared[seed];
+    let mut last_key = None;
+    let mut matched = false;
+    let vars = &seed.pos_vars;
+    let mut out = Bindings::unsorted(vars.iter().flatten().cloned().collect(), Vec::new());
     let input = Bindings::unsorted(vec![var.clone()], Vec::new());
     let condition = compile_expr(expr, &input, local);
     let mut status: Result<(), String> = Ok(());
-    let _ = graph.store().scan_batches(&pat, None, |scan| {
+    let _ = graph.store().scan_batches(&seed.id_pat, key_pos, |scan| {
         status = scan.rows.iter().enumerate().try_for_each(|(i, triple)| {
             if i % 1024 == 0 {
                 budget::check_with_width(out.rows.len(), out.vars.len())?;
             }
             let spo = scan.to_spo(triple);
+            if let Some(col) = key_pos {
+                let key = spo[col];
+                if last_key != Some(key) {
+                    last_key = Some(key);
+                    matched = arms.iter().all(|&(p, slot)| {
+                        let mut bound = p.id_pat;
+                        bound[slot] = Some(key);
+                        graph.store().estimate(&bound) != 0
+                    });
+                }
+                if !matched {
+                    return Ok(());
+                }
+            }
             let value = eval_compiled(graph, local, &input, &[spo[pos]], &condition)?;
-            if effective_boolean(&value, local.ebv_semantics) {
+            if effective_boolean(&value, local.ebv_semantics)
+                && limit.is_none_or(|n| out.rows.len() < n)
+            {
                 let row = vars
                     .iter()
                     .zip(spo)
@@ -246,6 +295,15 @@ pub(super) fn try_checked_filter_scan(
         }
     });
     status?;
+    budget::check_with_width(out.rows.len(), out.vars.len())?;
+    if out.rows.is_empty() {
+        return Ok(Some(empty()));
+    }
+    // Every retained seed has at least one completion. Expand only the
+    // passing rows, preserving the multiplicity of each remaining arm.
+    for (pattern, _) in arms {
+        out = join_pattern(graph, out, pattern, None)?;
+    }
     Ok(Some(out))
 }
 

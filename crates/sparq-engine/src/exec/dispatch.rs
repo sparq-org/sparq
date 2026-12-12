@@ -1421,7 +1421,7 @@ enum CapUse {
 
 impl CapUse {
     fn through_expression(self, expr: &Expression) -> Self {
-        if can_skip_expression(expr) {
+        if !budget::evaluation_capacity_active() && can_skip_expression(expr) {
             self
         } else {
             Self::PreserveOptional
@@ -1472,6 +1472,13 @@ fn try_capped(
             Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
         }
         GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap, usage),
+        GraphPattern::Filter { inner, expr }
+            if matches!(usage, CapUse::Slice) && budget::evaluation_capacity_active() =>
+        {
+            // Retain the slice prefix, including OFFSET, but still evaluate
+            // every operand. A join probe or checked consumer needs more rows.
+            try_checked_filter_scan(graph, local, inner, expr, Some(cap))
+        }
         p if is_conjunctive(p) => {
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
@@ -2302,19 +2309,7 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
         prepared.push((ip, pv));
     }
 
-    // Star test: find a variable in EVERY pattern; require every OTHER variable to
-    // occur in exactly one pattern (so the only join is on the centre — otherwise the
-    // product formula would overcount a second shared variable).
-    let mut occ: FxHashMap<&Variable, usize> = FxHashMap::default();
-    for (_, pv) in &prepared {
-        for v in pv.iter().flatten() {
-            *occ.entry(v).or_insert(0) += 1;
-        }
-    }
-    let center = *occ.iter().find(|(_, &n)| n == prepared.len()).map(|(v, _)| v)?;
-    if occ.iter().any(|(v, &n)| *v != center && n != 1) {
-        return None;
-    }
+    let center = star_center(prepared.iter().map(|(_, vars)| vars))?;
 
     // Σ_v Π_i c_i(v) over the centre value v, computed by k-way INTERSECTION MERGE of the
     // per-pattern group-count streams — only values present in EVERY pattern contribute.
@@ -2753,7 +2748,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // A checked FILTER cannot move across a join, but it can still
             // consume its own scan without materializing rejected rows.
             if budget::evaluation_capacity_active() {
-                if let Some(b) = try_checked_filter_scan(graph, local, inner, expr)? {
+                if let Some(b) = try_checked_filter_scan(graph, local, inner, expr, None)? {
                     return Ok(b);
                 }
             }

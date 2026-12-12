@@ -104,10 +104,50 @@ fn capacity_checks_allow_local_filtering_but_prevent_seeding_a_filtered_branch()
         assert!(!requires_capacity_check(&plain));
         assert!(requires_capacity_check(&union));
         let local = LocalVocab::for_dataset(&graph);
-        let run = |p| try_checked_filter_scan(&graph, &local, p, &expr).unwrap();
+        let run =
+            |p: &GraphPattern| try_checked_filter_scan(&graph, &local, p, &expr, None).unwrap();
         let filtered = run(&plain).unwrap();
         assert_eq!(filtered.vars, [var("s"), var("n")]);
         assert_eq!(filtered.rows.len(), 1);
-        assert!(run(&scan("n")).is_none(), "repeated variable needs unification");
+        assert!(
+            run(&scan("n")).is_none(),
+            "repeated variable needs unification"
+        );
+        let join = |right| GraphPattern::Join {
+            left: Box::new(plain.clone()),
+            right: Box::new(right),
+        };
+        let arm = GraphPattern::Bgp {
+            patterns: vec![tp("s", "urn:p", "other")],
+        };
+        assert_eq!(run(&join(arm)).unwrap().rows.len(), 2);
+        assert!(run(&join(plain.clone())).is_none(), "two shared keys");
+        assert!(run(&join(union.clone())).is_none(), "nested checked group");
+    });
+}
+
+#[test]
+fn capacity_checks_allow_iri_path_seeds_and_keep_literal_endpoints_checked() {
+    let path = |object| GraphPattern::Path {
+        subject: TermPattern::Variable(var("s")),
+        path: PropertyPathExpression::OneOrMore(Box::new(PropertyPathExpression::NamedNode(nn(
+            "urn:p",
+        )))),
+        object,
+    };
+    let budget = crate::QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..Default::default()
+    };
+    budget::with_budget(&budget, || {
+        assert!(!requires_capacity_check(&path(TermPattern::Variable(var(
+            "o"
+        )))));
+        assert!(!requires_capacity_check(&path(TermPattern::NamedNode(nn(
+            "urn:o"
+        )))));
+        assert!(requires_capacity_check(&path(TermPattern::Literal(
+            Literal::from(1)
+        ))));
     });
 }
