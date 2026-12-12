@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- RDF 1.2 triple-term patterns with variables (F14) ----------------------
 
@@ -30,7 +31,13 @@ pub(super) fn quoted_has_var(t: &TriplePattern) -> bool {
 /// Rewrites the BGP: every subject/object slot holding a variable-carrying triple-term
 /// pattern becomes a fresh synthetic variable, with the triple-term pattern recorded as a
 /// [`QuotedConstraint`]. Ground triple terms are untouched (they resolve to one id).
-pub(super) fn extract_quoted_constraints(patterns: &[TriplePattern]) -> (Vec<TriplePattern>, Vec<QuotedConstraint>) {
+pub(super) fn extract_quoted_constraints(
+    patterns: &[TriplePattern],
+) -> (Cow<'_, [TriplePattern]>, Vec<QuotedConstraint>) {
+    // Flat groups, including those that decline a literal seed, need no copies.
+    if !patterns.iter().any(has_quoted_triple_term) {
+        return (Cow::Borrowed(patterns), Vec::new());
+    }
     let mut out = Vec::with_capacity(patterns.len());
     let mut constraints: Vec<QuotedConstraint> = Vec::new();
     for tp in patterns {
@@ -46,7 +53,7 @@ pub(super) fn extract_quoted_constraints(patterns: &[TriplePattern]) -> (Vec<Tri
         }
         out.push(tp);
     }
-    (out, constraints)
+    (Cow::Owned(out), constraints)
 }
 
 /// The variables of a triple-term pattern in first-occurrence order (blank nodes as
@@ -210,6 +217,18 @@ pub(super) fn eval_bgp_binary_seeded(
         let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
+    Ok(eval_flat_binary(graph, patterns, pat_filters, seeds)?
+        .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
+}
+
+/// Evaluate a nonempty flat group in an active graph. `None` means preparation
+/// ruled out every match before scanning. A scan with no hits returns `Some`.
+pub(super) fn eval_flat_binary(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+) -> Result<Option<Bindings>, String> {
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
     let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
@@ -228,7 +247,7 @@ pub(super) fn eval_bgp_binary_seeded(
                 }
             }
         }
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok(None);
     }
 
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
@@ -243,7 +262,7 @@ pub(super) fn eval_bgp_binary_seeded(
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = crate::dp::active() {
         if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg) {
-            return Ok(bindings);
+            return Ok(Some(bindings));
         }
     }
 
@@ -264,7 +283,7 @@ pub(super) fn eval_bgp_binary_seeded(
         if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| {
             pfilter(i).is_some()
         }) {
-            return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+            return eval_bgp_cluster(graph, patterns, pat_filters, &plan).map(Some);
         }
     }
 
@@ -294,7 +313,7 @@ pub(super) fn eval_bgp_binary_seeded(
         None,
     );
     if !seeds.is_empty() && result.rows.is_empty() {
-        return Ok(result);
+        return Ok(Some(result));
     }
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
@@ -311,6 +330,8 @@ pub(super) fn eval_bgp_binary_seeded(
     // but defer products until all the selective joins have run.
     let mut completed = Vec::new();
     for _ in 1..prepared.len() {
+        #[cfg(all(test, feature = "value-join"))]
+        eqjoin::observe_intermediate(result.rows.len());
         // Pick the connected candidate with the smallest estimated output.
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
@@ -401,5 +422,26 @@ pub(super) fn eval_bgp_binary_seeded(
     for left in completed.into_iter().rev() {
         result = cross_product(left, result);
     }
-    Ok(result)
+    Ok(Some(result))
+}
+
+#[test]
+fn flat_patterns_are_borrowed_until_a_triple_term_needs_rewriting() {
+    let flat = [TriplePattern {
+        subject: Variable::new_unchecked("s").into(),
+        predicate: Variable::new_unchecked("p").into(),
+        object: Variable::new_unchecked("v").into(),
+    }];
+    let (patterns, constraints) = extract_quoted_constraints(&flat);
+    assert!(constraints.is_empty());
+    assert_eq!(patterns.as_ptr(), flat.as_ptr());
+
+    let nested = [TriplePattern {
+        object: flat[0].clone().into(),
+        ..flat[0].clone()
+    }];
+    let (patterns, constraints) = extract_quoted_constraints(&nested);
+    assert_eq!(constraints.len(), 1);
+    assert_eq!(constraints[0].pattern, flat[0]);
+    assert_eq!(patterns[0].object, constraints[0].var.clone().into());
 }

@@ -294,7 +294,10 @@ Extension functions (SPARQL 17.6) and dataset views:
   `ROWS`/`RANGE` frames, and a reusable named `WINDOW w AS (…)` clause (sq-hqhc)).
 
 Introspection: `explain(&Graph, &str)` (plan-only) and `explain_analyze(&Graph, &str)` (plan + per-
-operator execution trace) return human-readable TEXT (the default).
+operator execution trace) return human-readable TEXT (the default). Dry plans follow ASK
+simplification, including removal of an outer ORDER BY when only existence matters.
+For `GRAPH <g>`, planning uses the visible named graph's indexes and dictionary. For
+`GRAPH ?g`, the graph-specific scans and estimates are deferred to execution.
 
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree
@@ -1320,22 +1323,30 @@ SPARQL Update `USING` identity behavior.
   whose triple patterns form variable-DISJOINT connected components glued only by a top-level
   `FILTER(?a = ?b)` conjunct evaluates each component separately and joins them with a hash join
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
-  **SPARQL `=` is VALUE equality, not term identity** (`"01"^^xsd:integer = "1.0"^^xsd:decimal` is
-  TRUE across two dictionary ids; incompatible types are a type error; high-precision
-  `xsd:decimal`s sharing an `f64` must stay unequal — `sq-lr2ii`), so a plain id-keyed join would
-  be wrong. Soundness is two-layer: the per-term-class key never misses an `=`-TRUE pair (id for
-  IRI/bnode/unknown classes, the `numeric_value` cache's canonicalised `f64` for numerics, value
-  for `xsd:string`/language-tagged/boolean), rows with no provable key (local-vocab ids, triple
-  terms, value-comparable temporals, numeric-datatype lexicals the numeric cache rejected — the
-  evaluator's trimming fallback can still pair those) pair through the EXACT evaluator, and the
-  original FILTER is re-applied verbatim over the joined rows — the exact recheck that eliminates any key collision
-  through the same `sq-lr2ii` machinery that runs today. Anything not provably eligible — a filter
-  with any function call (`RAND`/`BNODE` are row-nondeterministic, custom functions can error),
-  quoted-triple patterns, an armed query budget or `zk` trace, no cross-component equality —
-  DECLINES to the verbatim plan. Result-identical on eligible shapes (per-term-class kill-switch
-  differentials in `exec::eqjoin::tests` + an independent `!(?a != ?b)` oracle in
-  `tests/eqjoin_value_join.rs`, both run by the `opt-in sparq-engine (value-join)` CI leg). When
-  off, zero of this code compiles, the conjunctive path is byte-identical, no new dependencies.
+  For eligible `ASK` and unordered `LIMIT` queries with two components, EXPLAIN shows the
+  probe component first. It reuses the smallest estimated scan. Only the build component
+  can use a literal seed, and the engine builds its index when a probe block survives.
+  Each match must pass every residual filter before it counts toward the limit and offset.
+  A mandatory residual equality such as `FILTER(?name = "Alice")` or `FILTER(true = ?flag)`
+  can also seed index scans for an object variable in a group of one or two patterns.
+  Larger groups and groups with a pushed scan predicate keep their original join order
+  so a literal lookup cannot displace a selective range scan. For a component join, only
+  filters local to that component can seed it. A filter such as
+  `FILTER(?v = ?w && ?v = "active")` spanning two components runs after the join.
+  Strings use a dictionary lookup. Booleans probe both spellings of the value. For numeric
+  and language-tagged keys, the planner can inspect distinct object IDs in its smallest
+  pattern and falls back if the candidate set grows too large. Text EXPLAIN shows bound scans
+  for direct lookups and labels the fallback plan for runtime enumeration. ANALYZE records
+  the stored terms and IDs and distinguishes an empty enumeration from a dictionary miss.
+  If an absent pattern constant rules out the group before scanning, ANALYZE omits the
+  candidate IDs. A probe that runs and finds no rows still appears in the trace.
+  The original FILTER rechecks candidates, so decimals that round to the same floating-point
+  value stay distinct. A projected variable retains its stored term, e.g.
+  `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.
+  Both optimizations require mandatory equality conjuncts, filters without function calls or
+  EXISTS, no triple-term patterns, and no active budget or proof trace. Literal seeding also
+  declines correlated evaluation and constants without a safe key, including floats and dates.
+  The `value-join` test suite compares result bags with these optimizations disabled.
 - **Materialised-view / query-result cache** is the non-default `result-cache` cargo feature (bead
   `sq-a9cn`): `ResultCache::new(capacity)` is a bounded, version-aware LRU that stores a SELECT/ASK
   `QueryResult` keyed by `(parsed query algebra, caller graph-version, resolved EBV semantics)`;

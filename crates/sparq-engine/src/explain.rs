@@ -7,8 +7,10 @@
 //! / `exec::record_pattern_ndv`, the *same* functions the executor calls), the
 //! binary-vs-worst-case-optimal dispatch (`exec::bgp_uses_binary`), the sargable
 //! filter pushdown split (`exec::split_sargable`) and per-pattern index-range
-//! estimates. **No data is read** beyond the index-range bounds the planner
-//! itself consults, so EXPLAIN is cheap regardless of query cost.
+//! estimates. A direct literal lookup replays each bound scan. If finding
+//! candidate IDs requires enumerating object runs, the dry run labels the
+//! fallback plan and ANALYZE records the actual probes. Planning reads only
+//! dictionary entries and index-range bounds.
 //!
 //! One honest caveat, stated in the output header: the executor picks the
 //! *physical* join strategy (bind/merge/hash/cross) per step partly from the
@@ -24,17 +26,18 @@
 //! tree after the plan. On `wasm32` wall times read 0 (no monotonic clock);
 //! row counts remain exact.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use oxrdf::Variable;
 use rustc_hash::FxHashMap;
 use sparq_core::store::{Pattern as IdPattern, Perm, BUILT};
 use sparq_core::Graph;
-use spargebra::algebra::GraphPattern;
-use spargebra::term::TriplePattern;
+use spargebra::algebra::{Expression, GraphPattern};
+use spargebra::term::{NamedNodePattern, TriplePattern};
 use spargebra::Query;
 
-use crate::exec::{self, Prepared, ScanCmp};
+use crate::exec::{self, CapUse, Prepared, ScanCmp};
 use crate::QueryBudget;
 
 /// Renders the query's algebra and the physical plan the engine would choose —
@@ -48,7 +51,7 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
-    let (form, pattern) = query_form_pattern(q);
+    let (form, pattern, cap) = query_form_pattern(q);
     let mut out = String::new();
     let _ = writeln!(out, "EXPLAIN ({form}) — planning-only dry run; nothing is executed.");
     let _ = writeln!(
@@ -56,7 +59,7 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
         "Cardinalities are index-range estimates; join strategies marked (predicted) depend on actual row counts at run time."
     );
     let _ = writeln!(out, "Plan:");
-    render_pattern(graph, pattern, &mut out, 1)?;
+    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)?;
     Ok(out)
 }
 
@@ -74,7 +77,7 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
-    let (form, pattern) = query_form_pattern(q);
+    let (form, pattern, cap) = query_form_pattern(q);
     if !matches!(q, Query::Select { .. } | Query::Ask { .. }) {
         return Err("EXPLAIN ANALYZE supports SELECT and ASK queries only (use EXPLAIN for CONSTRUCT/DESCRIBE)".into());
     }
@@ -82,8 +85,10 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     let mut out = String::new();
     let _ = writeln!(out, "EXPLAIN ANALYZE ({form}) — plan below, then the per-operator execution trace.");
     let _ = writeln!(out, "Plan:");
-    render_pattern(graph, pattern, &mut out, 1)?;
-
+    // Replay budget-dependent declines without charging planning to execution.
+    exec::budget::with_budget(budget, || {
+        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, cap)
+    })?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     // Execute under the budget with the operator trace installed.
     exec::budget::with_query_budget(budget, semantics, || {
@@ -110,12 +115,56 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     })
 }
 
-fn query_form_pattern(q: &Query) -> (&'static str, &GraphPattern) {
+pub(crate) fn query_form_pattern(
+    q: &Query,
+) -> (&'static str, Cow<'_, GraphPattern>, Option<CapUse>) {
     match q {
-        Query::Select { pattern, .. } => ("SELECT", pattern),
-        Query::Ask { pattern, .. } => ("ASK", pattern),
-        Query::Construct { pattern, .. } => ("CONSTRUCT", pattern),
-        Query::Describe { pattern, .. } => ("DESCRIBE", pattern),
+        Query::Select { pattern, .. } => ("SELECT", Cow::Borrowed(pattern), None),
+        Query::Ask { pattern, .. } => (
+            "ASK",
+            Cow::Owned(exec::ask_plan(pattern)),
+            Some(CapUse::Slice),
+        ),
+        Query::Construct { pattern, .. } => ("CONSTRUCT", Cow::Borrowed(pattern), None),
+        Query::Describe { pattern, .. } => ("DESCRIBE", Cow::Borrowed(pattern), None),
+    }
+}
+
+/// Nested GRAPH changes the active dictionary but keeps the query dataset.
+/// A variable graph has no single dictionary or estimate until execution.
+#[derive(Clone, Copy)]
+pub(crate) struct PlanGraphs<'a> {
+    dataset: &'a Graph,
+    pub(crate) active: Option<&'a Graph>,
+}
+
+impl<'a> PlanGraphs<'a> {
+    pub(crate) fn new(dataset: &'a Graph) -> Self {
+        Self { dataset, active: Some(dataset) }
+    }
+
+    pub(crate) fn with_graph<T>(
+        self,
+        name: &NamedNodePattern,
+        render: impl FnOnce(PlanGraphs<'_>) -> T,
+    ) -> T {
+        let _scope = exec::view::enter_graph();
+        let dataset = self.dataset;
+        let empty;
+        let active = match name {
+            NamedNodePattern::Variable(_) => None,
+            NamedNodePattern::NamedNode(n) => {
+                let target = oxrdf::Term::NamedNode(n.clone());
+                Some(match exec::view::named_graph(dataset, &target) {
+                    Some(sub) => sub,
+                    None => {
+                        empty = Graph::new();
+                        &empty
+                    }
+                })
+            }
+        };
+        render(PlanGraphs { dataset, active })
     }
 }
 
@@ -143,14 +192,59 @@ fn fmt_est(card: f64) -> String {
 
 // ---- Algebra tree rendering ----------------------------------------------------
 
+/// Follow the cap through the same operators as `try_capped`. A join
+/// probe or an expression that can fail must keep the whole final block.
+pub(crate) fn capped_inputs(
+    p: &GraphPattern,
+    usage: Option<CapUse>,
+) -> (Option<CapUse>, Option<CapUse>) {
+    use GraphPattern::*;
+    let first = match p {
+        Slice { start, length, .. } => length
+            .and_then(|n| start.checked_add(n))
+            .map(|_| CapUse::Slice),
+        Project { .. }
+        | Reduced { .. }
+        | LeftJoin {
+            expression: None, ..
+        } => usage,
+        Extend { expression, .. }
+        | LeftJoin {
+            expression: Some(expression),
+            ..
+        } => {
+            if cfg!(feature = "value-join") {
+                usage.map(|u| u.through_expression(expression))
+            } else {
+                usage
+            }
+        }
+        Join { .. } => usage.map(CapUse::through_join),
+        Union { .. } => return (usage, usage),
+        _ => None,
+    };
+    (first, None)
+}
+
 /// Renders an operator subtree. Conjunctive subtrees (BGP / Join-of-BGPs /
 /// flattenable FILTERs — exactly the shapes `eval_graph_pattern` routes to the
 /// BGP planner) are rendered as one planned BGP node; everything else mirrors
 /// the evaluator's operator dispatch.
-fn render_pattern(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -> Result<(), String> {
+fn render_pattern(
+    graphs: PlanGraphs<'_>,
+    p: &GraphPattern,
+    out: &mut String,
+    d: usize,
+    capped: Option<CapUse>,
+) -> Result<(), String> {
     if exec::is_conjunctive(p) {
-        return render_conjunctive(graph, p, out, d);
+        let Some(graph) = graphs.active else {
+            let _ = writeln!(out, "{}BGP (graph-specific scans deferred until execution) {p}", indent(d));
+            return Ok(());
+        };
+        return render_conjunctive(graph, p, out, d, capped);
     }
+    let (first, second) = capped_inputs(p, capped);
     let mut line = |s: String| {
         let _ = writeln!(out, "{}{}", indent(d), s);
     };
@@ -158,34 +252,34 @@ fn render_pattern(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -
         GraphPattern::Bgp { .. } => unreachable!("Bgp is conjunctive"),
         GraphPattern::Filter { expr, inner } => {
             line(format!("Filter {expr}"));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Join { left, right } => {
             line("Join (hash/merge on shared variables; compatibility join if optional vars overlap)".into());
-            render_pattern(graph, left, out, d + 1)?;
-            render_pattern(graph, right, out, d + 1)
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
             match expression {
                 Some(e) => line(format!("LeftJoin / OPTIONAL (filter: {e})")),
                 None => line("LeftJoin / OPTIONAL".into()),
             }
-            render_pattern(graph, left, out, d + 1)?;
-            render_pattern(graph, right, out, d + 1)
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::Union { left, right } => {
             line("Union".into());
-            render_pattern(graph, left, out, d + 1)?;
-            render_pattern(graph, right, out, d + 1)
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::Extend { inner, variable, expression } => {
             line(format!("Extend / BIND(?{} := {expression})", variable.as_str()));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Minus { left, right } => {
             line("Minus".into());
-            render_pattern(graph, left, out, d + 1)?;
-            render_pattern(graph, right, out, d + 1)
+            render_pattern(graphs, left, out, d + 1, first)?;
+            render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::Values { variables, bindings } => {
             line(format!(
@@ -201,33 +295,33 @@ fn render_pattern(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -
         }
         GraphPattern::Graph { name, inner } => {
             line(format!("Graph {name}"));
-            render_pattern(graph, inner, out, d + 1)
+            graphs.with_graph(name, |sub| render_pattern(sub, inner, out, d + 1, first))
         }
         GraphPattern::Project { inner, variables } => {
             line(format!(
                 "Project {}",
                 variables.iter().map(|v| format!("?{}", v.as_str())).collect::<Vec<_>>().join(", ")
             ));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Distinct { inner } => {
             line("Distinct".into());
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Reduced { inner } => {
             line("Reduced".into());
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Slice { inner, start, length } => {
             line(format!(
                 "Slice (offset {start}{})",
                 length.map(|l| format!(", limit {l}")).unwrap_or_default()
             ));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::OrderBy { inner, expression } => {
             line(format!("OrderBy ({} key(s))", expression.len()));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         GraphPattern::Group { inner, variables, aggregates } => {
             line(format!(
@@ -239,7 +333,7 @@ fn render_pattern(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -
                 },
                 aggregates.len()
             ));
-            render_pattern(graph, inner, out, d + 1)
+            render_pattern(graphs, inner, out, d + 1, first)
         }
         other => {
             line(format!("{other:?}"));
@@ -251,20 +345,55 @@ fn render_pattern(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -
 /// Renders a conjunctive subtree as the planned BGP: filter-pushdown split, the
 /// binary-vs-WCOJ dispatch, and (for binary plans) the replayed GOO join order
 /// with estimates and per-step strategy.
-fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize) -> Result<(), String> {
+fn render_conjunctive(
+    graph: &Graph,
+    p: &GraphPattern,
+    out: &mut String,
+    d: usize,
+    capped: Option<CapUse>,
+) -> Result<(), String> {
     let mut patterns: Vec<TriplePattern> = Vec::new();
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
+    #[cfg(feature = "value-join")]
+    if let Some(plan) = exec::component_join_plan(&patterns, &filters, capped) {
+        let _ = writeln!(out, "{}BGP [component value join]", indent(d));
+        for (component, probe) in plan.scan_order(graph, &patterns, capped.is_some())? {
+            render_flat(
+                graph,
+                &component.patterns,
+                &component.filters,
+                out,
+                d + 1,
+                probe,
+            )?;
+        }
+        for f in plan.residual {
+            let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+        }
+        return Ok(());
+    }
+    render_flat(graph, &patterns, &filters, out, d, capped.is_some())
+}
+
+fn render_flat(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &[Expression],
+    out: &mut String,
+    d: usize,
+    _capped: bool,
+) -> Result<(), String> {
     if patterns.is_empty() {
         let _ = writeln!(out, "{}BGP (empty — unit solution)", indent(d));
-        for f in &filters {
+        for f in filters {
             let _ = writeln!(out, "{}Filter {f}", indent(d));
         }
         return Ok(());
     }
 
-    let prepared = exec::prepare_bgp(graph, &patterns)?;
+    let prepared = exec::prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         let _ = writeln!(
             out,
@@ -283,7 +412,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         return Ok(());
     }
 
-    if !exec::bgp_uses_binary(&patterns) {
+    if !exec::bgp_uses_binary(patterns) {
         // Cyclic BGP → worst-case-optimal Leapfrog Triejoin; filters apply after.
         let _ = writeln!(
             out,
@@ -293,7 +422,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         );
         let prepared_wcoj: Vec<(IdPattern, [Option<Variable>; 3])> =
             prepared.iter().map(|p| (p.id_pat, p.pos_vars.clone())).collect();
-        let order = exec::wcoj_global_order(graph, &patterns, &prepared_wcoj);
+        let order = exec::wcoj_global_order(graph, patterns, &prepared_wcoj);
         let _ = writeln!(
             out,
             "{}global variable order: {}",
@@ -303,15 +432,14 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         for (tp, pr) in patterns.iter().zip(&prepared) {
             let _ = writeln!(out, "{}trie {tp} (est {} rows)", indent(d + 1), pr.est);
         }
-        for f in &filters {
+        for f in filters {
             let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
         }
         return Ok(());
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let (pat_filters, residual) = exec::split_sargable(graph, &patterns, &filters);
-    let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
+    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",
@@ -319,9 +447,78 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         patterns.len()
     );
 
-    let mut cs_ctx = exec::CsCtx::new(&prepared);
-    let seed = exec::goo_seed(&prepared);
-    let seed_sort_col = exec::goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
+    let fallback = |out: &mut String| {
+        render_binary_order(graph, patterns, &prepared, &pat_filters, out, d);
+    };
+    #[cfg(not(feature = "value-join"))]
+    fallback(out);
+    #[cfg(feature = "value-join")]
+    {
+        let plan = if _capped {
+            None
+        } else {
+            exec::literal_seed_plan(graph, patterns, &pat_filters, &residual)?
+        };
+        let direct = plan.as_ref().and_then(|plan| {
+            out.push_str(&indent(d + 1));
+            plan.describe(graph, out);
+            out.push('\n');
+            plan.direct_ids().map(|ids| (plan.var, ids))
+        });
+        if let Some((var, ids)) = direct {
+            for &id in ids {
+                let term = graph.dict().term(id);
+                let bound = exec::prepare_bgp_seeded(graph, patterns, &[(var, id)])?;
+                let scans: Vec<_> = patterns
+                    .iter()
+                    .zip(&prepared)
+                    .map(|(tp, pr)| bound_scan_label(tp, pr, var, &term))
+                    .collect();
+                render_binary_order(graph, &scans, &bound, &pat_filters, out, d + 1);
+            }
+        } else {
+            fallback(out);
+        }
+    }
+    for f in &residual {
+        let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
+    }
+    Ok(())
+}
+
+/// Show every resolved position without substituting a literal in the algebra.
+#[cfg(feature = "value-join")]
+fn bound_scan_label(
+    tp: &TriplePattern,
+    pr: &Prepared,
+    var: &Variable,
+    term: &oxrdf::Term,
+) -> String {
+    let mut slots = [
+        tp.subject.to_string(),
+        tp.predicate.to_string(),
+        tp.object.to_string(),
+    ];
+    for (slot, v) in slots.iter_mut().zip(&pr.pos_vars) {
+        if v.as_ref() == Some(var) {
+            *slot = term.to_string();
+        }
+    }
+    slots.join(" ")
+}
+
+fn render_binary_order(
+    graph: &Graph,
+    patterns: &[impl std::fmt::Display],
+    prepared: &[Prepared],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    out: &mut String,
+    d: usize,
+) {
+    let pfilter = |i: usize| pat_filters[i];
+    let mut cs_ctx = exec::CsCtx::new(prepared);
+    let seed = exec::goo_seed(prepared);
+    let seed_sort_col = exec::goo_seed_sort(prepared, seed, pfilter(seed).map(|(c, _)| c));
     let mut sorted_by = predicted_sort_var(&prepared[seed], seed_sort_col);
     let mut vars: Vec<Variable> = Vec::new();
     add_vars(&mut vars, &prepared[seed]);
@@ -330,7 +527,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
     cs_ctx.note_done(seed);
-    exec::record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
+    exec::record_pattern_ndv(graph, prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
 
     let _ = writeln!(
         out,
@@ -344,13 +541,13 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
 
     for step in 2..=prepared.len() {
         let est_rows_before = cur_card.max(0.0).round() as usize;
-        let (i, new_card, connected) = exec::goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        let (i, new_card, connected) = exec::goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
         done[i] = true;
         cs_ctx.note_done(i);
         // Fold the joined pattern's ndv estimates exactly as the executor does, so
         // the replayed pick sequence cannot drift from the executed one.
-        exec::record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
+        exec::record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
         let pr = &prepared[i];
         let filt = pfilter(i);
 
@@ -405,11 +602,6 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         add_vars(&mut vars, pr);
         let _ = writeln!(out, "{}{step}. {strategy} → est {} rows", indent(d + 1), fmt_est(cur_card));
     }
-
-    for f in &residual {
-        let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
-    }
-    Ok(())
 }
 
 fn add_vars(vars: &mut Vec<Variable>, p: &Prepared) {

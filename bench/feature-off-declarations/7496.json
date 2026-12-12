@@ -1,0 +1,5 @@
+{
+  "pr": 7496,
+  "date": "2026-12-12",
+  "reason": "The capped binary join now shares its block loop and seed planning with the optional value join. The common executor and EXPLAIN cap propagation compile into the default WebAssembly bundle even when value-join is disabled."
+}

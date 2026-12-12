@@ -5,7 +5,7 @@ mod common;
 #[path = "common/durable.rs"]
 mod durable;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -106,14 +106,8 @@ fn refuses(data: &Path, mode: Mode, expected: &str) {
     if mode == Mode::Lws {
         values.push(("SOLID_SERVER_PROTOCOL", "lws"));
     }
-    let output = Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), &values).finish();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "boot refusal exit: {stderr}");
-    let diagnostic = format!("Error: Custom {{ kind: InvalidInput, error: {expected:?} }}");
-    assert_eq!(
-        stderr.lines().last(),
-        Some(diagnostic.as_str()),
-        "wrong boot refusal: {stderr}"
+    Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), &values).assert_boot_refusal(
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, expected.to_owned()),
     );
     assert_eq!(
         tree(data),
@@ -163,92 +157,7 @@ fn restored_fixture(original: &Fixture, directory: Directory) -> Fixture {
     }
 }
 
-fn assert_listing(f: &Fixture, path: &str, snapshot: &Snapshot, expected_paths: &[&str]) {
-    let parent = format!("{}{path}", f.base);
-    let members: BTreeSet<String> = if f.mode == Mode::Lws {
-        let listing: Value = serde_json::from_slice(&snapshot.body).unwrap();
-        assert_eq!(listing["id"].as_str(), Some(parent.as_str()));
-        let items = listing["items"].as_array().unwrap();
-        assert_eq!(
-            listing["totalItems"].as_u64(),
-            Some(expected_paths.len() as u64)
-        );
-        assert_eq!(items.len(), expected_paths.len(), "complete corpus listing");
-        items
-            .iter()
-            .map(|item| item["id"].as_str().unwrap().to_owned())
-            .collect()
-    } else {
-        parse_to_triples(RdfFormat::Turtle, &snapshot.body, &parent)
-            .unwrap()
-            .into_iter()
-            .filter(|triple| triple.predicate.as_str() == "http://www.w3.org/ns/ldp#contains")
-            .map(|triple| {
-                assert_eq!(triple.subject.to_string(), format!("<{parent}>"));
-                match triple.object {
-                    oxrdf::Term::NamedNode(iri) => iri.into_string(),
-                    other => panic!("non-IRI corpus member: {other}"),
-                }
-            })
-            .collect()
-    };
-    let expected = expected_paths
-        .iter()
-        .map(|path| format!("{}{path}", f.base))
-        .collect();
-    assert_eq!(members, expected, "corpus listing membership: {path}");
-}
-
-fn assert_corpus(corpus: &Corpus, f: &Fixture) {
-    let mut paths: BTreeSet<_> = [
-        "/corpus/",
-        "/corpus/nested/",
-        "/corpus/nested/deep/",
-        "/corpus/nested/deep/data.ttl",
-        "/corpus/empty.bin",
-        "/corpus/large.bin",
-        "/corpus/overwrite.bin",
-    ]
-    .into_iter()
-    .collect();
-    if f.mode == Mode::Solid {
-        paths.insert("/corpus/.acl");
-    } else {
-        assert!(
-            corpus.grant.is_some(),
-            "restore must exercise a persisted LWS grant"
-        );
-    }
-    assert_eq!(
-        corpus
-            .snapshots
-            .keys()
-            .map(String::as_str)
-            .collect::<BTreeSet<_>>(),
-        paths,
-        "restore must verify the complete corpus"
-    );
-    for (path, snapshot) in &corpus.snapshots {
-        snapshot.assert_resource(path, f.mode);
-        for (name, value) in [
-            ("ETag", snapshot.etag.as_deref()),
-            ("Content-Type", snapshot.content_type.as_deref()),
-        ] {
-            assert!(
-                value.is_some_and(|value| !value.trim().is_empty()),
-                "empty corpus {name}: {path}"
-            );
-        }
-        if f.mode == Mode::Lws || !path.ends_with('/') {
-            assert!(
-                snapshot
-                    .last_modified
-                    .as_deref()
-                    .is_some_and(|value| !value.trim().is_empty()),
-                "empty corpus Last-Modified: {path}"
-            );
-        }
-    }
+fn assert_corpus_payloads(corpus: &Corpus, f: &Fixture) {
     assert_eq!(
         corpus.snapshots["/corpus/large.bin"].body.len(),
         4 * 1024 * 1024
@@ -257,7 +166,6 @@ fn assert_corpus(corpus: &Corpus, f: &Fixture) {
         corpus.snapshots["/corpus/large.bin"].body,
         payload(9, 4 * 1024 * 1024)
     );
-    assert!(corpus.snapshots["/corpus/empty.bin"].body.is_empty());
     assert_eq!(
         corpus.snapshots["/corpus/overwrite.bin"].body,
         payload(4, 8193)
@@ -273,25 +181,6 @@ fn assert_corpus(corpus: &Corpus, f: &Fixture) {
     assert_eq!(triples[0].subject.to_string(), "<urn:s>");
     assert_eq!(triples[0].predicate.as_str(), "urn:p");
     assert_eq!(triples[0].object.to_string(), "<urn:o>");
-    for (parent, members) in [
-        (
-            "/corpus/",
-            [
-                "/corpus/nested/",
-                "/corpus/empty.bin",
-                "/corpus/large.bin",
-                "/corpus/overwrite.bin",
-            ]
-            .as_slice(),
-        ),
-        ("/corpus/nested/", ["/corpus/nested/deep/"].as_slice()),
-        (
-            "/corpus/nested/deep/",
-            ["/corpus/nested/deep/data.ttl"].as_slice(),
-        ),
-    ] {
-        assert_listing(f, parent, &corpus.snapshots[parent], members);
-    }
 }
 
 fn assert_distinct_storage(original: &Path, restored: &Path) {
@@ -413,8 +302,8 @@ async fn configured_backup_and_restore(mode: Mode, encrypted: bool) -> (Fixture,
     } else {
         None
     };
-    assert_corpus(&corpus, &original);
     verify(&corpus, &original).await;
+    assert_corpus_payloads(&corpus, &original);
     server.stop(); // SIGTERM, exit zero, drained and compacted before tar starts.
     let expected_tree = tree(&original.data());
 

@@ -43,6 +43,7 @@ use sparq_core::Graph;
 use spargebra::{Query, SparqlParser};
 
 use crate::exec;
+use crate::explain::{query_form_pattern, PlanGraphs};
 use crate::QueryBudget;
 
 /// One node of a structured query plan.
@@ -250,8 +251,8 @@ pub fn explain_plan(graph: &Graph, sparql: &str) -> Result<PlanNode, String> {
     let graph = active.as_ref().unwrap_or(graph);
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
-    let pattern = query_pattern(q);
-    Ok(plan_from_pattern(graph, pattern))
+    let (_, pattern, cap) = query_form_pattern(q);
+    Ok(plan_from_pattern(PlanGraphs::new(graph), &pattern, cap))
 }
 
 /// Builds a structured plan tree AND executes the query (SELECT / ASK only),
@@ -294,50 +295,51 @@ pub fn explain_plan_analyze_with_budget(graph: &Graph, sparql: &str, budget: &Qu
     })
 }
 
-/// The query's root graph pattern (independent of form).
-fn query_pattern(q: &Query) -> &spargebra::algebra::GraphPattern {
-    match q {
-        Query::Select { pattern, .. }
-        | Query::Ask { pattern, .. }
-        | Query::Construct { pattern, .. }
-        | Query::Describe { pattern, .. } => pattern,
-    }
-}
-
 // ---- planning-only tree (no execution) ----------------------------------------
 
 /// Builds a planning-only [`PlanNode`] tree from the algebra, attaching the BGP
 /// cardinality estimate to conjunctive nodes (the only operators the planner sizes)
 /// — the same estimate the text EXPLAIN prints, computed by replaying the planner
 /// (`exec::bgp_estimate`).
-fn plan_from_pattern(graph: &Graph, p: &spargebra::algebra::GraphPattern) -> PlanNode {
+fn plan_from_pattern(
+    graphs: PlanGraphs<'_>,
+    p: &spargebra::algebra::GraphPattern,
+    capped: Option<exec::CapUse>,
+) -> PlanNode {
     use spargebra::algebra::GraphPattern as G;
     if exec::is_conjunctive(p) {
+        let mut operator = exec::trace_label(p, true, capped);
+        let estimated = match graphs.active {
+            Some(graph) => exec::bgp_estimate(graph, p, &[], capped, Some(&mut operator)).ok(),
+            None => {
+                operator.push_str(" (graph-specific scans deferred until execution)");
+                None
+            }
+        };
         return PlanNode {
-            operator: exec::trace_label_pub(p),
-            estimated: exec::bgp_estimate(graph, p).ok(),
+            operator,
+            estimated,
             actual: None,
             nanos: None,
             q_error: None,
             children: Vec::new(),
         };
     }
-    let label = exec::trace_label_pub(p);
+    let label = exec::trace_label(p, true, capped);
+    let (first, second) = crate::explain::capped_inputs(p, capped);
     let children = match p {
+        G::Graph { name, inner } => vec![graphs.with_graph(name, |sub| plan_from_pattern(sub, inner, first))],
         G::Filter { inner, .. }
         | G::Extend { inner, .. }
-        | G::Graph { inner, .. }
         | G::Project { inner, .. }
         | G::Distinct { inner }
         | G::Reduced { inner }
         | G::Slice { inner, .. }
         | G::OrderBy { inner, .. }
-        | G::Group { inner, .. } => vec![plan_from_pattern(graph, inner)],
-        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
-            vec![plan_from_pattern(graph, left), plan_from_pattern(graph, right)]
-        }
-        G::LeftJoin { left, right, .. } => {
-            vec![plan_from_pattern(graph, left), plan_from_pattern(graph, right)]
+        | G::Group { inner, .. } => vec![plan_from_pattern(graphs, inner, first)],
+        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right }
+        | G::LeftJoin { left, right, .. } => {
+            vec![plan_from_pattern(graphs, left, first), plan_from_pattern(graphs, right, second)]
         }
         _ => Vec::new(),
     };

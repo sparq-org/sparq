@@ -1386,7 +1386,7 @@ pub(super) fn probe_anchor_distinct(
 }
 
 #[derive(Clone, Copy)]
-enum CapUse {
+pub(crate) enum CapUse {
     Slice,
     JoinProbe,
     // Keep the original capped left block and evaluate all OPTIONAL matches
@@ -1395,7 +1395,14 @@ enum CapUse {
 }
 
 impl CapUse {
-    fn through_expression(self, expr: &Expression) -> Self {
+    pub(crate) fn through_join(self) -> Self {
+        match self {
+            Self::Slice => Self::JoinProbe,
+            other => other,
+        }
+    }
+
+    pub(crate) fn through_expression(self, expr: &Expression) -> Self {
         if can_skip_expression(expr) {
             self
         } else {
@@ -1462,17 +1469,27 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
-            // Only a final slice may stop inside a value-join block. An
-            // enclosing join can reject that prefix and retry its right side.
-            eval_bgp_binary_capped(
-                graph,
-                local,
-                &patterns,
-                &filters,
-                cap,
-                #[cfg(feature = "value-join")]
-                matches!(usage, CapUse::Slice),
-            )
+            if !bgp_uses_binary(&patterns) || !extract_quoted_constraints(&patterns).1.is_empty() {
+                return Ok(None); // LFTJ and triple-term decomposition require the full path.
+            }
+            let eval = || {
+                eval_bgp_binary_capped(
+                    graph,
+                    local,
+                    &patterns,
+                    &filters,
+                    cap,
+                    #[cfg(feature = "value-join")]
+                    usage,
+                )
+            };
+            // The capped chain bypasses eval_operator. Give literal probes
+            // on its build side their own BGP node in the execution trace.
+            #[cfg(feature = "value-join")]
+            if trace::enabled() && patterns.len() > 1 && !filters.is_empty() {
+                return eval_graph_pattern_traced(graph, p, &[], Some(usage), eval).map(Some);
+            }
+            eval().map(Some)
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1497,10 +1514,7 @@ fn try_capped(
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let probe = match usage {
-                CapUse::Slice => CapUse::JoinProbe,
-                other => other,
-            };
+            let probe = usage.through_join();
             let l = match try_capped(graph, local, left, cap, probe)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -1730,33 +1744,22 @@ impl<'a> CappedChain<'a> {
 /// blocks share the pattern order. Bind admission and merge eligibility still use
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
-///
-/// Returns `None` (caller falls back to full evaluation) for the shapes the binary
-/// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
-/// constraint decompositions.
 pub(super) fn eval_bgp_binary_capped(
     graph: &Graph,
     local: &LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-    #[cfg(feature = "value-join")] final_slice: bool,
-) -> Result<Option<Bindings>, String> {
-    if !bgp_uses_binary(patterns) {
-        return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
-    }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
-        return Ok(None); // triple-term decomposition: keep the full path
-    }
+    #[cfg(feature = "value-join")] usage: CapUse,
+) -> Result<Bindings, String> {
     let chain = CappedChain::new(graph, patterns, filters)?;
     if chain.prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     if cap == 0 {
         // Zero rows requested: an empty partial answer is valid under the contract
         // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = chain.seed;
     let filter = chain.pat_filters[seed];
@@ -1772,27 +1775,27 @@ pub(super) fn eval_bgp_binary_capped(
         None,
     );
     if seed_all.rows.is_empty() {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     // A pushed comparison reads only one component. Its scan is therefore
     // identical before and after partitioning the group for a value join.
     #[cfg(feature = "value-join")]
-    if final_slice && patterns.len() > 1 && !filters.is_empty() {
+    if patterns.len() > 1 && !filters.is_empty() {
         let probe = eqjoin::CappedProbe {
             cap,
+            usage,
             seed,
             rows: &seed_all,
         };
         if let Some(b) =
             eqjoin::try_eq_component_join(graph, local, patterns, filters, Some(probe))?
         {
-            return Ok(Some(b));
+            return Ok(b);
         }
     }
     eval_capped_blocks(graph, local, chain, &seed_all, cap, |block, _| {
         Ok(ControlFlow::Continue(block))
     })
-    .map(Some)
 }
 
 /// Complete each nonempty filtered block with the remaining cap. Only
@@ -2537,12 +2540,7 @@ pub(super) fn eval_graph_named_pref(
             // A graph outside an installed dataset view takes the absent-graph
             // branch below: non-visible must be INDISTINGUISHABLE from absent
             // (the L1 view's security property).
-            let sub = if view::allows(&target) {
-                dataset.named_graph(&target)
-            } else {
-                None
-            };
-            match sub {
+            match view::named_graph(dataset, &target) {
                 Some(sub) => eval_translated(
                     graph,
                     local,
@@ -2693,7 +2691,7 @@ pub(super) fn eval_operator(
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
     let b = if trace::enabled() {
-        eval_graph_pattern_traced(graph, p, seeds, eval)?
+        eval_graph_pattern_traced(graph, p, seeds, None, eval)?
     } else {
         eval()?
     };
@@ -2710,9 +2708,10 @@ fn eval_graph_pattern_traced(
     _graph: &Graph,
     p: &GraphPattern,
     _seeds: &[(&Variable, Id)],
+    usage: Option<CapUse>,
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
-    let idx = trace::enter(trace_label(p));
+    let idx = trace::enter(trace_label(p, _seeds.is_empty(), usage));
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2720,7 +2719,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate_seeded(_graph, p, _seeds) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, usage, None) {
             trace::set_est(idx, est);
         }
     }
@@ -2736,21 +2735,24 @@ fn eval_graph_pattern_traced(
     r
 }
 
-/// Crate-internal accessor for [`trace_label`], used by the structured EXPLAIN
-/// (`explain-json`) to label planning-only tree nodes with the SAME operator labels
-/// the text ANALYZE trace prints. sq-u4lgr
-#[cfg(feature = "explain-json")]
-pub(crate) fn trace_label_pub(p: &GraphPattern) -> String {
-    trace_label(p)
-}
-
-/// The operator label an EXPLAIN ANALYZE trace node carries (only built while tracing).
-pub(super) fn trace_label(p: &GraphPattern) -> String {
+/// Shared by the dry plan and the execution trace. Externally seeded
+/// evaluations bypass the component join.
+pub(crate) fn trace_label(
+    p: &GraphPattern,
+    _allow_components: bool,
+    _usage: Option<CapUse>,
+) -> String {
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
         let plan = if bgp_uses_binary(&patterns) { "binary GOO" } else { "worst-case-optimal (LFTJ)" };
+        #[cfg(feature = "value-join")]
+        let plan = if _allow_components && component_join_plan(&patterns, &filters, _usage).is_some() {
+            "component value join"
+        } else {
+            plan
+        };
         return format!("BGP [{plan}] ({} patterns, {} filters)", patterns.len(), filters.len());
     }
     match p {
@@ -2997,16 +2999,20 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
-        // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
-        // prepass before the binary join when the opt-in `yannakakis` feature is on
-        // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the
-        // same pushed-down `pat_filters` through the materialising scans so the result
-        // — and the FILTER semantics — are identical). OFF by default => the next line
-        // is the only code that compiles, byte-identical to before.
-        #[cfg(feature = "yannakakis")]
-        let bound = eval_bgp_yannakakis(graph, patterns, &pat_filters)?;
-        #[cfg(not(feature = "yannakakis"))]
-        let bound = eval_bgp_binary(graph, patterns, &pat_filters)?;
+        // Only seed from residual equalities. The ordinary numeric and temporal
+        // pushdowns keep their scan filters, and every seed gets an exact recheck.
+        #[cfg(feature = "value-join")]
+        let seeded = eqjoin::try_literal_seed(graph, local, patterns, &pat_filters, &residual)?;
+        #[cfg(not(feature = "value-join"))]
+        let seeded = None;
+        let bound = match seeded {
+            Some(b) => b,
+            // The optional Yannakakis prepass cost-gates the unseeded binary join.
+            #[cfg(feature = "yannakakis")]
+            None => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
+            #[cfg(not(feature = "yannakakis"))]
+            None => eval_bgp_binary(graph, patterns, &pat_filters)?,
+        };
         (bound, residual)
     } else {
         (eval_bgp(graph, patterns)?, filters)
