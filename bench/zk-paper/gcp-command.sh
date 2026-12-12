@@ -31,6 +31,13 @@
 #   ISSUER_GRAPH   auto (default) | default | <IRI>, as in the Azure wrapper.
 #   DRY_RUN_ONLY=1 stop after step 1.      ASSUME_YES=1  skip the LAUNCH prompt.
 #   WORK_DIR       default ~/sparq-zk-paper-gcp.   RESULTS_DIR  default ~/sparq-zk-paper-results.
+#   RESULTS_BUCKET use this existing bucket (objects under <launch id>/, kept after the run)
+#                  instead of creating and deleting a per-launch bucket.
+#   GCP_SA_KEY_B64 / GCP_SA_KEY_JSON  non-interactive mode (cloud sessions): a service-account
+#                  key, base64 or raw JSON. It is written 0600 under STATE_DIR and activated in a
+#                  private gcloud config; the user's own gcloud sign-in is not touched. The key needs
+#                  Compute Instance Admin (v1), Service Account User on the default compute service
+#                  account, and Storage Object Admin on RESULTS_BUCKET (set RESULTS_BUCKET with it).
 set -euo pipefail
 
 PROJECT=${PROJECT:-}
@@ -90,8 +97,28 @@ fi
 echo "ok: $(gcloud version 2>/dev/null | head -1), $(python3 --version), $(git --version)"
 g() { gcloud --project "$PROJECT" --quiet "$@"; }
 
+sa_mode=no
+if [[ -n ${GCP_SA_KEY_B64:-}${GCP_SA_KEY_JSON:-} ]]; then
+  sa_mode=yes
+  [[ -n ${RESULTS_BUCKET:-} ]] || die 'service-account mode needs RESULTS_BUCKET (the key cannot create buckets)'
+  export CLOUDSDK_CONFIG="$STATE_DIR/gcloud-config"
+  mkdir -p "$CLOUDSDK_CONFIG"; chmod 700 "$CLOUDSDK_CONFIG"
+  keyfile="$CLOUDSDK_CONFIG/sa-key.json"
+  (umask 077; python3 -c 'import base64,os,sys
+b = os.environ.get("GCP_SA_KEY_B64", "").strip()
+sys.stdout.buffer.write(base64.b64decode(b) if b else os.environ["GCP_SA_KEY_JSON"].encode())' > "$keyfile") ||
+    die 'GCP_SA_KEY_B64 does not decode'
+  python3 -c 'import json,sys;k=json.load(open(sys.argv[1]));assert k["type"]=="service_account"' "$keyfile" 2>/dev/null ||
+    die 'the key is not a service-account JSON key'
+  gcloud auth activate-service-account --key-file "$keyfile" --quiet >/dev/null 2>&1 ||
+    die 'gcloud refused the service-account key (revoked or deleted?)'
+fi
+
 say "Google Cloud project"
-if ! gcloud projects describe "$PROJECT" --format='value(projectId)' >/dev/null 2>&1; then
+if [[ $sa_mode == yes ]]; then
+  g compute project-info describe --format='value(name)' >/dev/null 2>&1 ||
+    die "the service account cannot read Compute Engine in $PROJECT"
+elif ! gcloud projects describe "$PROJECT" --format='value(projectId)' >/dev/null 2>&1; then
   echo "The signed-in gcloud account ($(gcloud config get-value account 2>/dev/null)) cannot see $PROJECT. Opening the browser sign-in:"
   gcloud auth login --brief < /dev/tty
   gcloud projects describe "$PROJECT" --format='value(projectId)' >/dev/null 2>&1 || die "this account cannot see project $PROJECT"
@@ -104,12 +131,27 @@ case $billing in
   unknown) echo 'WARNING: could not read the billing state; Compute Engine refuses the launch if billing is off.' ;;
   *) die "billing is not enabled on $PROJECT (link the free-trial billing account in the console)" ;;
 esac
-[[ -n $(g services list --enabled --filter='config.name=compute.googleapis.com' --format='value(config.name)') ]] ||
-  die "the Compute Engine API is not enabled on $PROJECT (run: gcloud services enable compute.googleapis.com --project $PROJECT)"
-echo "ok: billing $billing, Compute Engine API enabled"
+if [[ $sa_mode == no ]]; then
+  [[ -n $(g services list --enabled --filter='config.name=compute.googleapis.com' --format='value(config.name)') ]] ||
+    die "the Compute Engine API is not enabled on $PROJECT (run: gcloud services enable compute.googleapis.com --project $PROJECT)"
+fi
+echo "ok: billing $billing; Compute Engine API $([[ $sa_mode == yes ]] && echo reachable || echo enabled)"
 
 say "Existing benchmark state"
 resume=no
+if [[ ! -f $STATE_DIR/launch.json && -n ${RESULTS_BUCKET:-} ]]; then
+  # A fresh machine (e.g. a new cloud container) resumes from the receipt the launch left in the bucket.
+  label=$(g compute instances list --filter='labels.purpose=sparq-bench' --format='value(labels.launch)' | head -n 1)
+  if [[ -n $label ]]; then
+    for receipt in $(g storage ls "gs://$RESULTS_BUCKET/*/launch.json" 2>/dev/null); do
+      id=$(basename "$(dirname "$receipt")")
+      if [[ $(printf '%s' "$id" | tr '[:upper:]' '[:lower:]') == "$label" ]]; then
+        g storage cp "$receipt" "$STATE_DIR/launch.json" >/dev/null && echo "Recovered launch receipt $id from the bucket."
+        break
+      fi
+    done
+  fi
+fi
 if [[ -f $STATE_DIR/launch.json ]]; then
   [[ $(json "$STATE_DIR/launch.json" freeze_commit) == "$FREEZE_COMMIT" ]] ||
     die "an active launch receipt for another commit exists in $STATE_DIR"
@@ -214,7 +256,7 @@ req = urllib.request.Request('http://metadata.google.internal/computeMetadata/v1
                              headers={'Metadata-Flavor': 'Google'})
 with direct.open(req, timeout=15) as r: token = json.load(r)['access_token']
 def put(name, body, kind):
-    url = 'https://storage.googleapis.com/upload/storage/v1/b/@BUCKET@/o?' + urllib.parse.urlencode({'uploadType': 'media', 'name': name})
+    url = 'https://storage.googleapis.com/upload/storage/v1/b/@BUCKET@/o?' + urllib.parse.urlencode({'uploadType': 'media', 'name': '@LAUNCH_ID@/' + name})
     req = urllib.request.Request(url, data=body, method='POST', headers={'Authorization': 'Bearer ' + token, 'Content-Type': kind})
     with urllib.request.urlopen(req, timeout=300) as r: r.read()
 put('paper-transport.tar.gz', data, 'application/gzip')
@@ -313,6 +355,8 @@ STARTUP
 }
 
 say "VM payload"
+if [[ -n ${RESULTS_BUCKET:-} ]]; then results_plan="gs://$RESULTS_BUCKET/<launch id>/ (existing bucket, kept)"
+else results_plan="gs://<project>-sparq-zk-<launch id> (uniform access, 30-day delete rule, deleted after copy)"; fi
 render_payload preview preview-bucket 0 > "$WORK_DIR/startup-preview.sh"
 bash -n "$WORK_DIR/startup-preview.sh" || die 'the rendered VM payload does not parse'
 ! grep -q '@[A-Z_]*@' "$WORK_DIR/startup-preview.sh" || die 'the VM payload has an unfilled placeholder'
@@ -320,9 +364,13 @@ echo "ok: payload parses ($WORK_DIR/startup-preview.sh)"
 cat <<PLAN
 Plan: $MACHINE_TYPE in $ZONE, $IMAGE_FAMILY, ${DISK_GB} GB pd-balanced boot disk, label purpose=sparq-bench.
       Compute Engine deletes the VM at launch + ${CAP_HOURS} h (--termination-time, action DELETE).
-      Results bucket gs://<project>-sparq-zk-<launch id> (uniform access, 30-day delete rule);
-      the VM's service account gets object access to that bucket only.
+      Results: $results_plan;
+      the VM's service account needs object access to that bucket only.
 PLAN
+if [[ -n ${RESULTS_BUCKET:-} ]]; then
+  g storage ls "gs://$RESULTS_BUCKET" >/dev/null 2>&1 || die "cannot list gs://$RESULTS_BUCKET"
+  echo "ok: gs://$RESULTS_BUCKET is readable"
+fi
 
 if [[ ${DRY_RUN_ONLY:-0} == 1 ]]; then say 'Dry run complete (DRY_RUN_ONLY=1). Nothing was created.'; exit 0; fi
 
@@ -339,27 +387,32 @@ if command -v caffeinate >/dev/null; then caffeinate -dims -w $$ & fi
 
 if [[ $resume == no ]]; then
   launch_id=$(date -u +%Y%m%dT%H%M%SZ)
-  bucket=$(printf '%s-sparq-zk-%s' "$PROJECT" "$launch_id" | tr '[:upper:]' '[:lower:]' | cut -c1-63)
+  if [[ -n ${RESULTS_BUCKET:-} ]]; then own_bucket=no; bucket=$RESULTS_BUCKET
+  else own_bucket=yes; bucket=$(printf '%s-sparq-zk-%s' "$PROJECT" "$launch_id" | tr '[:upper:]' '[:lower:]' | cut -c1-63); fi
   now=$(date -u +%s)
   cap=$(( now + CAP_HOURS * 3600 ))
   deadline=$(( cap - 1200 ))  # the campaign plans to finish 20 min before Compute Engine deletes the VM
   termination=$(python3 -c 'import datetime,sys;print(datetime.datetime.fromtimestamp(int(sys.argv[1]),datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$cap")
-  number=$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')
-  sa="$number-compute@developer.gserviceaccount.com"
+  sa=$(g compute project-info describe --format='value(defaultServiceAccount)')
+  [[ $sa == *@* ]] || die 'no default compute service account in this project'
   render_payload "$launch_id" "$bucket" "$deadline" > "$STATE_DIR/startup.sh"
   bash -n "$STATE_DIR/startup.sh"
   python3 - "$STATE_DIR/launch.json" <<PYRECEIPT
 import json, sys
 json.dump(dict(freeze_commit="$FREEZE_COMMIT", launch_id="$launch_id", project="$PROJECT", zone="$ZONE",
-               vm="$VM", machine_type="$MACHINE_TYPE", bucket="$bucket", deadline_epoch=$deadline,
+               vm="$VM", machine_type="$MACHINE_TYPE", bucket="$bucket", own_bucket="$own_bucket",
+               prefix="$launch_id/", deadline_epoch=$deadline,
                cap_epoch=$cap, termination_time="$termination", account="$account"),
           open(sys.argv[1], 'w'), indent=2)
 PYRECEIPT
-  say "Results bucket gs://$bucket"
-  g storage buckets create "gs://$bucket" --location "$REGION" --uniform-bucket-level-access --public-access-prevention
-  printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}\n' > "$STATE_DIR/lifecycle.json"
-  g storage buckets update "gs://$bucket" --lifecycle-file "$STATE_DIR/lifecycle.json" >/dev/null
-  g storage buckets add-iam-policy-binding "gs://$bucket" --member "serviceAccount:$sa" --role roles/storage.objectAdmin >/dev/null
+  if [[ $own_bucket == yes ]]; then
+    say "Results bucket gs://$bucket"
+    g storage buckets create "gs://$bucket" --location "$REGION" --uniform-bucket-level-access --public-access-prevention
+    printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":30}}]}\n' > "$STATE_DIR/lifecycle.json"
+    g storage buckets update "gs://$bucket" --lifecycle-file "$STATE_DIR/lifecycle.json" >/dev/null
+    g storage buckets add-iam-policy-binding "gs://$bucket" --member "serviceAccount:$sa" --role roles/storage.objectAdmin >/dev/null
+  fi
+  g storage cp "$STATE_DIR/launch.json" "gs://$bucket/$launch_id/launch.json" >/dev/null
   say "Launching $VM (Compute Engine deletes it at $termination)"
   g compute instances create "$VM" --zone "$ZONE" --machine-type "$MACHINE_TYPE" \
     --image-project "$IMAGE_PROJECT" --image-family "$IMAGE_FAMILY" \
@@ -373,6 +426,8 @@ fi
 
 launch_id=$(json "$STATE_DIR/launch.json" launch_id)
 bucket=$(json "$STATE_DIR/launch.json" bucket)
+own_bucket=$(json "$STATE_DIR/launch.json" own_bucket)
+obj="gs://$bucket/$launch_id"
 cap=$(json "$STATE_DIR/launch.json" cap_epoch)
 src="$STATE_DIR/collected/$launch_id"
 mkdir -p "$src"
@@ -381,9 +436,9 @@ vm_alive() { [[ -n $(g compute instances list --filter="name=$VM AND labels.purp
 last=''
 collect_status=1
 while :; do
-  if g storage cp "gs://$bucket/transport-status.json" "$src/transport-status.json.new" >/dev/null 2>&1; then
+  if g storage cp "$obj/transport-status.json" "$src/transport-status.json.new" >/dev/null 2>&1; then
     digest=$(json "$src/transport-status.json.new" sha256)
-    if [[ $digest != "$last" ]] && g storage cp "gs://$bucket/paper-transport.tar.gz" "$src/transport.tar.gz.new" >/dev/null 2>&1 &&
+    if [[ $digest != "$last" ]] && g storage cp "$obj/paper-transport.tar.gz" "$src/transport.tar.gz.new" >/dev/null 2>&1 &&
        [[ $(python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$src/transport.tar.gz.new") == "$digest" ]]; then
       mv "$src/transport.tar.gz.new" "$src/paper-transport.tar.gz"
       mv "$src/transport-status.json.new" "$src/transport-status.json"
@@ -433,7 +488,12 @@ if progress.exists():
             print(f"  {r.get('phase', ''):<26} {r['status']:<16} exit={r.get('exit_status', '')}")
 print('records:', sum(1 for _ in root.rglob('*.jsonl')), 'jsonl files under', root)
 PYSUM
-g storage rm --recursive "gs://$bucket" >/dev/null 2>&1 || echo "NOTE: could not delete gs://$bucket (it self-deletes in 30 days)"
+if [[ $own_bucket == yes ]]; then
+  g storage rm --recursive "gs://$bucket" >/dev/null 2>&1 || echo "NOTE: could not delete gs://$bucket (it self-deletes in 30 days)"
+else
+  g storage cp -r "$dest" "$obj/collected" >/dev/null 2>&1 || true
+  echo "Bucket copy kept: $obj/"
+fi
 mkdir -p "$STATE_DIR/history/$launch_id"
 mv "$STATE_DIR/launch.json" "$STATE_DIR/history/$launch_id/launch.json"
 echo
