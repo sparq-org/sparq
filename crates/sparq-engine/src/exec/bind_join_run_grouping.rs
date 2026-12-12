@@ -291,12 +291,9 @@ fn hash_after_bind_charges_the_last_probe_before_filtering() {
         Graph::load_str(&ttl, "turtle").unwrap(),
         Graph::load_str_compressed(&ttl, "turtle").unwrap(),
     ] {
-        // The DP tree uses generic joins and never runs the bind kernel.
-        let check = || check_join_budget(&g, query, 104, 4, 96, 2);
+        check_join_budget(&g, query, 104, 4, 96, 2);
         #[cfg(feature = "dp-planner")]
-        crate::without_dp_planner(check);
-        #[cfg(not(feature = "dp-planner"))]
-        check();
+        crate::without_dp_planner(|| check_join_budget(&g, query, 104, 4, 96, 2));
     }
 }
 
@@ -679,4 +676,121 @@ fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
             assert_eq!(out.rows, want, "key position {pp}, pattern {pat:?}");
         }
     }
+}
+
+/// Each arm has a selective subject and a low-cardinality object. DP should
+/// bind both arms independently. A left-deep plan expands the middle first.
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
+    let mut state = 0x9876_abcd_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 16) % 5
+    };
+    for seed in 0..32 {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        let mut edges = Vec::new();
+        for i in 0..96 {
+            let (l, r) = (next(), next());
+            edges.push((l, r));
+            ttl.push_str(&format!("ex:n{i} ex:left ex:k{l} ; ex:right ex:k{r} .\n"));
+        }
+        // Project away the two tag columns, retaining duplicate solutions.
+        ttl.push_str("ex:n0 ex:a 1, 2 . ex:n1 ex:a 3 . ex:n2 ex:b 4 . ex:n3 ex:b 5 .");
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let mut expected = Vec::new();
+        for a in [0, 0, 1] {
+            for b in [2, 3] {
+                let key = edges[a].0;
+                if key == edges[b].1 {
+                    expected.push(format!(
+                        "<http://ex/n{a}> <http://ex/k{key}> <http://ex/n{b}>"
+                    ));
+                }
+            }
+        }
+        expected.sort();
+        for arm in ["?a ex:left ?k . ?a ex:a ?x", "?a ex:a ?x . ?a ex:left ?k"] {
+            let q = format!(
+                "PREFIX ex: <http://ex/> SELECT ?a ?k ?b WHERE {{
+                {arm} . ?b ex:b ?y . ?b ex:right ?k }}"
+            );
+            take_observed();
+            let budget = crate::QueryBudget {
+                max_rows: Some(8),
+                ..Default::default()
+            };
+            let result = crate::query_with_budget(&g, &q, &budget).unwrap();
+            assert_eq!(
+                take_observed().1,
+                4,
+                "both arms must probe two keys, seed {seed}"
+            );
+            if seed == 0 {
+                // Below the DP budget, greedy expands the middle past the cap.
+                let err =
+                    crate::with_dp_planner_budget(1, || crate::query_with_budget(&g, &q, &budget))
+                        .unwrap_err();
+                assert_eq!(err, "query budget exceeded (max-rows)");
+            }
+            let mut got: Vec<_> = result
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            got.sort();
+            assert_eq!(got, expected, "seed {seed}");
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_declines_repeated_variable_probe_and_preserves_filters() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> .
+        ex:a ex:seed 1 ; ex:payload 1, 2 ; ex:loop ex:a, ex:b .
+        ex:b ex:seed 2 ; ex:payload 3 ; ex:loop ex:a .\n",
+    );
+    for i in 0..4200 {
+        ttl.push_str(&format!("ex:k{i} ex:loop ex:k{i} .\n"));
+        if i < 32 {
+            ttl.push_str(&format!("ex:k{i} ex:payload 4 .\n"));
+        }
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    // Call the binary executor directly so an optional full semijoin
+    // prepass cannot consume this large fixture before DP sees it.
+    let patterns = wcoj_tests::bgp(
+        "PREFIX ex: <http://ex/> SELECT * WHERE {
+        ?k ex:loop ?k . ?k ex:payload ?v . ?k ex:seed ?rank }",
+    );
+    let filters = [None, Some((2, ScanCmp::Num(NumCmp::Ge(2.0)))), None];
+    let run = || eval_bgp_binary(&g, &patterns, &filters);
+    take_observed();
+    let result = run().unwrap();
+    assert_eq!(take_observed().1, 2, "only the payload scan may bind");
+    assert_eq!(result.rows.len(), 1);
+    let col = |v| result.col(&Variable::new(v).unwrap()).unwrap();
+    assert_eq!(result.rows[0][col("k")], id(&g, "http://ex/a"));
+    assert_eq!(g.numeric_value(result.rows[0][col("v")]), Some(2.0));
+
+    // An unfiltered loop scan crosses the scan budget poll. An exact
+    // semijoin keeps just the seed keys before the repeated-slot check.
+    let limit = crate::QueryBudget {
+        max_rows: Some(8),
+        ..Default::default()
+    };
+    let expected = if cfg!(feature = "semijoin-bitmap") {
+        Ok(result.rows)
+    } else {
+        Err("query budget exceeded (max-rows)".to_string())
+    };
+    assert_eq!(budget::with_budget(&limit, run).map(|b| b.rows), expected);
 }

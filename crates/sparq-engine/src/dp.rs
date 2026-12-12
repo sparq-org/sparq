@@ -16,12 +16,12 @@
 //! patterns that do not share a variable, so on shapes where greedy mis-orders it
 //! finds a provably `Cout`-optimal tree.
 //!
-//! ## Order-only; result-equivalent
+//! ## Physical orders and result equivalence
 //!
 //! A BGP is a conjunctive natural join, which is commutative and associative on
 //! multisets, so **every** join tree over the same patterns yields the **same**
-//! bindings. The DP therefore only changes the *order* (and shape) in which the
-//! executor joins — never the answer. Cost is seeded from the same
+//! bindings. The executor uses the winning splits and their interesting orders
+//! to drive the same merge, bind and hash joins as greedy. Cost is seeded from the same
 //! index-range/characteristic-set cardinality estimator the greedy planner uses
 //! (`Prepared::est` + `pattern_var_ndv`), so the two planners consume identical
 //! statistics.
@@ -56,6 +56,7 @@
 //! no `unsafe`.
 
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 
 /// Default connected-subgraph budget for [`with_dp_planner`]. Above this many
@@ -152,8 +153,8 @@ pub(crate) fn active() -> Option<DpConfig> {
 
 /// Runs `f` with the DP join-order planner installed at the default subgraph budget:
 /// every BGP the closure evaluates on this thread is planned by the DPccp enumerator
-/// when it fits the budget and is connected, and by greedy GOO otherwise. The result
-/// of any query is identical to the greedy default — only join order changes.
+/// when it fits the budget and is connected, and by greedy GOO otherwise.
+/// Both planners preserve the multiset of BGP solutions.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
 /// compatibility and explicit scoped-override semantics.
@@ -212,17 +213,16 @@ struct VarEntry {
     ndv: Vec<(usize, f64)>,
 }
 
-/// The planner's view of a BGP: per-pattern base cardinality, the pattern-adjacency
-/// graph (an edge iff two patterns share a variable), and the shared-variable
-/// statistics used to estimate a join's output cardinality. Built by the executor
-/// from its `Prepared` patterns; the DP itself is graph-agnostic (pure arithmetic),
-/// which keeps it unit-testable without a store.
+/// A BGP hypergraph has a vertex per pattern and one hyperedge per shared
+/// variable. An equality can join any two incident patterns, even when more
+/// patterns share the variable. Only natural joins enter this planner.
+/// Residual expressions stay outside the hypergraph.
 pub(crate) struct QueryGraph {
     n: usize,
     /// Per-pattern single-pattern cardinality estimate.
     est: Vec<f64>,
-    /// Per-pattern adjacency mask (bit `j` set iff patterns `i`,`j` share a variable).
-    neigh: Vec<u64>,
+    /// Interesting single-key scan orders, indexed by pattern.
+    pub(crate) orders: Vec<Orders>,
     /// Join variables (those in ≥2 patterns), for the cardinality model.
     vars: Vec<VarEntry>,
 }
@@ -233,37 +233,32 @@ impl QueryGraph {
     /// * `est[p]` — single-pattern cardinality estimate of pattern `p`.
     /// * `var_pats[k]` — bitmask of patterns containing variable `k`.
     /// * `var_ndv[k]` — `(pattern, distinct-value estimate)` for each pattern of variable `k`.
-    ///
-    /// `neigh` (pattern adjacency) is derived: two patterns are adjacent iff some
-    /// variable appears in both.
     pub(crate) fn build(est: Vec<f64>, var_pats: Vec<u64>, var_ndv: Vec<Vec<(usize, f64)>>) -> QueryGraph {
         let n = est.len();
-        let mut neigh = vec![0u64; n];
+        let mut orders = vec![Orders::new(); n];
         let mut vars = Vec::new();
-        for (k, &pats) in var_pats.iter().enumerate() {
+        for (k, (pats, ndv)) in var_pats.into_iter().zip(var_ndv).enumerate() {
             if pats.count_ones() >= 2 {
-                // Every pair of patterns sharing this variable is adjacent.
                 let mut m = pats;
                 while m != 0 {
-                    let p = m.trailing_zeros() as usize;
+                    orders[m.trailing_zeros() as usize].push(k);
                     m &= m - 1;
-                    neigh[p] |= pats & !(1u64 << p);
                 }
-                vars.push(VarEntry { pats, ndv: var_ndv[k].clone() });
+                vars.push(VarEntry { pats, ndv });
             }
         }
-        QueryGraph { n, est, neigh, vars }
+        QueryGraph { n, est, orders, vars }
     }
 
-    /// The union of the neighbours of every node in `s`, excluding `s` itself.
+    /// Every hyperedge incident on the set can extend it by any other
+    /// incident pattern. No expansion into pairs is needed for a star.
     #[inline]
     fn neighborhood(&self, s: u64) -> u64 {
-        let mut out = 0u64;
-        let mut m = s;
-        while m != 0 {
-            let v = m.trailing_zeros() as usize;
-            m &= m - 1;
-            out |= self.neigh[v];
+        let mut out = 0;
+        for var in &self.vars {
+            if var.pats & s != 0 {
+                out |= var.pats;
+            }
         }
         out & !s
     }
@@ -284,13 +279,7 @@ impl QueryGraph {
         let mut seen = start;
         let mut frontier = start;
         while frontier != 0 {
-            let mut next = 0u64;
-            let mut f = frontier;
-            while f != 0 {
-                let v = f.trailing_zeros() as usize;
-                f &= f - 1;
-                next |= self.neigh[v] & mask & !seen;
-            }
+            let next = self.neighborhood(frontier) & mask & !seen;
             seen |= next;
             frontier = next;
         }
@@ -482,25 +471,56 @@ impl QueryGraph {
     }
 }
 
+/// A triple pattern supplies at most three interesting single-column orders.
+type Orders = SmallVec<[usize; 3]>;
+
+pub(crate) struct Plan {
+    pub(crate) tree: JoinTree,
+    /// Preferred variable index for each scan in original pattern order.
+    pub(crate) sort_vars: Vec<Option<usize>>,
+}
+
 /// The cheapest split of a subset. Each child is a smaller subset whose entry
 /// is final by the time we process the parent in increasing union-size order.
 struct Entry {
     cost: f64,
+    /// Every split of this subset produces the same estimated cardinality.
+    card: f64,
+    /// All orders available through sort-free merges. A key must be
+    /// available in both children, so this intersection is independent of
+    /// the split. All alternatives share one Cout-optimal backpointer.
+    orders: Orders,
     /// Left child mask, or zero for a singleton. The disjoint right child is
     /// the rest of the parent mask.
     left: u64,
 }
 
 /// Follow the winning splits once, keeping boxed trees out of the DP table.
-fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
-    let left = best.get(&s)?.left;
+fn materialize_tree(
+    best: &FxHashMap<u64, Entry>,
+    s: u64,
+    preferred: Option<usize>,
+    sort_vars: &mut [Option<usize>],
+) -> Option<JoinTree> {
+    let entry = best.get(&s)?;
+    let left = entry.left;
     if left == 0 {
-        return Some(JoinTree::Leaf(s.trailing_zeros() as usize));
+        let i = s.trailing_zeros() as usize;
+        sort_vars[i] = preferred;
+        return Some(JoinTree::Leaf(i));
     }
+    // A parent can select any common order. Below a hash join, each
+    // child gets to choose its own best available merge key.
+    let key = preferred.or_else(|| entry.orders.first().copied());
     Some(JoinTree::Join(
-        Box::new(materialize_tree(best, left)?),
-        Box::new(materialize_tree(best, s ^ left)?),
+        Box::new(materialize_tree(best, left, key, sort_vars)?),
+        Box::new(materialize_tree(best, s ^ left, key, sort_vars)?),
     ))
+}
+
+/// Check before building pattern bitmasks as well as before enumerating.
+pub(crate) fn eligible(n: usize, max_subgraphs: usize) -> bool {
+    (3..=MAX_PATTERNS).contains(&n) && max_subgraphs >= n
 }
 
 /// Runs the DPccp enumerator over `qg`, returning the minimum-`Cout` bushy join tree
@@ -516,9 +536,9 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 /// * the csg/cmp pair count exceeds `max_subgraphs * PAIR_BUDGET_FACTOR` (a separate
 ///   guard: pairs grow super-linearly in the subgraph count, so this is what bounds the
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
-pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
+pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<Plan> {
     let n = qg.n;
-    if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
+    if !eligible(n, max_subgraphs) {
         return None;
     }
     // `n <= MAX_PATTERNS` (63) after the guard above, so the shift never overflows and
@@ -527,7 +547,8 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     if !qg.is_connected(full) {
         return None;
     }
-    if qg.count_csg(max_subgraphs) > max_subgraphs {
+    let subsets = qg.count_csg(max_subgraphs);
+    if subsets > max_subgraphs {
         return None;
     }
 
@@ -548,21 +569,49 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     pairs.sort_by_key(|&(s1, s2)| (s1 | s2).count_ones());
 
     let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
+    best.reserve(subsets);
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, left: 0 });
+        best.insert(
+            1u64 << v,
+            Entry {
+                cost: 0.0,
+                card: qg.est[v],
+                orders: qg.orders[v].clone(),
+                left: 0,
+            },
+        );
     }
     for (s1, s2) in pairs {
         let s = s1 | s2;
-        let (cost1, cost2) = match (best.get(&s1), best.get(&s2)) {
-            (Some(a), Some(b)) => (a.cost, b.cost),
-            _ => continue,
+        let (Some(a), Some(b)) = (best.get(&s1), best.get(&s2)) else {
+            continue;
         };
-        let cost = cost1 + cost2 + qg.card(s);
-        if best.get(&s).is_none_or(|e| cost < e.cost) {
-            best.insert(s, Entry { cost, left: s1 });
+        let children = a.cost + b.cost;
+        if let Some(entry) = best.get_mut(&s) {
+            let cost = children + entry.card;
+            if cost < entry.cost {
+                entry.cost = cost;
+                entry.left = s1;
+            }
+        } else {
+            let card = qg.card(s);
+            let mut orders = best[&s1].orders.clone();
+            let right = &best[&s2].orders;
+            orders.retain(|key| right.contains(key));
+            best.insert(
+                s,
+                Entry {
+                    cost: children + card,
+                    card,
+                    orders,
+                    left: s1,
+                },
+            );
         }
     }
-    materialize_tree(&best, full)
+    let mut sort_vars = vec![None; n];
+    let tree = materialize_tree(&best, full, None, &mut sort_vars)?;
+    Some(Plan { tree, sort_vars })
 }
 
 #[cfg(test)]
@@ -650,8 +699,8 @@ mod tests {
         // together (no shared variable ⇒ cross product) — which greedy could also
         // find, but here we assert the DP returns THE optimal cost.
         let g = qg(&[10.0, 100_000.0, 10.0], &[(0b011, 5.0), (0b110, 5.0)]);
-        let tree = plan(&g, 4096).expect("connected 3-chain must plan");
-        let (cost, span) = tree_cost(&g, &tree);
+        let result = plan(&g, 4096).expect("connected 3-chain must plan");
+        let (cost, span) = tree_cost(&g, &result.tree);
         assert_eq!(span, 0b111, "tree must span all patterns");
         assert_eq!(Some(cost), ref_opt_cost(&g, 3), "DP must match brute-force optimum");
     }
@@ -660,8 +709,8 @@ mod tests {
     fn star_of_four_optimal() {
         // A 4-pattern star: patterns 1,2,3 each share the centre variable with 0.
         let g = qg(&[50.0, 20.0, 5.0, 100.0], &[(0b1111, 10.0)]);
-        let tree = plan(&g, 4096).expect("connected star must plan");
-        let (cost, span) = tree_cost(&g, &tree);
+        let result = plan(&g, 4096).expect("connected star must plan");
+        let (cost, span) = tree_cost(&g, &result.tree);
         assert_eq!(span, 0b1111);
         assert_eq!(Some(cost), ref_opt_cost(&g, 4));
     }
@@ -721,10 +770,10 @@ mod tests {
         ];
         for (g, expected) in cases {
             TREE_DROPS.set(0);
-            let tree = plan(&g, DEFAULT_MAX_SUBGRAPHS).expect("connected graph must plan");
-            assert_eq!(tree, expected);
+            let result = plan(&g, DEFAULT_MAX_SUBGRAPHS).expect("connected graph must plan");
+            assert_eq!(result.tree, expected);
             assert_eq!(TREE_DROPS.get(), 0, "discarded a candidate tree");
-            drop(tree);
+            drop(result);
             assert_eq!(TREE_DROPS.get(), 2 * g.n - 1, "one node per leaf and join");
         }
     }
@@ -768,8 +817,8 @@ mod tests {
         );
         assert!(plan(&g, 8).is_none(), "clique above budget must fall back");
         // With a generous budget it plans and matches the optimum.
-        let tree = plan(&g, 4096).expect("clique within budget plans");
-        let (cost, span) = tree_cost(&g, &tree);
+        let result = plan(&g, 4096).expect("clique within budget plans");
+        let (cost, span) = tree_cost(&g, &result.tree);
         assert_eq!(span, 0b11111);
         assert_eq!(Some(cost), ref_opt_cost(&g, 5));
     }
@@ -832,8 +881,8 @@ mod tests {
             }
             let g = QueryGraph::build(est, var_pats, var_ndv);
             match (plan(&g, 1 << 20), ref_opt_cost(&g, n)) {
-                (Some(tree), Some(opt)) => {
-                    let (cost, span) = tree_cost(&g, &tree);
+                (Some(result), Some(opt)) => {
+                    let (cost, span) = tree_cost(&g, &result.tree);
                     assert_eq!(span, (1u64 << n) - 1, "tree must span all patterns");
                     assert!(
                         (cost - opt).abs() <= 1e-6 * opt.max(1.0),

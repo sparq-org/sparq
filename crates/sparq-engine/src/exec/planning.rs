@@ -307,38 +307,30 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 }
 
 // ---- (sq-iywur) DP join-order planner bridge -----------------------
-//
-// Builds the DP planner's `crate::dp::QueryGraph` from the prepared BGP patterns
-// (reusing the SAME `pattern_var_ndv` estimator the greedy planner consumes), runs
-// the DPccp enumerator, and evaluates the chosen bushy join tree. Both functions are
-// only compiled under the opt-in `dp-planner` feature and are reached only when a
-// planner is installed with `with_dp_planner`; the default build never sees them.
 
-/// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
-/// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
-/// patterns are assumed already satisfiable (the caller short-circuits an
-/// unsatisfiable BGP before this point).
+/// Plan a connected, satisfiable BGP. A decline returns control to GOO.
+/// The sort columns are indexed by original pattern, like the filters.
 #[cfg(feature = "dp-planner")]
-pub(super) fn eval_bgp_dp(
+pub(super) fn plan_bgp_dp(
     graph: &Graph,
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-) -> Option<Bindings> {
+) -> Option<(crate::dp::JoinTree, Vec<Option<usize>>)> {
     let n = prepared.len();
-    if !(2..=63).contains(&n) {
+    if !crate::dp::eligible(n, cfg.max_subgraphs) {
         return None;
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern
     // distinct-value estimate (the join-selectivity input the greedy planner uses).
-    let mut var_idx: FxHashMap<Variable, usize> = FxHashMap::default();
+    let mut var_idx: FxHashMap<&Variable, usize> = FxHashMap::default();
     let mut var_pats: Vec<u64> = Vec::new();
     let mut var_ndv: Vec<Vec<(usize, f64)>> = Vec::new();
     for (p, prep) in prepared.iter().enumerate() {
         for (pos, ov) in prep.pos_vars.iter().enumerate() {
             if let Some(v) = ov {
                 let ndv = pattern_var_ndv(graph, &prep.id_pat, pos, prep.est);
-                let k = *var_idx.entry(v.clone()).or_insert_with(|| {
+                let k = *var_idx.entry(v).or_insert_with(|| {
                     var_pats.push(0);
                     var_ndv.push(Vec::new());
                     var_pats.len() - 1
@@ -355,9 +347,28 @@ pub(super) fn eval_bgp_dp(
         }
     }
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
-    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    Some(eval_join_tree(graph, prepared, &tree, pat_filters))
+    let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    // A pushed predicate fixes the scan order even when its column is
+    // private to this pattern. Restrict the orders offered to the parent.
+    for (i, filter) in pat_filters.iter().enumerate() {
+        if let Some((pos, _)) = filter {
+            let forced = prepared[i].pos_vars[*pos].as_ref().map(|v| var_idx[v]);
+            qg.orders[i].retain(|k| Some(*k) == forced);
+        }
+    }
+    let plan = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    let sort_cols = prepared
+        .iter()
+        .zip(plan.sort_vars)
+        .map(|(p, key)| {
+            key.and_then(|k| {
+                p.pos_vars
+                    .iter()
+                    .position(|v| v.as_ref().is_some_and(|v| var_idx[v] == k))
+            })
+        })
+        .collect();
+    Some((plan.tree, sort_cols))
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------
@@ -404,35 +415,40 @@ pub(super) fn eval_bgp_cluster(
     Ok(join_bindings(cluster, rest))
 }
 
-/// Evaluates a DP `JoinTree`: a `Leaf` scans its pattern (applying any pushed-down
-/// sargable filter, exactly like the greedy seed scan), a `Join` natural-joins the
-/// two sub-results with the shared `join_bindings` (merge / hash / compatibility
-/// nested-loop). The tree is bushy; `join_bindings` builds on the smaller side.
+/// Preserve the DP splits. At a leaf pair, scan the cheaper pattern first.
+/// At a leaf/subtree join, the subtree drives the leaf regardless of which
+/// side DPccp enumerated first. Only a bushy fork needs two materialized inputs.
 #[cfg(feature = "dp-planner")]
-pub(super) fn eval_join_tree(
+pub(super) fn eval_bgp_dp(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
+    sort_cols: &[Option<usize>],
     pat_filters: &[Option<(usize, ScanCmp)>],
-) -> Bindings {
-    match tree {
-        crate::dp::JoinTree::Leaf(i) => {
-            let p = &prepared[*i];
-            scan_to_bindings(
-                graph,
-                &p.id_pat,
-                &p.pos_vars,
-                None,
-                pat_filters.get(*i).copied().flatten(),
-                None,
-                #[cfg(feature = "semijoin-bitmap")]
-                None,
-            )
-        }
-        crate::dp::JoinTree::Join(l, r) => {
-            let left = eval_join_tree(graph, prepared, l, pat_filters);
-            let right = eval_join_tree(graph, prepared, r, pat_filters);
-            join_bindings(left, right)
+) -> Result<Bindings, String> {
+    use crate::dp::JoinTree::{Join, Leaf};
+    let filter = |i: usize| pat_filters.get(i).copied().flatten();
+    let (l, r) = match tree {
+        Leaf(i) => return Ok(scan_seed(graph, &prepared[*i], sort_cols[*i], filter(*i))),
+        Join(l, r) => (l.as_ref(), r.as_ref()),
+    };
+    let (driver, other) = match (l, r) {
+        (Leaf(i), Leaf(j)) if prepared[*i].est <= prepared[*j].est => (l, r),
+        (Leaf(_), _) => (r, l),
+        _ => (l, r),
+    };
+    let left = eval_bgp_dp(graph, prepared, driver, sort_cols, pat_filters)?;
+    if left.rows.is_empty() {
+        return Ok(left);
+    }
+    match other {
+        Leaf(i) => join_pattern(graph, left, &prepared[*i], filter(*i)),
+        Join(..) => {
+            let right = eval_bgp_dp(graph, prepared, other, sort_cols, pat_filters)?;
+            if right.rows.is_empty() {
+                return Ok(right);
+            }
+            join_connected(left, right)
         }
     }
 }
