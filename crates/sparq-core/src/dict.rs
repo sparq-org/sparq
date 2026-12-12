@@ -109,7 +109,7 @@ pub fn is_literal_id(dict: &Dict, id: Id) -> bool {
     if index >= dict.base {
         return matches!(
             dict.terms.get(index - dict.base),
-            Some(Stored::Lit { .. } | Stored::Tagged { .. } | Stored::LongTagged { .. })
+            Some(Stored::Lit { .. } | Stored::ShortTagged { .. } | Stored::Tagged { .. } | Stored::LongTagged { .. })
         );
     }
     matches!(dict.record(id), StoredRef::Lit { .. })
@@ -181,8 +181,10 @@ pub struct Dict {
 enum Stored {
     Iri { prefix: u32, suffix: Box<str> },
     Lit { value: Box<str>, datatype: u32 },
-    // Store the language slot (including any direction) and value together. Its
-    // byte length fits alongside the discriminant, so no slot pays for a second box.
+    // Two-byte tags fit beside the discriminant. Keep the lexical allocation
+    // unchanged so a tag cannot bump a full value into a larger size class.
+    ShortTagged { value: Box<str>, datatype: u32, lang: [u8; 2] },
+    // Pack other tags (including any direction) with the lexical value.
     Tagged { text: Box<str>, datatype: u32, lang_len: u16 },
     // Keep separate strings for oversized tags and large records read from disk.
     LongTagged { parts: Box<(Box<str>, Box<str>)>, datatype: u32 },
@@ -191,11 +193,21 @@ enum Stored {
 }
 
 impl Stored {
+    // Copy only a complete UTF-8 string. Both interning and compact reads
+    // rely on this invariant when borrowing a ShortTagged record.
+    #[inline]
+    fn short_tag(lang: &str) -> Option<[u8; 2]> {
+        lang.as_bytes().try_into().ok()
+    }
+
     #[inline]
     fn literal(value: &str, datatype: u32, lang: Option<&str>) -> Self {
         let Some(lang) = lang else {
             return Self::Lit { value: value.into(), datatype };
         };
+        if let Some(lang) = Self::short_tag(lang) {
+            return Self::ShortTagged { value: value.into(), datatype, lang };
+        }
         let Ok(lang_len) = u16::try_from(lang.len()) else {
             return Self::LongTagged { parts: Box::new((value.into(), lang.into())), datatype };
         };
@@ -208,27 +220,30 @@ impl Stored {
     /// Borrow an arena record without reading the lexical payload for metadata.
     #[inline]
     fn as_ref(&self) -> StoredRef<'_> {
-        match self {
-            Self::Iri { prefix, suffix } => StoredRef::Iri { prefix: *prefix, suffix },
-            Self::Lit { value, datatype } => StoredRef::Lit { value, datatype: *datatype, lang: None },
+        let (lang, value, datatype) = match self {
+            Self::Iri { prefix, suffix } => return StoredRef::Iri { prefix: *prefix, suffix },
+            Self::Lit { value, datatype } => return StoredRef::Lit { value, datatype: *datatype, lang: None },
+            Self::ShortTagged { value, datatype, lang } => (lang.as_slice(), value.as_bytes(), *datatype),
             Self::Tagged { text, datatype, lang_len } => {
                 let split = usize::from(*lang_len);
                 debug_assert!(text.is_char_boundary(split));
                 let (lang, value) = text.as_bytes().split_at(split);
-                // SAFETY: `literal` is the only constructor of Tagged. It joins two
-                // valid strings at the exact byte length of the first, checked to
-                // fit u16. Neither the text nor that boundary is ever mutated.
-                let (lang, value) = unsafe {
-                    (std::str::from_utf8_unchecked(lang), std::str::from_utf8_unchecked(value))
-                };
-                StoredRef::Lit { value, datatype: *datatype, lang: Some(lang) }
+                (lang, value, *datatype)
             }
             Self::LongTagged { parts, datatype } => {
-                StoredRef::Lit { value: &parts.0, datatype: *datatype, lang: Some(&parts.1) }
+                return StoredRef::Lit { value: &parts.0, datatype: *datatype, lang: Some(&parts.1) };
             }
-            Self::Blank(b) => StoredRef::Blank(b),
-            Self::Triple(ids) => StoredRef::Triple(*ids),
-        }
+            Self::Blank(b) => return StoredRef::Blank(b),
+            Self::Triple(ids) => return StoredRef::Triple(*ids),
+        };
+        // SAFETY: ShortTagged holds a whole UTF-8 tag from `short_tag` and
+        // the original str value. Tagged joins two strings in `literal` at
+        // the exact byte length of the tag, checked to fit u16. Neither the
+        // bytes nor the boundary are ever mutated.
+        let (lang, value) = unsafe {
+            (std::str::from_utf8_unchecked(lang), std::str::from_utf8_unchecked(value))
+        };
+        StoredRef::Lit { value, datatype, lang: Some(lang) }
     }
 
     // Both shard consolidation and filtered rebuilds move the owned strings
@@ -237,7 +252,10 @@ impl Stored {
     fn remap(&mut self, prefixes: &[u32], datatypes: &[u32], component: impl Fn(Id) -> Id) {
         match self {
             Self::Iri { prefix, .. } => *prefix = prefixes[*prefix as usize],
-            Self::Lit { datatype, .. } | Self::Tagged { datatype, .. } | Self::LongTagged { datatype, .. } => {
+            Self::Lit { datatype, .. }
+            | Self::ShortTagged { datatype, .. }
+            | Self::Tagged { datatype, .. }
+            | Self::LongTagged { datatype, .. } => {
                 *datatype = datatypes[*datatype as usize];
             }
             Self::Blank(_) => {}
@@ -2126,8 +2144,8 @@ impl Dict {
         let t0 = std::time::Instant::now();
         let nt = read_u32(r)? as usize;
         let mut terms = Vec::with_capacity(nt.min(file_len));
-        // The format puts the value before the language flag. Keep both read
-        // buffers for the next packed record, but move them into large records.
+        // The format puts the value before the language flag. Move the value
+        // for inline tags, both buffers for large pairs, and reuse the rest.
         let mut value_buf = Vec::new();
         let mut lang_buf = Vec::new();
         for i in 0..nt {
@@ -2138,7 +2156,10 @@ impl Dict {
                     let datatype = read_u32(r)?;
                     if read_u8(r)? == 1 {
                         let lang = read_string_into(r, file_len, std::mem::take(&mut lang_buf))?;
-                        if value.len() + lang.len() <= usize::from(u16::MAX) {
+                        if let Some(tag) = Stored::short_tag(&lang) {
+                            lang_buf = lang.into_bytes();
+                            Stored::ShortTagged { value: value.into_boxed_str(), datatype, lang: tag }
+                        } else if value.len() + lang.len() <= usize::from(u16::MAX) {
                             let packed = Stored::literal(&value, datatype, Some(&lang));
                             value_buf = value.into_bytes();
                             lang_buf = lang.into_bytes();
@@ -2698,7 +2719,7 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
 fn stored_owned_bytes(s: &Stored) -> usize {
     match s {
         Stored::Iri { suffix, .. } => suffix.len(),
-        Stored::Lit { value, .. } => value.len(),
+        Stored::Lit { value, .. } | Stored::ShortTagged { value, .. } => value.len(),
         Stored::Tagged { text, .. } => text.len(),
         Stored::LongTagged { parts, .. } => std::mem::size_of_val(&**parts) + parts.0.len() + parts.1.len(),
         Stored::Blank(b) => b.len(),
@@ -3290,6 +3311,16 @@ mod tests {
         }
     }
 
+    fn assert_tag_layout(slot: &Stored, tag: &str, value: &str) {
+        if tag.len() == 2 {
+            let start = std::ptr::from_ref(slot).addr();
+            let last = start + size_of::<Stored>() - tag.len();
+            assert!((start..=last).contains(&tag.as_ptr().addr()), "tag must live in the slot");
+        } else {
+            assert_eq!(tag.as_ptr().wrapping_add(tag.len()), value.as_ptr());
+        }
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config {
             cases: 32,
@@ -3338,7 +3369,7 @@ mod tests {
                     assert_eq!(d.lookup(term), id);
                 }
                 if let TermParts::Lit { value, lang: Some(tag), .. } = merged.term_parts(id) {
-                    assert_eq!(tag.as_ptr().wrapping_add(tag.len()), value.as_ptr());
+                    assert_tag_layout(&merged.terms[id as usize - 1], tag, value);
                 }
             }
         }
@@ -3351,7 +3382,10 @@ mod tests {
         let limit = usize::from(u16::MAX);
         let mut dict = Dict::with_capacity(8);
         let dropped = dict.intern_lit("drop", "urn:unused", None);
-        let tags = [None, Some(""), Some("en--rtl"), Some(&"x".repeat(limit)), Some(&"x".repeat(limit + 1))];
+        let tags = [
+            None, Some(""), Some("en"), Some("en--rtl"),
+            Some(&"x".repeat(limit)), Some(&"x".repeat(limit + 1)),
+        ];
         let value = "水\0é";
         let dt = "urn:retained";
         // Pre-reserve the slots, lookup table and datatype so only string storage grows.
@@ -3360,12 +3394,12 @@ mod tests {
             let before = dict.heap_bytes();
             dict.intern_lit(value, dt, lang);
             let owned = dict.heap_bytes() - before;
-            let extra = if lang.is_some_and(|l| l.len() > limit) {
-                size_of::<(Box<str>, Box<str>)>()
-            } else {
-                0
+            let tag_bytes = match lang.map(str::len) {
+                None | Some(2) => 0,
+                Some(n) if n > limit => n + size_of::<(Box<str>, Box<str>)>(),
+                Some(n) => n,
             };
-            assert_eq!(owned, value.len() + lang.map_or(0, str::len) + extra);
+            assert_eq!(owned, value.len() + tag_bytes);
         }
         dict.intern_blank("b");
         let (arena, _) = dict.into_blob().rebuild_filtered(|id| id != dropped);
@@ -3399,6 +3433,16 @@ mod tests {
         buffers: Vec<(*const u8, usize, Option<u8>)>,
     }
 
+    impl RecordingReader<'_> {
+        fn assert_moved(&self, part: &str) {
+            assert!(
+                self.buffers.iter().any(|&(ptr, n, _)| ptr == part.as_ptr() && n == part.len()),
+                "copied {} bytes",
+                part.len()
+            );
+        }
+    }
+
     impl std::io::Read for RecordingReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             let first = buf.first().copied();
@@ -3406,6 +3450,47 @@ mod tests {
             self.buffers.push((buf.as_ptr(), n, first));
             Ok(n)
         }
+    }
+
+    #[test]
+    fn two_byte_tags_stay_in_the_slot_across_compact_round_trip() {
+        // Prefixing even a short tag can push a capped value into a larger
+        // allocator size class. Check the allocation layout independently of RSS.
+        let capped = "a".repeat(2048);
+        let large = "水".repeat(32_768);
+        let dt = oxrdf::vocab::rdf::LANG_STRING.as_str();
+        let inputs = [(&capped, "en"), (&capped, "fr"), (&capped, "é"), (&capped, "\0x"), (&large, "zh")];
+        let mut dict = Dict::with_capacity(inputs.len());
+        dict.intern_datatype(dt);
+        for (value, tag) in inputs {
+            let before = dict.heap_bytes();
+            let id = dict.intern_lit(value, dt, Some(tag));
+            assert_eq!(dict.heap_bytes() - before, value.len());
+            assert_eq!(dict.intern_lit(value, dt, Some(tag)), id);
+        }
+        let mut bytes = Vec::new();
+        dict.write_compact(&mut bytes).unwrap();
+        let mut reader = RecordingReader { input: &bytes, ..Default::default() };
+        let reopened = Dict::read_compact(&mut reader, bytes.len()).unwrap();
+        for (i, (value, tag)) in inputs.into_iter().enumerate() {
+            let id = i as Id + 1;
+            for d in [&dict, &reopened] {
+                assert!(is_literal_id(d, id));
+                assert_eq!(d.lookup_lit(value, dt, Some(tag)), id);
+                let TermParts::Lit { value: v, datatype, lang: Some(lang) } = d.term_parts(id) else {
+                    panic!("expected a tagged literal");
+                };
+                assert_eq!((v, datatype, lang), (value.as_str(), dt, tag));
+                assert_tag_layout(&d.terms[i], lang, v);
+            }
+            let TermParts::Lit { value, .. } = reopened.term_parts(id) else { unreachable!() };
+            reader.assert_moved(value);
+        }
+        // Even an inline tag must be validated before the slot is constructed.
+        assert!(bytes.ends_with(b"zh"));
+        *bytes.last_mut().unwrap() = 0xff;
+        let err = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
@@ -3431,7 +3516,7 @@ mod tests {
                 panic!("expected tagged literal");
             };
             assert_eq!((v, datatype, lang), (value, dt, tag));
-            assert_eq!(lang.as_ptr().wrapping_add(lang.len()), v.as_ptr());
+            assert_tag_layout(&reopened.terms[id as usize - 1], lang, v);
             assert_eq!(reopened.lookup_lit(value, dt, Some(tag)), id);
         }
         // Check the boundary between a shared or serialized base and appended
@@ -3462,9 +3547,9 @@ mod tests {
         let dt = oxrdf::vocab::rdf::LANG_STRING.as_str();
         let limit = usize::from(u16::MAX);
         for (value, tag, packed) in [
-            ("a".repeat(limit - 2), "en".to_owned(), true),
-            ("a".repeat(limit - 1), "en".to_owned(), false),
-            ("水".repeat(32_768), "zh".to_owned(), false),
+            ("a".repeat(limit - 5), "en-us".to_owned(), true),
+            ("a".repeat(limit - 4), "en-us".to_owned(), false),
+            ("水".repeat(32_768), "zh-cn".to_owned(), false),
             ("水\0é".to_owned(), "x".repeat(limit + 1), false),
         ] {
             let mut dict = Dict::new();
@@ -3481,13 +3566,8 @@ mod tests {
             if packed {
                 assert_eq!(lang.as_ptr().wrapping_add(lang.len()), v.as_ptr());
             } else {
-                for part in [v, lang] {
-                    assert!(
-                        reader.buffers.iter().any(|&(ptr, n, _)| ptr == part.as_ptr() && n == part.len()),
-                        "copied {} bytes",
-                        part.len()
-                    );
-                }
+                reader.assert_moved(v);
+                reader.assert_moved(lang);
             }
         }
     }

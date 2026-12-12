@@ -10789,6 +10789,20 @@ fn read_line_blocks<R: std::io::Read>(
     }
 }
 
+// Long descriptions can make the byte estimate reserve many empty dictionary
+// slots. Allow three terms per line plus a possible unterminated last line.
+// Triple terms can add more components, so this only bounds the initial reserve.
+#[cfg(feature = "parallel")]
+fn nt_partial_dict(bytes: &[u8]) -> Dict {
+    let estimate = bytes.len() / nt::AVG_NT_LINE_BYTES;
+    let mut lines = memchr::memchr_iter(b'\n', bytes).count() + 1;
+    if lines < estimate.div_ceil(3) {
+        // A lone CR is also a line break. Counting CRLF twice is conservative.
+        lines += memchr::memchr_iter(b'\r', bytes).count();
+    }
+    Dict::with_capacity(estimate.min(lines.saturating_mul(3)))
+}
+
 /// Parses one (complete-line) N-Triples byte block in parallel into per-chunk partial
 /// dictionaries + local-id triples (no shared state) — the parallelizable half of ingest.
 #[cfg(feature = "parallel")]
@@ -10802,17 +10816,7 @@ fn parse_block(bytes: &[u8]) -> Result<ChunkPartials, String> {
     let partials: Vec<(Dict, Vec<[Id; 3]>)> = bounds
         .par_iter()
         .map(|&(s, e)| {
-            // (sq-7d3dj.2) Pre-size the per-chunk partial dict from the chunk's byte
-            // length (`bytes / AVG_NT_LINE_BYTES` ≈ triple/term count) so its term arena + lookup
-            // table are reserved up front instead of rehashing/re-growing while we intern — the
-            // ~5% `reserve_rehash` cost the ingest profile flagged. Capacity-only: the interned
-            // term set, the term↔id bijection, and the id-assignment order are byte-identical to a
-            // `Dict::new()` start (pinned by `presizing_is_pure_capacity_hint`), and this partial
-            // is consumed then dropped by `merge_partials` — which builds the FINAL dict
-            // independently — so the reservation never reaches `dict_bytes_per_term` /
-            // `store_bytes_per_triple`. The estimate is self-bounded by the real chunk length, so
-            // (unlike HDT's untrusted `num_strings`) no clamp is needed.
-            let mut d = Dict::with_capacity((e - s) / nt::AVG_NT_LINE_BYTES);
+            let mut d = nt_partial_dict(&bytes[s..e]);
             let t = nt::parse_chunk(&bytes[s..e], &mut d)?;
             Ok::<_, String>((d, t))
         })
@@ -14270,10 +14274,32 @@ mod tests {
         assert_eq!(obj_of(r1b), Some(tt_id), "<r1b>'s object is the SAME shared triple-term id");
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn long_descriptions_bound_partial_dictionary_reservations() {
+        // Ordinary short statements keep the smaller byte-based estimate.
+        let short = b"<urn:s> <urn:p> <urn:o> .\n".repeat(32);
+        let expected = Dict::with_capacity(short.len() / nt::AVG_NT_LINE_BYTES);
+        assert_eq!(nt_partial_dict(&short).heap_bytes(), expected.heap_bytes());
+
+        let value = "a".repeat(1024);
+        let line = format!("<urn:s> <urn:p> \"{value}\"@en .");
+        // One chunk, including the final line without a newline.
+        for separator in ["\n", "\r"] {
+            let input = [line.as_str(), line.as_str()].join(separator);
+            let partials = parse_block(input.as_bytes()).unwrap();
+            assert_eq!(partials.len(), 1);
+            let (dict, triples) = &partials[0];
+            let mut expected = Dict::with_capacity(6);
+            let expected_triples = nt::parse_chunk(input.as_bytes(), &mut expected).unwrap();
+            assert_eq!(*triples, expected_triples);
+            assert_eq!(dict.heap_bytes(), expected.heap_bytes());
+        }
+    }
+
     /// (sq-7d3dj.2) End-to-end proof that pre-sizing the per-chunk partial `Dict` on
     /// the parallel ingest path is a PURE capacity hint. Consolidating partials whose dicts were
-    /// reserved with `Dict::with_capacity((e-s)/AVG_NT_LINE_BYTES)` (the change under test) vs
-    /// partials built from `Dict::new()` (the pre-change baseline) must yield: byte-identical
+    /// reserved with `nt_partial_dict` vs partials built from `Dict::new()` must yield byte-identical
     /// id-triples INCLUDING order, an identical term↔id bijection, AND an identical final
     /// `dict.heap_bytes()`. The last assertion is the ratchet guard: `dict_bytes_per_term` /
     /// `store_bytes_per_triple` count `capacity()`, and this pins that a partial's reservation
@@ -14302,7 +14328,7 @@ mod tests {
                 .iter()
                 .map(|&(s, e)| {
                     let mut d = if presize {
-                        Dict::with_capacity((e - s) / nt::AVG_NT_LINE_BYTES)
+                        nt_partial_dict(&bytes[s..e])
                     } else {
                         Dict::new()
                     };

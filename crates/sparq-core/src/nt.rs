@@ -24,13 +24,13 @@ use std::borrow::Cow;
 /// their order, or the interned term/id bijection (pinned by
 /// `parse_chunk_dict_capacity_is_pure_hint` here and `presizing_is_pure_capacity_hint` for
 /// `parse_block`). Crucially, the reservation is derived ENTIRELY from
-/// the real chunk length: it is `bytes.len() / AVG_NT_LINE_BYTES`, hence never exceeds
+/// the real chunk length: it is at most `bytes.len() / AVG_NT_LINE_BYTES`, hence never exceeds
 /// `bytes.len()` and cannot grow independently of the input. So — unlike HDT's independently
 /// declared `num_strings` (`decode.rs`), which an attacker could set huge behind a tiny file — it
 /// needs no HDT-style clamp against an untrusted count. `64` tracks the mean line of the
 /// deterministic CI corpus (`sparq-bench dump`); it is NOT a lower bound on line length, so
-/// shorter lines make it a slight under-reservation and longer ones a slight over-reservation —
-/// either way the miss is absorbed by ordinary `Vec`/`Dict` growth, since this only reserves
+/// short lines can require growth. For long lines `nt_partial_dict` also limits the initial
+/// dictionary reservation by the number of line breaks. Either way this only reserves
 /// capacity and never bounds the parsed count.
 pub(crate) const AVG_NT_LINE_BYTES: usize = 64;
 
