@@ -917,6 +917,8 @@ pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: 
 pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bindings, var: &Variable, expr: &Expression) -> Result<Bindings, String> {
     // Pre-resolve Variable → column index once before the row loop. sq-7d3dj.4.
     let compiled = compile_expr(expr, &b, local);
+    #[cfg(feature = "scalar-program")]
+    let compiled = scalar_program::compile(graph, &compiled, b.rows.len());
     // BIND was fully serial because each row's computed value was interned immediately. Split it
     // (T1.0b): a PARALLEL pass evaluates the expression (read-only) and resolves the value to an
     // id read-only (inline / graph-dict / already-local); only genuinely new terms fall through to
@@ -956,7 +958,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
                 ROW_SCOPE.set((scope, i));
-                let v = eval_compiled(graph, lv, bref, row, &compiled)?;
+                let v = eval_scalar(graph, lv, bref, row, &compiled)?;
                 Ok(value_to_id_readonly(graph, lv, &v))
             })
             .collect::<Result<Vec<_>, String>>()?
@@ -964,7 +966,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
             ROW_SCOPE.set((scope, i));
-            let v = eval_compiled(graph, local, &b, row, &compiled)?;
+            let v = eval_scalar(graph, local, &b, row, &compiled)?;
             out.push(value_to_id_readonly(graph, local, &v));
         }
         out
@@ -974,7 +976,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
             ROW_SCOPE.set((scope, i));
-            let v = eval_compiled(graph, local, &b, row, &compiled)?;
+            let v = eval_scalar(graph, local, &b, row, &compiled)?;
             out.push(value_to_id_readonly(graph, local, &v));
         }
         out

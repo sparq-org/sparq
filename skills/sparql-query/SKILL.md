@@ -191,6 +191,23 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
+(index, store), input, budget)` evaluates a basic graph pattern with one
+zero-based occurrence reading an alternate `TripleStore`. Build that store
+with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
+`Some(&pattern)` to join the solutions of an input pattern. The input uses one
+`NOW()` instant and has no BASE, even inside a registered function. The
+planner can start with a selective scan before joining the input. For cyclic
+blocks or input keys spread across scans or triple terms, Leapfrog Triejoin
+can restrict matches using key tuples bound in every input row. The final
+join preserves duplicate solutions and handles UNDEF. Empty results retain
+all input and block variables, including those inside triple terms. The whole
+join shares one budget and returns a `QueryResult` or a typed `QueryFailure`.
+
+Use `sparq_engine::is_builtin_cast(iri)` with an IRI string to identify XSD
+constructors that take precedence over registered extensions for unary calls.
+The argument expression can still be volatile.
+
 SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` variants):
 
 - `query(&Graph, &str) -> Result<QueryResult, String>` — SELECT (also accepts ASK, returning the
@@ -963,6 +980,13 @@ SPARQL Update `USING` identity behavior.
   let _g2 = update_prepared(&graph, &pu)?;
   # Ok::<(), String>(())
   ```
+- **Scalar expression programs** are opt-in. Add `features = ["scalar-program"]` to the
+  `sparq-engine` dependency to compile eligible FILTER and BIND expressions once per
+  operator. Calls to `query` and prepared queries use the same API. The program preserves
+  short-circuit evaluation, RDF terms and unbound cells. It runs after any vectorized
+  FILTER attempt. Empty and single-row inputs, strict numeric or temporal capacity
+  checks, arithmetic comparisons, expressions needing too many temporary slots and
+  some lazy builtin arguments use the tree evaluator. The feature is off by default.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,
