@@ -42,6 +42,10 @@ type Table = Vec<Vec<Option<String>>>;
 /// MULTIPLICITY-preserving — the bag-semantics oracle).
 fn multiset(g: &Graph, q: &str) -> Table {
     let r = query(g, &format!("{PFX}{q}")).expect("query failed");
+    sorted_rows(&r)
+}
+
+fn sorted_rows(r: &sparq_engine::QueryResult) -> Table {
     let mut rows: Vec<Vec<Option<String>>> = r
         .rows
         .iter()
@@ -413,6 +417,48 @@ fn selective_star_keeps_its_seed_under_row_and_byte_caps() {
 }
 
 #[test]
+fn selective_course_seed_survives_a_final_many_to_many_join() {
+    let ttl: String = (0..100)
+        .map(|i| {
+            format!("ex:s{i} ex:enrolled ex:c{i} . ex:c{i} ex:teacher ex:t1, ex:t2 ; ex:label \"en\", \"fr\" .\n")
+        })
+        .collect();
+    let g = load(&ttl);
+    let budget = QueryBudget {
+        max_rows: Some(8),
+        ..QueryBudget::unlimited()
+    };
+    let bgp = "?s ex:enrolled ?c . ?c ex:teacher ?t ; ex:label ?l .";
+    for (body, rows, keys) in [
+        (format!("{{ VALUES ?s {{ ex:s1 }} {bgp} }}"), 4, 1),
+        (format!("{{ BIND(ex:s1 AS ?s) {bgp} }}"), 4, 1),
+        (
+            format!("{{ {bgp} VALUES ?s {{ ex:missing ex:s1 ex:s1 }} }}"),
+            8,
+            2,
+        ),
+    ] {
+        let sel = format!("{PFX}SELECT * WHERE {body}");
+        let prev = sip_testing::set_enabled(false);
+        let expected = query(&g, &sel).unwrap();
+        sip_testing::set_enabled(prev);
+        assert_eq!(expected.len(), rows);
+        sip_testing::reset_stats();
+        let result = query_with_budget(&g, &sel, &budget).unwrap();
+        assert_eq!(result.vars, expected.vars);
+        assert_eq!(sorted_rows(&result), sorted_rows(&expected));
+        assert_eq!(sip_testing::stats(), (true, 4, keys));
+        assert_eq!(
+            ask_with_budget(&g, &format!("{PFX}ASK {body}"), &budget),
+            Ok(true)
+        );
+        let limited = query_with_budget(&g, &format!("{sel} LIMIT 1"), &budget).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert!(expected.rows.contains(&limited.rows[0]));
+    }
+}
+
+#[test]
 fn declining_a_trailing_table_preserves_local_term_byte_accounting() {
     let ttl: String = (0..100)
         .map(|i| format!("ex:s{i} ex:p ex:v{i} .\n"))
@@ -435,6 +481,87 @@ fn declining_a_trailing_table_preserves_local_term_byte_accounting() {
         "<http://example.org/v0>"
     );
     assert!(!sip_testing::stats().0);
+}
+
+#[test]
+fn eligible_trailing_table_does_not_charge_local_payload_before_the_scan() {
+    let mut ttl = String::from("ex:s2 ex:q 2 .");
+    for i in 0..100 {
+        ttl.push_str(&format!("ex:s ex:p ex:v{i} .\n"));
+    }
+    let g = load(&ttl);
+    let note = "x".repeat(200);
+    let budget = QueryBudget {
+        max_bytes: Some(800),
+        ..QueryBudget::unlimited()
+    };
+    for (extra, count) in [("", 1), ("(ex:s ex:v1 UNDEF)", 2)] {
+        let q = format!(
+            "{PFX}SELECT ?v ?note WHERE {{ ?s ex:p ?v .
+             VALUES (?s ?v ?note) {{ (ex:s ex:v0 \"{note}\") {extra} (ex:s2 UNDEF UNDEF) }} }}"
+        );
+        let prev = sip_testing::set_enabled(false);
+        let expected = query_with_budget(&g, &q, &budget).unwrap();
+        sip_testing::set_enabled(prev);
+        assert_eq!(expected.len(), count);
+        let actual = query_with_budget(&g, &q, &budget).unwrap();
+        assert_eq!(sorted_rows(&actual), sorted_rows(&expected));
+    }
+}
+
+#[test]
+fn single_scan_uses_residual_bindings_only_for_singleton_groups() {
+    let g = load("ex:s ex:p ex:x, ex:y . ex:r ex:p ex:y . ex:t ex:p ex:x .");
+    let q = "SELECT * WHERE { ?s ex:p ?v .
+        VALUES (?s ?v) { (ex:s ex:y) (ex:r ex:x) (ex:r UNDEF) (ex:t ex:absent) } }";
+    for limit in ["", "LIMIT 3"] {
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &format!("{q} {limit}"));
+        assert_eq!(on, off);
+        assert_eq!(on.len(), 2);
+        // The singleton s group reads just y. Both r rows share the
+        // unrestricted probe, and t's absent object misses.
+        assert_eq!(sip_testing::stats(), (true, 2, 3));
+    }
+}
+
+#[test]
+fn capped_empty_bgp_skips_an_over_budget_trailing_table() {
+    let g = load("ex:s ex:q 1 . ex:r ex:q 2 .");
+    for (table, budget, error) in [
+        (
+            "VALUES ?s { ex:s ex:r }",
+            one_row_budget(),
+            "query budget exceeded (max-rows)",
+        ),
+        (
+            "VALUES (?s ?tag) { (ex:s ex:r) (ex:r ex:s) }",
+            QueryBudget {
+                max_bytes: Some(8),
+                ..QueryBudget::unlimited()
+            },
+            "query budget exceeded (max-bytes)",
+        ),
+        (
+            r#"VALUES (?s ?date) { (ex:s "2200-01-01"^^xsd:date) }"#,
+            QueryBudget {
+                temporal_year_range: Some((1900, 2100)),
+                ..QueryBudget::unlimited()
+            },
+            "query evaluation capacity exceeded (temporal-year)",
+        ),
+    ] {
+        let body = format!("{{ ?s ex:p ?o {table} }}");
+        assert_eq!(
+            ask_with_budget(&g, &format!("{PFX}ASK {body}"), &budget),
+            Ok(false)
+        );
+        let q = format!("{PFX}SELECT * WHERE {body} LIMIT 1");
+        assert!(query_with_budget(&g, &q, &budget).unwrap().is_empty());
+        // A nonempty left side still has to pay for the table.
+        let hit = format!("{PFX}ASK {{ ?s ex:q ?o {table} }}");
+        assert_eq!(ask_with_budget(&g, &hit, &budget).unwrap_err(), error);
+    }
 }
 
 #[test]
@@ -526,10 +653,10 @@ fn capped_values_count_only_compatible_solutions() {
 fn selective_pattern_precedes_many_to_many_join_with_or_without_a_budget() {
     // Only q0 has a rank. Seeding ?k first can join every matching ?p with
     // every subject tagged ex:g before checking that last pattern.
-    let mut ttl = String::from("ex:q0 ex:rank 1 .");
+    let mut ttl = String::from("ex:q0 ex:rank 1 ; ex:detail 1 . ex:q1 ex:detail 1, 2 .");
     for i in 0..10 {
         ttl.push_str(&format!(
-            "ex:p{i} ex:key ex:K; ex:tag ex:g . ex:q{i} ex:key ex:L; ex:tag ex:g . ex:z{i} ex:rank 2 ."
+            "ex:p{i} ex:key ex:K; ex:tag ex:g . ex:q{i} ex:key ex:L; ex:tag ex:g . ex:z{i} ex:rank 2; ex:detail 2 ."
         ));
     }
     let g = load(&ttl);
@@ -539,7 +666,14 @@ fn selective_pattern_precedes_many_to_many_join_with_or_without_a_budget() {
         max_rows: Some(30),
         ..QueryBudget::unlimited()
     };
-    for (left, right) in [(bgp, values), (values, bgp)] {
+    for (left, right) in [
+        (bgp, values),
+        (values, bgp),
+        // A dictionary miss on the first key must not hide the risky second plan.
+        (bgp, "VALUES ?k { ex:missing ex:K }"),
+        // A third possible expansion still leaves two before the final step.
+        (bgp, "?q ex:detail ?d . VALUES ?k { ex:K }"),
+    ] {
         let q = format!("{PFX}SELECT ?p ?q WHERE {{ {left} {right} }}");
         sip_testing::reset_stats();
         let answer = query_with_budget(&g, &q, &budget).unwrap();
@@ -633,8 +767,11 @@ proptest::proptest! {
         }
         table.push('}');
         for bgp in [
+            "?s ex:score ?n .",
             "?s ?p ?o . ?o ex:score ?n .",
             "?s ?p ?s . ?s ex:score ?n .",
+            // Binding ?s and ?p disconnects the first scan from the other two.
+            "?s ?p ?o . ?s ?p ?m . ?m ex:score ?n .",
             "?o ?p ?s . ?o ex:score ?n . ?o ?q ?m .",
         ] {
             let q = format!("SELECT ?tag ?n ?s ?p ?o ?q ?m WHERE {{ {bgp} {table} }}");

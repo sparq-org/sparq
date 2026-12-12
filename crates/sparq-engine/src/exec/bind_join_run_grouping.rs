@@ -47,6 +47,46 @@ fn values_seed_drives_index_probes_through_a_star() {
     assert_eq!(take_observed().2, 4);
 }
 
+#[test]
+fn capped_values_probe_a_missing_component_once_per_key() {
+    let mut ttl = String::from("PREFIX : <urn:>\n");
+    let n = 8;
+    for i in 0..n + 2 {
+        if i < n {
+            ttl.push_str(&format!(":s :member :m{i} ; :tag :t{i} ; :author :a{i} .\n"));
+        }
+        if i < 3 {
+            ttl.push_str(&format!(":s2 :member :m{i} ; :tag :t{i} ; :author :a{i} .\n"));
+        }
+        if i <= n {
+            ttl.push_str(&format!(":s :link :l{i} .\n"));
+        }
+        ttl.push_str(&format!(":other{i} a :Target .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let body = "{ ?s :member ?m ; :tag ?t ; :author ?a ; :link ?l .
+                  ?l a :Target . VALUES ?s { :s } }";
+    let probes = [("ASK", ""), ("SELECT * WHERE", "LIMIT 1")].map(|(form, tail)| {
+        let q = format!("PREFIX : <urn:> {form} {body} {tail}");
+        take_observed();
+        assert!(crate::query(&g, &q).unwrap().is_empty());
+        take_observed().2
+    });
+    // After the first scan, open the two other properties and the links
+    // once each. Each link needs just one unsuccessful type probe.
+    assert_eq!(probes, [3 + (n + 1); 2]);
+
+    // A successful component must still combine with later prefix rows.
+    ttl.push_str(":l0 a :Target .");
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = format!("PREFIX : <urn:> SELECT ?l WHERE {body} LIMIT 2");
+    let rows = crate::query(&g, &q).unwrap().rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r[0].as_ref().unwrap().to_string() == "<urn:l0>"));
+}
+
 /// `ex:n2` carries TWO ages, so one run must fan out to two matches.
 const TTL: &str = "@prefix ex: <http://ex/> .\n\
         ex:n1 ex:age 10 .\n\

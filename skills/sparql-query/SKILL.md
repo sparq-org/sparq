@@ -424,8 +424,8 @@ budgets also bound repeated constant-seed results.
 A small `VALUES` table on either side of a basic graph pattern can seed its
 index scans. A small materialized left input can do the same. Flat, acyclic
 patterns can use exact term IDs, including literal and blank node IDs. Only
-columns bound in every input row can seed a scan. Other shared columns still
-participate in the join, so `UNDEF` remains a wildcard and duplicates survive.
+columns bound in every input row can form the grouping key. Other shared columns
+still participate in the join, so `UNDEF` remains a wildcard and duplicates survive.
 
 Join-driven IRI substitution is limited to positive BGP/path/join/UNION shapes.
 A FILTER admits substitution only when every pushed variable is guaranteed bound
@@ -1010,13 +1010,18 @@ SPARQL Update `USING` identity behavior.
   input (up to 64 rows) can drive the right side of a join. A trailing `VALUES` table can
   also drive a flat, acyclic basic graph pattern (BGP) on its left. The executor checks
   the raw table before changing the evaluation order. Only shared columns bound in every
-  input row can seed scans.
+  input row can drive the join. For a single triple pattern, a group containing just
+  one row can also check that row’s other bound columns in the index.
   - **Direct index probes** use exact term IDs, including IRIs, literals and blank nodes.
     For longer BGPs the executor keeps the ordinary plan when multiple scans could
-    multiply rows on join keys before later patterns restrict the result. A star with
-    the same bound subject in every pattern can still use indexed scans under a row or
-    byte budget. For eligible `ASK` and `LIMIT` queries the probes stop once enough
-    complete, compatible solutions have been found.
+    multiply rows on join keys before later patterns restrict the result. If two
+    scans could expand a key, seeding remains eligible when the second expansion
+    comes last. A star with a bound subject can still use probes under a row or
+    byte budget. A trailing table stays after the BGP if it exceeds the available
+    rows or bytes, or would add local terms under a byte or year limit.
+  - For eligible `ASK` and `LIMIT` queries the probes stop once enough complete,
+    compatible solutions have been found. If binding a key splits the BGP into
+    independent parts, an empty part rules out that key immediately.
   - **Algebra substitution** requires IRI keys and variables guaranteed bound in the
     affected scopes. For example, a known `?erdoes` IRI can restrict the
     `?document dc:creator ?erdoes` scan inside each eligible `UNION` branch.

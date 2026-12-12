@@ -463,6 +463,14 @@ pub(super) fn seedable_bgp(p: &GraphPattern) -> Option<&[TriplePattern]> {
 
 /// A local vocabulary id cannot address the store. Resolve it like a pattern
 /// constant, using NO_ID for a known miss (distinct from an unbound column).
+fn store_id(graph: &Graph, local: &LocalVocab, id: Id) -> Id {
+    if is_local(id) {
+        graph.id_of(local.term(id)).unwrap_or(NO_ID)
+    } else {
+        id
+    }
+}
+
 pub(super) fn eval_seeded_bgp<'a>(
     graph: &Graph,
     local: &LocalVocab,
@@ -470,16 +478,7 @@ pub(super) fn eval_seeded_bgp<'a>(
     patterns: &[TriplePattern],
     keys: impl Iterator<Item = (&'a Variable, Id)>,
 ) -> Result<Bindings, String> {
-    let seeds: SmallVec<[_; 2]> = keys
-        .map(|(var, id)| {
-            let id = if is_local(id) {
-                graph.id_of(local.term(id)).unwrap_or(NO_ID)
-            } else {
-                id
-            };
-            (var, id)
-        })
-        .collect();
+    let seeds: SmallVec<[_; 2]> = keys.map(|(var, id)| (var, store_id(graph, local, id))).collect();
     eval_operator(graph, p, &seeds, || {
         budget::check(0)?;
         eval_bgp_binary_seeded(graph, patterns, &[], &seeds)
@@ -489,16 +488,19 @@ pub(super) fn eval_seeded_bgp<'a>(
 /// After binding the keys, two scans that can expand a join key can
 /// produce a many-to-many intermediate before a selective pattern runs.
 /// With just two patterns the only join is already the final BGP result.
-/// Count possible expansions conservatively, in either join direction.
-fn bounded_fanout(graph: &Graph, patterns: &[TriplePattern], push: &[&Variable]) -> bool {
+/// Track up to two potential expansions in either direction. With more,
+/// at least two must occur before the final step, whatever the order.
+fn expanding_scans(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    push: &[&Variable],
+) -> Option<SmallVec<[usize; 2]>> {
+    let mut expanding = SmallVec::new();
     if patterns.len() <= 2 {
-        return true;
+        return Some(expanding);
     }
-    let mut expanding = false;
     for (i, tp) in patterns.iter().enumerate() {
-        let Ok((ids, mut vars, _)) = prepare_pattern(graph, tp) else {
-            return false;
-        };
+        let (ids, mut vars, _) = prepare_pattern(graph, tp).ok()?;
         for var in &mut vars {
             if var.as_ref().is_some_and(|v| push.contains(&v)) {
                 *var = None;
@@ -527,14 +529,14 @@ fn bounded_fanout(graph: &Graph, patterns: &[TriplePattern], push: &[&Variable])
             {
                 continue;
             }
-            if expanding {
-                return false;
+            if expanding.len() == 2 {
+                return None;
             }
-            expanding = true;
+            expanding.push(i);
             break;
         }
     }
-    true
+    Some(expanding)
 }
 
 /// Decide whether to commute a trailing table before interning any VALUES
@@ -542,10 +544,13 @@ fn bounded_fanout(graph: &Graph, patterns: &[TriplePattern], push: &[&Variable])
 pub(super) fn try_values_bgp(
     graph: &Graph,
     local: &mut LocalVocab,
-    bgp: &GraphPattern,
-    values: &GraphPattern,
+    left: &GraphPattern,
+    right: &GraphPattern,
     cap: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
+    // Uncapped leading tables already go through try_sip_join.
+    let leading = cap.is_some() && matches!(left, GraphPattern::Values { .. });
+    let (bgp, values) = if leading { (right, left) } else { (left, right) };
     let GraphPattern::Values { variables, bindings } = values else {
         return Ok(None);
     };
@@ -555,17 +560,35 @@ pub(super) fn try_values_bgp(
     let Some(patterns) = seedable_bgp(bgp) else {
         return Ok(None);
     };
-    let Some(cols) = seed_columns(graph, patterns, variables, |col| {
-        bindings
-            .iter()
-            .all(|row| row.get(col).is_some_and(Option::is_some))
-    }) else {
+    let Some(cols) = seed_columns(
+        graph,
+        patterns,
+        variables,
+        bindings,
+        |row, col| row.get(col).is_some_and(Option::is_some),
+        |row, col| {
+            row[col]
+                .as_ref()
+                .and_then(|t| graph.id_of(&ground_to_term(t)))
+                .unwrap_or(NO_ID)
+        },
+    ) else {
         return Ok(None);
     };
     let table = if cap == Some(0) {
         // LIMIT 0 needs only the schema, even under a zero-row budget.
         Bindings::unsorted(variables.clone(), vec![])
     } else {
+        if !leading
+            && !budget::can_materialize_early(bindings.len(), variables.len(), || {
+                bindings.iter().flatten().flatten().any(|term| {
+                    let term = ground_to_term(term);
+                    graph.id_of(&term).is_none() && !local.ids.contains_key(&term)
+                })
+            })
+        {
+            return Ok(None);
+        }
         eval_graph_pattern(graph, local, values)?
     };
     if let Some(cap) = cap {
@@ -574,21 +597,44 @@ pub(super) fn try_values_bgp(
     eval_sip_groups(graph, local, &table, bgp, Some(patterns), &cols)
 }
 
-fn seed_columns(
+fn seed_columns<R>(
     graph: &Graph,
     patterns: &[TriplePattern],
     vars: &[Variable],
-    bound: impl Fn(usize) -> bool,
+    rows: &[R],
+    bound: impl Fn(&R, usize) -> bool,
+    id: impl Fn(&R, usize) -> Id,
 ) -> Option<SmallVec<[Option<usize>; 2]>> {
     let mut cols = SmallVec::new();
     let mut push = SmallVec::<[_; 2]>::new();
     for (col, v) in vars.iter().enumerate() {
-        if patterns.iter().any(|tp| pattern_var_pos(tp, v).is_some()) && bound(col) {
+        if patterns.iter().any(|tp| pattern_var_pos(tp, v).is_some()) && rows.iter().all(|r| bound(r, col)) {
             cols.push(Some(col));
             push.push(v);
         }
     }
-    (!push.is_empty() && bounded_fanout(graph, patterns, &push)).then_some(cols)
+    if push.is_empty() {
+        return None;
+    }
+    let expanding = expanding_scans(graph, patterns, &push)?;
+    if expanding.len() == 2 {
+        // Only this ambiguous case needs a dry run. If the second
+        // expansion is last, no later scan could reduce the product.
+        // Different keys can lead to different greedy orders.
+        for row in rows {
+            let seeds: SmallVec<[_; 2]> = cols.iter().flatten().map(|&c| (&vars[c], id(row, c))).collect();
+            let prepared = prepare_bgp_seeded(graph, patterns, &seeds).ok()?;
+            if prepared.iter().any(|p| p.unsatisfiable) {
+                continue;
+            }
+            let mut last = 0;
+            visit_goo_order(graph, &prepared, |i, _| last = i);
+            if !expanding.contains(&last) {
+                return None;
+            }
+        }
+    }
+    Some(cols)
 }
 
 /// Attempts sideways-information-passing evaluation of `Join(left, right)` given the
@@ -605,9 +651,14 @@ pub(super) fn try_sip_join(
         return Ok(None);
     }
     if let Some(patterns) = seedable_bgp(right) {
-        let Some(cols) = seed_columns(graph, patterns, &left.vars, |col| {
-            left.rows.iter().all(|row| row[col] != NO_ID)
-        }) else {
+        let Some(cols) = seed_columns(
+            graph,
+            patterns,
+            &left.vars,
+            &left.rows,
+            |row, col| row[col] != NO_ID,
+            |row, col| store_id(graph, local, row[col]),
+        ) else {
             return Ok(None);
         };
         return eval_sip_groups(graph, local, left, right, Some(patterns), &cols);
@@ -636,11 +687,31 @@ fn seed_bindings<'a>(
     table: &'a Bindings,
     cols: &'a [Option<usize>],
     key: &'a [Id],
+    members: &[usize],
+    patterns: Option<&'a [TriplePattern]>,
 ) -> impl Iterator<Item = (&'a Variable, Id)> {
+    // For a single scan there is no join order to disturb. A singleton
+    // group can check its remaining bound cells directly in the index.
+    // Larger groups may disagree or contain UNDEF in those columns.
+    let residual = match (patterns, members) {
+        (Some([tp]), [i]) if cols.len() < table.vars.len() => Some((tp, &table.rows[*i])),
+        _ => None,
+    };
     cols.iter()
         .flatten()
         .map(|&c| &table.vars[c])
         .zip(key.iter().copied())
+        .chain(residual.into_iter().flat_map(move |(tp, row)| {
+            table
+                .vars
+                .iter()
+                .zip(row)
+                .enumerate()
+                .filter_map(move |(c, (v, &id))| {
+                    (id != NO_ID && !cols.contains(&Some(c)) && pattern_var_pos(tp, v).is_some())
+                        .then_some((v, id))
+                })
+        }))
 }
 
 fn eval_sip_groups(
@@ -656,7 +727,7 @@ fn eval_sip_groups(
     let mut result: Option<Bindings> = None;
     let mut total_child_rows = 0usize;
     for (key, members) in keys.iter().zip(groups) {
-        let bindings = seed_bindings(left, cols, key);
+        let bindings = seed_bindings(left, cols, key, &members, patterns);
         let b_prime = if let Some(patterns) = patterns {
             eval_seeded_bgp(graph, local, right, patterns, bindings)?
         } else {
@@ -715,21 +786,21 @@ fn capped_values_join(
         budget::check(0)?;
         // VALUES already looked up every cell in this graph. Local terms
         // in a required column cannot match any stored triple.
-        if key.iter().any(|&id| is_local(id)) {
+        let seeds: SmallVec<[_; 2]> = seed_bindings(table, cols, key, &members, Some(patterns)).collect();
+        if seeds.iter().any(|&(_, id)| is_local(id)) {
             sip::record(0, 1);
             continue;
         }
-        let seeds: SmallVec<[_; 2]> = seed_bindings(table, cols, key).collect();
         let prepared = prepare_bgp_seeded(graph, patterns, &seeds)?;
         if prepared.iter().any(|p| p.unsatisfiable) {
             sip::record(0, 1);
             continue;
         }
         let mut order = Vec::with_capacity(patterns.len());
-        visit_goo_order(graph, &prepared, |i| {
+        visit_goo_order(graph, &prepared, |i, connected| {
             let p = &prepared[i];
             let slots = p.pos_vars.each_ref().map(|v| v.as_ref().and_then(|v| bgp.col(v)));
-            order.push((p.id_pat, slots));
+            order.push((p.id_pat, slots, connected));
         });
         let mut initial: Row = smallvec::smallvec![NO_ID; bgp.vars.len()];
         for &(v, id) in &seeds {
@@ -737,9 +808,19 @@ fn capped_values_join(
         }
         let mut stack = vec![(graph.store().scan(&order[0].0), 0usize, initial)];
         let mut matched = 0;
+        let mut component_start = 0;
+        // Reuse the row buffer across failed probes, including rows too
+        // wide for inline storage. Only a live child scan needs to own it.
+        let mut row = Row::new();
         while let Some((scan, next, input)) = stack.last_mut() {
             let Some(triple) = scan.rows.get(*next) else {
                 stack.pop();
+                // GOO finishes each component before starting the next.
+                // Until the first complete BGP row, exhausting the current
+                // component proves it empty for every earlier combination.
+                if matched == 0 && stack.len() == component_start {
+                    break;
+                }
                 continue;
             };
             if *next & 4095 == 0 {
@@ -747,7 +828,7 @@ fn capped_values_join(
             }
             *next += 1;
             let spo = scan.to_spo(triple);
-            let mut row = input.clone();
+            row.clone_from(input);
             let depth = stack.len();
             // Repeated occurrences of a variable must agree within a triple.
             if !order[depth - 1].1.iter().zip(spo).all(|(&slot, id)| {
@@ -759,13 +840,23 @@ fn capped_values_join(
             }) {
                 continue;
             }
-            if let Some(&(mut pat, slots)) = order.get(depth) {
+            if let Some(&(mut pat, slots, connected)) = order.get(depth) {
+                if !connected {
+                    component_start = depth;
+                }
                 for (slot, col) in pat.iter_mut().zip(slots) {
                     if let Some(c) = col.filter(|&c| row[c] != NO_ID) {
                         *slot = Some(row[c]);
                     }
                 }
-                stack.push((graph.store().scan(&pat), 0, row));
+                #[cfg(test)]
+                bind_join_run_grouping::observe_scan();
+                let child = graph.store().scan(&pat);
+                if !child.rows.is_empty() {
+                    stack.push((child, 0, std::mem::take(&mut row)));
+                } else if !connected {
+                    break;
+                }
                 continue;
             }
             matched += 1;

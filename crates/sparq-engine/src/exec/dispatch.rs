@@ -1511,12 +1511,7 @@ pub(super) fn try_capped(
         GraphPattern::Join { left, right } => {
             // A literal table can drive capped probes in either position.
             // Decide before asking for the first unbound BGP block.
-            let (bgp, values) = if matches!(left.as_ref(), GraphPattern::Values { .. }) {
-                (right, left)
-            } else {
-                (left, right)
-            };
-            if let Some(joined) = try_values_bgp(graph, local, bgp, values, Some(cap))? {
+            if let Some(joined) = try_values_bgp(graph, local, left, right, Some(cap))? {
                 return Ok(Some(joined));
             }
             let l = match try_capped(graph, local, left, cap)? {

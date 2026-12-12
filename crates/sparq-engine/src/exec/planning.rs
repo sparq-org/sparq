@@ -87,26 +87,28 @@ pub(super) fn bgp_estimate_seeded(
         // bound the q-error treats like any other estimate).
         return Ok(prepared.iter().map(|p| p.est).min().unwrap_or(0) as f64);
     }
-    Ok(visit_goo_order(graph, &prepared, |_| {}))
+    Ok(visit_goo_order(graph, &prepared, |_, _| {}))
 }
 
 /// Replay the greedy order without materializing intermediate relations.
-/// EXPLAIN needs its final estimate, capped index probes need the scan order.
-pub(super) fn visit_goo_order(graph: &Graph, prepared: &[Prepared], mut visit: impl FnMut(usize)) -> f64 {
+/// EXPLAIN needs its final estimate. Capped probes also need to know
+/// whether each scan connects to the previous scans.
+pub(super) fn visit_goo_order(graph: &Graph, prepared: &[Prepared], mut visit: impl FnMut(usize, bool)) -> f64 {
     let mut cs_ctx = CsCtx::new(prepared);
     let mut done = vec![false; prepared.len()];
     let mut var_ndv = FxHashMap::default();
     let mut i = goo_seed(prepared);
+    let mut connected = false;
     let mut card = prepared[i].est as f64;
     for step in 0..prepared.len() {
-        visit(i);
+        visit(i, connected);
         if step + 1 == prepared.len() {
             break;
         }
         done[i] = true;
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, card, &mut var_ndv, &cs_ctx);
-        (i, card, _) = goo_pick(graph, prepared, &done, &var_ndv, card, &cs_ctx);
+        (i, card, connected) = goo_pick(graph, prepared, &done, &var_ndv, card, &cs_ctx);
     }
     card.max(0.0)
 }
