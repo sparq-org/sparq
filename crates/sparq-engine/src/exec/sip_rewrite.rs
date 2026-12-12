@@ -406,20 +406,35 @@ fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     }
 }
 
+struct Skippable;
+
+impl crate::algebra_walk::Visitor for Skippable {
+    fn pattern(&mut self, p: &GraphPattern) -> bool {
+        // SERVICE needs the ordinary binding-aware dispatch. Groups can
+        // invoke custom aggregates and LATERAL has its own binding scope.
+        use GraphPattern as G;
+        !matches!(p, G::Service { .. } | G::Group { .. } | G::Lateral { .. })
+    }
+
+    fn expression(&mut self, e: &Expression) -> bool {
+        match e {
+            Expression::Exists(_) => false,
+            Expression::FunctionCall(f, _) => can_skip_call(f),
+            _ => true,
+        }
+    }
+}
+
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {
-    struct Skippable;
-    impl crate::algebra_walk::Visitor for Skippable {
-        fn expression(&mut self, e: &Expression) -> bool {
-            match e {
-                Expression::Exists(_) => false,
-                Expression::FunctionCall(f, _) => can_skip_call(f),
-                _ => true,
-            }
-        }
-    }
     crate::algebra_walk::all_expr(expr, &mut Skippable)
+}
+
+/// An empty left prefix can skip the right input. A failed probe can
+/// evaluate either input again, including calls nested inside a subquery.
+pub(super) fn can_probe_join(p: &GraphPattern) -> bool {
+    crate::algebra_walk::all_pattern(p, &mut Skippable)
 }
 
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {

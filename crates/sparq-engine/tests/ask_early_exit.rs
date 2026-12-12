@@ -364,6 +364,33 @@ fn capped_optional_preserves_exists_capture() {
     assert_eq!(select("LIMIT 5"), full);
 }
 
+#[test]
+fn cyclic_join_preserves_exists_capture() {
+    let g = load(":a :p :a . :a :q 2 . _:other :p _:other .");
+    // Only the prefix binds every ?x to an IRI. Seeding the FILTER with
+    // :a would replace the captured :b and give MINUS a spurious match.
+    let q = format!(
+        "{PFX}ASK {{
+            VALUES ?x {{ :b }}
+            FILTER EXISTS {{
+                VALUES ?v {{ 2 }}
+                MINUS {{
+                    SELECT ?x ?v WHERE {{
+                        {TRIANGLE}
+                        {{ ?x :q+ ?v FILTER(sameTerm(?x, :a)) }}
+                    }} LIMIT 1
+                }}
+            }}
+        }}"
+    );
+    for enabled in [false, true] {
+        let prev = sip_testing::set_enabled(enabled);
+        let result = ask(&g, &q);
+        sip_testing::set_enabled(prev);
+        assert_eq!(result, Ok(true), "SIP enabled = {enabled}");
+    }
+}
+
 fn ask_limit_results(
     g: &Graph,
     body: &str,
@@ -1017,6 +1044,7 @@ fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
         ..Default::default()
     };
     assert_budget_witness(&g, &one, TRIANGLE, true);
+    assert_budget_witness(&g, &one, &format!("{TRIANGLE} VALUES ?w {{ :a }}"), true);
     assert_budget_witness(&g, &one, "?w :p ?x . ?x :p ?y . ?y :p ?z . ?z :p ?w", true);
 
     // Projection and OFFSET shrink the returned rows, but the join must
@@ -1081,6 +1109,167 @@ fn cyclic_cap_preserves_late_checks() {
         1,
         &strict,
         QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation),
+    );
+}
+
+#[test]
+fn cyclic_join_checks_capacity_on_later_keys() {
+    let g = load(":a :p :a . :b :p :b . :a :r 0 . :b :r 9223372036854775807 .");
+    let body = format!("{TRIANGLE} {{ ?x :r+ ?v FILTER(?v + 1 > 0) }}");
+    let strict = QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    for enabled in [false, true] {
+        let prev = sip_testing::set_enabled(enabled);
+        assert_ask_limit_failure(
+            &g,
+            &body,
+            1,
+            &strict,
+            QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation),
+        );
+        sip_testing::set_enabled(prev);
+    }
+}
+
+#[test]
+fn cyclic_empty_join_preserves_right_error() {
+    let g = load(":a :p :b .");
+    let body = format!("{TRIANGLE} {{ BIND(:unknown(1) AS ?oops) }}");
+    assert_unsupported(&g, &body, 1, "Custom(http://ex/unknown)");
+}
+
+// The first triangle binds :a, so a speculative join would miss and retry.
+fn assert_lookup_once(g: &Graph, right: &str, calls: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+
+    let body = format!("{{ {TRIANGLE} {right} }}");
+    assert!(ask(g, &format!("{PFX}ASK {body}")).unwrap());
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1, "{body}");
+    let rows = query(g, &format!("{PFX}SELECT ?x {body} LIMIT 1"))
+        .unwrap()
+        .rows;
+    let b = oxrdf::NamedNode::new("http://ex/b").unwrap();
+    assert_eq!(rows, vec![vec![Some(b.into())]]);
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1, "{body}");
+}
+
+#[test]
+fn cyclic_join_does_not_replay_extensions() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let g = load(":a :p :a . :b :p :b .");
+    let mut functions = sparq_engine::FunctionRegistry::new();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    functions.register("http://ex/lookup", move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(oxrdf::NamedNode::new("http://ex/b").unwrap().into())
+    });
+    sparq_engine::with_functions(&functions, || {
+        assert_lookup_once(&g, "{ BIND(:lookup() AS ?x) }", &calls);
+    });
+}
+
+#[cfg(feature = "service")]
+#[test]
+fn cyclic_service_uses_all_endpoint_bindings() {
+    use sparq_engine::{with_service_remote_request_cap, SERVICE_REMOTE_CAP_MARKER};
+
+    let g = load(":a :p :a . :b :p :b .");
+    // Both endpoints must be counted before dispatch, even with SILENT.
+    with_service_remote_request_cap(1, || {
+        for tail in [
+            "SERVICE SILENT ?x { ?y :r ?w }",
+            "OPTIONAL { SERVICE SILENT ?x { ?y :r ?w } }",
+        ] {
+            let body = format!("{TRIANGLE} {tail}");
+            for result in ask_limit_results(&g, &body, 1, &QueryBudget::default()) {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains(SERVICE_REMOTE_CAP_MARKER), "{body}: {err}");
+            }
+        }
+    });
+}
+
+#[cfg(feature = "service-local")]
+#[test]
+fn cyclic_join_calls_local_service_once() {
+    use sparq_engine::{with_local_services, LocalServiceRegistry, LocalServiceRows};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let g = load(":a :p :a . :b :p :b .");
+    let mut services = LocalServiceRegistry::new();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let value = oxrdf::NamedNode::new("http://ex/b").unwrap();
+    services.register("http://ex/lookup", move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Ok(LocalServiceRows::new(
+            vec![oxrdf::Variable::new("x").unwrap()],
+            vec![vec![Some(value.clone().into())]],
+        ))
+    });
+    with_local_services(&services, || {
+        for right in [
+            "SERVICE :lookup { ?x :q ?v }",
+            "{ SELECT ?x WHERE { SERVICE :lookup { ?x :q ?v } } }",
+        ] {
+            assert_lookup_once(&g, right, &calls);
+        }
+    });
+}
+
+#[test]
+fn cyclic_parents_charge_width_before_projection() {
+    let g = load(":a :p :a .");
+    let bytes = 4 * std::mem::size_of::<sparq_core::dict::Id>();
+    for (body, strict_numeric_capacity) in [
+        (format!("{TRIANGLE} BIND(?x AS ?w)"), false),
+        (format!("{TRIANGLE} VALUES ?w {{ :a }}"), false),
+        (
+            format!("{TRIANGLE} OPTIONAL {{ VALUES ?w {{ :a }} }}"),
+            true,
+        ),
+        (format!("{{ {TRIANGLE} }} UNION {{ ?x :q ?w }}"), false),
+    ] {
+        let q = PreparedQuery::parse(&format!("{PFX}SELECT ?x {{ {body} }} LIMIT 1")).unwrap();
+        let run = |max_bytes| {
+            let budget = QueryBudget {
+                max_bytes: Some(max_bytes),
+                strict_numeric_capacity,
+                ..Default::default()
+            };
+            query_prepared_with_budget_detailed(&g, &q, &budget)
+        };
+        assert_eq!(run(bytes).unwrap().rows.len(), 1, "{body}");
+        assert_eq!(
+            run(bytes - 1).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Bytes),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_join_charges_final_batch_before_slice() {
+    let g = load(":a :p :a . :b :p :b .");
+    let q = PreparedQuery::parse(&format!(
+        "{PFX}SELECT ?x {{ {TRIANGLE} VALUES ?w {{ :a :a }} }} LIMIT 2"
+    ))
+    .unwrap();
+    let run = |max_rows| {
+        let budget = QueryBudget {
+            max_rows: Some(max_rows),
+            ..Default::default()
+        };
+        query_prepared_with_budget_detailed(&g, &q, &budget)
+    };
+    assert_eq!(run(4).unwrap().rows.len(), 2);
+    assert_eq!(
+        run(3).unwrap_err(),
+        QueryFailure::Budget(BudgetExceeded::Rows)
     );
 }
 

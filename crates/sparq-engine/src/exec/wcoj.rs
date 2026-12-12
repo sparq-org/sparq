@@ -158,18 +158,29 @@ pub(super) fn eval_bgp_wcoj_capped(
         }
     }
 
-    // The LFTJ navigation (cursor + leapfrog intersection + recursion) is the shared substrate's
-    // (sq-hknqs); the engine supplies the built tries, the per-level participation, and its
-    // thread-local budget as the generic cooperative-cancel hook.
-    let mut iters: Vec<sjoin::TrieIter> = tries.iter().map(sjoin::TrieIter::new).collect();
-    let mut out: Vec<Row> = Vec::new();
-    let mut current = vec![NO_ID; n_levels];
-    let budget = LftjBudget { cap };
-    sjoin::lftj_recurse(&mut iters, &parts_at_level, 0, n_levels, &mut current, &budget, &mut out);
+    // Choose once so the uncapped recursion pays only its usual budget poll.
+    let rows = if cap == usize::MAX {
+        lftj_rows(&tries, &parts_at_level, &EngineBudget)
+    } else {
+        lftj_rows(&tries, &parts_at_level, &LftjBudget { cap })
+    };
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
-    Ok(Bindings { vars: order_vars, rows: out, sorted_by })
+    Ok(Bindings { vars: order_vars, rows, sorted_by })
+}
+
+fn lftj_rows(
+    tries: &[sjoin::Trie],
+    parts_at_level: &[Vec<usize>],
+    budget: &impl sjoin::Budget,
+) -> Vec<Row> {
+    let mut iters: Vec<_> = tries.iter().map(sjoin::TrieIter::new).collect();
+    let mut out = Vec::new();
+    let n_levels = parts_at_level.len();
+    let mut current = vec![NO_ID; n_levels];
+    sjoin::lftj_recurse(&mut iters, parts_at_level, 0, n_levels, &mut current, budget, &mut out);
+    out
 }
 
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first

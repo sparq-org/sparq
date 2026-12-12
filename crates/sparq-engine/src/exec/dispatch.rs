@@ -1402,6 +1402,15 @@ impl CapUse {
             Self::CheckedExpression
         }
     }
+
+    // Seeding from a prefix can replace an EXISTS capture or skip a
+    // capacity failure on a key outside the prefix.
+    fn can_seed(self, local: &LocalVocab) -> bool {
+        !matches!(self, Self::CheckedExpression)
+            && !budget::evaluation_capacity_active()
+            && local.correlation.is_empty()
+            && !local.substitute_exists_domains
+    }
 }
 
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
@@ -1441,6 +1450,22 @@ fn try_capped(
     if view::default_is_empty() {
         return Ok(None); // empty-default view: the general path short-circuits at the BGP
     }
+    let result = try_capped_inner(graph, local, inner, cap, usage)?;
+    if let Some(b) = &result {
+        // Charge every materialized batch at the operator boundary, before
+        // a parent can project columns away or truncate the last batch.
+        budget::check_with_width(b.rows.len(), b.vars.len())?;
+    }
+    Ok(result)
+}
+
+fn try_capped_inner(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    cap: usize,
+    usage: CapUse,
+) -> Result<Option<Bindings>, String> {
     match inner {
         GraphPattern::Project { inner, variables } => {
             Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
@@ -1505,11 +1530,14 @@ fn try_capped(
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let probe = match usage {
-                CapUse::Slice => CapUse::JoinProbe,
-                other => other,
-            };
-            let l = match try_capped(graph, local, left, cap, probe)? {
+            // Check both subtrees before any speculative work. A nested
+            // probe has already passed this walk at the enclosing Join.
+            if !matches!(usage, CapUse::JoinProbe)
+                && (!usage.can_seed(local) || !can_probe_join(inner))
+            {
+                return Ok(None);
+            }
+            let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1536,9 +1564,14 @@ fn try_capped(
             }
             // The capped-left probe joined to fewer than `cap` rows, but more left
             // rows might join: decline, the caller runs the full path.
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
+            // The ordinary OPTIONAL dispatch passes all left bindings to SERVICE.
+            if matches!(right.as_ref(), GraphPattern::Service { .. }) {
+                return Ok(None);
+            }
             // A condition also observes the matches of OPTIONALs on its left.
             let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
             let mut l = match try_capped(graph, local, left, cap, usage)? {
@@ -1548,11 +1581,7 @@ fn try_capped(
             // Checked expressions can fail the whole query, including on other
             // right keys or on a left row past the cap in the final block.
             // EXISTS captures also take precedence over same-named left keys.
-            if matches!(usage, CapUse::CheckedExpression)
-                || budget::evaluation_capacity_active()
-                || !local.correlation.is_empty()
-                || local.substitute_exists_domains
-            {
+            if !usage.can_seed(local) {
                 let r = eval_graph_pattern(graph, local, right)?;
                 return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
             }
@@ -1561,11 +1590,7 @@ fn try_capped(
             // prefix. Keep the whole probe to avoid restarting on a false miss.
             let final_slice = matches!(usage, CapUse::Slice);
             let cap = if final_slice { cap } else { usize::MAX };
-            if l.rows.len() > cap {
-                // A child can finish its last batch after its final budget poll.
-                budget::check_with_width(l.rows.len(), l.vars.len())?;
-                l.rows.truncate(cap);
-            }
+            l.rows.truncate(cap);
             if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
@@ -1617,7 +1642,6 @@ fn try_capped(
             // Even if seeding would disconnect the right, the final join
             // only needs to emit the slice. Probes still retain all matches.
             let joined = left_outer_join_capped(graph, local, l, r, expression.as_ref(), cap)?;
-            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
             Ok(Some(joined))
         }
         GraphPattern::Extend { inner, variable, expression } => {

@@ -1186,12 +1186,16 @@ SPARQL Update `USING` identity behavior.
   It also keeps the original plan for chains of that size that remain connected after
   seeding. Changing the starting scan could otherwise expand a large intermediate before
   a selective join.
-  The engine checks the full left block against working-set limits before trimming it.
+  The engine checks each materialized batch against row and byte limits at its full
+  width before projection or slicing.
   Captured EXISTS bindings, strict numeric capacity and temporal year limits keep the
   ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
   that could raise a query error on a later match, including EXISTS and extension calls.
   SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
-  `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
+  `Join(A, B)` can probe with a capped `A` through SIP and fall back when the probe misses.
+  Captured bindings and evaluation capacity limits disable this probe. So do SERVICE,
+  extension calls and other expressions the probe could skip or run twice. A direct
+  SERVICE on the right of OPTIONAL also keeps the ordinary binding-aware join.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
