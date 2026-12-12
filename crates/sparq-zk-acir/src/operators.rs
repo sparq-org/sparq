@@ -587,7 +587,13 @@ pub(crate) fn evaluate(
                     .and_then(|row| row.cells.get(i % width))
                     .copied()
                     .unwrap_or([c.zero(); 8]);
-                c.fix(c.is(cell[1], 2), 0);
+                let graph_label = c.is(cell[1], 2);
+                if c.val(graph_label) == ONE {
+                    return Err(Error::Unsupported(
+                        "ACIR credential graph label release".into(),
+                    ));
+                }
+                c.fix(graph_label, 0);
                 cell[3] = c.zero();
                 cell[4] = c.zero();
                 for (&x, y) in chunk.iter().zip(cell) {

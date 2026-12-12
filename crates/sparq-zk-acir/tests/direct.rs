@@ -226,6 +226,74 @@ fn envelope_case() -> serde_json::Value {
     x
 }
 
+fn graph_case(form: &str) -> Fixture {
+    with_object(
+        &format!("{form} {{ GRAPH ?g {{ ?s <urn:p> ?x }} }}"),
+        "<urn:o>",
+    )
+}
+
+#[test]
+fn only_releasing_the_credential_graph_label_is_unsupported() {
+    let select = graph_case("SELECT ?g WHERE");
+    assert_eq!(
+        emit(&select.plan, Some(select.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR credential graph label release".into()
+        ))
+    );
+    for form in ["ASK", "SELECT ?x WHERE"] {
+        let f = graph_case(form);
+        emit(&f.plan, Some(f.input())).unwrap();
+    }
+    let empty = with_object(
+        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:absent> ?x } }",
+        "<urn:o>",
+    );
+    assert_eq!(select.plan.hash(), empty.plan.hash());
+    assert_eq!(
+        emit(&select.plan, None).unwrap().artifact,
+        emit(&empty.plan, Some(empty.input())).unwrap().artifact
+    );
+}
+
+fn validity_case(from: bool, until: bool) -> Fixture {
+    let mut x = envelope_case();
+    x["envelope"] = serde_json::json!({"validity": true});
+    let mut doc = String::new();
+    for (present, name, year) in [(from, "validFrom", 2020), (until, "validUntil", 2030)] {
+        if present {
+            let value = typed(&format!("{year}-01-01T00:00:00Z"), "dateTime");
+            doc += &format!("<urn:vc> <https://www.w3.org/2018/credentials#{name}> {value} .\n");
+        }
+    }
+    x["sources"] = serde_json::json!([doc]);
+    Fixture::new(&x).unwrap()
+}
+
+#[test]
+fn validity_names_the_missing_signed_endpoint() {
+    let closed = validity_case(true, true);
+    assert_eq!(
+        emit(&closed.plan, None).unwrap().artifact,
+        emit(&closed.plan, Some(closed.input())).unwrap().artifact
+    );
+    for (from, until, missing) in [
+        (true, false, "validUntil"),
+        (false, true, "validFrom"),
+        (false, false, "validFrom"),
+    ] {
+        let f = validity_case(from, until);
+        assert_eq!(closed.plan.hash(), f.plan.hash());
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(format!(
+                "ACIR validity requires {missing}"
+            )))
+        );
+    }
+}
+
 fn excluded_policies() -> [(Fixture, &'static str); 2] {
     let mut status = Fixture::new(&envelope_case()).unwrap();
     status
@@ -262,10 +330,34 @@ fn direct_admission_names_excluded_policies_with_matching_evidence() {
 #[test]
 #[ignore = "requires pinned nargo and bb"]
 fn noir_solves_both_policies_refused_by_direct_admission() {
+    compare_with_noir(&excluded_policies().map(|(f, reason)| (f, Some(reason))));
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_graph_and_validity_cases_across_the_direct_profile_boundary() {
+    compare_with_noir(&[(
+        graph_case("SELECT ?g WHERE"),
+        Some("ACIR credential graph label release"),
+    )]);
+    compare_with_noir(&[(graph_case("ASK"), None)]);
+    compare_with_noir(&[
+        (
+            validity_case(true, false),
+            Some("ACIR validity requires validUntil"),
+        ),
+        (
+            validity_case(false, true),
+            Some("ACIR validity requires validFrom"),
+        ),
+        (validity_case(true, true), None),
+    ]);
+}
+
+fn compare_with_noir(fixtures: &[(Fixture, Option<&str>)]) {
     use sparq_zk_compose::driver::ProgramProver;
     let root = tempfile::tempdir().unwrap();
-    let fixtures = excluded_policies();
-    let (first, _) = &fixtures[0];
+    let first = &fixtures[0].0;
     let package = sparq_zk_query::codegen::generate(&first.plan).unwrap();
     for (name, source) in package.files {
         let path = root.path().join(name);
@@ -282,11 +374,12 @@ fn noir_solves_both_policies_refused_by_direct_admission() {
     )
     .unwrap();
     let prover = ProgramProver::new(root.path(), &package.name).unwrap();
-    for (f, reason) in fixtures {
-        prover.execute(&f.noir_toml().unwrap(), "policy").unwrap();
+    for (f, refusal) in fixtures {
+        assert_eq!(first.plan.hash(), f.plan.hash());
+        prover.execute(&f.noir_toml().unwrap(), "profile").unwrap();
         assert_eq!(
             emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Unsupported(reason.into()))
+            refusal.map(|why| Error::Unsupported(why.into()))
         );
     }
 }

@@ -160,6 +160,11 @@ impl Slot<'_> {
             let now = time(p[14]);
             for (name, start) in [("validFrom", true), ("validUntil", false)] {
                 let value = self.get(self.subject, &format!("{VC}{name}")).0;
+                // The required-property constraint stays in the circuit. A missing
+                // endpoint on an active credential is outside the direct profile.
+                if c.val(self.active) == ONE && c.val(value[0]) == ZERO {
+                    return Err(Error::Unsupported(format!("ACIR validity requires {name}")));
+                }
                 self.reads.check(c, value, self.active, self.plan)?;
                 c.implies(self.active, value[3], c.constant(3));
                 let outside = if start {

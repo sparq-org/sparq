@@ -91,7 +91,10 @@ signature covers the request digest. Status requires exactly one signed revocati
 entry per active credential, index zero, an absent size property, one bit and a
 depth-32 path. A clear bit and the supplied siblings derive the root. The list and
 purpose encodings, length, depth and root determine the accepted snapshot leaf.
-Validity requires both signed endpoints. Inclusive containment implies their order.
+Validity requires both signed endpoints. The native prover names the missing
+`validFrom` or `validUntil` property on an active credential. It reads the bound
+flag selected from the same signed quads used for the required-property check.
+Inclusive containment implies their order.
 Freshness requires a checked creation time. Omitted consumers require their disabled
 public words. The native prover returns `Unsupported` for a holder issuer list or
 status `allowMissing` in the reconstructed policy. This decision depends on the
@@ -130,6 +133,10 @@ The source profile accepts default-graph IRI resources, IRI objects, and a subse
 of integer, decimal, date, whole-second UTC dateTime, Boolean and plain string
 literals. Blank source terms and released graph labels, general property paths,
 captures of bound outer variables and general arithmetic are outside this profile.
+The prover checks graph labels at SELECT release. ASK, a projection of other
+terms and an empty SELECT can all use the same credential graph pattern.
+Releasing a credential graph label requires a canonical result-local label,
+which this emitter does not assign. The circuit still excludes such cells.
 
 During witness preparation, the emitter returns named refusals before invoking the
 prover. An ill-typed literal, an unrepresentable key or a local dateTime affects
@@ -166,7 +173,17 @@ admissions against the manifest and catalogue plan hashes against the Node asset
 Each path prepares its own fixture. A refusal on one path leaves the other eligible.
 The driver records a runtime failure separately, continues with the other jobs
 and exits unsuccessfully. Repeating the command retries failed attempts and skips
-completed repetitions and named refusals with the same binary.
+completed repetitions and named refusals for the same campaign build.
+
+Run `nargo check --program-dir zk/noir-query/core` first to populate a cold
+dependency cache. The driver hashes the release example, pinned tools, proving
+target, generated fixtures, catalogue plan pins, coverage expectations and the
+transitive Noir manifests and sources into `build_sha256`. The `git` field records
+HEAD at invocation. A commit that leaves the build unchanged can therefore span
+a campaign. Summaries list the group's `invocation_commits`. A changed build,
+incompatible machine or tool metadata, or older data without a build identity
+requires a fresh output directory. The driver checks compatibility before
+resuming and checks the build and accumulated evidence before appending a row.
 
 Use `--report` to rebuild `inventory.json` and the timing summaries from the output
 directory. An empty backend entry means no attempt has been recorded. The inventory

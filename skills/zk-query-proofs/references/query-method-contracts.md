@@ -608,5 +608,9 @@ Use boolean terms for effective boolean value, complete string keys for ordering
 and numeric operands for SUM, MIN and MAX. The direct prover checks the reconstructed
 policy before solving. It refuses `allowMissing: true` even with valid status evidence
 and refuses an explicit holder issuer list even if it covers every credential.
+With validity enabled, supply both signed `validFrom` and `validUntil` on each
+active credential. The direct prover names the absent endpoint in its refusal.
+You can match a credential graph in ASK or SELECT. Releasing its label in a
+SELECT cell returns `Unsupported`.
 Propagate `Unsupported` and `Capacity`
 without changing the requested bounds or policy.
