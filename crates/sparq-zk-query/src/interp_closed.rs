@@ -361,20 +361,7 @@ pub(super) fn evaluate(
             let mut output = vec![];
             for (i, r) in rows(*input).iter().enumerate() {
                 let (eval_vars, eval_row) = context_row(*context, schema(*input), r);
-                let (value, error) = predicate_value(
-                    predicate,
-                    i,
-                    &eval_vars,
-                    &eval_row,
-                    params,
-                    tables,
-                    plan,
-                )?;
-                let bound = if error {
-                    Cell::default()
-                } else {
-                    crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())?
-                };
+                let bound = boolean(predicate, i, &eval_vars, &eval_row, params, tables, plan)?;
                 output.push(
                     vars.iter()
                         .map(|v| {
@@ -407,6 +394,23 @@ pub(super) fn evaluate(
         }
     })
 }
+pub(crate) fn boolean(
+    p: &Predicate,
+    index: usize,
+    vars: &[Var],
+    row: &[Cell],
+    params: &[Option<Cell>],
+    tables: &[Table],
+    plan: &Plan,
+) -> Result<Cell, Error> {
+    let (value, error) = predicate_value(p, index, vars, row, params, tables, plan)?;
+    if error {
+        Ok(Cell::default())
+    } else {
+        crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
+    }
+}
+
 fn predicate_value(
     p: &Predicate,
     index: usize,

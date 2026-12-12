@@ -1,14 +1,17 @@
 //! RDF answers reconstructed into the stored plan's public statement.
 
 use crate::{
-    interp::{Cell, EncodeTerm, ResultValue},
+    credential::SuiteEncoder,
+    interp::{self, released_cell, row_key, Cell, EncodeTerm, ResultValue, Row, Table},
     interp_closed_group::AggregateKind,
+    interp_closed_order::{order_indices, OrderKey},
     plan::{Operator, Plan},
     plan_closed::ClosedOperator,
     statement::number,
     Error,
 };
 use oxrdf::{BlankNode, Term};
+use sparq_merkle_suite::key_class;
 
 /// Released RDF terms, preserving row order, duplicates and unbound columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +24,63 @@ pub enum Answer {
 }
 impl Answer {
     pub fn encode(&self, encoder: &impl EncodeTerm) -> Result<ResultValue, Error> {
+        let mut value = self.keyed(encoder)?;
+        if let ResultValue::Select { rows, .. } = &mut value {
+            for cell in rows.iter_mut().flatten() {
+                *cell = released_cell(*cell);
+            }
+        }
+        Ok(value)
+    }
+
+    /// Check the released answer and derive the circuit result. Both native
+    /// and WebAssembly verification must use this before proof verification.
+    pub fn encode_for_plan(&self, plan: &Plan) -> Result<ResultValue, Error> {
+        if !plan.released_set()
+            && plan.disclosure.bindings.is_empty()
+            && plan.disclosure.order.is_empty()
+        {
+            return self.encode(&SuiteEncoder);
+        }
+        let mut value = self.keyed(&SuiteEncoder)?;
+        let ResultValue::Select { variables, rows } = &mut value else {
+            return Err(Error::Invalid("result form".into()));
+        };
+        plan.check_release(variables, rows)?;
+        if !plan.disclosure.bindings.is_empty() {
+            let params = interp::parameter_cells(plan.parameters(), &SuiteEncoder)?;
+            for row in rows.iter() {
+                let base = plan.base_row(row);
+                if plan.expand_row(&base, &params)? != *row {
+                    return Err(Error::Invalid("released expression".into()));
+                }
+            }
+        }
+        if plan.released_set() {
+            let mut seen = std::collections::BTreeSet::new();
+            if !rows.iter().all(|r| seen.insert(row_key(r))) {
+                return Err(Error::Invalid("duplicate released binding".into()));
+            }
+        }
+        let ordered = if plan.disclosure.order.is_empty() {
+            rows.windows(2).all(|r| row_key(&r[0]) <= row_key(&r[1]))
+        } else {
+            let order = self.release_order(rows.clone(), &plan.disclosure.order)?;
+            order.into_iter().eq(0..rows.len())
+        };
+        if !ordered {
+            return Err(Error::Invalid("result order".into()));
+        }
+        for cell in rows.iter_mut().flatten() {
+            *cell = released_cell(*cell);
+        }
+        if plan.disclosure.bindings.is_empty() && plan.disclosure.order.is_empty() {
+            return Ok(value);
+        }
+        Ok(plan.project_result(rows))
+    }
+
+    fn keyed(&self, encoder: &impl EncodeTerm) -> Result<ResultValue, Error> {
         Ok(match self {
             Self::Ask(value) => ResultValue::Ask(*value),
             Self::Select { variables, rows } => ResultValue::Select {
@@ -52,9 +112,7 @@ impl Answer {
                                         ..Cell::default()
                                     })
                                 }
-                                Some(term) => {
-                                    encoder.encode(term).map(crate::interp::released_cell)
-                                }
+                                Some(term) => encoder.encode(term),
                             })
                             .collect()
                     })
@@ -73,8 +131,11 @@ impl Answer {
         let mut catalog = vocabulary.to_vec();
         catalog.extend([true, false].map(|value| Term::Literal(oxrdf::Literal::from(value))));
         catalog.extend(
-            [crate::credential::VERIFIED_ISSUER, crate::credential::VERIFIED_ISSUERS]
-                .map(|iri| oxrdf::NamedNode::new_unchecked(iri).into()),
+            [
+                crate::credential::VERIFIED_ISSUER,
+                crate::credential::VERIFIED_ISSUERS,
+            ]
+            .map(|iri| oxrdf::NamedNode::new_unchecked(iri).into()),
         );
         catalog.extend(plan.parameters().iter().filter_map(|p| {
             if let crate::plan::Parameter::Term(t) = p {
@@ -102,7 +163,7 @@ impl Answer {
                     .map(|cell| (crate::interp::released_cell(cell), term))
             })
             .collect::<Result<_, _>>()?;
-        Ok(match value {
+        let mut answer = match value {
             ResultValue::Ask(value) => Self::Ask(*value),
             ResultValue::Select { variables, rows } => Self::Select {
                 variables: variables.clone(),
@@ -137,7 +198,72 @@ impl Answer {
                     })
                     .collect::<Result<_, Error>>()?,
             },
-        })
+        };
+        if !plan.disclosure.order.is_empty() {
+            let ResultValue::Select { rows, .. } = answer.keyed(encoder)? else {
+                return Err(Error::Invalid("ORDER BY result form".into()));
+            };
+            let order = answer.release_order(rows, &plan.disclosure.order)?;
+            let Self::Select { rows: terms, .. } = &mut answer else {
+                unreachable!()
+            };
+            let mut original = std::mem::take(terms);
+            *terms = order
+                .into_iter()
+                .map(|i| std::mem::take(&mut original[i]))
+                .collect();
+        }
+        Ok(answer)
+    }
+
+    // The table comparator accepts exact lexical keys. Dense ranks over the
+    // disclosed strings and IRIs preserve their full order, including long
+    // common prefixes. Keep the identity words for the canonical tie-break.
+    fn release_order(&self, mut rows: Vec<Row>, keys: &[OrderKey]) -> Result<Vec<usize>, Error> {
+        let Self::Select {
+            variables,
+            rows: terms,
+        } = self
+        else {
+            return Err(Error::Invalid("ORDER BY result form".into()));
+        };
+        let mut lexicals = Vec::new();
+        for (c, term) in rows.iter_mut().flatten().zip(terms.iter().flatten()) {
+            match term {
+                Some(Term::NamedNode(n)) => lexicals.push((n.as_str(), c)),
+                Some(Term::Literal(l)) if l.datatype() == oxrdf::vocab::xsd::STRING => {
+                    lexicals.push((l.value(), c));
+                }
+                Some(Term::Literal(_)) => {
+                    // The standalone comparator takes the class separately.
+                    c.key[1] = 0;
+                    // Dates have their own datatype. The temporal comparator
+                    // orders the payload only when the datatypes also match.
+                    if c.key_class == key_class::DATE {
+                        c.key_class = key_class::DATE_TIME;
+                    }
+                }
+                _ => {}
+            }
+        }
+        lexicals.sort_unstable_by_key(|(text, _)| *text);
+        let mut previous = None;
+        let mut rank = 0;
+        for (text, c) in lexicals {
+            if previous != Some(text) {
+                rank += 1;
+                previous = Some(text);
+            }
+            c.key_class = key_class::STRING;
+            c.key = number(rank);
+            c.lang = [0; 32];
+        }
+        let size = rows.len();
+        let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
+        indexed.sort_by_cached_key(|(_, r)| row_key(r));
+        let (original, rows): (Vec<_>, Vec<_>) = indexed.into_iter().unzip();
+        let order = order_indices(&Table { rows }, variables.len(), keys, size)?;
+        Ok(order.into_iter().map(|i| original[i]).collect())
     }
 }
 

@@ -48,6 +48,17 @@ fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     checked(if negative { -magnitude } else { magnitude })
 }
 impl Integer {
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Term(Slot::Variable(v)) => visit(*v),
+            Self::Term(Slot::Parameter(_)) => (),
+            Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+        }
+    }
+
     fn evaluate(
         &self,
         vars: &[Var],

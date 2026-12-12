@@ -5,6 +5,7 @@ live tests/execution.rs::generated_n0_shapes_execute_with_exact_table_controls
 live tests/execution.rs::generated_program_executes_trace_and_refuses_changed_rows_and_results
 live tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
+live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
 live tests/proofs.rs::holder_keeps_interpreter_capacity_details_local
 live tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key

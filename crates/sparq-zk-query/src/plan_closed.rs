@@ -426,6 +426,24 @@ impl ClosedOperator {
     }
 }
 impl Predicate {
+    /// Include identity-only operands. Reads of other tables are tracked by inputs().
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Expression(e) => e.visit_variables(visit),
+            Self::Arithmetic(e) => {
+                e.left.visit_variables(visit);
+                e.right.visit_variables(visit);
+            }
+            Self::Membership { variable, .. } => visit(*variable),
+            Self::Not(a) => a.visit_variables(visit),
+            Self::And(a, b) | Self::Or(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+            Self::Exists(_) | Self::SemiJoin(_) => (),
+        }
+    }
+
     fn inputs(&self, ids: &mut Vec<NodeId>) {
         match self {
             Self::Expression(_) | Self::Arithmetic(_) | Self::Membership { .. } => (),

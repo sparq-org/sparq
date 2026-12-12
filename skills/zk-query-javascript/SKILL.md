@@ -18,6 +18,13 @@ const checked = await verify({ request: stored, presentation, seenNonces });
 if (!checked.verified) throw new Error(checked.reason);
 ```
 
+Use `verify` on the full RDF result. For eligible catalogue plans it
+recomputes projected bindings, checks unsliced order on disclosed keys
+and checks terminal DISTINCT or REDUCED uniqueness before accepting a proof.
+The `released-bindings` example combines these checks. Issue fresh requests
+for changed plans. Hidden inputs, removed rows and sliced results still
+require circuit checks.
+
 Keep the verifier's own stored request. Its query, audience, bounds, challenge,
 issuer set and key are authoritative. Do not substitute presentation metadata.
 Missing catalogue plans and mismatched keys refuse. Request constants remain

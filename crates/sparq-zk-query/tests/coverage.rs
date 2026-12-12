@@ -614,7 +614,20 @@ fn host_fixture(
     let cells = vec![data[0].cells(0).unwrap()];
     let trace = evaluate(plan, &cells, &FixtureEncoder)
         .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
-    assert_expected(&trace, fixture);
+    if fixture["expected"]["result"]["Select"]["order"] == "Sequence" {
+        // IRIs have no lexical order key in the proof table. Check the
+        // complete ordered RDF release against the sequence oracle.
+        let (_, vocabulary) = dataset(&rdf);
+        let answer = sparq_zk_query::answer::Answer::release(
+            &trace.result, plan, &vocabulary, &FixtureEncoder,
+        ).unwrap();
+        assert_eq!(answer.encode_for_plan(plan).unwrap(), trace.result);
+        let mut released = trace.clone();
+        released.result = answer.encode(&FixtureEncoder).unwrap();
+        assert_expected(&released, fixture);
+    } else {
+        assert_expected(&trace, fixture);
+    }
     fixture_support::assert_engine(query, &rdf, &trace.result);
     (data, trace)
 }

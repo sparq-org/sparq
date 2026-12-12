@@ -77,6 +77,14 @@ remains native. The [closed graph fixture adapter](references/query-method-contr
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+
+For SELECT, use `Plan::released_variables()` for answer columns and
+`Plan::result_schema()` for the proved table. Use `Trace::witness_result(&plan)` for witness generation.
+`Plan::released_set()` marks
+terminal set equality. Use `Compiler::verify` for acceptance. Its shared
+`Answer::encode_for_plan` checks released bindings, order and uniqueness
+before reconstructing the proof statement. See the [disclosure rules](../../research/zk-minimal-disclosure.md).
+
 The Noir query compiler admits bounded property paths. Sequences and alternatives
 preserve multiplicity. Sequence midpoints stay local to each sequence join, and
 repetition returns distinct endpoint pairs. Steps and

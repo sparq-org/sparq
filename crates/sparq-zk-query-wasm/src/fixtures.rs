@@ -33,7 +33,7 @@ pub(crate) fn operator(input: &str) -> Result<Value> {
         request_digest: digest,
         input_commitment: commitment,
         signature_mode: 0,
-        result: trace.result.clone(),
+        result: trace.witness_result(&plan).map_err(err)?,
     };
     let public = Layout::new(&plan)
         .reconstruct(&plan, &statement, &SuiteEncoder)
