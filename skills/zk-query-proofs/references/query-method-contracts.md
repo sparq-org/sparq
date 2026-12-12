@@ -574,6 +574,18 @@ relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
 arithmetic keeps its capacity channel and refuses overflow.
 
+Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
+keys. The built-in XSD integer subtypes promote to integer, including in
+`VALUES`. A decimal operand promotes the result to decimal. Private credential
+reads still require a datatype supported by the opening profile. Float and
+double operands refuse with `floating-point arithmetic`.
+
+A successful numeric result compares unequal to an IRI or blank node in
+either operand order. Ordering these terms produces a type error, as does
+using a resource inside arithmetic. Comparisons with incompatible literals
+such as strings and booleans also produce type errors. Equality against a
+language-tagged literal refuses with `language-tagged arithmetic equality`.
+
 The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
 BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact
 integer/decimal SUM subqueries and grouped HAVING. Inside OPTIONAL, combine

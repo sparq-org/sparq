@@ -22,8 +22,8 @@ Other projections and SELECT check stable permutations. DISTINCT collapses adjac
 
 OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
 keeps all passing merges or falls back once. Expressions distinguish values, SPARQL errors and capacity refusals.
-Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals.
-Identity uses RDF term encoding. Unsupported value datatypes, excess bytes and out-of-range values refuse.
+Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Identity uses RDF term encoding.
+[Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Unsupported value datatypes, excess bytes and out-of-range values refuse.
 
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph

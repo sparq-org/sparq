@@ -10,7 +10,7 @@ pub(crate) fn digit(b: u8) -> bool { (b >= 48) & (b <= 57) }
 fn class_key(class: u8, payload: Field) -> (u8, Field) {
     (class, class as Field * 0x1000000000000000000000000000000000000000000000000000000000000 + payload)
 }
-fn integer_datatype(dt: Field) -> bool {
+pub(crate) fn integer_datatype(dt: Field) -> bool {
     (dt == DT_INTEGER) | (dt == DT_NONPOSITIVEINTEGER) | (dt == DT_NEGATIVEINTEGER)
         | (dt == DT_LONG) | (dt == DT_INT) | (dt == DT_SHORT) | (dt == DT_BYTE)
         | (dt == DT_NONNEGATIVEINTEGER) | (dt == DT_UNSIGNEDLONG) | (dt == DT_UNSIGNEDINT)

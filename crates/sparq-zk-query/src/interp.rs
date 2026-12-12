@@ -11,7 +11,7 @@ mod path;
 
 use crate::{plan::*, Error};
 use oxrdf::Term;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::LazyLock};
 
 /// Canonical field word, big endian. The suite adapter owns its derivation.
 pub type Word = [u8; 32];
@@ -427,7 +427,12 @@ impl Value {
                         "language-tagged effective boolean value".into(),
                     ));
                 }
-                0 if NUMERIC_BOOLEAN_DATATYPES.contains(&c.dt) => (false, false),
+                0 if INTEGER_DATATYPES.contains(&c.dt)
+                    || c.dt == *DECIMAL_DATATYPE
+                    || FLOAT_BOOLEAN_DATATYPES.contains(&c.dt) =>
+                {
+                    (false, false)
+                }
                 1 => {
                     check_exact_magnitude(c)?;
                     let mut zero = [0; 32];
@@ -475,21 +480,19 @@ fn datatype_id(iri: &[u8]) -> Word {
         iri,
     ))
 }
-static STRING_DATATYPE: std::sync::LazyLock<Word> =
-    std::sync::LazyLock::new(|| datatype_id(b"http://www.w3.org/2001/XMLSchema#string"));
-static LANGUAGE_STRING_DATATYPE: std::sync::LazyLock<Word> = std::sync::LazyLock::new(|| {
-    datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString")
-});
+static STRING_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("string"));
+pub(crate) static LANGUAGE_STRING_DATATYPE: LazyLock<Word> =
+    LazyLock::new(|| datatype_id(b"http://www.w3.org/1999/02/22-rdf-syntax-ns#langString"));
 fn plain_string(c: Cell) -> bool {
     c.lang == [0; 32] || c.dt == *STRING_DATATYPE
 }
-static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::LazyLock::new(|| {
+fn xsd_datatype(name: &str) -> Word {
+    datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes())
+}
+pub(crate) static DECIMAL_DATATYPE: LazyLock<Word> = LazyLock::new(|| xsd_datatype("decimal"));
+pub(crate) static INTEGER_DATATYPES: LazyLock<[Word; 13]> = LazyLock::new(|| {
     [
         "integer",
-        "decimal",
-        "double",
-        "float",
-        "boolean",
         "nonPositiveInteger",
         "negativeInteger",
         "long",
@@ -503,10 +506,10 @@ static NUMERIC_BOOLEAN_DATATYPES: std::sync::LazyLock<Vec<Word>> = std::sync::La
         "unsignedByte",
         "positiveInteger",
     ]
-    .iter()
-    .map(|name| datatype_id(format!("http://www.w3.org/2001/XMLSchema#{name}").as_bytes()))
-    .collect()
+    .map(xsd_datatype)
 });
+static FLOAT_BOOLEAN_DATATYPES: LazyLock<[Word; 3]> =
+    LazyLock::new(|| ["double", "float", "boolean"].map(xsd_datatype));
 fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }

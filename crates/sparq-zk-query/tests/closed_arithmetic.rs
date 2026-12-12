@@ -1,0 +1,249 @@
+//! Arithmetic comparisons consume the same terms in FILTER and OPTIONAL.
+#[path = "support/fixture.rs"]
+mod fixtures;
+mod support;
+
+use fixtures::FixtureEncoder;
+use sparq_zk_compose::driver::ProgramProver;
+use sparq_zk_query::{
+    capacity::Bounds,
+    codegen::generate_operator_fixture,
+    interp::{evaluate, EncodeTerm, ResultValue, Trace},
+    lower::lower,
+    plan::{Operator, Parameter},
+    plan_closed::ClosedOperator,
+    witness::prover_toml,
+    Error,
+};
+
+const B: Bounds = Bounds {
+    credentials: 1,
+    quads_per_credential: 4,
+    rows_per_table: 2,
+};
+const PREFIX: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+const SUBTYPE: &str = r#"SELECT ?y WHERE { VALUES ?n { "1"^^xsd:int } OPTIONAL {
+    VALUES ?y { <urn:ok> } FILTER (EXISTS {} && (?n + 1 = 2)) } }"#;
+const INEQUALITY: &str = "SELECT ?n ?y WHERE { VALUES ?n { 1 } OPTIONAL {
+    VALUES ?y { <urn:ok> } FILTER (EXISTS {} && (?n + 1 != ?y)) } }";
+const BLANK: &str = "_:b <urn:p> <urn:o> .";
+
+fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
+    [
+        (SUBTYPE, ""),
+        (INEQUALITY, ""),
+        (
+            r#"SELECT ?n { VALUES ?n { "1"^^xsd:int } FILTER (?n + 1 = 2) }"#,
+            "",
+        ),
+        (
+            "SELECT ?y { VALUES ?y { <urn:ok> } FILTER (1 + 1 != ?y) }",
+            "",
+        ),
+        ("SELECT ?y { ?y <urn:p> ?o FILTER (?y != 1 + 1) }", BLANK),
+        (
+            "SELECT ?y { OPTIONAL { ?y <urn:p> ?o FILTER (EXISTS {} && (1 + 1 != ?y)) } }",
+            BLANK,
+        ),
+        (
+            r#"SELECT ?n { VALUES ?n { "-1"^^xsd:negativeInteger }
+            FILTER (?n * 2 - 0.5 = -2.5) }"#,
+            "",
+        ),
+        // Negating an ordered type error must not produce a successful match.
+        (
+            "SELECT ?y { VALUES ?y { <urn:ok> } FILTER (!(1 + 1 < ?y)) }",
+            "",
+        ),
+        ("SELECT ?y { ?y <urn:p> ?o FILTER (!(?y >= 1 + 1)) }", BLANK),
+        (
+            "SELECT ?y { OPTIONAL { VALUES ?y { <urn:ok> }
+            FILTER (EXISTS {} && !(?y > 1 + 1)) } }",
+            "",
+        ),
+        (
+            r#"SELECT ?y { VALUES ?y { "abc" true } FILTER (1 + 1 != ?y) }"#,
+            "",
+        ),
+        (
+            r#"SELECT ?y { OPTIONAL { VALUES ?y { "abc" "v"^^<urn:type> }
+            FILTER (EXISTS {} && (?y != 1 + 1)) } }"#,
+            "",
+        ),
+        (
+            "SELECT ?y { VALUES ?y { <urn:ok> } FILTER (?y != ?missing + 1) }",
+            "",
+        ),
+        (
+            "SELECT ?y { VALUES ?y { <urn:ok> } FILTER (?y != ?y + 1) }",
+            "",
+        ),
+        (
+            r#"SELECT ?n { VALUES ?n { "127"^^xsd:byte "128"^^xsd:byte }
+            FILTER (?n + "1"^^xsd:unsignedInt >= 128) }"#,
+            "",
+        ),
+    ]
+    .into_iter()
+}
+
+#[test]
+fn arithmetic_matches_engine_in_both_filter_positions() {
+    for (body, rdf) in cases() {
+        let query = format!("{PREFIX} {body}");
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &fixtures::dataset(rdf).0, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, rdf, &trace.result);
+    }
+}
+
+#[test]
+fn exact_integer_family_uses_promoted_values() {
+    for (ty, value) in [
+        ("integer", 1),
+        ("long", 1),
+        ("int", 1),
+        ("short", 1),
+        ("byte", 1),
+        ("unsignedLong", 1),
+        ("unsignedInt", 1),
+        ("unsignedShort", 1),
+        ("unsignedByte", 1),
+        ("nonNegativeInteger", 1),
+        ("positiveInteger", 1),
+        ("nonPositiveInteger", -1),
+        ("negativeInteger", -1),
+    ] {
+        let expected = if value == 1 { "1.5" } else { "-2.5" };
+        let query = format!(
+            r#"{PREFIX} ASK {{ VALUES ?n {{ "{value}"^^xsd:{ty} }}
+            FILTER (?n * 2 - 0.5 = {expected}) }}"#
+        );
+        let trace = evaluate(&lower(&query, B).unwrap(), &[], &FixtureEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(true), "{ty}");
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
+}
+
+const REFUSALS: &[(&str, &str, &str)] = &[
+    ("1e0", "?n + 1 = 2", "floating-point arithmetic"),
+    (
+        r#""1"^^xsd:float"#,
+        "?n + 1 = 2",
+        "floating-point arithmetic",
+    ),
+    (
+        r#""text"@en"#,
+        "1 + 1 != ?n",
+        "language-tagged arithmetic equality",
+    ),
+];
+
+fn query_with(operand: &str, comparison: &str, optional: bool) -> String {
+    let pattern = "VALUES ?y { <urn:ok> }";
+    let filter = if optional {
+        format!("OPTIONAL {{ {pattern} FILTER (EXISTS {{}} && ({comparison})) }}")
+    } else {
+        format!("{pattern} FILTER ({comparison})")
+    };
+    format!("{PREFIX} SELECT ?y {{ VALUES ?n {{ {operand} }} {filter} }}")
+}
+
+#[test]
+fn unsupported_arithmetic_cannot_turn_into_filter_errors() {
+    let graph = sparq_core::Graph::load_str("", "ntriples").unwrap();
+    for &(operand, comparison, reason) in REFUSALS {
+        for optional in [false, true] {
+            let query = query_with(operand, comparison, optional);
+            let expected = sparq_engine::query(&graph, &query).unwrap();
+            assert_eq!(expected.rows, vec![vec![Some(fixtures::iri("urn:ok"))]]);
+            let plan = lower(&query, B).unwrap();
+            assert_eq!(
+                evaluate(&plan, &[], &FixtureEncoder).unwrap_err(),
+                Error::Unsupported(reason.into())
+            );
+        }
+    }
+    assert_eq!(
+        lower("ASK { FILTER (1e0 + 1 = 2) }", B).unwrap_err(),
+        Error::Unsupported("floating-point arithmetic".into())
+    );
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn closed_arithmetic_witness_controls() {
+    let Some(gate) = support::gate("closed_arithmetic_witness_controls", &["nargo", "bb"]) else {
+        return;
+    };
+    for (body, rdf) in cases() {
+        let query = format!("{PREFIX} {body}");
+        let plan = lower(&query, B).unwrap();
+        let data = fixtures::dataset(rdf).0;
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(&query, rdf, &trace.result);
+        let package = generate_operator_fixture(&plan).unwrap();
+        let workspace = fixtures::Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let render = |t: &Trace, digest| {
+            prover_toml(&plan, &data, &FixtureEncoder, t, [digest; 32], [3; 32]).unwrap()
+        };
+        let honest = render(&trace, 7);
+        driver
+            .execute(&honest, "honest")
+            .unwrap_or_else(|e| panic!("{query}: {e}"));
+        if matches!(body, SUBTYPE | INEQUALITY) {
+            let filter = plan
+                .nodes()
+                .iter()
+                .position(|n| matches!(n.operator, Operator::Closed(ClosedOperator::Filter { .. })))
+                .unwrap();
+            let mut dropped = trace.clone();
+            assert!(dropped.tables[filter].rows.pop().is_some());
+            fixtures::assert_execution_refused(
+                &driver,
+                &render(&dropped, 7),
+                "dropped",
+                "Assertion failed:",
+            );
+            fixtures::assert_result_refused(&driver, &trace, |changed| render(changed, 7));
+            fixtures::assert_digest_refused(&driver, &honest, &render(&trace, 8));
+        }
+    }
+    for &(operand, comparison, reason) in REFUSALS {
+        for optional in [false, true] {
+            assert_no_error_witness(operand, comparison, reason, optional);
+        }
+    }
+    support::complete(gate);
+}
+
+// Carry the forbidden term through a trace which claims that a type error
+// rejected the row or triggered OPTIONAL fallback.
+fn assert_no_error_witness(operand: &str, comparison: &str, reason: &str, optional: bool) {
+    let plan = lower(&query_with(operand, comparison, optional), B).unwrap();
+    let fallback = lower(&query_with("\"bad\"", comparison, optional), B).unwrap();
+    let data = fixtures::dataset("").0;
+    let mut trace = evaluate(&fallback, &data, &FixtureEncoder).unwrap();
+    let Parameter::Term(term) = &plan.parameters()[0] else {
+        panic!("VALUES term")
+    };
+    let actual = FixtureEncoder.encode(term).unwrap();
+    let bad = FixtureEncoder
+        .encode(&oxrdf::Literal::from("bad").into())
+        .unwrap();
+    for c in trace
+        .tables
+        .iter_mut()
+        .flat_map(|t| t.rows.iter_mut().flatten())
+    {
+        if *c == bad {
+            *c = actual;
+        }
+    }
+    let package = generate_operator_fixture(&plan).unwrap();
+    let workspace = fixtures::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
+    fixtures::assert_execution_refused(&driver, &input, "fallback", reason);
+}
