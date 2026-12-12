@@ -1070,3 +1070,26 @@ fn rows_plain_string_range_class_still_compares_identity() {
     let result=mixed_string_equality(string,string);
     assert(result.value&!result.is_error);
 }
+
+#[test]
+fn released_set_allows_repetitions_for_the_verifier_to_check() {
+    let repeated = Table { rows: [[iri(1)], [iri(1)], [iri(2)]], len: 3 };
+    ops_core::released_set(repeated, two());
+    ops_core::released_set(two(), repeated);
+}
+
+#[test(should_fail_with = "released set missing binding")]
+fn released_set_missing_binding() { ops_core::released_set(two(), one()); }
+
+#[test(should_fail_with = "released set extra binding")]
+fn released_set_extra_binding() { ops_core::released_set(one(), two()); }
+
+#[test(should_fail_with = "released set extra binding")]
+fn released_set_padding_is_not_a_witness() {
+    ops_core::released_set(empty::<2, 1>(), Table { rows: [[unbound()]], len: 1 });
+}
+
+#[test(should_fail_with = "released set missing binding")]
+fn released_set_padding_is_not_coverage() {
+    ops_core::released_set(Table { rows: [[unbound()]], len: 1 }, empty::<2, 1>());
+}

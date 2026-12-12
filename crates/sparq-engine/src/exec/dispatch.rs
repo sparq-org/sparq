@@ -1583,8 +1583,8 @@ pub(super) const CAPPED_SEED_BLOCK: usize = 1024;
 /// Second-tier block: one escalation before the remainder is processed whole, so a
 /// first-block miss still avoids the full chain when a solution lives within the
 /// first ~64k seed rows. Exactly two escalations bound a NO-solution query to
-/// three blocks; identical non-bind RHS scans may be reused within a private storage
-/// allowance when no budget is armed.
+/// three blocks. Identical non-bind RHS scans and their hash indexes share a private
+/// storage allowance when no budget is armed.
 pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 
 /// Capped conjunctive (BGP + FILTER) evaluation — the ASK / LIMIT-k first-solutions
@@ -1600,10 +1600,10 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// concatenation over the whole seed IS the full result, and stopping early only
 /// truncates it (the `try_capped` contract). A row counts toward `cap` only after
 /// the WHOLE chain including every residual FILTER, so a first candidate eliminated
-/// by a late FILTER never satisfies the cap. The join ORDER is re-derived per block
-/// from the planner estimates (a block's size can change the bind-join admission),
-/// which affects row order only — the contract is multiset-level and a BGP join is
-/// order-independent.
+/// by a late FILTER never satisfies the cap. GOO uses only planner estimates, so
+/// blocks share the pattern order. Bind admission and merge eligibility still use
+/// each block's actual cardinality and sort metadata. Pinning a cached hash build
+/// to the RHS can change row order, which the multiset contract allows.
 ///
 /// Returns `None` (caller falls back to full evaluation) for the shapes the binary
 /// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
@@ -1652,8 +1652,15 @@ pub(super) fn eval_bgp_binary_capped(
     // filters are immutable here; each slot also keys the requested scan order.
     // Armed budgets retain the old per-step lifetime and polling: their working-set
     // estimate does not account for multiple retained RHS relations.
-    let reuse_rhs = !budget::active();
+    let reuse_rhs = seed_all.rows.len() > CAPPED_SEED_BLOCK && !budget::active();
     let (mut rhs_cache, mut rhs_remaining) = capped_rhs_cache(prepared.len(), reuse_rhs);
+    // Extend the plan only when a block first reaches a step. An empty
+    // intermediate can skip the rest of a long chain in every block.
+    let mut order: SmallVec<[usize; 8]> = smallvec::smallvec![seed];
+    let mut cs_ctx = CsCtx::new(&prepared);
+    let mut done = vec![false; prepared.len()];
+    let mut cur_card = prepared[seed].est as f64;
+    let mut var_ndv = FxHashMap::default();
     let mut acc: Option<Bindings> = None;
     let mut start = 0usize;
     while start < seed_all.rows.len() {
@@ -1673,18 +1680,19 @@ pub(super) fn eval_bgp_binary_capped(
             rows: seed_all.rows[start..end].to_vec(),
             sorted_by: seed_all.sorted_by.clone(),
         };
-        let mut cs_ctx = CsCtx::new(&prepared);
-        let mut done = vec![false; prepared.len()];
-        done[seed] = true;
-        cs_ctx.note_done(seed);
-        let mut cur_card = prepared[seed].est as f64;
-        let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
-        record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
-        for _ in 1..prepared.len() {
-            let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
-            cur_card = new_card;
-            done[i] = true;
-            cs_ctx.note_done(i);
+        for step in 1..prepared.len() {
+            if step == order.len() {
+                let prev = order[step - 1];
+                done[prev] = true;
+                cs_ctx.note_done(prev);
+                record_pattern_ndv(graph, &prepared, prev, cur_card, &mut var_ndv, &cs_ctx);
+                let (i, card, _) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+                #[cfg(test)]
+                capped_rhs_tests::observe(4);
+                cur_card = card;
+                order.push(i);
+            }
+            let i = order[step];
             // Same step selection as `eval_bgp_binary`: bind-join when the running
             // block is much smaller than the pattern; else merge / hash / cross.
             let connecting: Vec<Variable> =
@@ -1710,7 +1718,7 @@ pub(super) fn eval_bgp_binary_capped(
                 let slot = rhs_cache.get_mut(i).unwrap_or(&mut spare_slot);
                 #[cfg(test)]
                 let mut scanned = false;
-                let rhs = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
+                let (rhs, index) = capped_rhs(slot, &mut rhs_remaining, &mut uncached, scan_sort, || {
                     #[cfg(test)]
                     {
                         capped_rhs_tests::observe(2);
@@ -1727,22 +1735,22 @@ pub(super) fn eval_bgp_binary_capped(
                         None,
                     )
                 });
-                let connected = prepared[i].pos_vars.iter().flatten().any(|v| result.vars.contains(v));
                 if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "merge", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = merge_join_ref(&result, rhs, &jv);
-                } else if connected {
+                } else if !connecting.is_empty() {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "hash", scan_sort, scanned, rhs.sorted_by.as_ref());
-                    result = hash_join_ref(&result, rhs);
+                    result = capped_hash_join(
+                        &result, rhs, index, &mut rhs_remaining, end < seed_all.rows.len(),
+                    );
                 } else {
                     #[cfg(test)]
                     capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = cross_product_ref(&result, rhs);
                 }
             }
-            record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;
             }
@@ -1782,12 +1790,18 @@ pub(super) fn eval_bgp_binary_capped(
     Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
 }
 
-// Conservative private allowance for retained scan storage, not a
+// Conservative private allowance for retained scan and index storage, not a
 // public QueryBudget or a limit on transient join/scan allocations. Keep room below
 // the diagnostic's extra-heap rejection threshold; do not retain one RHS per pattern.
 pub(super) const CAPPED_RHS_STORAGE: usize = 4 * 1024 * 1024;
-// Requested order, immutable scan relation, and its charged allocated storage.
-pub(super) type CappedRhs = (Option<usize>, Bindings, usize);
+// The index contains offsets into this exact scan. Replacing the scan
+// invalidates the index even if the new scan has the same variables.
+pub(super) struct CappedRhs {
+    sort: Option<usize>,
+    scan: Bindings,
+    scan_bytes: usize,
+    index: Vec<u32>,
+}
 
 pub(super) fn capped_rhs_cache(len: usize, enabled: bool) -> (Vec<Option<CappedRhs>>, usize) {
     let mut slots = Vec::new();
@@ -1850,25 +1864,133 @@ pub(super) fn capped_rhs<'a>(
     uncached: &'a mut Option<Bindings>,
     sort: Option<usize>,
     scan: impl FnOnce() -> Bindings,
-) -> &'a Bindings {
-    if slot
-        .as_ref()
-        .is_none_or(|(cached_sort, _, _)| *cached_sort != sort)
-    {
+) -> (&'a Bindings, Option<&'a mut Vec<u32>>) {
+    if slot.as_ref().is_none_or(|cached| cached.sort != sort) {
         if let Some(old) = slot.take() {
-            *remaining += old.2;
+            *remaining += old.scan_bytes + old.index.capacity() * size_of::<u32>();
             drop(old); // release stale ownership/accounting before its replacement scan
         }
         let mut rhs = scan();
         if let Some(bytes) = capped_rhs_storage(&mut rhs, *remaining) {
             *remaining -= bytes;
-            *slot = Some((sort, rhs, bytes));
+            *slot = Some(CappedRhs {
+                sort,
+                scan: rhs,
+                scan_bytes: bytes,
+                index: Vec::new(),
+            });
         } else {
             *uncached = Some(rhs);
-            return uncached.as_ref().unwrap();
+            return (uncached.as_ref().unwrap(), None);
         }
     }
-    &slot.as_ref().unwrap().1
+    let cached = slot.as_mut().unwrap();
+    (&cached.scan, Some(&mut cached.index))
+}
+
+// Bucket chains link one representative per distinct key. Each representative
+// heads the rows with that key, so a miss skips all their duplicates.
+// The scan allowance bounds every retained row offset well below u32::MAX.
+pub(super) fn capped_hash_join(
+    left: &Bindings,
+    rhs: &Bindings,
+    index: Option<&mut Vec<u32>>,
+    remaining: &mut usize,
+    more_blocks: bool,
+) -> Bindings {
+    let Some(index) = index else {
+        return hash_join_ref(left, rhs);
+    };
+    let n = rhs.rows.len();
+    let build = index.is_empty();
+    let mut charge = 0;
+    if build {
+        // No speculative build on the last block. A declined index leaves
+        // the scan reusable and keeps the usual smaller-side join.
+        let len = 2 * n + n.next_power_of_two();
+        if !more_blocks
+            || n == 0
+            || len > *remaining / size_of::<u32>()
+            || index.try_reserve_exact(len).is_err()
+        {
+            return hash_join_ref(left, rhs);
+        }
+        charge = index.capacity() * size_of::<u32>();
+        if charge > *remaining {
+            *index = Vec::new();
+            return hash_join_ref(left, rhs);
+        }
+        index.resize(len, u32::MAX);
+    }
+    // Earlier blocks can choose different join kernels and hence different
+    // left column positions. join_layout enumerates shared columns in RHS
+    // order, stable because the set of preceding patterns is fixed.
+    let (vars, shared, right_only) = join_layout(left, rhs);
+    let (next_row, rest) = index.split_at_mut(n);
+    let (next_key, heads) = rest.split_at_mut(n);
+    let mask = heads.len() - 1;
+    // Both sides hash the same fixed-width projection. Feed ids directly
+    // to the hasher so a three-column key never spills to the heap.
+    let bucket = |row: &[Id], is_rhs: bool| {
+        use std::hash::Hasher;
+        let mut hash = rustc_hash::FxHasher::default();
+        for &(lc, rc) in &shared {
+            hash.write_u32(row[if is_rhs { rc } else { lc }]);
+        }
+        hash.finish() as usize & mask
+    };
+    if build {
+        // There are at least as many buckets as rows. Bound unusually long
+        // chains of distinct keys to keep both insertion and lookup cheap.
+        const MAX_BUCKET_KEYS: usize = 32;
+        // Prepending in reverse preserves scan order within each posting list.
+        for (i, row) in rhs.rows.iter().enumerate().rev() {
+            let mut link = &mut heads[bucket(row, true)];
+            let mut skipped = 0;
+            while *link != u32::MAX {
+                let j = *link as usize;
+                if shared.iter().all(|&(_, rc)| row[rc] == rhs.rows[j][rc]) {
+                    break;
+                }
+                skipped += 1;
+                if skipped == MAX_BUCKET_KEYS {
+                    // Discard only the uncharged index, leaving the scan cached.
+                    *index = Vec::new();
+                    return hash_join_ref(left, rhs);
+                }
+                link = &mut next_key[j];
+            }
+            let old = std::mem::replace(link, i as u32);
+            if old != u32::MAX {
+                // The new representative inherits the old one's bucket link.
+                next_row[i] = old;
+                next_key[i] = next_key[old as usize];
+            }
+        }
+        *remaining -= charge;
+        #[cfg(test)]
+        capped_rhs_tests::observe(5);
+    }
+    #[cfg(test)]
+    capped_rhs_tests::observe(6);
+    let mut rows = Vec::new();
+    for l in &left.rows {
+        let mut i = heads[bucket(l, false)];
+        while i != u32::MAX {
+            #[cfg(test)]
+            capped_rhs_tests::KEY_CHECKS.with(|count| count.set(count.get() + 1));
+            let r = &rhs.rows[i as usize];
+            if shared.iter().all(|&(lc, rc)| l[lc] == r[rc]) {
+                while i != u32::MAX {
+                    rows.push(merge_rows(l, &rhs.rows[i as usize], &shared, &right_only));
+                    i = next_row[i as usize];
+                }
+                break;
+            }
+            i = next_key[i as usize];
+        }
+    }
+    Bindings::unsorted(vars, rows)
 }
 
 /// Distinct (non-repeated) variable positions of a prepared pattern, or `None` if

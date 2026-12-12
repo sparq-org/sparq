@@ -354,12 +354,6 @@ impl ProofMethod for Reevaluation {
             &disclosed.dataset,
             matches!(self, SelectiveDisclosure),
         )?;
-        if commitment != p.commitment {
-            return Err(Rejection::Commitment);
-        }
-        if result != p.result {
-            return Err(Rejection::ResultMismatch);
-        }
-        Ok(())
+        p.check_result(commitment, result)
     }
 }

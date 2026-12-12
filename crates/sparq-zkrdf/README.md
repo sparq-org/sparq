@@ -15,6 +15,12 @@ cargo test -p sparq-zkrdf
 The example joins two issuers' statements and checks a hidden age. It prints the
 verifier's view with blank nodes for the person and age, then the selected company.
 
+For a multi-method request, use the detached
+[`sparq_zk_answers::ZkRdf` adapter](../../proof-methods/answers/README.md#zkrdf).
+Its common verifier checks the audience, validity window and method pins and
+consumes the original challenge across methods. The adapter uses the outer
+request digest as the challenge for this crate's standalone proof.
+
 ## ✨ Features
 
 - `iri()` returns `urn:sparq:vcq:method:zkrdf:v1`. `declaration()` describes publicly

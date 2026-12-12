@@ -7,6 +7,7 @@ mod query;
 mod request;
 pub mod sd;
 mod vm;
+mod zkrdf;
 
 pub use circuit::Circuit;
 pub use disclosure::{FullDisclosure, SelectiveDisclosure, sign_ed25519};
@@ -16,6 +17,7 @@ pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
 };
 pub use vm::ZkVm;
+pub use zkrdf::ZkRdf;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rand_core::{OsRng, RngCore};
@@ -46,6 +48,8 @@ pub enum Rejection {
     UnsupportedChecks,
     UnsupportedQuery,
     RequiresCompleteDataset,
+    /// Native zkRDF refusals such as a false ASK over an open-world view.
+    ZkRdf(sparq_zkrdf::Error),
     ResultForm,
     ResultSize,
     ResultMismatch,
@@ -69,6 +73,7 @@ pub enum Disclosure {
     Signatures,
     Credentials,
     MatchingStatements,
+    MaskedStatements,
 }
 
 /// Scope of the common ASK/SELECT fragment.
@@ -98,6 +103,7 @@ pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
+    pub zkrdf: Vec<sparq_zkrdf::Credential>,
 }
 
 /// Local typed encoding. SELECT cells contain N-Triples terms or an unbound value.
@@ -128,6 +134,16 @@ pub struct AnswerPresentation {
 impl AnswerPresentation {
     pub fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("serializable answer")
+    }
+
+    fn check_result(&self, commitment: Digest, result: Answer) -> Outcome<()> {
+        if commitment != self.commitment {
+            return Err(Rejection::Commitment);
+        }
+        if result != self.result {
+            return Err(Rejection::ResultMismatch);
+        }
+        Ok(())
     }
 }
 

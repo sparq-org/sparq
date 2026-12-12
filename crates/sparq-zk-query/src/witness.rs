@@ -50,7 +50,7 @@ fn prover_toml_with_scan_dataset(
         request_digest,
         input_commitment,
         signature_mode: 0,
-        result: trace.result.clone(),
+        result: trace.witness_result(plan)?,
     };
     let words = crate::statement::Layout::new(plan).reconstruct(plan, &statement, encoder)?;
     let statement_binding = words.last().expect("statement binding");
@@ -112,7 +112,7 @@ fn prover_toml_with_scan_dataset(
         indices.push("0".into());
     }
     writeln!(out, "indices = {}", array(indices)).unwrap();
-    let result = match (plan.form(), &trace.result) {
+    let result = match (plan.form(), &statement.result) {
         (ResultForm::Ask, ResultValue::Ask(v)) => v.to_string(),
         (ResultForm::Select, ResultValue::Select { rows, variables }) => {
             let expected: Vec<_> = plan
@@ -492,7 +492,7 @@ fn prover_toml_authenticated_mode(
         request_digest,
         input_commitment,
         signature_mode: u8::from(revealed.is_none()),
-        result: trace.result.clone(),
+        result: trace.witness_result(plan)?,
     };
     let words = crate::statement::Layout::new(plan)
         .reconstruct_authenticated_mode(plan, &statement, envelope, revealed)?;

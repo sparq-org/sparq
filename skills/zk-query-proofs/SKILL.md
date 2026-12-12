@@ -82,6 +82,18 @@ Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The sepa
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
+SELECT release encoding and ORDER BY are outside that fragment.
+
+For SELECT, use `Plan::released_variables()` for answer columns and
+`Plan::result_schema()` for the proved table. Use `trace.witness_result(&plan)`
+for witness generation and `Compiler::verify` for acceptance. The Rust and
+Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
+order specified by the disclosure plan, and checks uniqueness when
+`Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
+released columns uses the engine's term order with canonical row ties.
+Rebuild requests when folding public arithmetic changes the plan. See the
+[disclosure rules](../../research/zk-minimal-disclosure.md).
+
 The Noir query compiler admits bounded property paths. Sequences and alternatives
 preserve multiplicity. Sequence midpoints stay local to each sequence join, and
 repetition returns distinct endpoint pairs. Steps and

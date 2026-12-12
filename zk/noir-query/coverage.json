@@ -312,7 +312,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "limit-zero"
+        "limit-zero",
+        "ordered-unbound-first"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -413,8 +414,10 @@
     {
       "id": "reduced",
       "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reduced-unique-input"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1293,8 +1296,7 @@
     },
     {
       "id": "ordered-unbound-first",
-      "status": "refused",
-      "refusal": "ORDER BY is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "limit-zero",
@@ -1570,8 +1572,7 @@
     },
     {
       "id": "reduced-unique-input",
-      "status": "refused",
-      "refusal": "REDUCED is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "reject-update",

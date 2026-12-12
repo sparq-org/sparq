@@ -1,6 +1,7 @@
 //! Bounded query plans for the research query method. Not externally audited.
 
 pub mod answer;
+mod disclosure;
 pub mod capacity;
 pub mod codegen;
 pub mod credential;
