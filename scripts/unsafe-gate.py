@@ -69,9 +69,9 @@ SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 # which has no following `{`/`fn`/`impl`/`trait`/`extern`).
 _KW = re.compile(r"\bunsafe\b(\s*\{|\s+fn\b|\s+impl\b|\s+trait\b|\s+extern\b)")
 _CRATE_HEADING = re.compile(r"^#{1,6}\s+`(sparq-[\w-]+)`")
-# The backticks delimit ONLY the location; a cell may also carry a feature suffix,
-# e.g. `src/simd.rs:98` (`approx-ann`). Do not full-match the entire cell.
-_REGISTER_CELL = re.compile(r"^`([^`:\s]+):([0-9]+)`(?:\s|$)")
+# One location per cell, optionally annotated with a feature as in
+# `src/simd.rs:98` (`approx-ann`). A second location must have its own row.
+_REGISTER_CELL = re.compile(r"`([^`:\s]+):([0-9]+)`(?:\s+\(`[^`:\s]+`\))?")
 
 
 def _mask_line(line: str, in_block: bool):
@@ -257,16 +257,18 @@ def register_mismatches(source, sites):
         if line.startswith("#"):
             heading = _CRATE_HEADING.match(line)
             crate = heading.group(1) if heading else None
-        if not line.startswith("|"):
             in_table = False
             continue
-        cell = line.split("|", 2)[1].strip()
+        if "|" not in line:
+            in_table = False
+            continue
+        cell = line.removeprefix("|").partition("|")[0].strip()
         if cell == "File:line":
             in_table = True
             continue
         if not in_table or re.fullmatch(r":?-+:?", cell):
             continue
-        match = _REGISTER_CELL.match(cell)
+        match = _REGISTER_CELL.fullmatch(cell)
         if not match:
             problems.append(f"register row {row_number}: malformed File:line cell: {cell}")
             continue
@@ -329,11 +331,27 @@ def self_test():
         + "| `src/lib.rs:1` | unsafe trait | fixture | fixture |\n"
         + '| `crates/sparq-other/src/lib.rs:2` | unsafe extern | fixture | fixture |\n'
     )
+    # Markdown allows the outer pipes to be omitted independently on each row.
+    # A heading ends the table even if the heading itself contains a pipe.
+    plain_table = (
+        "File:line | Kind | Invariant relied on | Why sound / how bounded\n"
+        "---|---|---|---\n"
+        "`src/lib.rs:6` (`approx-ann`) | block | fixture | fixture\n"
+        "### Notes | examples\n"
+        "Kind | Example\n---|---\nblock | `unsafe {}`\n"
+    )
     # Each case asserts the exit status AND its diagnostic(s), so an unrelated
     # failure cannot masquerade as detection. The mixed case pins full reporting.
     cases = [
         ("valid/crate-relative-root-relative-and-suffix", baseline, 0,
          ["PASS (5 live sites each have exactly one register row)"], 0),
+        ("valid/no-outer-pipes", baseline.replace(header + block_row, plain_table), 0,
+         ["PASS (5 live sites each have exactly one register row)"], 0),
+        ("stale-unbordered-row", baseline + "`src/lib.rs:30` (`approx-ann`) | block | old | old\n", 1,
+         ["no live unsafe site at crates/sparq-other/src/lib.rs:30"], 1),
+        ("two-locations-in-cell", baseline.replace("(`optional`)", "(`optional`) `src/lib.rs:30`"), 1,
+         ["malformed File:line cell", "`src/lib.rs:30`",
+          "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:6:"], 2),
         ("stale-line", baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"), 1,
          ["no live unsafe site at crates/sparq-fixture/src/lib.rs:30",
           "live unsafe site has no register row: crates/sparq-fixture/src/lib.rs:3:"], 2),
