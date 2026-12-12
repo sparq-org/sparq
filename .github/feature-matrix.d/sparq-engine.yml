@@ -28,6 +28,12 @@
   features: "cs-planner"
   test: true
 
+# Exercise the DISTINCT semijoin differentials in tests/distinct_pushdown.rs.
+- name: "sparq-engine (cs-anchor-incidence)"
+  crate: "sparq-engine"
+  features: "cs-anchor-incidence"
+  test: true
+
 # sq-dzbg2: persistent planner statistics are entirely behind the
 # default-OFF `persistent-stats` feature, including the catalog round-trip,
 # corruption-rejection, deterministic-encoding, and query-equivalence tests in
@@ -312,6 +318,12 @@
 - name: "sparq-engine (value-join)"
   crate: "sparq-engine"
   features: "value-join"
+  test: true
+
+# Exercise the structured plan estimates and probe labels against real scans.
+- name: "sparq-engine (value-join + explain-json)"
+  crate: "sparq-engine"
+  features: "value-join,explain-json"
   test: true
 
 # sq-7d3dj.30.11 (#1785): the `id-filter-fastpath` opt-in id-level `=`/`!=`

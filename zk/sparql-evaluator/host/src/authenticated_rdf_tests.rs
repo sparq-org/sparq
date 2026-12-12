@@ -1,6 +1,6 @@
 // Fixture tests of the stage seam do not certify a cryptographic receipt.
 #[path = "../tests/support/authenticated_rdf.rs"]
-mod fixture;
+pub(super) mod fixture;
 use super::*;
 use fixture::CountingNonces;
 use std::{cell::Cell, rc::Rc};

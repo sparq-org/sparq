@@ -1,5 +1,20 @@
 [
   {
+    "id": "issuer-claim-join",
+    "features": ["joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
+    "dataset": "<urn:c1> <https://www.w3.org/2018/credentials#issuer> <urn:bank> .\n<urn:c2> <https://www.w3.org/2018/credentials#issuer> <urn:school> .\n<urn:c1> <urn:claim> <urn:paid> .",
+    "query": "SELECT ?issuer WHERE { ?c <https://www.w3.org/2018/credentials#issuer> ?issuer . ?c <urn:claim> <urn:paid> }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["issuer"],
+        "order": "Bag",
+        "rows": [["<urn:bank>"]]
+      } }
+    }
+  },
+  {
     "id": "exists-mixed-arithmetic-boolean",
     "features": ["exists"],
     "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",
