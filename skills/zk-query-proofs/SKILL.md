@@ -77,6 +77,8 @@ remains native. The [closed graph fixture adapter](references/query-method-contr
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
+for a hand-written fragment and lists the assumptions for relating it to Noir.
 The Noir query compiler admits bounded property paths. Sequences and alternatives
 preserve multiplicity. Sequence midpoints stay local to each sequence join, and
 repetition returns distinct endpoint pairs. Steps and
