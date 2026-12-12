@@ -87,13 +87,15 @@ struct Parser<'a, 'd> {
     b: &'a [u8],
     i: usize,
     base: Option<Iri<String>>,
-    prefixes: HashMap<String, String>,
+    // Labels borrow the document or chunk. Namespace IRIs are resolved at
+    // declaration time and must outlive subsequent changes to the running base.
+    prefixes: HashMap<&'a str, String>,
     dict: &'d mut Dict,
     out: Vec<[Id; 3]>,
     bnode_counter: u64,
 }
 
-impl Parser<'_, '_> {
+impl<'a> Parser<'a, '_> {
     // ---- lexer primitives -------------------------------------------------
 
     #[inline]
@@ -130,26 +132,17 @@ impl Parser<'_, '_> {
             match self.peek() {
                 None => return Ok(()),
                 Some(b'@') => self.at_directive()?,
-                Some(c) if (c == b'P' || c == b'p') && self.looks_like_sparql_kw(b"prefix") => {
+                Some(b'P' | b'p') if crate::turtle_keyword(&self.b[self.i..], b"prefix") => {
                     self.i += 6; // "PREFIX"
                     self.sparql_prefix()?;
                 }
-                Some(c) if (c == b'B' || c == b'b') && self.looks_like_sparql_kw(b"base") => {
+                Some(b'B' | b'b') if crate::turtle_keyword(&self.b[self.i..], b"base") => {
                     self.i += 4; // "BASE"
                     self.sparql_base()?;
                 }
                 _ => self.statement()?,
             }
         }
-    }
-
-    /// Is the token at the cursor the SPARQL keyword `kw` (case-insensitive) followed by whitespace
-    /// or a `<`/`#`? Used to disambiguate `PREFIX`/`BASE` from a prefixed name like `prefix:x`.
-    fn looks_like_sparql_kw(&self, kw: &[u8]) -> bool {
-        let end = self.i + kw.len();
-        end <= self.b.len()
-            && self.b[self.i..end].eq_ignore_ascii_case(kw)
-            && matches!(self.b.get(end), Some(b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'#'))
     }
 
     /// Exact-case (NOT case-insensitive) keyword match at the cursor, not followed by a name char.
@@ -541,7 +534,7 @@ impl Parser<'_, '_> {
     /// Read the raw (escape-decoded, unresolved) content of an `IRIREF` `<…>`, advancing past `>`.
     /// Rejects the characters the Turtle IRIREF production forbids unescaped (control chars,
     /// spaces, `<>"{}|^\` and backtick), matching oxttl.
-    fn iriref_raw(&mut self) -> Result<String, String> {
+    fn iriref_raw(&mut self) -> Result<Cow<'a, str>, String> {
         if self.peek() != Some(b'<') {
             return Err(self.err("expected '<' to start an IRIREF"));
         }
@@ -556,9 +549,9 @@ impl Parser<'_, '_> {
                     let raw = &self.b[start..self.i];
                     self.i += 1;
                     return match out {
-                        Some(s) => Ok(s),
+                        Some(s) => Ok(Cow::Owned(s)),
                         None => std::str::from_utf8(raw)
-                            .map(|s| s.to_owned())
+                            .map(Cow::Borrowed)
                             .map_err(|_| self.err("invalid UTF-8 in IRIREF")),
                     };
                 }
@@ -610,7 +603,7 @@ impl Parser<'_, '_> {
     /// char (if any) must be a PN_CHARS_BASE (not `_`/digit/`-`/`.`), interior `.` is allowed, but
     /// the label MUST NOT end in `.` — so `invalid.:` is rejected (W3C
     /// `turtle-syntax-bad-missing-ns-dot-end`), matching oxttl.
-    fn pname_ns(&mut self) -> Result<String, String> {
+    fn pname_ns(&mut self) -> Result<&'a str, String> {
         let start = self.i;
         // Empty prefix (`:`) is legal (the default namespace).
         if self.peek() != Some(b':') {
@@ -637,8 +630,7 @@ impl Parser<'_, '_> {
             return Err(self.err("expected ':' terminating a prefix name"));
         }
         let ns = std::str::from_utf8(&self.b[start..self.i])
-            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?
-            .to_owned();
+            .map_err(|_| self.err("invalid UTF-8 in prefix name"))?;
         self.i += 1; // ':'
         Ok(ns)
     }
@@ -649,7 +641,7 @@ impl Parser<'_, '_> {
         let local = self.pn_local()?;
         let namespace = self
             .prefixes
-            .get(&ns)
+            .get(ns)
             .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
         // The expanded IRI is `namespace + local` — Turtle does NOT re-resolve prefixed names against
         // the base (the namespace was already resolved when the @prefix was declared), matching oxttl.
@@ -1000,7 +992,7 @@ impl Parser<'_, '_> {
                 let local = self.pn_local()?;
                 let namespace = self
                     .prefixes
-                    .get(&ns)
+                    .get(ns)
                     .ok_or_else(|| self.errmsg(&format!("the prefix {}: has not been declared", ns)))?;
                 Ok(format!("{}{}", namespace, local))
             }

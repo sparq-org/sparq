@@ -202,6 +202,10 @@ cargo build -p sparq-cli --features hdt
 // per-chunk dictionaries into one sharded-dict merge (the serial `merge_remap`
 // loop is kept only on a single thread). Output is identical to the serial parse.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
+// For Turtle with a document base, enable both `native-ttl` and `parallel` for
+// chunked parsing of large inputs. Each worker starts with the supplied base
+// and replays earlier directives in order. Small or unsplittable inputs and
+// single-threaded loads parse serially. Dictionary IDs can vary across loads.
 pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph, String>
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
@@ -267,6 +271,7 @@ pub fn load_reader_parallel<R: std::io::Read + Send>(reader: R, format: &str) ->
 
 // Parse WITHOUT building indexes — the seam reasoning/transform hooks use.
 pub fn parse_to_triples(text: &str, format: &str) -> Result<(Dict, Vec<[Id; 3]>), String>
+pub fn parse_to_triples_with_base(text: &str, format: &str, base: &str) -> Result<(Dict, Vec<[Id; 3]>), String>
 pub fn from_parts(dict: Dict, triples: Vec<[Id; 3]>) -> Graph
 
 // EXTERNAL-MEMORY build (needs `mmap`): stream-parse, spill sorted runs to disk,
