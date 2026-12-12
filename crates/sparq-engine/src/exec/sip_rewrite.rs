@@ -447,8 +447,8 @@ pub(super) enum SipJoin<'a> {
 }
 
 /// Evaluate the right child once per distinct group of certain IRI keys.
-/// Inner joins return the full bag. OPTIONAL can stop between groups once
-/// it satisfies the caller's cap. Return `None` to use the ordinary join.
+/// Inner joins return the full bag. OPTIONAL stops once enough complete
+/// solutions have been emitted. Return `None` to use the ordinary join.
 pub(super) fn try_sip_join(
     graph: &Graph,
     local: &mut LocalVocab,
@@ -523,20 +523,24 @@ pub(super) fn try_sip_join(
         let Some(subst) = subst_pattern(right, &smap) else {
             return Ok(None);
         };
+        let remaining = match join {
+            SipJoin::Inner => usize::MAX,
+            SipJoin::CappedOptional { cap, .. } => {
+                cap - result.as_ref().map_or(0, |b| b.rows.len())
+            }
+        };
         // Without a condition or remaining shared variable every right
         // solution matches every member. Otherwise, a late match could
         // invalidate an apparent unmatched row.
         let capped = match (&join, &subst) {
             (
                 SipJoin::CappedOptional {
-                    expression: None,
-                    cap,
+                    expression: None, ..
                 },
                 GraphPattern::Bgp { patterns },
             ) if patterns.len() == 1
                 && collect_vars(patterns).iter().all(|v| left.col(v).is_none()) =>
             {
-                let remaining = cap - result.as_ref().map_or(0, |b| b.rows.len());
                 try_single_scan(graph, &patterns[0], None, Some(remaining), None)?
             }
             _ => None,
@@ -560,7 +564,7 @@ pub(super) fn try_sip_join(
         let joined = match join {
             SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
-                left_outer_join(graph, local, a_c, b_prime, expression)?
+                left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?
             }
         };
         let merged = match result {
@@ -576,9 +580,14 @@ pub(super) fn try_sip_join(
             }
             Some(acc) => union_bindings(acc, joined),
         };
-        if matches!(join, SipJoin::CappedOptional { cap, .. } if merged.rows.len() >= cap) {
-            sip::record(total_child_rows, index + 1);
-            return Ok(Some(merged));
+        if let SipJoin::CappedOptional { cap, .. } = join {
+            // The accumulated prefix is itself a materialized intermediate,
+            // even when projection or OFFSET later discards most of it.
+            budget::check_with_width(merged.rows.len(), merged.vars.len())?;
+            if merged.rows.len() >= cap {
+                sip::record(total_child_rows, index + 1);
+                return Ok(Some(merged));
+            }
         }
         result = Some(merged);
     }

@@ -1161,17 +1161,21 @@ SPARQL Update `USING` identity behavior.
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
   because every left row survives. For small left results it can seed the right side once per
-  distinct group of shared IRI bindings using the SIP rules above. Each group keeps all its left
-  rows and checks the remaining shared variables and OPTIONAL condition before emitting any
-  unmatched row. An unconditional single-pattern scan can also stop early when the seed covers
-  every shared variable. Small ranges are scanned once in full. Ineligible patterns use the
-  ordinary right evaluation.
+  distinct group of shared IRI bindings using the SIP rules above. The join stops once enough
+  solutions satisfy the slice, even within a group of repeated keys. A left row survives
+  unmatched only after all candidates fail compatibility or the OPTIONAL condition.
+  An unconditional single-pattern scan can also stop early when the seed covers every shared
+  variable. Small ranges are scanned once in full. Captured EXISTS bindings, strict numeric
+  capacity and temporal year limits keep the ordinary right evaluation and join.
   `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
-  The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, property paths,
-  GRAPH and bare FILTERs over non-conjunctive groups. An active proof trace disables capping.
+  The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
+  FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
+  of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
+  It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.
+  An active proof trace disables capping.
   A conjunctive ASK whose answer is `false` still sweeps the whole seed. The tests in
   `tests/ask_early_exit.rs` compare ASK and LIMIT against full evaluation and check that
   eligible queries can finish within a row budget that the full evaluation exceeds.

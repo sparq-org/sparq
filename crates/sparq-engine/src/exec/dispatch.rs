@@ -1531,6 +1531,16 @@ pub(super) fn try_capped(
                 Some(b) => b,
                 None => return Ok(None),
             };
+            // Checked expressions can fail the whole query, including on other
+            // right keys or on a left row past the cap in the final block.
+            // EXISTS captures also take precedence over same-named left keys.
+            if budget::evaluation_capacity_active()
+                || !local.correlation.is_empty()
+                || local.substitute_exists_domains
+            {
+                let r = eval_graph_pattern(graph, local, right)?;
+                return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
+            }
             l.rows.truncate(cap);
             if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
@@ -1538,8 +1548,7 @@ pub(super) fn try_capped(
             // Reject scope boundaries before building SIP key groups.
             use GraphPattern as G;
             let candidate = match right.as_ref() {
-                _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS => false,
-                _ if trace::enabled() || local.substitute_exists_domains => false,
+                _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS || trace::enabled() => false,
                 G::Bgp { patterns } if patterns.len() == 1 && has_quoted_triple_term(&patterns[0]) => false,
                 G::Bgp { patterns } if patterns.len() == 1 => {
                     // Apply the binary planner's bind-join crossover.

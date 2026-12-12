@@ -530,7 +530,7 @@ pub(in crate::exec) fn check_temporal(value: &str, datatype: &str) -> Result<(),
     Ok(())
 }
 
-#[cfg(feature = "parallel")]
+#[inline]
 pub(in crate::exec) fn evaluation_capacity_active() -> bool {
     ACTIVE.with(|a| a.get().temporal_year_range.is_some() || a.get().strict_numeric_capacity)
 }
