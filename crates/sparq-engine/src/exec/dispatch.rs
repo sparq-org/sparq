@@ -2935,6 +2935,10 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
+        #[cfg(feature = "dp-planner")]
+        if let Some(joined) = dp_predicates::try_join(graph, local, patterns, &pat_filters, &residual)? {
+            return Ok(joined);
+        }
         // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
         // prepass before the binary join when the opt-in `yannakakis` feature is on
         // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the
@@ -3633,7 +3637,9 @@ pub(crate) fn is_conjunctive(p: &GraphPattern) -> bool {
         // EXISTS is conservatively never flattened (it evaluates against the group's
         // in-scope bindings).
         GraphPattern::Filter { inner, expr } => {
-            if !is_conjunctive(inner) {
+            // A checked operand can fail the entire query. Evaluate the filter
+            // in its own group before a sibling can prune rows or skip the scan.
+            if budget::evaluation_capacity_active() || !is_conjunctive(inner) {
                 return false;
             }
             let mut inner_vars: FxHashSet<Variable> = FxHashSet::default();

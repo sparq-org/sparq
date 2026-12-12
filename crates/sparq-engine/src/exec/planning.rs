@@ -306,6 +306,20 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
     }
 }
 
+/// Every top-level conjunct must be true for a FILTER row to survive.
+/// Extract only those conjuncts, leaving expressions under OR or NOT intact.
+#[cfg(any(feature = "value-join", feature = "dp-planner"))]
+pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
+    match e {
+        Expression::And(a, b) => {
+            let mut v = top_conjuncts(a);
+            v.extend(top_conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
 // ---- (sq-iywur) DP join-order planner bridge -----------------------
 
 /// Plan a connected, satisfiable BGP. A decline returns control to GOO.
@@ -316,6 +330,7 @@ pub(super) fn plan_bgp_dp(
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
+    predicates: &[&Expression],
 ) -> Option<(crate::dp::JoinTree, Vec<Option<usize>>)> {
     let n = prepared.len();
     if !crate::dp::eligible(n, cfg.max_subgraphs) {
@@ -346,8 +361,14 @@ pub(super) fn plan_bgp_dp(
             }
         }
     }
+    let mask = |v: &Variable| var_idx.get(v).map(|&k| var_pats[k]);
+    let edges = predicates
+        .iter()
+        .map(|e| dp_predicates::predicate(e, &mask))
+        .collect::<Option<Vec<_>>>()?;
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
     let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    qg.predicates = edges;
     // A pushed predicate fixes the scan order even when its column is
     // private to this pattern. Restrict the orders offered to the parent.
     for (i, filter) in pat_filters.iter().enumerate() {
@@ -417,7 +438,7 @@ pub(super) fn eval_bgp_cluster(
 
 /// Preserve the DP splits. At a leaf pair, scan the cheaper pattern first.
 /// At a leaf/subtree join, the subtree drives the leaf regardless of which
-/// side DPccp enumerated first. Only a bushy fork needs two materialized inputs.
+/// side DPccp enumerated first. Predicate joins need both complete inputs.
 #[cfg(feature = "dp-planner")]
 pub(super) fn eval_bgp_dp(
     graph: &Graph,
@@ -425,26 +446,36 @@ pub(super) fn eval_bgp_dp(
     tree: &crate::dp::JoinTree,
     sort_cols: &[Option<usize>],
     pat_filters: &[Option<(usize, ScanCmp)>],
+    predicates: Option<(&LocalVocab, &[&Expression])>,
 ) -> Result<Bindings, String> {
-    use crate::dp::JoinTree::{Join, Leaf};
+    use crate::dp::JoinTree::{Join, Leaf, Theta};
+    let eval = |child| eval_bgp_dp(graph, prepared, child, sort_cols, pat_filters, predicates);
     let filter = |i: usize| pat_filters.get(i).copied().flatten();
     let (l, r) = match tree {
         Leaf(i) => return Ok(scan_seed(graph, &prepared[*i], sort_cols[*i], filter(*i))),
         Join(l, r) => (l.as_ref(), r.as_ref()),
+        Theta(l, r, indices) => {
+            let (local, exprs) = predicates.expect("predicate plan has expressions");
+            let left = eval(l)?;
+            if left.rows.is_empty() {
+                return Ok(left);
+            }
+            return dp_predicates::join(graph, local, left, eval(r)?, indices, exprs);
+        }
     };
     let (driver, other) = match (l, r) {
         (Leaf(i), Leaf(j)) if prepared[*i].est <= prepared[*j].est => (l, r),
         (Leaf(_), _) => (r, l),
         _ => (l, r),
     };
-    let left = eval_bgp_dp(graph, prepared, driver, sort_cols, pat_filters)?;
+    let left = eval(driver)?;
     if left.rows.is_empty() {
         return Ok(left);
     }
     match other {
         Leaf(i) => join_pattern(graph, left, &prepared[*i], filter(*i)),
-        Join(..) => {
-            let right = eval_bgp_dp(graph, prepared, other, sort_cols, pat_filters)?;
+        Join(..) | Theta(..) => {
+            let right = eval(other)?;
             if right.rows.is_empty() {
                 return Ok(right);
             }

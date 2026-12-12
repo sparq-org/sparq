@@ -148,3 +148,53 @@ fn reentrant_function_failure_does_not_poison_the_outer_query() {
         vec![vec![Some(oxrdf::Term::Literal(oxrdf::Literal::from(true)))]]
     );
 }
+
+#[test]
+fn local_filter_checks_temporal_capacity_before_join_reduction() {
+    let budget = QueryBudget {
+        temporal_year_range: Some((1900, 2100)),
+        ..QueryBudget::unlimited()
+    };
+    let error = QueryFailure::Capacity(EvaluationCapacity::TemporalYear);
+    let prefixes = "PREFIX ex: <http://ex/> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let group = r#"{ ?s ex:p ?d FILTER(?d > "2010-01-01"^^xsd:date) }"#;
+    let siblings = "?s ex:seed ?a . ?s ex:tag ?b .";
+    // A wide filtered leaf invites a bind probe, a narrow one a bitmap,
+    // and a disjoint seed makes the whole sibling join empty.
+    for (extra, seed) in [(10, "s"), (0, "s"), (10, "other")] {
+        let mut ttl = format!(
+            r#"{prefixes} ex:s ex:p "2021-01-01"^^xsd:date ; ex:tag 2 .
+            ex:{seed} ex:seed 1 . ex:z ex:p "3000-01-01"^^xsd:date ."#
+        );
+        for i in 0..extra {
+            ttl.push_str(&format!(r#" ex:n{i} ex:p "2000-01-01"^^xsd:date ."#));
+        }
+        for compressed in [false, true] {
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let g = if compressed { g.into_compressed() } else { g };
+            for body in [format!("{group} {siblings}"), format!("{siblings} {group}")] {
+                let q = PreparedQuery::parse(&format!("{prefixes} SELECT ?s WHERE {{ {body} }}"))
+                    .unwrap();
+                let rows = query_prepared_with_budget(&g, &q, &QueryBudget::unlimited())
+                    .unwrap()
+                    .rows;
+                assert_eq!(rows.len(), usize::from(seed == "s"));
+                if seed == "s" {
+                    assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<http://ex/s>");
+                }
+                assert_eq!(
+                    query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+                    error
+                );
+                assert_eq!(
+                    sparq_engine::count_prepared_with_budget(&g, &q, &budget).unwrap_err(),
+                    error.to_string()
+                );
+                assert_eq!(
+                    sparq_engine::query_json_prepared_with_budget(&g, &q, &budget).unwrap_err(),
+                    error.to_string()
+                );
+            }
+        }
+    }
+}

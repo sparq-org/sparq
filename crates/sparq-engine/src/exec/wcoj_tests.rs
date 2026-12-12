@@ -193,7 +193,7 @@ fn dp_merge_uses_parent_key_and_declines_conflicting_scan_order() {
     // also allows the parent to merge when the last scan can supply PSO.
     let prepared = prepare_bgp(&g, &patterns).unwrap();
     let cfg = crate::dp::active().unwrap();
-    let (_, sorts) = plan_bgp_dp(&g, &prepared, &[], cfg).unwrap();
+    let (_, sorts) = plan_bgp_dp(&g, &prepared, &[], cfg, &[]).unwrap();
     assert_eq!(sorts, [Some(2), Some(2), Some(0)]);
     let merged = eval_bgp_binary(&g, &patterns, &[]).unwrap();
     let key = Variable::new("key").unwrap();
@@ -205,7 +205,7 @@ fn dp_merge_uses_parent_key_and_declines_conflicting_scan_order() {
     );
 
     let filters = [None, None, Some((2, ScanCmp::Num(NumCmp::Gt(1.0))))];
-    let (_, sorts) = plan_bgp_dp(&g, &prepared, &filters, cfg).unwrap();
+    let (_, sorts) = plan_bgp_dp(&g, &prepared, &filters, cfg, &[]).unwrap();
     assert_eq!(sorts, [Some(0), Some(0), None]);
     let filtered = eval_bgp_binary(&g, &patterns, &filters).unwrap();
     assert!(filtered.sorted_by.is_none(), "score order requires hash");
@@ -246,6 +246,24 @@ fn dp_empty_branch_skips_wide_sibling_and_keeps_unseeded_columns() {
         empty.vars.iter().map(Variable::as_str).collect::<Vec<_>>(),
         ["s", "w", "r"]
     );
+
+    // The comparison on the natural join empties the left endpoint.
+    // A predicate join must skip the wide input and retain its columns too.
+    let patterns = bgp("PREFIX ex: <http://ex/> SELECT * WHERE {
+        ?s ex:seed ?x . ?s ex:rank ?y . ?t ex:wide ?z }");
+    let var = |name| Box::new(Expression::Variable(Variable::new(name).unwrap()));
+    let predicates = [
+        Expression::SameTerm(var("x"), var("y")),
+        Expression::Equal(Box::new(Expression::Add(var("x"), var("y"))), var("z")),
+    ];
+    let local = LocalVocab::for_dataset(&g);
+    let empty = budget::with_budget(&limit, || {
+        dp_predicates::try_join(&g, &local, &patterns, &[], &predicates)
+    })
+    .unwrap()
+    .expect("the predicate plan must engage");
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.vars, collect_vars(&patterns));
 }
 
 #[cfg(feature = "semijoin-bitmap")]
@@ -268,4 +286,70 @@ fn balanced_merge_skips_membership_build_only_for_distinct_uncapped_keys() {
     budget::with_budget(&cap, || assert!(scan_prefilter(&b, 0, true, 2).is_some()));
     b.rows.push(Row::from_slice(&[3]));
     assert!(scan_prefilter(&b, 0, true, 3).is_some());
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_skewed_parent_key_does_not_force_quadratic_child_merge() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:k ex:r 1 . ex:z ex:r 2 .\n");
+    for i in 0..256 {
+        ttl.push_str(&format!("ex:s{i} ex:p ex:k ; ex:q ex:k .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let patterns = bgp("PREFIX ex: <http://ex/> SELECT * WHERE {
+        ?s ex:p ?k . ?s ex:q ?k . ?k ex:r ?v }");
+    let prepared = prepare_bgp(&g, &patterns).unwrap();
+    let (_, sorts) = plan_bgp_dp(&g, &prepared, &[], crate::dp::active().unwrap(), &[]).unwrap();
+    assert_eq!(sorts[..2], [Some(0), Some(0)], "merge on unique subjects");
+    let result = eval_bgp_binary(&g, &patterns, &[]).unwrap();
+    assert_eq!(result.rows.len(), 256);
+    assert_eq!(
+        rowset(&result),
+        rowset(&eval_bgp_wcoj(&g, &patterns).unwrap())
+    );
+
+    // Simulate stale estimates. Even if both scans supply the skewed
+    // order, the executor must use the complete hash key.
+    let mut a = scan_seed(&g, &prepared[0], Some(2), None);
+    let mut b = scan_seed(&g, &prepared[1], Some(2), None);
+    let k = Variable::new("k").unwrap();
+    // Every k is identical, including on a compact index.
+    a.sorted_by = Some(k.clone());
+    b.sorted_by = Some(k);
+    let child = join_connected(a, b).unwrap();
+    assert!(child.sorted_by.is_none());
+    assert_eq!(
+        rowset(&child),
+        rowset(&eval_bgp_wcoj(&g, &patterns[..2]).unwrap())
+    );
+}
+
+#[cfg(feature = "semijoin-bitmap")]
+#[test]
+fn balanced_query_builds_membership_only_with_a_cap() {
+    let g = Graph::load_str(
+        "@prefix ex: <http://ex/> .
+         ex:a ex:p 1 ; ex:q 2 ; ex:r 3 . ex:b ex:p 4 ; ex:q 5 ; ex:r 6 .",
+        "turtle",
+    )
+    .unwrap();
+    let query = "PREFIX ex: <http://ex/> SELECT ?s WHERE {
+        ?s ex:p ?x . ?s ex:q ?y . ?s ex:r ?z }";
+    for max_rows in [None, Some(2)] {
+        let budget = crate::QueryBudget {
+            max_rows,
+            ..Default::default()
+        };
+        crate::semijoin::BUILDS.set(0);
+        let mut rows = crate::query_with_budget(&g, query, &budget).unwrap().rows;
+        rows.sort_by_key(|r| r[0].as_ref().unwrap().to_string());
+        assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<http://ex/a>");
+        assert_eq!(rows[1][0].as_ref().unwrap().to_string(), "<http://ex/b>");
+        assert_eq!(rows.len(), 2);
+        let balanced = sparq_core::store::BUILT.contains(&sparq_core::store::Perm::Pso);
+        assert_eq!(
+            crate::semijoin::BUILDS.get(),
+            if balanced && max_rows.is_none() { 0 } else { 2 }
+        );
+    }
 }

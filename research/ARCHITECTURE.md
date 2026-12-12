@@ -67,11 +67,11 @@ The decisions, and why:
 - **Planner: spargebra → own physical IR → filter pushdown → cardinality-cost greedy
   (GOO) join ordering by DEFAULT.** An OPT-IN `dp-planner` feature (bead `sq-iywur`)
   adds a connected-subgraph-complement-pair (DPccp) DP that finds a `Cout`-optimal
-  *bushy* tree, falling back to GOO above a connected-subgraph-count budget (and on
-  disconnected BGPs). Each shared variable connects its incident patterns as one
-  hyperedge. The table keeps common merge orders, and the executor applies the
-  same bind, optional semijoin and merge/hash choices as GOO.
-  Connected components are planned independently and combined by cartesian product.
+  *bushy* tree, falling back to GOO above the enumeration budget or when
+  no connected plan exists. Shared variables connect their incident patterns.
+  Comparison predicates can link components once both endpoint sets are complete.
+  The table keeps common merge orders. The executor shares bind, optional
+  semijoin and merge/hash choices with GOO and checks for long merge runs.
   Cardinality comes from block-metadata counts (free, exact for small
   scans), per-relation multiplicities (stored at build), and **characteristic
   sets** for star subqueries — the single highest-value RDF estimator.

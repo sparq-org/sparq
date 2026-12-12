@@ -1,19 +1,14 @@
 //! (sq-iywur) Result-equivalence for the opt-in `dp-planner` DPccp
 //! join-order enumerator.
 //!
-//! The DP planner (`exec::eval_bgp_dp`, enumeration in `dp::plan`) picks a
-//! `Cout`-optimal BUSHY join tree for a BGP instead of the greedy GOO left-deep order.
-//! Its load-bearing CORRECTNESS CONTRACT is ORDER-ONLY: a BGP is a commutative and
-//! associative natural join, so EVERY join tree over the same patterns yields the SAME
-//! bindings — the planner changes join order, never the answer.
+//! The library builds with greedy GOO by default. Enabling `dp-planner`
+//! selects DP for eligible groups. Both planners use sorted scans, bind joins,
+//! optional bitmap prefilters and merge/hash joins. DP can also apply a
+//! comparison joining several patterns before materializing candidate pairs.
 //!
-//! This file is DELIBERATELY NOT feature-gated, so it runs in BOTH states:
-//!  * default `cargo test` (feature OFF) validates every query's answer against an
-//!    INDEPENDENT brute-force reference (a hand nested-loop join sharing no code with the
-//!    engine) — and proves the test compiles clean without the feature; and
-//!  * the `opt-in sparq-engine (dp-planner)` matrix leg (feature ON) additionally runs
-//!    the SAME query under `with_dp_planner` at several budgets and asserts it is
-//!    byte-for-byte equal to the greedy default (and hence to the brute-force reference).
+//! The natural-join cases run in both builds against an independent nested
+//! loop oracle. With DP compiled, `without_dp_planner` and zero or tiny
+//! planning budgets supply explicit greedy controls.
 //!
 //! That cross-build identity (DP == greedy == brute-force) IS the on-vs-off equivalence
 //! proof. Shapes cover: chain, star, snowflake, a disconnected cross-product BGP (the DP
@@ -56,14 +51,13 @@ fn result_bag(graph: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
     bag
 }
 
-/// Runs `q` under the greedy default and — when the `dp-planner` feature is on — under the
-/// DP planner at several budgets (0 = always greedy, 1 = tiny so multi-pattern BGPs fall
-/// back, and a generous budget where the DP genuinely engages), asserting every run agrees.
-/// Returns the (greedy) bag for comparison against the brute-force reference.
+/// Compare the compiled default and scoped overrides as complete sorted bags.
 fn run_all(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
-    let greedy = result_bag(g, q);
+    let default = result_bag(g, q);
     #[cfg(feature = "dp-planner")]
     {
+        let greedy = sparq_engine::without_dp_planner(|| result_bag(g, q));
+        assert_eq!(default, greedy, "compiled default must match greedy for: {q}");
         for &budget in &[0usize, 1, 4096, 1 << 16] {
             let dp = sparq_engine::with_dp_planner_budget(budget, || result_bag(g, q));
             assert_eq!(greedy, dp, "DP (budget={}) must match greedy for: {}", budget, q);
@@ -71,7 +65,7 @@ fn run_all(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
         let dp = sparq_engine::with_dp_planner(|| result_bag(g, q));
         assert_eq!(greedy, dp, "DP (default budget) must match greedy for: {}", q);
     }
-    greedy
+    default
 }
 
 /// Brute-force reference conjunctive-BGP evaluator: a dead-simple nested-loop join sharing
@@ -360,4 +354,216 @@ fn empty_result_matches_brute_force() {
         "SELECT ?p WHERE { ?p ex:name ?name . ?p ex:age ?age . ?p ex:nonexistent ?z }",
     );
     assert!(engine.is_empty(), "no such predicate ⇒ empty under every plan");
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_predicate_requires_complete_endpoints_and_filters_before_materializing() {
+    use sparq_engine::{
+        query_prepared_with_budget_detailed, without_dp_planner, BudgetExceeded, PreparedQuery,
+        QueryBudget, QueryFailure,
+    };
+
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..10 {
+        ttl.push_str(&format!("ex:s{i} ex:p {i} ; ex:q 1 ; ex:r {} .\n", i + 1));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let budget = QueryBudget {
+        max_rows: Some(30),
+        ..Default::default()
+    };
+    let expected: Vec<_> = (0..10).map(|i| format!("<http://ex/s{i}>")).collect();
+    for (patterns, expr, eligible, start) in [
+        (
+            "?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z",
+            "?x + ?y = ?z",
+            true,
+            0,
+        ),
+        // A comparison that also spans a natural join must filter its output.
+        (
+            "?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z",
+            "?x + ?y = ?z && ?x >= ?y",
+            true,
+            1,
+        ),
+        (
+            "?t ex:r ?z . ?s ex:p ?x . ?s ex:q ?y",
+            "?z = ?x + ?y",
+            true,
+            0,
+        ),
+        (
+            "?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z",
+            "sameTerm(?s, ?t) && ?z > -(?x + ?y + 1)",
+            true,
+            0,
+        ),
+        // The two relations supplying x and y have no edge of their own.
+        (
+            "?s ex:p ?x . ex:s0 ex:q ?y . ?t ex:r ?z",
+            "?x + ?y = ?z",
+            false,
+            0,
+        ),
+        (
+            "?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z",
+            "ABS(?x + ?y) = ?z",
+            false,
+            0,
+        ),
+        (
+            "?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z",
+            "?x + ?y = ?z || false",
+            false,
+            0,
+        ),
+    ] {
+        let q = PreparedQuery::parse(&format!(
+            "{PFX} SELECT ?s WHERE {{ {patterns} FILTER({expr}) }}"
+        ))
+        .unwrap();
+        let run = |limit: &QueryBudget| {
+            query_prepared_with_budget_detailed(&g, &q, limit).map(|r| {
+                let mut bag: Vec<_> = r
+                    .rows
+                    .into_iter()
+                    .map(|row| row[0].as_ref().unwrap().to_string())
+                    .collect();
+                bag.sort();
+                bag
+            })
+        };
+        assert_eq!(run(&QueryBudget::unlimited()).unwrap(), expected[start..]);
+        let overflow = QueryFailure::Budget(BudgetExceeded::Rows);
+        assert_eq!(without_dp_planner(|| run(&budget)).unwrap_err(), overflow);
+        if eligible {
+            assert_eq!(run(&budget).unwrap(), expected[start..]);
+            // Both inputs fit but the joined rows exceed the byte cap
+            // before SELECT projects away all but one column.
+            let bytes = QueryBudget {
+                max_bytes: Some(160),
+                ..Default::default()
+            };
+            assert_eq!(
+                run(&bytes).unwrap_err(),
+                QueryFailure::Budget(BudgetExceeded::Bytes)
+            );
+        } else {
+            assert_eq!(run(&budget).unwrap_err(), overflow);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+fn pair_bag(result: sparq_engine::QueryResult) -> Vec<(String, String)> {
+    let mut pairs: Vec<_> = result
+        .rows
+        .iter()
+        .map(|r| {
+            (
+                r[0].as_ref().unwrap().to_string(),
+                r[1].as_ref().unwrap().to_string(),
+            )
+        })
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_two_sided_predicates_match_randomized_nested_loops() {
+    use sparq_engine::{query_with_budget, without_dp_planner, QueryBudget};
+
+    // Each operand needs two patterns. A second edge between individual
+    // patterns must not let the first predicate fire on an incomplete side.
+    let q = format!(
+        "{PFX} SELECT ?s ?t WHERE {{
+        ?s ex:p ?x . ?t ex:r ?z . ?s ex:q ?y . ?t ex:w ?v
+        FILTER(?x + ?y = ?z - ?v && ?x < ?z) }}"
+    );
+    let budget = QueryBudget {
+        max_rows: Some(300),
+        ..Default::default()
+    };
+    let mut state = 2918_u64;
+    let mut sample = || {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (state >> 32) % 6
+    };
+    for round in 0..12 {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for i in 0..12 {
+            let (x, y, z, v) = (sample(), sample(), sample() + 4, sample());
+            ttl.push_str(&format!(
+                "ex:s{i} ex:p {x}, {}, \"bad\" ; ex:q {y}, {} . ex:t{i} ex:r {z} ; ex:w {v} .\n",
+                x + 1,
+                y + 1
+            ));
+            // The string operand is a SPARQL arithmetic error and cannot match.
+            for a in [x, x + 1] {
+                for b in [y, y + 1] {
+                    left.push((i, a, b));
+                }
+            }
+            right.push((i, z, v));
+        }
+        let mut expected = Vec::new();
+        for &(s, x, y) in &left {
+            for &(t, z, v) in &right {
+                if x + y + v == z && x < z {
+                    expected.push((format!("<http://ex/s{s}>"), format!("<http://ex/t{t}>")));
+                }
+            }
+        }
+        expected.sort();
+        assert!(expected.windows(2).any(|w| w[0] == w[1]));
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if round % 2 == 0 {
+            g.into_compressed()
+        } else {
+            g
+        };
+        let run = || query_with_budget(&g, &q, &budget);
+        assert_eq!(
+            without_dp_planner(run).unwrap_err(),
+            "query budget exceeded (max-rows)"
+        );
+        assert_eq!(pair_bag(run().unwrap()), expected, "round {round}");
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_cheaper_partial_edge_cannot_drop_a_later_comparison() {
+    // Joining x to z first looks cheap and satisfies the inequality. It
+    // would split the x+y endpoint, so the DP must reject that cut.
+    let mut ttl = String::from("@prefix ex: <http://ex/> . ex:s ex:p 0 .\n");
+    for i in 1..=10 {
+        ttl.push_str(&format!("ex:s ex:q {i} . ex:other{i} ex:q 0 .\n"));
+    }
+    for i in 1..=8 {
+        ttl.push_str(&format!("ex:t{i} ex:r {i} .\n"));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = format!(
+        "{PFX} SELECT ?y ?z WHERE {{
+        ?s ex:p ?x . ?s ex:q ?y . ?t ex:r ?z FILTER(?x < ?z && ?x + ?y = ?z) }}"
+    );
+    let budget = sparq_engine::QueryBudget {
+        max_rows: Some(30),
+        ..Default::default()
+    };
+    let actual = pair_bag(sparq_engine::query_with_budget(&g, &q, &budget).unwrap());
+    let expected: Vec<_> = (1..=8)
+        .map(|i| {
+            let value = format!("\"{i}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+            (value.clone(), value)
+        })
+        .collect();
+    assert_eq!(actual, expected);
 }

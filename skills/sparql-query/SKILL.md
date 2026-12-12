@@ -1242,16 +1242,13 @@ SPARQL Update `USING` identity behavior.
   `unsafe`).
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
-  It enumerates every **connected-subgraph / connected-complement pair** of the BGP join graph
-  and fills a DP table `best[S]` = the minimum-`Cout` **bushy** join tree over pattern set `S`,
-  finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
-  cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
-  variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
-  for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
+  The library leaves the feature off by default. When compiled, DP is active on
+  eligible binary groups with at least three patterns. It chooses a bushy tree
+  minimizing estimated intermediate cardinalities (`Cout`) within the planning
+  budget. Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
+  // With the feature enabled, eligible groups use DP without an install call.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;
@@ -1262,7 +1259,17 @@ SPARQL Update `USING` identity behavior.
   incident patterns can join. The DP table retains the common single-variable merge
   orders for each subset. These orders share the same minimum-`Cout` split. A parent
   can choose its key before the executor requests the corresponding index scans.
-  This covers BGP equality joins. Residual expressions stay outside the hypergraph.
+  For a multi-key join, a more selective order can override a parent's preference.
+  Long equal-key runs on both inputs trigger hashing on the complete key.
+
+  A comparison such as `FILTER(?x + ?y = ?z)` can connect otherwise disconnected
+  components. The planner requires all patterns supplying each operand in one
+  child and the other operand in its sibling. It considers top-level comparisons
+  of variables, constants and arithmetic, including conjunctions. A nested loop
+  evaluates the compiled comparisons before storing matches. The cost model
+  ignores FILTER selectivity. Unsupported expressions, incomplete endpoints
+  and active proof recording keep the ordinary residual-filter path. Temporal
+  and strict numeric capacity checks keep filters in their original groups.
 
   A selective subtree can drive an index bind join against a single pattern. Other
   connected scans can use the optional `semijoin-bitmap` prefilter. For a merge
@@ -1270,10 +1277,10 @@ SPARQL Update `USING` identity behavior.
   distinct, the driver has at least as many rows as the scan estimate, and no
   row or byte cap applies. Both children of a bushy fork keep their DP grouping.
   Matching actual scan orders allow a merge. A conflicting filter or index order
-  can lead to a hash join. Both planners
-  preserve solution multiplicity and check intermediate join budgets before filtering.
+  can lead to a hash join. Both planners preserve solution multiplicity
+  and check materialized join budgets before residual filtering.
 
-  DPccp falls back to greedy GOO for fewer than three patterns, disconnected BGPs
+  DP falls back to greedy GOO for fewer than three patterns, unconnected groups
   (including constant-only patterns), or when the pattern, connected-subgraph or
   pair limit is exceeded. Cyclic BGPs keep their Leapfrog Triejoin path.
   See `tests/query_features/dp_planner_differential.rs` for result comparisons.

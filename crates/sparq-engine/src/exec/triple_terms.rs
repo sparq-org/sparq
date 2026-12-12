@@ -177,8 +177,8 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
     !(patterns.len() >= 3 && bgp_is_cyclic(patterns))
 }
 
-/// Binary-join BGP plan: greedy cardinality ordering with sort-merge joins on the
-/// current sort variable (falling back to hash, then cross product). `pat_filters`
+/// Binary BGP execution shares scan, bind and merge/hash choices between
+/// the optional DP planner and its greedy fallback. `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
     eval_bgp_binary_seeded(graph, patterns, pat_filters, &[])
@@ -235,8 +235,8 @@ pub(super) fn eval_bgp_binary_seeded(
     // must propagate without retrying the query in a different order.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = crate::dp::active() {
-        if let Some((tree, sorts)) = plan_bgp_dp(graph, &prepared, pat_filters, cfg) {
-            let mut result = eval_bgp_dp(graph, &prepared, &tree, &sorts, pat_filters)?;
+        if let Some((tree, sorts)) = plan_bgp_dp(graph, &prepared, pat_filters, cfg, &[]) {
+            let mut result = eval_bgp_dp(graph, &prepared, &tree, &sorts, pat_filters, None)?;
             // An empty branch skips its siblings. Retain all unseeded columns
             // for consumers such as OPTIONAL and UNION.
             if result.rows.is_empty() {

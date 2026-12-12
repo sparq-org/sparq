@@ -22,9 +22,10 @@ From `research/ARCHITECTURE.md` and `research/BENCHMARKS.md`:
   GOO** join ordering by DEFAULT. An OPT-IN `dp-planner` feature (bead `sq-iywur`) adds a
   connected-subgraph-complement-pair (**DPccp**) dynamic-programming enumerator that finds
   a `Cout`-optimal *bushy* tree, **falling back to GOO above a connected-subgraph budget**
-  (and on disconnected BGPs). Shared-variable hyperedges supply connectivity and the
+  (and for groups without a connected plan). Shared-variable hyperedges supply connectivity and the
   DP table retains common merge orders. Execution uses the same physical joins as GOO.
-  General DPhyp predicates with multi-relation endpoints are outside the BGP planner.
+  Comparison edges require complete operand sets on opposite sides
+  of a join. The executor checks eligible predicates before storing matches.
 - **Execution:** a **materialising evaluator** — builds `Vec<SmallVec<[Id;4]>>`
   rows. **No SIMD kernels, no compilation, and the query evaluator is still
   row-at-a-time.** The first building block of the vectorized `DataChunk` M4 path
@@ -98,7 +99,7 @@ Promise (P) is the scout's 1–5 score; *Win* = expected speedup with conditions
 | **LpBound (pessimistic lp-norm + LP bound)** | 5 | never-underestimate guarantee; tiny per-predicate stats (browser-friendly); prevents catastrophic plans | medium | C | arxiv 2502.05912 |
 | **Mid-query re-optimization (materialization checkpoints)** | 4 | large where first estimate badly wrong, ~0 overhead otherwise; **free since sparq already materialises** | **small** | L | arxiv 1902.08291 |
 | **SafeBound (compressed degree-seq bounds)** | 4 | up to 80% lower runtime vs PG, 500× faster planning, 6.8× less space; server-class | medium | M | arxiv 2211.09864 |
-| **DPhyp (DP over query hypergraph)** | 4 | optimal bushy vs greedy; 6–15-pattern BGPs; negligible tiny | medium | L | DPccp shipped opt-in (`sq-iywur`); DPhyp still planned |
+| **DPhyp (DP over query hypergraph)** | 4 | Cost-based bushy trees for connected groups | medium | L | Opt-in DPccp with set-valued endpoints for eligible comparisons |
 | **IKKBZ + LinDP (adaptive, poly-time large joins)** | 4 | better plans than GOO, scales to huge BGPs (path/reasoning expansion) | medium | L | db.in.tum.de hugejoins |
 | **Zero-overhead bottom-up Yannakakis (semijoin in hash build)** | 4 | no-regret vs binary by construction; wins concentrated on pathological | large | C | vldb vol17 p3215-birler |
 

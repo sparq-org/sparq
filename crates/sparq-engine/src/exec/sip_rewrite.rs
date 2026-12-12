@@ -526,7 +526,12 @@ pub(super) fn try_sip_join(
     right: &GraphPattern,
     join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
-    if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
+    // Seeding the right group can hide a capacity error on an unmatched row.
+    if !sip::enabled()
+        || left.rows.is_empty()
+        || left.rows.len() > SIP_MAX_SMALL_ROWS
+        || budget::evaluation_capacity_active()
+    {
         return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.
