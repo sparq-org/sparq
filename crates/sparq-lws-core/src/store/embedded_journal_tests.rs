@@ -1400,6 +1400,83 @@ async fn resource_removal_preserves_unrelated_graph_files() {
     }
 }
 
+// The global listing queries the RDF records independently of the actor's name index.
+async fn assert_version_index(c: &EmbeddedSparqClient) {
+    let indexed = c
+        .actor
+        .call(|g| Ok(g.version_members.clone()))
+        .await
+        .unwrap();
+    let all = c.versions(None).await.unwrap();
+    assert_eq!(indexed, all.into_iter().map(|entry| entry.member).collect());
+}
+
+#[tokio::test]
+async fn versioned_put_queries_only_the_target_container() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    async fn put(c: &EmbeddedSparqClient, iri: &str, state: usize) -> Vec<String> {
+        c.replace_meta_retaining(
+            iri,
+            meta(&format!("{iri}-{state}")),
+            &format!("{}{}", version_dir(iri), 10 - state),
+            VersionFields {
+                original: iri.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn queried(c: &EmbeddedSparqClient) -> usize {
+        c.actor
+            .call(|_| Ok(history_ops::RECORD_GRAPHS.with(|count| count.take())))
+            .await
+            .unwrap()
+    }
+
+    let dir = Directory::empty();
+    let c = dir.open();
+    for i in 0..12 {
+        let iri = format!("{CHILD}-{i}");
+        for state in 0..3 {
+            put(&c, &iri, state).await;
+        }
+    }
+    put(&c, CHILD, 0).await;
+    put(&c, CHILD, 1).await;
+    drop(c);
+
+    // Include records loaded from the journal and newly inserted and pruned members.
+    let c = dir.open();
+    assert!(put(&c, CHILD, 2).await.is_empty());
+    assert_eq!(queried(&c).await, 1);
+    for state in 3..=5 {
+        assert_eq!(
+            put(&c, CHILD, state).await,
+            [format!("{CHILD}-{}", state - 3)]
+        );
+        assert_eq!(queried(&c).await, 2);
+    }
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(queried(&c).await, 2);
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [4, 5]);
+    assert!(c.versions(Some(PARENT)).await.unwrap().is_empty());
+    assert_eq!(queried(&c).await, 0);
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_eq!(queried(&c).await, 2);
+    assert_eq!(
+        retired.version_keys,
+        [format!("{CHILD}-3"), format!("{CHILD}-4")]
+    );
+    let unrelated = c.versions(None).await.unwrap();
+    assert_eq!(unrelated.len(), 24);
+    assert_version_index(&c).await;
+    // Expiry drops individual members through delete_meta.
+    c.delete_meta(&unrelated[0].member).await.unwrap();
+    assert_version_index(&c).await;
+}
+
 #[tokio::test]
 async fn history_primitives_recover_whole_transactions() {
     use crate::store::history::{version_dir, TrashFields, VersionFields, TRASH};
@@ -1487,6 +1564,11 @@ async fn history_primitives_recover_whole_transactions() {
                 _ => unreachable!(),
             };
             assert_eq!(result.is_ok(), failure.is_none());
+            if failure != Some(true) {
+                // A rejected commit leaves the actor usable. Check before reopening
+                // so a rebuild cannot hide an uncommitted change to the index.
+                assert_version_index(&c).await;
+            }
             drop(c);
             let recovered = dir.open();
             let restored_target = if operation.starts_with("restore") {

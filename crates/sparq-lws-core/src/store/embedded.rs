@@ -176,6 +176,8 @@ const MAX_GROUP_JOBS: usize = 16;
 /// The authoritative graph and the actor's fail-closed commit state.
 struct ActorGraph {
     graph: Graph,
+    // Only names are indexed. Read the metadata from the authoritative graphs.
+    version_members: std::collections::BTreeSet<String>,
     stopped: bool,
     stop_reason: Option<String>,
     #[cfg(test)]
@@ -334,6 +336,16 @@ impl Drop for SaveDirectories {
 /// hand out reads of a torn index. An indeterminate commit stops the actor the same way.
 fn actor_loop(graph: Graph, mut rx: mpsc::UnboundedReceiver<Job>) {
     let mut graph = ActorGraph {
+        version_members: graph
+            .named()
+            .iter()
+            .filter_map(|(name, _)| match name {
+                oxrdf::Term::NamedNode(n) if n.as_str().starts_with(super::history::VERSIONS) => {
+                    Some(n.as_str().to_owned())
+                }
+                _ => None,
+            })
+            .collect(),
         graph,
         stopped: false,
         stop_reason: None,
@@ -1137,8 +1149,15 @@ impl SparqClient for EmbeddedSparqClient {
         // DROP SILENT the resource's whole named graph (idempotent on an absent graph) — the SAME
         // `update_delete_resource` builder. Atomic single-op.
         let u = sparql::update_delete_resource(iri)?;
+        let member = iri
+            .starts_with(super::history::VERSIONS)
+            .then(|| iri.to_owned());
         self.dispatch(move |graph| {
-            commit(graph, &u, "delete_meta")
+            commit(graph, &u, "delete_meta")?;
+            if let Some(member) = member {
+                graph.version_members.remove(&member);
+            }
+            Ok(())
         })
         .await
     }
@@ -1163,9 +1182,8 @@ impl SparqClient for EmbeddedSparqClient {
         let mut u = sparql::update_delete_resource_with_parent(iri, parent)?;
         let iri = iri.to_string();
         self.dispatch(move |graph| {
-            let mut version_keys = Vec::new();
-            for v in history_ops::versions(graph, Some(&iri))? {
-                version_keys.push(v.meta.blob_key);
+            let versions = history_ops::versions(graph, Some(&iri))?;
+            for v in &versions {
                 u.push_str("; ");
                 u.push_str(&sparql::update_delete_resource(&v.member)?);
             }
@@ -1178,9 +1196,10 @@ impl SparqClient for EmbeddedSparqClient {
                 Err(e) => return Err(e),
             };
             commit(graph, &u, "delete_resource")?;
+            graph.version_members.remove(&iri);
             Ok(super::history::RetiredResource {
                 live_key: key,
-                version_keys,
+                version_keys: history_ops::retire(graph, versions),
             })
         })
         .await

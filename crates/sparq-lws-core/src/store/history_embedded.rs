@@ -36,10 +36,15 @@ fn meta_update(member: &str, meta: &ResourceMeta) -> Result<String, SparqError> 
 fn copy_body(from: &str, to: &str) -> Result<String, SparqError> {
     Ok(format!("INSERT {{ GRAPH {} {{ ?s ?p ?o }} }} WHERE {{ GRAPH {} {{ ?s ?p ?o }} FILTER (?s != <{}> && !STRSTARTS(STR(?p), {})) }}",sparql::iri(to)?,sparql::iri(from)?,sparql::s_record(),sparql::literal(sparql::PSS_NS)))
 }
+#[cfg(test)]
+thread_local! {
+    // Count the named graphs available to the actual history query, before filtering.
+    pub(super) static RECORD_GRAPHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn records(
     graph: &sparq_core::Graph,
     trash: bool,
-    original: Option<&str>,
     before: Option<SystemTime>,
     limit: Option<usize>,
     member: Option<&str>,
@@ -49,14 +54,6 @@ fn records(
     } else {
         history::VERSIONS
     };
-    let filter = original
-        .map(|o| {
-            format!(
-                "FILTER STRSTARTS(STR(?member), {})",
-                sparql::literal(&history::version_dir(o))
-            )
-        })
-        .unwrap_or_default();
     let extra = if trash {
         "?s <urn:pss:index#trashedAt> ?at ; <urn:pss:index#deleterCouldRead> ?read . OPTIONAL { ?s <urn:pss:index#deletedBy> ?by }"
     } else {
@@ -70,7 +67,7 @@ fn records(
         .map(|m| sparql::iri(m).map(|iri| format!("BIND({iri} AS ?member)")))
         .transpose()?
         .unwrap_or_default();
-    let q = format!("SELECT ?member ?original ?ct ?bk ?etag ?mod ?appendSeq ?order ?at ?read ?by WHERE {{ {bind} GRAPH {named_graph} {{ ?s <urn:pss:index#original> ?original ; <urn:pss:index#contentType> ?ct ; <urn:pss:index#blobKey> ?bk ; <urn:pss:index#etag> ?etag . OPTIONAL {{ ?s <urn:pss:index#modified> ?mod }} OPTIONAL {{ ?s <urn:pss:index#appendSeq> ?appendSeq }} {extra} }} FILTER STRSTARTS(STR(?member), {}) {filter} }}", sparql::literal(prefix));
+    let q = format!("SELECT ?member ?original ?ct ?bk ?etag ?mod ?appendSeq ?order ?at ?read ?by WHERE {{ {bind} GRAPH {named_graph} {{ ?s <urn:pss:index#original> ?original ; <urn:pss:index#contentType> ?ct ; <urn:pss:index#blobKey> ?bk ; <urn:pss:index#etag> ?etag . OPTIONAL {{ ?s <urn:pss:index#modified> ?mod }} OPTIONAL {{ ?s <urn:pss:index#appendSeq> ?appendSeq }} {extra} }} FILTER STRSTARTS(STR(?member), {}) }}", sparql::literal(prefix));
     let mut q = q;
     if let Some(before) = before {
         let date = timestamp::to_xsd_datetime(before)
@@ -95,6 +92,8 @@ fn records(
     if let Some(limit) = limit {
         q.push_str(&format!(" LIMIT {limit}"));
     }
+    #[cfg(test)]
+    RECORD_GRAPHS.with(|count| count.set(count.get() + graph.named().len()));
     sparq_engine::query(graph, &q).map_err(|e| engine_err("history/read", e))
 }
 fn cell(r: &sparq_engine::QueryResult, row: &[Option<oxrdf::Term>], name: &str) -> Option<String> {
@@ -120,25 +119,38 @@ fn row_meta(
     })
 }
 pub(super) fn versions(
-    graph: &sparq_core::Graph,
+    graph: &ActorGraph,
     original: Option<&str>,
 ) -> Result<Vec<VersionEntry>, SparqError> {
-    versions_selected(graph, original, None)
+    let Some(original) = original else {
+        return versions_selected(graph, None);
+    };
+    // The version directory defines ownership even when the stored original differs.
+    // The engine's general prefix index is invalidated on each graph insertion/drop.
+    // Seek in the actor's ordered names instead, then fork only those exact graphs.
+    let prefix = history::version_dir(original);
+    let names: Vec<_> = graph
+        .version_members
+        .range(prefix.clone()..)
+        .take_while(|name| name.starts_with(&prefix))
+        .map(|name| oxrdf::NamedNode::new_unchecked(name).into())
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    versions_selected(&graph.fork_scoped(&names), None)
 }
 pub(super) fn version_entry(
     graph: &sparq_core::Graph,
     member: &str,
 ) -> Result<Option<VersionEntry>, SparqError> {
-    Ok(versions_selected(graph, None, Some(member))?
-        .into_iter()
-        .next())
+    Ok(versions_selected(graph, Some(member))?.into_iter().next())
 }
 fn versions_selected(
     graph: &sparq_core::Graph,
-    original: Option<&str>,
     member: Option<&str>,
 ) -> Result<Vec<VersionEntry>, SparqError> {
-    let r = records(graph, false, original, None, None, member)?;
+    let r = records(graph, false, None, None, member)?;
     let mut entries = Vec::new();
     for row in &r.rows {
         entries.push(VersionEntry {
@@ -166,7 +178,7 @@ fn trash_selected(
     graph: &sparq_core::Graph,
     member: Option<&str>,
 ) -> Result<Vec<TrashEntry>, SparqError> {
-    let r = records(graph, true, None, None, None, member)?;
+    let r = records(graph, true, None, None, member)?;
     let mut entries = Vec::new();
     for row in &r.rows {
         entries.push(TrashEntry {
@@ -185,6 +197,17 @@ fn trash_selected(
     entries.sort_by_key(|e| e.fields.trashed_at);
     Ok(entries)
 }
+/// Remove only committed drops from the actor's index and return their blob keys.
+pub(super) fn retire(graph: &mut ActorGraph, entries: Vec<VersionEntry>) -> Vec<String> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            graph.version_members.remove(&entry.member);
+            entry.meta.blob_key
+        })
+        .collect()
+}
+
 pub(super) fn replace(
     graph: &mut ActorGraph,
     iri: &str,
@@ -200,25 +223,25 @@ pub(super) fn replace(
         Err(e) => return Err(e),
     };
     let mut updates = vec![];
-    let mut pruned_keys = Vec::new();
-    if let Some(old) = old {
-        let entries = versions(graph, Some(iri))?;
-        let order = entries
+    let mut pruned = Vec::new();
+    if let Some(old) = &old {
+        pruned = versions(graph, Some(iri))?;
+        let order = pruned
             .iter()
             .map(|v| v.order)
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        for entry in entries.iter().take(
-            entries
+        pruned.truncate(
+            pruned
                 .len()
                 .saturating_add(1)
                 .saturating_sub(fields.max_versions),
-        ) {
+        );
+        for entry in &pruned {
             updates.push(sparql::update_delete_resource(&entry.member)?);
-            pruned_keys.push(entry.meta.blob_key.clone());
         }
-        updates.push(meta_update(member, &old)?);
+        updates.push(meta_update(member, old)?);
         updates.push(field_update(
             member,
             &[
@@ -229,14 +252,20 @@ pub(super) fn replace(
     }
     updates.push(meta_update(iri, &meta)?);
     commit(graph, &updates.join(";\n"), "replace_meta_retaining")?;
+    let pruned_keys = retire(graph, pruned);
+    if old.is_some() && member.starts_with(history::VERSIONS) {
+        graph.version_members.insert(member.to_owned());
+    }
     Ok(pruned_keys)
 }
-fn rekey_versions(
-    graph: &sparq_core::Graph,
+fn commit_rekey(
+    graph: &mut ActorGraph,
     from: &str,
     to: &str,
-) -> Result<Vec<String>, SparqError> {
-    let mut updates = Vec::new();
+    mut updates: Vec<String>,
+    op: &str,
+) -> Result<(), SparqError> {
+    let mut moved = Vec::new();
     for entry in versions(graph, Some(from))? {
         let member = history::rekey_member(&entry.member, to);
         updates.push(meta_update(&member, &entry.meta)?);
@@ -248,8 +277,14 @@ fn rekey_versions(
             ],
         )?);
         updates.push(sparql::update_delete_resource(&entry.member)?);
+        moved.push((entry.member, member));
     }
-    Ok(updates)
+    commit(graph, &updates.join(";\n"), op)?;
+    for (old, new) in moved {
+        graph.version_members.remove(&old);
+        graph.version_members.insert(new);
+    }
+    Ok(())
 }
 pub(super) fn move_to_trash(
     graph: &mut ActorGraph,
@@ -263,7 +298,7 @@ pub(super) fn move_to_trash(
     let meta = meta_from_result(&r)?;
     let at = timestamp::to_xsd_datetime(fields.trashed_at)
         .ok_or_else(|| SparqError::Backend("invalid trash date".into()))?;
-    let mut updates = vec![
+    let updates = vec![
         meta_update(member, &meta)?,
         field_update(
             member,
@@ -277,8 +312,7 @@ pub(super) fn move_to_trash(
         copy_body(iri, member)?,
         sparql::update_delete_resource_with_parent(iri, parent)?,
     ];
-    updates.extend(rekey_versions(graph, iri, member)?);
-    commit(graph, &updates.join(";\n"), "move_to_trash")
+    commit_rekey(graph, iri, member, updates, "move_to_trash")
 }
 pub(super) fn restore(
     graph: &mut ActorGraph,
@@ -297,13 +331,12 @@ pub(super) fn restore(
     }
     let t = trash_entry(graph, member)?.ok_or(SparqError::NotFound)?;
     let create = sparql::update_create_child_meta(parent, target, &t.meta, &next_nonce(), None)?;
-    let mut updates = vec![
+    let updates = vec![
         create,
         copy_body(member, target)?,
         sparql::update_delete_resource(member)?,
     ];
-    updates.extend(rekey_versions(graph, member, target)?);
-    commit(graph, &updates.join(";\n"), "restore_from_trash")
+    commit_rekey(graph, member, target, updates, "restore_from_trash")
 }
 
 pub(super) fn expired(
@@ -314,7 +347,7 @@ pub(super) fn expired(
 ) -> Result<Vec<history::ExpiredEntry>, SparqError> {
     let mut entries = Vec::new();
     for (trash, before) in [(false, versions_before), (true, trash_before)] {
-        let r = records(graph, trash, None, Some(before), Some(limit), None)?;
+        let r = records(graph, trash, Some(before), Some(limit), None)?;
         for row in &r.rows {
             let at = cell(&r, row, if trash { "at" } else { "mod" })
                 .and_then(|s| timestamp::from_xsd_datetime(&s))
