@@ -101,6 +101,7 @@ thread_local! {
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
+    static LITERAL_KEY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -464,6 +465,9 @@ fn numeric_key(value: f64) -> JKey {
 /// Shared by stored and constant literals after numeric and temporal handling.
 /// The evaluator compares the language tag independently of the base direction.
 fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey {
+    #[cfg(test)]
+    LITERAL_KEY_CALLS.set(LITERAL_KEY_CALLS.get() + 1);
+
     if let Some(tag) = lang {
         return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
     }
@@ -1776,14 +1780,26 @@ mod tests {
         assert_eq!(key_of(&g, id_of("-0.0")), key_of(&g, dict::INLINE_BASE));
         // Stored strings and literal scan seeds reuse the same interned key.
         let string = id_of("\"str\"");
+        LITERAL_KEY_CALLS.set(0);
         assert_eq!(key_of(&g, string), JKey::Term(string));
+        assert_eq!(
+            LITERAL_KEY_CALLS.get(),
+            0,
+            "stored strings skip literal_key"
+        );
         assert_eq!(
             constant_key(string, &Literal::new_simple_literal("str")),
             JKey::Term(string)
         );
         assert_eq!(key_of(&g, id_of("\"tag\"")), JKey::LangLit("en".to_string(), "tag".to_string()));
         // Well-formed booleans key by value: "true" and "1" agree.
+        LITERAL_KEY_CALLS.set(0);
         assert_eq!(key_of(&g, id_of("\"true\"")), JKey::Bool(true));
+        assert_eq!(
+            LITERAL_KEY_CALLS.get(),
+            1,
+            "stored booleans use literal_key"
+        );
         assert_eq!(key_of(&g, id_of("\"1\"^^<http://www.w3.org/2001/XMLSchema#boolean>")), JKey::Bool(true));
         // Value-comparable temporals are the Hard class.
         assert_eq!(key_of(&g, id_of("2020-01-01T00:00:00Z")), JKey::Hard);

@@ -35,7 +35,7 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 - **`build` / `query-mmap`** — build an on-disk index once, then query it memory-mapped
   without loading the dataset into RAM.
 - **`memstat <file> <format> [compressed]`** reports graph heap and Linux post-load and peak RSS.
-  Load time includes mimalloc collection. Small raw graphs without named graphs skip the forced purge.
+  With the default allocator, load time includes mimalloc collection. Only small raw loads of the default graph skip the forced purge.
 - **`bench` / `bench-mmap`** run each `*.rq` in a directory N times, printing one TSV row per query.
   Add `--json <path>` for the same results in the benchmark catalog format (`name`, `rows`,
   `min_micros` across runs). Timings depend on the host. Keep them out of commits.
