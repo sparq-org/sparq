@@ -12,9 +12,9 @@ Each log resource begins with a fixed envelope: a four-byte update or snapshot
 marker, a big-endian millisecond timestamp and a big-endian ordering suffix,
 followed by a Yjs v1 update. Loading orders envelopes, selects the newest
 snapshot and applies updates at or after its timestamp. Names are only hints.
-When an update write reports an error, the relay checks its envelope key
-against the log before retrying. It keeps the key while capacity blocks a
-retry and reserves space for newer edits separately.
+After a write error the relay checks the log and rereads any known files
+omitted from the listing. A retry keeps the same envelope key while that
+revision remains replayable. Newer edits reserve space separately.
 Compaction checks writer authority before reading the log and backs off without
 progress. Reload reads outside the room lock and retains concurrently recorded
 files. Compaction confirms snapshot creation before deleting any folded resources.

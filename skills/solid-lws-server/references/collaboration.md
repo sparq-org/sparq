@@ -72,19 +72,19 @@ LWS creator metadata records the author; Solid retains the same server metadata
 beside the binary resource. A failed flush remains queued, with exponential
 retry delays capped at thirty seconds while the room remains live. Before retrying
 a failed create, the relay refreshes the log listing and matches the attempted
-update by its envelope timestamp and suffix. A matching record clears only the
-confirmed batch revision; newer queued edits remain pending. Records older than
-the current snapshot cutoff must still be persisted again. A failed refresh keeps
-the batch queued and backs off without another create. Reconciliation runs before
-the replay and file capacity checks; an already stored batch needs no extra copy.
-If a listing omits the attempted update and another copy would exceed a replay
-or file bound, the relay keeps the envelope key and checks again after backoff.
+update by its envelope timestamp and suffix. If the listing omits a known file,
+the relay reads it by name. A readable log file counts once. `RoomStore::read`
+reports `Fault::NotFound` for confirmed absence. An inconclusive read or failed
+listing keeps the batch queued and delays another attempt. Reconciliation runs
+before the replay and file capacity checks, so a confirmed batch needs no extra
+copy. Newer queued edits remain pending.
 A persistence retry must still pass the ordinary access check. Internal create notifications
 bring log-mode appends into live rooms; no periodic container scan is used.
-Queued updates are timestamped at least as late as the newest observed log header
-when flushed, including after a snapshot arrives during a retry. If a newer
-snapshot arrives during a successful create, the batch remains queued and is
-persisted again at or after that snapshot's timestamp.
+The first flush of a revision uses a timestamp at least as late as the newest
+observed log header. The relay keeps that envelope key across capacity delays
+and failed retries so it can still recognize the original write. If a snapshot
+advances the cutoff past the update's timestamp, the batch remains queued and
+is persisted again at or after the new cutoff, even if the create succeeded.
 
 Every log resource has a 16-byte envelope before its Yjs v1 payload. The first
 four bytes identify an update (`JYU1`) or snapshot (`JYS1`); the next eight hold

@@ -37,6 +37,7 @@ pub trait Authorizer: Send + Sync + 'static {
 #[async_trait]
 pub trait RoomStore: Send + Sync + 'static {
     async fn list(&self, room: &str) -> Result<Vec<String>, Fault>;
+    /// Return `Fault::NotFound` only when the resource is confirmed absent.
     async fn read(&self, file: &str) -> Result<Vec<u8>, Fault>;
     /// Ordinary member creation attributed to `agent`; return only after confirmed creation.
     async fn create(&self, room: &str, agent: &Agent, file: &LogFile) -> Result<String, Fault>;
@@ -122,7 +123,6 @@ struct Peer {
     end: tokio::sync::watch::Sender<Option<Fault>>,
 }
 
-#[derive(Clone)]
 struct Pending {
     update: Vec<u8>,
     revision: u64,
@@ -450,7 +450,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
     async fn open_room(&self, name: &str) -> Result<Arc<Mutex<Room>>, Fault> {
         // Subscribe before listing so an overlapping committed append cannot be missed.
         let changes = self.0.changes.subscribe(name);
-        let loaded = self.read_room(name).await?;
+        let loaded = self.read_room(name, &HashSet::new()).await?;
         let room = Arc::new(Mutex::new(Room {
             doc: Document::new(loaded.state)?,
             peers: HashMap::new(),
@@ -475,19 +475,26 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         Ok(room)
     }
 
-    async fn read_room(&self, room: &str) -> Result<Loaded, Fault> {
+    async fn read_room(&self, room: &str, known: &HashSet<String>) -> Result<Loaded, Fault> {
         let files = self.0.backend.list(room).await?;
         if files.len() > self.0.limits.max_log_files {
             return Err(Fault::Capacity);
         }
+        let listed: HashSet<_> = files.into_iter().collect();
         let mut decoded = Vec::new();
         let mut logs = HashMap::new();
         let mut cutoff = None;
         let mut bytes = 0usize;
         let mut newest = 0;
         let mut update_files = 0;
-        for name in files {
-            let body = self.0.backend.read(&name).await?;
+        // A notification can precede listing visibility. Recheck omitted names
+        // before releasing their reservations or retrying an observed create.
+        for name in listed.union(known) {
+            let body = match self.0.backend.read(name).await {
+                Ok(body) => body,
+                Err(Fault::NotFound) if !listed.contains(name) => continue,
+                Err(error) => return Err(error),
+            };
             if !body.starts_with(b"JYU1") && !body.starts_with(b"JYS1") {
                 continue;
             }
@@ -504,7 +511,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 cutoff = cutoff.max(Some((file.millis, file.nonce)));
             }
             logs.insert(
-                name,
+                name.clone(),
                 Retained {
                     kind: file.kind,
                     key: (file.millis, file.nonce),
@@ -965,14 +972,15 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 }
                 continue;
             }
-            let (batch, bytes) = {
+            let (revision, file, bytes) = {
                 let guard = &mut *room.lock().await;
                 let Some(batch) = guard.pending.get_mut(&agent) else {
                     continue;
                 };
-                if batch.failed.is_some_and(|failed| {
-                    failed.covers(batch.revision, guard.cutoff) && failed.in_log(&guard.files)
-                }) {
+                let retry = batch
+                    .failed
+                    .filter(|failed| failed.covers(batch.revision, guard.cutoff));
+                if retry.is_some_and(|failed| failed.in_log(&guard.files)) {
                     guard.pending.remove(&agent);
                     continue;
                 }
@@ -986,23 +994,25 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                     }
                     continue;
                 }
+                // Stamp the queued file once. A second failure must still match
+                // the first attempt unless a newer snapshot rules out replay.
+                if retry.is_none() {
+                    batch.file.millis = millis().max(batch.file.millis).max(guard.newest_ms);
+                }
                 batch.failed = None;
-                let mut batch = batch.clone();
-                // Preserve replay ordering after a snapshot arrives while an update is queued.
-                batch.file.millis = millis().max(batch.file.millis).max(guard.newest_ms);
                 guard.flushing = Some((agent.clone(), batch.revision, bytes));
-                (batch, bytes)
+                (batch.revision, batch.file.clone(), bytes)
             };
-            let created = self.0.backend.create(name, &agent, &batch.file).await;
+            let created = self.0.backend.create(name, &agent, &file).await;
             let mut guard = room.lock().await;
             guard.flushing = None;
-            let file = match created {
-                Ok(file) => file,
+            let path = match created {
+                Ok(path) => path,
                 Err(_) => {
                     if let Some(held) = guard.pending.get_mut(&agent) {
                         held.failed = Some(FailedCreate {
-                            revision: batch.revision,
-                            key: (batch.file.millis, batch.file.nonce),
+                            revision,
+                            key: (file.millis, file.nonce),
                             bytes,
                         });
                         held.back_off();
@@ -1010,12 +1020,8 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                     continue;
                 }
             };
-            Self::retain(&mut guard, file, &batch.file);
-            if guard
-                .cutoff
-                .is_some_and(|cutoff| batch.file.millis < cutoff.0)
-            {
-                let cutoff = guard.cutoff.unwrap();
+            Self::retain(&mut guard, path, &file);
+            if let Some(cutoff) = guard.cutoff.filter(|cutoff| file.millis < cutoff.0) {
                 if let Some(held) = guard.pending.get_mut(&agent) {
                     held.file.millis = held.file.millis.max(cutoff.0);
                     held.retry = Instant::now();
@@ -1025,7 +1031,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             if guard
                 .pending
                 .get(&agent)
-                .is_some_and(|p| p.revision == batch.revision)
+                .is_some_and(|p| p.revision == revision)
             {
                 guard.pending.remove(&agent);
             }
@@ -1081,7 +1087,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
 
     async fn reload(&self, name: &str, room: &Arc<Mutex<Room>>) -> Result<(), Fault> {
         let started: HashSet<_> = room.lock().await.files.keys().cloned().collect();
-        let mut loaded = self.read_room(name).await?;
+        let mut loaded = self.read_room(name, &started).await?;
         let mut guard = room.lock().await;
         // Retain files committed and recorded after this read's starting inventory.
         for (file, retained) in &guard.files {
