@@ -2983,43 +2983,6 @@ mod tests {
     }
 
     #[test]
-    fn pattern_source_keeps_values_probes_in_the_input_graph() {
-        let graph = Graph::load_str(
-            "@prefix : <urn:> .
-             :a :p :x . :b :p :y ; :edge :old, :new . :c :p :z .
-             :x :q :t . :y :q :t . :z :q :t .
-             :new :label :v ; :self :new, :old . :old :label :v ; :self :old .",
-            "turtle",
-        )
-        .unwrap();
-        // Only the outer :edge scan reads the delta. The input needs both
-        // full-graph indexes and a VALUES probe to stay within two rows.
-        let edge = ["urn:b", "urn:edge", "urn:new"].map(|iri| {
-            graph
-                .id_of(&Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap()))
-                .unwrap()
-        });
-        let source = sparq_core::store::TripleStore::from_triples(vec![edge]);
-        let input = source_input("?s <urn:p> ?m . ?m <urn:q> <urn:t> . VALUES ?s { <urn:b> }");
-        let result = query_bgp_with_pattern_source(
-            &graph,
-            &source_patterns("?s <urn:edge> ?o . ?o <urn:label> ?label . ?o <urn:self> ?o"),
-            (0, &source),
-            Some(&input),
-            &QueryBudget {
-                max_rows: Some(2),
-                ..QueryBudget::unlimited()
-            },
-        )
-        .unwrap();
-        assert_source_iris(
-            &result,
-            ["s", "m", "o", "label"],
-            &[["urn:b", "urn:y", "urn:new", "urn:v"]],
-        );
-    }
-
-    #[test]
     fn pattern_source_charges_deferred_input_before_a_selective_join() {
         let graph = Graph::load_str(
             "@prefix : <urn:> . :a :p :x, :y . :x :q :z . :other :q :b, :c .",

@@ -318,7 +318,7 @@ fn instantiate_templates(
     insert: &[QuadPattern],
     pattern: &spargebra::algebra::GraphPattern,
 ) -> Result<(Vec<SlotTriple>, Vec<SlotTriple>), String> {
-    let result = crate::exec::eval_select(active, pattern)?;
+    let result = crate::exec::eval_where(active, pattern)?;
     let cols: FxHashMap<Variable, usize> =
         result.vars.iter().enumerate().map(|(i, v)| (v.clone(), i)).collect();
     let mut dels: Vec<SlotTriple> = Vec::new();

@@ -521,16 +521,37 @@ fn try_seed_right(
 
     // A stored blank node cannot be represented by TermPattern::BlankNode,
     // which denotes an existential variable. Bind flat BGP scan slots by id.
-    let Some(patterns) = seedable_bgp(right) else {
+    // Structural triple-term patterns require their own decomposition. Cycles
+    // need the ordinary trie planner to avoid large binary intermediates.
+    let GraphPattern::Bgp { patterns } = right else {
         return Ok(None);
     };
-    // Keep the original anti-join plan under a working-set cap. A single
-    // scan can only shrink, and the IRI substitution above is unaffected.
+    // Re-estimating a join after binding a key can put a many-to-many
+    // join before a selective scan, even within a connected component.
+    // Keep the original plan under a working-set cap. A single scan can
+    // only shrink, and the existing IRI substitution above is unaffected.
     if patterns.len() > 1 && budget::working_set_limited() {
         return Ok(None);
     }
-    let keys = correlations.iter().zip(key).map(|(c, &id)| (&c.inner_var, id));
-    eval_seeded_bgp(graph, local, right, patterns, keys).map(Some)
+    if patterns.iter().any(has_quoted_triple_term) || !bgp_uses_binary(patterns) {
+        return Ok(None);
+    }
+    let mut seeds = SmallVec::<[(&Variable, Id); 2]>::new();
+    for (c, &id) in correlations.iter().zip(key) {
+        // Only graph ids can be used as index keys. A missing term makes
+        // the pattern unsatisfiable, just like any other absent constant.
+        let id = if is_local(id) {
+            graph.id_of(local.term(id)).unwrap_or(NO_ID)
+        } else {
+            id
+        };
+        seeds.push((&c.inner_var, id));
+    }
+    eval_operator(graph, right, &seeds, || {
+        budget::check(0)?;
+        eval_bgp_binary_seeded(graph, patterns, &[], &seeds)
+    })
+    .map(Some)
 }
 
 /// How to fill each `out_vars` slot in a merged (left ⊕ right) candidate row.

@@ -238,24 +238,6 @@ fn capped_optional_probe_keeps_late_matches() {
 }
 
 #[test]
-fn final_slice_seeds_both_values_and_optional_scans() {
-    // Neither the full left block nor the unseeded right fits in one row.
-    let g = load(":a :name 1,2 ; :tag 3,4 ; :r 5 . :b :r 6 .");
-    let body = "?s :name ?n ; :tag ?t . VALUES ?s { :a } OPTIONAL { ?s :r ?v }";
-    assert_optional_first(&g, body, 1, "v", oxrdf::Literal::from(5).into());
-}
-
-#[test]
-fn capped_optional_probe_keeps_late_values_matches() {
-    // Only the second copy of the first name matches the outer VALUES.
-    // Restarting with the full name scan would exceed the budget.
-    let g = load(":a :name 1,2,3,4,5 ; :r 6 .");
-    let body = "?s :name ?n VALUES (?s ?k) { (:a 1) (:a 2) }
-                OPTIONAL { ?s :r ?v } VALUES ?k { 2 }";
-    assert_optional_first(&g, body, 2, "k", oxrdf::Literal::from(2).into());
-}
-
-#[test]
 fn capped_optional_seeds_small_scan_that_exceeds_byte_budget() {
     // The two-column scan is small in rows, but only the seeded scan
     // and the single three-column solution fit in the byte budget.

@@ -126,36 +126,33 @@ fn estimate_flat(
                 let mut total = 0.0;
                 for &id in ids {
                     let bound = prepare_bgp_seeded(graph, patterns, &[(plan.var, id)])?;
-                    total += visit_goo_order(graph, &bound, |_, _| {});
+                    total += estimate_binary(graph, &bound);
                 }
                 return Ok(total);
             }
         }
     }
-    Ok(visit_goo_order(graph, &prepared, |_, _| {}))
+    Ok(estimate_binary(graph, &prepared))
 }
 
-/// Replay the greedy order without materializing intermediate relations.
-/// EXPLAIN needs its final estimate. Capped probes also need to know
-/// whether each scan connects to the previous scans.
-pub(super) fn visit_goo_order(graph: &Graph, prepared: &[Prepared], mut visit: impl FnMut(usize, bool)) -> f64 {
+#[cfg(feature = "explain-json")]
+fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
     let mut cs_ctx = CsCtx::new(prepared);
+    let seed = goo_seed(prepared);
+    let mut cur_card = prepared[seed].est as f64;
+    let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     let mut done = vec![false; prepared.len()];
-    let mut var_ndv = FxHashMap::default();
-    let mut i = goo_seed(prepared);
-    let mut connected = false;
-    let mut card = prepared[i].est as f64;
-    for step in 0..prepared.len() {
-        visit(i, connected);
-        if step + 1 == prepared.len() {
-            break;
-        }
+    done[seed] = true;
+    cs_ctx.note_done(seed);
+    record_pattern_ndv(graph, prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
+    for _ in 2..=prepared.len() {
+        let (i, new_card, _connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        cur_card = new_card;
         done[i] = true;
         cs_ctx.note_done(i);
-        record_pattern_ndv(graph, prepared, i, card, &mut var_ndv, &cs_ctx);
-        (i, card, connected) = goo_pick(graph, prepared, &done, &var_ndv, card, &cs_ctx);
+        record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    card.max(0.0)
+    cur_card.max(0.0)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.
@@ -296,8 +293,6 @@ pub(crate) fn goo_pick(
     cur_card: f64,
     cs: &CsCtx,
 ) -> (usize, f64, bool) {
-    #[cfg(test)]
-    bind_join_run_grouping::GOO_PICKS.with(|n| n.set(n.get() + 1));
     let mut best: Option<(usize, f64)> = None;
     for i in 0..prepared.len() {
         if done[i] {
@@ -346,8 +341,6 @@ pub(crate) fn goo_pick(
 /// the pattern's cardinality (an upper bound) when the predicate is unbound or the
 /// other terminal is bound (so the column is effectively keyed).
 pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est: usize) -> f64 {
-    #[cfg(test)]
-    bind_join_run_grouping::NDV_LOOKUPS.with(|n| n.set(n.get() + 1));
     let est = (est as f64).max(1.0);
     #[cfg(feature = "persistent-stats")]
     if let Some(ndv) = id_pat[1].and_then(|pid| crate::stats::predicate_ndv(pid, pos)) {
@@ -383,7 +376,7 @@ pub(super) fn eval_bgp_dp(
     cfg: crate::dp::DpConfig,
 ) -> Option<Bindings> {
     let n = prepared.len();
-    if !crate::dp::can_plan(n, cfg.max_subgraphs) {
+    if !(2..=63).contains(&n) {
         return None;
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern

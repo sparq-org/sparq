@@ -222,25 +222,6 @@ pub(crate) fn with_budget<T>(b: &QueryBudget, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-fn row_bytes(width_in_ids: usize) -> usize {
-    width_in_ids.max(1).saturating_mul(BYTES_PER_ID)
-}
-
-/// Check a proposed reorder without setting the sticky failure flag.
-/// The original plan may skip this table entirely. Interning a new term
-/// could trip the year limit or reduce the bytes available to the scan.
-pub(super) fn can_materialize_early(rows: usize, width: usize, adds_terms: impl FnOnce() -> bool) -> bool {
-    let mut limits = ACTIVE.with(Cell::get);
-    if rows > limits.max_rows {
-        return false;
-    }
-    if limits.max_bytes == usize::MAX && limits.temporal_year_range.is_none() {
-        return true;
-    }
-    limits.byte_width = row_bytes(width);
-    limits.bytes(rows) <= limits.max_bytes && !adds_terms()
-}
-
 /// (sq-s5is) Sets the per-row byte width (= `width_in_ids ×
 /// BYTES_PER_ID`) of the working set the next row-count checks price. Called once
 /// per operator with that operator's output arity, so a check on `rows` correctly
@@ -253,7 +234,7 @@ pub(crate) fn set_width(width_in_ids: usize) -> usize {
         let mut a = c.get();
         let prev = a.byte_width;
         if a.on {
-            a.byte_width = row_bytes(width_in_ids);
+            a.byte_width = width_in_ids.max(1).saturating_mul(BYTES_PER_ID);
             c.set(a);
         }
         prev
@@ -552,16 +533,11 @@ pub(in crate::exec) fn fail_capacity(reason: EvaluationCapacity) -> Result<(), S
     Err(format!("query evaluation capacity exceeded ({reason})"))
 }
 
-/// Planning may inspect a term that evaluation will never reach.
-pub(super) fn temporal_fits(value: &str, datatype: &str) -> bool {
-    ACTIVE.with(|a| a.get().temporal_year_range).is_none_or(|(min, max)| {
-        sparq_core::temporal::year_within_capacity(value, datatype, min, max)
-    })
-}
-
 pub(in crate::exec) fn check_temporal(value: &str, datatype: &str) -> Result<(), String> {
-    if !temporal_fits(value, datatype) {
-        return fail_capacity(EvaluationCapacity::TemporalYear);
+    if let Some((min, max)) = ACTIVE.with(|a| a.get().temporal_year_range) {
+        if !sparq_core::temporal::year_within_capacity(value, datatype, min, max) {
+            return fail_capacity(EvaluationCapacity::TemporalYear);
+        }
     }
     Ok(())
 }

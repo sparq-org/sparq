@@ -75,7 +75,7 @@ pub fn construct_prepared_with_budget_detailed(
             crate::exec::budget::with_query_budget(budget, semantics, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
-                    let solutions = crate::exec::eval_select(graph, pattern)?;
+                    let solutions = crate::exec::eval_where(graph, pattern)?;
                     instantiate(template, &solutions, graph)
                 })();
                 // Read the owning frame before its guard restores parent state.
@@ -132,7 +132,7 @@ pub fn describe_prepared_with_budget_detailed(
             crate::exec::budget::with_query_budget(budget, semantics, || {
                 let _query_base = crate::exec::set_query_base(q.base_iri().map(|b| b.as_str()));
                 let result = (|| {
-                    let solutions = crate::exec::eval_select(graph, pattern)?;
+                    let solutions = crate::exec::eval_where(graph, pattern)?;
                     cbd(graph, &solutions)
                 })();
                 result.map_err(|message| crate::exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))

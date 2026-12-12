@@ -1,6 +1,30 @@
 use super::*;
 
+// Reorder only a complete SELECT. A nested join can feed a slice, an
+// expression or a SERVICE call, where even the order of matches matters.
+fn select_bindings(graph: &Graph, local: &mut LocalVocab, pattern: &GraphPattern) -> Result<Bindings, String> {
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let GraphPattern::Join { left, right } = inner.as_ref() {
+            if can_seed_focus(graph, left, right) {
+                // Use the ordinary leading-VALUES path, including its grouping
+                // of duplicate IRIs. Projection restores the requested columns.
+                let join = GraphPattern::Join { left: right.clone(), right: left.clone() };
+                return eval_modified(graph, local, &join).map(|b| project_bindings(b, variables));
+            }
+        }
+    }
+    eval_modified(graph, local, pattern)
+}
+
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
+    let mut local = LocalVocab::for_dataset(graph);
+    let bindings = select_bindings(graph, &mut local, pattern)?;
+    materialise_select(graph, &local, bindings)
+}
+
+// CONSTRUCT, DESCRIBE and updates can also have a projected WHERE clause.
+// Keep the original solution sequence when instantiating their templates.
+pub(crate) fn eval_where(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
     materialise_select(graph, &local, bindings)
@@ -422,7 +446,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -623,7 +647,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         return Ok(n);
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }

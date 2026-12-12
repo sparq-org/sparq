@@ -46,8 +46,8 @@
 //! keeping `sparq-core` / `sparq-engine` lean when the feature is off (zero DP code
 //! compiles; the default native + wasm builds are byte-identical to the greedy-only
 //! build). When the feature IS compiled, DPccp runs **by default** on every thread
-//! for eligible BGPs within the `4096`-connected-subgraph budget. BGPs seeded
-//! with term IDs stay on the greedy path so later scans can use bind joins.
+//! for any BGP within the `4096`-connected-subgraph budget — no explicit install is
+//! required.
 //!
 //! To restore greedy GOO within a scoped call, use [`without_dp_planner`]. To set a
 //! budget different from the compiled-in default, use [`with_dp_planner_budget`].
@@ -68,11 +68,6 @@ const DEFAULT_MAX_SUBGRAPHS: usize = 4096;
 /// this the budget would trip first anyway. A BGP with more patterns than this is
 /// planned greedily.
 const MAX_PATTERNS: usize = 63;
-
-/// Check before allocating the query graph as well as at the planner boundary.
-pub(crate) fn can_plan(patterns: usize, max_subgraphs: usize) -> bool {
-    (3..=MAX_PATTERNS).contains(&patterns) && max_subgraphs != 0
-}
 
 /// Multiplier that derives the csg/cmp **pair** budget from `max_subgraphs`. The
 /// connected-subgraph count (the DP-table size) bounds `max_subgraphs`, but the number
@@ -523,7 +518,7 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     let n = qg.n;
-    if !can_plan(n, max_subgraphs) {
+    if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
         return None;
     }
     // `n <= MAX_PATTERNS` (63) after the guard above, so the shift never overflows and

@@ -5,94 +5,9 @@ use sparq_core::store::{Perm, BUILT};
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
-    pub(super) static NDV_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static GOO_PICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
-}
-
-#[test]
-fn two_scan_queries_need_no_distinct_value_estimates() {
-    let g = Graph::load_str(
-        "PREFIX : <urn:> :a :follows :b, :c . :b :city :x . :c :city :x . :d :city :y .",
-        "turtle",
-    )
-    .unwrap();
-    NDV_LOOKUPS.take();
-    let q = "PREFIX : <urn:> SELECT DISTINCT ?city WHERE { :a :follows/:city ?city } ORDER BY ?city";
-    let json = crate::query_json(&g, q).unwrap();
-    let results: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert_eq!(
-        results["results"]["bindings"],
-        serde_json::json!([{"city": {"type": "uri", "value": "urn:x"}}])
-    );
-    assert_eq!(NDV_LOOKUPS.take(), 0);
-
-    // Reverse the patterns so the smaller scan is the second one.
-    let q = "PREFIX : <urn:> SELECT ?s ?city WHERE { ?mid :city ?city . ?s :follows ?mid }";
-    let result = crate::query(&g, q).unwrap();
-    assert_eq!(result.len(), 2);
-    for row in result.rows {
-        assert_eq!(row[0].as_ref().unwrap().to_string(), "<urn:a>");
-        assert_eq!(row[1].as_ref().unwrap().to_string(), "<urn:x>");
-    }
-    assert_eq!(NDV_LOOKUPS.take(), 0);
-}
-
-#[test]
-fn selective_rank_declines_without_replaying_the_ordinary_order() {
-    let mut ttl = String::from("PREFIX : <urn:> :q0 :rank 1 .\n");
-    for i in 0..10 {
-        ttl.push_str(&format!(
-            ":p{i} :key :K ; :tag :g . :q{i} :key :L ; :tag :g . :z{i} :rank 2 .\n"
-        ));
-    }
-    let g = Graph::load_str(&ttl, "turtle").unwrap();
-    let q = "PREFIX : <urn:> SELECT ?p ?q WHERE {
-        ?p :key ?k ; :tag ?tag . ?q :tag ?tag ; :rank ?rank . VALUES ?k { :K }
-    }";
-    let prev = sip::set_enabled(false);
-    GOO_PICKS.take();
-    let ordinary = crate::query(&g, q).unwrap();
-    let baseline = GOO_PICKS.take();
-    sip::set_enabled(prev);
-    sip::reset_stats();
-    let actual = crate::query(&g, q).unwrap();
-    assert_eq!(ordinary.len(), 10);
-    assert_eq!(query_bag(actual), query_bag(ordinary));
-    assert!(!sip::stats().0);
-    // At most one dry run of the four scans. The ordinary plan starts
-    // with :rank and the seeded plan with :key, so their prefixes differ.
-    assert!(GOO_PICKS.take() <= baseline + 3);
-}
-
-#[test]
-fn capped_partial_keys_check_rank_before_crossing_tags() {
-    for n in [8, 32, 128] {
-        let mut ttl = String::from("PREFIX : <urn:> :q0 :rank 2 . :z :rank 1 .\n");
-        for i in 0..n {
-            ttl.push_str(&format!(
-                ":p{i} :key :K ; :tag :g . :q{i} :key :L ; :tag :g . :z{i} :rank 1 .\n"
-            ));
-        }
-        let g = Graph::load_str(&ttl, "turtle").unwrap();
-        let body = "{ ?p :key ?k ; :tag ?tag . ?q :tag ?tag ; :rank ?rank .
-                      VALUES (?rank ?k) { (1 :K) (2 UNDEF) } }";
-        // Only the wildcard row can match. Checking the common column alone
-        // lets the first group probe :rank for every pair of tagged subjects.
-        take_observed();
-        assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {body}")).unwrap());
-        let ask_probes = take_observed().1;
-        let q = format!("PREFIX : <urn:> SELECT ?p ?q WHERE {body} LIMIT 1");
-        let rows = crate::query(&g, &q).unwrap().rows;
-        let limit_probes = take_observed().1;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][1].as_ref().unwrap().to_string(), "<urn:q0>");
-        for probes in [ask_probes, limit_probes] {
-            assert!(probes <= 4 * n, "{probes} child scans for {n} pairs");
-        }
-    }
 }
 
 pub(super) fn observe_sort() {
@@ -109,47 +24,63 @@ fn take_observed() -> (usize, usize) {
 }
 
 #[test]
-fn capped_course_lookup_skips_incomplete_subjects_before_expansion() {
-    let mut ttl = String::from("PREFIX : <urn:> :s :takes :empty, :full . :full :exam 1, 2, 3 .\n");
-    for i in 0..32 {
-        ttl.push_str(&format!(
-            ":empty :student :s{i} ; :lesson :l{i} . :c{i} :student :s{i} ; :lesson :l{i} .\n"
-        ));
+fn literal_course_code_keeps_the_selective_eligibility_scan() {
+    for n in [100, 1000] {
+        let mut ttl = String::from(
+            r#"PREFIX : <urn:> :c0 :code "intro" . :s1 a :Eligible . :s2 a :Eligible ."#,
+        );
+        for i in 1..100 {
+            ttl.push_str(&format!(r#" :c{i} :code "{i}" ; :student :s{i} ."#));
+        }
+        for i in 0..n {
+            ttl.push_str(&format!(" :c0 :student :u{i} ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let body = r#"{ VALUES ?id { "intro" } ?c :code ?id ; :student ?st . ?st a :Eligible }"#;
+        for (form, tail) in [("SELECT * WHERE", ""), ("ASK", ""), ("SELECT * WHERE", "LIMIT 1")] {
+            let q = format!("PREFIX : <urn:> {form} {body} {tail}");
+            sip::reset_stats();
+            take_observed();
+            #[cfg(feature = "value-join")]
+            eqjoin::PEAK_ROWS.take();
+            assert!(crate::query(&g, &q).unwrap().is_empty());
+            assert!(!sip::stats().0);
+            let probes = take_observed().1;
+            assert!(probes <= 4, "{probes} child scans for {n} students in {q}");
+            #[cfg(feature = "value-join")]
+            assert!(eqjoin::PEAK_ROWS.take() <= 2, "{q}");
+        }
     }
-    ttl.push_str(":full :student :a ; :lesson :b .");
-    let graph = Graph::load_str(&ttl, "turtle").unwrap();
-    // Exhaust the lookup even if the complete subject is visited first.
-    let q = "PREFIX : <urn:> SELECT ?c ?e WHERE {
-        VALUES ?s { :s } ?s :takes ?c . ?c :student ?st ; :lesson ?l ; :exam ?e .
-    } LIMIT 4";
-    take_observed();
-    sip::reset_stats();
-    let rows = crate::query(&graph, q).unwrap().rows;
-    let probes = take_observed().1;
-    assert_eq!(sip::stats(), (true, 3, 1));
-    assert!(rows.iter().all(|row| row[0].as_ref().unwrap().to_string() == "<urn:full>"));
-    assert_eq!(rows.iter().map(|row| &row[1]).collect::<FxHashSet<_>>().len(), 3);
-    // Only the complete subject needs child scans, even if exams come first.
-    assert!(probes <= 7, "{probes} child scans");
 }
 
 #[test]
-fn values_seed_drives_index_probes_through_a_star() {
-    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
-    for i in 0..40 {
-        ttl.push_str(&format!("ex:n{i} ex:city ex:c{i} ; ex:age {i} ; ex:name \"n{i}\" .\n"));
+fn capped_partial_keys_check_rank_before_crossing_tags() {
+    for n in [8, 32, 128] {
+        let mut ttl = String::from("PREFIX : <urn:> :q0 :rank 2 . :z :rank 1 .\n");
+        for i in 0..n {
+            ttl.push_str(&format!(
+                ":p{i} :key :K ; :tag :g . :q{i} :key :L ; :tag :g . :z{i} :rank 1 .\n"
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let body = "{ ?p :key ?k ; :tag ?tag . ?q :tag ?tag ; :rank ?rank .
+                      VALUES (?rank ?k) { (1 :K) (2 UNDEF) } }";
+        // Only the wildcard row can match. Checking the common column alone
+        // lets the first group probe :rank for every pair of tagged subjects.
+        sip::reset_stats();
+        take_observed();
+        assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {body}")).unwrap());
+        let ask_probes = take_observed().1;
+        let q = format!("PREFIX : <urn:> SELECT ?p ?q WHERE {body} LIMIT 1");
+        let rows = crate::query(&g, &q).unwrap().rows;
+        let limit_probes = take_observed().1;
+        assert!(!sip::stats().0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].as_ref().unwrap().to_string(), "<urn:q0>");
+        for probes in [ask_probes, limit_probes] {
+            assert!(probes <= 4 * n, "{probes} child scans for {n} pairs");
+        }
     }
-    let graph = Graph::load_str(&ttl, "turtle").unwrap();
-    let query = "PREFIX ex: <http://ex/> SELECT ?s ?age ?name WHERE {
-        ?s ex:city ?city ; ex:age ?age ; ex:name ?name .
-        VALUES ?city { ex:c1 ex:c2 ex:c2 }
-    }";
-    take_observed();
-    let rows = crate::query(&graph, query).unwrap();
-    assert_eq!(rows.len(), 3);
-    // One matching subject per distinct city. Both remaining predicates
-    // should be probed for that subject, even with the DP planner enabled.
-    assert_eq!(take_observed().1, 4);
 }
 
 fn independent_links(n: usize) -> String {
@@ -170,7 +101,7 @@ fn independent_links(n: usize) -> String {
 }
 
 #[test]
-fn capped_values_probe_a_missing_component_once_per_key() {
+fn capped_values_decline_before_a_missing_component() {
     let n = 8;
     let mut ttl = independent_links(n);
     let g = Graph::load_str(&ttl, "turtle").unwrap();
@@ -178,13 +109,13 @@ fn capped_values_probe_a_missing_component_once_per_key() {
                   ?l a :Target . VALUES ?s { :s } }";
     let probes = [("ASK", ""), ("SELECT * WHERE", "LIMIT 1")].map(|(form, tail)| {
         let q = format!("PREFIX : <urn:> {form} {body} {tail}");
+        sip::reset_stats();
         take_observed();
         assert!(crate::query(&g, &q).unwrap().is_empty());
+        assert!(!sip::stats().0);
         take_observed().1
     });
-    // After the first scan, open the two other properties and the links
-    // once each. Each link needs just one unsuccessful type probe.
-    assert_eq!(probes, [3 + (n + 1); 2]);
+    assert!(probes.into_iter().all(|p| p <= 4 * n));
 
     // A successful component must still combine with later prefix rows.
     ttl.push_str(":l0 a :Target .");
@@ -198,7 +129,7 @@ fn capped_values_probe_a_missing_component_once_per_key() {
 }
 
 #[test]
-fn capped_values_probe_a_matching_component_once_per_key() {
+fn capped_values_decline_before_a_matching_component() {
     for n in [8, 32, 128] {
         let ttl = independent_links(n) + ":l0 a :Target .";
         let g = Graph::load_str(&ttl, "turtle").unwrap();
@@ -209,6 +140,7 @@ fn capped_values_probe_a_matching_component_once_per_key() {
             }} LIMIT {}",
             n + 1
         );
+        sip::reset_stats();
         take_observed();
         let rows = crate::query(&g, &q).unwrap().rows;
         let probes = take_observed().1;
@@ -217,13 +149,13 @@ fn capped_values_probe_a_matching_component_once_per_key() {
             .iter()
             .all(|r| r[1].as_ref().unwrap().to_string() == "<urn:l0>"));
         assert_eq!(rows.iter().map(|r| &r[0]).collect::<FxHashSet<_>>().len(), n);
-        // One link scan and one type probe per link, independent of tag count.
-        assert_eq!(probes, n + 2);
+        assert!(!sip::stats().0);
+        assert!(probes <= 4 * n, "{probes} child scans for {n} tags");
     }
 }
 
 #[test]
-fn capped_values_replay_only_the_current_groups_suffixes() {
+fn capped_partial_keys_preserve_duplicate_payloads() {
     let ttl = independent_links(4) + ":l0 a :Target . :l1 a :Target . :s2 :link :l0 .";
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let q = "PREFIX : <urn:> SELECT ?s ?t ?a ?l ?note WHERE {
@@ -240,12 +172,10 @@ fn capped_values_replay_only_the_current_groups_suffixes() {
         max_bytes: Some(expected.len() * 5 * budget::BYTES_PER_ID),
         ..crate::QueryBudget::unlimited()
     };
-    take_observed();
+    sip::reset_stats();
     let full = format!("{q} LIMIT {}", expected.len() + 1);
     let rows = crate::query_with_budget(&g, &full, &budget).unwrap().rows;
-    // The three distinct restrictions each open the remaining components
-    // once and check each of their links once, even for duplicate members.
-    assert_eq!(take_observed().1, 3 + 7 + 7);
+    assert!(!sip::stats().0);
     let bag = |rows: Vec<_>| {
         let mut counts = FxHashMap::default();
         for row in rows {
@@ -254,8 +184,6 @@ fn capped_values_replay_only_the_current_groups_suffixes() {
         counts
     };
     assert_eq!(bag(rows), bag(expected));
-    // Cut through the second key's product. Replayed rows count against
-    // both the requested cap and the working budget.
     let limited = format!("{q} LIMIT 50");
     assert_eq!(crate::query_with_budget(&g, &limited, &budget).unwrap().len(), 50);
     let tight = crate::QueryBudget {

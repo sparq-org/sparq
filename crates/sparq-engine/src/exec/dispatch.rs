@@ -1389,17 +1389,17 @@ pub(super) fn probe_anchor_distinct(
 enum CapUse {
     Slice,
     JoinProbe,
-    // Keep the original capped left block and evaluate all its matches
+    // Keep the original capped left block and evaluate all OPTIONAL matches
     // when a consumer can raise a whole-query error on a later solution.
-    PreserveMatches,
+    PreserveOptional,
 }
 
 impl CapUse {
     fn through_expression(self, expr: &Expression) -> Self {
-        if !budget::evaluation_capacity_active() && can_skip_expression(expr) {
+        if can_skip_expression(expr) {
             self
         } else {
-            Self::PreserveMatches
+            Self::PreserveOptional
         }
     }
 }
@@ -1417,8 +1417,8 @@ impl CapUse {
 /// conjunctive multi-pattern BGP (+ FILTERs) — the block-driven join chain
 /// (`eval_bgp_binary_capped`); UNION — left branch first, the right branch is not
 /// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
-/// and seed eligible right patterns from its keys; Join — probe a BGP directly
-/// from VALUES on either side, or try a capped left input and decline on a miss;
+/// and seed eligible right patterns from its keys; Join — a capped-left
+/// probe joined through the SIP correlated path, declining when the probe misses;
 /// BIND — row-count preserving. Everything else returns `None` and the caller falls
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
 /// the full result, and a bare FILTER over a non-conjunctive inner cannot count
@@ -1490,15 +1490,7 @@ fn try_capped(
         }
         GraphPattern::Join { left, right } => {
             let probe = match usage {
-                CapUse::Slice => {
-                    // A final slice can stop within a VALUES group. An enclosing
-                    // join or fallible expression may need later matches from
-                    // the same left block, so keep the ordinary probe for those.
-                    if let Some(joined) = try_values_bgp(graph, local, left, right, Some(cap))? {
-                        return Ok(Some(joined));
-                    }
-                    CapUse::JoinProbe
-                }
+                CapUse::Slice => CapUse::JoinProbe,
                 other => other,
             };
             let l = match try_capped(graph, local, left, cap, probe)? {
@@ -1540,7 +1532,7 @@ fn try_capped(
             // Checked expressions can fail the whole query, including on other
             // right keys or on a left row past the cap in the final block.
             // EXISTS captures also take precedence over same-named left keys.
-            if matches!(usage, CapUse::PreserveMatches)
+            if matches!(usage, CapUse::PreserveOptional)
                 || budget::evaluation_capacity_active()
                 || !local.correlation.is_empty()
                 || local.substitute_exists_domains
@@ -2707,11 +2699,6 @@ pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p:
 
 pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
-    // A bare BGP is already flat. Borrow its patterns, including when a
-    // trailing VALUES table was declined, instead of cloning every term.
-    if let GraphPattern::Bgp { patterns } = p {
-        return eval_flat_conjunctive(graph, local, patterns, Vec::new());
-    }
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
@@ -2729,6 +2716,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         return eval_flat_conjunctive(graph, local, &patterns, filters);
     }
     match p {
+        GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
         GraphPattern::Filter { expr, inner } => {
             // (sq-zz8z, gh-51) Prefix-scoped-aggregate fast path: a
             // `GRAPH ?g { … } FILTER(STRSTARTS(STR(?g), "prefix"))` (the PSS multi-tenant
@@ -2779,9 +2767,6 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
-            if let Some(joined) = try_values_bgp(graph, local, left, right, None)? {
-                return Ok(joined);
-            }
             // Bind-join pushdown: if one side is a SERVICE and the other has already
             // bound its join variables, push those bindings to the remote as a VALUES
             // block instead of materialising the whole remote relation. Join is
@@ -2808,7 +2793,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             }
             // Sideways information passing (SIP): when the already-evaluated `l` is
             // SMALL, evaluate the big `right` child CORRELATED on it — seeding scans
-            // (incl. inside UNION branches) from `l`'s bound terms.
+            // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
             if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {

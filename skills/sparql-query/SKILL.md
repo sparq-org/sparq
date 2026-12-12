@@ -444,12 +444,6 @@ substituting an endpoint could introduce an invalid zero-length solution; this
 can increase work for small-side joins involving nullable paths. Query row
 budgets also bound repeated constant-seed results.
 
-A small `VALUES` table on either side of a basic graph pattern can seed its
-index scans. A small materialized left input can do the same. Flat, acyclic
-patterns can use exact term IDs, including literal and blank node IDs. Only
-columns bound in every input row can form the grouping key. Other shared columns
-still participate in the join, so `UNDEF` remains a wildcard and duplicates survive.
-
 Join-driven IRI substitution is limited to positive BGP/path/join/UNION shapes.
 A FILTER admits substitution only when every pushed variable is guaranteed bound
 in its own input; EXISTS, volatile and custom expression calls decline this path.
@@ -1036,40 +1030,29 @@ SPARQL Update `USING` identity behavior.
   interfere. The counters are **not semver-stable** — external callers must not build stable logic on
   them; they exist only for the acceptance gate in `tests/differentials/vectorized_byte_identity.rs`
   (T1–T4) and `tests/differentials/chunk_select_tri_mask.rs` (sq-y5ew5 T1–T5).
-- **Sideways information passing (SIP)** is enabled by default. A small materialized left
-  input (up to 64 rows) can drive the right side of a join. A trailing `VALUES` table can
-  also drive a flat, acyclic basic graph pattern (BGP) on its left. The executor checks
-  the raw table before changing the evaluation order. Shared columns bound in every
-  input row form the initial key. For a single triple pattern, a group containing
-  one row can also check that row’s other bound columns in the index.
-  - **Direct index probes** use exact term IDs, including IRIs, literals and blank nodes.
-    For longer BGPs the executor guards against moving a selective scan behind
-    a many-to-many join. Longer chains can use probes when the first scan binds
-    the entire key and the connected scan order stays the same. A leading lookup
-    in either direction can identify a small set of subjects. Before combining
-    independent property values, the engine drops subjects missing a required
-    property or constant value.
-    Under a row or byte budget, the engine also checks whether a trailing table
-    or a materialized key with non-IRI terms would move an expansion ahead of
-    a selective scan. It charges materialized scan results before a seeded join can discard rows
-    and can probe an index to avoid an oversized right input. A trailing table
-    stays after the BGP if it exceeds the available rows or bytes, or would
-    add local terms under a byte or year limit. With `LIMIT 0`, a local date
-    outside the year limit still raises a capacity error if evaluation reaches
-    the table. An empty left input can skip a trailing table.
-  - For eligible `ASK` and `LIMIT` queries the probes stop once enough complete,
-    compatible solutions have been found. For multiple patterns, rows with the
-    same key are grouped by their other shared cells so each probe can apply
-    bound values early and leave `UNDEF` free. The join-order check accounts
-    for the bound columns in each group. If binding splits the BGP into
-    independent parts, the executor stops on an empty part and reuses successful
-    matches from the capped result.
-  - **Algebra substitution** requires IRI keys and variables guaranteed bound in the
-    affected scopes. For example, a known `?erdoes` IRI can restrict the
-    `?document dc:creator ?erdoes` scan inside each eligible `UNION` branch.
-  - Both paths evaluate distinct keys and rejoin the matching input rows, preserving
-    duplicates and `UNDEF` compatibility. See `tests/sip_join.rs` for comparisons with
-    SIP disabled.
+- **Sideways information passing (SIP) — correlated graph-pattern join** is a DEFAULT-ON,
+  semantics-preserving optimisation (bead `sq-7d3dj.30.3`; research/sp2bench-complex-shape-deficit.md
+  §2.2). When a `Join(A, B)` is evaluated and the already-evaluated side `A` is **small** (≤ 64 rows),
+  the executor evaluates the big child `B` **correlated** on A's bindings instead of cold: for each
+  distinct binding of A's variables that are **certainly bound** in `B` and bound to an **IRI** in `A`,
+  that IRI is substituted as a constant into `B`'s patterns — pushing *into UNION branches, BGP scans,
+  property paths and filters* — so a scan seeds from the constant rather than running blind. Results are
+  recombined preserving **multiplicity** (bag semantics). It is **conservative**: it fires only for
+  IRI-valued correlation variables that are certain in `B` (never a variable that a solution may leave
+  unbound — e.g. inside an OPTIONAL right side, or MINUS, or a projecting sub-`SELECT`), and any
+  scope/threshold failure falls back to the **cold** evaluation bit-for-bit. The answer is identical
+  either way (proven on-vs-off by `tests/sip_join.rs`, incl. an anti-vacuity trace assertion that the
+  correlated child actually collapsed). SP2Bench q08/q12b: the 1-row `?erdoes` side seeds the Union's
+  `?document dc:creator ?erdoes` scan instead of a whole-corpus creator self-join. Payoff on complex-shape
+  workloads is a measurable hypothesis for the canonical perf host, not a baked-in number.
+  A plain, unbudgeted SELECT can also use a trailing `VALUES` table to drive this same
+  IRI substitution. For example, `SELECT ?s ?v WHERE { ?s <urn:p> ?v . ?v a <urn:T> .
+  VALUES ?s { <urn:focus> } }` looks up edges from the focus and checks the target type.
+  This requires two distinct variables, fixed predicates, an IRI object in the second
+  pattern and a single column of up to eight IRIs for the first subject. The executor
+  checks that the total lookup work is small compared with both unrestricted scans.
+  Duplicates retain their multiplicity. Nested joins, solution modifiers, ASK, active
+  query limits and proof recording keep their original evaluation order.
 - **Correlated (theta) anti-join for `OPTIONAL … FILTER(!bound)`** is a DEFAULT-ON,
   semantics-preserving optimisation (bead `sq-7d3dj.30.9`, SP2Bench q06). The negation idiom
   `Filter(!bound(?nb), LeftJoin(A, B, F))` — where `?nb` is **certain** in `B` and **absent** from `A` —
@@ -1239,10 +1222,7 @@ SPARQL Update `USING` identity behavior.
   ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
   that could raise a query error on a later match, including EXISTS and extension calls.
   SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
-  For a final slice, eligible `VALUES` tables on either side of a BGP seed capped
-  index probes directly. An enclosing join or an expression that can raise a query
-  error may need later matches from the same left block. In those cases the engine
-  keeps the ordinary capped left probe and falls back when the probe misses.
+  `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
@@ -1295,12 +1275,11 @@ SPARQL Update `USING` identity behavior.
   finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
   cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
   variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  eligible BGPs with ≥ 3 patterns within the subgraph budget. BGPs seeded with term IDs use
-  the greedy planner so subsequent patterns can use indexed bind joins. To opt out
+  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
   for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // Default-on for eligible BGPs with ≥3 patterns within budget.
+  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;
