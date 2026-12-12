@@ -147,32 +147,26 @@ fn shacl_range_table_values_compare_exactly() {
     }
 }
 
-fn assert_scan_matches_bind(g: &Graph, expr: &str) -> Vec<String> {
-    fn subjects(g: &Graph, q: &str) -> Vec<String> {
-        let mut rows: Vec<_> = query(g, q)
-            .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| match r[0].as_ref().unwrap() {
-                oxrdf::Term::NamedNode(s) => s.as_str().to_owned(),
-                term => panic!("unexpected subject {term}"),
-            })
-            .collect();
-        rows.sort_unstable();
-        rows
-    }
+fn subjects(g: &Graph, q: &str) -> Vec<String> {
+    let mut rows: Vec<_> = query(g, q)
+        .unwrap()
+        .rows
+        .into_iter()
+        .map(|r| match r[0].as_ref().unwrap() {
+            oxrdf::Term::NamedNode(s) => s.as_str().to_owned(),
+            term => panic!("unexpected subject {term}"),
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
 
-    let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
-    let scan = select(&format!("FILTER({expr})"));
-    let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
-    let plan = sparq_engine::explain(g, &scan).unwrap();
-    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
-    let expected = subjects(g, &bind);
-    assert_eq!(subjects(g, &scan), expected, "{scan}");
-    assert_eq!(sparq_engine::count(g, &scan).unwrap(), expected.len(), "{scan}");
+fn assert_subjects(g: &Graph, scan: &str, expected: &[String]) {
+    assert_eq!(subjects(g, scan), expected, "{scan}");
+    assert_eq!(sparq_engine::count(g, scan).unwrap(), expected.len(), "{scan}");
 
     let json: serde_json::Value =
-        serde_json::from_str(&sparq_engine::query_json(g, &scan).unwrap()).unwrap();
+        serde_json::from_str(&sparq_engine::query_json(g, scan).unwrap()).unwrap();
     let mut actual: Vec<_> = json["results"]["bindings"]
         .as_array()
         .unwrap()
@@ -181,6 +175,16 @@ fn assert_scan_matches_bind(g: &Graph, expr: &str) -> Vec<String> {
         .collect();
     actual.sort_unstable();
     assert_eq!(actual, expected, "JSON {scan}");
+}
+
+fn assert_scan_matches_bind(g: &Graph, expr: &str) -> Vec<String> {
+    let select = |filter: &str| format!("SELECT ?s {{ ?s <urn:p> ?v {filter} }}");
+    let scan = select(&format!("FILTER({expr})"));
+    let bind = select(&format!("BIND(({expr}) AS ?ok) FILTER(?ok)"));
+    let plan = sparq_engine::explain(g, &scan).unwrap();
+    assert!(plan.contains("pushed into scan"), "{scan}\n{plan}");
+    let expected = subjects(g, &bind);
+    assert_subjects(g, &scan, &expected);
     expected
 }
 
@@ -286,5 +290,85 @@ fn unsafe_constants_stay_residual_even_on_inline_columns() {
         assert_eq!(usize::from(oracle_true(&g, &cond)), want, "{q}");
         assert_eq!(query(&g, &q).unwrap().rows.len(), want, "{q}");
         assert_eq!(sparq_engine::count(&g, &q).unwrap(), want, "{q}");
+    }
+}
+
+const PRICES: &str = "@prefix : <urn:> .
+    :a :price 1.000000000000000001 ; :listed true ; :offer :q .
+    :q :price 0.99 .
+    :a :records <<( :q :price 0.99 )>> .";
+
+fn assert_captured_price(inner: &str, expected: &str) {
+    let graph = Graph::load_str(PRICES, "turtle").unwrap();
+    for g in [&graph, &graph.fork().into_compressed()] {
+        let select = format!("PREFIX : <urn:> SELECT ?s {{ ?s :price ?v FILTER {inner} }}");
+        // Arithmetic forces scalar evaluation of the captured outer price.
+        let scalar = select.replace("?v < 1", "(?v + 0) < 1");
+        let oracle = subjects(g, &scalar);
+        assert_eq!(oracle, [expected], "{scalar}");
+        for q in [&select, &select.replace("?v < 1", "1 > ?v")] {
+            assert_subjects(g, q, &oracle);
+            // Restrict ASK to :a so swapping EXISTS and NOT EXISTS flips its answer.
+            let ask = q.replace("SELECT ?s {", "ASK { ?s :listed true .");
+            assert_eq!(
+                sparq_engine::ask(g, &ask).unwrap(),
+                expected == "urn:a",
+                "{ask}"
+            );
+        }
+    }
+}
+
+#[test]
+fn exists_optional_filter_uses_captured_price() {
+    // The outer price of :a rules out the OPTIONAL even though :q costs less.
+    let inner = "EXISTS {
+        ?s :listed true
+        OPTIONAL { ?s :offer ?o { ?o :price ?v FILTER(?v < 1) } }
+        FILTER(!BOUND(?o))
+    }";
+    assert_captured_price(inner, "urn:a");
+    assert_captured_price(&format!("NOT {inner}"), "urn:q");
+}
+
+#[test]
+fn exists_capped_filter_uses_captured_price() {
+    // Projection hides ?v from the compatibility check, allowing a capped scan.
+    for patterns in ["?o :price ?v", "?o :price ?v . ?a :offer ?o"] {
+        let inner = format!("EXISTS {{ SELECT ?o {{ {patterns} FILTER(?v < 1) }} LIMIT 1 }}");
+        assert_captured_price(&inner, "urn:q");
+    }
+}
+
+#[test]
+fn exists_count_filter_uses_captured_price() {
+    assert_captured_price(
+        "EXISTS {
+            { SELECT (COUNT(*) AS ?n) WHERE { ?o :price ?v FILTER(?v < 1) } }
+            FILTER(?n > 0)
+        }",
+        "urn:q",
+    );
+}
+
+#[test]
+fn capped_scan_decomposes_triple_term_before_filtering() {
+    let graph = Graph::load_str(PRICES, "turtle").unwrap();
+    let pattern = "?s :records <<( ?q :price ?v )>>";
+    let first = format!("{{ {pattern} FILTER(?s > 0) }}");
+    let union = format!("{first} UNION {{ ?s :listed true }}");
+    for g in [&graph, &graph.fork().into_compressed()] {
+        let select = format!("PREFIX : <urn:> SELECT ?s {{ {union} }}");
+        let expected = subjects(g, &select);
+        assert_eq!(expected, ["urn:a"]);
+        assert_subjects(g, &format!("{select} LIMIT 1"), &expected);
+        assert!(sparq_engine::ask(g, &format!("PREFIX : <urn:> ASK {{ {union} }}")).unwrap());
+        // Only the second arm may supply :a. A dropped FILTER would also
+        // satisfy the LIMIT, and dropping the first arm would hide a match.
+        assert!(!sparq_engine::ask(g, &format!("PREFIX : <urn:> ASK {first}")).unwrap());
+        for extra in ["", ". ?s :listed true"] {
+            let q = format!("PREFIX : <urn:> SELECT ?q {{ {pattern} {extra} }} LIMIT 1");
+            assert_eq!(subjects(g, &q), ["urn:q"]);
+        }
     }
 }

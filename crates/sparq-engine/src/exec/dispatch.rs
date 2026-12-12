@@ -87,7 +87,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
                     // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                     // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
                     // no longer materialises the whole left-join just to count it.
-                    if let Some(n) = try_count(graph, inner) {
+                    if let Some(n) = try_count(graph, inner, Some(local)) {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
                         return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
@@ -1480,7 +1480,7 @@ fn try_capped(
                 return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable(&patterns, &filters);
+                let (pat_filters, residual) = split_sargable_in_scope(&patterns, &filters, Some(local));
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1653,6 +1653,11 @@ pub(super) fn try_single_scan(
     limit: Option<usize>,
     max_range: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
+    // A raw scan cannot bind variables inside a triple term. Let the
+    // full BGP evaluator decompose and unify it before applying the cap.
+    if needs_triple_decomposition(tp) {
+        return Ok(None);
+    }
     let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
     if unsat {
         let vars = collect_vars(std::slice::from_ref(tp));
@@ -1731,11 +1736,10 @@ pub(super) fn eval_bgp_binary_capped(
     if !bgp_uses_binary(patterns) {
         return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
     }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
+    if patterns.iter().any(needs_triple_decomposition) {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable(patterns, filters);
+    let (pat_filters, residual) = split_sargable_in_scope(patterns, filters, Some(local));
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
@@ -2190,11 +2194,12 @@ pub(super) fn count_single_filtered(
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     filters: &[Expression],
+    local: Option<&LocalVocab>,
 ) -> Option<usize> {
     // Resolve every filter to (canonical position, comparison); all must be sargable.
     let mut cmps: Vec<(usize, ScanCmp)> = Vec::with_capacity(filters.len());
     for f in filters {
-        let (var, cmp) = extract_sargable(f)?;
+        let (var, cmp) = extract_sargable(f, local)?;
         let pos = pos_vars.iter().position(|v| v.as_ref() == Some(&var))?;
         cmps.push((pos, cmp));
     }
@@ -2204,7 +2209,7 @@ pub(super) fn count_single_filtered(
     // Requires the scan to be ACTUALLY sorted by the filter column (a reduced
     // permutation set may not deliver that order, in which case we fall through to the
     // count-scan below).
-    if let [(fpos, cmp)] = cmps[..] {
+    let scan = if let [(fpos, cmp)] = cmps[..] {
         let scan = graph.store().scan_sorted(id_pat, fpos);
         let sorted_by_f = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none()) == Some(fpos);
         if sorted_by_f && scan.rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
@@ -2218,13 +2223,17 @@ pub(super) fn count_single_filtered(
                 None => 0,
             });
         }
-    }
+        // Keep equal IDs together so a numeric recheck can serve the whole
+        // run. This also avoids decoding the range twice on compressed stores.
+        scan
+    } else {
+        graph.store().scan(id_pat)
+    };
 
     // General: scan once, count rows passing ALL comparisons via the value caches.
     // No solution row is built. The single-comparison shapes are specialised so the
     // per-row test is a direct cache probe with no predicate-kind dispatch (this loop
     // is the COUNT-mode hot path for cached-numeric FILTERs).
-    let scan = graph.store().scan(id_pat);
     let total = match cmps[..] {
         [(pos, ScanCmp::Num(mut cmp))] => {
             // Resolve the stored column once, outside the numeric comparison loop.
@@ -2250,13 +2259,17 @@ pub(super) fn count_single_filtered(
     Some(total)
 }
 
-/// Exact solution count of a filter-free conjunctive BGP without materialising the
-/// result, for two shapes: a single pattern (index range size) and an N-pattern STAR
+/// Exact solution count of a conjunctive BGP without materialising the result.
+/// Handles a single pattern (optionally with scan filters) and a filter-free STAR
 /// — every pattern sharing one common variable `v*`, with every other variable local
 /// to a single pattern — counted as `Σ_v Π_i c_i(v)` over per-pattern group sizes,
 /// streamed from the sorted indexes. Returns `None` (fall back to full evaluation)
 /// for non-star shapes (e.g. 3+-pattern chains, where the product formula overcounts).
-pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usize> {
+pub(super) fn count_pushdown(
+    graph: &Graph,
+    inner: &GraphPattern,
+    local: Option<&LocalVocab>,
+) -> Option<usize> {
     if !is_conjunctive(inner) {
         return None;
     }
@@ -2278,7 +2291,7 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
         // Single pattern + sargable numeric FILTER(s): count the passing rows without
         // materialising — a binary-searched range size on an all-inline column, else a
         // count-scan (still no Row built per solution).
-        return count_single_filtered(graph, &id_pat, &pos_vars, &filters);
+        return count_single_filtered(graph, &id_pat, &pos_vars, &filters, local);
     }
 
     // Multi-pattern star count is filter-free (a pushed filter changes the per-value
@@ -2934,7 +2947,7 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
-        let (pat_filters, residual) = split_sargable(patterns, &filters);
+        let (pat_filters, residual) = split_sargable_in_scope(patterns, &filters, Some(local));
         // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
         // prepass before the binary join when the opt-in `yannakakis` feature is on
         // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the

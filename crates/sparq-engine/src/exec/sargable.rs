@@ -253,9 +253,12 @@ pub(super) fn pruned_scan_rows<'a>(
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
 ///
-/// Eligibility depends only on the expression and budget. Numeric precision
+/// Eligibility depends on the expression, captures and budget. Numeric precision
 /// checks are local to the scanned IDs, so planning never walks the dictionary.
-pub(super) fn extract_sargable(e: &Expression) -> Option<(Variable, ScanCmp<'_>)> {
+pub(super) fn extract_sargable<'a>(
+    e: &'a Expression,
+    local: Option<&LocalVocab>,
+) -> Option<(Variable, ScanCmp<'a>)> {
     if budget::strict_numeric() {
         return None;
     }
@@ -272,6 +275,11 @@ pub(super) fn extract_sargable(e: &Expression) -> Option<(Variable, ScanCmp<'_>)
         let (Expression::Variable(v), Expression::Literal(l)) = (var, konst) else {
             continue;
         };
+        // EXISTS expressions resolve an outer binding before a same-named
+        // inner column. The scan can only test the inner ID.
+        if local.is_some_and(|local| local.correlation.contains_key(v)) {
+            return None;
+        }
         if let Some(cmp) = NumCmp::new(op, l) {
             // A numeric cache miss may be a date outside the allowed years.
             // The residual evaluator checks both operands before comparison.
@@ -303,10 +311,21 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
     None
 }
 
-/// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
-/// scan of the first pattern that binds the variable) and the residual filters
-/// (applied normally afterwards).
-pub(crate) fn split_sargable<'a>(patterns: &[TriplePattern], filters: &'a [Expression]) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
+/// Top-level split for plan inspection and direct JSON scans without captures.
+pub(crate) fn split_sargable<'a>(
+    patterns: &[TriplePattern],
+    filters: &'a [Expression],
+) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
+    split_sargable_in_scope(patterns, filters, None)
+}
+
+/// Push eligible comparisons into the first available scan that binds their
+/// variable. Keep captured variables and other residuals for the evaluator.
+pub(super) fn split_sargable_in_scope<'a>(
+    patterns: &[TriplePattern],
+    filters: &'a [Expression],
+    local: Option<&LocalVocab>,
+) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
     // zk-trace: a sargable FILTER pushed into the scan would make the scan
     // record only the POST-filter rows (the rows that PASSED), losing the
     // FILTER obligation and under-capturing the input set — the proof must
@@ -321,7 +340,7 @@ pub(crate) fn split_sargable<'a>(patterns: &[TriplePattern], filters: &'a [Expre
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
     for f in filters {
-        if let Some((var, cmp)) = extract_sargable(f) {
+        if let Some((var, cmp)) = extract_sargable(f, local) {
             if let Some((i, pos)) = patterns
                 .iter()
                 .enumerate()
@@ -342,6 +361,24 @@ mod tests {
 
     thread_local! {
         pub(super) static RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn count_groups_alternating_ambiguous_ids() {
+        let query =
+            crate::PreparedQuery::parse("SELECT ?s { ?s <urn:p> ?v FILTER(?v = 1.25) }").unwrap();
+        for (other, expected) in [("1.250", 32), (r#""unknown""#, 16)] {
+            let mut ttl = String::new();
+            for i in 0..16 {
+                ttl.push_str(&format!("<urn:a{i}> <urn:p> 1.25 . <urn:b{i}> <urn:p> {other} .\n"));
+            }
+            let graph = Graph::load_str(&ttl, "turtle").unwrap();
+            for g in [&graph, &graph.fork().into_compressed()] {
+                RECHECKS.set(0);
+                assert_eq!(crate::count_prepared(g, &query).unwrap(), expected);
+                assert_eq!(RECHECKS.get(), 2, "count: {other}");
+            }
+        }
     }
 
     #[test]

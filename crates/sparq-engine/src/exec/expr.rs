@@ -131,9 +131,9 @@ pub(super) fn columnar_filter(
     }
 
     // Operator-shape check: only a single sargable NUMERIC comparison is eligible.
-    // NOTE: do NOT use `extract_sargable(expr)?` — the `?` operator returns None without
+    // NOTE: do NOT use `extract_sargable(expr, Some(local))?` — the `?` operator returns None without
     // recording the decline, making the I5 counter miss non-sargable expressions.
-    let (var, cmp) = match extract_sargable(expr) {
+    let (var, cmp) = match extract_sargable(expr, Some(local)) {
         None => {
             vec_dispatch::record_decline();
             return Ok(None);

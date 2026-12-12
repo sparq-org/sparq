@@ -534,7 +534,7 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     #[cfg(not(feature = "zk"))]
     let simplified = ask_simplify(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
-    if let Some(n) = try_count(graph, &simplified) {
+    if let Some(n) = try_count(graph, &simplified, None) {
         budget::check(0)?;
         return Ok(n > 0);
     }
@@ -584,7 +584,7 @@ pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
 /// projection / LIMIT — like QLever's lazy count) it short-circuits; otherwise it
 /// evaluates and counts the rows.
 pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, String> {
-    if let Some(n) = try_count(graph, pattern) {
+    if let Some(n) = try_count(graph, pattern, None) {
         budget::check(0)?;
         return Ok(n);
     }
@@ -596,7 +596,12 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
 
 /// The solution count without materialising, for shapes whose count is exact from
 /// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
-pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
+/// An aggregate inside EXISTS passes its vocabulary for captured FILTER operands.
+pub(super) fn try_count(
+    graph: &Graph,
+    p: &GraphPattern,
+    local: Option<&LocalVocab>,
+) -> Option<usize> {
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -610,8 +615,8 @@ pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
         return None; // empty-default view: the index ranges are not the active dataset
     }
     match p {
-        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner),
-        GraphPattern::Slice { inner, start, length } => try_count(graph, inner).map(|n| {
+        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner, local),
+        GraphPattern::Slice { inner, start, length } => try_count(graph, inner, local).map(|n| {
             let after_offset = n.saturating_sub(*start);
             length.map_or(after_offset, |l| after_offset.min(l))
         }),
@@ -619,8 +624,8 @@ pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
         GraphPattern::LeftJoin { left, right, expression } => {
             count_leftjoin(graph, left, right, expression.as_ref())
         }
-        // A single-pattern, filter-free BGP: the range size is the exact count.
-        _ => count_pushdown(graph, p),
+        // Try a filtered scan, index range size or star count.
+        _ => count_pushdown(graph, p, local),
     }
 }
 

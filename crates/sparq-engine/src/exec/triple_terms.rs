@@ -27,6 +27,13 @@ pub(super) fn quoted_has_var(t: &TriplePattern) -> bool {
     slot(&t.subject) || matches!(t.predicate, NamedNodePattern::Variable(_)) || slot(&t.object)
 }
 
+/// A ground triple term can be resolved directly during scan preparation.
+pub(super) fn needs_triple_decomposition(tp: &TriplePattern) -> bool {
+    [&tp.subject, &tp.object]
+        .into_iter()
+        .any(|slot| matches!(slot, TermPattern::Triple(t) if quoted_has_var(t)))
+}
+
 /// Rewrites the BGP: every subject/object slot holding a variable-carrying triple-term
 /// pattern becomes a fresh synthetic variable, with the triple-term pattern recorded as a
 /// [`QuotedConstraint`]. Ground triple terms are untouched (they resolve to one id).
