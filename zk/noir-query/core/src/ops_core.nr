@@ -219,29 +219,59 @@ pub fn ask<let R: u32, let V: u32>(input: Table<R, V>, result: bool) {
 }
 
 pub fn select<let R: u32, let V: u32>(input: Table<R, V>, result: Table<R, V>) {
-    check_table(input);
-    let mut released = input;
-    let mut labels: u32 = 0;
-    for r in 0..R { for v in 0..V {
-        let original = input.rows[r][v];
-        if (r < input.len) & original.bound & (original.kind == 2) {
-            let mut seen = false;
-            let mut label: Field = 0;
-            for prior_row in 0..R { for prior_col in 0..V {
-                let before = (prior_row < r) | ((prior_row == r) & (prior_col < v));
-                if before & same_term(original, input.rows[prior_row][prior_col]) {
-                    seen = true;
-                    label = released.rows[prior_row][prior_col].enc;
+    let released = label_rows!();
+    crate::table::assert_canonicalized(released,result);
+}
+
+// Inline this block at both release sites. A separate runtime call changes
+// the compiled witness numbering and keys of existing plain SELECT plans.
+comptime fn label_rows() -> Quoted {
+    quote { {
+            check_table(input);
+            let mut released = input;
+            let mut labels: u32 = 0;
+            for r in 0..input.rows.len() { for v in 0..V {
+                let original = input.rows[r][v];
+                if (r < input.len) & original.bound & (original.kind == 2) {
+                    let mut seen = false;
+                    let mut label: Field = 0;
+                    for prior_row in 0..input.rows.len() { for prior_col in 0..V {
+                        let before = (prior_row < r) | ((prior_row == r) & (prior_col < v));
+                        if before & same_term(original, input.rows[prior_row][prior_col]) {
+                            seen = true;
+                            label = released.rows[prior_row][prior_col].enc;
+                        }
+                    } }
+                    if !seen { labels = labels + 1; label = labels as Field; }
+                    released.rows[r][v] = TermCell {
+                        bound: true, kind: 2, enc: label, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
+                    };
+                } else {
+                    released.rows[r][v].key_class = 0;
+                    released.rows[r][v].key = 0;
                 }
             } }
-            if !seen { labels = labels + 1; label = labels as Field; }
-            released.rows[r][v] = TermCell {
-                bound: true, kind: 2, enc: label, key_class: 0, key: 0, dt: 0, lang: 0, scope: 0,
-            };
-        } else {
-            released.rows[r][v].key_class = 0;
-            released.rows[r][v].key = 0;
-        }
+            released
     } }
-    crate::table::assert_canonicalized(released,result);
+}
+
+/// Terminal SELECT only. The verifier checks uniqueness after re-encoding.
+/// Relabeling the entire canonical bag encounters blanks in exactly the
+/// same order as visiting the first row of each run.
+pub fn released_set<let A: u32, let R: u32, let V: u32>(input: Table<A, V>, out: Table<R, V>) {
+    let released = label_rows!();
+    check_table(out);
+    let mut witnessed = [false; R];
+    for i in 0..A {
+        let mut covered = false;
+        for j in 0..R {
+            let hit = crate::table::equal_row(released.rows[i], out.rows[j]);
+            covered = covered | ((j < out.len) & hit);
+            witnessed[j] = witnessed[j] | ((i < input.len) & hit);
+        }
+        assert((i >= input.len) | covered, "released set missing binding");
+    }
+    for j in 0..R {
+        assert((j >= out.len) | witnessed[j], "released set extra binding");
+    }
 }
