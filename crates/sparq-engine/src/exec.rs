@@ -430,21 +430,26 @@ impl<'dataset> LocalVocab<'dataset> {
         self.ids.insert(t, id);
         id
     }
-    /// Keep the append cursor and the charge for interned terms together.
-    fn savepoint(&self) -> (usize, budget::ByteSavepoint) {
-        (self.terms.len(), budget::byte_savepoint())
+    /// The append cursor into the local vocab, paired with [`LocalVocab::rollback_to`]
+    /// to discard a speculative interning burst. (sq-my8wd.4)
+    #[cfg(any(feature = "service", feature = "service-local"))]
+    fn savepoint(&self) -> usize {
+        self.terms.len()
     }
-
-    /// Discard the terms of a missed join probe or a failed SILENT SERVICE.
-    /// Reused IDs from before the savepoint stay valid and remain charged.
-    fn rollback_to(&mut self, (mark, bytes): (usize, budget::ByteSavepoint)) {
+    /// Drop every term interned since `mark`, so the rows a SILENT SERVICE error
+    /// discards leave the local vocab EXACTLY as if they were never interned — no
+    /// retained memory. Pairs with a `budget::ByteSavepoint` (which refunds the bytes
+    /// those terms charged); together they are the resource twin of dropping the
+    /// discarded id rows, keeping SILENT SERVICE behaviour-neutral with the pre-streaming
+    /// path. Interns BEFORE `mark` — and re-interns that returned an existing id, which
+    /// pushed nothing — are untouched. (sq-my8wd.4)
+    #[cfg(any(feature = "service", feature = "service-local"))]
+    fn rollback_to(&mut self, mark: usize) {
         for t in self.terms.drain(mark..) {
             self.ids.remove(&t);
         }
         self.nums.truncate(mark);
-        budget::restore_bytes(bytes);
     }
-
     fn term(&self, id: Id) -> &Term {
         &self.terms[(id - LOCAL_BASE) as usize]
     }

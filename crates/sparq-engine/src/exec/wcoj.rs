@@ -122,84 +122,29 @@ fn binding_trie(table: &Bindings, order: &[Variable]) -> Option<(sjoin::Trie, Ve
     Some((sorted_trie(tuples), levels))
 }
 
-// Share one store selector type so both paths compile the same trie builder.
-pub(super) fn wcoj_stores<'a>(
-    graph: &'a Graph,
-    alternate: Option<(usize, &'a sparq_core::store::TripleStore)>,
-) -> impl Fn(usize) -> &'a sparq_core::store::TripleStore {
-    move |i| match alternate {
-        Some((index, store)) if index == i => store,
-        _ => graph.store(),
-    }
-}
+// The substrate polls once per key at every level. A full prefix stops
+// the recursion without setting a sticky query-budget failure.
+struct LftjLimit(usize);
 
-pub(super) fn eval_bgp_wcoj<'a>(
-    graph: &Graph,
-    patterns: &[TriplePattern],
-    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
-    input: Option<&Bindings>,
-    constraints: &[QuotedConstraint],
-) -> Result<Bindings, String> {
-    eval_bgp_wcoj_inner(
-        graph,
-        patterns,
-        store_for,
-        input,
-        constraints,
-        LftjBudget {
-            cap: usize::MAX,
-            stopped: None,
-        },
-    )
-}
-
-// LFTJ polls the output length at every level. Reaching the slice boundary
-// unwinds the recursion without setting the query's sticky budget error.
-struct LftjBudget<'a> {
-    cap: usize,
-    stopped: Option<&'a std::cell::Cell<bool>>,
-}
-
-impl sjoin::Budget for LftjBudget<'_> {
+impl sjoin::Budget for LftjLimit {
     #[inline]
     fn exhausted(&self, rows: usize) -> bool {
-        if rows < self.cap {
-            return budget::exhausted(rows);
-        }
-        // The recursion polls before visiting another key. If the last
-        // solution fills the cap and every iterator ends, no poll fires.
-        if let Some(stopped) = self.stopped {
-            stopped.set(true);
-        }
-        true
+        rows >= self.0 || budget::exhausted(rows)
     }
 }
 
-pub(super) fn eval_bgp_wcoj_capped(
+pub(super) fn eval_bgp_wcoj(
     graph: &Graph,
     patterns: &[TriplePattern],
-    cap: usize,
-    stopped: Option<&std::cell::Cell<bool>>,
-) -> Result<Bindings, String> {
-    // A later compatibility join could reject a prefix. Only cap standalone BGPs.
-    eval_bgp_wcoj_inner(
-        graph,
-        patterns,
-        wcoj_stores(graph, None),
-        None,
-        &[],
-        LftjBudget { cap, stopped },
-    )
-}
-
-fn eval_bgp_wcoj_inner<'a>(
-    graph: &Graph,
-    patterns: &[TriplePattern],
-    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<&Bindings>,
     constraints: &[QuotedConstraint],
-    limit: LftjBudget<'_>,
+    cap: usize,
 ) -> Result<Bindings, String> {
+    let store_for = |i| match alternate {
+        Some((index, store)) if index == i => store,
+        _ => graph.store(),
+    };
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -219,11 +164,11 @@ fn eval_bgp_wcoj_inner<'a>(
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let mut order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    let mut order_vars = wcoj_global_order(store_for, patterns, &prepared);
     for constraint in constraints {
         collect_quoted_vars(&constraint.pattern, &mut order_vars);
     }
-    if limit.cap == 0 {
+    if cap == 0 {
         return Ok(Bindings::unsorted(order_vars, vec![]));
     }
     let n_levels = order_vars.len();
@@ -281,10 +226,10 @@ fn eval_bgp_wcoj_inner<'a>(
     }
 
     // Choose once so the uncapped recursion pays only its usual budget poll.
-    let rows = if limit.cap == usize::MAX {
+    let rows = if cap == usize::MAX {
         lftj_rows(&tries, &parts_at_level, &EngineBudget)
     } else {
-        lftj_rows(&tries, &parts_at_level, &limit)
+        lftj_rows(&tries, &parts_at_level, &LftjLimit(cap))
     };
 
     // Output rows are produced in global-order lexicographic order.

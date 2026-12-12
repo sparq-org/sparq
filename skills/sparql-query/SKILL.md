@@ -1192,12 +1192,14 @@ SPARQL Update `USING` identity behavior.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
-  above it) can stop early for several join shapes. For a filter-free cyclic basic graph pattern
-  such as `ASK { ?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x }`, Leapfrog Triejoin builds its input tries
-  and stops after the first complete match. With `OFFSET`, it counts the skipped rows toward
-  the requested prefix. A cyclic pattern with a residual FILTER keeps full evaluation because
-  a later test can reject a match. An acyclic BGP with optional FILTERs is driven in growing
-  **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
+  above it) can stop early for several join shapes. For a standalone cyclic basic graph
+  pattern such as `ASK { ?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x }`, Leapfrog
+  Triejoin builds the input tries and stops at the first complete solution. A top-level
+  LIMIT with a plain projection counts OFFSET rows toward the prefix. The engine checks
+  the prefix at its full width before slicing and projection. A cyclic pattern under
+  another operator, in a subquery, with FILTERs or with triple terms keeps its ordinary
+  plan. The same applies when recording a trace. An acyclic BGP with optional FILTERs
+  is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
@@ -1213,35 +1215,18 @@ SPARQL Update `USING` identity behavior.
   It also keeps the original plan for chains of that size that remain connected after
   seeding. Changing the starting scan could otherwise expand a large intermediate before
   a selective join.
-  The engine checks each materialized batch against row and byte limits at its full
-  width before projection or slicing.
+  The engine checks the full left block against working-set limits before trimming it.
   Captured EXISTS bindings, strict numeric capacity and temporal year limits keep the
   ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
   that could raise a query error on a later match, including EXISTS and extension calls.
   SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
-  `Join(A, B)` can probe with a capped `A` and fall back when the probe misses.
-  On a miss the engine discards terms and byte charges from both inputs before
-  retrying. A budget error during the probe still fails the query. SIP checks
-  separately whether it can substitute keys in `B`. A capped scan can seed a
-  lookup even if its key occurs late in `B`. With a row or byte limit, keys
-  from a cyclic prefix can change the right join order and expand intermediate
-  results. In that case the engine tries an unseeded prefix only for scans,
-  filter-free cyclic patterns and UNION arms that can stop within the budget.
-  An unsupported arm or a missed prefix sends the join back to ordinary evaluation.
-  VALUES and built-in COUNT subqueries, including `COUNT(DISTINCT ?v)` with
-  GROUP BY, can run in full alongside a bounded scan. The probe checks each
-  aggregate argument. Strict numeric capacity permits variable aliases and
-  `STR(?x)`. A temporal year limit permits scans and paths with variable endpoints
-  when no expression or term interning can trigger a year check.
-  The probe declines captured bindings, capacity-sensitive expressions, SERVICE,
-  extension calls and paths with triple-term endpoints. A direct SERVICE on the right of OPTIONAL keeps
-  the ordinary binding-aware join.
+  `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
-  The capped evaluator declines triple-term decompositions, MINUS, GRAPH and bare
+  The recursive capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
   FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
   of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
   It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.

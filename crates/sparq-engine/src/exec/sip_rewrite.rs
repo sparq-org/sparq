@@ -313,7 +313,7 @@ pub(super) fn subst_pattern(p: &GraphPattern, sub: &FxHashMap<Variable, oxrdf::N
         G::Path { subject, path, object } => {
             // Variable-bearing triple terms are decomposed only in
             // BGPs. Grounding one here would erase the ordinary path error.
-            if has_triple_endpoint(subject, object) {
+            if matches!(subject, TermPattern::Triple(_)) || matches!(object, TermPattern::Triple(_)) {
                 return None;
             }
             let substituted = |term: &TermPattern| {
@@ -406,77 +406,20 @@ fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
     }
 }
 
-struct Skippable {
-    strict_numeric: bool,
-    temporal: bool,
-}
-
-impl Skippable {
-    fn for_probe() -> Self {
-        Self { strict_numeric: budget::strict_numeric(), temporal: budget::temporal_capacity_active() }
-    }
-}
-
-impl crate::algebra_walk::Visitor for Skippable {
-    fn pattern(&mut self, p: &GraphPattern) -> bool {
-        use GraphPattern as G;
-        match p {
-            G::Service { .. } | G::Lateral { .. } => false,
-            // GRAPH can import arbitrary literals into the local vocabulary.
-            // A BGP only looks up dictionary IDs. VALUES and concrete path
-            // endpoints can intern terms even without an expression.
-            G::Graph { .. } => !self.temporal,
-            G::Values { bindings, .. } => !self.temporal
-                || !bindings.iter().flatten().flatten().any(|t| matches!(t, GroundTerm::Literal(_))),
-            // Even an empty left input must preserve path resolution errors.
-            G::Path { subject, object, .. } => !has_triple_endpoint(subject, object)
-                && !(self.temporal && [subject, object].iter().any(|t| matches!(t, TermPattern::Literal(_)))),
-            _ => true,
-        }
-    }
-
-    // The walker checks the entire input and each argument separately.
-    // Only scalar, non-distinct COUNT(*) qualifies for count pushdown.
-    fn aggregate(&mut self, a: &AggregateExpression) -> bool {
-        matches!(
-            a,
-            AggregateExpression::CountSolutions { .. }
-                | AggregateExpression::FunctionCall { name: AggregateFunction::Count, .. }
-        )
-    }
-
-    fn expression(&mut self, e: &Expression) -> bool {
-        // Even a variable read can evaluate an out-of-range temporal literal.
-        if self.temporal {
-            return false;
-        }
-        if self.strict_numeric {
-            // STR reads the original lexical form. Its argument still has
-            // to pass this check, so STR cannot hide arithmetic overflow.
-            return matches!(
-                e,
-                Expression::Variable(_) | Expression::NamedNode(_) | Expression::Literal(_)
-                    | Expression::FunctionCall(spargebra::algebra::Function::Str, _)
-            );
-        }
-        match e {
-            Expression::Exists(_) => false,
-            Expression::FunctionCall(f, _) => can_skip_call(f),
-            _ => true,
-        }
-    }
-}
-
 /// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
 /// Inspect even short-circuit arms, since later solutions can reach them.
 pub(super) fn can_skip_expression(expr: &Expression) -> bool {
-    crate::algebra_walk::all_expr(expr, &mut Skippable::for_probe())
-}
-
-/// An empty left prefix can skip the right input. A failed probe can
-/// evaluate either input again, including calls nested inside a subquery.
-pub(super) fn can_probe_join(p: &GraphPattern) -> bool {
-    crate::algebra_walk::all_pattern(p, &mut Skippable::for_probe())
+    struct Skippable;
+    impl crate::algebra_walk::Visitor for Skippable {
+        fn expression(&mut self, e: &Expression) -> bool {
+            match e {
+                Expression::Exists(_) => false,
+                Expression::FunctionCall(f, _) => can_skip_call(f),
+                _ => true,
+            }
+        }
+    }
+    crate::algebra_walk::all_expr(expr, &mut Skippable)
 }
 
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {
@@ -530,7 +473,6 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
 
 pub(super) enum SipJoin<'a> {
     Inner,
-    Probe,
     CappedOptional {
         expression: Option<&'a Expression>,
         cap: usize,
@@ -544,7 +486,7 @@ pub(super) enum SipJoin<'a> {
 /// changes its cheapest starting scan. With a working-set limit, keep the
 /// original plan for these chains too. Independent scans have no join left
 /// that could reduce a partial product.
-fn seed_may_expand_early(
+fn optional_seed_may_expand_early(
     p: &GraphPattern,
     seeded: impl Fn(&Variable) -> bool + Copy,
 ) -> bool {
@@ -559,7 +501,7 @@ fn seed_may_expand_early(
 
     match p {
         G::Bgp { patterns } => risky_order(patterns),
-        G::Filter { inner, .. } => seed_may_expand_early(inner, seeded),
+        G::Filter { inner, .. } => optional_seed_may_expand_early(inner, seeded),
         G::Join { .. } if is_conjunctive(p) => {
             // The evaluator plans adjacent conjunctive groups together.
             let mut patterns = Vec::new();
@@ -567,44 +509,31 @@ fn seed_may_expand_early(
             risky_order(&patterns)
         }
         G::Join { left, right } | G::Union { left, right } => {
-            seed_may_expand_early(left, seeded)
-                || seed_may_expand_early(right, seeded)
+            optional_seed_may_expand_early(left, seeded)
+                || optional_seed_may_expand_early(right, seeded)
         }
         _ => false,
     }
 }
 
-pub(super) enum SipResult {
-    Joined(Bindings),
-    Declined,
-    // Substitution could change the join order under a working-set limit.
-    ProbeUnseeded,
-}
-
 /// Evaluate the right child once per distinct group of certain IRI keys.
 /// Inner joins return the full bag. OPTIONAL stops once enough complete
-/// solutions have been emitted.
+/// solutions have been emitted. Return `None` to use the ordinary join.
 pub(super) fn try_sip_join(
     graph: &Graph,
     local: &mut LocalVocab,
     left: &Bindings,
     right: &GraphPattern,
     join: SipJoin<'_>,
-) -> Result<SipResult, String> {
+) -> Result<Option<Bindings>, String> {
     if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
-        return Ok(SipResult::Declined);
-    }
-    // Check the outer shape accepted by subst_pattern before collecting
-    // variables and grouping keys. VALUES, GRAPH and subqueries are independent.
-    use GraphPattern as G;
-    if !matches!(right, G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. }) {
-        return Ok(SipResult::Declined);
+        return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.
     let mut cert = FxHashSet::default();
     certain_vars(right, &mut cert);
     if cert.is_empty() {
-        return Ok(SipResult::Declined);
+        return Ok(None);
     }
     // Candidate push columns: a left variable that is certain in `right` AND bound to a
     // NamedNode (IRI) in EVERY left row (term identity keeps substitution exact).
@@ -629,17 +558,14 @@ pub(super) fn try_sip_join(
         }
     }
     if push.is_empty() {
-        return Ok(SipResult::Declined);
+        return Ok(None);
     }
-    // A prefix can admit substitutions the complete left side would rule
-    // out, for example if a later key is blank or there are too many rows.
-    let risky = || seed_may_expand_early(right, |v| push.iter().any(|(key, ..)| key == v));
-    match join {
-        SipJoin::Probe if budget::working_set_limited() && risky() => {
-            return Ok(SipResult::ProbeUnseeded);
-        }
-        SipJoin::CappedOptional { .. } if risky() => return Ok(SipResult::Declined),
-        _ => {}
+    // Every group substitutes the same variables. Decline before building
+    // groups if reordering the right side risks a large intermediate.
+    if matches!(join, SipJoin::CappedOptional { .. })
+        && optional_seed_may_expand_early(right, |v| push.iter().any(|(key, ..)| key == v))
+    {
+        return Ok(None);
     }
     // Group left rows by their pushed-value combination `C` (dedup for EVALUATION,
     // never for the join result). `key_of` builds the ordered IRI-string key.
@@ -672,10 +598,10 @@ pub(super) fn try_sip_join(
         // Substitute into `right`; a non-substitutable construct aborts SIP entirely
         // (fall back to the cold join for the whole operator, bit-for-bit).
         let Some(subst) = subst_pattern(right, &smap) else {
-            return Ok(SipResult::Declined);
+            return Ok(None);
         };
         let remaining = match join {
-            SipJoin::Inner | SipJoin::Probe => usize::MAX,
+            SipJoin::Inner => usize::MAX,
             SipJoin::CappedOptional { cap, .. } => {
                 cap - result.as_ref().map_or(0, |b| b.rows.len())
             }
@@ -713,7 +639,7 @@ pub(super) fn try_sip_join(
         // outside this partition could match a member. The original left
         // rows supply the substituted columns to the OPTIONAL condition.
         let joined = match join {
-            SipJoin::Inner | SipJoin::Probe => join_bindings(a_c, b_prime),
+            SipJoin::Inner => join_bindings(a_c, b_prime),
             SipJoin::CappedOptional { expression, .. } => {
                 left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?
             }
@@ -737,11 +663,11 @@ pub(super) fn try_sip_join(
             budget::check_with_width(merged.rows.len(), merged.vars.len())?;
             if merged.rows.len() >= cap {
                 sip::record(total_child_rows, index + 1);
-                return Ok(SipResult::Joined(merged));
+                return Ok(Some(merged));
             }
         }
         result = Some(merged);
     }
     sip::record(total_child_rows, order.len());
-    Ok(result.map_or(SipResult::Declined, SipResult::Joined))
+    Ok(result)
 }

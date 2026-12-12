@@ -2,7 +2,7 @@ use super::*;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = eval_query_root(graph, &mut local, pattern)?;
     materialise_select(graph, &local, bindings)
 }
 
@@ -422,7 +422,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = eval_query_root(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -559,8 +559,9 @@ pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
-/// a `LIMIT 1` slice so `try_capped` can stop early on scans, binary joins,
-/// filter-free cyclic joins, UNION and OPTIONAL. Other shapes evaluate normally
+/// a `LIMIT 1` slice. Standalone cyclic BGPs stop at the first complete
+/// solution. Scans, binary joins, UNION and OPTIONAL can also stop early
+/// through `try_capped`. Shapes without a capped path evaluate normally
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
@@ -572,7 +573,7 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     }
     let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let mut local = LocalVocab::for_dataset(graph);
-    let b = eval_modified(graph, &mut local, &sliced)?;
+    let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
 }
@@ -621,7 +622,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         return Ok(n);
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = eval_query_root(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }

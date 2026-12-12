@@ -2821,7 +2821,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_source_keeps_the_cyclic_input_limit_local() {
+    fn pattern_source_keeps_full_cyclic_input_plan() {
         let graph = Graph::load_str(
             "@prefix : <urn:> . :a :key :only ; :p :a, :b . :b :p :a, :b .",
             "turtle",
@@ -2838,22 +2838,25 @@ mod tests {
                 .into(),
         );
         let triangle = "?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x";
-        // The input has four solutions for :a and must stop at one to fit.
-        // The outer triangle still needs both matches of its middle edge.
+        // The input is a nested slice. Its four rows must be checked before
+        // projection, even though the outer query only needs two matches.
         let input = source_input(&format!(
             "{{ SELECT ?x WHERE {{ {triangle} . ?x <urn:key> <urn:only> }} LIMIT 1 }}"
         ));
-        let result = query_bgp_with_pattern_source(
-            &graph,
-            &source_patterns(triangle),
-            (1, &loops),
-            Some(&input),
-            &QueryBudget {
-                max_rows: Some(2),
-                ..QueryBudget::default()
-            },
-        )
-        .unwrap();
+        let run = |max_rows| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(triangle),
+                (1, &loops),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(max_rows),
+                    ..QueryBudget::default()
+                },
+            )
+        };
+        assert_eq!(run(2).unwrap_err(), QueryFailure::Budget(BudgetExceeded::Rows));
+        let result = run(4).unwrap();
         assert_source_iris(
             &result,
             ["x", "y", "z"],

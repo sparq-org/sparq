@@ -347,8 +347,14 @@ pub(crate) fn remaining_timeout() -> Option<std::time::Duration> {
     })
 }
 
-/// Local-vocabulary charge and sticky budget state before a join probe
-/// or streaming SERVICE. Only discarded work may be rolled back.
+/// A savepoint of the local-vocab byte accumulator + the sticky exhaustion flag,
+/// taken BEFORE a speculative interning burst — a streaming SERVICE block whose
+/// rows a SILENT error must discard. [`restore_bytes`] rewinds to it so the
+/// discarded interns leave the byte budget EXACTLY as if they never happened,
+/// keeping SILENT SERVICE behaviour-neutral with the pre-streaming
+/// collect-then-intern-on-success path (which charged nothing on a swallowed
+/// remote error). (sq-my8wd.4)
+#[cfg(any(feature = "service", feature = "service-local"))]
 #[derive(Clone, Copy)]
 pub(crate) struct ByteSavepoint {
     extra_bytes: usize,
@@ -356,6 +362,7 @@ pub(crate) struct ByteSavepoint {
 }
 
 /// Capture the current byte accumulator + exhaustion flag. (sq-my8wd.4)
+#[cfg(any(feature = "service", feature = "service-local"))]
 #[inline]
 pub(crate) fn byte_savepoint() -> ByteSavepoint {
     ByteSavepoint {
@@ -364,10 +371,18 @@ pub(crate) fn byte_savepoint() -> ByteSavepoint {
     }
 }
 
-/// Restore only in the same synchronous budget frame. A nested query
-/// restores its parent frame on return. A join probe must propagate any
-/// exhaustion before discarding its rows. SILENT SERVICE can also discard
-/// exhaustion from a partial response. Semantic capacity stays sticky.
+/// Rewind the byte accumulator + exhaustion flag to a [`ByteSavepoint`]. Only the
+/// bytes charged (and any max-bytes exhaustion tripped) SINCE the savepoint are
+/// undone; an exhaustion that fired for an independent reason before it is
+/// preserved. Sound because the interning burst it brackets is synchronous and
+/// single-threaded — the SERVICE sink is the only writer between the savepoint and
+/// here — so the pre-burst snapshot is exactly the current state minus this burst.
+/// A deadline that elapsed during the burst is not masked: the next `exhausted`
+/// re-derives it from the wall clock. (sq-my8wd.4)
+/// A synchronous nested with_budget may finish between capture
+/// and restore: it restores this frame verbatim first. Never apply a savepoint
+/// while a different budget frame is active.
+#[cfg(any(feature = "service", feature = "service-local"))]
 #[inline]
 pub(crate) fn restore_bytes(sp: ByteSavepoint) {
     ACTIVE.with(|c| {
