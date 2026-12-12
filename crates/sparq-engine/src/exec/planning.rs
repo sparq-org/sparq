@@ -26,9 +26,26 @@ impl Prepared {
 
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
 pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Vec<Prepared>, String> {
+    prepare_bgp_seeded(graph, patterns, &[])
+}
+
+pub(super) fn prepare_bgp_seeded(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    seeds: &[(&Variable, Id)],
+) -> Result<Vec<Prepared>, String> {
     let mut prepared: Vec<Prepared> = Vec::with_capacity(patterns.len());
     for tp in patterns {
-        let (id_pat, pos_vars, unsat) = prepare_pattern(graph, tp)?;
+        let (mut id_pat, mut pos_vars, mut unsat) = prepare_pattern(graph, tp)?;
+        for &(var, id) in seeds {
+            for (slot, v) in pos_vars.iter_mut().enumerate() {
+                if v.as_ref() == Some(var) {
+                    unsat |= id == NO_ID;
+                    id_pat[slot] = Some(id);
+                    *v = None;
+                }
+            }
+        }
         let est = if unsat { 0 } else { graph.store().estimate(&id_pat) };
         prepared.push(Prepared { id_pat, pos_vars, est, unsatisfiable: unsat });
     }
@@ -44,6 +61,15 @@ pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<V
 /// sq-u4lgr
 #[cfg(feature = "explain-json")]
 pub(crate) fn bgp_estimate(graph: &Graph, p: &GraphPattern) -> Result<f64, String> {
+    bgp_estimate_seeded(graph, p, &[])
+}
+
+#[cfg(feature = "explain-json")]
+pub(super) fn bgp_estimate_seeded(
+    graph: &Graph,
+    p: &GraphPattern,
+    seeds: &[(&Variable, Id)],
+) -> Result<f64, String> {
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
@@ -51,7 +77,7 @@ pub(crate) fn bgp_estimate(graph: &Graph, p: &GraphPattern) -> Result<f64, Strin
     if patterns.is_empty() {
         return Ok(0.0);
     }
-    let prepared = prepare_bgp(graph, &patterns)?;
+    let prepared = prepare_bgp_seeded(graph, &patterns, seeds)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(0.0);
     }

@@ -1,18 +1,17 @@
-# Proof methods outside the zero-knowledge circuits
+# Proof methods and comparisons
 
-A detached Cargo workspace for proof methods that are not Noir circuits or
-zkVM programs, and for the baselines the zero-knowledge methods are compared
-against. The query proof methods take their identifiers from section 9 of the answer
-specification (`site/specs/zksparql-answers.typ`), but they do not yet
-implement its full proof-method profile: they work on the internal v5 request
-and statement, which do not bind the protocol request's audience, acceptance
-window, accepted methods or signature mode, and they define no canonical
-statement or proof encoding. The workspace is not a member of the root
-workspace, so it does not change the engine, the default build or the wasm
-bundle.
+This detached Cargo workspace keeps experimental proof methods and comparisons
+outside the root workspace, default engine build and wasm bundle.
+[`answers`](answers/README.md) binds the verifier's multi-method request and
+compares two disclosure methods with the existing circuit and zkVM. It is a
+research-grade, unaudited local profile of the
+[answer specification](../site/specs/zksparql-answers.typ).
+The standalone V5 baselines below take the internal V5 request, which omits the
+outer audience, validity window, method offers and set of acceptable modes.
 
 | Crate | Method | Evidence kind |
 |---|---|---|
+| [`answers`](answers/README.md) | `sparq_zk_answers::ProofMethod` | query proof, receipt or authenticated disclosure |
 | `disclosed` | `urn:sparq:vcq:method:disclosed-reevaluation` v1 | disclosed credentials |
 | `vole` (scripts, not a crate) | prototype for `urn:sparq:vcq:method:vole-designated-verifier` | zero-knowledge proof, interactive, designated verifier |
 | [`aggregate`](aggregate/README.md) | joint count, sum and comparison with signed commitments | publicly verifiable release, verdict or refusal |

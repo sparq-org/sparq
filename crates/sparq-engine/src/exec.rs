@@ -121,8 +121,8 @@ pub(crate) mod sip;
 //       `=`, `sameTerm`, or a single-variable `?a IN (?b)` membership (sq-3cmr4) — and a
 //       RESIDUAL theta remainder (everything else, e.g. `?yr2 < ?yr`);
 //   (b) for each distinct left correlation tuple, SEEDS the `B` scan sideways with the
-//       outer IRI bound into `?inner`'s position (extending the #1741 SIP machinery to
-//       the anti-join), evaluating a tiny correlated `B'` instead of the cold corpus;
+//       outer term bound into `?inner`'s position (by id for blank nodes and literals
+//       in flat BGPs), evaluating a tiny correlated `B'` instead of the cold corpus;
 //   (c) for each surviving `b ∈ B'` re-checks the FULL residual theta with verbatim
 //       `eval_expr` (3-valued: an error / false does NOT match, so the left row
 //       SURVIVES); the left row is dropped iff some `b` makes the whole condition true.
@@ -605,9 +605,10 @@ pub(crate) use self::compiled::*;
 /// Whether a unary call to this IRI is an XSD constructor handled by the
 /// engine before consulting the extension function registry.
 pub fn is_builtin_cast(iri: &str) -> bool {
-    // The cast table returns None only for unknown targets. An error operand
-    // requires no lexical conversion and cannot invoke an extension.
-    eval_cast(iri, &Value::Error).is_some()
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
 }
 
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).

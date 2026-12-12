@@ -185,6 +185,17 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
 /// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
+    eval_bgp_binary_seeded(graph, patterns, pat_filters, &[])
+}
+
+/// Seed only flat basic graph patterns. A seed becomes an indexed constant
+/// before cardinality estimation and join ordering.
+pub(super) fn eval_bgp_binary_seeded(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+) -> Result<Bindings, String> {
     if patterns.is_empty() {
         return Ok(Bindings::unsorted(vec![], vec![Row::new()]));
     }
@@ -203,7 +214,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
-    eval_bgp_binary_from::<false>(graph, patterns, pat_filters, None, None)
+    eval_bgp_binary_from::<false>(graph, patterns, pat_filters, seeds, None, None)
 }
 
 /// Runs the same greedy plan with an optional alternate index for one occurrence
@@ -212,6 +223,7 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
     graph: &Graph,
     patterns: &[TriplePattern],
     pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
 ) -> Result<Bindings, String> {
@@ -224,7 +236,7 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
 
     let alternate_for = |i| alternate.filter(|(index, _)| *index == i).map(|(_, store)| store);
     let store_for = |i| alternate_for(i).unwrap_or_else(|| graph.store());
-    let mut prepared = prepare_bgp(graph, patterns)?;
+    let mut prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
     if let Some((index, store)) = alternate {
         let pattern = &mut prepared[index];
         pattern.est = store.estimate(&pattern.id_pat);
@@ -275,11 +287,13 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
     // DECLINES (returns None → unchanged greedy plan) on any non-matching shape. The
     // whole block compiles away when the feature is off (default + wasm byte-identical).
     #[cfg(feature = "cluster-materialize")]
-    if let Some(plan) = (!MIXED)
-        .then(|| crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| pfilter(i).is_some()))
-        .flatten()
-    {
-        return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+    if !MIXED && seeds.is_empty() {
+        // Cluster materialisation re-plans the original patterns using only the default store.
+        if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| {
+            pfilter(i).is_some()
+        }) {
+            return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+        }
     }
 
     let var_pos = |i: usize, v: &Variable| -> Option<usize> { prepared[i].var_pos(v) };
@@ -318,6 +332,9 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
             #[cfg(feature = "semijoin-bitmap")]
             None,
         );
+        if !seeds.is_empty() && result.rows.is_empty() {
+            return Ok(result);
+        }
         done[seed] = true;
         cs_ctx.note_done(seed);
         let rows = prepared[seed].est as f64;
@@ -325,6 +342,10 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
         (result, rows, prepared.len() - 1)
     };
 
+    // Binding a shared key can split a connected BGP. GOO exhausts each
+    // component before starting the next. Keep its logical cardinality model,
+    // but defer products until all the selective joins have run.
+    let mut completed = Vec::new();
     while remaining != 0 || input.is_some() {
         // Join the deferred table once a key connects it to the plan. A
         // disconnected table can wait until all scans have been joined.
@@ -459,6 +480,9 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
             result = merge_join(result, rhs, &jv);
         } else if !connecting.is_empty() {
             result = hash_join(result, rhs);
+        } else if !seeds.is_empty() {
+            completed.push(result);
+            result = rhs;
         } else {
             result = cross_product(result, rhs);
         }
@@ -467,6 +491,9 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
         if result.rows.is_empty() {
             break;
         }
+    }
+    for left in completed.into_iter().rev() {
+        result = cross_product(left, result);
     }
     Ok(result)
 }

@@ -808,5 +808,5 @@ pub(super) fn eval_bgp_from<const MIXED: bool>(
     if !MIXED && patterns.len() >= 2 {
         return eval_bgp_yannakakis(graph, patterns, &[]);
     }
-    eval_bgp_binary_from::<MIXED>(graph, patterns, &[], alternate, input)
+    eval_bgp_binary_from::<MIXED>(graph, patterns, &[], &[], alternate, input)
 }

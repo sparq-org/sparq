@@ -113,7 +113,7 @@ See the [holder row bucket policy](../../skills/zk-query-proofs/references/query
 
 ## 📚 Architecture
 
-See the [query compiler record](../../research/noir-query-compiler.md) and [usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md).
+See the [query compiler record](../../research/noir-query-compiler.md), [usage contracts](../../skills/zk-query-proofs/references/query-method-contracts.md) and [Lean operator model](../../formal/zk-sparql-lean/README.md).
 
 ## License
 

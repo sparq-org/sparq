@@ -2946,6 +2946,52 @@ mod tests {
     }
 
     #[test]
+    fn pattern_source_keeps_antijoin_seeds_local_to_the_input() {
+        let graph = Graph::load_str(
+            r#"@prefix : <urn:> .
+               :a :key "keep"; :p :new, :old .
+               :b :key "drop"; :p :other .
+               :rule :deny "drop", "keep" .
+               :check :active "drop" ."#,
+            "turtle",
+        )
+        .unwrap();
+        // Seeding ?k splits the anti-join into two scans of the full graph.
+        // Only :a survives, and only its :new edge is in the alternate index.
+        let input = source_input(
+            "{ SELECT ?s WHERE {
+                ?s <urn:key> ?key
+                OPTIONAL {
+                    ?rule <urn:deny> ?k . ?check <urn:active> ?k
+                    FILTER(sameTerm(?key, ?k))
+                } FILTER(!bound(?rule))
+            } }",
+        );
+        let [p, old] = ["urn:p", "urn:old"].map(|iri| {
+            graph
+                .id_of(&Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap()))
+                .unwrap()
+        });
+        let source = sparq_core::store::TripleStore::from_triples(
+            graph
+                .iter_ids()
+                .filter(|row| row[1] == p && row[2] != old)
+                .collect(),
+        );
+        theta_antijoin_testing::reset_stats();
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s <urn:p> ?o"),
+            (0, &source),
+            Some(&input),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(&result, ["s", "o"], &[["urn:a", "urn:new"]]);
+        assert_eq!(theta_antijoin_testing::stats(), (true, 1, 2));
+    }
+
+    #[test]
     fn pattern_source_filters_shared_keys_before_the_row_budget() {
         use sparq_core::store::TripleStore;
         use std::fmt::Write;
