@@ -32,7 +32,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 
 - **SPARQL query** — run [SPARQL 1.1](https://www.w3.org/TR/sparql11-query/) and
   [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
-  ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
+  ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension. Small `VALUES` tables on either side of a basic graph pattern can seed indexed scans.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
   reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
   Nullable paths preserve constant seeds and variable node domains. Path substitution admits positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
@@ -73,7 +73,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   *non*-conflicting writer is replayed, no lost update). Single-writer SI = serializability (see
   `research/concurrent-serving-litreview-A-mvcc-benchmarks.md` §A.1); built on the existing COW
   delta-overlay substrate. Off, zero code compiles, the default build is byte-identical, no new deps.
-- **DP join-order planner (DPccp)** *(opt-in `dp-planner` feature, OFF by default)* — the default greedy GOO planner gains an opt-in connected-subgraph-complement-pair DP (Moerkotte & Neumann, VLDB 2006) that finds a `Cout`-optimal *bushy* join order — seeded from the SAME cardinality estimator; once compiled in it is the default planner (`without_dp_planner` scopes back to greedy, `with_dp_planner_budget` sets the budget — per-thread, like `with_cs_table`), **falling back to greedy above a connected-subgraph budget** and on disconnected BGPs. ORDER-ONLY: identical answers to greedy, proven by the on-vs-off `tests/query_features/dp_planner_differential.rs`. Off, zero DP code compiles, the default build is byte-identical, no new deps.
+- **DP join-order planner (DPccp)** *(opt-in `dp-planner` feature, OFF by default)* — the default greedy GOO planner gains an opt-in connected-subgraph-complement-pair DP (Moerkotte & Neumann, VLDB 2006) that finds a `Cout`-optimal *bushy* join order — seeded from the SAME cardinality estimator; once compiled in it is the default planner (`without_dp_planner` scopes back to greedy, `with_dp_planner_budget` sets the budget — per-thread, like `with_cs_table`), **falling back to greedy above a connected-subgraph budget**, on disconnected BGPs and for scans seeded by term IDs. ORDER-ONLY: identical answers to greedy, proven by the on-vs-off `tests/query_features/dp_planner_differential.rs`. Off, zero DP code compiles, the default build is byte-identical, no new deps.
 - **RDF writer matrix** *(`serialize-rdf` feature — OFF for a library embedder, but the `sparq-cli`/`sparq-server`
   BINARIES enable it via their default-on `jsonld` feature, sq-oy1f.4)* — write a `Graph` (or
   `&[oxrdf::Triple]`) back out as Turtle / TriG / N-Quads / JSON-LD 1.1

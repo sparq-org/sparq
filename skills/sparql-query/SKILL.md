@@ -421,6 +421,12 @@ substituting an endpoint could introduce an invalid zero-length solution; this
 can increase work for small-side joins involving nullable paths. Query row
 budgets also bound repeated constant-seed results.
 
+A small `VALUES` table on either side of a basic graph pattern can seed its
+index scans. A small materialized left input can do the same. Flat, acyclic
+patterns can use exact term IDs, including literal and blank node IDs. Only
+columns bound in every input row can seed a scan. Other shared columns still
+participate in the join, so `UNDEF` remains a wildcard and duplicates survive.
+
 Join-driven IRI substitution is limited to positive BGP/path/join/UNION shapes.
 A FILTER admits substitution only when every pushed variable is guaranteed bound
 in its own input; EXISTS, volatile and custom expression calls decline this path.
@@ -1227,11 +1233,12 @@ SPARQL Update `USING` identity behavior.
   finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
   cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
   variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
+  eligible BGPs with ≥ 3 patterns within the subgraph budget. BGPs seeded with term IDs use
+  the greedy planner so subsequent patterns can use indexed bind joins. To opt out
   for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
+  // Default-on for eligible BGPs with ≥3 patterns within budget.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;

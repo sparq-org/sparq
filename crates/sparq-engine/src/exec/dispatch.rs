@@ -2682,6 +2682,19 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
+            // A trailing VALUES has a known cardinality before either input
+            // runs. Only commute it across a plain BGP, never a scope boundary
+            // or an operator with side effects. Reuse the table on a decline.
+            if matches!(left.as_ref(), GraphPattern::Bgp { .. })
+                && matches!(right.as_ref(), GraphPattern::Values { bindings, .. } if can_drive_sip(local, bindings.len()))
+            {
+                let r = eval_graph_pattern(graph, local, right)?;
+                if let Some(joined) = try_sip_join(graph, local, &r, left)? {
+                    return Ok(joined);
+                }
+                let l = eval_graph_pattern(graph, local, left)?;
+                return Ok(join_bindings(l, r));
+            }
             // Bind-join pushdown: if one side is a SERVICE and the other has already
             // bound its join variables, push those bindings to the remote as a VALUES
             // block instead of materialising the whole remote relation. Join is
@@ -2708,7 +2721,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             }
             // Sideways information passing (SIP): when the already-evaluated `l` is
             // SMALL, evaluate the big `right` child CORRELATED on it — seeding scans
-            // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
+            // (incl. inside UNION branches) from `l`'s bound terms.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
             if let Some(joined) = try_sip_join(graph, local, &l, right)? {

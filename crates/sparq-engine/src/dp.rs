@@ -46,8 +46,8 @@
 //! keeping `sparq-core` / `sparq-engine` lean when the feature is off (zero DP code
 //! compiles; the default native + wasm builds are byte-identical to the greedy-only
 //! build). When the feature IS compiled, DPccp runs **by default** on every thread
-//! for any BGP within the `4096`-connected-subgraph budget — no explicit install is
-//! required.
+//! for eligible BGPs within the `4096`-connected-subgraph budget. BGPs seeded
+//! with term IDs stay on the greedy path so later scans can use bind joins.
 //!
 //! To restore greedy GOO within a scoped call, use [`without_dp_planner`]. To set a
 //! budget different from the compiled-in default, use [`with_dp_planner_budget`].

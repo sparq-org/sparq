@@ -438,6 +438,54 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
     })
 }
 
+/// Check the same limit before commuting VALUES and after materializing a
+/// driver. Substituted EXISTS domains and recorded scan inputs need the
+/// original operator boundaries.
+pub(super) fn can_drive_sip(local: &LocalVocab, rows: usize) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    sip::enabled() && !local.substitute_exists_domains && (1..=SIP_MAX_SMALL_ROWS).contains(&rows)
+}
+
+/// Only flat patterns can use dictionary ids directly. Nested triple terms need
+/// decomposition and cycles use the trie planner.
+pub(super) fn seedable_bgp(p: &GraphPattern) -> Option<&[TriplePattern]> {
+    let GraphPattern::Bgp { patterns } = p else {
+        return None;
+    };
+    if patterns.iter().any(has_quoted_triple_term) || !bgp_uses_binary(patterns) {
+        return None;
+    }
+    Some(patterns)
+}
+
+/// A local vocabulary id cannot address the store. Resolve it like a pattern
+/// constant, using NO_ID for a known miss (distinct from an unbound column).
+pub(super) fn eval_seeded_bgp<'a>(
+    graph: &Graph,
+    local: &LocalVocab,
+    p: &GraphPattern,
+    patterns: &[TriplePattern],
+    keys: impl Iterator<Item = (&'a Variable, Id)>,
+) -> Result<Bindings, String> {
+    let seeds: SmallVec<[_; 2]> = keys
+        .map(|(var, id)| {
+            let id = if is_local(id) {
+                graph.id_of(local.term(id)).unwrap_or(NO_ID)
+            } else {
+                id
+            };
+            (var, id)
+        })
+        .collect();
+    eval_operator(graph, p, &seeds, || {
+        budget::check(0)?;
+        eval_bgp_binary_seeded(graph, patterns, &[], &seeds)
+    })
+}
+
 /// Attempts sideways-information-passing evaluation of `Join(left, right)` given the
 /// already-evaluated `left`. Returns `Ok(Some(result))` when correlated evaluation
 /// fired (bag-equivalent to the cold join), or `Ok(None)` to fall back to cold. See
@@ -448,7 +496,14 @@ pub(super) fn try_sip_join(
     left: &Bindings,
     right: &GraphPattern,
 ) -> Result<Option<Bindings>, String> {
-    if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
+    if !can_drive_sip(local, left.rows.len()) || matches!(right, GraphPattern::Values { .. }) {
+        return Ok(None);
+    }
+    // With a third pattern, re-planning can put a many-to-many join before
+    // a selective scan and exceed a previously sufficient working-set cap.
+    // Decline both id seeding and IRI substitution in that case. With just
+    // two patterns the only join produces the restricted BGP result itself.
+    if matches!(right, GraphPattern::Bgp { patterns } if patterns.len() > 2 && budget::working_set_limited()) {
         return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.
@@ -457,65 +512,46 @@ pub(super) fn try_sip_join(
     if cert.is_empty() {
         return Ok(None);
     }
-    // Candidate push columns: a left variable that is certain in `right` AND bound to a
-    // NamedNode (IRI) in EVERY left row (term identity keeps substitution exact).
-    let mut push: Vec<(Variable, usize, Vec<oxrdf::NamedNode>)> = Vec::new();
+    // An exact natural join on a flat BGP can bind every term kind by id.
+    // For more general algebra keep the scope-checked IRI rewrite. A partially
+    // bound column must stay in the compatibility join (UNDEF is a wildcard).
+    let patterns = seedable_bgp(right);
+    let pushable = |id| {
+        id != NO_ID
+            && (patterns.is_some() || matches!(term_of(graph, local, id), Some(Term::NamedNode(_))))
+    };
+    let mut push = SmallVec::<[_; 2]>::new();
+    let mut cols = SmallVec::<[_; 2]>::new();
     for (col, v) in left.vars.iter().enumerate() {
-        if !cert.contains(v) {
-            continue;
-        }
-        let mut iris: Vec<oxrdf::NamedNode> = Vec::with_capacity(left.rows.len());
-        let mut ok = true;
-        for row in &left.rows {
-            match term_of(graph, local, row[col]) {
-                Some(Term::NamedNode(n)) => iris.push(n),
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            push.push((v.clone(), col, iris));
+        if cert.contains(v) && left.rows.iter().all(|row| pushable(row[col])) {
+            push.push(v);
+            cols.push(Some(col));
         }
     }
     if push.is_empty() {
         return Ok(None);
     }
-    // Group left rows by their pushed-value combination `C` (dedup for EVALUATION,
-    // never for the join result). `key_of` builds the ordered IRI-string key.
-    let key_of = |ri: usize| -> Vec<String> {
-        push.iter().map(|(_, _, iris)| iris[ri].as_str().to_string()).collect()
-    };
-    let mut order: Vec<Vec<String>> = Vec::new();
-    let mut groups: FxHashMap<Vec<String>, Vec<usize>> = FxHashMap::default();
-    for ri in 0..left.rows.len() {
-        let k = key_of(ri);
-        match groups.entry(k.clone()) {
-            std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(ri),
-            std::collections::hash_map::Entry::Vacant(e) => {
-                order.push(k);
-                e.insert(vec![ri]);
-            }
-        }
-    }
-
+    // Evaluate each distinct tuple once, then reattach every member of its bag.
+    let (keys, groups) = build_groups(left, &cols);
     let mut result: Option<Bindings> = None;
     let mut total_child_rows = 0usize;
-    for key in &order {
-        let members = &groups[key];
-        // Build the var -> IRI substitution for this C from the first member row.
-        let ri0 = members[0];
-        let mut smap: FxHashMap<Variable, oxrdf::NamedNode> = FxHashMap::default();
-        for (v, _, iris) in &push {
-            smap.insert(v.clone(), iris[ri0].clone());
-        }
-        // Substitute into `right`; a non-substitutable construct aborts SIP entirely
-        // (fall back to the cold join for the whole operator, bit-for-bit).
-        let Some(subst) = subst_pattern(right, &smap) else {
-            return Ok(None);
+    for (key, members) in keys.iter().zip(groups) {
+        let bindings = push.iter().copied().zip(key.iter().copied());
+        let b_prime = if let Some(patterns) = patterns {
+            eval_seeded_bgp(graph, local, right, patterns, bindings)?
+        } else {
+            let mut smap = FxHashMap::default();
+            for (v, id) in bindings {
+                let Some(Term::NamedNode(iri)) = term_of(graph, local, id) else {
+                    return Ok(None);
+                };
+                smap.insert(v.clone(), iri);
+            }
+            let Some(subst) = subst_pattern(right, &smap) else {
+                return Ok(None);
+            };
+            eval_graph_pattern(graph, local, &subst)?
         };
-        let b_prime = eval_graph_pattern(graph, local, &subst)?;
         total_child_rows += b_prime.rows.len();
         // `A_C`: the left rows whose pushed values equal this C (multiplicity intact).
         let a_c = Bindings::unsorted(
@@ -523,11 +559,20 @@ pub(super) fn try_sip_join(
             members.iter().map(|&ri| left.rows[ri].clone()).collect(),
         );
         let joined = join_bindings(a_c, b_prime);
-        result = Some(match result {
+        let merged = match result {
             None => joined,
+            // Avoid copying the accumulated bag for each additional key.
+            // Different seed values can still produce different join orders.
+            Some(mut acc) if acc.vars == joined.vars => {
+                acc.rows.extend(joined.rows);
+                acc.sorted_by = None;
+                acc
+            }
             Some(acc) => union_bindings(acc, joined),
-        });
+        };
+        budget::check_with_width(merged.rows.len(), merged.vars.len())?;
+        result = Some(merged);
     }
-    sip::record(total_child_rows, order.len());
+    sip::record(total_child_rows, keys.len());
     Ok(result)
 }

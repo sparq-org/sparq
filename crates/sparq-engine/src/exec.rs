@@ -85,22 +85,18 @@ pub(crate) mod trace;
 
 // ---- Sideways information passing (SIP): correlated graph-pattern join (sq-7d3dj.30.3) ----
 //
-// When `Join(A, B)` is evaluated and the ALREADY-EVALUATED side `A` is
-// SMALL, evaluate the big child `B` CORRELATED on A's bindings instead of cold: for
-// each distinct binding of A's variables that are CERTAINLY bound in B (and bound to
-// an IRI in A), substitute that IRI as a constant into B's patterns — pushing into
-// UNION branches, BGP scans, property paths and filters — so the scan seeds from the
-// constant, then recombine preserving MULTIPLICITY. Conservative: any scope/threshold
-// condition failure returns to the existing cold path, bit-for-bit.
+// A small materialized input A can seed B. For Join(BGP, VALUES) we also know
+// the size of VALUES up front, so it can drive the join in either position.
+// Flat binary BGPs accept dictionary ids directly. The broader algebra rewrite
+// substitutes only IRIs and checks the scopes of every affected pattern.
 //
 // Soundness (bag semantics): `A ⋈ B = ⊎_C (A_C ⋈ B)` where `A_C` partitions `A` by the
 // pushed-variable values `C`, and `A_C ⋈ B = A_C ⋈ σ_{P=C}(B)`. Because every pushed
 // variable is a CERTAIN variable of `B` (bound in every `B` solution), and the
 // admitted shape is positive and scope-preserving, substituting the constant is
 // `σ_{P=C}(B)` with the pushed columns projected out (re-supplied by
-// `A_C`). Pushed values are restricted to IRIs (term identity — no literal value-space /
-// numeric-precision hazard), matching the design record (research/
-// sp2bench-complex-shape-deficit.md §2.2). SP2Bench q08/q12b: the 1-row `?erdoes` side
+// `A_C`). The comparison here is RDF term identity, including for literal
+// keys. SP2Bench q08/q12b: the 1-row `?erdoes` side
 // seeds the Union's `?document dc:creator ?erdoes` scan instead of a blind whole-corpus
 // creator self-join.
 pub(crate) mod sip;
