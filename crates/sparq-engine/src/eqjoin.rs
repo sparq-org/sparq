@@ -10,6 +10,11 @@
 //! joins them with a HASH JOIN keyed on the equality instead, turning an
 //! `O(|L| × |R|)` product into `O(|L| + |R| + |output|)` for the keyable rows.
 //!
+//! A residual `FILTER(?v = literal)` in a binary BGP can also seed the indexes
+//! ([`try_literal_seed`]). Each candidate id binds the same variable in every
+//! pattern. The resulting bags are disjoint on that id, which is restored
+//! before the original FILTER runs. No literal is substituted in the algebra.
+//!
 //! ## Why an id-keyed join would be WRONG, and what is done instead
 //!
 //! SPARQL `=` is VALUE equality, not term identity: `"01"^^xsd:integer =
@@ -50,7 +55,7 @@
 //! product-order path, as with any join reorder; SPARQL solution sequences are
 //! unordered until `ORDER BY`.)
 //!
-//! ## Eligibility (everything else DECLINES to the existing path)
+//! ## Component join eligibility (everything else declines to the existing path)
 //!
 //! * The group is conjunctive (`is_conjunctive`) with ≥ 2 patterns and no RDF 1.2
 //!   quoted-triple patterns.
@@ -82,7 +87,7 @@ use super::*;
 use std::cell::Cell;
 
 thread_local! {
-    /// Test-only kill switch: `true` forces [`try_eq_component_join`] to decline, so
+    /// Test-only kill switch: `true` forces both optimizations to decline, so
     /// a differential test can evaluate the SAME query through the verbatim path on
     /// the same build.
     static DISABLED: Cell<bool> = const { Cell::new(false) };
@@ -102,6 +107,18 @@ fn fired() -> u64 {
     FIRED.with(|f| f.get())
 }
 
+/// Both plans can change the row stream seen by a filter, budget or proof trace.
+fn eligible(patterns: &[TriplePattern], filters: &[Expression]) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    !DISABLED.with(Cell::get)
+        && !budget::active()
+        && !patterns.iter().any(has_quoted_triple_term)
+        && filters.iter().all(expr_total)
+}
+
 /// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
 /// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
 /// of the group (residual filters already applied). See the module docs for the
@@ -112,31 +129,7 @@ pub(super) fn try_eq_component_join(
     patterns: &[TriplePattern],
     filters: &[Expression],
 ) -> Result<Option<Bindings>, String> {
-    if DISABLED.with(|d| d.get()) {
-        return Ok(None);
-    }
-    // zk proof-trace armed: decline so the scalar path records the complete per-row
-    // FILTER obligation set over the full product (mirrors `columnar_filter` I2).
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return Ok(None);
-    }
-    // Budget armed: decline (mirrors `columnar_filter` I3) — the row/byte debit
-    // schedule is plan-shaped, so the verbatim plan is the safe answer.
-    if budget::active() {
-        return Ok(None);
-    }
-    if patterns.len() < 2 || filters.is_empty() {
-        return Ok(None);
-    }
-    // Quoted-triple patterns bind variables inside nested triple terms; keep those
-    // shapes on the verbatim path rather than reason about their connectivity.
-    if patterns.iter().any(has_quoted_triple_term) {
-        return Ok(None);
-    }
-    // Every filter must be total (no hard errors, no row-nondeterminism) for the
-    // filter-list split + re-ordering around the join to be result-invariant.
-    if !filters.iter().all(expr_total) {
+    if patterns.len() < 2 || filters.is_empty() || !eligible(patterns, filters) {
         return Ok(None);
     }
 
@@ -434,8 +427,7 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
         {
             return JKey::Hard;
         }
-        let v = if v == 0.0 { 0.0 } else { v };
-        return JKey::Num(v.to_bits());
+        return numeric_key(v);
     }
     if graph.temporal_value(id).is_some() {
         return JKey::Hard;
@@ -445,34 +437,153 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
         dict::TermParts::Iri { .. } | dict::TermParts::Blank(_) => JKey::Term(id),
         dict::TermParts::Triple(_) => JKey::Hard,
         dict::TermParts::Lit { value, datatype, lang } => {
-            if let Some(tag) = lang {
-                return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
-            }
-            if datatype == xsd::STRING.as_str() {
-                return JKey::Str(value.to_string());
-            }
-            if datatype == xsd::BOOLEAN.as_str() {
-                return match value {
-                    "true" | "1" => JKey::Bool(true),
-                    "false" | "0" => JKey::Bool(false),
-                    // Ill-formed boolean: term identity is the only TRUE route.
-                    _ => JKey::Term(id),
-                };
-            }
-            // Numeric cache misses include raw invalid lexicals, NaN,
-            // and representation limits. Padding is not normalized for typed RDF.
-            // Defer these values to the exact evaluator: it can retain identical
-            // terms without incorrectly pairing padded and valid numeric lexicals.
-            if is_numeric_datatype(datatype) {
-                return JKey::Hard;
-            }
-            // Well-formed temporals were caught above; an ill-formed temporal lexical
-            // lands here and — like every remaining datatype family — is `=`-TRUE only
-            // via term identity (same-datatype comparison is lexical, i.e. identity;
-            // identical (lexical, datatype) interns to one id).
-            JKey::Term(id)
+            literal_key(id, value, datatype, lang.map(|tag| dict::split_lang_dir(tag).0))
         }
     }
+}
+
+fn numeric_key(value: f64) -> JKey {
+    JKey::Num(if value == 0.0 { 0 } else { value.to_bits() })
+}
+
+/// Shared by stored and constant literals after numeric and temporal handling.
+/// The evaluator compares the language tag independently of the base direction.
+fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey {
+    if let Some(tag) = lang {
+        return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
+    }
+    if datatype == xsd::STRING.as_str() {
+        return JKey::Str(value.to_string());
+    }
+    if datatype == xsd::BOOLEAN.as_str() {
+        return match value {
+            "true" | "1" => JKey::Bool(true),
+            "false" | "0" => JKey::Bool(false),
+            _ => JKey::Term(id),
+        };
+    }
+    // Numeric cache misses include invalid lexicals, NaN and representation
+    // limits. Leave those to the exact evaluator, even for identical terms.
+    if is_numeric_datatype(datatype) {
+        return JKey::Hard;
+    }
+    // Only term identity can make the remaining datatypes compare equal.
+    JKey::Term(id)
+}
+
+/// A literal can have a value key even if its own spelling is absent from the
+/// graph. In particular, an absent decimal can match an inline integer.
+fn constant_key(id: Id, lit: &Literal) -> JKey {
+    let dt = lit.datatype();
+    if dt == xsd::FLOAT || dt == xsd::DATE || dt == xsd::DATE_TIME || dt == xsd::DATE_TIME_STAMP {
+        return JKey::Hard;
+    }
+    if let Some(v) = sparq_core::numeric_cache_value(lit.value(), dt.as_str()) {
+        return numeric_key(v);
+    }
+    literal_key(id, lit.value(), dt.as_str(), lit.language())
+}
+
+fn as_literal_eq(expr: &Expression) -> Option<(&Variable, &Literal)> {
+    use Expression::*;
+    let Equal(a, b) = expr else { return None };
+    match (a.as_ref(), b.as_ref()) {
+        (Variable(v), Literal(l)) | (Literal(l), Variable(v)) => Some((v, l)),
+        _ => None,
+    }
+}
+
+/// Seed one mandatory equality in the binary plan. All residual filters,
+/// including the equality itself, still run in `eval_flat_conjunctive`.
+pub(super) fn try_literal_seed(
+    graph: &Graph,
+    local: &LocalVocab,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    residual: &[Expression],
+) -> Result<Option<Bindings>, String> {
+    if residual.is_empty() || !local.correlation.is_empty() || view::default_is_empty() {
+        return Ok(None);
+    }
+    let Some((var, lit)) = residual
+        .iter()
+        .flat_map(top_conjuncts)
+        .find_map(as_literal_eq)
+    else {
+        return Ok(None);
+    };
+    if !eligible(patterns, residual)
+        || !patterns
+            .iter()
+            .any(|tp| matches!(&tp.object, TermPattern::Variable(v) if v == var))
+    {
+        return Ok(None);
+    }
+    let mut ids = SmallVec::<[Id; 8]>::new();
+    let dt = lit.datatype();
+    let id = graph
+        .dict()
+        .lookup_lit(lit.value(), dt.as_str(), lit.language());
+    match constant_key(id, lit) {
+        JKey::Hard => return Ok(None),
+        // Plain and explicit xsd:string share a dictionary representation.
+        JKey::Term(_) | JKey::Str(_) => ids.push(id),
+        JKey::Bool(b) => {
+            for value in if b { ["true", "1"] } else { ["false", "0"] } {
+                ids.push(graph.dict().lookup_lit(value, dt.as_str(), None));
+            }
+        }
+        key @ (JKey::Num(_) | JKey::LangLit(..)) => {
+            // These keys can have multiple spellings. Only enumerate the
+            // smallest pattern's object runs, never the whole dictionary or a
+            // wide relation the planner could have reached via a bind join.
+            let prepared = prepare_bgp(graph, patterns)?;
+            let anchor = &prepared[goo_seed(&prepared)];
+            if anchor.unsatisfiable || anchor.pos_vars[2].as_ref() != Some(var) {
+                return Ok(None);
+            }
+            let mut groups = GroupStream::new(graph, &anchor.id_pat, 2);
+            while let Some((id, _)) = groups.next() {
+                let candidate = key_of(graph, id);
+                if candidate == key || candidate == JKey::Hard {
+                    // Bound the number of BGP evaluations even for many
+                    // colliding decimals or unkeyable rows. Never truncate.
+                    if ids.len() == ids.inline_size() {
+                        return Ok(None);
+                    }
+                    ids.push(id);
+                }
+            }
+        }
+    }
+
+    FIRED.with(|f| f.set(f.get() + 1));
+    let mut result: Option<Bindings> = None;
+    for id in ids.into_iter().filter(|&id| id != NO_ID) {
+        let mut part = eval_bgp_binary_seeded(graph, patterns, pat_filters, &[(var, id)])?;
+        if part.rows.is_empty() {
+            continue;
+        }
+        // A seed removes the column from every scan. Restore the stored id,
+        // preserving its lexical form and datatype for projection and recheck.
+        part.vars.push(var.clone());
+        for row in &mut part.rows {
+            row.push(id);
+        }
+        result = Some(match result {
+            None => part,
+            Some(mut prev) if prev.vars == part.vars => {
+                prev.sorted_by = None;
+                prev.rows.append(&mut part.rows);
+                prev
+            }
+            // Cardinality estimates can choose different layouts for each id.
+            Some(prev) => union_bindings(prev, part),
+        });
+    }
+    Ok(Some(result.unwrap_or_else(|| {
+        Bindings::unsorted(collect_vars(patterns), vec![])
+    })))
 }
 
 /// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
@@ -603,10 +714,12 @@ mod tests {
     fn assert_on_off_equal(g: &Graph, q: &str) -> Vec<Vec<String>> {
         let before = fired();
         let on = bag(g, q);
-        assert!(fired() > before, "value-join must fire for this shape: {}", q);
+        let after = fired();
+        assert!(after > before, "value-join must fire for this shape: {}", q);
         set_disabled(true);
         let off = bag(g, q);
         set_disabled(false);
+        assert_eq!(fired(), after, "disabled value-join ran: {q}");
         assert_eq!(on, off, "value-join result differs from the verbatim path: {}", q);
         on
     }
@@ -617,6 +730,182 @@ mod tests {
         let out = bag(g, q);
         assert_eq!(fired(), before, "value-join must DECLINE for this shape: {}", q);
         out
+    }
+
+    #[test]
+    fn literal_seed_preserves_aliases_and_rechecks_collisions() {
+        let g = Graph::load_str(
+            r#"@prefix ex: <http://ex/> .
+               @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+               ex:s ex:p "01"^^xsd:integer, 1.0, 1.00000000000000001,
+                           "0.1"^^xsd:float, "1"^^xsd:boolean, "x"@en, "x" .
+               ex:s ex:q "01"^^xsd:integer, 1.0, 1.00000000000000001,
+                           "0.1"^^xsd:float, "1"^^xsd:boolean, "x"@en, "x" ."#,
+            "turtle",
+        )
+        .unwrap();
+        // None of the first four constants occurs verbatim. A shared variable
+        // joins by term identity even when several ids pass the value filter.
+        for (constant, expected) in [
+            ("1.00", 2),
+            ("1.000000000000000010", 1),
+            ("0.1", 1),
+            ("true", 1),
+            (r#""x"@EN"#, 1),
+            (r#""x"^^xsd:string"#, 1),
+            (r#""missing""#, 0),
+        ] {
+            let q = format!(
+                "{PFX} SELECT ?v WHERE {{ ?s ex:p ?v . ?s ex:q ?v . FILTER(BOUND(?s) && {constant} = ?v) }}"
+            );
+            let rows = assert_on_off_equal(&g, &q);
+            assert_eq!(rows.len(), expected, "{q}: {rows:?}");
+        }
+    }
+
+    #[test]
+    fn literal_seed_merges_different_join_orders_by_variable() {
+        // The smaller side flips between the two ids. Seeding ?v splits
+        // the patterns, so each product can have a different column order.
+        let g = Graph::load_str(
+            &format!(
+                r#"{PFX}
+                   ex:a ex:p true .
+                   ex:b ex:p "1"^^xsd:boolean .
+                   ex:c ex:p "1"^^xsd:boolean .
+                   ex:d ex:q true .
+                   ex:e ex:q true .
+                   ex:f ex:q "1"^^xsd:boolean ."#
+            ),
+            "turtle",
+        )
+        .unwrap();
+        let q =
+            format!("{PFX} SELECT ?s ?t ?v WHERE {{ ?s ex:p ?v . ?t ex:q ?v FILTER(true = ?v) }}");
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 4);
+    }
+
+    #[test]
+    fn literal_seed_randomized_bags() {
+        let terms = [
+            r#""a""#,
+            r#""b""#,
+            r#""a"@en"#,
+            r#""a"@fr"#,
+            r#""a"^^ex:dt"#,
+            "true",
+            r#""1"^^xsd:boolean"#,
+            "false",
+            "0",
+            r#""-0"^^xsd:double"#,
+            "1",
+            "1.0",
+            "1.00000000000000001",
+            r#"" 1"^^xsd:integer"#,
+            r#""NaN"^^xsd:double"#,
+            "ex:a",
+        ];
+        let mut state = 2796_u64;
+        let mut draw = |n| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize % n
+        };
+        for trial in 0..20 {
+            let mut ttl = format!("{PFX}\n");
+            for i in 0..48 {
+                let term = terms[draw(terms.len())];
+                let subject = draw(12);
+                ttl.push_str(&format!("ex:s{subject} ex:p {term} ; ex:q ex:o{i} .\n"));
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let g = if trial % 2 == 0 {
+                g.into_compressed()
+            } else {
+                g
+            };
+            for constant in [
+                r#""a""#,
+                r#""a"@EN"#,
+                r#""a"^^ex:dt"#,
+                "true",
+                "0.0",
+                "1.00",
+            ] {
+                let eq = if draw(2) == 0 {
+                    format!("?v = {constant}")
+                } else {
+                    format!("{constant} = ?v")
+                };
+                // Projecting out ?o leaves duplicate solutions in the joined case.
+                let join = if draw(2) == 0 { "" } else { "?s ex:q ?o ." };
+                let q = format!(
+                    "{PFX} SELECT ?s ?v WHERE {{ ?s ex:p ?v . {join} FILTER({eq} && ?s != ex:s3) }}"
+                );
+                assert_on_off_equal(&g, &q);
+            }
+        }
+    }
+
+    #[test]
+    fn literal_seed_requires_a_mandatory_safe_equality() {
+        let g = load("<http://ex/s> <http://ex/p> \"x\" .\n<http://ex/t> <http://ex/p> \"y\" .\n");
+        let select = |e: &str| format!("{PFX} SELECT ?v WHERE {{ ?s ex:p ?v . FILTER({e}) }}");
+        let q = select(r#"?v = "x""#);
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 1);
+        for (expr, n) in [
+            (r#"?v = "x" || ?v = "y""#, 2),
+            (r#"! (?v = "x")"#, 1),
+            (r#"?v = "x" && STRLEN(?v) > 0"#, 1),
+            (r#"?v = "1.0"^^xsd:float"#, 0),
+            (r#"?v = "NaN"^^xsd:double"#, 0),
+            (r#"sameTerm(?v, "x")"#, 1),
+        ] {
+            assert_eq!(assert_declines(&g, &select(expr)).len(), n, "{expr}");
+        }
+        let before = fired();
+        let budget = QueryBudget {
+            max_rows: Some(10),
+            ..Default::default()
+        };
+        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 1);
+        assert_eq!(fired(), before);
+    }
+
+    #[test]
+    fn literal_seed_checks_the_full_bucket_or_declines() {
+        // Distinct lexical forms of one value. Truncating a large bucket
+        // would silently drop valid bindings.
+        let mut ttl = format!("{PFX}\n");
+        for places in 1..=9 {
+            ttl.push_str(&format!("ex:s ex:p 1.{} .\n", "0".repeat(places)));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let q = format!("{PFX} SELECT ?v WHERE {{ ex:s ex:p ?v FILTER(?v = 1 && BOUND(?v)) }}");
+        assert_eq!(assert_declines(&g, &q).len(), 9);
+        let restricted = q.replace("ex:s ex:p ?v", "ex:s ex:p ?v . ex:s ex:q ?v");
+        ttl.push_str("ex:s ex:q 1.000 .\n");
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        assert_eq!(assert_on_off_equal(&g, &restricted).len(), 1);
+    }
+
+    #[test]
+    fn literal_seed_matches_language_equality_on_updated_graphs() {
+        let mut g = load("<http://ex/s> <http://ex/p> \"hi\"@en .\n");
+        let q = format!(r#"{PFX} SELECT ?v WHERE {{ ?s ex:p ?v FILTER(?v = "hi"@EN) }}"#);
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 1);
+        crate::update_in_place(
+            &mut g,
+            &format!(r#"{PFX} INSERT DATA {{ ex:s ex:p "hi"@en--ltr, "hi"@en--rtl, "hi"@fr }}"#),
+        )
+        .unwrap();
+        let rows = assert_on_off_equal(&g, &q);
+        assert_eq!(rows.len(), 3);
+        let oracle = q.replace(r#"?v = "hi"@EN"#, r#"!(?v != "hi"@EN)"#);
+        assert_eq!(rows, assert_declines(&g, &oracle));
+        // Variable joins share the same language key.
+        let join =
+            format!("{PFX} SELECT ?v ?w WHERE {{ ?s ex:p ?v . ?t ex:p ?w FILTER(?v = ?w) }}");
+        assert_eq!(assert_on_off_equal(&g, &join).len(), 10);
     }
 
     // ---- q05a-shaped acceptance: two stars glued only by FILTER(?n1 = ?n2) ----
