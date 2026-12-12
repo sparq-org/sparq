@@ -1827,14 +1827,19 @@ fn apply_store_profile(g: sparq_core::Graph, profile: StoreProfile) -> sparq_cor
     };
     #[cfg(test)]
     post_load_tests::profile_ready(&graph);
-    // Radix scratch drops at the end of each sort. Let mimalloc reuse those
-    // pages during the build, then request a purge after any compression
-    // has also released the raw indexes. Callers time this as part of load.
     #[cfg(feature = "mimalloc")]
     {
         #[cfg(test)]
         use post_load_tests::mi_collect;
-        mi_collect(true);
+        // Estimate radix scratch from one raw permutation. Below a typical
+        // small mimalloc page, let the first query reuse the idle pages.
+        // Compression releases entire indexes and len() omits named graphs.
+        const SMALL_PAGE_BYTES: usize = 64 * 1024;
+        let row_bytes = std::mem::size_of::<[sparq_core::dict::Id; 3]>();
+        let force = profile == StoreProfile::Compressed
+            || !graph.named().is_empty()
+            || graph.len().saturating_mul(row_bytes) >= SMALL_PAGE_BYTES;
+        mi_collect(force);
     }
     graph
 }
@@ -2001,7 +2006,7 @@ mod post_load_tests {
     pub(super) enum Event {
         Ready(StoreProfile),
         #[cfg(feature = "mimalloc")]
-        Collected,
+        Collected(bool),
         Sampled,
     }
 
@@ -2026,9 +2031,42 @@ mod post_load_tests {
 
     #[cfg(feature = "mimalloc")]
     pub(super) fn mi_collect(force: bool) {
-        assert!(force);
         super::mi_collect(force);
-        record(Event::Collected);
+        record(Event::Collected(force));
+    }
+
+    #[cfg(feature = "mimalloc")]
+    #[test]
+    fn small_raw_load_leaves_pages_available_for_the_first_query() {
+        use sparq_core::Graph;
+        use std::fmt::Write;
+        use StoreProfile::{Compressed, Raw};
+
+        // Straddle the page boundary with distinct triples.
+        let mut data = String::new();
+        for i in 0..5461 {
+            writeln!(data, "<urn:s{i}> <urn:p> <urn:o> .").unwrap();
+        }
+        let graph = Graph::load_str(&data, "ntriples").unwrap();
+        let graph = apply_store_profile(graph, Raw);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(false)]);
+        assert_eq!(
+            sparq_engine::count(&graph, "SELECT * { ?s ?p ?o }").unwrap(),
+            5461
+        );
+
+        apply_store_profile(graph, Compressed);
+        assert_eq!(
+            EVENTS.take(),
+            [Event::Ready(Compressed), Event::Collected(true)]
+        );
+        data.push_str("<urn:extra> <urn:p> <urn:o> .\n");
+        apply_store_profile(Graph::load_str(&data, "ntriples").unwrap(), Raw);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
+
+        let dataset = Graph::load_dataset("<urn:s> <urn:p> <urn:o> <urn:g> .", "nquads").unwrap();
+        apply_store_profile(dataset, Raw);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
     }
 
     fn check_loads(file: &str) {
@@ -2039,7 +2077,7 @@ mod post_load_tests {
         };
         let mut expected = vec![Event::Ready(profile)];
         #[cfg(feature = "mimalloc")]
-        expected.push(Event::Collected);
+        expected.push(Event::Collected(true));
 
         let graph = load_quiet(file, "ntriples");
         assert_eq!(EVENTS.take(), expected, "query load");

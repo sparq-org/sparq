@@ -31,7 +31,7 @@
 //!    `=`-TRUE only when their cached `f64` values agree (mirrors `eval_numeric`,
 //!    which the evaluator's numeric fast path uses) → keyed by the canonicalised
 //!    `f64` bits from the SAME `Graph::numeric_value` cache (`-0.0` folded into
-//!    `+0.0`); `xsd:string` by string value; language-tagged literals by
+//!    `+0.0`); `xsd:string` by the dictionary id of its value; language-tagged literals by
 //!    (lowercased tag, value); well-formed `xsd:boolean` by parsed value. Rows
 //!    with no provable key — local-vocab ids, RDF 1.2 triple terms,
 //!    value-comparable temporals (`xsd:dateTime`/`dateTimeStamp`/`date`, where
@@ -394,15 +394,12 @@ fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
 enum JKey {
     /// No provable key: pair via the exact evaluator against every opposite row.
     Hard,
-    /// Term identity is the only TRUE route (IRI, blank node, unknown/ill-formed
+    /// Term identity is the only TRUE route (IRI, blank node, string, unknown/ill-formed
     /// literal classes): the dictionary id.
     Term(Id),
     /// Numeric literal: canonicalised bits of the SAME `f64` the evaluator's
     /// numeric fast path compares (`Graph::numeric_value`; `-0.0` folded to `+0.0`).
     Num(u64),
-    /// `xsd:string` (plain literals included — RDF 1.1 gives them this datatype):
-    /// the string VALUE, robust to any dictionary-level spelling split.
-    Str(String),
     /// Language-tagged literal: (lowercased tag, value) — tags compare
     /// case-insensitively.
     LangLit(String, String),
@@ -447,6 +444,13 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
     match graph.dict().term_parts(id) {
         dict::TermParts::Iri { .. } | dict::TermParts::Blank(_) => JKey::Term(id),
         dict::TermParts::Triple(_) => JKey::Hard,
+        // Both components use this dictionary. Plain and explicit xsd:string
+        // literals intern to the same id, so skip per-row literal conversion.
+        dict::TermParts::Lit {
+            datatype,
+            lang: None,
+            ..
+        } if datatype == xsd::STRING.as_str() => JKey::Term(id),
         dict::TermParts::Lit { value, datatype, lang } => {
             literal_key(id, value, datatype, lang.map(|tag| dict::split_lang_dir(tag).0))
         }
@@ -462,9 +466,6 @@ fn numeric_key(value: f64) -> JKey {
 fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey {
     if let Some(tag) = lang {
         return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
-    }
-    if datatype == xsd::STRING.as_str() {
-        return JKey::Str(value.to_string());
     }
     if datatype == xsd::BOOLEAN.as_str() {
         return match value {
@@ -593,8 +594,7 @@ pub(crate) fn literal_seed_plan<'a>(
         .lookup_lit(lit.value(), dt.as_str(), lit.language());
     match constant_key(id, lit) {
         JKey::Hard => return Ok(None),
-        // Plain and explicit xsd:string share a dictionary representation.
-        JKey::Term(_) | JKey::Str(_) => plan.ids.push(id),
+        JKey::Term(_) => plan.ids.push(id),
         JKey::Bool(b) => {
             for value in if b { ["true", "1"] } else { ["false", "0"] } {
                 plan.ids
@@ -685,7 +685,7 @@ pub(super) fn try_literal_seed(
 }
 
 /// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
-/// VALUE-equality semantics: keyable rows go through an id-free [`JKey`] hash table;
+/// VALUE-equality semantics: keyable rows go through a [`JKey`] hash table;
 /// [`JKey::Hard`] rows are paired by the exact evaluator against every opposite row
 /// (today's semantics for exactly those rows). Emits `left ++ right` rows; the
 /// caller's residual FILTER pass performs the exact recheck on every emitted pair.
@@ -1774,8 +1774,13 @@ mod tests {
         // -0.0 folds into +0.0. Small integers like "0" are INLINE ids (never in the
         // dictionary): `numeric_value` decodes them directly, and the keys agree.
         assert_eq!(key_of(&g, id_of("-0.0")), key_of(&g, dict::INLINE_BASE));
-        // Strings key by value, language-tagged by (lowercased tag, value).
-        assert_eq!(key_of(&g, id_of("\"str\"")), JKey::Str("str".to_string()));
+        // Stored strings and literal scan seeds reuse the same interned key.
+        let string = id_of("\"str\"");
+        assert_eq!(key_of(&g, string), JKey::Term(string));
+        assert_eq!(
+            constant_key(string, &Literal::new_simple_literal("str")),
+            JKey::Term(string)
+        );
         assert_eq!(key_of(&g, id_of("\"tag\"")), JKey::LangLit("en".to_string(), "tag".to_string()));
         // Well-formed booleans key by value: "true" and "1" agree.
         assert_eq!(key_of(&g, id_of("\"true\"")), JKey::Bool(true));
