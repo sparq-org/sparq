@@ -42,12 +42,81 @@ fn decimal_underflow_filter_agrees_with_bind() {
     let tiny = format!("0.{}1", "0".repeat(324));
     let graph = decimal_graph(&tiny);
     assert_decimal_filter_bind(&graph, "?v > 0", true);
+    assert_decimal_filter_bind(&graph, "?v > 0.0", true);
+    assert_decimal_filter_bind(&graph, "?v > 0e0", false);
+    assert_decimal_filter_bind(
+        &graph,
+        r#"?v > "0"^^<http://www.w3.org/2001/XMLSchema#float>"#,
+        false,
+    );
     assert_decimal_filter_bind(&graph, "?v = 0", false);
     // Computed terms have their own cache, independent of the graph dictionary.
     let mut local = LocalVocab::default();
     let id = local.intern(decimal_term(&tiny));
     assert_eq!(local.numeric(id), None);
     assert_decimal_filter_bind(&decimal_graph(&format!("-{tiny}")), "?v < 0", true);
+}
+
+#[test]
+fn signed_minimum_negation_matches_bound_comparisons() {
+    for (min, max) in [
+        (i128::from(i64::MIN), i128::from(i64::MAX)),
+        (i128::MIN, i128::MAX),
+    ] {
+        let graph = Graph::load_str(&format!("<urn:s> <urn:v> {min} ."), "turtle").unwrap();
+        for threshold in [
+            max.to_string(),
+            format!(r#""{max}"^^<http://www.w3.org/2001/XMLSchema#decimal>"#),
+        ] {
+            // Negating either minimum promotes to double, where the maximum
+            // rounds to the same value. Adding zero also exercises eval_dec.
+            for (op, expected) in [("=", 1), (">", 0)] {
+                let run = |lhs: &str| {
+                    let q = format!(
+                        "SELECT ?n WHERE {{ ?s <urn:v> ?v BIND(-?v AS ?n) FILTER({lhs} {op} {threshold}) }}"
+                    );
+                    crate::query(&graph, &q).unwrap().rows
+                };
+                let bound = run("?n");
+                assert_eq!(bound.len(), expected, "{min}, ?n {op} {threshold}");
+                for lhs in ["-?v", "(-?v + 0)"] {
+                    assert_eq!(run(lhs), bound, "{min}, {lhs} {op} {threshold}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn interpreted_negation_respects_the_operand_tier() {
+    let graph = Graph::load_str("", "turtle").unwrap();
+    let local = LocalVocab::default();
+    let bindings = Bindings::unsorted(Vec::new(), Vec::new());
+    for (min, datatype, equal) in [
+        (i128::MIN, xsd::INTEGER, true),
+        (i128::from(i64::MIN), xsd::INTEGER, true),
+        // The same digits as an xsd:decimal fit after negation.
+        (i128::from(i64::MIN), xsd::DECIMAL, false),
+        // A nearby integer shares the minimum's image but negates exactly.
+        (i128::MIN + 2, xsd::INTEGER, false),
+    ] {
+        let literal =
+            |n: i128, dt| Expression::Literal(Literal::new_typed_literal(n.to_string(), dt));
+        let neg = Box::new(Expression::UnaryMinus(Box::new(literal(min, datatype))));
+        let rhs = Box::new(literal(-(min + 1), xsd::INTEGER));
+        let sum = Expression::Add(neg.clone(), Box::new(literal(0, xsd::INTEGER)));
+        for (expr, expected) in [
+            (Expression::Equal(neg.clone(), rhs.clone()), equal),
+            (Expression::Greater(neg, rhs.clone()), !equal),
+            (Expression::Equal(Box::new(sum), rhs), equal),
+        ] {
+            let value = eval_expr(&graph, &local, &bindings, &[], &expr).unwrap();
+            assert!(
+                matches!(value, Value::Bool(b) if b == expected),
+                "{expr:?}: {value:?}"
+            );
+        }
+    }
 }
 
 #[test]

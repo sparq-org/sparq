@@ -119,6 +119,88 @@ fn columnar_filter_multiset_equals_scalar_sparql() {
     }
 }
 
+#[test]
+fn uncached_decimal_kernels_match_scalar_filters() {
+    let tiny = format!("0.{}1", "0".repeat(324));
+    let graph = Graph::load_str(
+        &format!(
+            r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+            <urn:a> <urn:v> 1234567890123456.0 .
+            <urn:b> <urn:v> 1.000000000000000001 .
+            <urn:c> <urn:v> "1e3"^^xsd:decimal .
+            <urn:d> <urn:v> {tiny} .
+            <urn:e> <urn:v> -{tiny} .
+            <urn:f> <urn:v> 0.0 .
+            <urn:g> <urn:v> 1.0 .
+            <urn:h> <urn:v> 0.1 .
+            <urn:i> <urn:v> 0.100000000000000001 ."#
+        ),
+        "turtle",
+    )
+    .unwrap();
+    let ids = object_ids(&graph, "SELECT ?o WHERE { ?s <urn:v> ?o } ORDER BY ?s");
+    let chunk = DataChunk::from_columns(vec![ids], 9).unwrap();
+    let decoded = chunk.decode_numeric_column(&graph, 0);
+    assert_eq!(decoded[..2], [1_234_567_890_123_456.0, 1.0]);
+    assert!(decoded[2].is_nan(), "exponents are invalid in xsd:decimal");
+    assert_eq!(decoded[3..], [0.0, -0.0, 0.0, 1.0, 0.1, 0.1]);
+    assert!(decoded[4].is_sign_negative());
+
+    for (cmp, op, threshold) in [
+        (VecCmp::Gt(0.0), ">", "0"),
+        (VecCmp::Lt(0.0), "<", "0"),
+        (VecCmp::Eq(0.0), "=", "0"),
+        (VecCmp::Ge(0.0), ">=", "0"),
+        (VecCmp::Le(0.0), "<=", "0"),
+        (VecCmp::Gt(1.0), ">", "1"),
+        (VecCmp::Eq(1.0), "=", "1"),
+        (VecCmp::Gt(0.1), ">", "0.1"),
+        (VecCmp::Eq(0.1), "=", "0.1"),
+    ] {
+        // Only the ID-bearing kernel can distinguish a rounded tie. The
+        // decoded kernel compares images, as SPARQL does with a double.
+        for (sel, suffix) in [
+            (chunk.select_numeric(&graph, 0, cmp), ""),
+            (DataChunk::select_decoded(&decoded, cmp), "e0"),
+        ] {
+            let q = format!(
+                "SELECT ?o WHERE {{ ?s <urn:v> ?o FILTER(?o {op} {threshold}{suffix}) }} ORDER BY ?s"
+            );
+            let expected = object_ids(&graph, &q);
+            assert_eq!(
+                chunk.apply_selection(&sel).column(0).unwrap(),
+                expected,
+                "{q}"
+            );
+        }
+    }
+    for &id in &chunk.column(0).unwrap()[..5] {
+        assert_eq!(graph.numeric_value(id), None);
+    }
+}
+
+#[test]
+fn overflowing_decimals_are_finite_and_missing_ids_are_unknown() {
+    let huge = format!("1{}.0", "0".repeat(310));
+    let graph = Graph::load_str(
+        &format!("<urn:a> <urn:v> {huge} . <urn:b> <urn:v> -{huge} ."),
+        "turtle",
+    )
+    .unwrap();
+    let mut ids = object_ids(&graph, "SELECT ?o WHERE { ?s <urn:v> ?o } ORDER BY ?s");
+    ids.extend([sparq_core::dict::NO_ID, Id::MAX]);
+    let chunk = DataChunk::from_columns(vec![ids], 4).unwrap();
+    let decoded = chunk.decode_numeric_column(&graph, 0);
+    assert_eq!(decoded[..2], [f64::INFINITY, f64::NEG_INFINITY]);
+    assert!(decoded[2..].iter().all(|x| x.is_nan()));
+    for cmp in [VecCmp::Lt(f64::INFINITY), VecCmp::Gt(f64::NEG_INFINITY)] {
+        assert_eq!(chunk.select_numeric(&graph, 0, cmp), [0, 1]);
+    }
+    assert!(chunk
+        .select_numeric(&graph, 0, VecCmp::Eq(f64::NAN))
+        .is_empty());
+}
+
 /// The kernel rejects NON-numeric cells exactly as the scalar FILTER does: a column
 /// containing the two `ex:name` string literals yields ZERO survivors for any numeric
 /// comparison, matching a scalar `FILTER(?o > -1)` over those same string objects

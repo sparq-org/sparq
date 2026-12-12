@@ -19,10 +19,9 @@
 //!   path for an all-inline-integer column (the value is in the id). Decoding once is
 //!   what turns the per-element cache gather into a straight-line loop the compiler can
 //!   auto-vectorise;
-//! * a **comparison kernel** ([`DataChunk::select_numeric`]) that scans one column
-//!   through the graph's f64 value cache and produces a [`SelVec`] (the indices that
-//!   pass) — never materialising a term, mirroring the row evaluator's sargable
-//!   numeric pushdown (`ScanCmp::Num` in the internal `exec` module);
+//! * a **comparison kernel** ([`DataChunk::select_numeric`]) that scans one column,
+//!   rechecks rounded ties against the original ids and produces a [`SelVec`]
+//!   (the indices that pass);
 //! * a **selection / gather kernel** ([`DataChunk::apply_selection`]) that compacts a
 //!   chunk down to the surviving rows, the vector-at-a-time analogue of dropping
 //!   filtered rows.
@@ -41,20 +40,18 @@
 //! round-trip [`DataChunk::from_rows`] → [`DataChunk::to_rows`] preserves the ids and their
 //! row/column order (see the tests — it is `==` the input only for `Vec<Id>` rows, since
 //! `from_rows` accepts any `AsRef<[Id]>` row while `to_rows` materialises `Vec<Vec<Id>>`),
-//! and `select_numeric` selects exactly the rows a row-at-a-time numeric
-//! filter over the same column would keep. This is what lets the vector path be wired
-//! into the evaluator later (roadmap T1.3 morsel-driven pipelining) without changing
-//! query results.
+//! and [`DataChunk::select_numeric`] retains integer and decimal distinctions
+//! that [`DataChunk::select_decoded`] cannot recover from floating-point images.
 
-use sparq_core::dict::{is_inline, Id, INLINE_BASE};
+use crate::exec::CmpOp;
+use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID};
 use sparq_core::Graph;
+use sparq_substrate::numeric::cmp_plain_decimal;
+use std::cmp::Ordering;
 
-/// A numeric comparison operator for the vectorized FILTER kernel. Mirrors the
-/// row evaluator's `NumCmp` (`crate::exec`) so a column filtered here keeps exactly
-/// the rows the scalar path would. `NaN` (a non-numeric or unparseable cell) never
-/// passes any comparison, matching the scalar `f64` operators (`NaN < t`, `NaN == t`,
-/// … are all `false`) and the engine's treatment of a non-numeric FILTER operand as a
-/// type error → row excluded.
+/// A comparison operator and threshold for the vectorized FILTER kernels.
+/// `NaN` never passes. [`DataChunk::select_numeric`] can resolve rounded ties
+/// for integer and decimal cells using their original dictionary entries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VecCmp {
     /// `value > threshold`
@@ -70,19 +67,42 @@ pub enum VecCmp {
 }
 
 impl VecCmp {
+    pub(crate) fn parts(self) -> (CmpOp, f64) {
+        match self {
+            VecCmp::Gt(t) => (CmpOp::Gt, t),
+            VecCmp::Ge(t) => (CmpOp::Ge, t),
+            VecCmp::Lt(t) => (CmpOp::Lt, t),
+            VecCmp::Le(t) => (CmpOp::Le, t),
+            VecCmp::Eq(t) => (CmpOp::Eq, t),
+        }
+    }
+
     /// Tests one f64 against the threshold. `NaN` fails every comparison (the IEEE-754
     /// default for `f64` relational/equality operators).
     #[inline]
     #[must_use]
     pub fn test(self, x: f64) -> bool {
-        match self {
-            VecCmp::Gt(t) => x > t,
-            VecCmp::Ge(t) => x >= t,
-            VecCmp::Lt(t) => x < t,
-            VecCmp::Le(t) => x <= t,
-            VecCmp::Eq(t) => x == t,
-        }
+        let (op, t) = self.parts();
+        x.partial_cmp(&t).is_some_and(|order| op.eval(order))
     }
+}
+
+// A cache miss may be a valid exact number, even beyond arithmetic capacity.
+// Validate through the dictionary before parsing its image. Local and unbound
+// ids have no dictionary record.
+fn numeric_image(graph: &Graph, id: Id) -> f64 {
+    if id == NO_ID {
+        return f64::NAN;
+    }
+    graph
+        .numeric_value(id)
+        .or_else(|| {
+            if id as usize > graph.dict().len() {
+                return None;
+            }
+            graph.exact_numeric_lexical(id)?.parse().ok()
+        })
+        .unwrap_or(f64::NAN)
 }
 
 /// A *selection vector*: the positions (row indices into a [`DataChunk`]) that
@@ -191,9 +211,10 @@ impl DataChunk {
 
     /// **Decode kernel — the actual SIMD enabler.** Gathers id column `c` into a
     /// *contiguous* `Vec<f64>` value column: each id's numeric value where it has one, and
-    /// the `f64::NAN` **sentinel** where it does not (a non-numeric / unparseable cell — the
-    /// `Graph::numeric_value` cache yields `None`). Returns an empty `Vec` (not a column of
-    /// `NaN`) if `c` is out of range, mirroring `select_numeric`.
+    /// the `f64::NAN` **sentinel** for non-numeric, invalid or unbound cells.
+    /// Uncached integers and decimals are validated and rounded without filling
+    /// the cache. A nonzero decimal can round to zero. Returns an empty `Vec`
+    /// if `c` is out of range, mirroring `select_numeric`.
     ///
     /// Why a separate decode step rather than reusing `select_numeric`: that kernel
     /// re-gathers `numeric_value(id)` per element — a random-access value-cache lookup plus a
@@ -228,28 +249,42 @@ impl DataChunk {
         }
         // General path: one gather through the value cache; a non-numeric id becomes the NaN
         // sentinel so `VecCmp` (and later reducers) exclude it without a side validity mask.
-        col.iter()
-            .map(|&id| graph.numeric_value(id).unwrap_or(f64::NAN))
-            .collect()
+        col.iter().map(|&id| numeric_image(graph, id)).collect()
     }
 
-    /// **Vectorized comparison kernel.** Scans column `c` through the graph's f64 value
-    /// cache and returns the [`SelVec`] of row positions whose value passes `cmp`. A
-    /// non-numeric / unparseable cell (the cache yields `None`) never passes — the row
-    /// evaluator's `ScanCmp::Num` semantics (a FILTER type error excludes the row).
-    /// Returns an empty [`SelVec`] if `c` is out of range.
+    /// Returns the [`SelVec`] of row positions in column `c` that pass `cmp`.
+    /// Invalid, non-numeric and unbound cells never pass. An out-of-range
+    /// column returns an empty [`SelVec`].
     ///
-    /// This is one tight loop over a contiguous column (the compiler is free to
-    /// auto-vectorise the value test), versus the row path's per-row dispatch — the
-    /// per-row-overhead win the M4 plan targets.
+    /// For integer and decimal cells the threshold denotes its shortest
+    /// round-tripping decimal spelling. Recheck ties using the original id,
+    /// including nonzero values that underflow to zero. For comparisons of
+    /// rounded images alone use [`Self::select_decoded`].
     #[must_use]
     pub fn select_numeric(&self, graph: &Graph, c: usize, cmp: VecCmp) -> SelVec {
         let Some(col) = self.columns.get(c) else {
             return SelVec::new();
         };
+        let (op, threshold) = cmp.parts();
+        let mut threshold_lexical = None;
         let mut sel = SelVec::new();
         for (r, &id) in col.iter().enumerate() {
-            if graph.numeric_value(id).is_some_and(|x| cmp.test(x)) {
+            let x = numeric_image(graph, id);
+            let Some(mut order) = x.partial_cmp(&threshold) else {
+                continue;
+            };
+            if order == Ordering::Equal && !is_inline(id) {
+                if let Some(lexical) = graph.exact_numeric_lexical(id) {
+                    // Even a decimal that overflows its image is finite.
+                    order = if threshold.is_infinite() {
+                        0.0_f64.total_cmp(&threshold)
+                    } else {
+                        let rhs = threshold_lexical.get_or_insert_with(|| threshold.to_string());
+                        cmp_plain_decimal(&lexical, rhs).unwrap_or(order)
+                    };
+                }
+            }
+            if op.eval(order) {
                 sel.push(r);
             }
         }
@@ -268,9 +303,8 @@ impl DataChunk {
     ///
     /// The `f64::NAN` sentinel a non-numeric cell decodes to never passes any comparison
     /// (IEEE-754), so a non-numeric / unbound cell is excluded here exactly as the row FILTER's
-    /// type-error path excludes it — the selection is identical to
-    /// `select_numeric` over the same column (see the `decode_then_compare_matches_select_numeric`
-    /// test).
+    /// type-error path excludes it. Rounded ties remain equal here. Use
+    /// [`Self::select_numeric`] on the original chunk to resolve them.
     #[must_use]
     pub fn select_decoded(decoded: &[f64], cmp: VecCmp) -> SelVec {
         let mut sel = SelVec::with_capacity(decoded.len());

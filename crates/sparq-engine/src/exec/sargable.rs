@@ -39,7 +39,7 @@ impl NumCmp {
     }
 }
 
-/// A comparison operator, for the temporal pushed-down predicate.
+/// A comparison operator for temporal pushdown and numeric vector selections.
 #[derive(Clone, Copy)]
 pub(crate) enum CmpOp {
     Gt,
@@ -51,7 +51,7 @@ pub(crate) enum CmpOp {
 
 impl CmpOp {
     #[inline]
-    pub(super) fn eval(self, o: Ordering) -> bool {
+    pub(crate) fn eval(self, o: Ordering) -> bool {
         match self {
             CmpOp::Gt => o == Ordering::Greater,
             CmpOp::Ge => o != Ordering::Less,

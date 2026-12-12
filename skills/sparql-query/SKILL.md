@@ -811,13 +811,16 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTERs preserve exact decimal comparisons**, including underflowing values.
+- **Integer and decimal EBV and comparisons** preserve the distinction between zero
+  and nonzero values. In FILTER and BIND, a tiny positive decimal satisfies
+  `?v > 0` and `?v > 0.0`. With an `xsd:float` or `xsd:double` operand, promotion
+  can round the decimal to zero, making `?v > 0e0` false.
   A single-pattern `?v OP const` numeric FILTER normally uses the floating-point cache.
   Stored terms, locally computed terms and decimal constants share the
   [cache admission rules](../data-formats/SKILL.md#literal-validity-and-cache-eligibility).
   A nonzero decimal that rounds to zero or a subnormal, or a decimal with more
-  than `f64::DIGITS` significant digits, takes the exact path for
-  `=`/`<`/`>`/`<=`/`>=`, matching BIND. Literal zero remains eligible.
+  than `f64::DIGITS` significant digits, bypasses the cache. Comparisons against
+  another decimal or an integer use the exact value. Literal zero remains eligible.
   If `Graph::has_decimal_needing_exact_comparison()` finds any uncached valid
   integer or decimal, numeric FILTER pushdown is disabled across that graph.
   The verdict follows forks, UPDATE and transactions. The optional value join
@@ -981,6 +984,11 @@ SPARQL Update `USING` identity behavior.
   decode kernel's output — M4 Phase 3 `sq-pntvh.3`), and a selection/gather kernel
   (`DataChunk::apply_selection`). When off, zero columnar code compiles and the default native + wasm
   builds are byte-identical (no new dependencies; no `unsafe`).
+  Decoding validates uncached integers and decimals without filling the cache.
+  `select_decoded` compares only the rounded `f64` images, so a positive decimal
+  can tie with zero. Use `chunk.select_numeric(&graph, column, VecCmp::Gt(0.0))`
+  to resolve ties against the original IDs. For integer and decimal cells the
+  threshold denotes its shortest round-tripping decimal spelling.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).
