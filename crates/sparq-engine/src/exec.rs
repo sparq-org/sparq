@@ -59,6 +59,8 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -121,8 +123,8 @@ pub(crate) mod sip;
 //       `=`, `sameTerm`, or a single-variable `?a IN (?b)` membership (sq-3cmr4) — and a
 //       RESIDUAL theta remainder (everything else, e.g. `?yr2 < ?yr`);
 //   (b) for each distinct left correlation tuple, SEEDS the `B` scan sideways with the
-//       outer IRI bound into `?inner`'s position (extending the #1741 SIP machinery to
-//       the anti-join), evaluating a tiny correlated `B'` instead of the cold corpus;
+//       outer term bound into `?inner`'s position (by id for blank nodes and literals
+//       in flat BGPs), evaluating a tiny correlated `B'` instead of the cold corpus;
 //   (c) for each surviving `b ∈ B'` re-checks the FULL residual theta with verbatim
 //       `eval_expr` (3-valued: an error / false does NOT match, so the left row
 //       SURVIVES); the left row is dropped iff some `b` makes the whole condition true.
@@ -556,10 +558,7 @@ use sjoin::{any_unbound, compatible, merge_rows};
 // hash-join build (native only); the wasm / serial build computes the table without them.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
-/// Bag equivalence, bounded per-key scans, and real-query reachability for bind-join
-/// grouping. Test-only counters observe the chosen path without depending on hash-map
-/// iteration order; the randomized oracle is independent of either grouping strategy.
-///
+/// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
 

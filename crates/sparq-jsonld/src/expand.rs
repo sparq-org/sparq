@@ -281,11 +281,13 @@ fn expand_map(
     let type_scoped_context = active_context.clone();
 
     // step 11: apply type-scoped contexts (propagate: false).
-    for key in sorted_keys(element, true) {
-        if active_context.expand_iri(&key, false, true).as_deref() != Some("@type") {
+    // Steps 11 and 12 walk the same keys. Only their IRI mappings can change.
+    let keys = sorted_keys(element, true);
+    for &key in &keys {
+        if active_context.expand_iri(key, false, true).as_deref() != Some("@type") {
             continue;
         }
-        let mut terms: Vec<String> = string_values(element.get(&key).unwrap());
+        let mut terms: Vec<String> = string_values(element.get(key).unwrap());
         terms.sort();
         for term in terms {
             let scoped = type_scoped_context
@@ -305,7 +307,8 @@ fn expand_map(
     }
 
     // step 12: input type — the @json detection for a sibling @value entry.
-    let input_is_json = first_type_input(&active_context, element).as_deref() == Some("@json");
+    let input_is_json =
+        first_type_input(&active_context, element, keys).as_deref() == Some("@json");
 
     let mut result: Vec<(String, Json)> = Vec::new();
     let mut nests: Vec<String> = Vec::new();
@@ -348,9 +351,9 @@ fn expand_object(
         if key == "@context" {
             continue;
         }
-        let value = element.get(&key).unwrap();
+        let value = element.get(key).unwrap();
         // step 13.2: expand the key.
-        let expanded_property = match active_context.expand_iri(&key, false, true) {
+        let expanded_property = match active_context.expand_iri(key, false, true) {
             Some(p) => p,
             None => continue,
         };
@@ -362,7 +365,7 @@ fn expand_object(
         if is_keyword(&expanded_property) {
             // step 13.4: @nest defers to step 14 (needs the ORIGINAL key).
             if expanded_property == "@nest" {
-                if !nests.contains(&key) {
+                if !nests.contains(key) {
                     nests.push(key.clone());
                 }
                 continue;
@@ -394,11 +397,11 @@ fn expand_object(
         }
 
         // step 13.5+: `expanded_property` is a real property IRI.
-        let container = container_of(active_context, Some(&key));
+        let container = container_of(active_context, Some(key));
         let expanded_value = expand_property_value(
             ctx,
             active_context,
-            &key,
+            key,
             value,
             base_url,
             frame_expansion,
@@ -428,7 +431,7 @@ fn expand_object(
 
         // step 13.12/13.13: reverse property vs. forward property.
         let is_reverse = active_context
-            .term_definition(&key)
+            .term_definition(key)
             .is_some_and(|td| td.is_reverse());
         if is_reverse {
             for item in as_array(expanded_value) {
@@ -1161,9 +1164,9 @@ fn array_of(j: Json) -> Json {
 }
 
 /// The keys of a map, in insertion order, or lexicographically sorted when `ordered`.
-fn sorted_keys(element: &Json, ordered: bool) -> Vec<String> {
-    let mut keys: Vec<String> = match element {
-        Json::Obj(m) => m.iter().map(|(k, _)| k.clone()).collect(),
+fn sorted_keys(element: &Json, ordered: bool) -> Vec<&String> {
+    let mut keys: Vec<_> = match element {
+        Json::Obj(m) => m.iter().map(|(k, _)| k).collect(),
         _ => Vec::new(),
     };
     if ordered {
@@ -1216,10 +1219,14 @@ fn type_values(value: &Json, frame_expansion: bool) -> Result<Vec<String>, JsonL
 
 /// The IRI expansion of the last value of the first `@type`-expanding entry (JSON-LD 1.1 API
 /// §5.1.2 step 12) — used only to detect a `@json`-typed sibling `@value`.
-fn first_type_input(active_context: &ActiveContext, element: &Json) -> Option<String> {
-    for key in sorted_keys(element, true) {
-        if active_context.expand_iri(&key, false, true).as_deref() == Some("@type") {
-            let v = element.get(&key).unwrap();
+fn first_type_input(
+    active_context: &ActiveContext,
+    element: &Json,
+    keys: Vec<&String>,
+) -> Option<String> {
+    for key in keys {
+        if active_context.expand_iri(key, false, true).as_deref() == Some("@type") {
+            let v = element.get(key).unwrap();
             let last = match v {
                 Json::Arr(a) => a.last().and_then(Json::as_str),
                 other => other.as_str(),
@@ -1446,6 +1453,22 @@ mod tests {
         assert!(list.is_list_object() && !is_node_object(&list));
         assert!(is_graph_object(&graph) && is_node_object(&graph));
         assert!(is_node_object(&node) && !node.is_value_object());
+    }
+
+    #[test]
+    fn key_walks_borrow_the_original_names_in_the_requested_order() {
+        let obj = Json::parse(r#"{"z":1,"@type":"T","a":2}"#).unwrap();
+        let Json::Obj(members) = &obj else {
+            unreachable!()
+        };
+        for (ordered, indices) in [(false, [0, 1, 2]), (true, [1, 2, 0])] {
+            let keys = sorted_keys(&obj, ordered);
+            assert_eq!(keys.len(), indices.len());
+            for (key, index) in keys.iter().zip(indices) {
+                assert_eq!(key.as_str(), members[index].0);
+                assert_eq!(key.as_ptr(), members[index].0.as_ptr());
+            }
+        }
     }
 
     #[test]

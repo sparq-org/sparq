@@ -1126,6 +1126,11 @@
       ]
     },
     {
+      "id": "corpus-issuer-claim-join",
+      "status": "admitted",
+      "plan": "d704f99f6a69473348b8d81c9177e2b913e9a4fc54ccf401f1f0f725f1f7c882"
+    },
+    {
       "id": "corpus-exists-mixed-arithmetic-boolean",
       "status": "refused",
       "reason": "ACIR closed operator is not yet supported by the query method"

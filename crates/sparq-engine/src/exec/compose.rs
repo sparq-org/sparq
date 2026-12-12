@@ -3,8 +3,30 @@ use super::*;
 // ---- OPTIONAL / UNION / MINUS / VALUES / BIND --------------------------------
 
 pub(super) fn left_outer_join(graph: &Graph, local: &mut LocalVocab, left: Bindings, right: Bindings, expr: Option<&Expression>) -> Result<Bindings, String> {
+    left_outer_join_capped(graph, local, left, right, expr, usize::MAX)
+}
+
+pub(super) fn left_outer_join_capped(
+    graph: &Graph,
+    local: &LocalVocab,
+    left: Bindings,
+    right: Bindings,
+    expr: Option<&Expression>,
+    cap: usize,
+) -> Result<Bindings, String> {
     let (out_vars, shared, right_only) = join_layout(&left, &right);
-    let n_right_only = right_only.len();
+    let mut join = LeftJoin {
+        graph,
+        local,
+        expr,
+        shared: &shared,
+        right_only: &right_only,
+        cap,
+        output: Bindings::unsorted(out_vars, Vec::new()),
+    };
+    if cap == 0 {
+        return Ok(join.output);
+    }
 
     // Sort-merge left outer join for the common case — exactly one shared variable,
     // fully bound on both sides (the typical `?s p ?o OPTIONAL { ?s q ?r }`). It
@@ -13,7 +35,7 @@ pub(super) fn left_outer_join(graph: &Graph, local: &mut LocalVocab, left: Bindi
     if shared.len() == 1 {
         let (lk, rk) = shared[0];
         if !any_unbound(&left.rows, &[lk]) && !any_unbound(&right.rows, &[rk]) {
-            return left_outer_merge(graph, local, left, right, lk, rk, &shared, &right_only, n_right_only, out_vars, expr);
+            return left_outer_merge(left, right, lk, rk, join);
         }
     }
 
@@ -33,74 +55,89 @@ pub(super) fn left_outer_join(graph: &Graph, local: &mut LocalVocab, left: Bindi
             None
         };
 
-    let mut rows = Vec::new();
     for lrow in &left.rows {
         // Coarse budget check once per left row.
-        if budget::exhausted(rows.len()) {
+        if budget::exhausted(join.output.rows.len()) {
             break;
         }
-        // Inline (no heap alloc per left row): an OPTIONAL key usually has 0–1
-        // matches. The hashed branch copies the matching indices by value rather
-        // than cloning the table's Vec.
-        let candidates: SmallVec<[usize; 4]> = match &table {
-            Some(t) => {
-                let key: Key = lcols.iter().map(|&c| lrow[c]).collect();
-                t.get(&key).map(|v| v.iter().copied().collect()).unwrap_or_default()
-            }
-            None => (0..right.rows.len()).filter(|&ri| compatible(lrow, &right.rows[ri], &shared)).collect(),
+        let full = if let Some(t) = &table {
+            let key: Key = lcols.iter().map(|&c| lrow[c]).collect();
+            let matches = t.get(&key).into_iter().flatten().map(|&ri| &right.rows[ri]);
+            join.emit(lrow, matches)?
+        } else {
+            let matches = right
+                .rows
+                .iter()
+                .filter(|rrow| compatible(lrow, rrow, &shared));
+            join.emit(lrow, matches)?
         };
-        let mut matched = false;
-        for ri in candidates {
-            let combined = merge_rows(lrow, &right.rows[ri], &shared, &right_only);
-            // OPTIONAL's filter is part of the join condition (evaluated on the
-            // combined row); a row that fails it does not count as a match.
-            let keep = match expr {
-                None => true,
-                Some(e) => {
-                    let tmp = Bindings { vars: out_vars.clone(), rows: vec![], sorted_by: None };
-                    effective_boolean(&eval_expr(graph, local, &tmp, &combined, e)?, local.ebv_semantics)
-                }
-            };
-            if keep {
-                rows.push(combined);
-                matched = true;
-            }
-        }
-        if !matched {
-            let mut combined = lrow.clone();
-            combined.extend(std::iter::repeat_n(NO_ID, n_right_only));
-            rows.push(combined);
+        if full {
+            break;
         }
     }
-    Ok(Bindings::unsorted(out_vars, rows))
+    Ok(join.output)
+}
+
+struct LeftJoin<'a> {
+    graph: &'a Graph,
+    local: &'a LocalVocab<'a>,
+    expr: Option<&'a Expression>,
+    shared: &'a [(usize, usize)],
+    right_only: &'a [usize],
+    cap: usize,
+    output: Bindings,
+}
+
+impl LeftJoin<'_> {
+    /// Emit solutions for one left row, stopping only on a full output.
+    /// An unmatched row requires exhausting every compatible candidate.
+    fn emit<'r>(
+        &mut self,
+        lrow: &Row,
+        candidates: impl Iterator<Item = &'r Row>,
+    ) -> Result<bool, String> {
+        let before = self.output.rows.len();
+        for rrow in candidates {
+            let combined = merge_rows(lrow, rrow, self.shared, self.right_only);
+            if let Some(expr) = self.expr {
+                let value = eval_expr(self.graph, self.local, &self.output, &combined, expr)?;
+                if !effective_boolean(&value, self.local.ebv_semantics) {
+                    continue;
+                }
+            }
+            self.output.rows.push(combined);
+            if self.output.rows.len() == self.cap {
+                return Ok(true);
+            }
+        }
+        if self.output.rows.len() == before {
+            let mut combined = lrow.clone();
+            combined.extend(std::iter::repeat_n(NO_ID, self.right_only.len()));
+            self.output.rows.push(combined);
+        }
+        Ok(self.output.rows.len() == self.cap)
+    }
 }
 
 /// Sort-merge left outer join on a single shared variable (`lk`/`rk` columns).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn left_outer_merge(
-    graph: &Graph,
-    local: &mut LocalVocab,
+fn left_outer_merge(
     mut left: Bindings,
     mut right: Bindings,
     lk: usize,
     rk: usize,
-    shared: &[(usize, usize)],
-    right_only: &[usize],
-    n_right_only: usize,
-    out_vars: Vec<Variable>,
-    expr: Option<&Expression>,
+    mut join: LeftJoin<'_>,
 ) -> Result<Bindings, String> {
     // Both sides come from index scans that are usually already key-sorted, so
     // these sorts are near-linear (pattern-defeating quicksort detects sortedness).
     left.rows.sort_unstable_by_key(|r| r[lk]);
     right.rows.sort_unstable_by_key(|r| r[rk]);
     let (l, r) = (&left.rows, &right.rows);
-    let mut rows: Vec<Row> = Vec::with_capacity(l.len());
+    join.output.rows.reserve(l.len().min(join.cap));
     let mut j = 0usize;
     let mut i = 0usize;
-    while i < l.len() {
+    'groups: while i < l.len() {
         // Coarse budget check once per key group.
-        if budget::exhausted(rows.len()) {
+        if budget::exhausted(join.output.rows.len()) {
             break;
         }
         let key = l[i][lk];
@@ -115,32 +152,15 @@ pub(super) fn left_outer_merge(
         while j2 < r.len() && r[j2][rk] == key {
             j2 += 1;
         }
-        for lrow in l.iter().take(i2).skip(i) {
-            let mut matched = false;
-            for rrow in r.iter().take(j2).skip(j) {
-                let combined = merge_rows(lrow, rrow, shared, right_only);
-                let keep = match expr {
-                    None => true,
-                    Some(e) => {
-                        let tmp = Bindings { vars: out_vars.clone(), rows: vec![], sorted_by: None };
-                        effective_boolean(&eval_expr(graph, local, &tmp, &combined, e)?, local.ebv_semantics)
-                    }
-                };
-                if keep {
-                    rows.push(combined);
-                    matched = true;
-                }
-            }
-            if !matched {
-                let mut combined = lrow.clone();
-                combined.extend(std::iter::repeat_n(NO_ID, n_right_only));
-                rows.push(combined);
+        for lrow in &l[i..i2] {
+            if join.emit(lrow, r[j..j2].iter())? {
+                break 'groups;
             }
         }
         i = i2;
         j = j2;
     }
     // Output is ordered by the join variable (at column lk of out_vars).
-    let sorted_by = out_vars.get(lk).cloned();
-    Ok(Bindings { vars: out_vars, rows, sorted_by })
+    join.output.sorted_by = join.output.vars.get(lk).cloned();
+    Ok(join.output)
 }

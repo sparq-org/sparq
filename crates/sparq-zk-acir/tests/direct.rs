@@ -8,7 +8,7 @@ use sparq_zk_query::{
     driver::{BackendWitness, Compiler},
     interp::ResultValue,
     plan::Operator,
-    request::{Request, PROFILE, SUITE},
+    request::{IssuerPolicy, Request, PROFILE, SUITE},
     Error,
 };
 use std::{path::Path, sync::Mutex};
@@ -998,22 +998,33 @@ impl ChallengeStore for Store {
 #[test]
 #[ignore = "requires pinned nargo, bb and local CRS"]
 fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
-    round_trip("authenticated-smoke", Answer::Ask(true));
+    round_trip(
+        "authenticated-smoke",
+        Answer::Ask(true),
+        IssuerPolicy::Listed,
+    );
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_backends_require_a_decision_on_verified_open_issuers() {
+    round_trip("authenticated-smoke", Answer::Ask(true), IssuerPolicy::Open);
 }
 
 #[test]
 #[ignore = "requires pinned nargo, bb and local CRS"]
 fn both_backends_verify_the_expanded_release_before_consuming_the_challenge() {
-    round_trip("released-bindings", released_ages());
+    round_trip("released-bindings", released_ages(), IssuerPolicy::Listed);
 }
 
-fn round_trip(name: &str, expected: Answer) {
+fn round_trip(name: &str, expected: Answer, issuers: IssuerPolicy) {
     let root = tempfile::tempdir().unwrap();
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
     let crs = "/tmp/sparq_noir_query_crs";
     let x = catalogue(name);
     let f = Fixture::new(&x).unwrap();
     let select = matches!(expected, Answer::Select { .. });
+    let open = issuers == IssuerPolicy::Open;
     let bounds = f.plan.bounds();
     let query = x["query"].as_str().unwrap();
     let now = 1_794_576_000;
@@ -1066,14 +1077,23 @@ fn round_trip(name: &str, expected: Answer) {
             describe_policy: None,
         })
         .unwrap();
-        let request = Request::new_authenticated_with_envelope(
+        let mut policy = f.policy.clone();
+        if open {
+            policy.trust_members.clear();
+        }
+        let mut request = Request::new_authenticated_with_issuer_policy(
             stored,
             bounds,
             prepared.verification_key,
-            f.policy.clone(),
+            policy,
+            issuers.clone(),
             None,
         )
         .unwrap();
+        if open {
+            let content = sparq_zk_query::issuer_policy::disclose_issuers(&f.credentials).unwrap();
+            request = request.with_issuer_evidence(&content).unwrap();
+        }
         let mut evidence = sparq_zk_query::witness::EnvelopeWitness::default();
         evidence.credentials.resize(2, Default::default());
         assert_eq!(
@@ -1107,6 +1127,40 @@ fn round_trip(name: &str, expected: Answer) {
         let verify = |p: &_| backend.verify(&request, p, &SuiteEncoder, &audience, &store, || now);
         let mut bad = presentation.clone();
         bad.proof[0] ^= 1;
+        if open {
+            assert_eq!(
+                verify(&presentation),
+                Err(Error::Invalid("open issuer decision required".into()))
+            );
+            let decide = |p, decision: Option<bool>| {
+                backend.verify_with_issuer_decision(
+                    &request,
+                    p,
+                    &audience,
+                    &store,
+                    || now,
+                    |keys| {
+                        assert_eq!(keys, [f.credentials[0].issuer]);
+                        decision.expect("issuer decision before proof verification")
+                    },
+                )
+            };
+            assert_eq!(
+                decide(&bad, None),
+                Err(Error::Invalid("query proof".into()))
+            );
+            assert_eq!(
+                decide(&presentation, Some(false)),
+                Err(Error::Invalid("open issuer decision rejected".into()))
+            );
+            assert!(store.0.lock().unwrap().is_none());
+            assert_eq!(decide(&presentation, Some(true)).unwrap(), expected);
+            assert!(matches!(
+                decide(&presentation, Some(true)),
+                Err(Error::Protocol(e)) if e.code() == ErrorCode::ChallengeReplayed
+            ));
+            continue;
+        }
         assert!(verify(&bad).is_err());
         assert!(store.0.lock().unwrap().is_none());
         if select {

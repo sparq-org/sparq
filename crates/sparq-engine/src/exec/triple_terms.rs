@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 // ---- RDF 1.2 triple-term patterns with variables (F14) ----------------------
 
@@ -30,7 +31,13 @@ pub(super) fn quoted_has_var(t: &TriplePattern) -> bool {
 /// Rewrites the BGP: every subject/object slot holding a variable-carrying triple-term
 /// pattern becomes a fresh synthetic variable, with the triple-term pattern recorded as a
 /// [`QuotedConstraint`]. Ground triple terms are untouched (they resolve to one id).
-pub(super) fn extract_quoted_constraints(patterns: &[TriplePattern]) -> (Vec<TriplePattern>, Vec<QuotedConstraint>) {
+pub(super) fn extract_quoted_constraints(
+    patterns: &[TriplePattern],
+) -> (Cow<'_, [TriplePattern]>, Vec<QuotedConstraint>) {
+    // Flat groups, including those that decline a literal seed, need no copies.
+    if !patterns.iter().any(has_quoted_triple_term) {
+        return (Cow::Borrowed(patterns), Vec::new());
+    }
     let mut out = Vec::with_capacity(patterns.len());
     let mut constraints: Vec<QuotedConstraint> = Vec::new();
     for tp in patterns {
@@ -46,7 +53,7 @@ pub(super) fn extract_quoted_constraints(patterns: &[TriplePattern]) -> (Vec<Tri
         }
         out.push(tp);
     }
-    (out, constraints)
+    (Cow::Owned(out), constraints)
 }
 
 /// The variables of a triple-term pattern in first-occurrence order (blank nodes as
@@ -181,6 +188,17 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
 /// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
+    eval_bgp_binary_seeded(graph, patterns, pat_filters, &[])
+}
+
+/// Seed only flat basic graph patterns. A seed becomes an indexed constant
+/// before cardinality estimation and join ordering.
+pub(super) fn eval_bgp_binary_seeded(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+) -> Result<Bindings, String> {
     if patterns.is_empty() {
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
     }
@@ -199,9 +217,21 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
+    Ok(eval_flat_binary(graph, patterns, pat_filters, seeds)?
+        .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
+}
+
+/// Evaluate a nonempty flat group in an active graph. `None` means preparation
+/// ruled out every match before scanning. A scan with no hits returns `Some`.
+pub(super) fn eval_flat_binary(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+) -> Result<Option<Bindings>, String> {
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
-    let prepared = prepare_bgp(graph, patterns)?;
+    let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         // zk-trace: an unsatisfiable constant (a term absent from the
         // dictionary) is a PROVABLY-EMPTY input set — the per-property proof
@@ -217,7 +247,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
                 }
             }
         }
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok(None);
     }
 
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
@@ -232,7 +262,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = crate::dp::active() {
         if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg) {
-            return Ok(bindings);
+            return Ok(Some(bindings));
         }
     }
 
@@ -248,8 +278,13 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     // DECLINES (returns None → unchanged greedy plan) on any non-matching shape. The
     // whole block compiles away when the feature is off (default + wasm byte-identical).
     #[cfg(feature = "cluster-materialize")]
-    if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| pfilter(i).is_some()) {
-        return eval_bgp_cluster(graph, patterns, pat_filters, &plan);
+    if seeds.is_empty() {
+        // Cluster materialisation re-plans the original, unseeded patterns.
+        if let Some(plan) = crate::cluster::detect(&prepared, crate::cluster::active_thresholds(), |i| {
+            pfilter(i).is_some()
+        }) {
+            return eval_bgp_cluster(graph, patterns, pat_filters, &plan).map(Some);
+        }
     }
 
     let var_pos = |i: usize, v: &Variable| -> Option<usize> { prepared[i].var_pos(v) };
@@ -277,6 +312,9 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         #[cfg(feature = "semijoin-bitmap")]
         None,
     );
+    if !seeds.is_empty() && result.rows.is_empty() {
+        return Ok(Some(result));
+    }
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
     cs_ctx.note_done(seed);
@@ -287,7 +325,13 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
 
+    // Binding a shared key can split a connected BGP. GOO exhausts each
+    // component before starting the next. Keep its logical cardinality model,
+    // but defer products until all the selective joins have run.
+    let mut completed = Vec::new();
     for _ in 1..prepared.len() {
+        #[cfg(all(test, feature = "value-join"))]
+        eqjoin::observe_intermediate(result.rows.len());
         // Pick the connected candidate with the smallest estimated output.
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
@@ -308,7 +352,7 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
-            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
+            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;
@@ -360,14 +404,44 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
             result = merge_join(result, rhs, &jv);
         } else if connected {
             result = hash_join(result, rhs);
+        } else if !seeds.is_empty() {
+            completed.push(result);
+            result = rhs;
         } else {
             result = cross_product(result, rhs);
         }
+        // The last probe can grow the join past its limit without another
+        // loop poll. Charge it before a later step or FILTER discards rows.
+        budget::check_with_width(result.rows.len(), result.vars.len())?;
         record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
 
         if result.rows.is_empty() {
             break;
         }
     }
-    Ok(result)
+    for left in completed.into_iter().rev() {
+        result = cross_product(left, result);
+    }
+    Ok(Some(result))
+}
+
+#[test]
+fn flat_patterns_are_borrowed_until_a_triple_term_needs_rewriting() {
+    let flat = [TriplePattern {
+        subject: Variable::new_unchecked("s").into(),
+        predicate: Variable::new_unchecked("p").into(),
+        object: Variable::new_unchecked("v").into(),
+    }];
+    let (patterns, constraints) = extract_quoted_constraints(&flat);
+    assert!(constraints.is_empty());
+    assert_eq!(patterns.as_ptr(), flat.as_ptr());
+
+    let nested = [TriplePattern {
+        object: flat[0].clone().into(),
+        ..flat[0].clone()
+    }];
+    let (patterns, constraints) = extract_quoted_constraints(&nested);
+    assert_eq!(constraints.len(), 1);
+    assert_eq!(constraints[0].pattern, flat[0]);
+    assert_eq!(patterns[0].object, constraints[0].var.clone().into());
 }

@@ -3,7 +3,7 @@
 
 Opt-in, unpublished Rust backend for authenticated query plans. Research grade and externally unaudited.
 Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
-Prepare a fresh key with pinned `bb` and verify the full answer with `Compiler::verify`. Paired runs also need pinned `nargo`.
+Prepare a fresh key with pinned `bb`. Use `Compiler::verify_with_issuer_decision` for [open issuers](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy) and `Compiler::verify` otherwise. Paired runs also need pinned `nargo`.
 Propagate `Unsupported` or `Capacity` for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
 `emit` checks subject and predicate IRI byte lengths against the plan's resource limit and applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
 Use `xsd:dateTime` for optional creation metadata. Validity needs both signed endpoints. For status, use the signed revocation row, the exact string `"0"` as index and canonical field words. Omit `statusSize` and leave status evidence empty when disabled.
