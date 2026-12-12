@@ -2108,6 +2108,20 @@ featured    = false
 status      = "ok"
 
 [[benchmark]]
+id = "zk-query-assurance"
+name = "Query circuit assurance"
+category = "zk"
+measures = "bounded answer agreement, wiring and assertion controls"
+invoke = "python3 bench/zk-paper/assurance/run.py checks --smoke"
+source = "bench/zk-paper/assurance/README.md, crates/sparq-zk-query/examples/"
+dataset = "pinned query manifests, seeded graphs and synthetic credentials"
+quiet_box_sensitive = false
+pinning = "repository toolchain and experiment seeds"
+records_to = "stdout and optional local JSONL"
+featured = false
+status = "ok"
+
+[[benchmark]]
 id = "zk-query-contracts"
 name = "Query method compiler contracts"
 category = "zk"
