@@ -225,7 +225,9 @@ impl Slot<'_> {
                 expected,
             );
         }
-        property(
+        // Keep the zero-match constraint and use its selected cell to name
+        // the refusal even when the signed size is the default integer one.
+        let size = property(
             c,
             self.rows,
             Some(entry),
@@ -233,6 +235,9 @@ impl Slot<'_> {
             None,
             c.zero(),
         );
+        if c.val(size[0]) == ONE {
+            return Err(Error::Unsupported("ACIR explicit statusSize".into()));
+        }
         // The profile fixes the clear bit, list length, index and actual
         // depth. No independent root or direction hints enter the proof.
         let mut root = c.constant(sparq_zk_query::envelope_policy::status_leaf(false));

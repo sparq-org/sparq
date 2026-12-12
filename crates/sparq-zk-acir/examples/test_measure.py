@@ -3,6 +3,7 @@
 import base64
 import gzip
 import json
+import multiprocessing
 import sys
 import tempfile
 import unittest
@@ -63,6 +64,58 @@ class Campaign(unittest.TestCase):
         self.assertCountEqual(
             group["invocation_commits"], [before["git"], after["git"]]
         )
+
+    def test_overlapping_resumes_leave_one_reportable_repetition(self):
+        case = "authenticated-smoke"
+        options = ("--path", "acir", "--reps", "1")
+        sample = {
+            "path": "acir",
+            "verified": True,
+            "plan": "p",
+            "statement_sha256": "s",
+            "opcodes": {},
+            "circuit_size": 1,
+            "dyadic": 1,
+            "proof_bytes": 1,
+            "vk_bytes": 1,
+            "peak_rss_kib": 1,
+            "generate_s": 0,
+            "gates_s": 0,
+            "compile_s": 0,
+            "witness_s": 0,
+            "write_vk_s": 0,
+            "prove_s": 0,
+            "verify_s": 0,
+        }
+
+        def compete():
+            for args in [options, ("--report",)]:
+                with self.assertRaisesRegex(SystemExit, "campaign directory is busy"):
+                    self.run_cases(case, *args)
+
+        def overlap(*_):
+            # The first invocation has loaded the empty checkpoint but hasn't
+            # appended its result. Run a second driver in exactly that interval.
+            with patch.object(measure, "attempt", return_value=sample):
+                other = multiprocessing.get_context("fork").Process(target=compete)
+                other.start()
+                other.join(timeout=15)
+                if other.is_alive():
+                    other.kill()
+                    other.join()
+                self.assertEqual(other.exitcode, 0)
+            return sample
+
+        with patch.object(measure, "BIN", Path(__file__)):
+            with patch.object(measure, "attempt", side_effect=overlap) as attempt:
+                self.run_cases(case, *options)
+                self.run_cases(case, *options)
+                attempt.assert_called_once()
+            self.run_cases(case, "--report")
+        (row,) = self.rows("raw.jsonl")
+        self.assertEqual((row["case"], row["path"], row["rep"]), (case, "acir", 1))
+        inventory = json.loads((self.out / "inventory.json").read_text())
+        self.assertEqual(inventory[case]["acir"]["verified_reps"], [1])
 
     def test_incompatible_resume_stops_before_attempt_or_append(self):
         self.run_cases("bgp", "--admission")

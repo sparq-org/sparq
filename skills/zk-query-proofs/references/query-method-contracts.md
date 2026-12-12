@@ -608,6 +608,8 @@ Use boolean terms for effective boolean value, complete string keys for ordering
 and numeric operands for SUM, MIN and MAX. The direct prover checks the reconstructed
 policy before solving. It refuses `allowMissing: true` even with valid status evidence
 and refuses an explicit holder issuer list even if it covers every credential.
+With status checking enabled, omit `statusSize` on the signed status entry.
+Even an explicit integer one returns `Unsupported("ACIR explicit statusSize")`.
 With validity enabled, supply both signed `validFrom` and `validUntil` on each
 active credential. The direct prover names the absent endpoint in its refusal.
 You can match a credential graph in ASK or SELECT. Releasing its label in a

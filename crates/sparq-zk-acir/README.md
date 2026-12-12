@@ -6,8 +6,8 @@ Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a
 Then use the query compiler's prepare, request, prove and verify workflow. Prepare a fresh key for this backend.
 Direct execution requires the pinned `bb`. The paired experiment also requires the pinned `nargo`.
 Propagate `Unsupported` and `Capacity` during witness preparation for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
-Named `Unsupported` refusals cover status `allowMissing`, issuer-scoped holder binding,
-credential graph label release and missing signed endpoints when validity is enabled.
+Named `Unsupported` refusals cover status `allowMissing`, explicit `statusSize` on the checked entry,
+issuer-scoped holder binding, credential graph label release and missing signed endpoints under validity checks.
 
 | Noir source or gadget | Direct emitter |
 |---|---|

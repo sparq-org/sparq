@@ -174,6 +174,9 @@ Each path prepares its own fixture. A refusal on one path leaves the other eligi
 The driver records a runtime failure separately, continues with the other jobs
 and exits unsuccessfully. Repeating the command retries failed attempts and skips
 completed repetitions and named refusals for the same campaign build.
+Each invocation holds an exclusive lock on its output directory through the
+final report. If a resume or `--report` finds the directory busy, retry after
+the active invocation exits.
 
 Run `nargo check --program-dir zk/noir-query/core` first to populate a cold
 dependency cache. The driver hashes the release example, pinned tools, proving

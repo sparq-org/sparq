@@ -3,6 +3,7 @@
 import argparse
 import base64
 import collections
+import fcntl
 import gzip
 import hashlib
 import io
@@ -542,6 +543,19 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(exist_ok=True, parents=True)
+    # All checkpoint files and reports share one snapshot for this invocation.
+    directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"campaign directory is busy: {out}") from None
+        run_campaign(args, out)
+    finally:
+        os.close(directory)
+
+
+def run_campaign(args, out):
     meta = facts()
     catalogue = json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())
     pinned = {x["example"]["name"]: x["planHash"] for x in catalogue["entries"]}

@@ -257,6 +257,34 @@ fn only_releasing_the_credential_graph_label_is_unsupported() {
     );
 }
 
+fn status_size_case(subject: Option<&str>) -> Fixture {
+    let mut x = envelope_case();
+    x["envelope"] = serde_json::json!({"status": true});
+    if let Some(subject) = subject {
+        let one = typed("1", "integer");
+        let size = "https://www.w3.org/ns/credentials/status#statusSize";
+        x["sources"] = serde_json::json!([format!("<{subject}> <{size}> {one} .")]);
+    }
+    Fixture::new(&x).unwrap()
+}
+
+#[test]
+fn only_explicit_status_size_on_the_selected_entry_is_refused() {
+    let omitted = status_size_case(None);
+    let compiled = emit(&omitted.plan, None).unwrap();
+    for f in [omitted, status_size_case(Some("urn:other"))] {
+        assert_eq!(
+            compiled.artifact,
+            emit(&f.plan, Some(f.input())).unwrap().artifact
+        );
+    }
+    let explicit = status_size_case(Some("urn:entry"));
+    assert_eq!(
+        emit(&explicit.plan, Some(explicit.input())).err(),
+        Some(Error::Unsupported("ACIR explicit statusSize".into()))
+    );
+}
+
 fn validity_case(from: bool, until: bool) -> Fixture {
     let mut x = envelope_case();
     x["envelope"] = serde_json::json!({"validity": true});
@@ -331,6 +359,18 @@ fn direct_admission_names_excluded_policies_with_matching_evidence() {
 #[ignore = "requires pinned nargo and bb"]
 fn noir_solves_both_policies_refused_by_direct_admission() {
     compare_with_noir(&excluded_policies().map(|(f, reason)| (f, Some(reason))));
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_omitted_and_explicit_singleton_status_size() {
+    compare_with_noir(&[
+        (status_size_case(None), None),
+        (
+            status_size_case(Some("urn:entry")),
+            Some("ACIR explicit statusSize"),
+        ),
+    ]);
 }
 
 #[test]
