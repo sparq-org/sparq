@@ -427,8 +427,8 @@ pub(super) fn scan_to_bindings_from(
                 return None;
             }
         }
-        if let Some((fpos, cmp)) = filter {
-            if !cmp.test_id(graph, spo[fpos]) {
+        if let Some((fpos, cmp)) = &filter {
+            if !cmp.test_id(graph, spo[*fpos]) {
                 return None;
             }
         }
@@ -732,8 +732,8 @@ pub(super) fn bind_join_from(
         };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
-            if let Some((fpos, cmp)) = filt {
-                if !cmp.test_id(graph, pspo[fpos]) {
+            if let Some((fpos, cmp)) = &filt {
+                if !cmp.test_id(graph, pspo[*fpos]) {
                     continue;
                 }
             }

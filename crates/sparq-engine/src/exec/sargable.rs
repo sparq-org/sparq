@@ -72,12 +72,13 @@ impl CmpOp {
     }
 }
 
-/// A sargable FILTER predicate pushed down into a pattern scan: numeric (via the f64
-/// `numerics` cache) or temporal (via exact borrowed dateTime/date lexicals vs a
-/// temporal constant).
+/// A scan predicate over cached numbers, exact temporal keys or dictionary ids.
 #[derive(Clone, Copy)]
 pub(crate) enum ScanCmp<'a> {
     Num(NumCmp),
+    /// A mandatory exclusion on a join key. Keep the full FILTER as a recheck.
+    #[cfg(feature = "id-filter-fastpath")]
+    NotIri(Id),
     /// `value OP temporal-constant`. A row passes when the comparison is DECIDABLE and
     /// satisfies the operator; an indeterminate (mixed-timezone window), cross-family
     /// (dateTime vs date) or non-temporal operand is a FILTER type error — the row is
@@ -93,15 +94,19 @@ impl ScanCmp<'_> {
     pub(crate) fn render(&self) -> String {
         match *self {
             ScanCmp::Num(c) => c.render(),
+            #[cfg(feature = "id-filter-fastpath")]
+            ScanCmp::NotIri(id) => format!("!= IRI id {id}"),
             ScanCmp::Temp(op, t, _) => format!("{} exact temporal {:?}", op.render(), t.timeline),
         }
     }
 
-    /// Evaluates the pushed-down predicate against one scanned column id, through the
-    /// numeric cache or exact borrowed temporal key; no term is materialised.
+    /// Test a scanned id directly or through the numeric cache or borrowed
+    /// temporal key without materialising a term.
     #[inline]
     pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
         match *self {
+            #[cfg(feature = "id-filter-fastpath")]
+            ScanCmp::NotIri(excluded) => id != excluded,
             ScanCmp::Num(c) => graph.numeric_value(id).is_some_and(|x| c.test(x)),
             ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
         }
@@ -115,6 +120,9 @@ impl ScanCmp<'_> {
 /// `None`, the empty range.
 pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
     let cmp = match cmp {
+        // Every inline integer differs from an IRI.
+        #[cfg(feature = "id-filter-fastpath")]
+        ScanCmp::NotIri(_) => return Some((0, dict::INLINE_BASE - 1)),
         ScanCmp::Num(c) => c,
         ScanCmp::Temp(..) => return None,
     };
@@ -288,10 +296,15 @@ thread_local! {
     pub(super) static SCAN_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
-/// scan of the first pattern that binds the variable) and the residual filters
-/// (applied normally afterwards).
-pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filters: &'a [Expression]) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
+/// Split FILTERs into scan predicates and residual checks. A numeric or
+/// temporal test runs on the first scan that binds the variable. An IRI
+/// exclusion prunes all scans of the join key and keeps the original check.
+pub(crate) fn split_sargable<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &'a [Expression],
+    _correlated: bool,
+) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
     // zk-trace: a sargable FILTER pushed into the scan would make the scan
     // record only the POST-filter rows (the rows that PASSED), losing the
     // FILTER obligation and under-capturing the input set — the proof must
@@ -302,6 +315,17 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         return (vec![None; patterns.len()], filters.to_vec());
+    }
+    // Captured variables can take precedence over a scanned binding.
+    #[cfg(feature = "id-filter-fastpath")]
+    if !_correlated {
+        if let Some((var, id)) = excluded_join_iri(graph, patterns, filters) {
+            let scans = patterns
+                .iter()
+                .map(|tp| pattern_var_pos(tp, var).map(|pos| (pos, ScanCmp::NotIri(id))))
+                .collect();
+            return (scans, filters.to_vec());
+        }
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
@@ -329,4 +353,51 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
         residual.push(f.clone());
     }
     (pat_filters, residual)
+}
+
+/// After SIP substitutes an IRI, a self-join can still expand every path
+/// through that same IRI before a residual inequality rejects them all.
+/// Reject it on the scans that supply the key. A matching dictionary id
+/// proves equality with an IRI even on a mixed predicate. Other terms
+/// still go through the original FILTER, including its full value semantics.
+#[cfg(feature = "id-filter-fastpath")]
+fn excluded_join_iri<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    filters: &'a [Expression],
+) -> Option<(&'a Variable, Id)> {
+    use Expression as E;
+    let [filter] = filters else { return None };
+    if patterns.len() < 3 {
+        return None;
+    }
+    // Only the leading conjunct can reject a row before any other
+    // expression runs. In particular, never descend through OR or IF.
+    let mut first = filter;
+    while let E::And(left, _) = first {
+        first = left;
+    }
+    let E::Not(inner) = first else { return None };
+    let E::Equal(a, b) = inner.as_ref() else {
+        return None;
+    };
+    let (var, iri) = match (a.as_ref(), b.as_ref()) {
+        (E::Variable(v), E::NamedNode(n)) | (E::NamedNode(n), E::Variable(v)) => (v, n),
+        _ => return None,
+    };
+    if budget::evaluation_capacity_active()
+        || patterns.iter().any(has_quoted_triple_term)
+        || !patterns
+            .iter()
+            .any(|p| matches!(&p.object, TermPattern::NamedNode(n) if n == iri))
+        || patterns
+            .iter()
+            .filter(|p| pattern_var_pos(p, var).is_some())
+            .nth(1)
+            .is_none()
+        || !can_skip_expression(filter)
+    {
+        return None;
+    }
+    Some((var, graph.id_of(&Term::NamedNode(iri.clone()))?))
 }

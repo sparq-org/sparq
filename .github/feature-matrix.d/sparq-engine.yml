@@ -354,6 +354,12 @@
   features: "id-filter-fastpath"
   test: true
 
+# Exercise the selective self-join fallback with the CLI planner and rewrites.
+- name: "sparq-engine (id-filter-fastpath,dp-planner,algebra-rewrite)"
+  crate: "sparq-engine"
+  features: "id-filter-fastpath,dp-planner,algebra-rewrite"
+  test: true
+
 # sq-7d3dj.30.20: the `antijoin-static-decline` opt-in fix gates ALL of its code
 # (the static early-decline gate + `cond_has_seedable_correlation` in exec.rs and the
 # `EARLY_DECLINED`/`record_early_decline`/`early_declined` test-stat surface) behind

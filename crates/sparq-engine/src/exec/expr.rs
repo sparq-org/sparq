@@ -23,6 +23,28 @@ pub(super) fn apply_filter(graph: &Graph, local: &LocalVocab, b: &mut Bindings, 
     apply_filter_scalar(graph, local, b, expr)
 }
 
+/// Only equality rewrites consume the non-literal column set. Avoid
+/// cloning the group and scanning predicate ranges for other filters,
+/// including blocks whose filters have all moved into scans.
+#[cfg(feature = "id-filter-fastpath")]
+pub(super) fn bgp_nonliteral_cols(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    residual: &[Expression],
+    b: &Bindings,
+) -> FxHashSet<usize> {
+    struct NoEquality;
+    impl crate::algebra_walk::Visitor for NoEquality {
+        fn expression(&mut self, e: &Expression) -> bool {
+            !matches!(e, Expression::Equal(..))
+        }
+    }
+    if residual.iter().all(|e| crate::algebra_walk::all_expr(e, &mut NoEquality)) {
+        return FxHashSet::default();
+    }
+    nonliteral_filter_cols(graph, &GraphPattern::Bgp { patterns: patterns.to_vec() }, b)
+}
+
 /// (sq-7d3dj.30.11) The set of `b` column indices proven NON-LITERAL by the static
 /// term-kind analysis over the FILTER's inner pattern (the id-level fast-path enabler). Empty
 /// when the feature is off. Called once at the FILTER dispatch, before the row loop.
@@ -139,7 +161,7 @@ pub(super) fn columnar_filter(
             return Ok(None);
         }
         Some((v, ScanCmp::Num(c))) => (v, c),
-        Some((_, ScanCmp::Temp(..))) => {
+        Some(_) => {
             vec_dispatch::record_decline();
             return Ok(None);
         }

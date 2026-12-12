@@ -395,7 +395,7 @@ fn render_flat(
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters);
+    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, false);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",
@@ -518,9 +518,10 @@ fn render_binary_order(
             && est_rows_before.saturating_mul(8) < pr.est
         {
             strategy = format!(
-                "bind join (index nested-loop, predicted) on ?{} into {} (est {} rows)",
+                "bind join (index nested-loop, predicted) on ?{} into {}{} (est {} rows)",
                 connecting[0].as_str(),
                 patterns[i],
+                filter_note(pr, filt),
                 pr.est
             );
         } else {

@@ -1455,7 +1455,7 @@ fn try_capped(
                 return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
+                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, false);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1710,7 +1710,7 @@ pub(super) fn eval_bgp_binary_capped(
     if !constraints.is_empty() {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable(graph, patterns, filters);
+    let (pat_filters, residual) = split_sargable(graph, patterns, filters, !local.correlation.is_empty());
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
@@ -1853,10 +1853,7 @@ pub(super) fn eval_bgp_binary_capped(
         // block's `result` layout — the BGP variables) so the id fast path fires on capped fused
         // BGP+FILTER shapes too. Drain-safe as in `eval_flat_conjunctive`.
         #[cfg(feature = "id-filter-fastpath")]
-        let idfast_cols = {
-            let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-            nonliteral_filter_cols(graph, &bgp, &result)
-        };
+        let idfast_cols = bgp_nonliteral_cols(graph, patterns, &residual, &result);
         for f in &residual {
             if result.rows.is_empty() {
                 break;
@@ -2903,7 +2900,7 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
-        let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
+        let (pat_filters, residual) = split_sargable(graph, patterns, &filters, !local.correlation.is_empty());
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]
@@ -2929,10 +2926,7 @@ pub(super) fn eval_flat_conjunctive(
     // set). Drain-safe: `with_idfast_nonlit_cols` drains on the first consuming `apply_filter`, so
     // a nested EXISTS on a different layout sees the empty default. Built once (cheap) and reused.
     #[cfg(feature = "id-filter-fastpath")]
-    let idfast_cols = {
-        let bgp = GraphPattern::Bgp { patterns: patterns.to_vec() };
-        nonliteral_filter_cols(graph, &bgp, &b)
-    };
+    let idfast_cols = bgp_nonliteral_cols(graph, patterns, &residual, &b);
     for f in &residual {
         // Spatial pushdown (sq-mg9): if this residual FILTER is a pushable geof:
         // predicate and a SpatialProvider is installed, pre-restrict the rows to the

@@ -1151,6 +1151,12 @@ SPARQL Update `USING` identity behavior.
   EXISTS on a different `Bindings` layout sees the empty default). A differential test witnesses the
   q08 shape now compiles `?a = ?b` to `IdEqNonLit` (fires), an update-then-requery flips the credit,
   and the end-to-end answer is an independent recompute.
+  A binary join with at least three triple patterns and a single FILTER can also
+  reject an excluded IRI on scans of a shared variable. For example, after SIP
+  binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
+  the next creator join. The IRI must occur as a constant object in the group.
+  The full FILTER still runs on survivors. Captured bindings, strict numeric
+  or temporal capacity checks and proof recording disable this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation
   (bead `sq-7d3dj.30.4`; research/sp2bench-complex-shape-deficit.md §2.3). For `SELECT DISTINCT ?p`
   over a BGP / **UNION** of BGPs where `?p` is the **single** projected variable, the executor
@@ -1287,7 +1293,9 @@ SPARQL Update `USING` identity behavior.
   and tracing also keep their existing plans. A declined optimization leaves
   the original generic DP executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
-  budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
+  budgets. With `id-filter-fastpath`, an unbudgeted group can also use greedy
+  index probes when the excluded IRI anchors a selective self-join and
+  every other scan is a much larger predicate range. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
   in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It

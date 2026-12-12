@@ -123,7 +123,7 @@ fn estimate_flat(
     }
     #[cfg(feature = "value-join")]
     if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
-        let (pat_filters, residual) = split_sargable(graph, patterns, _filters);
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters, false);
         if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
             if let Some(label) = _dry_label {
                 plan.describe(graph, label);
@@ -382,6 +382,28 @@ pub(super) fn eval_bgp_dp(
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
+    }
+    // The DP cost model uses the smaller distinct count at a split.
+    // A selective anchor can then look as costly as a full join. If the
+    // only selective scan seeds a self-join (?s p <iri>, ?s p ?key),
+    // let greedy probe the other indexes with the surviving keys.
+    #[cfg(feature = "id-filter-fastpath")]
+    if let Some((_, ScanCmp::NotIri(id))) = pat_filters.iter().flatten().next() {
+        let seed = goo_seed(prepared);
+        let anchor = &prepared[seed];
+        if !budget::active()
+            && matches!(anchor.id_pat, [None, Some(_), Some(obj)] if obj == *id)
+            && prepared.iter().zip(pat_filters).any(|(p, filter)| {
+                matches!(filter, Some((2, ScanCmp::NotIri(_))))
+                    && p.pos_vars[0] == anchor.pos_vars[0]
+                    && p.id_pat[1] == anchor.id_pat[1]
+            })
+            && prepared.iter().enumerate().all(|(i, p)| {
+                i == seed || (matches!(p.id_pat, [None, Some(_), None]) && p.prefer_bind(anchor.est))
+            })
+        {
+            return None;
+        }
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern
     // distinct-value estimate (the join-selectivity input the greedy planner uses).

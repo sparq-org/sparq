@@ -187,6 +187,45 @@ fn q12b_shape_ask() {
     assert!(on, "q12b fixture should be satisfiable");
 }
 
+#[cfg(feature = "id-filter-fastpath")]
+#[test]
+fn exclude_anchor_before_coauthor_fanout() {
+    // All source documents share the anchor. Joining through it would
+    // exceed the budget even though only a few paths can survive.
+    let mut ttl = String::from(
+        r#"ex:p a foaf:Person ; foaf:name "Paul Erdoes" .
+           _:a foaf:name "Ada" .
+           ex:b foaf:name "Bob" .
+           ex:d0 dc:creator _:a .
+           ex:d1 dc:creator _:a .
+           ex:other dc:creator _:a, ex:b ."#,
+    );
+    for i in 0..80 {
+        ttl.push_str(&format!("\nex:d{i} dc:creator ex:p ."));
+    }
+    let g = load(&ttl);
+    let budget = sparq_engine::QueryBudget {
+        max_rows: Some(256),
+        ..Default::default()
+    };
+    for body in [
+        Q08_BODY.to_owned(),
+        Q08_BODY.replace("?author != ?erdoes", "?erdoes != ?author"),
+    ] {
+        let q = format!("{PFX}SELECT ?name WHERE {{ {body} }}");
+        let result = sparq_engine::query_with_budget(&g, &q, &budget).unwrap();
+        let mut names: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| row[0].as_ref().unwrap().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(names, [r#""Ada""#, r#""Ada""#, r#""Bob""#, r#""Bob""#]);
+        let ask = format!("{PFX}ASK {{ {body} }}");
+        assert!(sparq_engine::ask_with_budget(&g, &ask, &budget).unwrap());
+    }
+}
+
 #[test]
 fn multiplicity_duplicate_b_matches() {
     // One small A (?p bound once) joined with a B that has MANY matches for the

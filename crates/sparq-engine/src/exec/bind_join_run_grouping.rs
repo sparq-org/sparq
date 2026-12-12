@@ -155,6 +155,50 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
     assert_eq!(query_bag(sorted), query_bag(filtered));
 }
 
+#[cfg(feature = "id-filter-fastpath")]
+#[test]
+fn excluded_iri_never_drives_a_bind_probe() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> . ex:d ex:p ex:hub, 7 . ex:kept ex:q 7 . ex:self ex:q ex:hub .",
+    );
+    for i in 0..64 {
+        ttl.push_str(&format!("\nex:d{i} ex:p ex:a{i} ; ex:q ex:noise ."));
+    }
+    let run = |g: &Graph, filter: &str, slice: &str, expected_exclusions: usize| {
+        let q = format!(
+            "PREFIX ex: <http://ex/> SELECT ?x WHERE {{
+             ?d ex:p ex:hub . ?d ex:p ?v . ?x ex:q ?v . FILTER({filter}) }} {slice}"
+        );
+        let plan = crate::explain(g, &q).unwrap();
+        let exclusions = plan.matches("filter ?v != IRI id").count();
+        assert_eq!(exclusions, expected_exclusions, "{plan}");
+        assert!(plan.contains("post-join Filter"), "{plan}");
+        take_observed();
+        let mut rows: Vec<_> = crate::query(g, &q)
+            .unwrap()
+            .rows
+            .iter()
+            .map(|row| row[0].as_ref().unwrap().to_string())
+            .collect();
+        rows.sort();
+        rows
+    };
+    for g in [
+        Graph::load_str(&ttl, "turtle").unwrap(),
+        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+    ] {
+        for slice in ["", "LIMIT 1"] {
+            assert_eq!(run(&g, "?v != ex:hub", slice, 2), ["<http://ex/kept>"]);
+            // One lookup for the document, then only the integer drives a lookup.
+            assert_eq!(take_observed().1, 2);
+        }
+        assert_eq!(
+            run(&g, "?v != ex:hub || ?x = ex:self", "", 0),
+            ["<http://ex/kept>", "<http://ex/self>"]
+        );
+    }
+}
+
 #[test]
 fn predicate_runs_keep_bound_pos_probes_even_when_ops_is_available() {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:root ex:wants ex:p, ex:q, ex:r .\n");

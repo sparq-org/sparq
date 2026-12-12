@@ -575,19 +575,23 @@ fn predrange_fires_on_q08_shape_witness() {
     // non-literal and `idfast_rewrite` rewrites `?a = ?b` into `IdEqNonLit`. (Under #1785 this
     // declined — the honest null result this bead closes.)
     let g = predrange_graph();
-    let inner = bgp(vec![
+    let patterns = [
         tp_svo("doc", "http://ex/creator", TermPattern::Variable(var("a"))),
         tp_svo("doc", "http://ex/creator", TermPattern::Variable(var("b"))),
-    ]);
+    ];
     let b = Bindings::unsorted(vec![var("doc"), var("a"), var("b")], vec![]);
-    let cols = nonliteral_filter_cols(&g, &inner, &b);
-    assert!(cols.contains(&b.col(&var("a")).unwrap()), "?a credited");
-    assert!(cols.contains(&b.col(&var("b")).unwrap()), "?b credited");
-    // The rewrite converts `?a = ?b` into the id fast path.
     let expr = Expression::Equal(
         Box::new(Expression::Variable(var("a"))),
         Box::new(Expression::Variable(var("b"))),
     );
+    // A nested equality needs the analysis. Fully pushed filters and
+    // unrelated residual expressions must skip it.
+    assert!(bgp_nonliteral_cols(&g, &patterns, &[], &b).is_empty());
+    assert!(bgp_nonliteral_cols(&g, &patterns, &[Expression::Bound(var("a"))], &b).is_empty());
+    let cols = bgp_nonliteral_cols(&g, &patterns, &[Expression::Not(Box::new(expr.clone()))], &b);
+    assert!(cols.contains(&b.col(&var("a")).unwrap()), "?a credited");
+    assert!(cols.contains(&b.col(&var("b")).unwrap()), "?b credited");
+    // The rewrite converts `?a = ?b` into the id fast path.
     let mut compiled = compile_expr(&expr, &b, &LocalVocab::default());
     idfast_rewrite(&mut compiled, &cols);
     assert!(
