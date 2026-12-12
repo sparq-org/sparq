@@ -214,8 +214,8 @@ pointer cleanup. [GPT-5.6]
 |---|---|---|---|
 | `src/exec/budget.rs:25` | `unsafe impl Send for CancelPtr` | `AtomicBool: Sync`; allocation remains live | moving the shared pointer to a worker is sound because `Guard<'a>` borrows the owning `QueryBudget` through every scoped rayon join and the pointer is only atomically loaded. |
 | `src/exec/budget.rs:29` | `unsafe impl Sync for CancelPtr` | `AtomicBool: Sync`; all shared access is atomic | no mutation or non-atomic access occurs through the pointer; the lifetime-bound guard keeps the allocation live. |
-| `src/exec/budget.rs:112` | `NonNull::as_ref` in `Limits::why` (called by `Limits::hit`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
-| `src/exec/budget.rs:423` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
+| `src/exec/budget.rs:116` | `NonNull::as_ref` in `Limits::why` (called by `Limits::hit`) | live, aligned `AtomicBool` from `Arc::as_ref` | `NonNull::from` preserves the reference's alignment/provenance; the snapshot cannot outlive the guard's scoped rayon work. Direct false/true assertions cover this poll. |
+| `src/exec/budget.rs:426` | `NonNull::as_ref` in `budget::exhausted` | live, aligned `AtomicBool` from `Arc::as_ref` | the installing thread holds `Guard<'a>` until the query returns, then clears the pointer before the borrowed budget may drop. Direct and cross-thread cancellation tests cover this poll. |
 
 (sq-my8wd.4.) The other 4 sites live entirely in one integration test,
 `tests/federation_features/service_stream_bounded.rs`, which pins the DoS-relevant invariant of streaming

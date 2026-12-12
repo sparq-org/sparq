@@ -1176,21 +1176,38 @@ SPARQL Update `USING` identity behavior.
   FILTERs) is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
-  branch first and skips the right when the cap is already met; `OPTIONAL` caps its left side (no
-  left row is ever dropped by OPTIONAL); `Join(A, B)` probes with a capped `A` through the SIP
-  correlated path and falls back when the probe misses. Under ASK the plan is additionally
-  simplified where provably emptiness-neutral: `ORDER BY` and `DISTINCT` are stripped along the top
-  modifier spine only — NEVER below a `Slice` (`DISTINCT` under `OFFSET` changes the visible count)
-  and NEVER touching aggregation/HAVING (an empty-group aggregate still yields a solution). It is
-  **conservative**: cyclic (LFTJ) BGPs, quoted-triple patterns, MINUS, property paths, GRAPH,
-  bare FILTERs over non-conjunctive groups, and an armed zk-trace recorder all fall back to full
-  evaluation bit-for-bit. The boolean is identical to the unoptimized path on every query (oracle
-  differential + budget-bounded revert-witness in `tests/ask_early_exit.rs`: an ASK over a join
-  whose full materialisation exceeds a row budget must still answer instead of tripping it).
-  Honest boundary: an ASK whose answer is `false` still sweeps the whole seed (bounded at ~3x the
-  single-pass scans by the three-block schedule), and the right side of `OPTIONAL` is still
-  evaluated in full. Payoff (SP2Bench q12a/q12b-class) is a measurable hypothesis for the canonical
-  perf host, not a baked-in number.
+  branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
+  because every left row survives. For small left results it can seed the right side once per
+  distinct group of shared IRI bindings using the SIP rules above. For a final slice the
+  join can stop within a group of repeated keys. A left row survives
+  unmatched only after all candidates fail compatibility or the OPTIONAL condition.
+  An unconditional single-pattern scan can also stop early when the seed covers every shared
+  variable. Small ranges that fit the budget are scanned once in full. If seeding would
+  leave a join disconnected from other scans, OPTIONAL keeps the original right plan to
+  avoid a premature Cartesian product. With a row or byte limit, OPTIONAL only considers
+  seeding a plain BGP of three or more patterns if each pattern mentions a left variable.
+  It also keeps the original plan for chains of that size that remain connected after
+  seeding. Changing the starting scan could otherwise expand a large intermediate before
+  a selective join.
+  The engine checks the full left block against working-set limits before trimming it.
+  Captured EXISTS bindings, strict numeric capacity and temporal year limits keep the
+  ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
+  that could raise a query error on a later match, including EXISTS and extension calls.
+  SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
+  `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
+  An OPTIONAL inside that probe keeps the full left block and all its matches because
+  the enclosing join can reject earlier solutions.
+  ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
+  a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
+  and HAVING because an empty-group aggregate can still yield a solution.
+  The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
+  FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
+  of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
+  It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.
+  An active proof trace disables capping.
+  A conjunctive ASK whose answer is `false` still sweeps the whole seed. The tests in
+  `tests/ask_early_exit.rs` compare ASK and LIMIT against full evaluation and check that
+  eligible queries can finish within a row budget that the full evaluation exceeds.
 - **Exact-bitmap semi-join reducer** is the non-default `semijoin-bitmap` cargo feature (M4 plan,
   survey §A3, bead `sq-gr8mb`; CIDR'26 "Not Yannakakis"). When a binary BGP join scans the next
   pattern, the executor first builds a membership filter over the already-materialised side's
