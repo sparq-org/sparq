@@ -221,6 +221,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 version = "0.6.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.arrayref]]
+version = "0.3.9"
+criteria = "safe-to-deploy"
+notes = "Fixed-size slice macros used by bls12_381_plus in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
+
 [[exemptions.arrow-array]]
 version = "59.0.0"
 criteria = "safe-to-deploy"
@@ -382,6 +387,11 @@ notes = "Exact-version review backlog zkp-10.8.1, independently accepted by GPT-
 [[exemptions.block-buffer]]
 version = "0.12.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.bls12_381_plus]]
+version = "0.8.18"
+criteria = "safe-to-deploy"
+notes = "BLS12-381 pairings and hash-to-curve for BBS, using the existing ff and elliptic-curve versions in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.borsh]]
 version = "1.8.1"
@@ -1674,6 +1684,11 @@ notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge featur
 version = "0.13.1"
 criteria = "safe-to-deploy"
 notes = "RustCrypto-org crate; direct dep of the OFF-by-default vc-bridge feature (the ecdsa-rdfc-2019 P-384/SHA-384 profile, sq-txg1y). Deliberately the 0.13 line so it shares the already-exempted ecdsa/elliptic-curve/primeorder/sha2 with p256 — it adds NO other package to the lockfile. No upstream audit covers this exact version [OPUS-5]"
+
+[[exemptions.pairing]]
+version = "0.23.0"
+criteria = "safe-to-deploy"
+notes = "Pairing traits used by bls12_381_plus in opt-in, unpublished sparq-zkrdf. Exact-version research exemption pending source review. No matching imported audit."
 
 [[exemptions.parking]]
 version = "2.2.1"
