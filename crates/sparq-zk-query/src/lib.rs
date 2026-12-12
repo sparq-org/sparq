@@ -1,6 +1,7 @@
 //! Bounded query plans for the research query method. Not externally audited.
 
 pub mod answer;
+mod disclosure;
 pub mod capacity;
 pub mod codegen;
 pub mod credential;
@@ -13,6 +14,7 @@ pub mod closed_arith;
 pub mod driver;
 pub mod envelope_policy;
 pub mod interp;
+pub mod issuer_policy;
 pub mod interp_closed_group;
 mod interp_closed_group_plan;
 pub mod interp_closed_order;

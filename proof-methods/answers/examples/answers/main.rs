@@ -48,7 +48,8 @@ fn main() {
             "method", "result", "decision", "bytes"
         );
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
-        let mut methods: Vec<&dyn ProofMethod> = vec![&FullDisclosure, &SelectiveDisclosure, &vm];
+        let mut methods = DISCLOSURE_METHODS.to_vec();
+        methods.push(&vm);
         if host.is_none() {
             methods.push(&dev);
         }
@@ -80,6 +81,7 @@ fn main() {
                         Disclosure::OnlyResult => "only R",
                         Disclosure::Signatures => "R and signatures",
                         Disclosure::MatchingStatements => "disclosed statements",
+                        Disclosure::MaskedStatements => "masked statements and bounds",
                     };
                     (format!("{:?}", p.result), decision, encoded.len(), learned)
                 }

@@ -59,6 +59,8 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -556,10 +558,7 @@ use sjoin::{any_unbound, compatible, merge_rows};
 // hash-join build (native only); the wasm / serial build computes the table without them.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
-/// Bag equivalence, bounded per-key scans, and real-query reachability for bind-join
-/// grouping. Test-only counters observe the chosen path without depending on hash-map
-/// iteration order; the randomized oracle is independent of either grouping strategy.
-///
+/// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
 

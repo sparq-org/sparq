@@ -173,12 +173,6 @@ impl ProofMethod for ZkVm {
             auth::evaluate(&witness).map_err(|_| Rejection::InvalidProof)?
         };
         let (result, commitment) = answer(journal, &expected)?;
-        if commitment != p.commitment {
-            return Err(Rejection::Commitment);
-        }
-        if result != p.result {
-            return Err(Rejection::ResultMismatch);
-        }
-        Ok(())
+        p.check_result(commitment, result)
     }
 }

@@ -2946,6 +2946,82 @@ mod tests {
     }
 
     #[test]
+    fn pattern_source_bind_runs_use_the_alternate_index_for_every_key() {
+        let mut data =
+            String::from("@prefix : <urn:> . :a :p :new, :old . :b :p :new, :old . :c :p :old .");
+        // Make a bind join selective. The first probe and subsequent runs
+        // over the borrowed index must all exclude the settled :old edges.
+        for i in 0..32 {
+            data.push_str(&format!(" :other{i} :p :new ."));
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let new = graph
+            .id_of(&Term::NamedNode(oxrdf::NamedNode::new("urn:new").unwrap()))
+            .unwrap();
+        let source = sparq_core::store::TripleStore::from_triples(
+            graph.iter_ids().filter(|row| row[2] == new).collect(),
+        );
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s ?p ?o"),
+            (0, &source),
+            Some(&source_input(
+                "VALUES ?s { <urn:b> <urn:a> <urn:c> <urn:b> }",
+            )),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(
+            &result,
+            ["s", "p", "o"],
+            &[
+                ["urn:a", "urn:p", "urn:new"],
+                ["urn:b", "urn:p", "urn:new"],
+                ["urn:b", "urn:p", "urn:new"],
+            ],
+        );
+    }
+
+    #[test]
+    fn pattern_source_charges_deferred_input_before_a_selective_join() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> . :a :p :x, :y . :x :q :z . :other :q :b, :c .",
+            "turtle",
+        )
+        .unwrap();
+        let patterns = source_patterns("?s <urn:p> ?m . ?m <urn:q> ?o");
+        let input = source_input("VALUES ?s { <urn:a> <urn:a> }");
+        let run = |max_rows, max_bytes| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &patterns,
+                (0, graph.store()),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(max_rows),
+                    max_bytes: Some(max_bytes),
+                    ..QueryBudget::unlimited()
+                },
+            )
+        };
+        // Joining the input with :p yields four rows. Only two survive :q.
+        let bytes = 4 * 2 * std::mem::size_of::<sparq_core::dict::Id>();
+        assert_source_iris(
+            &run(4, bytes).unwrap(),
+            ["s", "m", "o"],
+            &[["urn:a", "urn:x", "urn:z"], ["urn:a", "urn:x", "urn:z"]],
+        );
+        assert_eq!(
+            run(3, bytes).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Rows)
+        );
+        assert_eq!(
+            run(4, bytes - 1).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Bytes)
+        );
+    }
+
+    #[test]
     fn pattern_source_keeps_antijoin_seeds_local_to_the_input() {
         let graph = Graph::load_str(
             r#"@prefix : <urn:> .
@@ -3307,10 +3383,10 @@ mod tests {
         assert!(whole.ends_with("]}}"));
     }
 
-    /// A cancellation raised by the sink after its first chunk stops a large parallel
-    /// stream: no later chunk and no `]}}`, so the aborted body never looks complete.
+    /// Even above the parallel threshold a scan flushes at a row boundary near
+    /// the byte target. Cancellation from that first chunk stops the stream.
     #[test]
-    fn cancel_from_the_first_chunk_stops_a_parallel_select_json_stream() {
+    fn cancel_from_the_first_chunk_stops_a_large_select_json_scan() {
         use std::fmt::Write as _;
         use std::ops::ControlFlow;
         use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -3330,6 +3406,13 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "query budget exceeded (cancelled)");
         assert_eq!(chunks, 1, "chunks kept flowing after cancellation");
+        // Allow one binding of overshoot. A parallel fragment would include
+        // many more rows before reaching the sink.
+        assert!(
+            (64 * 1024..64 * 1024 + 128).contains(&body.len()),
+            "first chunk: {} bytes",
+            body.len()
+        );
         assert!(!body.ends_with("]}}"), "a cancelled stream was closed");
     }
 
