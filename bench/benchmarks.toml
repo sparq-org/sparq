@@ -2108,6 +2108,20 @@ featured    = false
 status      = "ok"
 
 [[benchmark]]
+id = "zk-direct-acir"
+name = "Direct ACIR and Noir query proofs"
+category = "zk"
+measures = "paired proof lifecycle, byte sizes, opcode mix and circuit sizes"
+invoke = "cargo build --release -p sparq-zk-acir --example campaign && python3 crates/sparq-zk-acir/examples/measure.py /tmp/acir-results"
+source = "crates/sparq-zk-acir/examples/measure.py"
+dataset = "synthetic signed Solid, paper, catalogue and corpus fixtures"
+quiet_box_sensitive = true
+pinning = "pinned Noir and bb, Python msgpack and local CRS"
+records_to = "external results directory"
+featured = false
+status = "ok"
+
+[[benchmark]]
 id = "zk-answers-contracts"
 name = "SPARQL answer method contracts"
 category = "zk"

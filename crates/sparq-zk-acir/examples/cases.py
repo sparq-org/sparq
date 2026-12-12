@@ -1,0 +1,221 @@
+"""Synthetic cases shared by the measurement driver and the coverage inventory."""
+
+import json
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+BANK = "https://bank.example/vocab#"
+ISSUER = "https://bank.example/issuers/1"
+XSD = "http://www.w3.org/2001/XMLSchema#"
+TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+VC = "https://www.w3.org/2018/credentials#"
+DATE = "2026-09-01T00:00:00Z"
+
+
+def typed(s, p, value, kind):
+    return f'<{s}> <{p}> "{value}"^^<{XSD}{kind}> .\n'
+
+
+def case(query, sources, rows, quads, **extra):
+    return dict(
+        query=query,
+        sources=sources,
+        bounds={
+            "credentials": len(sources),
+            "quadsPerCredential": quads,
+            "rowsPerTable": rows,
+        },
+        **extra,
+    )
+
+
+def bank_document(i, returned, scoped):
+    if scoped:
+        vc = f"urn:uuid:5b0e6c1a-2f3d-4e8b-9c7a-{i:012}"
+    else:
+        vc = (
+            f"urn:vc:payments{i}"
+            if i
+            else "urn:uuid:7d1c2b4e-6f0a-4c39-9a51-2b8e3f4d5a60"
+        )
+    subject = (
+        f"https://bank.example/records/{i}"
+        if scoped
+        else (f"did:example:customer{i}" if i else "did:example:abcdefgh")
+    )
+    kind = "PaymentRecordCredential" if scoped else "PaymentHistoryCredential"
+    doc = f"<{vc}> <{TYPE}> <{VC}VerifiableCredential> .\n<{vc}> <{VC}issuer> <{ISSUER}> .\n"
+    doc += f"<{vc}> <{TYPE}> <{BANK}{kind}> .\n<{vc}> <{VC}credentialSubject> <{subject}> .\n"
+    doc += typed(vc, VC + "validFrom", DATE, "dateTime")
+    if scoped:
+        doc += f"<{subject}> <{BANK}account> <did:example:abcdefgh> .\n"
+        doc += f"<{subject}> <{BANK}completeness> <{BANK}AllPayments> .\n"
+        doc += typed(subject, BANK + "periodStart", "2026-06-01", "date")
+        doc += typed(subject, BANK + "periodEnd", "2026-08-31", "date")
+    for j, month in enumerate(["06", "07", "08"]):
+        segment = f"{i}/" if i else ""
+        suffix = f"{i}/{j}" if scoped else f"{segment}2026-{month}"
+        payment = f"https://bank.example/payments/{suffix}"
+        status = "Returned" if returned and j == 2 else "Settled"
+        doc += f"<{subject}> <{BANK}payment> <{payment}> .\n<{payment}> <{TYPE}> <{BANK}Payment> .\n"
+        doc += f"<{payment}> <{BANK}paymentStatus> <{BANK}{status}> .\n"
+        if scoped:
+            doc += typed(
+                payment,
+                BANK + "paymentDate",
+                ["2026-06-15", "2026-07-15", "2026-08-14"][j],
+                "date",
+            )
+        else:
+            doc += typed(
+                payment, BANK + "amount", "1310.50" if j == 2 else "1250.00", "decimal"
+            )
+    return doc
+
+
+def paper():
+    for path in sorted((ROOT / "zk/sparql-evaluator/fixtures/paper").glob("*.rq")):
+        name = path.name[:2]
+        for n, rows in [(1, 4), (2, 8), (4, 16)]:
+            for variant in ["-false", "-true"] if name == "q1" else [""]:
+                docs = [
+                    bank_document(i, not i and variant == "-true", False)
+                    for i in range(n)
+                ]
+                yield (
+                    f"paper-{name}{variant}-n{n}",
+                    case(
+                        path.read_text(),
+                        docs,
+                        rows,
+                        64,
+                        issuers=[ISSUER] * n,
+                        methods=[ISSUER + "#key-1"] * n,
+                        created=DATE,
+                        envelope={"openingProfile": "extended"},
+                    ),
+                )
+        if name == "q1":
+            # The fixture builder supplies the status, validity and VC triples.
+            payment = bank_document(0, False, False)
+            source = "".join(
+                line
+                for line in payment.splitlines(keepends=True)
+                if not line.startswith("<urn:uuid:")
+            )
+            yield (
+                "paper-q1-false-envelope-n1",
+                case(
+                    path.read_text(),
+                    [source],
+                    4,
+                    64,
+                    issuers=[ISSUER],
+                    methods=[ISSUER + "#key-1"],
+                    created=DATE,
+                    envelope={
+                        "openingProfile": "extended",
+                        "status": True,
+                        "validity": True,
+                        "freshness": True,
+                    },
+                ),
+            )
+    for name in ["ask", "select", "universal"]:
+        q = Path(__file__).with_name(f"e2-{name}.rq").read_text()
+        for returned in [False, True]:
+            docs = [bank_document(0, returned, True)]
+            if name == "universal":
+                docs.append(bank_document(1, False, True))
+            x = case(
+                q,
+                docs,
+                8,
+                32,
+                issuers=[ISSUER] * len(docs),
+                methods=[ISSUER + "#key-1"] * len(docs),
+                created=DATE,
+                envelope={"openingProfile": "extended"},
+            )
+            x["bounds"]["credentials"] = 2
+            yield f"e2-{name}-{'returned' if returned else 'clean'}", x
+
+
+def solid(name, query):
+    s = (
+        "urn:fictional:"
+        + ("trial-eligibility" if "trial" in name else "insurance-quote")
+        + ":owner"
+    )
+    period = "https://w3id.org/jeswr/awp#period"
+    if "insurance" in name:
+        licensee = typed(s, "urn:claim:licence.years", "12", "integer")
+        licensee += typed(s, "urn:claim:licence.points", "0", "integer")
+        if name.endswith(("1a", "count")):
+            claims = typed(s, "urn:claim:claims.five-year-count", "0", "integer")
+            claims += typed(s, "urn:claim:claims.five-year-complete", "true", "boolean")
+        else:
+            claims = typed(s, period + "Start", "2021-11-13", "date")
+            claims += typed(s, period + "End", "2026-11-13", "date")
+        return case(
+            query,
+            [licensee, claims],
+            2,
+            8,
+            issuers=[
+                "urn:fictional:insurance-quote:licensing",
+                "urn:fictional:insurance-quote:claims-register",
+            ],
+        )
+    if "trial" in name:
+        doc = typed(s, "urn:claim:trial.age", "45", "integer")
+        doc += f'<{s}> <urn:claim:trial.diagnosis> "condition-a" .\n'
+        doc += typed(s, period + "Start", "2026-11-01", "date")
+        doc += typed(s, period + "End", "2026-11-13", "date")
+        if "consumer" in name:
+            doc += typed(s, "urn:claim:trial.medication-complete", "true", "boolean")
+        else:
+            doc += f'<{s}> <urn:claim:trial.medications> "medicine-a" .\n'
+        return case(
+            query, [doc], 2, 8, issuers=["urn:fictional:trial-eligibility:practice"]
+        )
+    fraction = name.endswith("min")
+    p = "urn:claim:material.recycled-" + ("fraction" if fraction else "mass")
+    values = ["0.35", "0.40", "0.38"] if fraction else ["200.0", "180.0", "150.0"]
+    prefix = "urn:fictional:recycled-content:"
+    result = case(
+        query,
+        [typed(prefix + "lot", p, value, "decimal") for value in values],
+        4,
+        8,
+        issuers=[prefix + "tier" + suffix for suffix in ["", "-2", "-3"]],
+    )
+    result["bounds"]["credentials"] = 4
+    return result
+
+
+def cases():
+    for entry in json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())[
+        "entries"
+    ]:
+        x = entry["example"]
+        name = x["name"]
+        if "degree" in name:
+            x["issuers"] = ["urn:fictional:degree-recognition:university"]
+            x["sources"] = [
+                typed("urn:subject", "urn:claim:degree.level", "2", "integer")
+                if "typed" in name
+                else '<urn:subject> <urn:claim:degree.level> "BSc" .'
+            ]
+        if "envelope" in x:
+            sample = solid(name, x["query"])
+            yield "solid-" + name, sample
+            x.update(sources=sample["sources"], issuers=sample["issuers"], created=DATE)
+        yield name, x if "sources" in x or "envelope" in x else name
+    yield from paper()
+    base = ROOT / "zk/sparql-evaluator/fixtures/conformance"
+    corpus = json.loads((base / "cases.json").read_text())
+    local = json.loads((ROOT / "zk/noir-query/fixtures/conformance.json").read_text())
+    for row in corpus["cases"] + local:
+        doc = row.get("dataset", (base / corpus["default_dataset"]).read_text())
+        yield "corpus-" + row["id"], case(row["query"], [doc], 4, 16)
