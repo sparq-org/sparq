@@ -3,6 +3,38 @@ use super::*;
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
+    materialise_select(graph, &local, bindings)
+}
+
+pub(crate) fn eval_select_with_pattern_source(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    alternate: (usize, &sparq_core::store::TripleStore),
+    input: Option<&GraphPattern>,
+) -> Result<QueryResult, String> {
+    budget::check(0)?;
+    let mut local = LocalVocab::for_dataset(graph);
+    let initial = input
+        .map(|pattern| eval_modified(graph, &mut local, pattern))
+        .transpose()?;
+    let mut bindings = eval_bgp_from::<true>(graph, patterns, Some(alternate), initial)?;
+    if bindings.rows.is_empty() {
+        // The plan can stop before visiting every relation. Recover the full
+        // schema from the original patterns, including nested triple terms.
+        bindings.vars = input.map(in_scope_vars).unwrap_or_default();
+        for pattern in patterns {
+            collect_quoted_vars(pattern, &mut bindings.vars);
+        }
+    }
+    budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
+    materialise_select(graph, &local, bindings)
+}
+
+fn materialise_select(
+    graph: &Graph,
+    local: &LocalVocab,
+    bindings: Bindings,
+) -> Result<QueryResult, String> {
     // Final budget gate: converts a row-capped/timed-out evaluation (including the
     // uninstrumented rayon branches) into the error before the expensive term
     // materialisation below.
@@ -24,7 +56,7 @@ pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult,
     // result — but every row is independent, so do it in parallel on native (the wasm
     // build has no threads and keeps the sequential path). Order is preserved.
     let materialise = |row: &Row| -> Vec<Option<Term>> {
-        col_of.iter().map(|c| c.and_then(|i| term_of(graph, &local, row[i]))).collect()
+        col_of.iter().map(|c| c.and_then(|i| term_of(graph, local, row[i]))).collect()
     };
     // The gate after materialising turns a deadline or cancellation that falls due during it
     // (the sequential path stops early on one) into the budget error, so a late result is
@@ -516,6 +548,16 @@ pub fn eval_select_json_emit(
     Ok(())
 }
 
+/// The modifier spine used by both ASK execution and plan replay.
+pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        // Proof markers reference the original tree.
+        return pattern.clone();
+    }
+    ask_simplify(pattern)
+}
+
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
@@ -526,13 +568,7 @@ pub fn eval_select_json_emit(
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
-    // Fail-closed: an armed zk-trace recorder keeps the ORIGINAL plan (its operator
-    // markers reference the unsimplified tree; every capped path below already
-    // declines while recording, so the recorded evaluation is the full one).
-    #[cfg(feature = "zk")]
-    let simplified = if crate::zk::enabled() { pattern.clone() } else { ask_simplify(pattern) };
-    #[cfg(not(feature = "zk"))]
-    let simplified = ask_simplify(pattern);
+    let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
     if let Some(n) = try_count(graph, &simplified, None) {
         budget::check(0)?;

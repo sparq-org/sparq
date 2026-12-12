@@ -311,6 +311,11 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
     None
 }
 
+#[cfg(all(test, feature = "value-join"))]
+thread_local! {
+    pub(super) static SCAN_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Top-level split for plan inspection and direct JSON scans without captures.
 pub(crate) fn split_sargable<'a>(
     patterns: &[TriplePattern],
@@ -339,7 +344,10 @@ pub(super) fn split_sargable_in_scope<'a>(
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
+    let mut free_slots = patterns.len();
     for (index, f) in filters.iter().enumerate() {
+        #[cfg(all(test, feature = "value-join"))]
+        SCAN_COMPARISONS.set(SCAN_COMPARISONS.get() + 1);
         if let Some((var, cmp)) = extract_sargable(f, local) {
             // With year checks, probing a numeric column can itself fail.
             // Only test rows that would reach the comparison after matching.
@@ -357,6 +365,13 @@ pub(super) fn split_sargable_in_scope<'a>(
                 .find_map(|(i, tp)| pattern_var_pos(tp, &var).filter(|_| pat_filters[i].is_none()).map(|pos| (i, pos)))
             {
                 pat_filters[i] = Some((pos, cmp));
+                // Once every scan is filtered, later equalities stay residual.
+                // Keep the original capacity checks under an active budget.
+                free_slots -= 1;
+                if cfg!(feature = "value-join") && free_slots == 0 && !budget::active() {
+                    residual.extend_from_slice(&filters[index + 1..]);
+                    break;
+                }
                 continue;
             }
         }

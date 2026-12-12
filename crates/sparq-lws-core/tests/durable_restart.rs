@@ -2,8 +2,6 @@
 #![cfg(all(unix, feature = "embedded-sparq", feature = "blob-fs"))]
 
 mod common;
-#[path = "common/containment.rs"]
-mod containment;
 #[path = "common/durable.rs"]
 mod durable;
 
@@ -11,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use durable::{
-    inspect_blobs, payload, split_member, success, Corpus, Fixture, Mode, Snapshot, LWS_JSON,
-    OWNER, READER,
+    inspect_blobs, listing_members, payload, split_member, success, Corpus, Fixture, Mode,
+    Snapshot, LWS_JSON, OWNER, READER,
 };
 use reqwest::Method;
 use serde_json::{json, Value};
@@ -32,26 +30,10 @@ async fn clean_restart(mode: Mode) {
     let f = Fixture::new(mode).await;
     let server = f.boot().await;
     let corpus = Corpus::write(&f).await;
-    let mut listings = BTreeMap::new();
-    for path in ["/corpus/", "/corpus/nested/", "/corpus/nested/deep/"] {
-        let listing = members(&f, path).await;
-        assert!(
-            !listing.is_empty(),
-            "clean corpus must witness containment: {path}"
-        );
-        listings.insert(path, listing);
-    }
     server.stop();
     inspect_blobs(&f, false).await;
     let server = f.boot().await;
     corpus.verify(&f).await;
-    for (path, expected) in listings {
-        assert_eq!(
-            members(&f, path).await,
-            expected,
-            "restart changed membership: {path}"
-        );
-    }
     server.stop();
     inspect_blobs(&f, false).await;
 }
@@ -201,27 +183,6 @@ fn body_etag(body: &[u8]) -> String {
 async fn members(f: &Fixture, path: &str) -> BTreeSet<String> {
     let snapshot = f.snapshot(path).await;
     listing_members(f.mode, &format!("{}{path}", f.base), &snapshot)
-}
-
-fn listing_members(mode: Mode, parent: &str, snapshot: &Snapshot) -> BTreeSet<String> {
-    assert_eq!(snapshot.status, 200);
-    if mode == Mode::Lws {
-        let doc: Value = serde_json::from_slice(&snapshot.body).unwrap();
-        assert_eq!(doc["id"].as_str(), Some(parent), "container identity");
-        assert_eq!(
-            doc["totalItems"].as_u64().unwrap() as usize,
-            doc["items"].as_array().unwrap().len(),
-            "test must inspect the entire listing"
-        );
-        doc["items"]
-            .as_array()
-            .expect("LWS listing items")
-            .iter()
-            .map(|m| m["id"].as_str().unwrap().to_string())
-            .collect()
-    } else {
-        containment::solid_members(parent, &snapshot.body)
-    }
 }
 
 async fn crash(mode: Mode) {

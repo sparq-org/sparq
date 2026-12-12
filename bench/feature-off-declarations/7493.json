@@ -1,0 +1,5 @@
+{
+  "pr": 7493,
+  "date": "2026-12-12",
+  "reason": "Numeric FILTER pushdown now checks ambiguous values and cache misses during scans. The default engine uses this logic for SELECT, COUNT and JSON even with vectorized disabled."
+}

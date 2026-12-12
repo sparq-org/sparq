@@ -26,8 +26,11 @@ pub enum Perm {
     Ops,
 }
 
-/// The permutations actually built and searched. The full six give every triple
-/// pattern a sorted scan in the order any merge join wants. The `compact-index` set
+const COMPACT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
+
+/// The permutations built by this binary. A reopened store can have fewer.
+/// The full six give every triple pattern a sorted scan in the order any
+/// merge join wants. The `compact-index` set
 /// {SPO, POS, OSP} still answers EVERY triple pattern from one index (SPO→S*/SP*,
 /// POS→P*/PO*, OSP→O*/OS*) at half the memory, at the cost of some merge joins (and
 /// some lazy-count fast paths) falling back to hashing / sorting.
@@ -37,7 +40,7 @@ pub enum Perm {
 #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
 pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
 #[cfg(any(target_arch = "wasm32", feature = "compact-index"))]
-pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
+pub const BUILT: &[Perm] = COMPACT;
 
 impl Perm {
     pub const ALL: [Perm; 6] = [Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
@@ -760,22 +763,26 @@ impl TripleStore {
     fn save_with(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         for (i, p) in self.perms.iter().enumerate() {
+            let perm = Perm::ALL[i];
+            let path = dir.join(format!("perm{i}.bin"));
+            // Folding an overlay into a missing index would persist only the additions.
+            if !self.has_perm(perm) {
+                crate::write_fresh(&path, &[])?;
+                continue;
+            }
             // Raw modes borrow zero-copy; a compressed perm is decoded back to raw rows so
             // `save` is total (e.g. a `load_str_compressed` graph can still be persisted).
             let rows: std::borrow::Cow<[[Id; 3]]> = match p {
                 PermData::Compressed(c) => std::borrow::Cow::Owned(c.decode_all()),
                 _ => std::borrow::Cow::Borrowed(p.as_slice()),
             };
-            // A pending delta-overlay is FOLDED into every BUILT permutation on save, so
-            // the persisted base always reflects the full current state (unbuilt perms
-            // stay empty). The in-memory overlay is untouched (`save` takes `&self`).
+            // Fold pending updates into each available order without changing the overlay.
             let rows: std::borrow::Cow<[[Id; 3]]> = match &self.overlay {
-                Some(ov) if BUILT.contains(&Perm::ALL[i]) => {
-                    std::borrow::Cow::Owned(ov.merge(&rows, Perm::ALL[i], [Id::MIN; 3], [Id::MAX; 3]))
+                Some(ov) => {
+                    std::borrow::Cow::Owned(ov.merge(&rows, perm, [Id::MIN; 3], [Id::MAX; 3]))
                 }
-                _ => rows,
+                None => rows,
             };
-            let path = dir.join(format!("perm{i}.bin"));
             if compressed && !rows.is_empty() {
                 // Unbuilt (empty) permutations stay raw-empty so `open` skips them by size.
                 // sq-7d3dj.32.2.7: `encode_emit` honours the emit-format config gate —
@@ -1121,10 +1128,21 @@ impl TripleStore {
             + self.pred_stats.capacity() * (std::mem::size_of::<(Id, PredStat)>() + 1)
     }
 
+    /// A full reader can open a compact image with only SPO, POS and OSP.
+    /// Compare optional orders with the immutable SPO row count before merging
+    /// any overlay. An empty base can serve every compiled order from the overlay.
+    #[inline]
+    fn has_perm(&self, perm: Perm) -> bool {
+        BUILT.contains(&perm)
+            && (!cfg!(feature = "mmap")
+                || COMPACT.contains(&perm)
+                || self.perms[perm as usize].len() == self.perms[Perm::Spo as usize].len())
+    }
+
     /// Chooses the permutation whose sort order places all bound pattern
     /// positions as a contiguous prefix, so the matches form one range. Returns
     /// the permutation and the number of leading bound columns.
-    fn choose(pattern: &Pattern) -> (Perm, usize) {
+    fn choose(&self, pattern: &Pattern) -> (Perm, usize) {
         // Prefer an order where every bound position precedes every unbound one.
         let bound = |i: usize| pattern[i].is_some();
         for &perm in BUILT {
@@ -1136,7 +1154,7 @@ impl TripleStore {
             }
             // valid if all bound positions are within the leading prefix
             let total_bound = (0..3).filter(|&i| bound(i)).count();
-            if lead == total_bound {
+            if lead == total_bound && self.has_perm(perm) {
                 return (perm, lead);
             }
         }
@@ -1147,7 +1165,7 @@ impl TripleStore {
     /// bound position as a prefix, prefers one whose first *unbound* column is
     /// `sort_col` (a position 0..3 into a canonical triple). This makes the scan
     /// output sorted by that column, enabling a merge join on it.
-    fn choose_sorted(pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
+    fn choose_sorted(&self, pattern: &Pattern, sort_col: usize) -> (Perm, usize) {
         let bound = |i: usize| pattern[i].is_some();
         let total_bound = (0..3).filter(|&i| bound(i)).count();
         // Prefer: bound positions form the leading prefix AND column `sort_col`
@@ -1158,24 +1176,24 @@ impl TripleStore {
             while lead < 3 && bound(order[lead]) {
                 lead += 1;
             }
-            if lead == total_bound && lead < 3 && order[lead] == sort_col {
+            if lead == total_bound && lead < 3 && order[lead] == sort_col && self.has_perm(perm) {
                 return (perm, lead);
             }
         }
-        Self::choose(pattern)
+        self.choose(pattern)
     }
 
     /// Returns the contiguous slice of rows (in `perm` order) matching the bound
     /// prefix of the pattern, together with the chosen permutation.
     pub fn scan(&self, pattern: &Pattern) -> Scan<'_> {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         self.scan_with(pattern, perm, lead)
     }
 
     /// Scans choosing a permutation whose output is sorted by canonical column
     /// `sort_col` (when possible), for merge joins.
     pub fn scan_sorted(&self, pattern: &Pattern, sort_col: usize) -> Scan<'_> {
-        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
+        let (perm, lead) = self.choose_sorted(pattern, sort_col);
         self.scan_with(pattern, perm, lead)
     }
 
@@ -1194,8 +1212,8 @@ impl TripleStore {
         use crate::compress::BLOCK;
 
         let (perm, lead) = match sort_col {
-            Some(c) => Self::choose_sorted(pattern, c),
-            None => Self::choose(pattern),
+            Some(c) => self.choose_sorted(pattern, c),
+            None => self.choose(pattern),
         };
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = &self.perms[perm as usize];
@@ -1269,7 +1287,7 @@ impl TripleStore {
     /// (so a contiguous range scan is impossible). The returned rows are identical to what
     /// `scan`/`scan_sorted` would yield had they chosen `perm` — only the choice differs.
     pub fn scan_perm(&self, pattern: &Pattern, perm: Perm) -> Option<Scan<'_>> {
-        if !BUILT.contains(&perm) {
+        if !self.has_perm(perm) {
             return None;
         }
         let order = perm.order();
@@ -1333,7 +1351,7 @@ impl TripleStore {
     /// subtract binary-search bounds; the compressed mode counts via the block directory
     /// decoding at most two boundary blocks (never the whole range).
     pub fn estimate(&self, pattern: &Pattern) -> usize {
-        let (perm, lead) = Self::choose(pattern);
+        let (perm, lead) = self.choose(pattern);
         let (lo, hi) = Self::bounds(pattern, perm, lead);
         let base = self.perms[perm as usize].count_in(lo, hi);
         match &self.overlay {
@@ -1711,15 +1729,26 @@ mod tests {
         }
     }
 
-    fn assert_full_scan_batches(store: &TripleStore, expected: &[[Id; 3]]) {
+    fn assert_scan_batches(
+        store: &TripleStore,
+        pattern: &Pattern,
+        sort: Option<usize>,
+        perm: Perm,
+        expected: &[[Id; 3]],
+    ) {
         let mut rows = Vec::new();
-        let flow = store.scan_batches(&[None; 3], None, |batch| {
+        let flow = store.scan_batches(pattern, sort, |batch| {
             assert!(!batch.rows.is_empty());
+            assert_eq!(batch.perm, perm);
             rows.extend_from_slice(&batch.rows);
             ControlFlow::Continue(())
         });
         assert!(flow.is_continue());
-        assert_eq!(rows, expected);
+        assert_eq!(rows, expected, "{pattern:?} sorted by {sort:?}");
+    }
+
+    fn assert_full_scan_batches(store: &TripleStore, expected: &[[Id; 3]]) {
+        assert_scan_batches(store, &[None; 3], None, Perm::Spo, expected);
     }
 
     #[test]
@@ -1877,14 +1906,7 @@ mod tests {
                         None => rebuilt.scan(&pattern),
                         Some(c) => rebuilt.scan_sorted(&pattern, c),
                     };
-                    let mut rows = Vec::new();
-                    let flow = store.scan_batches(&pattern, sort, |batch| {
-                        assert_eq!(batch.perm, reference.perm);
-                        rows.extend_from_slice(&batch.rows);
-                        ControlFlow::Continue(())
-                    });
-                    assert!(flow.is_continue());
-                    assert_eq!(rows, *reference.rows, "{pattern:?} sorted by {sort:?}");
+                    assert_scan_batches(store, &pattern, sort, reference.perm, &reference.rows);
                 }
             }
             let mut calls = 0;
@@ -1953,6 +1975,43 @@ mod tests {
             store.scan_perm(&[None, None, Some(100)], Perm::Spo).is_none(),
             "SPO cannot serve an object-only bound pattern as a prefix range"
         );
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn compact_base_uses_complete_orders_even_after_overlay_save() {
+        let dir = std::env::temp_dir().join(format!("sparq_compact_base_{}", std::process::id()));
+        let mut store = TripleStore::from_triples(vec![[1, 2, 3], [1, 2, 4]]);
+        // The layout left by opening a compact image in a full build.
+        let missing = [Perm::Sop, Perm::Pso, Perm::Ops];
+        let perms = std::sync::Arc::get_mut(&mut store.perms).unwrap();
+        for perm in missing {
+            perms[perm as usize] = PermData::default();
+        }
+        store.apply_delta(&[[1, 2, 5]], &[[1, 2, 3]]);
+        let check = |store: &TripleStore| {
+            let pattern = [None, Some(2), None];
+            assert_eq!(store.estimate(&pattern), 2);
+            for (sort, scan) in [
+                (None, store.scan(&pattern)),
+                (Some(0), store.scan_sorted(&pattern, 0)),
+            ] {
+                assert_eq!(scan.perm, Perm::Pos);
+                assert_eq!(&*scan.rows, &[[2, 4, 1], [2, 5, 1]]);
+                assert_scan_batches(store, &pattern, sort, scan.perm, &scan.rows);
+            }
+            for perm in missing {
+                assert!(store.scan_perm(&[None; 3], perm).is_none());
+            }
+        };
+        check(&store);
+        store.save(&dir).unwrap();
+        for perm in missing {
+            let file = dir.join(format!("perm{}.bin", perm as usize));
+            assert_eq!(std::fs::metadata(file).unwrap().len(), 0);
+        }
+        check(&TripleStore::open(&dir, None).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// [sq-7d3dj.31] Direct gate on the concurrent-N build's INDEPENDENT per-perm
