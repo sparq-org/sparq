@@ -1040,8 +1040,22 @@ SPARQL Update `USING` identity behavior.
   returns **false**, a type error arising only when both arguments are literals, and false and error alike
   mean **no match**, which an id non-match reproduces); a **literal**-valued `=` correlation (the
   `sq-lr2ii` value-equality class) routes through a **value-correct** scan that re-checks with SPARQL `=`.
-  A **`sameTerm`** correlation is **term identity** for every kind, so a literal key is itself id-probeable
-  and any value-correct scan re-checks with `sameTerm`, never `=`. Each surviving row is emitted **once**
+  For **`sameTerm`**, small sets of blank node or literal keys seed flat, acyclic basic graph patterns
+  directly by term ID. For example, `"1"^^xsd:integer` and `"01"^^xsd:integer` seed separate scans.
+  This keeps stored blank nodes distinct from blank node labels in the query. If binding the
+  key disconnects the pattern, each component finishes its joins before the Cartesian product.
+  With `max_rows` or `max_bytes`, these keys can still seed a single triple pattern. Joins keep
+  their original plan because a different order can produce larger intermediate results.
+  Cyclic patterns keep Leapfrog Triejoin. Triple-term patterns, subqueries with `LIMIT` and
+  conditions that call registered extensions keep the unseeded scan for these keys. If
+  multiple correlations constrain the same inner variable and the condition calls an
+  extension, the optimizer keeps the original `OPTIONAL` to preserve callback order.
+  Supported unary XSD constructors run before extension lookup and allow both strategies.
+  The optimizer preserves the original `OPTIONAL` for captured bindings,
+  active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
+  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
+  when a builtin is unavailable in the current build or the `zk` recorder is active.
+  Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable
   correlation) **declines** to the identical prior plan. Proven on-vs-off by `tests/theta_antijoin.rs`
   (type-error-survives, literal value-equality, blank-node, large-cardinality hash, `sameTerm`/`IN`

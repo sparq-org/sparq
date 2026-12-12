@@ -1962,7 +1962,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                     } else { literal.value() };
                     budget::check_temporal(lexical, nn.as_str())?;
                 }
-                if let Some(out) = eval_cast(nn.as_str(), &vals[0]) {
+                if let Some(out) = eval_cast(nn.as_ref(), &vals[0]) {
                     return Ok(out);
                 }
             }
@@ -2411,12 +2411,41 @@ pub(super) fn dec_trim(d: Dec) -> String {
     d.lexical()
 }
 
-/// The XSD constructor-cast table. `None` when `target` is not a recognised cast IRI
-/// (the caller reports an unsupported function); `Some(Value::Error)` for a cast that
-/// fails per XPath (invalid source lexical, wrong source type, NaN/INF to exact types).
+/// Unary constructors take precedence over registered extensions. The theta
+/// anti-join uses the same set to distinguish casts from opaque callbacks.
+#[derive(PartialEq, Eq)]
+pub(super) enum XsdCast {
+    String,
+    Boolean,
+    DateTime,
+    Integer,
+    Decimal,
+    Float,
+    Double,
+}
+
+impl XsdCast {
+    pub(super) fn from_iri(iri: oxrdf::NamedNodeRef<'_>) -> Option<Self> {
+        Some(match iri {
+            xsd::STRING => Self::String,
+            xsd::BOOLEAN => Self::Boolean,
+            xsd::DATE_TIME => Self::DateTime,
+            xsd::INTEGER => Self::Integer,
+            xsd::DECIMAL => Self::Decimal,
+            xsd::FLOAT => Self::Float,
+            xsd::DOUBLE => Self::Double,
+            _ => return None,
+        })
+    }
+}
+
+/// The XSD constructor-cast table. `None` leaves the IRI for extension lookup.
+/// A failed cast (invalid lexical, wrong source type or NaN/INF to an exact
+/// type) returns `Some(Value::Error)`.
 /// The result LEXICAL forms follow the conventions of the W3C cast test expected
 /// results (which track the reference implementations), varying by source type.
-pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
+fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
+    let target = XsdCast::from_iri(iri)?;
     // The source as a STRING lexical only when it is a simple/xsd:string literal
     // (language-tagged literals and non-string types are NOT castable as strings).
     let src_str = || match v {
@@ -2429,7 +2458,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
     let typed = |lex: String, dt: oxrdf::NamedNodeRef<'_>| Value::Term(Term::Literal(Literal::new_typed_literal(lex, dt)));
     // Classify a numeric SOURCE by its tower type (computed value or literal).
     let src_num = || as_numeric(v).filter(|_| !matches!(v, Value::Bool(_)));
-    if target == xsd::STRING.as_str() {
+    if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
         // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
@@ -2453,7 +2482,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             other => value_str(other).map(|s| typed(s, xsd::STRING)).unwrap_or(Value::Error),
         });
     }
-    if target == xsd::BOOLEAN.as_str() {
+    if target == XsdCast::Boolean {
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Bool(b));
         }
@@ -2466,7 +2495,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             _ => Value::Error,
         });
     }
-    if target == xsd::DATE_TIME.as_str() {
+    if target == XsdCast::DateTime {
         return Some(match v {
             Value::Term(Term::Literal(l))
                 if (l.datatype() == xsd::DATE_TIME || l.datatype() == xsd::DATE_TIME_STAMP)
@@ -2480,14 +2509,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             },
         });
     }
-    let is_int = target == xsd::INTEGER.as_str();
-    let is_dec = target == xsd::DECIMAL.as_str();
-    let is_flt = target == xsd::FLOAT.as_str();
-    let is_dbl = target == xsd::DOUBLE.as_str();
-    if !(is_int || is_dec || is_flt || is_dbl) {
-        return None; // not a cast IRI this engine knows
-    }
-    if is_int {
+    if target == XsdCast::Integer {
         // Truncate toward zero; strings must be valid xsd:integer lexicals.
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Num(Num::Int(b as i64)));
@@ -2521,7 +2543,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()), s.parse::<i64>().ok()))
             .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error));
     }
-    if is_dec {
+    if target == XsdCast::Decimal {
         if let Some(b) = as_bool_val(v) {
             return Some(typed(if b { "1.0" } else { "0.0" }.to_string(), xsd::DECIMAL));
         }
@@ -2552,6 +2574,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
         );
     }
     // float / double
+    let is_flt = target == XsdCast::Float;
     let dt = if is_flt { xsd::FLOAT } else { xsd::DOUBLE };
     if let Some(b) = as_bool_val(v) {
         return Some(typed(if b { "1.0E0" } else { "0E0" }.to_string(), dt));

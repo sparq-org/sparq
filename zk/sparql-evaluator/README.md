@@ -434,6 +434,14 @@ with each used entry in journal order. Only acceptance consumes the original
 nonce. Every issuer key is public. Trust-list references are unsupported.
 The separate VCQ adapter below accepts only listed keys.
 
+## Local answer comparison
+
+The `answer_receipt` example behind `authenticated-rdf` connects this host to
+[the shared answer interface](../../proof-methods/answers/README.md) through
+local standard input and output. It requires an independently approved image ID
+and uses `RISC0_SERVER_PATH` for proving. The guest and receipt format are unchanged.
+This comparison is research grade and externally unaudited.
+
 ## vcq adapter for authenticated RDF (V5)
 
 zkp-14.6 adds the optional `vcq-authenticated` host feature (off by
