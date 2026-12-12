@@ -238,3 +238,10 @@ path = "fuzz_targets/parse_sparql_rl.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "jsonld_to_rdf"
+path = "fuzz_targets/jsonld_to_rdf.rs"
+test = false
+doc = false
+bench = false

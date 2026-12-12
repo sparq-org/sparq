@@ -79,6 +79,9 @@ mod common;
 #[path = "jsonld_suite/compact.rs"]
 mod compact;
 #[cfg(feature = "jsonld-suite")]
+#[path = "jsonld_suite/differential.rs"]
+mod differential;
+#[cfg(feature = "jsonld-suite")]
 #[path = "jsonld_suite/expand.rs"]
 mod expand;
 #[cfg(feature = "jsonld-suite")]

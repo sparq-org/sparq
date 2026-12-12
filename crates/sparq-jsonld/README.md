@@ -51,6 +51,9 @@ expanded.write(&mut output);
 - `to_rdf::to_rdf` expands JSON-LD and converts it to that RDF model, including
   named graphs, lists, canonical scalar/JSON literals, `expand_context`, both
   `rdf_direction` encodings and optional generalized RDF.
+  `to_rdf_with_limits` takes a final `ToRdfLimits` argument for document depth,
+  context work, payload bytes and quad count. `to_rdf` uses the defaults.
+  Exceeding a limit returns a diagnostic without a partial dataset.
 
 ### Document loading
 

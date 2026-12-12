@@ -1,0 +1,144 @@
+use super::{budget, DocumentLoader, Json, JsonLdError, JsonLdOptions, E};
+use crate::RemoteDocument;
+use std::cell::Cell;
+
+/// Per-conversion ceilings. Context processing also shares the processor's fixed
+/// work and recursion budgets, including imported and property-scoped contexts.
+#[derive(Clone, Copy, Debug)]
+pub struct ToRdfLimits {
+    /// Input container depth, capped at the processor ceiling even for hand-built trees.
+    pub max_depth: usize,
+    /// Context processing work (term definitions and copies), capped at the
+    /// shared processor budget. Reusing a context replays its original cost.
+    pub max_context_work: usize,
+    /// Separate ceilings for input, expanded JSON, and RDF term payloads.
+    /// JSON charges one unit per value plus key and scalar bytes. Input includes
+    /// the expansion context, base and raw loader response bodies.
+    pub max_bytes: usize,
+    /// Emitted quads, including list and compound-literal triples, before deduplication.
+    pub max_quads: usize,
+}
+
+impl Default for ToRdfLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: 64,
+            max_context_work: budget::WORK_BUDGET,
+            max_bytes: 256 << 20,
+            max_quads: 1 << 22,
+        }
+    }
+}
+
+pub(super) fn overflow(reason: &'static str) -> JsonLdError {
+    JsonLdError::with_detail(E::ContextOverflow, reason)
+}
+
+pub(super) fn charge(left: &mut usize, n: usize) -> Result<(), JsonLdError> {
+    *left = left
+        .checked_sub(n)
+        .ok_or_else(|| overflow("toRdf size limit exceeded"))?;
+    Ok(())
+}
+
+// Check before cloning contexts or walking opaque @json values recursively.
+pub(super) fn check_tree(value: &Json, depth: usize, left: &mut usize) -> Result<(), JsonLdError> {
+    charge(left, 1)?;
+    if let Json::Str(s) | Json::Raw(s) = value {
+        return charge(left, s.len());
+    }
+    let depth = depth
+        .checked_sub(1)
+        .ok_or_else(|| overflow("toRdf depth limit exceeded"))?;
+    match value {
+        Json::Arr(items) => {
+            for item in items {
+                check_tree(item, depth, left)?;
+            }
+        }
+        Json::Obj(members) => {
+            for (name, value) in members {
+                charge(left, name.len())?;
+                check_tree(value, depth, left)?;
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+// Expansion has several recursive entry points, including context imports.
+// Like the shared work budget, meter only the dynamic extent of this call.
+thread_local! {
+    static EXPANSION: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+pub(crate) fn active() -> bool {
+    EXPANSION.get().is_some()
+}
+
+pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
+    if let Some((depth, _)) = EXPANSION.get() {
+        let mut size = usize::MAX;
+        check_tree(doc, depth, &mut size)?;
+    }
+    Ok(())
+}
+
+// Limit repeated IRI and scalar materialization while building the expanded
+// tree. The full size check also covers container wrappers and @json values.
+pub(crate) fn materialize(bytes: usize) -> Result<(), JsonLdError> {
+    if let Some((depth, mut left)) = EXPANSION.get() {
+        charge(&mut left, bytes)?;
+        EXPANSION.set(Some((depth, left)));
+    }
+    Ok(())
+}
+
+struct MeteredLoader<'a> {
+    inner: &'a dyn DocumentLoader,
+    left: Cell<usize>,
+}
+
+impl DocumentLoader for MeteredLoader<'_> {
+    fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+        let response = self.inner.load_document(url)?;
+        let mut left = self.left.get();
+        charge(&mut left, response.document.len())?;
+        self.left.set(left);
+        Ok(response)
+    }
+}
+
+impl ToRdfLimits {
+    pub(super) fn expand(
+        self,
+        input: &Json,
+        options: &JsonLdOptions,
+        loader: &dyn DocumentLoader,
+    ) -> Result<Json, JsonLdError> {
+        let depth = self.max_depth.min(budget::MAX_NESTING);
+        let mut left = self.max_bytes;
+        check_tree(input, depth, &mut left)?;
+        if let Some(context) = &options.expand_context {
+            check_tree(context, depth, &mut left)?;
+        }
+        if let Some(base) = &options.base {
+            charge(&mut left, base.len())?;
+        }
+        let loader = MeteredLoader {
+            inner: loader,
+            left: Cell::new(left),
+        };
+        struct Restore(Option<(usize, usize)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                EXPANSION.set(self.0);
+            }
+        }
+        let _restore = Restore(EXPANSION.replace(Some((depth, self.max_bytes))));
+        budget::with_work_limit(self.max_context_work, || {
+            crate::expand(input, options, &loader)
+        })
+    }
+}

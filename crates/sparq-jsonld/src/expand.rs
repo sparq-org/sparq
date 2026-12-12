@@ -28,6 +28,7 @@ use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::json::Json;
 use crate::loader::DocumentLoader;
 use crate::options::JsonLdOptions;
+use crate::to_rdf::limits;
 
 /// Constant per-call environment threaded through the recursion (keeps argument counts sane).
 struct Ctx<'a> {
@@ -236,7 +237,15 @@ fn expand_element(
                 active_context
             };
             // step 4.3: value expansion.
-            Ok(Some(expand_value(ac, active_property.unwrap(), element)))
+            let value = expand_value(ac, active_property.unwrap(), element);
+            if let Json::Obj(members) = &value {
+                for (_, item) in members {
+                    if let Json::Str(s) = item {
+                        limits::materialize(s.len())?;
+                    }
+                }
+            }
+            Ok(Some(value))
         }
     }
 }
@@ -397,6 +406,7 @@ fn expand_object(
         }
 
         // step 13.5+: `expanded_property` is a real property IRI.
+        limits::materialize(expanded_property.len())?;
         let container = container_of(active_context, Some(key));
         let expanded_value = expand_property_value(
             ctx,
@@ -521,7 +531,10 @@ fn expand_keyword(
                 // expands to null per §5.2 step 2).  W3C expand/0122 expects
                 // `{"@id": null}` for `@ignoreMe`, not an empty node object `{}`.
                 match active_context.expand_iri(s, true, false) {
-                    Some(iri) => set_obj(result, "@id", Json::Str(iri)),
+                    Some(iri) => {
+                        limits::materialize(iri.len())?;
+                        set_obj(result, "@id", Json::Str(iri));
+                    }
                     None => set_obj(result, "@id", Json::null()),
                 }
             }
@@ -591,6 +604,7 @@ fn expand_keyword(
                     let mut expanded_types = Vec::new();
                     for t in type_values(value, frame_expansion)? {
                         if let Some(iri) = type_scoped_context.expand_iri(&t, true, true) {
+                            limits::materialize(iri.len())?;
                             expanded_types.push(Json::Str(iri));
                         }
                     }

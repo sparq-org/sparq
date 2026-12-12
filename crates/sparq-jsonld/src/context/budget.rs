@@ -54,6 +54,23 @@ pub(crate) fn with_budget<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// Restrict a conversion to its own allowance without replenishing an outer
+/// call's budget (a document loader can itself call the processor).
+pub(crate) fn with_work_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LEFT.set(Some(remaining() + self.0));
+        }
+    }
+    with_budget(|| {
+        let left = remaining();
+        let _restore = Restore(left.saturating_sub(limit));
+        LEFT.set(Some(left.min(limit)));
+        f()
+    })
+}
+
 /// How deeply the recursive document walks (expansion, compaction, frame matching) may
 /// nest on one thread before they fail with `context overflow` instead of exhausting the
 /// stack. Parsed documents nest at most [`MAX_DEPTH`](crate::json::MAX_DEPTH) deep.
@@ -64,7 +81,6 @@ thread_local! {
 }
 
 /// Snapshot inside `with_budget` for replaying a successful context fold.
-#[cfg(feature = "context-cache")]
 pub(super) fn remaining() -> usize {
     LEFT.get()
         .expect("context processing runs inside with_budget")

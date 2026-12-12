@@ -18,6 +18,7 @@ use crate::error::{JsonLdError, JsonLdErrorCode as E};
 use crate::json::Json;
 use crate::loader::DocumentLoader;
 use crate::options::{JsonLdOptions, ProcessingMode};
+use crate::to_rdf::limits;
 
 #[cfg(feature = "context-cache")]
 mod derived;
@@ -25,6 +26,17 @@ mod derived;
 /// A processor-defined ceiling on the depth of remote-context dereferencing, guarding the
 /// `context overflow` error condition (JSON-LD 1.1 API §4.1.2 step 5.2).
 const MAX_REMOTE_CONTEXTS: usize = 100;
+
+// Keep conversion limits distinguishable from malformed remote or scoped contexts.
+fn context_error(code: E, error: JsonLdError) -> JsonLdError {
+    if limits::active() && error.code() == E::ContextOverflow && error.detail().is_some() {
+        error
+    } else if code == E::InvalidScopedContext {
+        JsonLdError::new(code)
+    } else {
+        JsonLdError::with_detail(code, error.to_string())
+    }
+}
 
 /// Shared, mutable processing environment threaded through Context Processing and Create
 /// Term Definition — the loader, processing mode, current base URL, the remote-context
@@ -66,19 +78,31 @@ impl ActiveContext {
                 && e.local == *local_context
         };
         if cacheable {
-            if let Some(hit) =
-                PROCESSED_CACHE.with(|cache| cache.borrow_mut().get(key).map(|e| e.result.clone()))
-            {
+            if let Some((hit, work)) = PROCESSED_CACHE.with(|cache| {
+                cache
+                    .borrow_mut()
+                    .get(key)
+                    .map(|e| (e.result.clone(), e.work))
+            }) {
+                if limits::active() {
+                    super::budget::charge(work)?;
+                }
                 return Ok(hit);
             }
         }
-        let result = self.process_scoped(local_context, base_url, false, true, loader, options)?;
+        let (result, work) = super::budget::with_budget(|| {
+            let before = super::budget::remaining();
+            let result = self.process_scoped(local_context, base_url, false, true, loader, options);
+            (result, before - super::budget::remaining())
+        });
+        let result = result?;
         if cacheable {
             PROCESSED_CACHE.with(|cache| {
                 cache.borrow_mut().insert(ProcessedContext {
                     base: self.base_iri.clone(),
                     base_url: base_url.map(str::to_string),
                     mode: options.processing_mode,
+                    work,
                     local: local_context.clone(),
                     result: result.clone(),
                 });
@@ -137,6 +161,7 @@ impl ActiveContext {
 /// A self-contained context processed over a fresh active context on this thread
 /// ([`ActiveContext::process`]).
 struct ProcessedContext {
+    work: usize,
     base: Option<String>,
     base_url: Option<String>,
     mode: ProcessingMode,
@@ -218,9 +243,10 @@ pub(crate) fn process_inner(
             let doc = env
                 .loader
                 .load_document(&resolved)
-                .map_err(|e| JsonLdError::with_detail(E::LoadingRemoteContextFailed, e.to_string()))?;
-            let (parsed, doc) = crate::loader::parse_document(doc, &resolved, &JsonLdOptions::default())
-                .map_err(|e| JsonLdError::with_detail(E::InvalidRemoteContext, e.to_string()))?;
+                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
+            let (parsed, doc) =
+                crate::loader::parse_document(doc, &resolved, &JsonLdOptions::default())
+                    .map_err(|e| context_error(E::InvalidRemoteContext, e))?;
             let loaded_ctx = match parsed.get("@context") {
                 Some(c) => c.clone(),
                 None => return Err(JsonLdError::new(E::InvalidRemoteContext)),
@@ -274,9 +300,10 @@ pub(crate) fn process_inner(
             let doc = env
                 .loader
                 .load_document(&resolved)
-                .map_err(|e| JsonLdError::with_detail(E::LoadingRemoteContextFailed, e.to_string()))?;
+                .map_err(|e| context_error(E::LoadingRemoteContextFailed, e))?;
             let parsed = Json::parse(&doc.document)
                 .map_err(|e| JsonLdError::with_detail(E::InvalidRemoteContext, e.to_string()))?;
+            limits::check_loaded(&parsed)?;
             let import_members = match parsed.get("@context") {
                 Some(Json::Obj(m)) => m.clone(),
                 _ => return Err(JsonLdError::new(E::InvalidRemoteContext)),
@@ -782,7 +809,7 @@ fn finish_definition(
         env.validate_scoped = false;
         let validated = process_inner(active, ctx, true, true, env);
         env.validate_scoped = saved_validate;
-        validated.map_err(|_| JsonLdError::new(E::InvalidScopedContext))?;
+        validated.map_err(|error| context_error(E::InvalidScopedContext, error))?;
         def.context = Some(ctx.clone());
         def.base_url = env.base_url.clone();
     }

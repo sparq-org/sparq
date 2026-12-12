@@ -1,28 +1,56 @@
 //! JSON-LD 1.1 Deserialize JSON-LD to RDF, Object to RDF, and List to RDF algorithms.
 
+use crate::context::budget;
 use crate::context::iri::{is_absolute_iri, is_blank_node};
 use crate::from_rdf::{RdfQuad, RdfTerm};
 use crate::{DocumentLoader, Json, JsonLdError, JsonLdErrorCode as E, JsonLdOptions, RdfDirection};
 use std::collections::HashSet;
 
+pub(crate) mod limits;
+pub use limits::ToRdfLimits;
+
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
-/// Expand a JSON-LD document (or a URL string loaded through `loader`) and convert it
-/// to an RDF dataset. Honors `expand_context`, `rdf_direction`, and
-/// `produce_generalized_rdf`. The returned dataset uses the crate-local RDF model.
+/// Expand a JSON-LD document (or a URL string loaded through `loader`) and
+/// convert it to an RDF dataset under the default [limits](ToRdfLimits).
+/// Honors `expand_context`, `rdf_direction` and `produce_generalized_rdf`.
+/// The returned dataset uses the crate-local RDF model.
 pub fn to_rdf(
     input: &Json,
     options: &JsonLdOptions,
     loader: &dyn DocumentLoader,
 ) -> Result<Vec<RdfQuad>, JsonLdError> {
-    let expanded = crate::expand(input, options, loader)?;
+    to_rdf_with_limits(input, options, loader, ToRdfLimits::default())
+}
+
+/// Like [`to_rdf`], with caller-selected resource limits. Exhaustion returns a
+/// structured error with a diagnostic and never a partial dataset.
+pub fn to_rdf_with_limits(
+    input: &Json,
+    options: &JsonLdOptions,
+    loader: &dyn DocumentLoader,
+    limits: ToRdfLimits,
+) -> Result<Vec<RdfQuad>, JsonLdError> {
+    let expanded = limits.expand(input, options, loader)?;
+    let mut bytes = limits.max_bytes;
+    // Expansion adds array wrappers around properties and an outer array.
+    // Bound the resulting tree separately before the recursive node-map walk.
+    limits::check_tree(&expanded, crate::json::MAX_DEPTH, &mut bytes)?;
     let node_map = crate::node_map::try_generate_node_map(&expanded)?;
+    drop(expanded);
     let mut used = HashSet::new();
     for graph in node_map.graph_names() {
-        used.insert(graph.to_string());
+        if is_blank_node(graph) {
+            used.insert(graph.to_string());
+        }
         if let Some(nodes) = node_map.graph(graph) {
-            used.extend(nodes.subjects().map(str::to_string));
+            used.extend(
+                nodes
+                    .subjects()
+                    .filter(|id| is_blank_node(id))
+                    .map(str::to_string),
+            );
         }
     }
     let mut converter = Converter {
@@ -30,6 +58,8 @@ pub fn to_rdf(
         used,
         next: 0,
         quads: Vec::new(),
+        bytes: limits.max_bytes,
+        max_quads: limits.max_quads,
     };
     for (graph, nodes) in node_map.into_graphs() {
         let graph = if graph == "@default" {
@@ -72,19 +102,23 @@ pub fn to_rdf(
                         converter.object(&item, &graph)?
                     };
                     if let Some(object) = value {
-                        converter.quads.push(RdfQuad::new(
+                        converter.emit(RdfQuad::new(
                             subject.clone(),
                             predicate.clone(),
                             object,
                             graph.clone(),
-                        ));
+                        ))?;
                     }
                 }
             }
         }
     }
+    // Keep only references in the deduplication set. Retain in insertion order.
     let mut seen = HashSet::new();
-    converter.quads.retain(|q| seen.insert(q.clone()));
+    let keep: Vec<_> = converter.quads.iter().map(|q| seen.insert(q)).collect();
+    drop(seen);
+    let mut keep = keep.into_iter();
+    converter.quads.retain(|_| keep.next().unwrap());
     Ok(converter.quads)
 }
 
@@ -103,9 +137,37 @@ struct Converter<'a> {
     used: HashSet<String>,
     next: usize,
     quads: Vec<RdfQuad>,
+    bytes: usize,
+    max_quads: usize,
 }
 
 impl Converter<'_> {
+    fn emit(&mut self, quad: RdfQuad) -> Result<(), JsonLdError> {
+        if self.quads.len() >= self.max_quads {
+            return Err(limits::overflow("toRdf quad limit exceeded"));
+        }
+        for term in [&quad.subject, &quad.predicate, &quad.object]
+            .into_iter()
+            .chain(&quad.graph)
+        {
+            let size = match term {
+                RdfTerm::Iri(s) | RdfTerm::BlankNode(s) => s.len(),
+                RdfTerm::Literal {
+                    lexical,
+                    datatype,
+                    language,
+                } => {
+                    lexical.len()
+                        + datatype.as_ref().map_or(0, String::len)
+                        + language.as_ref().map_or(0, String::len)
+                }
+            };
+            limits::charge(&mut self.bytes, size)?;
+        }
+        self.quads.push(quad);
+        Ok(())
+    }
+
     fn blank(&mut self) -> RdfTerm {
         loop {
             let label = format!("_:rdf{}", self.next);
@@ -130,19 +192,19 @@ impl Converter<'_> {
             for object in objects.into_iter().rev() {
                 let cell = self.blank();
                 if let Some(object) = object {
-                    self.quads.push(RdfQuad::new(
+                    self.emit(RdfQuad::new(
                         cell.clone(),
                         RdfTerm::iri(format!("{RDF}first")),
                         object,
                         graph.clone(),
-                    ));
+                    ))?;
                 }
-                self.quads.push(RdfQuad::new(
+                self.emit(RdfQuad::new(
                     cell.clone(),
                     RdfTerm::iri(format!("{RDF}rest")),
                     tail,
                     graph.clone(),
-                ));
+                ))?;
                 tail = cell;
             }
             return Ok(Some(tail));
@@ -219,12 +281,12 @@ impl Converter<'_> {
                         ("direction", Some(direction)),
                     ] {
                         if let Some(text) = text {
-                            self.quads.push(RdfQuad::new(
+                            self.emit(RdfQuad::new(
                                 node.clone(),
                                 RdfTerm::iri(format!("{RDF}{property}")),
                                 RdfTerm::literal(text),
                                 graph.clone(),
-                            ));
+                            ))?;
                         }
                     }
                     return Ok(Some(node));
@@ -306,4 +368,31 @@ fn canonical_json(value: &Json) -> Result<String, JsonLdError> {
         other => other.write(&mut out),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RemoteDocument;
+
+    #[test]
+    fn loader_depth_guard_is_scoped_to_the_conversion() {
+        struct Probe;
+        impl DocumentLoader for Probe {
+            fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+                limits::check_loaded(&Json::Arr(vec![Json::obj()]))?;
+                Ok(RemoteDocument::new("[]", url))
+            }
+        }
+
+        let limits = ToRdfLimits {
+            max_depth: 1,
+            ..Default::default()
+        };
+        let url = Json::Str("urn:input".into());
+        let error =
+            to_rdf_with_limits(&url, &JsonLdOptions::default(), &Probe, limits).unwrap_err();
+        assert_eq!(error.detail(), Some("toRdf depth limit exceeded"));
+        assert!(Probe.load_document("urn:input").is_ok());
+    }
 }
