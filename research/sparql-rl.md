@@ -104,11 +104,14 @@ immediate publication, including for later rules in the same pass. Each rule
 stages the union of its variants' new triples before publishing them together.
 Predicate postings restrict the slice before building a delta index. The
 engine plans the selected occurrence with its triple-block siblings using the
-working graph's dictionary IDs. Before an earlier FILTER, bindings that share
-a key with the selected occurrence can be checked against that delta index.
-Filters with volatile or custom functions keep full-pass evaluation because a
-previous match can change without a new triple. The operation-wide NOW value is
-stable across passes.
+working graph's dictionary IDs. A selective scan can precede the join with
+an earlier binding table. Cyclic blocks use Leapfrog Triejoin with the selected
+occurrence's trie built from the delta index. Before an earlier FILTER,
+bindings that share a key with the selected occurrence can be checked against
+that index. The engine's unary XSD constructors inherit their argument's
+volatility. Filters with volatile or opaque extension calls keep full-pass
+evaluation because a previous match can change without a new triple. The
+operation-wide NOW value is stable across passes.
 
 Matching, FILTER, SET, correlated NOT, GROUP, aggregate functions, joins and
 template instantiation execute through `sparq-engine`.

@@ -24,6 +24,7 @@ pub mod cs;
 mod cs_gate;
 mod dataset;
 mod exec;
+pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
 mod explain;
@@ -1285,8 +1286,9 @@ pub fn query_prepared_with_budget_detailed(
 /// Evaluates a basic graph pattern with one occurrence restricted to another index.
 ///
 /// The alternate store must use `graph`'s dictionary IDs. All other occurrences
-/// scan the default graph. An optional input pattern supplies the initial bindings
-/// for the join. The alternate scan and its joins share a single query budget.
+/// scan the default graph. An optional input pattern supplies bindings for
+/// the join and uses a single NOW instant. The entire query shares one budget.
+/// Empty results retain the input and pattern variables.
 ///
 /// # Errors
 /// Returns a typed budget or evaluation failure. An out-of-range occurrence or
@@ -2632,6 +2634,130 @@ mod tests {
         assert_eq!(n("SELECT * WHERE { ?s ?p ?o }"), 1);
     }
 
+    fn source_input(body: &str) -> spargebra::algebra::GraphPattern {
+        use spargebra::algebra::GraphPattern;
+        let Query::Select {
+            pattern: GraphPattern::Project { inner, .. },
+            ..
+        } = SparqlParser::new()
+            .parse_query(&format!("SELECT * WHERE {{ {body} }}"))
+            .unwrap()
+        else {
+            panic!("Expected SELECT projection");
+        };
+        *inner
+    }
+
+    fn source_patterns(body: &str) -> Vec<spargebra::term::TriplePattern> {
+        let spargebra::algebra::GraphPattern::Bgp { patterns } = source_input(body) else {
+            panic!("Expected a basic graph pattern");
+        };
+        patterns
+    }
+
+    #[test]
+    fn pattern_source_empty_join_keeps_input_and_nested_variables() {
+        let graph = Graph::load_str(
+            "<urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> .",
+            "turtle",
+        )
+        .unwrap();
+        let empty = sparq_core::store::TripleStore::from_triples(Vec::new());
+        let input = source_input("VALUES ?tag { UNDEF }");
+        for (body, expected) in [
+            ("?x <urn:absent> ?y", vec!["tag", "x", "y"]),
+            ("?x <urn:p> ?y . ?y <urn:q> ?z", vec!["tag", "x", "y", "z"]),
+            (
+                "?x <urn:absent> <<(?y ?pred <<(?z ?pred ?tag)>>)>>",
+                vec!["tag", "x", "y", "pred", "z"],
+            ),
+        ] {
+            let result = query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (0, &empty),
+                Some(&input),
+                &QueryBudget::default(),
+            )
+            .unwrap();
+            assert!(result.rows.is_empty());
+            assert_eq!(
+                result.vars.iter().map(Variable::as_str).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+    #[test]
+    fn pattern_source_scopes_now_for_the_entire_input() {
+        use exec::query_now::UNSCOPED_FALLBACKS;
+        use std::sync::atomic::Ordering;
+        let graph = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+        let input = source_input("BIND(NOW() AS ?t1) BIND(NOW() AS ?t2) FILTER(?t1 = ?t2)");
+        let before = UNSCOPED_FALLBACKS.load(Ordering::Relaxed);
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?x <urn:p> ?y"),
+            (0, graph.store()),
+            Some(&input),
+            &QueryBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(UNSCOPED_FALLBACKS.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn pattern_source_cyclic_join_restricts_one_trie_and_keeps_input_duplicates() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :a :p :hub ; :r :u, :d, :e, :f . :b :p :hub ; :r :v, :d, :e, :f .
+             :c :p :hub ; :r :w . :hub :q :u, :v, :w .",
+            "turtle",
+        )
+        .unwrap();
+        let iri = |v| Term::NamedNode(oxrdf::NamedNode::new(v).unwrap());
+        let source = sparq_core::store::TripleStore::from_triples(
+            ["urn:a", "urn:b"]
+                .map(|s| [s, "urn:p", "urn:hub"].map(|v| graph.id_of(&iri(v)).unwrap()))
+                .into(),
+        );
+        let input = source_input("VALUES ?x { UNDEF UNDEF }");
+        let run = |body, index| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (index, &source),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(4),
+                    ..QueryBudget::default()
+                },
+            )
+            .unwrap()
+        };
+        let result = run("?m <urn:q> ?z . ?x <urn:p> ?m . ?x <urn:r> ?z", 1);
+        let x = result.vars.iter().position(|v| v.as_str() == "x").unwrap();
+        assert_eq!(result.rows.len(), 4);
+        for name in ["urn:a", "urn:b"] {
+            assert_eq!(
+                result
+                    .rows
+                    .iter()
+                    .filter(|r| r[x] == Some(iri(name)))
+                    .count(),
+                2
+            );
+        }
+        // The ground check must use the selected store too.
+        let empty = run(
+            "<urn:c> <urn:p> <urn:hub> . ?x <urn:p> ?m . ?m <urn:q> ?z . ?x <urn:r> ?z",
+            0,
+        );
+        assert!(empty.rows.is_empty());
+    }
+
     #[test]
     fn pattern_source_restricts_only_the_selected_occurrence() {
         use sparq_core::store::TripleStore;
@@ -2647,18 +2773,7 @@ mod tests {
             graph.id_of(&term).unwrap()
         });
         let source = TripleStore::from_triples(vec![allowed]);
-        let Query::Select {
-            pattern: GraphPattern::Project { inner, .. },
-            ..
-        } = SparqlParser::new()
-            .parse_query("SELECT ?x ?y WHERE { <urn:a> <urn:p> ?x . ?x <urn:p> ?y }")
-            .unwrap()
-        else {
-            panic!("Expected SELECT projection");
-        };
-        let GraphPattern::Bgp { patterns } = *inner else {
-            panic!("Expected a basic graph pattern");
-        };
+        let patterns = source_patterns("<urn:a> <urn:p> ?x . ?x <urn:p> ?y");
         let input = GraphPattern::Values {
             variables: vec![Variable::new("x").unwrap()],
             bindings: vec![vec![None]],
@@ -2687,7 +2802,6 @@ mod tests {
     #[test]
     fn pattern_source_filters_shared_keys_before_the_row_budget() {
         use sparq_core::store::TripleStore;
-        use spargebra::algebra::GraphPattern;
         use std::fmt::Write;
 
         let mut data = String::from("<urn:keep> <urn:gate> <urn:target>; <urn:p> <urn:target> .");
@@ -2701,18 +2815,7 @@ mod tests {
         let source = TripleStore::from_triples(
             graph.iter_ids().filter(|row| row[1] == predicate).collect(),
         );
-        let Query::Select {
-            pattern: GraphPattern::Project { inner, .. },
-            ..
-        } = SparqlParser::new()
-            .parse_query("SELECT ?s ?o WHERE { ?s <urn:gate> ?o . ?s <urn:p> ?o }")
-            .unwrap()
-        else {
-            panic!("Expected SELECT projection");
-        };
-        let GraphPattern::Bgp { patterns } = *inner else {
-            panic!("Expected a basic graph pattern");
-        };
+        let patterns = source_patterns("?s <urn:gate> ?o . ?s <urn:p> ?o");
         let budget = QueryBudget {
             max_rows: Some(1),
             ..QueryBudget::default()
@@ -3616,6 +3719,15 @@ mod tests {
 
     #[test]
     fn function_registry_xsd_cast_precedence_and_uninstall() {
+        for name in [
+            "boolean", "dateTime", "decimal", "double", "float", "integer", "string",
+        ] {
+            assert!(is_builtin_cast(&format!(
+                "http://www.w3.org/2001/XMLSchema#{name}"
+            )));
+        }
+        assert!(!is_builtin_cast("http://www.w3.org/2001/XMLSchema#int"));
+        assert!(!is_builtin_cast("urn:integer"));
         // A (pathological) registration under an XSD cast IRI must NOT shadow the
         // builtin constructor cast — the cast check runs first.
         let mut reg = doubling_registry();

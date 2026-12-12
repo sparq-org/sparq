@@ -432,13 +432,16 @@ fn has_volatile_filter(ops: &mut [Op]) -> bool {
         fn expression(&mut self, expr: &mut Expression) {
             match expr {
                 Expression::FunctionCall(
-                    Function::BNode
-                    | Function::Uuid
-                    | Function::StrUuid
-                    | Function::Rand
-                    | Function::Custom(_),
+                    Function::BNode | Function::Uuid | Function::StrUuid | Function::Rand,
                     _,
                 ) => self.0 = true,
+                // Unary constructors take precedence over extensions. Their
+                // arguments still need the same volatility walk as builtins.
+                Expression::FunctionCall(Function::Custom(iri), args)
+                    if args.len() != 1 || !sparq_engine::is_builtin_cast(iri.as_str()) =>
+                {
+                    self.0 = true
+                }
                 _ if !self.0 => crate::sparql::walk_expr(expr, self),
                 _ => {}
             }
@@ -1858,6 +1861,83 @@ mod tests {
     }
 
     #[test]
+    fn selective_delta_can_precede_the_join_with_earlier_bindings() {
+        let base = graph(
+            ":s :member :x0, :x1, :x2 ; :link :p0, :p1, :p2 .
+             :p0 :member :v ; :link :z . :z :end true .
+             :outside :link :p0 .",
+        );
+        let limits = Limits {
+            max_rows: 4,
+            ..Limits::default()
+        };
+        for condition in ["FILTER(isIRI(?x))", "NOT { ?x :blocked true }"] {
+            let source = format!(
+                "PREFIX : <urn:test:> RULE {{ ?s :end true }} WHERE {{
+                    ?s :member ?x {condition}
+                    ?s :link ?t . ?t :end true
+                }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(
+                actual.into_iter().collect::<HashSet<_>>(),
+                triples(&graph(":s :end true . :p0 :end true ."))
+            );
+        }
+    }
+
+    #[test]
+    fn cyclic_delta_block_avoids_pairwise_fanout_in_either_order() {
+        let base = graph(
+            ":a0 :edge :hub ; :r :z0 . :a1 :edge :hub ; :r :z1 . :a2 :edge :hub ; :r :z2 .
+             :hub :q :z0, :z1, :z2 . :b :edge :h2 ; :r :y . :h2 :q :y .",
+        );
+        let expected = triples(&graph(
+            ":a0 :p :hub ; :out :z0 . :a1 :p :hub ; :out :z1 . :a2 :p :hub ; :out :z2 .
+             :b :p :h2 ; :out :y .",
+        ));
+        let limits = Limits {
+            max_rows: 4,
+            ..Limits::default()
+        };
+        for tail in ["?m :q ?z . ?x :r ?z", "?x :r ?z . ?m :q ?z"] {
+            let source = format!(
+                "PREFIX : <urn:test:>
+                 RULE {{ ?x :out ?z }} WHERE {{ ?x :p ?m . {tail} }}
+                 RULE {{ ?x :p ?m }} WHERE {{ ?x :edge ?m }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn deterministic_cast_filters_only_visit_new_matches() {
+        let base = graph(r#":s :reach :a . :a :step :b ; :cost "1" . :b :step :c ; :cost "2" ."#);
+        let source = "PREFIX : <urn:test:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            RULE { ?s :reach ?to } WHERE {
+                ?s :reach ?from . ?from :step ?to ; :cost ?c
+                FILTER(xsd:integer(?c) > 0)
+            }";
+        let naive =
+            infer_using(&base, source, BASE, &Limits::default(), Evaluation::Naive).unwrap();
+        let limits = Limits {
+            max_construct_triples: 1,
+            ..Limits::default()
+        };
+        FILTER_ROWS.with(|c| c.set(0));
+        EVALUATED_ROWS.with(|c| c.set(0));
+        let delta = infer_with_limits(&base, source, BASE, &limits).unwrap();
+        assert_eq!(delta, naive);
+        assert_eq!(
+            delta.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(":s :reach :b, :c ."))
+        );
+        assert_eq!(FILTER_ROWS.with(std::cell::Cell::get), 2);
+        assert_eq!(EVALUATED_ROWS.with(std::cell::Cell::get), 2);
+    }
+
+    #[test]
     fn delta_keys_reduce_inputs_to_the_filter_before_a_recursive_occurrence() {
         use std::fmt::Write;
         let mut text = String::new();
@@ -1931,6 +2011,9 @@ mod tests {
         let base = graph(":a :p :b .");
         for filter in [
             "FILTER(IF(true, isBlank(BNODE()), false))",
+            "FILTER(<http://www.w3.org/2001/XMLSchema#boolean>(isBlank(BNODE())))",
+            "FILTER(IF(true, true, :opaque(?s)))",
+            "FILTER(IF(true, true, <http://www.w3.org/2001/XMLSchema#integer>(?s, ?o)))",
             "NOT { FILTER(!isBlank(BNODE())) }",
         ] {
             let source =

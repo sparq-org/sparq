@@ -195,8 +195,15 @@ For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 (index, store), input, budget)` evaluates a basic graph pattern with one
 zero-based occurrence reading an alternate `TripleStore`. Build that store
 with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
-`Some(&pattern)` to join an input binding table. The engine plans the triple
-block with the alternate index and returns a `QueryResult` or a typed `QueryFailure`.
+`Some(&pattern)` to join the solutions of an input pattern. The input uses one
+`NOW()` instant. The planner can start with a selective scan before joining
+the input and uses Leapfrog Triejoin for cyclic blocks. Empty results retain
+all input and block variables, including those inside triple terms. The whole
+join shares one budget and returns a `QueryResult` or a typed `QueryFailure`.
+
+Use `sparq_engine::is_builtin_cast(iri)` with an IRI string to identify XSD
+constructors that take precedence over registered extensions for unary calls.
+The argument expression can still be volatile.
 
 SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` variants):
 

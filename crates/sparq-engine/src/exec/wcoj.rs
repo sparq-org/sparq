@@ -23,7 +23,7 @@ use super::*;
 /// of those variables (sorted ascending). Repeated-variable patterns keep only
 /// rows where all positions of a variable agree.
 pub(super) fn build_trie(
-    graph: &Graph,
+    (_graph, store): (&Graph, &sparq_core::store::TripleStore),
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     var_levels: &FxHashMap<Variable, usize>,
@@ -41,7 +41,7 @@ pub(super) fn build_trie(
     var_positions.sort_by_key(|(v, _)| var_levels[v]);
     let levels: Vec<usize> = var_positions.iter().map(|(v, _)| var_levels[v]).collect();
 
-    let scan = graph.store().scan(id_pat);
+    let scan = store.scan(id_pat);
     let mut tuples: Vec<Vec<Id>> = Vec::with_capacity(scan.rows.len());
     // zk-trace hook: the WCOJ path's per-pattern input set is the trie's
     // source scan (the consistency-passing rows), recorded pre-projection.
@@ -69,14 +69,18 @@ pub(super) fn build_trie(
     }
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
-        crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, false);
+        crate::zk::record_scan_ids(_graph, id_pat, pos_vars, &zk_matched, false);
     }
     tuples.sort_unstable();
     tuples.dedup();
     (sjoin::Trie { tuples }, levels)
 }
 
-pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
+pub(super) fn eval_bgp_wcoj<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -96,7 +100,7 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let order_vars = wcoj_global_order(graph, patterns, &prepared);
+    let order_vars = wcoj_global_order(&store_for, patterns, &prepared);
     let n_levels = order_vars.len();
 
     let var_levels: FxHashMap<Variable, usize> =
@@ -106,14 +110,15 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // for existence (empty range => empty BGP).
     let mut tries: Vec<sjoin::Trie> = Vec::new();
     let mut trie_levels: Vec<Vec<usize>> = Vec::new();
-    for (id_pat, pos_vars) in &prepared {
+    for (i, (id_pat, pos_vars)) in prepared.iter().enumerate() {
+        let store = store_for(i);
         if pos_vars.iter().all(|v| v.is_none()) {
-            if graph.store().estimate(id_pat) == 0 {
+            if store.estimate(id_pat) == 0 {
                 return Ok(Bindings::unsorted(order_vars, vec![]));
             }
             continue;
         }
-        let (trie, levels) = build_trie(graph, id_pat, pos_vars, &var_levels);
+        let (trie, levels) = build_trie((graph, store), id_pat, pos_vars, &var_levels);
         if trie.tuples.is_empty() {
             return Ok(Bindings::unsorted(order_vars, vec![]));
         }
@@ -150,8 +155,8 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first
 /// (highest pattern degree, ties broken by the smallest estimate among the
 /// patterns mentioning the variable). Shared by `eval_bgp_wcoj` and EXPLAIN.
-pub(crate) fn wcoj_global_order(
-    graph: &Graph,
+pub(crate) fn wcoj_global_order<'a>(
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
@@ -159,8 +164,9 @@ pub(crate) fn wcoj_global_order(
     let min_est = |v: &Variable| {
         prepared
             .iter()
-            .filter(|(_, pv)| pv.iter().flatten().any(|x| x == v))
-            .map(|(ip, _)| graph.store().estimate(ip))
+            .enumerate()
+            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
+            .map(|(i, (ip, _))| store_for(i).estimate(ip))
             .min()
             .unwrap_or(usize::MAX)
     };

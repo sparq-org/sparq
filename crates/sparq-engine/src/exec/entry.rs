@@ -14,10 +14,18 @@ pub(crate) fn eval_select_with_pattern_source(
 ) -> Result<QueryResult, String> {
     budget::check(0)?;
     let mut local = LocalVocab::for_dataset(graph);
-    let input = input
-        .map(|pattern| eval_graph_pattern(graph, &mut local, pattern))
+    let initial = input
+        .map(|pattern| eval_modified(graph, &mut local, pattern))
         .transpose()?;
-    let bindings = eval_bgp_binary_from::<true>(graph, patterns, &[], Some(alternate), input)?;
+    let mut bindings = eval_bgp_from::<true>(graph, patterns, Some(alternate), initial)?;
+    if bindings.rows.is_empty() {
+        // The plan can stop before visiting every relation. Recover the full
+        // schema from the original patterns, including nested triple terms.
+        bindings.vars = input.map(in_scope_vars).unwrap_or_default();
+        for pattern in patterns {
+            collect_quoted_vars(pattern, &mut bindings.vars);
+        }
+    }
     budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
     materialise_select(graph, &local, bindings)
 }

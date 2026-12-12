@@ -293,7 +293,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         );
         let prepared_wcoj: Vec<(IdPattern, [Option<Variable>; 3])> =
             prepared.iter().map(|p| (p.id_pat, p.pos_vars.clone())).collect();
-        let order = exec::wcoj_global_order(graph, &patterns, &prepared_wcoj);
+        let order = exec::wcoj_global_order(|_| graph.store(), &patterns, &prepared_wcoj);
         let _ = writeln!(
             out,
             "{}global variable order: {}",

@@ -8,8 +8,8 @@
 //! Evaluation uses one mutable default-graph working copy per inference call.
 //! Every rule publishes its additions before the next rule runs. After the first
 //! pass, deterministic recursive rules use newly published triples to drive each
-//! positive recursive occurrence. Filters with volatile or custom functions keep
-//! their rules on full passes.
+//! positive recursive occurrence. Supported unary XSD casts inherit argument
+//! volatility. Volatile filters and opaque extension calls keep rules on full passes.
 //! Matching, expression evaluation, negation, grouping and template instantiation
 //! use the existing SPARQL engine, with one NOW value and each rule's original BASE.
 //!

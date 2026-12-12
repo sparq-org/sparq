@@ -49,9 +49,9 @@ stratum. Deterministic recursive rules match against the full working graph on
 the first pass. On later passes, each positive recursive body occurrence can
 drive a triple-block join using triples published since that rule last ran.
 Fixed predicates limit which publications are indexed, and shared variables
-can restrict earlier FILTER inputs. Rules whose
-filters call volatile or custom functions evaluate against their selected graph
-each pass.
+can restrict earlier FILTER inputs. A FILTER can use a supported unary XSD
+cast such as `xsd:integer(?cost)` without losing delta evaluation. Volatile
+arguments and opaque extension calls keep the rule on full passes.
 SET expression errors drop solutions. NOT is correlated at its position
 in the sequence. GROUP runs per outer solution with only key bindings imported;
 without BY an empty pattern result still produces the empty-key group. Aggregate

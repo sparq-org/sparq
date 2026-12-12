@@ -55,7 +55,7 @@ fn random_graph(seed0: u64, n_nodes: u32, n_edges: usize) -> Graph {
 fn assert_plans_agree(sparql: &str, graph: &Graph) {
     let patterns = bgp(sparql);
     let binary = eval_bgp_binary(graph, &patterns, &[]).unwrap();
-    let wcoj = eval_bgp_wcoj(graph, &patterns).unwrap();
+    let wcoj = eval_bgp_wcoj(graph, &patterns, |_| graph.store()).unwrap();
     assert_eq!(
         rowset(&binary),
         rowset(&wcoj),
@@ -113,7 +113,7 @@ fn wcoj_repeated_variable_pattern() {
     )
     .unwrap();
     let patterns = bgp("PREFIX ex: <http://ex/> SELECT * WHERE { ?x ex:e ?x }");
-    let wcoj = eval_bgp_wcoj(&g, &patterns).unwrap();
+    let wcoj = eval_bgp_wcoj(&g, &patterns, |_| g.store()).unwrap();
     assert_eq!(wcoj.rows.len(), 2); // a and b
 }
 

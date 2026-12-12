@@ -735,8 +735,24 @@ pub(super) fn transitive_closure_pairs(pairs: FxHashSet<(Id, Id)>) -> FxHashSet<
 }
 
 pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
+    eval_bgp_from::<false>(graph, patterns, None, None)
+}
+
+/// Keep the alternate index out of ordinary queries, including lean builds
+/// where only the default graph planner is reachable.
+pub(super) fn eval_bgp_from<const MIXED: bool>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
+    input: Option<Bindings>,
+) -> Result<Bindings, String> {
+    let (alternate, input) = if MIXED {
+        (alternate, input)
+    } else {
+        (None, None)
+    };
     if patterns.is_empty() {
-        return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
+        return Ok(input.unwrap_or_else(|| Bindings::unsorted(vec![], vec![Row::new()])));
     }
     // DefaultGraphMode::Empty (L1 dataset view): a non-empty BGP at top-level
     // graph scope has ZERO rows, with its normal variable schema (the empty BGP
@@ -753,11 +769,18 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
         // fails closed (ZkTrace::first_uncaptured).
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let bindings = eval_bgp(graph, &rewritten)?;
+        let bindings = eval_bgp_from::<MIXED>(graph, &rewritten, alternate, input)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
-    if patterns.len() >= 3 && bgp_is_cyclic(patterns) {
-        return eval_bgp_wcoj(graph, patterns);
+    if !bgp_uses_binary(patterns) {
+        let bindings = eval_bgp_wcoj(graph, patterns, |i| match alternate {
+            Some((index, store)) if index == i => store,
+            _ => graph.store(),
+        })?;
+        return Ok(match input {
+            Some(input) => join_bindings(input, bindings),
+            None => bindings,
+        });
     }
     // (sq-5zf8i / §A4) Acyclic BGP: optionally run the Yannakakis bottom-up
     // full-semijoin PREPASS before the binary join (opt-in `yannakakis` feature, OFF by
@@ -767,8 +790,8 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
     // nothing to gain; its result is identical to the binary plan (semijoin reduction is
     // answer-preserving), so with the feature OFF this is byte-identical to before.
     #[cfg(feature = "yannakakis")]
-    if patterns.len() >= 2 {
+    if !MIXED && patterns.len() >= 2 {
         return eval_bgp_yannakakis(graph, patterns, &[]);
     }
-    eval_bgp_binary(graph, patterns, &[])
+    eval_bgp_binary_from::<MIXED>(graph, patterns, &[], alternate, input)
 }

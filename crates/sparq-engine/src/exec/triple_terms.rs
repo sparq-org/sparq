@@ -181,21 +181,8 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
 /// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
-    eval_bgp_binary_from::<false>(graph, patterns, pat_filters, None, None)
-}
-
-/// Runs the same greedy plan with an optional alternate index for one occurrence
-/// and an existing binding table as the initial relation.
-pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
-    graph: &Graph,
-    patterns: &[TriplePattern],
-    pat_filters: &[Option<(usize, ScanCmp)>],
-    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
-    input: Option<Bindings>,
-) -> Result<Bindings, String> {
-    let (alternate, input) = if MIXED { (alternate, input) } else { (None, None) };
     if patterns.is_empty() {
-        return Ok(input.unwrap_or_else(|| Bindings::unsorted(vec![], vec![Row::new()])));
+        return Ok(Bindings::unsorted(vec![], vec![Row::new()]));
     }
     // L1 dataset view: the conjunctive-flattening path calls this directly
     // (bypassing eval_bgp), so the empty-default short-circuit must be here too.
@@ -209,9 +196,26 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
     if !constraints.is_empty() {
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let bindings = eval_bgp_binary_from::<MIXED>(graph, &rewritten, pat_filters, alternate, input)?;
+        let bindings = eval_bgp_binary(graph, &rewritten, pat_filters)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
+    eval_bgp_binary_from::<false>(graph, patterns, pat_filters, None, None)
+}
+
+/// Runs the same greedy plan with an optional alternate index for one occurrence
+/// and an optional input table. Triple terms have already been decomposed.
+pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
+    input: Option<Bindings>,
+) -> Result<Bindings, String> {
+    let (alternate, mut input) = if MIXED {
+        (alternate, input)
+    } else {
+        (None, None)
+    };
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
     let alternate_for = |i| alternate.filter(|(index, _)| *index == i).map(|(_, store)| store);
@@ -289,12 +293,16 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
         .is_none_or(|b| b.rows.iter().flatten().all(|&id| id != NO_ID));
     let mut done = vec![false; prepared.len()];
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
-    let (mut result, mut cur_card, remaining) = if let Some(input) = input {
-        let rows = input.rows.len() as f64;
-        var_ndv.extend(input.vars.iter().cloned().map(|v| (v, rows)));
-        (input, rows, prepared.len())
+    // A preceding FILTER or NOT has already run. Its table participates in
+    // seed selection like any other relation, so a selective scan can lead.
+    let seed = goo_seed(&prepared);
+    let (mut result, mut cur_card, mut remaining) = if let Some(table) =
+        input.take_if(|table| table.rows.len() < prepared[seed].est)
+    {
+        let rows = table.rows.len() as f64;
+        var_ndv.extend(table.vars.iter().cloned().map(|v| (v, rows)));
+        (table, rows, prepared.len())
     } else {
-        let seed = goo_seed(&prepared);
         let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
         let result = scan_to_bindings_from(
             (graph, store_for(seed), |_| true),
@@ -313,8 +321,24 @@ pub(super) fn eval_bgp_binary_from<const MIXED: bool>(
         (result, rows, prepared.len() - 1)
     };
 
-    for _ in 0..remaining {
+    while remaining != 0 || input.is_some() {
+        // Join the deferred table once a key connects it to the plan. A
+        // disconnected table can wait until all scans have been joined.
+        if let Some(table) = input
+            .take_if(|table| remaining == 0 || table.vars.iter().any(|v| var_ndv.contains_key(v)))
+        {
+            result = join_bindings(table, result);
+            if result.rows.is_empty() {
+                break;
+            }
+            cur_card = result.rows.len() as f64;
+            for var in &result.vars {
+                var_ndv.entry(var.clone()).or_insert(cur_card);
+            }
+            continue;
+        }
         // Pick the connected candidate with the smallest estimated output.
+        remaining -= 1;
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
         done[i] = true;
