@@ -251,7 +251,7 @@ pub fn explain_plan(graph: &Graph, sparql: &str) -> Result<PlanNode, String> {
     let _view_scope = crate::view_scope(&active);
     let _query_base = exec::set_query_base(q.base_iri().map(|b| b.as_str()));
     let pattern = query_pattern(q);
-    Ok(plan_from_pattern(graph, pattern))
+    Ok(plan_from_pattern(graph, pattern, matches!(q, Query::Ask { .. })))
 }
 
 /// Builds a structured plan tree AND executes the query (SELECT / ASK only),
@@ -310,12 +310,14 @@ fn query_pattern(q: &Query) -> &spargebra::algebra::GraphPattern {
 /// cardinality estimate to conjunctive nodes (the only operators the planner sizes)
 /// — the same estimate the text EXPLAIN prints, computed by replaying the planner
 /// (`exec::bgp_estimate`).
-fn plan_from_pattern(graph: &Graph, p: &spargebra::algebra::GraphPattern) -> PlanNode {
+fn plan_from_pattern(graph: &Graph, p: &spargebra::algebra::GraphPattern, capped: bool) -> PlanNode {
     use spargebra::algebra::GraphPattern as G;
     if exec::is_conjunctive(p) {
+        let mut operator = exec::trace_label_pub(p);
+        let estimated = exec::bgp_estimate(graph, p, &[], capped, Some(&mut operator)).ok();
         return PlanNode {
-            operator: exec::trace_label_pub(p),
-            estimated: exec::bgp_estimate(graph, p).ok(),
+            operator,
+            estimated,
             actual: None,
             nanos: None,
             q_error: None,
@@ -323,6 +325,7 @@ fn plan_from_pattern(graph: &Graph, p: &spargebra::algebra::GraphPattern) -> Pla
         };
     }
     let label = exec::trace_label_pub(p);
+    let (first, second) = crate::explain::capped_inputs(p, capped);
     let children = match p {
         G::Filter { inner, .. }
         | G::Extend { inner, .. }
@@ -332,12 +335,10 @@ fn plan_from_pattern(graph: &Graph, p: &spargebra::algebra::GraphPattern) -> Pla
         | G::Reduced { inner }
         | G::Slice { inner, .. }
         | G::OrderBy { inner, .. }
-        | G::Group { inner, .. } => vec![plan_from_pattern(graph, inner)],
-        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
-            vec![plan_from_pattern(graph, left), plan_from_pattern(graph, right)]
-        }
-        G::LeftJoin { left, right, .. } => {
-            vec![plan_from_pattern(graph, left), plan_from_pattern(graph, right)]
+        | G::Group { inner, .. } => vec![plan_from_pattern(graph, inner, first)],
+        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right }
+        | G::LeftJoin { left, right, .. } => {
+            vec![plan_from_pattern(graph, left, first), plan_from_pattern(graph, right, second)]
         }
         _ => Vec::new(),
     };

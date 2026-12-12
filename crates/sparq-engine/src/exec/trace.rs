@@ -76,6 +76,16 @@ pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
     });
 }
 
+/// Attach the resolved probes to the current BGP in both ANALYZE formats.
+#[cfg(feature = "value-join")]
+pub(super) fn literal_seed(graph: &super::Graph, plan: &super::eqjoin::LiteralSeed) {
+    NODES.with_borrow_mut(|nodes| {
+        if let Some(node) = nodes.last_mut() {
+            plan.describe(graph, &mut node.label);
+        }
+    });
+}
+
 /// Records the planner's estimated output cardinality for the node opened at
 /// `idx` (called by `eval_graph_pattern_traced` only when the BGP estimate is
 /// computed). Separate from [`exit`] so the estimate is captured at ENTER time,

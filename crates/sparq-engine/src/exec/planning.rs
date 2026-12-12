@@ -29,7 +29,7 @@ pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<V
     prepare_bgp_seeded(graph, patterns, &[])
 }
 
-pub(super) fn prepare_bgp_seeded(
+pub(crate) fn prepare_bgp_seeded(
     graph: &Graph,
     patterns: &[TriplePattern],
     seeds: &[(&Variable, Id)],
@@ -53,27 +53,23 @@ pub(super) fn prepare_bgp_seeded(
 }
 
 /// The planner's estimated FINAL output cardinality of a conjunctive (BGP) subtree —
-/// the same number the EXPLAIN dry-run prints as the last `est N rows`, computed by
+/// the sum of the final estimates for the plans in text EXPLAIN, computed by
 /// REPLAYING the GOO loop (`goo_seed` → `goo_pick`) without executing anything. Used
 /// only by the structured EXPLAIN (`explain-json`) to attach the BGP node's estimate
 /// next to its ANALYZE actual-row count so the q-error is the engine's own estimate
 /// vs reality (not a re-derived number). Returns `0.0` for an empty/unsatisfiable BGP.
 /// sq-u4lgr
 #[cfg(feature = "explain-json")]
-pub(crate) fn bgp_estimate(graph: &Graph, p: &GraphPattern) -> Result<f64, String> {
-    bgp_estimate_seeded(graph, p, &[])
-}
-
-#[cfg(feature = "explain-json")]
-pub(super) fn bgp_estimate_seeded(
+pub(crate) fn bgp_estimate(
     graph: &Graph,
     p: &GraphPattern,
     seeds: &[(&Variable, Id)],
+    _capped: bool,
+    _dry_label: Option<&mut String>,
 ) -> Result<f64, String> {
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
-    let _ = &filters; // selectivity of post-join filters is not modelled (matches the dry run).
     if patterns.is_empty() {
         return Ok(0.0);
     }
@@ -87,22 +83,44 @@ pub(super) fn bgp_estimate_seeded(
         // bound the q-error treats like any other estimate).
         return Ok(prepared.iter().map(|p| p.est).min().unwrap_or(0) as f64);
     }
-    let mut cs_ctx = CsCtx::new(&prepared);
-    let seed = goo_seed(&prepared);
+    #[cfg(feature = "value-join")]
+    if !_capped && seeds.is_empty() && !filters.is_empty() && !budget::active() {
+        let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
+        if let Some(plan) = literal_seed_plan(graph, &patterns, &pat_filters, &residual)? {
+            if let Some(label) = _dry_label {
+                plan.describe(graph, label);
+            }
+            if let Some(ids) = plan.direct_ids() {
+                let mut total = 0.0;
+                for &id in ids {
+                    let bound = prepare_bgp_seeded(graph, &patterns, &[(plan.var, id)])?;
+                    total += estimate_binary(graph, &bound);
+                }
+                return Ok(total);
+            }
+        }
+    }
+    Ok(estimate_binary(graph, &prepared))
+}
+
+#[cfg(feature = "explain-json")]
+fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
+    let mut cs_ctx = CsCtx::new(prepared);
+    let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
     cs_ctx.note_done(seed);
-    record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
+    record_pattern_ndv(graph, prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
     for _ in 2..=prepared.len() {
-        let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        let (i, new_card, _connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
         done[i] = true;
         cs_ctx.note_done(i);
-        record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
+        record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    Ok(cur_card.max(0.0))
+    cur_card.max(0.0)
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.

@@ -2633,7 +2633,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate_seeded(_graph, p, _seeds) {
+        if let Ok(est) = bgp_estimate(_graph, p, _seeds, false, None) {
             trace::set_est(idx, est);
         }
     }
@@ -2910,16 +2910,20 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
-        // (sq-5zf8i / §A4) Acyclic BGP: run the Yannakakis full-semijoin
-        // prepass before the binary join when the opt-in `yannakakis` feature is on
-        // (it internally cost-gates + falls back to `eval_bgp_binary`, threading the
-        // same pushed-down `pat_filters` through the materialising scans so the result
-        // — and the FILTER semantics — are identical). OFF by default => the next line
-        // is the only code that compiles, byte-identical to before.
-        #[cfg(feature = "yannakakis")]
-        let bound = eval_bgp_yannakakis(graph, patterns, &pat_filters)?;
-        #[cfg(not(feature = "yannakakis"))]
-        let bound = eval_bgp_binary(graph, patterns, &pat_filters)?;
+        // Only seed from residual equalities. The ordinary numeric and temporal
+        // pushdowns keep their scan filters, and every seed gets an exact recheck.
+        #[cfg(feature = "value-join")]
+        let seeded = eqjoin::try_literal_seed(graph, local, patterns, &pat_filters, &residual)?;
+        #[cfg(not(feature = "value-join"))]
+        let seeded = None;
+        let bound = match seeded {
+            Some(b) => b,
+            // The optional Yannakakis prepass cost-gates the unseeded binary join.
+            #[cfg(feature = "yannakakis")]
+            None => eval_bgp_yannakakis(graph, patterns, &pat_filters)?,
+            #[cfg(not(feature = "yannakakis"))]
+            None => eval_bgp_binary(graph, patterns, &pat_filters)?,
+        };
         (bound, residual)
     } else {
         (eval_bgp(graph, patterns)?, filters)

@@ -311,6 +311,8 @@ pub(super) fn eval_bgp_binary_seeded(
     // but defer products until all the selective joins have run.
     let mut completed = Vec::new();
     for _ in 1..prepared.len() {
+        #[cfg(all(test, feature = "value-join"))]
+        eqjoin::observe_intermediate(result.rows.len());
         // Pick the connected candidate with the smallest estimated output.
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;

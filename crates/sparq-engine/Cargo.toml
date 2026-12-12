@@ -361,10 +361,11 @@ algebra-rewrite = []
 # the `numeric_value` cache's f64 for numerics, value for strings/lang-tagged/booleans),
 # value-comparable temporals and triple terms pair through the EXACT evaluator, and the
 # original FILTER is re-applied verbatim over the joined rows as the exact recheck (key
-# collisions eliminated by the same sq-lr2ii machinery that runs today). Anything not
-# provably eligible — non-total filter expressions (function calls), quoted-triple patterns,
-# an armed budget or zk trace, no cross-component equality conjunct — DECLINES to the
-# verbatim path. OPT-IN and OFF by default: when off, zero of this code compiles and the
+# collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
+# hash join requires a cross-component equality. Separately, a mandatory residual literal
+# equality can seed indexed scans of one or two patterns. Both paths decline non-total
+# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
 # [GPT-5.6] (sq-lsp7k.3.1) Programmatic full-path enumeration over one predicate.
