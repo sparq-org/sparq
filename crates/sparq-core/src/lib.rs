@@ -9813,12 +9813,21 @@ fn turtle_keyword(bytes: &[u8], kw: &[u8]) -> bool {
 
 #[cfg(feature = "parallel")]
 fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
-    turtle_keyword(&bytes[k..], b"prefix") || turtle_keyword(&bytes[k..], b"base")
+    let rest = &bytes[k..];
+    match rest.first() {
+        Some(b'p' | b'P') => turtle_keyword(rest, b"prefix"),
+        Some(b'b' | b'B') => turtle_keyword(rest, b"base"),
+        Some(b'v' | b'V') => {
+            rest.len() > 7
+                && rest[..7].eq_ignore_ascii_case(b"version")
+                && matches!(rest[7], b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'"' | b'\'')
+        }
+        _ => false,
+    }
 }
 
-/// (T3) Delimit a SPARQL-style `PREFIX`/`BASE` directive starting at `start` (which
-/// [`is_sparql_directive_start`] has already confirmed). Unlike a statement or an `@`-directive,
-/// the SPARQL form has **no `.` terminator** — it ends right after the closing `>` of its single
+/// Delimit a SPARQL-style directive recognized by [`is_sparql_directive_start`].
+/// Defer `VERSION` to the serial parser. A `PREFIX` or `BASE` directive ends at the closing `>` of its
 /// `IRIREF` (the last token of both `BASE <iri>` and `PREFIX pname: <iri>`). Returns the offset
 /// just past that `>`, or `None` (→ caller falls back to serial) if the directive is malformed or
 /// truncated, in which case the serial oxttl parser produces the rejection.
@@ -9837,12 +9846,12 @@ fn is_sparql_directive_start(bytes: &[u8], k: usize) -> bool {
 #[cfg(feature = "parallel")]
 fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
-    // Past the keyword: `PREFIX` is 6 bytes, `BASE` is 4. `is_sparql_directive_start` guarantees
-    // one of them matches at `start` followed by a token boundary.
-    let kw_len = if bytes[start..].len() >= 6 && bytes[start..start + 6].eq_ignore_ascii_case(b"prefix") {
-        6
-    } else {
-        4 // base
+    let kw_len = match bytes[start] {
+        b'p' | b'P' => 6,
+        b'b' | b'B' => 4,
+        // VERSION ends in a string. Looking for an IRI or dot here could
+        // swallow the next directive, so leave this document to the parser.
+        _ => return None,
     };
     // Skip whitespace/comments up to the IRIREF (for PREFIX the PNAME_NS sits in between; we
     // don't need to validate it — the only `<` before the directive's own IRIREF is that IRIREF,
@@ -9871,7 +9880,8 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// `.` (one followed by whitespace/EOF/comment, i.e. not a decimal point or PN_LOCAL dot),
 /// skipping over IRIs `<...>`, string literals (all four quote forms, with `\` escapes), and
 /// `#` comments. Returns the offset just past the `.`, or `None` if EOF is reached first
-/// (malformed/incomplete → caller falls back to the serial parser).
+/// (malformed/incomplete → caller falls back to the serial parser). In TriG
+/// a block's last dot is optional. Leave the closing brace for the block scanner.
 ///
 /// Blank-node syntax (`[...]` property lists, `(...)` collections, `_:` labels) needs no
 /// special handling here: in VALID Turtle a `.` followed by whitespace/EOF/`#` cannot occur
@@ -9882,16 +9892,23 @@ fn next_sparql_directive_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// [`parse_turtle_chunked`] redoes the document serially.) See [`turtle_chunks`] for why
 /// chunk-independent parsing of the blank nodes themselves is sound.
 #[cfg(feature = "parallel")]
-fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
+fn next_terminator<const TRIG: bool>(bytes: &[u8], start: usize) -> Option<usize> {
     let n = bytes.len();
     let mut i = start;
     let mut bound = start;
     while i < n {
-        // Search the two sets of special bytes in linear time. Bound the quote/escape
-        // search by the next dot, IRI or comment. Keep that bound across earlier
-        // strings and escapes so a long object list never rescans the same tail.
+        // Keep the bound across earlier strings and escapes. TriG must
+        // include braces in this first search to avoid repeatedly scanning
+        // past the end of each block in a run of dotless blocks.
         if i >= bound {
-            bound = memchr::memchr3(b'.', b'<', b'#', &bytes[i..]).map_or(n, |off| i + off);
+            let offset = if TRIG {
+                bytes[i..]
+                    .iter()
+                    .position(|b| matches!(b, b'.' | b'<' | b'#' | b'{' | b'}'))
+            } else {
+                memchr::memchr3(b'.', b'<', b'#', &bytes[i..])
+            };
+            bound = offset.map_or(n, |off| i + off);
             #[cfg(test)]
             tests::TURTLE_SEARCH_BYTES
                 .set(tests::TURTLE_SEARCH_BYTES.get() + (bound - i) + usize::from(bound < n));
@@ -9899,6 +9916,10 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
         i = memchr::memchr3(b'"', b'\'', b'\\', &bytes[i..bound]).map_or(bound, |off| i + off);
         match *bytes.get(i)? {
             b'#' => i = skip_ws_comments(bytes, i),
+            // Only {| and |} delimit RDF 1.2 annotations. A plain opening
+            // brace here means we missed a graph header.
+            b'{' if TRIG && bytes.get(i + 1) != Some(&b'|') => return None,
+            b'}' if TRIG && i > start && bytes[i - 1] != b'|' => return Some(i),
             // Scan the contents of RDF 1.2 triple terms normally. Their first
             // `>` might be inside a string, not the end of an IRI.
             b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
@@ -9944,7 +9965,8 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
                     // include that statement in the replayed directive span.
                     _ if bytes[start] == b'@'
                         && i > start
-                        && (bytes[i - 1] == b'>' || bytes[i - 1].is_ascii_whitespace()) =>
+                        && (matches!(bytes[i - 1], b'>' | b'"' | b'\'')
+                            || bytes[i - 1].is_ascii_whitespace()) =>
                     {
                         return Some(i + 1);
                     }
@@ -9992,8 +10014,7 @@ fn next_terminator(bytes: &[u8], start: usize) -> Option<usize> {
 ///   [`next_sparql_directive_end`]. (An invalid trailing `.` is left in the stream so the per-chunk
 ///   oxttl parse still rejects it — see that fn.)
 ///
-/// Still bails (→ serial): anything the scanner cannot cleanly delimit (a truncated/malformed
-/// directive or statement, which the serial oxttl parser then rejects).
+/// The scanner defers `VERSION` and any unit it cannot cleanly delimit to the serial parser.
 ///
 /// BLANK NODES do not force a serial fallback. (They used to bail this function out — and 42
 /// `_:` labels among the 1.5 M statements of the real Wikidata slice silently forfeited the
@@ -10050,7 +10071,7 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
             continue;
         }
         let is_directive = bytes[j] == b'@';
-        let end = next_terminator(bytes, j)?;
+        let end = next_terminator::<false>(bytes, j)?;
         if is_directive {
             dirs.push((j, end));
         } else {
@@ -10259,11 +10280,16 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
             // ── Inside a block: statements terminated by `.`, or the closing `}`. ──────────────
             Some(label) => {
                 if bytes[j] == b'}' {
+                    // Only statements carry their block's label into a chunk.
+                    // An empty named block still needs its label validated.
+                    if label.is_some() && stmts.last().and_then(|s| s.graph) != label {
+                        return None;
+                    }
                     cur_graph = None;
                     j = skip_ws_comments(bytes, j + 1);
                     continue;
                 }
-                let end = next_terminator(bytes, j)?;
+                let end = next_terminator::<true>(bytes, j)?;
                 stmts.push(TrigStmt { start: j, end, graph: label, dirs_before: dirs.len() });
                 j = skip_ws_comments(bytes, end);
             }
@@ -10278,7 +10304,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                 match bytes[j] {
                     // `@prefix` / `@base`: a `.`-terminated directive span.
                     b'@' => {
-                        let end = next_terminator(bytes, j)?;
+                        let end = next_terminator::<true>(bytes, j)?;
                         dirs.push((j, end));
                         j = skip_ws_comments(bytes, end);
                     }
@@ -10315,7 +10341,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                                 continue;
                             }
                         }
-                        let end = next_terminator(bytes, j)?;
+                        let end = next_terminator::<true>(bytes, j)?;
                         stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
@@ -10325,7 +10351,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
                     // can never legally follow such a subject — if one did, the chunk would fail to
                     // re-parse and the loader would fall back to serial.)
                     _ => {
-                        let end = next_terminator(bytes, j)?;
+                        let end = next_terminator::<true>(bytes, j)?;
                         stmts.push(TrigStmt { start: j, end, graph: None, dirs_before: dirs.len() });
                         j = skip_ws_comments(bytes, end);
                     }
@@ -11538,7 +11564,7 @@ mod tests {
         // A dot inside a literal defeats the cheap decline. The full scan
         // still needs to find the correct terminator in linear work.
         let doc = format!("<s> <p> \".\", {list}\"z\" .");
-        assert_eq!(next_terminator(doc.as_bytes(), 0), Some(doc.len()));
+        assert_eq!(next_terminator::<false>(doc.as_bytes(), 0), Some(doc.len()));
         let searched = TURTLE_SEARCH_BYTES.get();
         // Count bytes up to each first-pass match. The final dot should be
         // found just once, even when the list has no other punctuation of interest.
@@ -11811,12 +11837,17 @@ mod tests {
     }
 
     #[cfg(feature = "parallel")]
-    #[test]
-    fn parallel_turtle_comment_line_endings_preserve_rows() {
-        let pool = rayon::ThreadPoolBuilder::new()
+    fn two_worker_pool() -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
             .num_threads(2)
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_comment_line_endings_preserve_rows() {
+        let pool = two_worker_pool();
         for eol in ["\r", "\n", "\r\n"] {
             let doc = format!(
                 "#{}\n<urn:a> <urn:p> <urn:o> .\n<urn:b> <urn:p> <urn:o> .\n\
@@ -11838,6 +11869,52 @@ mod tests {
         }
     }
 
+    #[cfg(all(feature = "parallel", not(feature = "native-ttl")))]
+    #[test]
+    fn parallel_turtle_version_preserves_following_base() {
+        let pool = two_worker_pool();
+        // The cut falls just after item250. An earlier @version abutting
+        // a statement must not replay that statement in the second chunk.
+        for (change, directives) in [
+            (250, "\nVERSION \"1.2\"\nBASE <https://other.org/>\n"),
+            (250, "vErSiOn'1.2' BASE <https://other.org/>\n"),
+            (
+                250,
+                "\nVERSION# comment\n\"1.2\"\nBASE <https://other.org/>\n",
+            ),
+            (100, "\nBASE <https://other.org/>\n@version \"1.2\"."),
+        ] {
+            let mut doc = String::from("BASE <https://example.org/>");
+            for i in 0..500 {
+                let gap = if i == change { directives } else { "\n" };
+                doc.push_str(&format!("{gap}<item{i}> <p> <q> ."));
+            }
+            doc.push_str("\n<urn:s> <urn:p> <urn:o> .\n");
+            let (dict, rows) = pool.install(|| Graph::parse_to_triples(&doc, "ttl").unwrap());
+            assert_eq!(rows.len(), 501);
+            for (i, row) in rows[..500].iter().enumerate() {
+                let base = if i < change {
+                    "https://example.org/"
+                } else {
+                    "https://other.org/"
+                };
+                assert_eq!(
+                    row.map(|id| dict.term(id)),
+                    [
+                        iri(&format!("{base}item{i}")),
+                        iri(&format!("{base}p")),
+                        iri(&format!("{base}q"))
+                    ],
+                    "{directives:?} at item {i}"
+                );
+            }
+            assert_eq!(
+                rows[500].map(|id| dict.term(id)),
+                ["urn:s", "urn:p", "urn:o"].map(iri)
+            );
+        }
+    }
+
     // Observe successful merges on the calling pool thread. Equality alone would
     // also pass if the public loader always ran serially or retried every chunk.
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
@@ -11854,31 +11931,24 @@ mod tests {
              <b> <p> <o> .\n<c> <p> <o> .\n",
             "x".repeat(530_000)
         );
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap()
-            .install(|| {
-                TURTLE_MERGED_CHUNKS.set(0);
-                let (dict, rows) =
-                    Graph::parse_to_triples_with_base(&doc, "ttl", "https://example.org/dir/doc")
-                        .unwrap();
-                assert_eq!(TURTLE_MERGED_CHUNKS.get(), 2);
-                assert_eq!(rows.len(), 3);
-                assert_eq!(
-                    dict.term(rows[2][0]),
-                    iri("https://example.org/dir/after/c")
-                );
-            });
+        two_worker_pool().install(|| {
+            TURTLE_MERGED_CHUNKS.set(0);
+            let (dict, rows) =
+                Graph::parse_to_triples_with_base(&doc, "ttl", "https://example.org/dir/doc")
+                    .unwrap();
+            assert_eq!(TURTLE_MERGED_CHUNKS.get(), 2);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(
+                dict.term(rows[2][0]),
+                iri("https://example.org/dir/after/c")
+            );
+        });
     }
 
     #[cfg(all(feature = "parallel", feature = "native-ttl"))]
     #[test]
     fn parallel_turtle_with_base_matches_native_serial() {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
+        let pool = two_worker_pool();
         let mut seed = 0x3075_5eed_u32;
         let mut random = || {
             seed ^= seed << 13;
@@ -11930,10 +12000,7 @@ mod tests {
         let large = "<s> <p> <o> .\n".repeat(48_000);
         let single = format!("#{}\n<> <p> <o> .", "x".repeat(600_000));
         let ambiguous = format!("<> <p> <o> .BASE <child/>\n{large}");
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
+        let pool = two_worker_pool();
         pool.install(|| {
             // Positive control for the same pool and the same public entry point.
             TURTLE_MERGED_CHUNKS.set(0);
@@ -12682,6 +12749,83 @@ mod tests {
         assert_eq!(canon_dataset(&pub_g), canon_dataset(&ser), "public load_dataset must equal serial");
     }
 
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_trig_block_end_preserves_graph_and_base() {
+        let pool = two_worker_pool();
+        let check = |doc: &str| {
+            let serial = Graph::load_dataset_serial(doc, "trig").unwrap();
+            let loaded = pool.install(|| Graph::load_dataset(doc, "trig").unwrap());
+            let names = |g: &Graph| g.named().iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+            assert_eq!(names(&loaded), names(&serial));
+            assert_eq!(canon_dataset(&loaded), canon_dataset(&serial));
+            let chunks = trig_chunks(doc.as_bytes(), 2).unwrap();
+            assert!(chunks.len() > 1 && chunks.iter().all(|c| parse_trig_chunk(c).is_ok()));
+        };
+        for end in ["}", ".}", ". }", "# } .\n}"] {
+            check(&format!(
+                "BASE<https://example.org/>\n<a> {{ <x> <p> <o> {end}\n\
+                 BASE <https://other.org/>\n<b> {{ <y> <p> <o> . }}\n<c> {{ <z> <p> <o> . }}"
+            ));
+        }
+        // Only the last brace ends the first block. Split the next block across workers.
+        let mut doc = String::from(
+            "BASE<https://example.org/>\nGRAPH <a> { <x> <p> \"}\" ~ <r> {| <q> <o> |} }\n<b> {\n",
+        );
+        for i in 0..600 {
+            doc.push_str(&format!("<b{i}> <p> <o> .\n"));
+        }
+        doc.push('}');
+        check(&doc);
+
+        // No dot or IRI bounds the scan in a run of prefixed, dotless blocks.
+        let mut doc = String::from("PREFIX : <https://example.org/>\n");
+        for i in 0..100 {
+            doc.push_str(&format!(":g {{ :s{i} :p :o }}\n"));
+        }
+        TURTLE_SEARCH_BYTES.set(0);
+        assert!(trig_chunks(doc.as_bytes(), 2).is_some());
+        let searched = TURTLE_SEARCH_BYTES.get();
+        assert!(
+            (100..=doc.len()).contains(&searched),
+            "searched {searched} bytes"
+        );
+        check(&doc);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_trig_version_preserves_following_base() {
+        let doc = "BASE<https://example.org/>\n<a> { <x> <p> <o> . }\n\
+                   VERSION \"1.2\" BASE <https://other.org/>\n\
+                   <s> <p> <o> .\n<b> { <y> <p> <o> . }";
+        let serial = Graph::load_dataset_serial(doc, "trig").unwrap();
+        let loaded = two_worker_pool().install(|| Graph::load_dataset(doc, "trig").unwrap());
+        assert_eq!(canon_dataset(&loaded), canon_dataset(&serial));
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_trig_validates_empty_graph_labels() {
+        let pool = two_worker_pool();
+        let prefix = "BASE<https://example.org/>\n<a> { <x> <p> <o> . }\n<b> { <y> <p> <o> . }\n";
+        for block in [
+            "missing:g {}",
+            "GRAPH <bad iri> { # empty\n }",
+            "<valid> {}",
+        ] {
+            let doc = format!("{prefix}{block}");
+            let serial = Graph::load_dataset_serial(&doc, "trig");
+            let loaded = pool.install(|| Graph::load_dataset(&doc, "trig"));
+            assert_eq!(serial.is_ok(), block == "<valid> {}");
+            assert_eq!(
+                loaded.as_ref().map(canon_dataset),
+                serial.as_ref().map(canon_dataset),
+                "{block}"
+            );
+        }
+    }
+
     /// (sq-tonhr.2) `load_dataset_with_base` — the DATASET companion to
     /// `load_str_with_base` — must resolve a TriG document's relative IRIs (subjects, objects
     /// AND graph names) against the given base while preserving named graphs, ignore the base
@@ -12740,10 +12884,7 @@ mod tests {
             "<urn:a> { <urn:s> <urn:p> <urn:o> . }\n<urn:b> { <urn:s> <urn:p> <urn:o> . }\nBASE<bad iri>",
             "<urn:a> { <urn:s> <urn:p> <urn:o> . }\n<urn:b> <urn:p> <urn:o> .@base invalid .",
         ];
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
-            .build()
-            .unwrap();
+        let pool = two_worker_pool();
         for src in cases {
             let serial_err = Graph::load_dataset_serial(src, "trig").is_err();
             let public_err = pool.install(|| Graph::load_dataset(src, "trig").is_err());
@@ -13060,7 +13201,7 @@ mod tests {
             // From every start offset, not just 0 — turtle_chunks resumes mid-buffer.
             for start in 0..=b.len() {
                 assert_eq!(
-                    next_terminator(b, start),
+                    next_terminator::<false>(b, start),
                     scalar(b, start),
                     "case {k} {c:?} at start {start}"
                 );
