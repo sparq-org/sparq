@@ -17,26 +17,17 @@ pub(crate) struct Prepared {
 }
 
 impl Prepared {
+    /// The bind crossover for a pattern with one shared variable.
+    #[inline]
+    pub(super) fn prefer_bind(&self, rows: usize) -> bool {
+        rows.saturating_mul(8) < self.est
+    }
+
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
     #[inline]
     pub(crate) fn var_pos(&self, v: &Variable) -> Option<usize> {
         self.pos_vars.iter().position(|pv| pv.as_ref() == Some(v))
     }
-}
-
-/// For patterns with distinct slots, a single common key and otherwise
-/// private variables make the matches independent once the key is bound.
-pub(super) fn star_center<'a>(
-    patterns: impl ExactSizeIterator<Item = &'a [Option<Variable>; 3]>,
-) -> Option<&'a Variable> {
-    let count = patterns.len();
-    let mut occurrences = FxHashMap::default();
-    for var in patterns.flatten().flatten() {
-        *occurrences.entry(var).or_insert(0usize) += 1;
-    }
-    let mut shared = occurrences.into_iter().filter(|(_, n)| *n > 1);
-    let (key, n) = shared.next()?;
-    (n == count && shared.next().is_none()).then_some(key)
 }
 
 /// Prepares every pattern of a BGP for planning (constant resolution + estimates).
@@ -371,46 +362,37 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
     }
 }
 
-/// Every top-level conjunct must be true for a FILTER row to survive.
-/// Extract only those conjuncts, leaving expressions under OR or NOT intact.
-#[cfg(any(feature = "value-join", feature = "dp-planner"))]
-pub(super) fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
-    match e {
-        Expression::And(a, b) => {
-            let mut v = top_conjuncts(a);
-            v.extend(top_conjuncts(b));
-            v
-        }
-        other => vec![other],
-    }
-}
-
 // ---- (sq-iywur) DP join-order planner bridge -----------------------
+//
+// DPccp chooses the same tree for both executors. Only an unrestricted
+// top-level projection over a plain BGP can opt into indexed execution.
 
-/// Plan a connected, satisfiable BGP. A decline returns control to GOO.
-/// The sort columns are indexed by original pattern, like the filters.
+/// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
+/// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
+/// patterns are assumed already satisfiable (the caller short-circuits an
+/// unsatisfiable BGP before this point).
 #[cfg(feature = "dp-planner")]
-pub(super) fn plan_bgp_dp(
+pub(super) fn eval_bgp_dp(
     graph: &Graph,
     prepared: &[Prepared],
     pat_filters: &[Option<(usize, ScanCmp)>],
     cfg: crate::dp::DpConfig,
-    predicates: &[&Expression],
-) -> Option<(crate::dp::JoinTree, Vec<Option<usize>>)> {
+    plain_select: bool,
+) -> Option<Result<Bindings, String>> {
     let n = prepared.len();
-    if !crate::dp::eligible(n, cfg.max_subgraphs) {
+    if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern
     // distinct-value estimate (the join-selectivity input the greedy planner uses).
-    let mut var_idx: FxHashMap<&Variable, usize> = FxHashMap::default();
+    let mut var_idx: FxHashMap<Variable, usize> = FxHashMap::default();
     let mut var_pats: Vec<u64> = Vec::new();
     let mut var_ndv: Vec<Vec<(usize, f64)>> = Vec::new();
     for (p, prep) in prepared.iter().enumerate() {
         for (pos, ov) in prep.pos_vars.iter().enumerate() {
             if let Some(v) = ov {
                 let ndv = pattern_var_ndv(graph, &prep.id_pat, pos, prep.est);
-                let k = *var_idx.entry(v).or_insert_with(|| {
+                let k = *var_idx.entry(v.clone()).or_insert_with(|| {
                     var_pats.push(0);
                     var_ndv.push(Vec::new());
                     var_pats.len() - 1
@@ -426,40 +408,20 @@ pub(super) fn plan_bgp_dp(
             }
         }
     }
-    let mask = |v: &Variable| var_idx.get(v).map(|&k| var_pats[k]);
-    let edges = predicates
-        .iter()
-        .map(|e| dp_predicates::predicate(e, &mask))
-        .collect::<Option<Vec<_>>>()?;
+    // A variable present in k leaves crosses exactly k - 1 splits of
+    // any binary tree. A connected DP tree has n - 1 splits, each sharing
+    // at least one variable. Equality rules out every multi-key split.
+    let single_key = plain_select
+        && var_pats.iter().map(|m| m.count_ones() as usize - 1).sum::<usize>() == n - 1
+        && prepared.iter().all(|p| distinct_pattern_vars(&p.pos_vars));
     let est: Vec<f64> = prepared.iter().map(|p| p.est as f64).collect();
-    let mut qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
-    // Check the natural edges before adding comparisons. Reuse the planner's
-    // variable masks instead of building a separate component map.
-    if !edges.is_empty() && qg.is_connected((1u64 << n) - 1) {
-        return None;
+    let qg = crate::dp::QueryGraph::build(est, var_pats, var_ndv);
+    let tree = crate::dp::plan(&qg, cfg.max_subgraphs)?;
+    if single_key {
+        Some(eval_plain_tree(graph, prepared, &tree))
+    } else {
+        Some(Ok(eval_join_tree(graph, prepared, &tree, pat_filters)))
     }
-    qg.predicates = edges;
-    // A pushed predicate fixes the scan order even when its column is
-    // private to this pattern. Restrict the orders offered to the parent.
-    for (i, filter) in pat_filters.iter().enumerate() {
-        if let Some((pos, _)) = filter {
-            let forced = prepared[i].pos_vars[*pos].as_ref().map(|v| var_idx[v]);
-            qg.orders[i].retain(|k| Some(*k) == forced);
-        }
-    }
-    let plan = crate::dp::plan(&qg, cfg.max_subgraphs)?;
-    let sort_cols = prepared
-        .iter()
-        .zip(plan.sort_vars)
-        .map(|(p, key)| {
-            key.and_then(|k| {
-                p.pos_vars
-                    .iter()
-                    .position(|v| v.as_ref().is_some_and(|v| var_idx[v] == k))
-            })
-        })
-        .collect();
-    Some((plan.tree, sort_cols))
 }
 
 // ---- (sq-7d3dj.30.14) membership-cluster pre-materialisation ---------
@@ -506,62 +468,121 @@ pub(super) fn eval_bgp_cluster(
     Ok(join_bindings(cluster, rest))
 }
 
-/// Preserve the DP splits. At a leaf pair, scan the cheaper pattern first.
-/// At a leaf/subtree join, the subtree drives the leaf regardless of which
-/// side DPccp enumerated first. Only keyless comparisons need both inputs
-/// materialized before joining.
+/// Run a connected DP tree with exactly one shared variable at each split.
+/// Orient a leaf pair by estimated size. A subtree always drives a sibling
+/// leaf, so a selective result can probe the index without scanning that leaf.
 #[cfg(feature = "dp-planner")]
-pub(super) fn eval_bgp_dp(
+fn eval_plain_tree(
     graph: &Graph,
     prepared: &[Prepared],
     tree: &crate::dp::JoinTree,
-    sort_cols: &[Option<usize>],
-    pat_filters: &[Option<(usize, ScanCmp)>],
-    predicates: Option<(&LocalVocab, &[&Expression])>,
 ) -> Result<Bindings, String> {
-    use crate::dp::JoinTree::{Join, Leaf, Theta};
-    let eval = |child| eval_bgp_dp(graph, prepared, child, sort_cols, pat_filters, predicates);
-    let filter = |i: usize| pat_filters.get(i).copied().flatten();
-    let (l, r, indices) = match tree {
-        Leaf(i) => return Ok(scan_seed(graph, &prepared[*i], sort_cols[*i], filter(*i))),
-        Join(l, r, indices) => (l.as_ref(), r.as_ref(), indices),
-        Theta(l, r, indices) => {
-            let (local, exprs) = predicates.expect("predicate plan has expressions");
-            let left = eval(l)?;
-            if left.rows.is_empty() {
-                return Ok(left);
-            }
-            return dp_predicates::join(graph, local, left, eval(r)?, indices, exprs);
+    use crate::dp::JoinTree::{Join, Leaf};
+    let Join(l, r) = tree else {
+        unreachable!("leaf scans are handled at their parent")
+    };
+    #[cfg(test)]
+    bind_join_run_grouping::observe_dp_join(true);
+    let eval = |child| eval_plain_tree(graph, prepared, child);
+    let (driver, p) = match (l.as_ref(), r.as_ref()) {
+        (Leaf(i), Leaf(j)) => {
+            let (a, b) = (&prepared[*i], &prepared[*j]);
+            let (p, rhs) = if a.est <= b.est { (a, b) } else { (b, a) };
+            let sort = p
+                .pos_vars
+                .iter()
+                .position(|v| v.as_ref().is_some_and(|v| rhs.var_pos(v).is_some()));
+            let seed = scan_to_bindings(
+                graph,
+                &p.id_pat,
+                &p.pos_vars,
+                sort,
+                None,
+                None,
+                #[cfg(feature = "semijoin-bitmap")]
+                None,
+            );
+            (seed, rhs)
         }
+        (Leaf(i), child) | (child, Leaf(i)) => (eval(child)?, &prepared[*i]),
+        (left, right) => return Ok(join_dp_inputs(eval(left)?, eval(right)?)),
     };
-    let (driver, other) = match (l, r) {
-        (Leaf(i), Leaf(j)) if prepared[*i].est <= prepared[*j].est => (l, r),
-        (Leaf(_), _) => (r, l),
-        _ => (l, r),
-    };
-    let left = eval(driver)?;
-    if left.rows.is_empty() {
-        return Ok(left);
+    let (col, pos) = driver
+        .vars
+        .iter()
+        .enumerate()
+        .find_map(|(col, v)| p.var_pos(v).map(|pos| (col, pos)))
+        .expect("connected split");
+    if p.prefer_bind(driver.rows.len()) {
+        return bind_join(graph, driver, &p.id_pat, &p.pos_vars, col, pos, None);
     }
-    let mut joined = match other {
-        Leaf(i) => join_pattern(graph, left, &prepared[*i], filter(*i))?,
-        Join(..) | Theta(..) => {
-            let right = eval(other)?;
-            if right.rows.is_empty() {
-                return Ok(right);
-            }
-            join_connected(left, right)?
-        }
+    let ordered = driver.sorted_by.as_ref() == Some(&driver.vars[col]);
+    // A balanced merge with unique driver keys gains little from
+    // building a membership set as large as the scan itself.
+    #[cfg(feature = "semijoin-bitmap")]
+    let keys = if ordered
+        && driver.rows.len() >= p.est
+        && driver.rows.windows(2).all(|w| w[0][col] < w[1][col])
+    {
+        None
+    } else {
+        crate::semijoin::KeyFilter::build(driver.rows.iter().map(|r| r[col]))
     };
-    // Both join paths have charged the complete intermediate. A comparison
-    // may discard rows, but must never hide an over-budget join.
-    if !indices.is_empty() {
-        let (local, exprs) = predicates.expect("predicate plan has expressions");
-        for &i in indices {
-            apply_filter(graph, local, &mut joined, exprs[i])?;
+    let other = scan_to_bindings(
+        graph,
+        &p.id_pat,
+        &p.pos_vars,
+        ordered.then_some(pos),
+        None,
+        None,
+        #[cfg(feature = "semijoin-bitmap")]
+        keys.as_ref().map(|k| (pos, k)),
+    );
+    Ok(join_dp_inputs(driver, other))
+}
+
+#[cfg(feature = "dp-planner")]
+fn join_dp_inputs(driver: Bindings, other: Bindings) -> Bindings {
+    // Compact indexes can decline a requested scan order.
+    match driver.sorted_by.as_ref() {
+        Some(key) if other.sorted_by.as_ref() == Some(key) => merge_join_ref(&driver, &other, key),
+        _ => hash_join(driver, other),
+    }
+}
+
+/// Evaluates a DP `JoinTree`: a `Leaf` scans its pattern (applying any pushed-down
+/// sargable filter, exactly like the greedy seed scan), a `Join` natural-joins the
+/// two sub-results with the shared `join_bindings` (merge / hash / compatibility
+/// nested-loop). The tree is bushy; `join_bindings` builds on the smaller side.
+#[cfg(feature = "dp-planner")]
+pub(super) fn eval_join_tree(
+    graph: &Graph,
+    prepared: &[Prepared],
+    tree: &crate::dp::JoinTree,
+    pat_filters: &[Option<(usize, ScanCmp)>],
+) -> Bindings {
+    match tree {
+        crate::dp::JoinTree::Leaf(i) => {
+            let p = &prepared[*i];
+            scan_to_bindings(
+                graph,
+                &p.id_pat,
+                &p.pos_vars,
+                None,
+                pat_filters.get(*i).copied().flatten(),
+                None,
+                #[cfg(feature = "semijoin-bitmap")]
+                None,
+            )
+        }
+        crate::dp::JoinTree::Join(l, r) => {
+            #[cfg(test)]
+            bind_join_run_grouping::observe_dp_join(false);
+            let left = eval_join_tree(graph, prepared, l, pat_filters);
+            let right = eval_join_tree(graph, prepared, r, pat_filters);
+            join_bindings(left, right)
         }
     }
-    Ok(joined)
 }
 
 pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {

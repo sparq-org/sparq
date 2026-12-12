@@ -183,13 +183,6 @@ Invalid numeric/boolean lexical EBV is false under SPARQL 1.1 §17.2.2;
 arithmetic on invalid numeric terms still errors. Constrained expression work
 stays on the calling thread. See the [numeric capacity contract](../zk-query-proofs/references/numeric-capacity.md).
 
-When either capacity check is active, a comparison against a literal or a
-direct term type test such as `isIRI(?a)` can run as matches arrive. Eligible
-stars and chains count complete solutions toward `LIMIT` and `OFFSET`. The
-scan still checks later operands, including those on solutions that a
-subsequent join would discard. A filtered single scan can answer `COUNT(*)`
-without storing the passing rows.
-
 `query_prepared_with_budget_detailed`, `construct_prepared_with_budget_detailed`
 and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 `Budget(BudgetExceeded::{Rows, Bytes, Deadline, Cancelled})`,
@@ -1203,11 +1196,6 @@ SPARQL Update `USING` identity behavior.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
-  With temporal or strict numeric checks, a single-pattern scan comparing a variable
-  to a literal can retain only the requested prefix, including the offset. It checks
-  later operands too. In a star with one shared key and otherwise independent arms,
-  the scan first verifies that each arm matches the key. It can then check the
-  comparison before expanding all combinations, without evaluating unmatched values.
   The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
   FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
   of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
@@ -1256,47 +1244,27 @@ SPARQL Update `USING` identity behavior.
   budget. Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // With the feature enabled, eligible groups use DP without an install call.
+  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  Each shared variable is a hyperedge connecting all patterns that bind it. Any two
-  incident patterns can join. The DP table retains the common single-variable merge
-  orders for each subset. These orders share the same minimum-`Cout` split. A parent
-  can choose its key before the executor requests the corresponding index scans.
-  For a multi-key join, a more selective order can override a parent's preference.
-  Long equal-key runs on both inputs trigger hashing on the complete key.
+  A top-level SELECT projection directly over a plain BGP can execute the
+  winning splits with ordered scans and index bind joins. Each split must
+  share exactly one variable, and each pattern must have distinct variable
+  slots. A selective subtree can drive a leaf lookup. Other scans can use
+  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
+  merge join. Other connected inputs use a hash join.
 
-  A comparison such as `FILTER(?x + ?y = ?z)` can connect otherwise disconnected
-  components. The planner requires all patterns supplying each operand in one
-  child and the other operand in its sibling. It considers top-level comparisons
-  of variables, constants and arithmetic, including conjunctions. At a keyless
-  split, a nested loop evaluates the compiled comparisons before storing matches.
-  With shared keys, the executor runs and charges the natural join first, so a
-  selective input can still drive indexed probes. With `max_rows` or `max_bytes`,
-  DP completes the natural joins in each component before pairing components by
-  comparison. It charges materialized scans at their actual width. A bound probe
-  only pays for rows it materializes. The cost model ignores FILTER selectivity.
-  Unsupported expressions, incomplete endpoints and active proof recording keep
-  the ordinary residual-filter path. Temporal and strict numeric capacity checks
-  keep filters in their original groups.
-
-  A selective subtree can drive an index bind join against a single pattern. Other
-  connected scans can use the optional `semijoin-bitmap` prefilter. For a merge
-  candidate, the executor skips the filter when all driver keys are sorted and
-  distinct, the driver has at least as many rows as the scan estimate, and no
-  row or byte cap applies. Both children of a bushy fork keep their DP grouping.
-  Matching actual scan orders allow a merge. A conflicting filter or index order
-  can lead to a hash join. Both planners preserve solution multiplicity
-  and check materialized join budgets before residual filtering.
-
-  DP falls back to greedy GOO for fewer than three patterns, unconnected groups
-  (including constant-only patterns), or when the pattern, connected-subgraph or
-  pair limit is exceeded. Cyclic BGPs keep their Leapfrog Triejoin path.
-  See `tests/query_features/dp_planner_differential.rs` for result comparisons.
+  Any active query limit or capacity check, FILTER, expression projection,
+  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
+  and tracing also keep their existing plans. A declined optimization leaves
+  the original generic DP executor available. DP falls back to greedy GOO
+  for fewer than three patterns, disconnected groups or exhausted enumeration
+  budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
+  in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the

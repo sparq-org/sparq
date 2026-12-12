@@ -384,10 +384,6 @@ pub(super) fn merge_join(left: Bindings, right: Bindings, jv: &Variable) -> Bind
     merge_join_ref(&left, &right, jv)
 }
 
-// For a multi-column merge, bound the work spent comparing additional
-// columns within equal-key runs. A full-key hash avoids a run product.
-pub(crate) const MAX_MERGE_RUN: usize = 8;
-
 // Borrow rows so the capped caller can reuse its RHS without cloning it.
 pub(super) fn merge_join_ref(left: &Bindings, right: &Bindings, jv: &Variable) -> Bindings {
     let lk = left.col(jv).unwrap();
@@ -403,16 +399,6 @@ pub(super) fn merge_join_ref(left: &Bindings, right: &Bindings, jv: &Variable) -
                 out_vars.push(v.clone());
                 right_only.push(ri);
             }
-        }
-    }
-    if !extra_shared.is_empty() {
-        // On sorted inputs equal endpoints imply the whole window is equal.
-        // If either side has only short runs, candidate work stays linear.
-        let long_run = |b: &Bindings, col: usize| {
-            b.rows.windows(MAX_MERGE_RUN + 1).any(|w| w[0][col] == w[MAX_MERGE_RUN][col])
-        };
-        if long_run(left, lk) && long_run(right, rk) {
-            return hash_join_ref(left, right);
         }
     }
     // The sorted-merge probe loop lives in the shared substrate (sq-hknqs); the engine supplies

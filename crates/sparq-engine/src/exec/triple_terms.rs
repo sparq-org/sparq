@@ -184,8 +184,8 @@ pub(crate) fn bgp_uses_binary(patterns: &[TriplePattern]) -> bool {
     !(patterns.len() >= 3 && bgp_is_cyclic(patterns))
 }
 
-/// Binary BGP execution shares scan, bind and merge/hash choices between
-/// the optional DP planner and its greedy fallback. `pat_filters`
+/// Binary-join BGP plan: greedy cardinality ordering with sort-merge joins on the
+/// current sort variable (falling back to hash, then cross product). `pat_filters`
 /// holds an optional pushed-down numeric FILTER per pattern (by original index).
 pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_filters: &[Option<(usize, ScanCmp)>]) -> Result<Bindings, String> {
     eval_bgp_binary_seeded(graph, patterns, pat_filters, &[])
@@ -229,6 +229,16 @@ pub(super) fn eval_flat_binary(
     pat_filters: &[Option<(usize, ScanCmp)>],
     seeds: &[(&Variable, Id)],
 ) -> Result<Option<Bindings>, String> {
+    eval_flat_binary_inner(graph, patterns, pat_filters, seeds, false)
+}
+
+pub(super) fn eval_flat_binary_inner(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+    _plain_select: bool,
+) -> Result<Option<Bindings>, String> {
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
 
     let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
@@ -250,19 +260,24 @@ pub(super) fn eval_flat_binary(
         return Ok(None);
     }
 
-    // Only planning can decline. Execution errors (including budget failures)
-    // must propagate without retrying the query in a different order.
+    #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
+    if _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+        return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
+    }
+
+    // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
+    // feature is compiled AND a planner is installed on this thread (`with_dp_planner`*),
+    // enumerate connected-subgraph-complement pairs (DPccp) for a Cout-optimal BUSHY join
+    // tree and evaluate that, instead of the greedy GOO order below. Falls back to greedy
+    // (returns `None`) when no planner is installed, the BGP join graph is disconnected /
+    // has an all-constant pattern (no single connected plan), or the connected-subgraph
+    // count exceeds the budget. A BGP is a commutative/associative natural join, so the DP
+    // tree yields the SAME rows as greedy (differentially tested); the default build
+    // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = crate::dp::active() {
-        if let Some((tree, sorts)) = plan_bgp_dp(graph, &prepared, pat_filters, cfg, &[]) {
-            let mut result = eval_bgp_dp(graph, &prepared, &tree, &sorts, pat_filters, None)?;
-            // An empty branch skips its siblings. Retain all unseeded columns
-            // for consumers such as OPTIONAL and UNION.
-            if result.rows.is_empty() {
-                result = Bindings::unsorted(collect_vars(patterns), vec![]);
-                result.vars.retain(|v| !seeds.iter().any(|(s, _)| *s == v));
-            }
-            return Ok(Some(result));
+        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select) {
+            return bindings.map(Some);
         }
     }
 
@@ -287,6 +302,8 @@ pub(super) fn eval_flat_binary(
         }
     }
 
+    let var_pos = |i: usize, v: &Variable| -> Option<usize> { prepared[i].var_pos(v) };
+
     // Cost-based greedy (GOO): seed with the smallest single-pattern cardinality,
     // then repeatedly add the connected pattern that yields the smallest *estimated
     // join result*, using the per-predicate characteristic stats (distinct
@@ -298,7 +315,18 @@ pub(super) fn eval_flat_binary(
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
 
-    let mut result = scan_seed(graph, &prepared[seed], seed_sort_col, pfilter(seed));
+    let mut result = scan_to_bindings(
+        graph,
+        &prepared[seed].id_pat,
+        &prepared[seed].pos_vars,
+        seed_sort_col,
+        pfilter(seed),
+        None,
+        // The seed is the FIRST scan — there is no materialised side to build a
+        // semi-join prefilter from yet.
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    );
     if !seeds.is_empty() && result.rows.is_empty() {
         return Ok(Some(result));
     }
@@ -320,24 +348,86 @@ pub(super) fn eval_flat_binary(
         #[cfg(all(test, feature = "value-join"))]
         eqjoin::observe_intermediate(result.rows.len());
         // Pick the connected candidate with the smallest estimated output.
-        let (i, new_card, connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
         cur_card = new_card;
         done[i] = true;
         cs_ctx.note_done(i);
 
-        result = if connected {
-            join_pattern(graph, result, &prepared[i], pfilter(i))?
+        // Index-nested-loop (bind) join: when the running result is MUCH smaller than
+        // the next pattern and exactly one variable connects them, look up each result
+        // join value in the pattern's index (a bound scan) instead of scanning the whole
+        // (large) relation and merge/hash-joining. This is the win on a selective join —
+        // e.g. a chain whose far end is selective — where the merge would scan millions
+        // of rows to match a few thousand. Same result, validated differentially.
+        let connecting: Vec<Variable> = result.vars.iter().filter(|v| var_pos(i, v).is_some()).cloned().collect();
+        if connecting.len() == 1
+            && distinct_pattern_vars(&prepared[i].pos_vars)
+            && prepared[i].prefer_bind(result.rows.len())
+        {
+            let jv = &connecting[0];
+            let rk = result.col(jv).unwrap();
+            let pp = var_pos(i, jv).unwrap();
+            result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
+            record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
+            if result.rows.is_empty() {
+                break;
+            }
+            continue;
+        }
+
+        // Execute: a pushed-down filter forces the scan into its own column order
+        // (and filters inline); otherwise sort by the join variable for a merge.
+        let filt = pfilter(i);
+        let merge_var = result.sorted_by.clone().filter(|sv| var_pos(i, sv).is_some());
+        let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| var_pos(i, jv).unwrap()));
+
+        // (sq-gr8mb / §A3) Semi-join prefilter: build a membership filter over
+        // ONE connecting variable's ids from the already-materialised `result`, and pass
+        // it to the scan so rows that cannot survive the join are dropped before they are
+        // built/joined. A row survives the downstream join only if it matches on EVERY
+        // shared variable, so filtering on one of them removes only rows that would fail
+        // anyway — the result is identical, just fewer rows scanned. Built only when a
+        // single-column membership test is well-defined: a connecting variable that does
+        // not repeat in the pattern (a repeat is handled by `build_row`'s consistency
+        // check; the prefilter checks the variable's first canonical position).
+        #[cfg(feature = "semijoin-bitmap")]
+        let prefilter_keys = result
+            .vars
+            .iter()
+            .find_map(|v| var_pos(i, v).map(|pos| (v.clone(), pos)))
+            .and_then(|(v, pos)| {
+                let rk = result.col(&v)?;
+                crate::semijoin::KeyFilter::build(result.rows.iter().map(|r| r[rk])).map(|kf| (pos, kf))
+            });
+        #[cfg(feature = "semijoin-bitmap")]
+        let prefilter = prefilter_keys.as_ref().map(|(pos, kf)| (*pos, kf));
+
+        let rhs = scan_to_bindings(
+            graph,
+            &prepared[i].id_pat,
+            &prepared[i].pos_vars,
+            scan_sort,
+            filt,
+            None,
+            #[cfg(feature = "semijoin-bitmap")]
+            prefilter,
+        );
+        let connected = prepared[i].pos_vars.iter().flatten().any(|v| result.vars.contains(v));
+        // Merge only when both sides are sorted on the join variable (a filter may
+        // have forced the scan into a different order).
+        if let Some(jv) = merge_var.filter(|jv| rhs.sorted_by.as_ref() == Some(jv)) {
+            result = merge_join(result, rhs, &jv);
+        } else if connected {
+            result = hash_join(result, rhs);
+        } else if !seeds.is_empty() {
+            completed.push(result);
+            result = rhs;
         } else {
-            let rhs = scan_seed(graph, &prepared[i], None, pfilter(i));
-            let next = if seeds.is_empty() {
-                cross_product(result, rhs)
-            } else {
-                completed.push(result);
-                rhs
-            };
-            budget::check_with_width(next.rows.len(), next.vars.len())?;
-            next
-        };
+            result = cross_product(result, rhs);
+        }
+        // The last probe can grow the join past its limit without another
+        // loop poll. Charge it before a later step or FILTER discards rows.
+        budget::check_with_width(result.rows.len(), result.vars.len())?;
         record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
 
         if result.rows.is_empty() {
@@ -369,164 +459,4 @@ fn flat_patterns_are_borrowed_until_a_triple_term_needs_rewriting() {
     assert_eq!(constraints.len(), 1);
     assert_eq!(constraints[0].pattern, flat[0]);
     assert_eq!(patterns[0].object, constraints[0].var.clone().into());
-}
-
-/// Filters take precedence over a planner's preferred scan order.
-pub(super) fn scan_seed(
-    graph: &Graph,
-    pattern: &Prepared,
-    sort: Option<usize>,
-    filter: Option<(usize, ScanCmp)>,
-) -> Bindings {
-    scan_to_bindings(
-        graph,
-        &pattern.id_pat,
-        &pattern.pos_vars,
-        filter.map(|(col, _)| col).or(sort),
-        filter,
-        None,
-        #[cfg(feature = "semijoin-bitmap")]
-        None,
-    )
-}
-
-/// When all slots are bound, each driver row can match at most one
-/// triple. Use membership probes if the full scan might exceed the cap.
-/// Repeated variables and proof recording retain the ordinary scan.
-fn probe_complete_triples(
-    graph: &Graph,
-    driver: &mut Bindings,
-    pattern: &Prepared,
-) -> Result<bool, String> {
-    #[cfg(feature = "zk")]
-    if crate::zk::enabled() {
-        return Ok(false);
-    }
-    let width = pattern.pos_vars.iter().flatten().count();
-    if budget::fits(pattern.est, width) || !distinct_pattern_vars(&pattern.pos_vars) {
-        return Ok(false);
-    }
-    let columns = pattern
-        .pos_vars
-        .each_ref()
-        .map(|v| v.as_ref().and_then(|v| driver.col(v)));
-    if columns.iter().flatten().count() != width {
-        return Ok(false);
-    }
-    let mut kept = 0;
-    for i in 0..driver.rows.len() {
-        if i % 1024 == 0 {
-            budget::check(0)?;
-        }
-        let row = &driver.rows[i];
-        let triple = std::array::from_fn(|i| {
-            columns[i]
-                .map(|col| row[col])
-                .or(pattern.id_pat[i])
-                .expect("fully bound slot")
-        });
-        if graph.store().contains(triple) {
-            driver.rows.swap(kept, i);
-            kept += 1;
-        }
-    }
-    driver.rows.truncate(kept);
-    Ok(true)
-}
-
-/// Extend a fully bound BGP result by one connected pattern, in either planner.
-pub(super) fn join_pattern(
-    graph: &Graph,
-    mut result: Bindings,
-    pattern: &Prepared,
-    filter: Option<(usize, ScanCmp)>,
-) -> Result<Bindings, String> {
-    // A scan can finish between coarse polls, or on a parallel worker.
-    // Charge the actual driver even if a bound probe finds no matches.
-    let limited = budget::working_set_limited();
-    if limited {
-        budget::check_with_width(result.rows.len(), result.vars.len())?;
-    }
-    let mut shared = result
-        .vars
-        .iter()
-        .enumerate()
-        .filter_map(|(col, v)| pattern.var_pos(v).map(|pos| (col, pos)));
-    let (col, pos) = shared.next().expect("connected BGP join");
-    // Only a single shared key with no intra-pattern equality constraints
-    // can be bound directly. Probe once per run of the smaller input.
-    if result.rows.len().saturating_mul(8) < pattern.est
-        && shared.next().is_none()
-        && distinct_pattern_vars(&pattern.pos_vars)
-    {
-        return bind_join(
-            graph,
-            result,
-            &pattern.id_pat,
-            &pattern.pos_vars,
-            col,
-            pos,
-            filter,
-        );
-    }
-
-    if limited && filter.is_none() && probe_complete_triples(graph, &mut result, pattern)? {
-        return Ok(result);
-    }
-
-    let sort = filter
-        .map(|(c, _)| c)
-        .or_else(|| result.sorted_by.as_ref().and_then(|v| pattern.var_pos(v)));
-    // Membership in just one shared column is necessary even for a multi-key
-    // join. The scan and final join still enforce every equality.
-    #[cfg(feature = "semijoin-bitmap")]
-    let keys = scan_prefilter(&result, col, sort == Some(pos), pattern.est);
-    let rhs = scan_to_bindings(
-        graph,
-        &pattern.id_pat,
-        &pattern.pos_vars,
-        sort,
-        filter,
-        None,
-        #[cfg(feature = "semijoin-bitmap")]
-        keys.as_ref().map(|keys| (pos, keys)),
-    );
-    // Only the fully materialized path has a second input to charge.
-    if limited {
-        budget::check_with_width(rhs.rows.len(), rhs.vars.len())?;
-    }
-    join_connected(result, rhs)
-}
-
-/// For a balanced merge, building a set of as many distinct keys as
-/// candidate rows can cost more than the merge itself. Keep the reducer for
-/// repeated keys and under working-set caps, where pruning can affect fit.
-#[cfg(feature = "semijoin-bitmap")]
-pub(super) fn scan_prefilter(
-    result: &Bindings,
-    col: usize,
-    scan_on_key: bool,
-    estimate: usize,
-) -> Option<crate::semijoin::KeyFilter> {
-    if scan_on_key
-        && result.sorted_by.as_ref() == Some(&result.vars[col])
-        && result.rows.len() >= estimate
-        && !budget::working_set_limited()
-        && result.rows.windows(2).all(|w| w[0][col] < w[1][col])
-    {
-        return None;
-    }
-    crate::semijoin::KeyFilter::build(result.rows.iter().map(|r| r[col]))
-}
-
-/// Both sides of a connected BGP join bind every shared variable. A compact
-/// index or pushed filter can override a sort request, so check actual orders.
-pub(super) fn join_connected(left: Bindings, right: Bindings) -> Result<Bindings, String> {
-    let result = match left.sorted_by.as_ref() {
-        Some(key) if right.sorted_by.as_ref() == Some(key) => merge_join_ref(&left, &right, key),
-        _ => hash_join(left, right),
-    };
-    // Charge the last probe before a later join or residual filter shrinks it.
-    budget::check_with_width(result.rows.len(), result.vars.len())?;
-    Ok(result)
 }

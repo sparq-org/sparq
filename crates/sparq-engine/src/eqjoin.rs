@@ -317,6 +317,21 @@ fn expr_total(e: &Expression) -> bool {
     }
 }
 
+/// Flattens a top-level `&&` tree into its conjuncts (left-to-right); a non-`And`
+/// expression is a single conjunct. A surviving FILTER row needs EVERY conjunct
+/// TRUE (false and type-error both eliminate), which is what licenses treating one
+/// equality conjunct as a join key.
+fn top_conjuncts(e: &Expression) -> Vec<&Expression> {
+    match e {
+        Expression::And(a, b) => {
+            let mut v = top_conjuncts(a);
+            v.extend(top_conjuncts(b));
+            v
+        }
+        other => vec![other],
+    }
+}
+
 /// `Some((a, b))` iff `e` is exactly `?a = ?b` for two distinct variables.
 fn as_var_eq(e: &Expression) -> Option<(&Variable, &Variable)> {
     if let Expression::Equal(x, y) = e {

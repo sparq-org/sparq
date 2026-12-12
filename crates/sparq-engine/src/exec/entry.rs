@@ -2,7 +2,7 @@ use super::*;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     // Final budget gate: converts a row-capped/timed-out evaluation (including the
     // uninstrumented rayon branches) into the error before the expensive term
     // materialisation below.
@@ -41,6 +41,41 @@ pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult,
     let rows: Vec<Vec<Option<Term>>> = sequential();
     budget::check(bindings.rows.len())?;
     Ok(QueryResult { vars: out_vars, rows })
+}
+
+/// Only the root can prove the BGP has no surrounding slice, filter, VALUES
+/// or expression. Recursive modifier and seeded evaluations keep their plans.
+fn select_bindings(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    pattern: &GraphPattern,
+) -> Result<Bindings, String> {
+    #[cfg(feature = "dp-planner")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let GraphPattern::Bgp { patterns } = inner.as_ref() {
+            if plain_dp_candidate(patterns) {
+                let b = eval_flat_binary_inner(graph, patterns, &[], &[], true)?
+                    .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+                return Ok(project_bindings(b, variables));
+            }
+        }
+    }
+    eval_modified(graph, local, pattern)
+}
+
+#[cfg(feature = "dp-planner")]
+fn plain_dp_candidate(patterns: &[TriplePattern]) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    (3..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
+        && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
+        && !budget::active()
+        && !trace::enabled()
+        && !view::default_is_empty()
+        && !patterns.iter().any(has_quoted_triple_term)
+        && bgp_uses_binary(patterns)
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
@@ -390,7 +425,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -536,12 +571,12 @@ pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
-    let mut local = LocalVocab::for_dataset(graph);
-    if let Some(n) = try_count(graph, &local, &simplified)? {
+    if let Some(n) = try_count(graph, &simplified) {
         budget::check(0)?;
         return Ok(n > 0);
     }
     let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
+    let mut local = LocalVocab::for_dataset(graph);
     let b = eval_modified(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
@@ -586,23 +621,19 @@ pub(super) fn ask_simplify(p: &GraphPattern) -> GraphPattern {
 /// projection / LIMIT — like QLever's lazy count) it short-circuits; otherwise it
 /// evaluates and counts the rows.
 pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, String> {
-    let mut local = LocalVocab::for_dataset(graph);
-    if let Some(n) = try_count(graph, &local, pattern)? {
+    if let Some(n) = try_count(graph, pattern) {
         budget::check(0)?;
         return Ok(n);
     }
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let mut local = LocalVocab::for_dataset(graph);
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }
 
-/// Count without materializing. Checked filters must propagate evaluation
-/// errors separately from declining an unsupported shape.
-pub(super) fn try_count(
-    graph: &Graph,
-    local: &LocalVocab,
-    p: &GraphPattern,
-) -> Result<Option<usize>, String> {
+/// The solution count without materialising, for shapes whose count is exact from
+/// the index: a single-pattern BGP (range size) under projection / OFFSET-LIMIT.
+pub(super) fn try_count(graph: &Graph, p: &GraphPattern) -> Option<usize> {
     // zk-trace: a count/ASK answered from the index range consumes NO
     // attributable input triples, so an armed recorder would capture an
     // empty (insufficient) witness set. Disable the pushdown while recording
@@ -610,39 +641,24 @@ pub(super) fn try_count(
     // changes (zk module docs: "result-preserving plan changes").
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
-        return Ok(None);
+        return None;
     }
     if view::default_is_empty() {
-        return Ok(None); // empty-default view: the index ranges are not the active dataset
+        return None; // empty-default view: the index ranges are not the active dataset
     }
-    Ok(match p {
-        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => {
-            try_count(graph, local, inner)?
-        }
-        GraphPattern::Slice {
-            inner,
-            start,
-            length,
-        } => try_count(graph, local, inner)?.map(|n| {
+    match p {
+        GraphPattern::Project { inner, .. } | GraphPattern::Reduced { inner } => try_count(graph, inner),
+        GraphPattern::Slice { inner, start, length } => try_count(graph, inner).map(|n| {
             let after_offset = n.saturating_sub(*start);
             length.map_or(after_offset, |l| after_offset.min(l))
         }),
         // OPTIONAL: count the left join without materialising (Σ over the join var).
-        GraphPattern::LeftJoin {
-            left,
-            right,
-            expression,
-        } => count_leftjoin(graph, left, right, expression.as_ref()),
-        // Counting a whole product here would defeat ASK and LIMIT. For a
-        // single scan, every operand must be checked even for a short slice.
-        GraphPattern::Filter { inner, expr }
-            if budget::evaluation_capacity_active()
-                && matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.len() == 1) =>
-        {
-            try_checked_count(graph, local, inner, expr)?
+        GraphPattern::LeftJoin { left, right, expression } => {
+            count_leftjoin(graph, left, right, expression.as_ref())
         }
+        // A single-pattern, filter-free BGP: the range size is the exact count.
         _ => count_pushdown(graph, p),
-    })
+    }
 }
 
 /// The single triple pattern of a filter-free one-pattern BGP, else `None`.

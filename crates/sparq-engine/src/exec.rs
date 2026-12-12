@@ -543,8 +543,6 @@ mod yannakakis;
 #[cfg(feature = "yannakakis")]
 use self::yannakakis::*;
 
-#[cfg(feature = "dp-planner")]
-mod dp_predicates;
 mod planning;
 pub(crate) use self::planning::*;
 

@@ -87,7 +87,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
                     // just `count_pushdown`: it also covers OPTIONAL (lazy left-join count,
                     // Σ over the join var) and LIMIT/OFFSET — so `COUNT(*)` over an OPTIONAL
                     // no longer materialises the whole left-join just to count it.
-                    if let Some(n) = try_count(graph, local, inner)? {
+                    if let Some(n) = try_count(graph, inner) {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
                         return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
@@ -1396,37 +1396,12 @@ enum CapUse {
 
 impl CapUse {
     fn through_expression(self, expr: &Expression) -> Self {
-        if !budget::evaluation_capacity_active() && can_skip_expression(expr) {
+        if can_skip_expression(expr) {
             self
         } else {
             Self::PreserveOptional
         }
     }
-}
-
-/// An alias or STR of a mandatory subject/predicate cannot consume a
-/// numeric value or an out-of-range literal on a later solution.
-fn safe_checked_projection(inner: &GraphPattern, expression: &Expression) -> bool {
-    let var = match expression {
-        Expression::Variable(v) => v,
-        Expression::FunctionCall(spargebra::algebra::Function::Str, args) => {
-            let [Expression::Variable(v)] = args.as_slice() else {
-                return false;
-            };
-            v
-        }
-        _ => return false,
-    };
-    let GraphPattern::Filter { inner, .. } = inner else {
-        return false;
-    };
-    let GraphPattern::Bgp { patterns } = inner.as_ref() else {
-        return false;
-    };
-    patterns.iter().any(|p| {
-        matches!(&p.subject, TermPattern::Variable(v) if v == var)
-            || nnp_var_ref(&p.predicate) == Some(var)
-    })
 }
 
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
@@ -1472,13 +1447,6 @@ fn try_capped(
             Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
         }
         GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap, usage),
-        GraphPattern::Filter { inner, expr }
-            if matches!(usage, CapUse::Slice) && budget::evaluation_capacity_active() =>
-        {
-            // Retain the slice prefix, including OFFSET, but still evaluate
-            // every operand. A join probe or checked consumer needs more rows.
-            try_checked_filter_scan(graph, local, inner, expr, Some(cap))
-        }
         p if is_conjunctive(p) => {
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
@@ -1532,9 +1500,8 @@ fn try_capped(
             // Fewer than `cap` rows ⇒ the COMPLETE left result (the contract); the
             // join below is then the full join. Otherwise `l` is a first-rows PROBE.
             let l_complete = l.rows.len() < cap;
-            // An empty left proves the join is empty. A checked right group
-            // must still be evaluated below, even when no key can match.
-            if l.rows.is_empty() && !requires_capacity_check(right) {
+            if l.rows.is_empty() {
+                // Empty complete left: the full join is empty.
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
             // Correlated (SIP) evaluation of the right child seeded from the capped
@@ -1640,14 +1607,7 @@ fn try_capped(
         GraphPattern::Extend { inner, variable, expression } => {
             // Ordinary BIND errors leave the variable unbound. Hard failures
             // must still be observed on every match of a capped OPTIONAL.
-            let usage = if matches!(usage, CapUse::Slice)
-                && budget::evaluation_capacity_active()
-                && safe_checked_projection(inner, expression)
-            {
-                usage
-            } else {
-                usage.through_expression(expression)
-            };
+            let usage = usage.through_expression(expression);
             let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -2316,7 +2276,19 @@ pub(super) fn count_pushdown(graph: &Graph, inner: &GraphPattern) -> Option<usiz
         prepared.push((ip, pv));
     }
 
-    let center = star_center(prepared.iter().map(|(_, vars)| vars))?;
+    // Star test: find a variable in EVERY pattern; require every OTHER variable to
+    // occur in exactly one pattern (so the only join is on the centre — otherwise the
+    // product formula would overcount a second shared variable).
+    let mut occ: FxHashMap<&Variable, usize> = FxHashMap::default();
+    for (_, pv) in &prepared {
+        for v in pv.iter().flatten() {
+            *occ.entry(v).or_insert(0) += 1;
+        }
+    }
+    let center = *occ.iter().find(|(_, &n)| n == prepared.len()).map(|(v, _)| v)?;
+    if occ.iter().any(|(v, &n)| *v != center && n != 1) {
+        return None;
+    }
 
     // Σ_v Π_i c_i(v) over the centre value v, computed by k-way INTERSECTION MERGE of the
     // per-pattern group-count streams — only values present in EVERY pattern contribute.
@@ -2746,13 +2718,6 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
     match p {
         GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
         GraphPattern::Filter { expr, inner } => {
-            // A checked FILTER cannot move across a join, but it can still
-            // consume its own scan without materializing rejected rows.
-            if budget::evaluation_capacity_active() {
-                if let Some(b) = try_checked_filter_scan(graph, local, inner, expr, None)? {
-                    return Ok(b);
-                }
-            }
             // (sq-zz8z, gh-51) Prefix-scoped-aggregate fast path: a
             // `GRAPH ?g { … } FILTER(STRSTARTS(STR(?g), "prefix"))` (the PSS multi-tenant
             // `usage(prefix)` shape) only needs the named graphs whose IRI starts with `prefix`.
@@ -2939,10 +2904,6 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) = split_sargable(graph, patterns, &filters);
-        #[cfg(feature = "dp-planner")]
-        if let Some(joined) = dp_predicates::try_join(graph, local, patterns, &pat_filters, &residual)? {
-            return Ok(joined);
-        }
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]
@@ -3645,9 +3606,7 @@ pub(crate) fn is_conjunctive(p: &GraphPattern) -> bool {
         // EXISTS is conservatively never flattened (it evaluates against the group's
         // in-scope bindings).
         GraphPattern::Filter { inner, expr } => {
-            // A checked operand can fail the entire query. Evaluate the filter
-            // in its own group before a sibling can prune rows or skip the scan.
-            if budget::evaluation_capacity_active() || !is_conjunctive(inner) {
+            if !is_conjunctive(inner) {
                 return false;
             }
             let mut inner_vars: FxHashSet<Variable> = FxHashSet::default();

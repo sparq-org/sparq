@@ -516,36 +516,6 @@ fn optional_seed_may_expand_early(
     }
 }
 
-/// Skipping a right group or restricting it to left keys can hide a checked
-/// operand on an unmatched row. BGPs never evaluate expressions. A path
-/// can intern a literal endpoint, but seeding only introduces IRIs.
-pub(super) fn requires_capacity_check(right: &GraphPattern) -> bool {
-    fn plain_scans(p: &GraphPattern) -> bool {
-        use GraphPattern as G;
-        match p {
-            G::Bgp { .. } => true,
-            G::Filter { inner, expr } => {
-                !budget::temporal_capacity_active() && type_test_var(expr).is_some() && plain_scans(inner)
-            }
-            G::Path {
-                subject, object, ..
-            } => [subject, object].iter().all(|end| {
-                matches!(
-                    end,
-                    TermPattern::Variable(_)
-                        | TermPattern::NamedNode(_)
-                        | TermPattern::BlankNode(_)
-                )
-            }),
-            G::Join { left, right } | G::Union { left, right } => {
-                plain_scans(left) && plain_scans(right)
-            }
-            _ => false,
-        }
-    }
-    budget::evaluation_capacity_active() && !plain_scans(right)
-}
-
 /// Evaluate the right child once per distinct group of certain IRI keys.
 /// Inner joins return the full bag. OPTIONAL stops once enough complete
 /// solutions have been emitted. Return `None` to use the ordinary join.
@@ -556,10 +526,7 @@ pub(super) fn try_sip_join(
     right: &GraphPattern,
     join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
-    if !sip::enabled()
-        || left.rows.is_empty()
-        || left.rows.len() > SIP_MAX_SMALL_ROWS
-    {
+    if !sip::enabled() || left.rows.is_empty() || left.rows.len() > SIP_MAX_SMALL_ROWS {
         return Ok(None);
     }
     // Variables that are certain in `right` — the only ones safe to substitute.
@@ -599,14 +566,6 @@ pub(super) fn try_sip_join(
         && optional_seed_may_expand_early(right, |v| push.iter().any(|(key, ..)| key == v))
     {
         return Ok(None);
-    }
-    if requires_capacity_check(right) {
-        // An unmatched operand can still fail. Validate the original group
-        // without retaining any rows before substituting the left keys.
-        let GraphPattern::Filter { inner, expr } = right else { return Ok(None) };
-        if try_checked_filter_scan(graph, local, inner, expr, Some(0))?.is_none() {
-            return Ok(None);
-        }
     }
     // Group left rows by their pushed-value combination `C` (dedup for EVALUATION,
     // never for the join result). `key_of` builds the ordered IRI-string key.

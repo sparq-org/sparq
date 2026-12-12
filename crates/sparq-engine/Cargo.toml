@@ -177,12 +177,9 @@ vectorized = []
 # [OPUS-4.8] (sq-iywur) Opt-in DP join-order enumerator (`dp` module): a connected-
 # subgraph-complement-pair (DPccp; Moerkotte & Neumann, VLDB 2006) dynamic program that
 # finds a Cout-optimal BUSHY join tree for a BGP, with a greedy-GOO fallback ABOVE a
-# connected-subgraph budget or when no connected plan exists.
-# Off by default in this library. Enabling the feature selects DP on eligible
-# groups, including comparison joins with multi-pattern endpoints. Both planners
-# share sorted scans, bind joins, optional bitmap prefilters and merge/hash joins.
-# `without_dp_planner` and `with_dp_planner_budget(0, ...)` select greedy GOO
-# for a thread-local scope. No additional dependencies.
+# connected-subgraph budget and on disconnected BGPs. When compiled, DP is
+# active by default. Plain single-key BGPs can use ordered scans, bind joins
+# and optional bitmap prefilters. No additional dependencies.
 dp-planner = []
 # [FABLE-5] (sq-7d3dj.30.14) Membership-cluster PRE-MATERIALISATION for the greedy BGP
 # planner (SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). When a BGP has the

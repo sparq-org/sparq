@@ -294,8 +294,8 @@
   features: "algebra-rewrite,params,result-cache,templates"
   test: true
 
-# Keep the DP-only control. The repeated-variable probe test checks that
-# the same capped scan fits only when DP also installs the bitmap.
+# Exercise the DP executor with and without bitmap prefilters. The combined
+# leg checks actual filter builds on repeated and balanced merge keys.
 - name: "sparq-engine (dp-planner)"
   crate: "sparq-engine"
   features: "dp-planner"
