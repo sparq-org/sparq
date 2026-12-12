@@ -26,6 +26,18 @@ loaders live in `sparq-core`; the binary HDT archive format (including content-s
 > formatter) and JSON-LD (`graph_to_jsonld_pretty`); the N-Triples writer (`triples_to_ntriples`)
 > is always on. See recipe 6.
 
+## Ordered index scans
+
+For a batch of sorted dictionary IDs, call `graph.store().scan_sorted_borrowed(&pattern, col)`.
+Use a pattern of three `Option<Id>` values in subject, predicate, object order.
+Leave the batch column unbound (`None`) and pass its position (0, 1 or 2) as `col`.
+On `Some(scan)`, the rows are borrowed in index order. The batch column immediately
+follows the constant prefix. Use `scan.to_spo(row)` to recover canonical triples.
+An empty `scan.rows` means the pattern has no matches.
+On `None`, bind each key in the pattern and call `scan` separately. The borrowed
+path declines pending updates, compressed indexes, unavailable orders and invalid
+or bound columns before materializing any rows.
+
 ## Literal validity and cache eligibility
 
 RDF ingestion preserves ill-typed literals. To check numeric datatype

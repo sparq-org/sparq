@@ -536,14 +536,25 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-/// Index-nested-loop join of a (small) `result` with a single triple pattern on one
-/// shared variable: groups the result by the join value, and for each distinct value
-/// looks up the pattern's matches with that variable BOUND (a binary-search range on a
-/// permutation index) — so a large, selective pattern is never fully scanned. The
-/// pattern must have distinct variables; a pushed-down sargable filter is applied inline.
+/// Skip a gap between successive bind keys. Exponential search keeps adjacent
+/// probes cheap and avoids walking the intervening rows of a sparse index.
+fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+    let mut start = 0;
+    let mut step = 1;
+    while start + step <= rows.len() && rows[start + step - 1][col] < key {
+        start += step;
+        step *= 2;
+    }
+    let end = rows.len().min(start + step - 1);
+    start + rows[start..end].partition_point(|row| row[col] < key)
+}
+
+/// Index-nested-loop join on one shared variable. Seek the result's ascending
+/// key runs in a single borrowed index range when available, otherwise use
+/// individual bound scans. The pattern must have distinct variables.
 pub(super) fn bind_join(
     graph: &Graph,
-    result: Bindings,
+    mut result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     rk: usize,
@@ -552,67 +563,67 @@ pub(super) fn bind_join(
 ) -> Bindings {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
-    let new_positions: Vec<usize> = (0..3).filter(|&p| p != pp && pos_vars[p].is_some()).collect();
-    let mut out_vars = result.vars.clone();
+    let new_positions: SmallVec<[usize; 2]> = (0..3)
+        .filter(|&p| p != pp && pos_vars[p].is_some())
+        .collect();
+    let mut out_vars = result.vars;
     for &p in &new_positions {
         out_vars.push(pos_vars[p].clone().unwrap());
     }
 
-    // Verify metadata candidates without allocating: stale sortedness
-    // must not split a key across runs and repeat scans (or accumulate duplicate zk
-    // matches). Unsorted bags keep the existing hash grouping. Verified runs carry
-    // contiguous row ranges, avoiding an allocated identity-index vector.
-    let nrows = result.rows.len();
-    let presorted = result.sorted_by.as_ref().is_some_and(|sv| result.vars.get(rk) == Some(sv))
-        && result.rows.windows(2).all(|pair| pair[0][rk] <= pair[1][rk]);
+    // Stale metadata must never split a key across runs. The input is owned,
+    // so sorting it in place needs neither per-key postings nor a row index.
+    let presorted = result
+        .sorted_by
+        .as_ref()
+        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        && result.rows.is_sorted_by_key(|row| row[rk]);
     #[cfg(test)]
     bind_join_run_grouping::observe_strategy(presorted);
-    enum GroupRows {
-        Contiguous(std::ops::Range<usize>),
-        Indexed(Vec<usize>),
-    }
-    let mut groups: FxHashMap<Id, Vec<usize>> = FxHashMap::default();
     if !presorted {
-        for (ri, row) in result.rows.iter().enumerate() {
-            groups.entry(row[rk]).or_default().push(ri);
-        }
+        result.rows.sort_unstable_by_key(|row| row[rk]);
     }
 
-    debug_assert!(!presorted || groups.is_empty());
-    // Both strategies share the scan/filter/budget body. Owned hash-group vectors
-    // still drop after their iteration; contiguous ranges contain only two indices.
-    let mut start = 0usize;
-    let runs = std::iter::from_fn(|| {
-        if !presorted || start == nrows {
-            return None;
+    // A single key already has an exact bound scan. For multiple keys, the
+    // borrowed scan guarantees that the join column follows the fixed prefix.
+    let batch = match result.rows.as_slice() {
+        [first, .., last] if first[rk] != last[rk] => {
+            graph.store().scan_sorted_borrowed(id_pat, pp)
         }
-        let val = result.rows[start][rk];
-        let mut end = start + 1;
-        while end < nrows && result.rows[end][rk] == val {
-            end += 1;
-        }
-        let range = start..end;
-        start = end;
-        Some((val, GroupRows::Contiguous(range)))
-    });
-    let hashed = groups.into_iter().map(|(val, ris)| (val, GroupRows::Indexed(ris)));
-
+        _ => None,
+    };
+    #[cfg(test)]
+    if batch.is_some() {
+        bind_join_run_grouping::observe_scan();
+    }
+    let col = id_pat.iter().flatten().count();
+    let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
-    // zk-trace hook: accumulate the matched triples across all bound rescans
-    // of this pattern (recorded once, under the pattern's ORIGINAL key, so
-    // the input set merges with any full scans of the same pattern).
+    // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
-    for (val, ris) in runs.chain(hashed) {
-        // Coarse budget check once per distinct join value.
+    for run in result.rows.chunk_by(|a, b| a[rk] == b[rk]) {
         if budget::exhausted(out_rows.len()) {
             break;
         }
-        let mut bound = *id_pat;
-        bound[pp] = Some(val);
-        #[cfg(test)]
-        bind_join_run_grouping::observe_scan();
-        let scan = graph.store().scan(&bound);
+        let val = run[0][rk];
+        let scan = if let Some(source) = &batch {
+            cursor += bind_seek(&source.rows[cursor..], col, val);
+            let start = cursor;
+            while cursor < source.rows.len() && source.rows[cursor][col] == val {
+                cursor += 1;
+            }
+            sparq_core::store::Scan {
+                rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
+                perm: source.perm,
+            }
+        } else {
+            let mut bound = *id_pat;
+            bound[pp] = Some(val);
+            #[cfg(test)]
+            bind_join_run_grouping::observe_scan();
+            graph.store().scan(&bound)
+        };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {
@@ -625,17 +636,7 @@ pub(super) fn bind_join(
                 zk_matched.push(pspo);
             }
             let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
-            // The per-(result-row, match) combine is the shared substrate's `bind_combine`
-            // (sq-hknqs): the scan + filter pushdown above stay engine-private (they own the
-            // store + `ScanCmp`); only the id-tuple combine is shared.
-            match &ris {
-                GroupRows::Contiguous(range) => {
-                    sjoin::bind_combine_rows(&result.rows[range.clone()], &new_vals, &mut out_rows);
-                }
-                GroupRows::Indexed(indices) => {
-                    sjoin::bind_combine(&result.rows, indices, &new_vals, &mut out_rows);
-                }
-            }
+            sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
         }
     }
     #[cfg(feature = "zk")]

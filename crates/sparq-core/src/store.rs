@@ -1159,6 +1159,24 @@ impl TripleStore {
         self.scan_with(pattern, perm, lead)
     }
 
+    /// Borrows a range whose first column after the bound prefix is `sort_col`
+    /// (subject = 0, predicate = 1, object = 2). Useful for seeking a sorted
+    /// batch of keys without materializing the whole range.
+    ///
+    /// Returns `None` before decoding or merging if the chosen index is compressed,
+    /// there are pending updates, or no built index gives the requested order.
+    /// The requested column must be unbound.
+    pub fn scan_sorted_borrowed(&self, pattern: &Pattern, sort_col: usize) -> Option<Scan<'_>> {
+        let (perm, lead) = Self::choose_sorted(pattern, sort_col);
+        if perm.order().get(lead) != Some(&sort_col)
+            || self.has_overlay()
+            || matches!(self.perms[perm as usize], PermData::Compressed(_))
+        {
+            return None;
+        }
+        Some(self.scan_with(pattern, perm, lead))
+    }
+
     /// (sq-7d3dj.30.4) Scans a SPECIFIC permutation `perm`, for callers that
     /// need a particular SECONDARY column order rather than just a primary sort column
     /// (e.g. the DISTINCT loose skip-scan wants the layout `[..bound.., P, J, ..]` so each
@@ -1605,6 +1623,26 @@ mod tests {
                 a.as_secs_f64() / b.as_secs_f64()
             );
         }
+    }
+
+    #[test]
+    fn borrowed_scan_requires_exact_order_and_flat_storage() {
+        let triples = vec![[1, 2, 4], [1, 3, 5], [2, 2, 3]];
+        let mut store = TripleStore::from_triples(triples.clone());
+        let pat = [None, Some(2), None];
+        let scan = store.scan_sorted_borrowed(&pat, 2).unwrap();
+        assert_eq!(scan.perm, Perm::Pos);
+        assert!(matches!(scan.rows, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(&*scan.rows, &[[2, 3, 2], [2, 4, 1]]);
+        assert_eq!(store.scan_sorted_borrowed(&pat, 0).is_some(), BUILT.contains(&Perm::Pso));
+        assert!(store.scan_sorted_borrowed(&pat, 1).is_none());
+        assert!(store.scan_sorted_borrowed(&pat, 3).is_none());
+        assert!(store.scan_sorted_borrowed(&[Some(1), Some(2), Some(4)], 0).is_none());
+
+        store.apply_delta(&[[3, 2, 5]], &[]);
+        assert!(store.scan_sorted_borrowed(&pat, 2).is_none());
+        let compressed = TripleStore::from_triples_compressed(triples);
+        assert!(compressed.scan_sorted_borrowed(&pat, 2).is_none());
     }
 
     /// (sq-7d3dj.30.4) `scan_perm` returns the rows for a SPECIFIC built

@@ -67,7 +67,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
   full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
   ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
-- **Triple-pattern scans** — look up any triple pattern over the loaded graph.
+- **Triple-pattern scans** — look up any pattern or use [`TripleStore::scan_sorted_borrowed`](../../skills/data-formats/SKILL.md#ordered-index-scans) for zero-copy ordered ranges.
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.
