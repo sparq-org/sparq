@@ -1852,6 +1852,23 @@ mod tests {
         Graph::load_str(DATA, "turtle").unwrap()
     }
 
+    // Subject k has ex:v values k..k+values_per_subject. Build the indexes directly
+    // so crossing PAR_THRESHOLD doesn't require parsing a large Turtle fixture.
+    fn integer_value_graph(prefix: &str, subjects: usize, values_per_subject: usize) -> Graph {
+        use sparq_core::dict::{inline_id_of_int, Dict};
+
+        let mut dict = Dict::with_capacity(subjects + 1);
+        let v = dict.intern_iri("http://ex/v");
+        let mut triples = Vec::with_capacity(subjects * values_per_subject);
+        for k in 0..subjects {
+            let s = dict.intern_iri(&format!("http://ex/{prefix}{k}"));
+            for i in 0..values_per_subject {
+                triples.push([s, v, inline_id_of_int((k + i) as i64).unwrap()]);
+            }
+        }
+        Graph::from_parts(dict, triples)
+    }
+
     fn count(q: &str) -> usize {
         query(&g(), q).unwrap().len()
     }
@@ -2135,30 +2152,32 @@ mod tests {
     /// group `k` has values k..k+60 so SUM = 60*k + (0+..+59) = 60*k + 1770.
     #[test]
     fn group_aggregate_above_par_threshold_complete() {
-        let mut data = String::from("@prefix ex: <http://ex/> .\n");
-        for k in 0..1000u32 {
-            for i in 0..60u32 {
-                data.push_str(&format!("ex:s{k} ex:v {} .\n", k + i));
-            }
-        }
-        let gg = Graph::load_str(&data, "turtle").unwrap();
+        let gg = integer_value_graph("s", 1000, 60);
+        assert_eq!(gg.len(), 60_000);
         let r = query(
             &gg,
             "PREFIX ex: <http://ex/> SELECT ?s (SUM(?v) AS ?sum) WHERE { ?s ex:v ?v } GROUP BY ?s",
         )
         .unwrap();
         assert_eq!(r.len(), 1000, "every group must be emitted exactly once");
-        // Index group -> sum string and spot-check a few groups across the chunk boundary.
+        // Input rows trigger parallel evaluation. The groups fit in a single output batch.
         use std::collections::HashMap;
-        let sums: HashMap<String, String> = r
+        let sums: HashMap<_, _> = r
             .rows
             .iter()
-            .map(|row| (row[0].as_ref().unwrap().to_string(), row[1].as_ref().unwrap().to_string()))
+            .map(|row| {
+                (
+                    row[0].as_ref().unwrap().to_string(),
+                    row[1].as_ref().unwrap(),
+                )
+            })
             .collect();
-        for k in [0u32, 1, 499, 500, 833, 999] {
+        for k in 0..1000u32 {
             let want = 60 * k + 1770;
-            let got = sums.get(&format!("<http://ex/s{k}>")).expect("group present");
-            assert!(got.contains(&want.to_string()), "group {k}: SUM want {want}, got {got}");
+            let &got = sums
+                .get(&format!("<http://ex/s{k}>"))
+                .expect("group present");
+            assert_eq!(got, &Term::Literal(oxrdf::Literal::from(want)), "group {k}");
         }
     }
 
@@ -4046,13 +4065,15 @@ mod tests {
     #[cfg(feature = "parallel")]
     fn function_registry_reaches_parallel_workers() {
         let n: i64 = 50_001;
-        let mut ttl = String::with_capacity(n as usize * 32);
-        ttl.push_str("@prefix ex: <http://ex/> .\n");
-        for i in 0..n {
-            ttl.push_str(&format!("ex:n{i} ex:v {i} .\n"));
-        }
-        let graph = Graph::load_str(&ttl, "turtle").unwrap();
-        let reg = doubling_registry();
+        let graph = integer_value_graph("n", n as usize, 1);
+        let mut reg = doubling_registry();
+        // A serial fallback would give the same answers without testing worker installation.
+        let iri = "http://ex/fn#double";
+        let double = reg.get(iri).unwrap().clone();
+        reg.register(iri, move |args| {
+            assert!(rayon::current_thread_index().is_some());
+            double(args)
+        });
         // Parallel FILTER: double(?v) > 2*(n-1) - 1 keeps exactly the last row.
         let r = query_with_functions(
             &graph,
@@ -4065,6 +4086,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.len(), 1);
+        assert_eq!(
+            r.rows[0][0].as_ref().unwrap().to_string(),
+            format!("<http://ex/n{}>", n - 1)
+        );
         // Parallel BIND: every row gets a bound ?d.
         let r = query_with_functions(
             &graph,
