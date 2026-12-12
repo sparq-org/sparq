@@ -77,6 +77,27 @@ pub(super) fn build_trie(
 }
 
 pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
+    eval_bgp_wcoj_capped(graph, patterns, usize::MAX)
+}
+
+// LFTJ polls the output length at every level. Reaching the slice boundary
+// unwinds the recursion without setting the query's sticky budget error.
+struct LftjBudget {
+    cap: usize,
+}
+
+impl sjoin::Budget for LftjBudget {
+    #[inline]
+    fn exhausted(&self, rows: usize) -> bool {
+        rows >= self.cap || budget::exhausted(rows)
+    }
+}
+
+pub(super) fn eval_bgp_wcoj_capped(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    cap: usize,
+) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -97,6 +118,9 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
     let order_vars = wcoj_global_order(graph, patterns, &prepared);
+    if cap == 0 {
+        return Ok(Bindings::unsorted(order_vars, vec![]));
+    }
     let n_levels = order_vars.len();
 
     let var_levels: FxHashMap<Variable, usize> =
@@ -140,7 +164,8 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     let mut iters: Vec<sjoin::TrieIter> = tries.iter().map(sjoin::TrieIter::new).collect();
     let mut out: Vec<Row> = Vec::new();
     let mut current = vec![NO_ID; n_levels];
-    sjoin::lftj_recurse(&mut iters, &parts_at_level, 0, n_levels, &mut current, &EngineBudget, &mut out);
+    let budget = LftjBudget { cap };
+    sjoin::lftj_recurse(&mut iters, &parts_at_level, 0, n_levels, &mut current, &budget, &mut out);
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();

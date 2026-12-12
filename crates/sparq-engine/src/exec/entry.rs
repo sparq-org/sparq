@@ -517,10 +517,8 @@ pub fn eval_select_json_emit(
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
-/// a `LIMIT 1` slice so the capped paths — the early-terminating single-pattern scan
-/// AND the block-driven conjunctive join chain plus the capped UNION / OPTIONAL /
-/// Join arms of `try_capped` — stop at the first complete solution instead of
-/// materialising the full result. Shapes without a capped path evaluate normally
+/// a `LIMIT 1` slice so `try_capped` can stop early on scans, binary joins,
+/// filter-free cyclic joins, UNION and OPTIONAL. Other shapes evaluate normally
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {

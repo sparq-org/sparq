@@ -41,8 +41,8 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // aggregation above it, which all need the full result) can stop after
             // start+length rows instead of materialising the whole relation — a
             // single-pattern scan stops mid-scan, and a conjunctive / UNION /
-            // OPTIONAL / Join shape stops at the first seed blocks yielding enough
-            // fully-FILTERed rows (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
+            // OPTIONAL / Join shape stops once enough complete solutions have
+            // been produced (`try_capped`, sq-7d3dj.30.8; ASK evaluates as
             // LIMIT 1 through here). LIMIT-without-ORDER-BY is order-insensitive so
             // any rows are valid.
             if let Some(len) = length {
@@ -1389,17 +1389,17 @@ pub(super) fn probe_anchor_distinct(
 enum CapUse {
     Slice,
     JoinProbe,
-    // Keep the original capped left block and evaluate all OPTIONAL matches
-    // when a consumer can raise a whole-query error on a later solution.
-    PreserveOptional,
+    // An enclosing expression can raise a whole-query error on a later
+    // solution. Preserve the original OPTIONAL matches and cyclic join.
+    CheckedExpression,
 }
 
 impl CapUse {
     fn through_expression(self, expr: &Expression) -> Self {
-        if can_skip_expression(expr) {
+        if !budget::evaluation_capacity_active() && can_skip_expression(expr) {
             self
         } else {
-            Self::PreserveOptional
+            Self::CheckedExpression
         }
     }
 }
@@ -1412,14 +1412,13 @@ impl CapUse {
 /// same answer as full evaluation — differentially asserted by
 /// `tests/ask_early_exit.rs`. (sq-7d3dj.30.8)
 ///
-/// Covered shapes: a single-pattern scan (optionally with a pushed-down sargable
-/// numeric filter) under projection — the scan itself stops at `cap` rows; a
-/// conjunctive multi-pattern BGP (+ FILTERs) — the block-driven join chain
-/// (`eval_bgp_binary_capped`); UNION — left branch first, the right branch is not
-/// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
-/// and seed eligible right patterns from its keys; Join — a capped-left
-/// probe joined through the SIP correlated path, declining when the probe misses;
-/// BIND — row-count preserving. Everything else returns `None` and the caller falls
+/// Single-pattern scans can stop at `cap` rows after numeric filter pushdown.
+/// Acyclic BGPs use the block-driven binary join chain. Filter-free cyclic BGPs
+/// stop LFTJ at the requested prefix. UNION skips the right branch when the
+/// left already satisfies the cap. OPTIONAL caps the left and seeds eligible
+/// right patterns from its keys. Join probes through the SIP correlated path
+/// and declines when the probe misses. BIND preserves the row count.
+/// Everything else returns `None` and the caller falls
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
 /// the full result, and a bare FILTER over a non-conjunctive inner cannot count
 /// capped rows soundly (a row may only count once it has passed every filter).
@@ -1462,9 +1461,26 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
-            // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
-            // capped join chain.
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap)
+            if patterns.iter().any(has_quoted_triple_term)
+                && !extract_quoted_constraints(&patterns).1.is_empty()
+            {
+                return Ok(None); // structural unification can reject a match
+            }
+            if !bgp_uses_binary(&patterns) {
+                // LFTJ emits complete assignments in the full plan's order.
+                // All cyclic FILTERs run afterwards, so none can be pending.
+                // An enclosing expression may still fail on a later row.
+                if !filters.is_empty() || matches!(usage, CapUse::CheckedExpression) {
+                    return Ok(None);
+                }
+                // Check the prefix at its full width before projection or OFFSET.
+                return eval_operator(graph, p, &[], || {
+                    budget::check(0)?;
+                    eval_bgp_wcoj_capped(graph, &patterns, cap)
+                })
+                .map(Some);
+            }
+            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap).map(Some)
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1532,7 +1548,7 @@ fn try_capped(
             // Checked expressions can fail the whole query, including on other
             // right keys or on a left row past the cap in the final block.
             // EXISTS captures also take precedence over same-named left keys.
-            if matches!(usage, CapUse::PreserveOptional)
+            if matches!(usage, CapUse::CheckedExpression)
                 || budget::evaluation_capacity_active()
                 || !local.correlation.is_empty()
                 || local.substitute_exists_domains
@@ -1693,33 +1709,19 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
-/// Returns `None` (caller falls back to full evaluation) for the shapes the binary
-/// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
-/// constraint decompositions.
-pub(super) fn eval_bgp_binary_capped(
+/// The caller has ruled out cyclic patterns and triple-term decompositions.
+fn eval_bgp_binary_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
-) -> Result<Option<Bindings>, String> {
-    if !bgp_uses_binary(patterns) {
-        return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
-    }
-    let (_, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
-        return Ok(None); // triple-term decomposition: keep the full path
-    }
+) -> Result<Bindings, String> {
     let (pat_filters, residual) = split_sargable(graph, patterns, filters);
     let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
-    if prepared.iter().any(|p| p.unsatisfiable) {
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
-    }
-    if cap == 0 {
-        // Zero rows requested: an empty partial answer is valid under the contract
-        // (`|result| >= cap` — the caller's slice truncates to nothing either way).
-        return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
+    if cap == 0 || prepared.iter().any(|p| p.unsatisfiable) {
+        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
     }
     let seed = goo_seed(&prepared);
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
@@ -1878,7 +1880,7 @@ pub(super) fn eval_bgp_binary_capped(
         }
         start = end;
     }
-    Ok(Some(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]))))
+    Ok(acc.unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![])))
 }
 
 // Conservative private allowance for retained scan and index storage, not a

@@ -15,7 +15,7 @@
 //!   and the ASK errors exactly like the twin (RED — verified by mutation:
 //!   compiling `eval_bgp_binary_capped` out turns exactly these witnesses red).
 //!   The witness bodies carry a residual FILTER deliberately: a FILTER-FREE
-//!   conjunctive BGP under ASK is answered exactly by the `try_count` index
+//!   star of this shape under ASK is answered exactly by the `try_count` index
 //!   pushdown (never reaching `try_capped`), so a filter-free body would witness
 //!   the count path, not the capped chain — and the SP2Bench q12a evidence shape
 //!   is a FILTERed join anyway.
@@ -232,7 +232,7 @@ fn capped_optional_probe_keeps_late_matches() {
             "BIND(?v AS ?w) VALUES ?w { 11 }",
         ] {
             let body = format!("?s :name ?n OPTIONAL {{ ?s :r ?v }} {tail}");
-            assert_optional_first(&g, &body, 24, "v", oxrdf::Literal::from(11).into());
+            assert_first_binding(&g, &body, 24, "v", oxrdf::Literal::from(11).into());
         }
     }
 }
@@ -288,7 +288,7 @@ fn capped_optional_probe_keeps_left_block_on_fallback() {
     let body = "?s :name ?n . ?s :tag ?t OPTIONAL { ?s :r ?v } VALUES ?n { 2 }";
     for enabled in [true, false] {
         let prev = sip_testing::set_enabled(enabled);
-        assert_optional_first(&g, body, 9_500, "n", oxrdf::Literal::from(2).into());
+        assert_first_binding(&g, body, 9_500, "n", oxrdf::Literal::from(2).into());
         sip_testing::set_enabled(prev);
     }
 }
@@ -315,11 +315,11 @@ fn capped_optional_joins_friends_before_crossing_tags() {
     ] {
         let body = format!(":root :chosen ?s OPTIONAL {{ {rhs} }}");
         let approved = oxrdf::NamedNode::new("http://ex/f39").unwrap();
-        assert_optional_first(&g, &body, 100, "f", approved.into());
+        assert_first_binding(&g, &body, 100, "f", approved.into());
     }
 }
 
-fn assert_optional_first(g: &Graph, body: &str, max_rows: usize, var: &str, expected: oxrdf::Term) {
+fn assert_first_binding(g: &Graph, body: &str, max_rows: usize, var: &str, expected: oxrdf::Term) {
     let budget = QueryBudget {
         max_rows: Some(max_rows),
         ..Default::default()
@@ -364,7 +364,7 @@ fn capped_optional_preserves_exists_capture() {
     assert_eq!(select("LIMIT 5"), full);
 }
 
-fn optional_results(
+fn ask_limit_results(
     g: &Graph,
     body: &str,
     limit: usize,
@@ -380,14 +380,14 @@ fn optional_results(
     })
 }
 
-fn assert_optional_failure(
+fn assert_ask_limit_failure(
     g: &Graph,
     body: &str,
     limit: usize,
     budget: &QueryBudget,
     cause: QueryFailure,
 ) {
-    let results = optional_results(g, body, limit, budget);
+    let results = ask_limit_results(g, body, limit, budget);
     for result in &results {
         assert_eq!(result.as_ref().unwrap_err(), &cause, "{body}: {results:?}");
     }
@@ -395,7 +395,7 @@ fn assert_optional_failure(
 
 fn assert_unsupported(g: &Graph, body: &str, limit: usize, name: &str) {
     let cause = QueryFailure::Evaluation(format!("unsupported SPARQL function: {name}"));
-    assert_optional_failure(g, body, limit, &QueryBudget::default(), cause);
+    assert_ask_limit_failure(g, body, limit, &QueryBudget::default(), cause);
 }
 
 #[test]
@@ -445,7 +445,7 @@ fn capped_optional_preserves_late_service_errors() {
         EXISTS { SERVICE :lookup { ?sku :version ?v } }) }";
     let budget = QueryBudget::default();
     sparq_engine::with_local_services(&services, || {
-        assert_optional_failure(
+        assert_ask_limit_failure(
             &g,
             body,
             1,
@@ -454,7 +454,7 @@ fn capped_optional_preserves_late_service_errors() {
         );
         let silent = body.replace("SERVICE", "SERVICE SILENT");
         calls.store(0, Ordering::Relaxed);
-        for result in optional_results(&g, &silent, 1, &budget) {
+        for result in ask_limit_results(&g, &silent, 1, &budget) {
             assert_eq!(result.unwrap().rows.len(), 1);
         }
         assert_eq!(calls.load(Ordering::Relaxed), 2);
@@ -485,7 +485,7 @@ fn capped_optional_checks_builtin_availability_on_other_keys() {
         // The LIMIT exceeds the full bag. Only seeding could hide an error on :b.
         if available {
             sip_testing::reset_stats();
-            for result in optional_results(&g, &body, 10, &QueryBudget::default()) {
+            for result in ask_limit_results(&g, &body, 10, &QueryBudget::default()) {
                 assert_eq!(result.unwrap().rows.len(), 1);
             }
             assert!(sip_testing::stats().0, "{body}");
@@ -505,7 +505,7 @@ fn assert_optional_left_budget(budget: QueryBudget, cause: BudgetExceeded) {
         OPTIONAL { :doc :title ?v FILTER(LANG(?v) = ?lang) }";
     for enabled in [true, false] {
         let prev = sip_testing::set_enabled(enabled);
-        assert_optional_failure(&g, body, 1, &budget, QueryFailure::Budget(cause));
+        assert_ask_limit_failure(&g, body, 1, &budget, QueryFailure::Budget(cause));
         sip_testing::set_enabled(prev);
     }
 }
@@ -549,7 +549,7 @@ fn capped_optional_skips_key_groups_for_unseeded_scan_under_budget() {
             ..Default::default()
         };
         sip_testing::reset_stats();
-        let [ask, select] = optional_results(&g, body, 1, &budget);
+        let [ask, select] = ask_limit_results(&g, body, 1, &budget);
         assert_eq!(ask.unwrap().rows.len(), 1);
         assert_eq!(select.unwrap().rows, full.rows);
         assert_eq!(sip_testing::stats().0, seeded);
@@ -592,9 +592,9 @@ fn capped_optional_keeps_selective_chain_under_budget() {
         ] {
             #[cfg(feature = "dp-planner")]
             let [ask, select] =
-                sparq_engine::without_dp_planner(|| optional_results(&g, &body, 1, &budget));
+                sparq_engine::without_dp_planner(|| ask_limit_results(&g, &body, 1, &budget));
             #[cfg(not(feature = "dp-planner"))]
-            let [ask, select] = optional_results(&g, &body, 1, &budget);
+            let [ask, select] = ask_limit_results(&g, &body, 1, &budget);
             assert_eq!(ask.unwrap().rows.len(), 1);
             let result = select.unwrap();
             assert_eq!(result.rows.len(), 1);
@@ -610,7 +610,7 @@ fn capped_optional_keeps_selective_chain_under_budget() {
 }
 
 fn assert_optional_capacity(g: &Graph, body: &str, budget: QueryBudget, cause: EvaluationCapacity) {
-    assert_optional_failure(g, body, 2, &budget, QueryFailure::Capacity(cause));
+    assert_ask_limit_failure(g, body, 2, &budget, QueryFailure::Capacity(cause));
 }
 
 #[test]
@@ -785,6 +785,30 @@ fn capped_optional_declines_uncertain_key() {
     }
 }
 
+// Without ORDER BY a slice may choose any sub-bag of the right size.
+// Remove one occurrence at a time to check multiplicity after projection.
+fn assert_slice_bag(
+    got: &sparq_engine::QueryResult,
+    full: &[Vec<Option<oxrdf::Term>>],
+    limit: usize,
+    offset: usize,
+    q: &str,
+) {
+    assert_eq!(
+        got.rows.len(),
+        limit.min(full.len().saturating_sub(offset)),
+        "{q}"
+    );
+    let mut remaining = full.to_vec();
+    for row in &got.rows {
+        let pos = remaining
+            .iter()
+            .position(|r| r == row)
+            .unwrap_or_else(|| panic!("excess row {row:?} for {q}"));
+        remaining.swap_remove(pos);
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(48))]
 
@@ -821,20 +845,12 @@ proptest::proptest! {
             let prev = sip_testing::set_enabled(false);
             let full = query(&g, &q).unwrap();
             sip_testing::set_enabled(prev);
-            // With no ordering, a slice can choose any sub-bag of the
-            // correct size. Removing each occurrence checks multiplicity.
             for (n, start) in [(limit, offset), (full.rows.len() + 1, 0)] {
                 sip_testing::reset_stats();
                 let got = query(&g, &format!("{q} LIMIT {n} OFFSET {start}")).unwrap();
                 assert_eq!(sip_testing::stats().0, correlated, "{q}");
                 assert_eq!(got.vars, full.vars);
-                assert_eq!(got.rows.len(), n.min(full.rows.len().saturating_sub(start)));
-                let mut remaining = full.rows.clone();
-                for row in got.rows {
-                    let pos = remaining.iter().position(|r| *r == row)
-                        .unwrap_or_else(|| panic!("excess row {row:?} for {q}"));
-                    remaining.swap_remove(pos);
-                }
+                assert_slice_bag(&got, &full.rows, n, start, &q);
             }
         }
     }
@@ -988,17 +1004,128 @@ fn ask_distinct_under_offset_is_not_stripped() {
     assert_ask_matches_select(&g, "{ SELECT DISTINCT ?v WHERE { ?s :r ?v } }", false);
 }
 
+// ---- cyclic joins --------------------------------------------------------------
+
+const TRIANGLE: &str = "?x :p ?y . ?y :p ?z . ?z :p ?x";
+
+#[test]
+fn cyclic_ask_and_limit_stop_at_the_requested_prefix() {
+    let g = load(":a :p :a, :b . :b :p :a, :b . :a :q :b .");
+    assert_ask_matches_select(&g, "?x :q ?y . ?y :q ?z . ?z :q ?x", false);
+    let one = QueryBudget {
+        max_rows: Some(1),
+        ..Default::default()
+    };
+    assert_budget_witness(&g, &one, TRIANGLE, true);
+    assert_budget_witness(&g, &one, "?w :p ?x . ?x :p ?y . ?y :p ?z . ?z :p ?w", true);
+
+    // Projection and OFFSET shrink the returned rows, but the join must
+    // account for the entire prefix at its original width.
+    let text = format!("{PFX}SELECT ?x WHERE {{ {TRIANGLE} }}");
+    let full = query(&g, &text).unwrap();
+    let zero = QueryBudget {
+        max_rows: Some(0),
+        ..Default::default()
+    };
+    let empty = query_with_budget(&g, &format!("{text} LIMIT 0"), &zero).unwrap();
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.vars, full.vars);
+
+    let q = PreparedQuery::parse(&format!("{text} LIMIT 2 OFFSET 3")).unwrap();
+    let bytes = 5 * 3 * std::mem::size_of::<sparq_core::dict::Id>();
+    let exact = QueryBudget {
+        max_rows: Some(5),
+        max_bytes: Some(bytes),
+        ..Default::default()
+    };
+    let got = query_prepared_with_budget_detailed(&g, &q, &exact).unwrap();
+    assert_eq!(got.rows, full.rows[3..5]);
+    for (rows, bytes, cause) in [
+        (4, bytes, BudgetExceeded::Rows),
+        (5, bytes - 1, BudgetExceeded::Bytes),
+    ] {
+        let budget = QueryBudget {
+            max_rows: Some(rows),
+            max_bytes: Some(bytes),
+            ..Default::default()
+        };
+        assert_eq!(
+            query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+            QueryFailure::Budget(cause)
+        );
+    }
+}
+
+#[test]
+fn cyclic_cap_preserves_late_checks() {
+    let g = load(":a :p :a . :b :p :b . :a :r 1 . :b :r <<( :b :q 2 )>> .");
+    let iri = |local| oxrdf::NamedNode::new(format!("http://ex/{local}")).unwrap().into();
+    // The plain prefix stops at :a. Both checks reject it and must find :b.
+    assert_first_binding(&g, TRIANGLE, 1, "x", iri("a"));
+    for check in ["FILTER(?x != :a)", ". ?x :r <<( ?x :q ?n )>>"] {
+        let body = format!("{TRIANGLE} {check}");
+        assert_ask_matches_select(&g, &body, true);
+        assert_first_binding(&g, &body, 2, "x", iri("b"));
+    }
+    // A checked BIND must still see the error on the second solution.
+    let bind = format!("{TRIANGLE} BIND(IF(?x = :a, true, :isValid(?x)) AS ?ok)");
+    assert_unsupported(&g, &bind, 1, "Custom(http://ex/isValid)");
+    let strict = QueryBudget {
+        strict_numeric_capacity: true,
+        ..Default::default()
+    };
+    let add = format!("{TRIANGLE} BIND(IF(?x = :a, 0, 9223372036854775807) + 1 AS ?n)");
+    assert_ask_limit_failure(
+        &g,
+        &add,
+        1,
+        &strict,
+        QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation),
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    #[test]
+    fn cyclic_cap_matches_naive_triangle_bag(
+        edges in proptest::collection::btree_set((0..6u8, 0..6u8), 0..30),
+        limit in 0..12usize,
+        offset in 0..8usize,
+    ) {
+        let mut ttl = String::new();
+        let mut expected = Vec::new();
+        let term = |n| Some(oxrdf::Term::from(oxrdf::NamedNode::new(format!("http://ex/n{n}")).unwrap()));
+        for &(x, y) in &edges {
+            ttl.push_str(&format!(":n{x} :p :n{y} .\n"));
+            // Project out y so different paths can contribute equal rows.
+            for &(from, z) in &edges {
+                if from == y && edges.contains(&(z, x)) {
+                    expected.push(vec![term(x), term(z)]);
+                }
+            }
+        }
+        let g = load(&ttl);
+        let one = QueryBudget { max_rows: Some(1), ..Default::default() };
+        let ask = ask_with_budget(&g, &format!("{PFX}ASK {{ {TRIANGLE} }}"), &one);
+        assert_eq!(ask, Ok(!expected.is_empty()));
+        for (n, start) in [(limit, offset), (expected.len() + 1, 0)] {
+            let q = format!("{PFX}SELECT ?x ?z WHERE {{ {TRIANGLE} }} LIMIT {n} OFFSET {start}");
+            let budget = QueryBudget { max_rows: Some(n + start), ..Default::default() };
+            let got = query_with_budget(&g, &q, &budget).unwrap();
+            assert_slice_bag(&got, &expected, n, start, &q);
+        }
+    }
+}
+
 // ---- fail-closed shapes (no capped path: full evaluation, same boolean) ----------
 
-/// Shapes `try_capped` declines (cyclic BGPs, MINUS, property paths, VALUES) must
-/// still answer through the full path — the ASK/SELECT differential holds on every
-/// decline branch, not just the optimised ones.
 #[test]
 fn ask_fail_closed_shapes_match_oracle() {
     let g = load(":a :p :b . :b :p :c . :c :p :a . :a :q :b . :a :name \"x\" .");
-    // Cyclic (triangle) BGP: the binary chain declines to LFTJ.
-    assert_ask_matches_select(&g, "?x :p ?y . ?y :p ?z . ?z :p ?x", true);
-    assert_ask_matches_select(&g, "?x :q ?y . ?y :q ?z . ?z :q ?x", false);
+    // Residual filters keep cyclic patterns on the full path.
+    assert_ask_matches_select(&g, &format!("{TRIANGLE} FILTER(?x != ?z)"), true);
+    assert_ask_matches_select(&g, &format!("{TRIANGLE} FILTER(?x = ?z)"), false);
     // MINUS.
     assert_ask_matches_select(&g, "?s :p ?o MINUS { ?s :q ?o }", true);
     assert_ask_matches_select(&g, "?s :q ?o MINUS { ?s :p ?o }", false);

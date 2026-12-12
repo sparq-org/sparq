@@ -1165,8 +1165,12 @@ SPARQL Update `USING` identity behavior.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
-  above it) now stops early for JOIN shapes, not just single-pattern scans: a conjunctive BGP (+
-  FILTERs) is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
+  above it) can stop early for several join shapes. For a filter-free cyclic basic graph pattern
+  such as `ASK { ?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x }`, Leapfrog Triejoin builds its input tries
+  and stops after the first complete match. With `OFFSET`, it counts the skipped rows toward
+  the requested prefix. A cyclic pattern with a residual FILTER keeps full evaluation because
+  a later test can reject a match. An acyclic BGP with optional FILTERs is driven in growing
+  **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
@@ -1193,7 +1197,7 @@ SPARQL Update `USING` identity behavior.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
-  The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
+  The capped evaluator declines triple-term decompositions, MINUS, GRAPH and bare
   FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
   of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
   It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.
