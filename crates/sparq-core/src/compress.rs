@@ -15,6 +15,11 @@ use crate::dict::Id;
 /// waste per probe but a larger directory; 128 keeps the directory at ~0.16 B/triple.
 pub const BLOCK: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECODED_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Magic prefix of the COMPRESSED on-disk permutation file format (see
 /// [`CompressedPerm::write_to`]). Distinguishes a compressed `perm{i}.bin` from the raw
 /// little-endian `[u32;3]` format on open: a raw file starts with the FIRST (i.e.
@@ -771,6 +776,9 @@ impl CompressedPerm {
     /// Decodes the block starting at byte `off` into `out` (appending).
     #[inline]
     fn decode_block_at(&self, off: usize, out: &mut Vec<[Id; 3]>) {
+        #[cfg(test)]
+        DECODED_BLOCKS.with(|count| count.set(count.get() + 1));
+
         // sq-7d3dj.32.2.6 / sq-7d3dj.32.2.7 — dispatch on the perm's block-stream
         // format. With `mmap` off (the wasm in-RAM path) there is only V1 and this is the
         // original code verbatim; with `mmap` on, a V2-magic file opened by `from_mmap` reads

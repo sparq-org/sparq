@@ -780,9 +780,9 @@ mod lazy_scan_tests {
             };
             writeln!(ttl, "e:s{i} e:n {value} ; e:m {mixed} .").unwrap();
         }
-        for mut graph in [
-            Graph::load_str(&ttl, "turtle").unwrap(),
-            Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+        for (compressed, mut graph) in [
+            (false, Graph::load_str(&ttl, "turtle").unwrap()),
+            (true, Graph::load_str_compressed(&ttl, "turtle").unwrap()),
         ] {
             for overlay in [false, true] {
                 if overlay {
@@ -793,31 +793,35 @@ mod lazy_scan_tests {
                     .unwrap();
                     assert!(graph.store().has_overlay());
                 }
-                let mut queries = vec![
-                    DUMP.to_owned(),
-                    "SELECT ?o ?absent ?s WHERE { ?s <http://ex/n> ?o }".to_owned(),
-                    "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }".to_owned(),
-                ];
+                // Only scans that include e:n intersect the pending changes.
+                let check = |q: &str, includes_n: bool| {
+                    let (body, batches) = stream(&graph, q);
+                    if compressed || (overlay && includes_n) {
+                        assert!(batches > 1, "expected incremental batches for {q}");
+                    } else {
+                        assert_eq!(batches, 1, "expected a single raw range for {q}");
+                    }
+                    let expected = crate::json::to_sparql_json(&query(&graph, q).unwrap());
+                    assert!(body == expected, "materialized terms differ for {q}");
+                    assert!(
+                        body == query_json(&graph, q).unwrap(),
+                        "buffered bytes differ for {q}"
+                    );
+                };
+                check(DUMP, true);
+                check("SELECT ?o ?absent ?s WHERE { ?s <http://ex/n> ?o }", true);
+                check(
+                    "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }",
+                    true,
+                );
                 for op in ["<", "<=", "=", ">=", ">"] {
                     for p in ["m", "n"] {
                         let k = next() % 512;
-                        queries.push(format!(
+                        let q = format!(
                             "SELECT ?o ?s WHERE {{ ?s <http://ex/{p}> ?o FILTER(?o {op} {k}) }}"
-                        ));
+                        );
+                        check(&q, p == "n");
                     }
-                }
-                for q in queries {
-                    let (body, batches) = stream(&graph, &q);
-                    assert!(batches > 0, "unexpected decline for {q}");
-                    if overlay {
-                        assert!(batches > 1, "merged the whole range for {q}");
-                    }
-                    let expected = crate::json::to_sparql_json(&query(&graph, &q).unwrap());
-                    assert!(body == expected, "materialized terms differ for {q}");
-                    assert!(
-                        body == query_json(&graph, &q).unwrap(),
-                        "buffered bytes differ for {q}"
-                    );
                 }
             }
         }
