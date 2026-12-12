@@ -84,6 +84,38 @@ class Campaign(unittest.TestCase):
                     ),
                 )
 
+    def test_result_control_rejects_stale_binding_or_changed_private_table(self):
+        target = self.out / "target"
+        target.mkdir()
+        (target / "noir.gz").touch()
+        pkg = self.out / "pkg"
+        pkg.mkdir()
+        honest = "result = true\nstatement_binding = 1\nt0 = {len = 1}\n"
+        (pkg / "Prover.toml").write_text(honest)
+        for altered in [
+            honest.replace("true", "false"),
+            "result = false\nstatement_binding = 2\nt0 = {len = 0}\n",
+        ]:
+            (pkg / "Result.toml").write_text(altered)
+            with self.assertRaisesRegex(ValueError, "unexpected result control"):
+                measure.controls(self.out, "pkg", [])
+
+    def test_catalogue_and_solid_release_cases_agree_on_the_statement(self):
+        cases = [
+            "bgp",
+            "released-bindings",
+            "consumer-degree",
+            "solid-target-recycled-min",
+        ]
+        self.run_cases("(?:" + "|".join(cases) + ")", "--admission")
+        records = self.rows("admission.jsonl")
+        for name in cases:
+            direct, noir = [r for r in records if r["case"] == name]
+            self.assertEqual([direct["path"], noir["path"]], ["acir", "noir"])
+            self.assertEqual(direct["status"], "admitted")
+            self.assertEqual(noir["status"], "admitted")
+            self.assertEqual(direct["statement_sha256"], noir["statement_sha256"])
+
     def test_feature_controls_run_on_both_backends(self):
         expected = {
             "corpus-aggregate-average-value": ["avg"],
@@ -99,7 +131,9 @@ class Campaign(unittest.TestCase):
         ]
         self.assertCountEqual(
             checks,
-            [("Assertion failed: operator rows", "ops_closed_group.nr:")] * 2
+            [("Assertion failed: ASK result", "ops_core.nr:")]
+            + [("Assertion failed: operator length", "table.nr:")] * 2
+            + [("Assertion failed: operator rows", "ops_closed_group.nr:")] * 2
             + [("Assertion failed: operator length", "ops_path.nr:")] * 2,
         )
         rows = self.rows("controls.jsonl")

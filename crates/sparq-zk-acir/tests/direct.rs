@@ -6,6 +6,8 @@ use sparq_zk_query::{
     answer::Answer,
     credential::SuiteEncoder,
     driver::{BackendWitness, Compiler},
+    interp::ResultValue,
+    plan::Operator,
     request::{Request, PROFILE, SUITE},
     Error,
 };
@@ -55,6 +57,121 @@ fn with_object(query: &str, object: &str) -> Fixture {
 
 fn typed(lex: &str, ty: &str) -> String {
     format!(r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#)
+}
+
+#[test]
+fn released_distinct_covers_each_binding_in_both_directions() {
+    let mut f = with_object("SELECT DISTINCT ?x { VALUES ?x { 1 1 2 } }", "<urn:o>");
+    let result = f.plan.result_node() as usize;
+    assert!(f.plan.released_set());
+    let rows = &f.trace.tables[result].rows;
+    assert_eq!(rows.len(), 2);
+    assert!(rows
+        .iter()
+        .all(|r| r[0].key_class == 0 && r[0].key == [0; 32]));
+    f.noir_toml().unwrap();
+    let solved = emit(&f.plan, Some(f.input())).unwrap();
+    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+    f.controls();
+
+    // Match the statement to the altered terminal table. The set relation
+    // itself must reject missing rows, extra rows and padding as evidence.
+    let original = rows.clone();
+    for missing in [true, false] {
+        let mut altered = original.clone();
+        if missing {
+            altered.pop();
+        } else {
+            altered.insert(0, vec![Default::default()]);
+        }
+        f.trace.tables[result].rows.clone_from(&altered);
+        let ResultValue::Select { rows, .. } = &mut f.trace.result else {
+            unreachable!()
+        };
+        *rows = altered;
+        f.reconstruct().unwrap();
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in operator".into()))
+        );
+    }
+}
+
+#[test]
+fn private_distinct_retains_keys_for_the_filter_before_release() {
+    let f = with_object(
+        "SELECT DISTINCT ?x WHERE { { SELECT DISTINCT ?x WHERE { VALUES ?x { 1 1 2 } } } FILTER(?x > 1) }",
+        "<urn:o>",
+    );
+    let sets: Vec<_> = f
+        .plan
+        .nodes()
+        .iter()
+        .zip(&f.trace.tables)
+        .filter(|(n, _)| matches!(n.operator, Operator::Distinct(_)))
+        .map(|(_, t)| &t.rows)
+        .collect();
+    assert_eq!(sets.len(), 2);
+    assert_eq!(sets[0].len(), 2);
+    assert!(sets[0].iter().all(|row| row[0].key_class != 0));
+    assert_eq!(sets[1].len(), 1);
+    assert_eq!(sets[1][0][0].key_class, 0);
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+}
+
+fn released_ages() -> Answer {
+    let row = |age: i32| {
+        let age_term = Some(oxrdf::Literal::from(age).into());
+        vec![
+            age_term.clone(),
+            Some(oxrdf::Literal::from(age >= 18).into()),
+            age_term,
+            Some(oxrdf::Literal::from(true).into()),
+        ]
+    };
+    Answer::Select {
+        variables: ["age", "adult", "copy", "yes"].map(String::from).to_vec(),
+        rows: vec![row(19), row(17)],
+    }
+}
+
+#[test]
+fn projected_bindings_use_only_the_proved_columns_in_the_statement() {
+    let f = Fixture::new(&catalogue("released-bindings")).unwrap();
+    assert_eq!(f.plan.result_schema().variables.len(), 1);
+    let result = f.trace.witness_result(&f.plan).unwrap();
+    assert_eq!(released_ages().encode_for_plan(&f.plan).unwrap(), result);
+    let ages = [17, 19].map(|n| oxrdf::Literal::from(n).into());
+    let answer = Answer::release(&f.trace.result, &f.plan, &ages, &SuiteEncoder).unwrap();
+    assert_eq!(answer, released_ages());
+    f.noir_toml().unwrap();
+    emit(&f.plan, Some(f.input())).unwrap();
+}
+
+#[test]
+fn result_controls_rebind_only_the_answer_including_empty_selects() {
+    for query in [
+        "SELECT ?x { VALUES ?x { 1 2 } }",
+        "SELECT ?x { ?s <urn:absent> ?x }",
+        "SELECT DISTINCT (true AS ?ok) WHERE {}",
+    ] {
+        let f = with_object(query, "<urn:o>");
+        let altered = f.altered_result();
+        assert_eq!(altered.tables, f.trace.tables);
+        let honest = f.noir_toml().unwrap();
+        let changed = f.noir_trace(&altered).unwrap();
+        let mut fields: Vec<_> = honest
+            .lines()
+            .zip(changed.lines())
+            .filter(|(a, b)| a != b)
+            .map(|(a, _)| a.split_once(" = ").unwrap().0)
+            .collect();
+        fields.sort_unstable();
+        assert_eq!(fields, ["result", "statement_binding"]);
+        emit(&f.plan, Some(f.input())).unwrap();
+        f.controls();
+    }
 }
 
 #[test]
@@ -204,10 +321,22 @@ fn filter_admission_distinguishes_boolean_and_ordering_profiles() {
     );
 }
 
+fn rebind(result: &mut [u8]) {
+    let last = result.len() - 32;
+    let binding = sparq_zk_query::statement::binding(
+        &result[..last]
+            .chunks_exact(32)
+            .map(|b| b.try_into().unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    result[last..].copy_from_slice(&binding);
+}
+
 fn rejects_rebound_word(f: &Fixture, word: usize, value: u8, section: &str) {
     let mut public = f.public.clone();
     public[word * 32 + 31] = value;
-    Fixture::rebind(&mut public);
+    rebind(&mut public);
     let input = BackendWitness {
         public: &public,
         ..f.input()
@@ -228,7 +357,7 @@ fn rebound_public_limits_and_padding_are_checked() {
     for (i, byte) in digest.into_iter().enumerate() {
         f.public[(32 + i) * 32 + 31] = byte;
     }
-    Fixture::rebind(&mut f.public);
+    rebind(&mut f.public);
     emit(&f.plan, Some(f.input())).unwrap();
     for bound in [0, 2] {
         rejects_rebound_word(&f, 65, bound, "statement");
@@ -306,6 +435,24 @@ fn evidence_is_bounded_by_presented_credentials_and_holder_capacity() {
         assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(direct_limit));
         f.evidence.holders.push(holder.clone());
         assert_both_refuse(&f, capacity);
+    }
+}
+
+#[test]
+fn status_evidence_requires_an_enabled_status_consumer_in_both_backends() {
+    let stale = Fixture::new(&envelope_case()).unwrap().evidence.credentials;
+    for freshness in [false, true] {
+        let mut case = catalogue("authenticated-smoke");
+        if freshness {
+            case["created"] = "2026-09-01T00:00:00Z".into();
+            case["envelope"] = serde_json::json!({"freshness": true});
+        }
+        let mut f = Fixture::new(&case).unwrap();
+        f.evidence.credentials.push(Default::default());
+        f.noir_toml().unwrap();
+        emit(&f.plan, Some(f.input())).unwrap();
+        f.evidence.credentials.clone_from(&stale);
+        assert_both_refuse(&f, Error::Invalid("disabled status evidence".into()));
     }
 }
 
@@ -491,17 +638,29 @@ impl ChallengeStore for Store {
 #[test]
 #[ignore = "requires pinned nargo, bb and local CRS"]
 fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
+    round_trip("authenticated-smoke", Answer::Ask(true));
+}
+
+#[test]
+#[ignore = "requires pinned nargo, bb and local CRS"]
+fn both_backends_verify_the_expanded_release_before_consuming_the_challenge() {
+    round_trip("released-bindings", released_ages());
+}
+
+fn round_trip(name: &str, expected: Answer) {
     let root = tempfile::tempdir().unwrap();
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
     let crs = "/tmp/sparq_noir_query_crs";
-    let x = catalogue("authenticated-smoke");
+    let x = catalogue(name);
     let f = Fixture::new(&x).unwrap();
+    let select = matches!(expected, Answer::Select { .. });
     let bounds = f.plan.bounds();
     let query = x["query"].as_str().unwrap();
     let now = 1_794_576_000;
     let id = |s: &str| Identifier::new(s).unwrap();
     let audience = id("urn:verifier");
     let mut keys = vec![];
+    let stale = Fixture::new(&envelope_case()).unwrap().evidence.credentials;
     for backend in [
         compiler(root.path(), crs).unwrap(),
         Compiler::new(root.path(), tree).unwrap().with_crs_path(crs),
@@ -510,7 +669,11 @@ fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
         keys.push(prepared.verification_key.clone());
         let stored = StoredRequest::new(StoredRequestSpec {
             requirements: QueryRequirements::new(RequirementsSpec {
-                contract: ResultContract::AskBoolean,
+                contract: if select {
+                    ResultContract::SelectSequence
+                } else {
+                    ResultContract::AskBoolean
+                },
                 mode: EvaluationMode::ExactBounded,
                 authority: ScopeAuthority::HolderDeclared,
                 anchor: None,
@@ -534,7 +697,11 @@ fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
             audience: audience.clone(),
             not_before: now - 1,
             not_after: now + 60,
-            form: QueryForm::Ask,
+            form: if select {
+                QueryForm::Select
+            } else {
+                QueryForm::Ask
+            },
             base_iri: None,
             describe_policy: None,
         })
@@ -565,7 +732,14 @@ fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
                 .err(),
             Some(Error::Capacity("envelope evidence slots".into()))
         );
-        evidence.credentials.pop();
+        evidence.credentials.clone_from(&stale);
+        assert_eq!(
+            backend
+                .prove_with_envelope(&request, &malformed, &[], SALT, &evidence, || now)
+                .err(),
+            Some(Error::Invalid("disabled status evidence".into()))
+        );
+        evidence.credentials[0].statuses.clear();
         let presentation = backend
             .prove_with_envelope(&request, &f.credentials, &[], SALT, &evidence, || now)
             .unwrap();
@@ -575,7 +749,21 @@ fn same_request_workflow_with_separate_keys_and_single_use_challenges() {
         bad.proof[0] ^= 1;
         assert!(verify(&bad).is_err());
         assert!(store.0.lock().unwrap().is_none());
-        assert_eq!(verify(&presentation).unwrap(), Answer::Ask(true));
+        if select {
+            let reject = |edit: fn(&mut Vec<Vec<Option<oxrdf::Term>>>), reason: &str| {
+                let mut altered = presentation.clone();
+                let Answer::Select { rows, .. } = &mut altered.result else {
+                    unreachable!()
+                };
+                edit(rows);
+                assert_eq!(verify(&altered), Err(Error::Invalid(reason.into())));
+                assert!(store.0.lock().unwrap().is_none());
+            };
+            reject(|r| r[0][1] = r[1][1].clone(), "released expression");
+            reject(|r| r.reverse(), "result order");
+            reject(|r| r.push(r[1].clone()), "duplicate released binding");
+        }
+        assert_eq!(verify(&presentation).unwrap(), expected);
         assert!(verify(&presentation).is_err());
     }
     assert_ne!(keys[0], keys[1]);
@@ -596,13 +784,38 @@ fn changed_salt_and_rebound_issuer_root_are_rejected() {
     let layout = sparq_zk_query::statement::Layout::new(&f.plan);
     let root = 68 + layout.parameters * 8 + layout.indices + 1;
     public[root * 32 + 31] ^= 1;
-    Fixture::rebind(&mut public);
+    rebind(&mut public);
     let changed = BackendWitness {
         public: &public,
         ..f.input()
     };
     assert!(
         matches!(emit(&f.plan,Some(changed)),Err(Error::Invalid(ref why)) if why.ends_with("issuer"))
+    );
+}
+
+#[test]
+fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
+    let f = with_object("SELECT (AVG(?x) AS ?v) { VALUES ?x { 1 4 } }", "<urn:o>");
+    emit(&f.plan, Some(f.input())).unwrap();
+    let release =
+        |terms: &[oxrdf::Term]| Answer::release(&f.trace.result, &f.plan, terms, &SuiteEncoder);
+    assert_eq!(
+        release(&[]),
+        Err(Error::Invalid("missing RDF result term".into()))
+    );
+    let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
+    let answer = release(std::slice::from_ref(&value)).unwrap();
+    assert_eq!(
+        answer,
+        Answer::Select {
+            variables: vec!["v".into()],
+            rows: vec![vec![Some(value)]]
+        }
+    );
+    assert_eq!(
+        answer.encode_for_plan(&f.plan).unwrap(),
+        f.trace.witness_result(&f.plan).unwrap()
     );
 }
 

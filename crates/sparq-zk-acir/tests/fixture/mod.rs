@@ -7,7 +7,7 @@ use sparq_zk_query::{
     credential::{self, Credential, SuiteEncoder},
     driver::BackendWitness,
     envelope_policy::{self, PolicyInput},
-    interp::{self, EncodeTerm, Trace},
+    interp::{self, EncodeTerm, ResultValue, Trace},
     lower,
     plan::{EnvelopeFeatures, Plan},
     plan_closed,
@@ -48,6 +48,11 @@ pub fn catalogue(name: &str) -> Value {
         x["sources"] = sample["sources"].clone();
     } else if name == "authenticated-smoke" {
         x["sources"] = json!([""]);
+    } else if name == "released-bindings" {
+        x["sources"] = json!([concat!(
+            "<urn:s17> <urn:age> \"17\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+            "<urn:s19> <urn:age> \"19\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n",
+        )]);
     }
     x
 }
@@ -192,18 +197,21 @@ impl Fixture {
         Ok(fixture)
     }
     pub fn reconstruct(&mut self) -> Result<(), Error> {
+        self.public = self.public_for(&self.trace)?;
+        Ok(())
+    }
+    fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
         let statement = Statement {
             request_digest: DIGEST,
             input_commitment: credential::dataset_commitment(&self.credentials, SALT)?,
             signature_mode: 1,
-            result: self.trace.result.clone(),
+            result: trace.witness_result(&self.plan)?,
         };
         let envelope = envelope_policy::derive(&self.policy)?.into();
-        self.public = statement::public_input_bytes(
+        Ok(statement::public_input_bytes(
             &Layout::new(&self.plan)
                 .reconstruct_authenticated_with_envelope(&self.plan, &statement, &envelope)?,
-        );
-        Ok(())
+        ))
     }
     pub fn noir_toml(&self) -> Result<String, Error> {
         self.noir_trace(&self.trace)
@@ -233,6 +241,21 @@ impl Fixture {
     }
 }
 impl Fixture {
+    // Change only the public answer. Both renderers derive padding and the
+    // binding from this trace, leaving all private operator tables intact.
+    pub fn altered_result(&self) -> Trace {
+        let mut trace = self.trace.clone();
+        match &mut trace.result {
+            ResultValue::Ask(value) => *value = !*value,
+            ResultValue::Select { variables, rows } => {
+                if rows.pop().is_none() {
+                    rows.push(vec![Default::default(); variables.len()]);
+                }
+            }
+        }
+        trace
+    }
+
     // Change only the measured output. Keep table order, canonical cells,
     // padding, downstream tables and the public answer intact.
     pub fn altered_outputs(&self) -> Vec<(&'static str, Trace)> {
@@ -339,15 +362,15 @@ impl Fixture {
             public: &digest,
             ..self.input()
         });
-        let mut result = self.public.clone();
-        let layout = Layout::new(&self.plan);
-        result[(68 + layout.parameters * 8 + layout.indices) * 32 + 31] ^= 1;
-        // Rebind the statement so that only the answer relation can reject it.
-        Self::rebind(&mut result);
-        check(BackendWitness {
+        let result = self.public_for(&self.altered_result()).unwrap();
+        let input = BackendWitness {
             public: &result,
             ..self.input()
-        });
+        };
+        assert_eq!(
+            emit(&self.plan, Some(input)).err(),
+            Some(Error::Invalid("ACIR constraint in answer".into()))
+        );
         let mut checked = Vec::new();
         for (label, trace) in self.altered_outputs() {
             let input = BackendWitness {
@@ -367,17 +390,6 @@ impl Fixture {
             checked.push(label);
         }
         checked
-    }
-    pub fn rebind(result: &mut [u8]) {
-        let last = result.len() - 32;
-        let binding = statement::binding(
-            &result[..last]
-                .chunks_exact(32)
-                .map(|b| b.try_into().unwrap())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        result[last..].copy_from_slice(&binding);
     }
 }
 

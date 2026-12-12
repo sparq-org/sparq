@@ -107,6 +107,7 @@ public words. The profile admits no issuer exceptions or missing-status exceptio
 Witness preparation returns `Unsupported` for issuer-scoped holder binding and
 status `allowMissing`. Status evidence selects the signed credentialStatus
 row and uses canonical field encodings for its root and both sibling paths.
+When status is disabled, both backends require empty status evidence lists.
 
 ## Exact evaluation
 
@@ -130,8 +131,15 @@ endpoint pairs. Each direction deduplicates separately and UNION preserves
 multiplicity across directions.
 
 Joins enumerate all compatible pairs. Conditional presence, anti-joins and semi-joins
-range over the entire other input. DISTINCT removes only adjacent equals in canonical
-order. Slice applies public offsets and limits to that order. An EXISTS capture over the unit mapping can only use the first mapping.
+range over the entire other input. Internal DISTINCT removes adjacent equals in
+canonical order and preserves the comparison keys for subsequent reads.
+Terminal DISTINCT routes every projected row with its comparison keys cleared
+through the same set relation as a scan. Each binding must be represented and
+every destination must have a source. The statement contains the proved columns
+from `Trace::witness_result`. The shared verifier checks the expanded RDF answer,
+including expressions, uniqueness and order, using [the disclosure plan](zk-minimal-disclosure.md).
+Slice applies public offsets and limits to the canonical private table. An EXISTS
+capture over the unit mapping can only use the first mapping.
 The remaining copies of its graph scans, joins and filters have constant empty tables.
 The universal issuer-scoped template uses this specialization. There is no selection
 of a subset on overflow. The host reports a capacity refusal before proving, and
@@ -193,7 +201,9 @@ The default Python campaign measures both implementations. The example uses publ
 synthetic requests and test keys. A separate live test exercises stored request
 reconstruction and challenge consumption. Each proof job checks the verifier-derived
 key and public bytes and verifies before appending a record. The first repetition
-also runs four common negative controls per implementation. For the cases
+also runs four common negative controls per implementation. The result control
+changes the public answer and recomputes its binding with all operator tables
+unchanged. It requires rejection at the answer comparison. For the cases
 marked in the inventory, the driver additionally changes the operator output
 and checks which assertion rejects it. It substitutes another decimal for AVG,
 tests SAMPLE with distinct candidates and removes a required endpoint from

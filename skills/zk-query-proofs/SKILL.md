@@ -70,9 +70,11 @@ cover portable planning, canonical envelope policy, verifier-selected capacities
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
+Leave status lists empty when status is disabled.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its literal
-and operand limits before proving. Its profile includes exact numeric AVG,
+and operand limits before proving. Include computed SUM and AVG terms in the
+[result vocabulary](references/query-method-contracts.md#result-vocabulary). Its profile includes exact numeric AVG,
 canonical SAMPLE and negated property sets on the default graph. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
@@ -85,6 +87,18 @@ boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
+SELECT release encoding and ORDER BY are outside that fragment.
+
+For SELECT, use `Plan::released_variables()` for answer columns and
+`Plan::result_schema()` for the proved table. Use `trace.witness_result(&plan)`
+for witness generation and `Compiler::verify` for acceptance. The Rust and
+Node verifiers share `Answer::encode_for_plan`. It checks the bindings and
+order specified by the disclosure plan, and checks uniqueness when
+`Plan::released_set()` marks terminal set equality. Unsliced ORDER BY on
+released columns uses the engine's term order with canonical row ties.
+Rebuild requests when folding public arithmetic changes the plan. See the
+[disclosure rules](../../research/zk-minimal-disclosure.md).
+
 The Noir query compiler admits bounded property paths. Sequences and alternatives
 preserve multiplicity. Sequence midpoints stay local to each sequence join, and
 repetition returns distinct endpoint pairs. Steps and

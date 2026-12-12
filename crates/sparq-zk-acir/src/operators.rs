@@ -23,6 +23,10 @@ struct Row {
     cells: Vec<TermWire>,
 }
 type Rows = Vec<Row>;
+fn clear_keys(c: &Circuit, cell: &mut TermWire) {
+    cell[3] = c.zero();
+    cell[4] = c.zero();
+}
 fn choose(c: &Circuit, flag: W, a: TermWire, b: TermWire) -> TermWire {
     std::array::from_fn(|i| c.select(flag, a[i], b[i]))
 }
@@ -619,15 +623,17 @@ pub(crate) fn evaluate(
             continue;
         }
         c.section.set("table");
-        let set = matches!(
-            node.operator,
-            Operator::Scan(_)
-                | Operator::Closed(
-                    Closed::GraphScan { .. }
-                        | Closed::DatasetScan { .. }
-                        | Closed::PathNegated { .. }
-                )
-        );
+        let released_set = plan.released_set() && i == plan.result_node() as usize;
+        let set = released_set
+            || matches!(
+                node.operator,
+                Operator::Scan(_)
+                    | Operator::Closed(
+                        Closed::GraphScan { .. }
+                            | Closed::DatasetScan { .. }
+                            | Closed::PathNegated { .. }
+                    )
+            );
         let schema = &node.output.variables;
         let out = table(
             c,
@@ -638,7 +644,18 @@ pub(crate) fn evaluate(
             set,
         )?;
         c.section.set("operator");
-        let candidates = ctx.rows(&node.operator, schema, data)?;
+        let candidates = match node.operator {
+            // Route every projected occurrence, including duplicates, to a
+            // released binding. Internal DISTINCT keeps the private payload.
+            Operator::Distinct(input) if released_set => {
+                let mut rows = ctx.input(input).to_vec();
+                for cell in rows.iter_mut().flat_map(|row| &mut row.cells) {
+                    clear_keys(c, cell);
+                }
+                rows
+            }
+            _ => ctx.rows(&node.operator, schema, data)?,
+        };
         match node.operator {
             Operator::Closed(Closed::Group { .. }) => c.section.set("group output"),
             Operator::Closed(Closed::PathNegated { .. }) => c.section.set("negated path output"),
@@ -664,8 +681,9 @@ pub(crate) fn evaluate(
                     return Err(Error::Unsupported("ACIR released graph label".into()));
                 }
                 c.fix(graph, 0);
-                cell[3] = c.zero();
-                cell[4] = c.zero();
+                if !plan.released_set() {
+                    clear_keys(c, &mut cell);
+                }
                 for (&x, y) in chunk.iter().zip(cell) {
                     c.constrain(x, y);
                 }

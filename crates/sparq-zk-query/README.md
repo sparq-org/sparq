@@ -8,17 +8,17 @@ Public request bounds choose the smallest fitting credential, quad and table buc
 The key reveals capacities and query structure. Private counts cannot select another bucket. An exceeded bound stops proof preparation.
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
-The request stores selected opening bounds and optional envelope consumers; the plan hash commits both.
+The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
-Values, variable names and membership list lengths preserve the plan shape.
 Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
 `target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
 source payload. Default scans mask the reserved issuer slots. Closed graph scans match
 graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
 complete stable subsequence by destination rank. Leading projections preserve row order.
-Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
+`Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
+Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md).
 
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.
 Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
@@ -94,7 +94,7 @@ The existing `new_authenticated_with_policy` accepts verifier-stored policy word
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
 Both reconstruct public policy from the request. `EnvelopeWitness::check_slots` limits credential evidence to the presented count and holders to plan capacity.
-Each credential opens once. Its graph and verified-issuer assertion share a fixed slot index.
+Leave status lists empty when disabled. Each opening binds its graph and verified-issuer assertion to the same slot.
 
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.

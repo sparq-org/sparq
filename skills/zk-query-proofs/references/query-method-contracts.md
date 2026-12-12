@@ -293,7 +293,9 @@ digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 copies for the graph dispatcher. The default view contains only the claims.
 The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
 IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
-encoding version 6 binds this dataset layout in both signature modes.
+encoding versions 6 and 7 bind this dataset layout in both signature modes.
+Version 7 also binds the disclosure pass for affected plans. Retain version 6
+for plans where the pass performs no transformation.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -312,10 +314,14 @@ triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
 
+#### Result vocabulary
+
 `Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
 the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
+
+#### Credential openings
 
 The circuit library's `ops_core_profile` contains raw witness structs and
 normalization only. Subjects and
@@ -423,6 +429,19 @@ Released SELECT cells preserve identity, kind, datatype and language but set
 and SELECT gadget share this conversion; `Layout` refuses released value metadata.
 Result-local blank-node labels retain their existing canonical form. Public request
 parameter cells keep their canonical value keys.
+
+Rebuild requests for changed plans. Size per-table bounds from the lowered
+nodes. `Plan::released_variables()` lists the SELECT variables and
+`result_schema()` lists the physical columns after removing eligible
+extensions. Lowering folds checked constant arithmetic in filters, including
+public subexpressions beside private operands. `Answer::release` applies the
+engine's term order to unsliced outer keys with a canonical row tie-break.
+Projected equality on language-tagged literals compares both lexical form
+and tag. `Answer::encode_for_plan` checks this sequence, projected terms
+and boolean expressions and, for `Plan::released_set()`, uniqueness.
+It returns the canonical circuit table. Raw `Answer::encode` only encodes
+terms. Verify through the method so that both release checks and proof
+verification run before consumption.
 
 For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
 committed Noir manifests unchanged, runs the operator contracts, portable host
@@ -602,6 +621,9 @@ reconstruction. Each implementation configures its own CRS. The Noir constructor
 continues to use `with_crs_path`. The standalone `emit` function produces low-level
 artifacts for experiments and does no request or challenge handling.
 Standalone emission applies the same `EnvelopeWitness::check_slots` limits as the driver.
+Leave each credential's status list empty when the plan has no status consumer.
+For split SELECT plans use `Trace::witness_result` for the proved columns.
+Verify the full answer through `Compiler::verify`, which replays the released checks.
 Direct holder binding requires one common key across all issuers. Status requires
 a signed credentialStatus row and canonical field words for the root and both paths.
 Issuer-scoped binding, optional status and released graph labels return `Unsupported`.
@@ -610,7 +632,20 @@ for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.
 Use boolean terms for effective boolean value, complete string keys for ordering
 and numeric operands for SUM, AVG, MIN and MAX. AVG requires an exact scaled
-quotient. SAMPLE selects the least bound term in canonical identity order.
+quotient. Include newly computed SUM or AVG literals in the
+[result vocabulary](#result-vocabulary) with the exact datatype and canonical spelling.
+For example, the average of integers `1` and `4` uses the following decimal.
+
+```rust
+let average = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL);
+let vocabulary = [oxrdf::Term::Literal(average)];
+let presentation = compiler.prove(
+    &request, &credentials, &vocabulary, &sparq_zk_query::credential::SuiteEncoder,
+    salt, || now,
+)?;
+```
+
+SAMPLE selects the least bound term in canonical identity order.
 Negated property sets on the default graph deduplicate endpoint pairs per
 direction. Propagate `Unsupported` and `Capacity`
 without changing the requested bounds or policy.

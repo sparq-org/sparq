@@ -5,6 +5,7 @@ live tests/execution.rs::generated_n0_shapes_execute_with_exact_table_controls
 live tests/execution.rs::generated_program_executes_trace_and_refuses_changed_rows_and_results
 live tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
+live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
 live tests/proofs.rs::holder_keeps_interpreter_capacity_details_local
 live tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key
@@ -23,6 +24,7 @@ live tests/authentication.rs::request_values_use_exact_verifier_encoded_keys_wit
 live src/lower/expr_tests.rs::noir_samples_match_host_mirror
 live tests/execution.rs::constant_membership_length_is_data_and_inactive_values_cannot_match
 live src/lower/expr_live_targets.rs::noir_target_queries_match_host_mirror
+live tests/execution.rs::folded_arithmetic_executes_with_bound_tables_results_and_digest
 live tests/execution.rs::mixed_string_classes_execute_and_refuse_rebound_wrong_traces
 live tests/execution.rs::inactive_expression_rows_skip_values_but_active_capacity_still_refuses
 live src/lower/expr_functions_tests.rs::noir_function_samples_match_host_mirror

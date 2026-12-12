@@ -57,6 +57,10 @@ fn run(
     fs::write(dir.join(&package.name).join("Prover.toml"), toml)?;
     let mut outputs = Vec::new();
     if controls {
+        fs::write(
+            dir.join(&package.name).join("Result.toml"),
+            f.noir_trace(&f.altered_result())?,
+        )?;
         for (label, trace) in f.altered_outputs() {
             let path = dir
                 .join(&package.name)

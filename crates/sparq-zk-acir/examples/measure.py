@@ -111,14 +111,29 @@ def controls(directory, pkg, outputs):
         if (directory / "target/bad.gz").exists():
             raise RuntimeError(f"Noir produced a witness after altering {name}")
 
-    for name in ["result", "t0", "request_digest", "credential_proof_0"]:
+    # Result.toml is rendered from the same alternate answer as direct ACIR.
+    # Only the result and its binding may differ from the honest inputs.
+    altered = (directory / pkg / "Result.toml").read_text()
+    changed = {
+        a.partition(" = ")[0]
+        for a, b in zip(source.splitlines(), altered.splitlines(), strict=True)
+        if a != b
+    }
+    if changed != {"result", "statement_binding"}:
+        raise ValueError(f"unexpected result control changes: {changed}")
+    expected = (
+        ("Assertion failed: ASK result", "ops_core.nr:")
+        if re.search(r"^result = (true|false)$", source, re.MULTILINE)
+        else ("Assertion failed: operator length", "table.nr:")
+    )
+    reject("result", "Result", expected)
+
+    for name in ["t0", "request_digest", "credential_proof_0"]:
         match = re.search(rf"^{name} = (.*)$", source, re.MULTILINE)
         if match is None:
             raise ValueError(f"missing witness input {name}")
         old = match[1]
-        if old in ("true", "false"):
-            new = "false" if old == "true" else "true"
-        elif name == "request_digest":
+        if name == "request_digest":
             new = old.replace("7", "8", 1)
         elif name == "credential_proof_0":
             new = re.sub(r'\bs\s*=\s*"[^"]+"', 's = "1"', old, count=1)

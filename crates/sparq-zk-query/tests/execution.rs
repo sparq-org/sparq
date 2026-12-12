@@ -648,3 +648,49 @@ fn inactive_expression_rows_skip_values_but_active_capacity_still_refuses() {
     assert!(error.to_string().contains("expression capacity"), "{error}");
     support::complete(gate);
 }
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn folded_arithmetic_executes_with_bound_tables_results_and_digest() {
+    let Some(gate) = support::gate(
+        "folded_arithmetic_executes_with_bound_tables_results_and_digest",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 4,
+        rows_per_table: 2,
+    };
+    for expr in ["1 + 2 = 3", "?x + 0 < 1 + 1"] {
+        let query = format!("SELECT ?x WHERE {{ VALUES ?x {{ 1 2 }} FILTER({expr}) }}");
+        let plan = lower(&query, bounds).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        fixture_support::assert_engine(&query, "", &trace.result);
+        let package = generate(&plan).unwrap();
+        let source = &package.files[&format!("{}/src/main.nr", package.name)];
+        assert_eq!(
+            source.matches("ops_closed_arith::Step {op:2,").count(),
+            usize::from(expr.contains("?x"))
+        );
+        let workspace = Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let render = |t: &sparq_zk_query::interp::Trace, digest| {
+            prover_toml(&plan, &[], &FixtureEncoder, t, digest, [3; 32]).unwrap()
+        };
+        let input = render(&trace, [7; 32]);
+        driver.execute(&input, "folded").unwrap();
+        let mut changed = trace.clone();
+        changed.tables[1].rows.pop().unwrap();
+        fixture_support::assert_execution_refused(
+            &driver,
+            &render(&changed, [7; 32]),
+            "altered_filter",
+            "operator length",
+        );
+        fixture_support::assert_result_refused(&driver, &trace, |t| render(t, [7; 32]));
+        fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
+    }
+    support::complete(gate);
+}
