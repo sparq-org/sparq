@@ -36,9 +36,18 @@ follows the constant prefix. Use `scan.to_spo(row)` to recover canonical triples
 An empty `scan.rows` means the pattern has no matches.
 On `None`, bind each key in the pattern and call `scan` separately. The borrowed
 path declines pending updates, compressed indexes, unavailable orders and invalid
-or bound columns before materializing any rows. A six-index reader skips the
-orders omitted by a `compact-index` writer. An index whose base row count differs
-from SPO's cannot supply a borrowed range.
+or bound columns before materializing any rows.
+
+`graph.store().scan_order(&pattern, Some(col))` returns the permutation that
+`scan_sorted` would use, including its fallback when that order is unavailable.
+Pass `None` for the ordinary `scan` order. This reads only index metadata.
+
+With `mmap`, SPO, POS and OSP must agree on the base row count. A compact writer
+leaves the other slots empty. Current writers append `SPQPERM1` after the counted
+records in `predstats.bin`. Without this marker, readers use only the three
+required orders because earlier compact updates could leave obsolete optional
+orders of the same length. Saving preserves unavailable orders as empty slots.
+Rebuild from triples with a full writer to restore all six orders.
 
 ## Literal validity and cache eligibility
 

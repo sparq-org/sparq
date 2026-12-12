@@ -166,28 +166,68 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
 
 #[test]
 fn compact_archive_declines_missing_ops_and_probes_both_predicates() {
+    check_archive(false);
+}
+
+#[test]
+fn legacy_compact_replacement_does_not_batch_stale_ops() {
+    check_archive(true);
+}
+
+fn check_archive(replace: bool) {
     let mut ttl = String::from("@prefix ex: <http://ex/> . ex:root ex:wants ex:p, ex:q .\n");
     let mut expected = Vec::new();
     for i in 0..32 {
         ttl.push_str(&format!("ex:s{i} ex:p ex:o ; ex:q ex:o .\n"));
         for prop in ["p", "q"] {
-            expected.push((format!("<http://ex/{prop}>"), format!("<http://ex/s{i}>")));
+            let subject = if replace && prop == "p" && i == 0 {
+                "new".to_owned()
+            } else {
+                format!("s{i}")
+            };
+            expected.push((format!("<http://ex/{prop}>"), format!("<http://ex/{subject}>")));
         }
     }
-    let tmp = std::env::temp_dir().join(format!("sparq-bind-compact-{}", std::process::id()));
+    expected.sort_unstable();
+    let tmp = std::env::temp_dir().join(format!("sparq-bind-compact-{}-{replace}", std::process::id()));
     std::fs::create_dir(&tmp).unwrap();
     let dir = tmp.join("store");
-    Graph::load_str(&ttl, "turtle").unwrap().save(&dir).unwrap();
-    // Reproduce the compact writer's empty slots even in a six-index test build.
-    for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
-        std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+    let mut graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let optional = [Perm::Sop, Perm::Pso, Perm::Ops];
+    if replace {
+        // Reproduce the old compact updater's image, including its unversioned
+        // statistics and the previous full writer's unchanged optional orders.
+        let original = tmp.join("original");
+        graph.save(&original).unwrap();
+        let triple = |s: &str| {
+            [s, "p", "o"].map(|v| Term::NamedNode(NamedNode::new(format!("http://ex/{v}")).unwrap()))
+        };
+        graph.apply_delta(&[triple("new")], &[triple("s0")]).unwrap();
+        graph.save(&dir).unwrap();
+        check_archive_pairs(&dir, &expected, BUILT.contains(&Perm::Ops));
+        let base_len = std::fs::metadata(dir.join("perm0.bin")).unwrap().len();
+        for perm in optional {
+            let file = format!("perm{}.bin", perm as usize);
+            let copied = std::fs::copy(original.join(&file), dir.join(file)).unwrap();
+            assert_eq!(copied, if BUILT.contains(&perm) { base_len } else { 0 });
+        }
+        let stats = dir.join("predstats.bin");
+        let bytes = std::fs::read(&stats).unwrap();
+        let count = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        std::fs::write(stats, &bytes[..8 + 28 * count]).unwrap();
+    } else {
+        graph.save(&dir).unwrap();
+        for perm in optional {
+            std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+        }
     }
-    let g = Graph::open(&dir).unwrap();
+    check_archive_pairs(&dir, &expected, false);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+fn check_archive_pairs(dir: &std::path::Path, expected: &[(String, String)], batch: bool) {
+    let g = Graph::open(dir).unwrap();
     let o = id(&g, "http://ex/o");
-    let declined = g
-        .store()
-        .scan_sorted_borrowed(&[None, None, Some(o)], 1)
-        .is_none();
     take_observed();
     let result = crate::query(
         &g,
@@ -195,8 +235,6 @@ fn compact_archive_declines_missing_ops_and_probes_both_predicates() {
         ex:root ex:wants ?prop . ?subject ?prop ex:o . }",
     )
     .unwrap();
-    drop(g);
-    std::fs::remove_dir_all(tmp).unwrap();
     let mut got: Vec<_> = result
         .rows
         .iter()
@@ -208,10 +246,9 @@ fn compact_archive_declines_missing_ops_and_probes_both_predicates() {
         })
         .collect();
     got.sort_unstable();
-    expected.sort_unstable();
     assert_eq!(got, expected);
-    assert!(declined);
-    assert_eq!(take_observed().1, 2, "one bound POS probe per predicate");
+    assert_eq!(g.store().scan_sorted_borrowed(&[None, None, Some(o)], 1).is_some(), batch);
+    assert_eq!(take_observed().1, if batch { 1 } else { 2 }, "OPS batch or two POS probes");
 }
 
 #[test]

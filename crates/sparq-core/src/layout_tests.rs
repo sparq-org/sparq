@@ -47,6 +47,98 @@ fn store(path: &Path, count: usize) -> Graph {
     Graph::open(path).unwrap()
 }
 
+#[test]
+fn incomplete_required_order_is_refused_at_open() {
+    use store::Perm;
+
+    let tmp = tempdir().unwrap();
+    let graph = Graph::load_str(
+        "<urn:a> <urn:p> 2 ; <urn:q> 10 . <urn:b> <urn:p> 1 ; <urn:q> 20 .",
+        "ttl",
+    )
+    .unwrap();
+    for perm in [Perm::Spo, Perm::Pos, Perm::Osp] {
+        let dir = tmp.path().join(format!("{perm:?}"));
+        graph.save(&dir).unwrap();
+        let file = dir.join(format!("perm{}.bin", perm as usize));
+        let mut rows = std::fs::read(&file).unwrap();
+        let short = rows.len() - 12;
+        rows.push(0);
+        for bytes in [&rows[..short], &rows[..]] {
+            std::fs::write(&file, bytes).unwrap();
+            let err = Graph::open(&dir).err().expect("accepted an invalid base order");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+}
+
+#[test]
+fn replacement_keeps_unmaintained_orders_empty() {
+    use store::{Perm, BUILT};
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("source");
+    let graph = Graph::load_str(
+        "@prefix ex: <http://example/> . ex:s ex:p ex:o . ex:other ex:p ex:o .",
+        "ttl",
+    )
+    .unwrap();
+    graph.save(&dir).unwrap();
+    // Cross the index sets in both directions. Give a compact build all six
+    // populated slots, and a full build the three empty optional slots.
+    let optional = [Perm::Sop, Perm::Pso, Perm::Ops];
+    for perm in optional {
+        let mut rows = Vec::new();
+        if !BUILT.contains(&perm) {
+            rows.extend(graph.iter_ids().map(|t| perm.order().map(|i| t[i])));
+            rows.sort_unstable();
+        }
+        let bytes: Vec<u8> = rows.into_iter().flatten().flat_map(Id::to_le_bytes).collect();
+        std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), bytes).unwrap();
+    }
+    let mut writer = Graph::open(&dir).unwrap();
+    let new = [name("new"), name("p"), name("o")];
+    writer.apply_delta(std::slice::from_ref(&new), &[triple()]).unwrap();
+    let saved = tmp.path().join("saved");
+    writer.save(&saved).unwrap();
+    writer.compact().unwrap();
+    drop(writer);
+    for image in [dir, saved] {
+        for perm in optional {
+            let file = image.join(format!("perm{}.bin", perm as usize));
+            assert_eq!(std::fs::metadata(file).unwrap().len(), 0, "{perm:?}");
+        }
+        let reopened = Graph::open(&image).unwrap();
+        assert_triples(&reopened, &[new.clone(), [name("other"), name("p"), name("o")]]);
+    }
+}
+
+#[test]
+fn clean_migration_does_not_promote_legacy_indexes() {
+    use store::Perm;
+
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("source");
+    let mut source = Graph::load_str("<urn:a> <urn:p> 1, 2 .", "ttl").unwrap();
+    source.ensure_named(&name("child")).unwrap();
+    source.save(&dir).unwrap();
+    let stats = dir.join("predstats.bin");
+    let bytes = std::fs::read(&stats).unwrap();
+    std::fs::write(&stats, bytes.strip_suffix(b"SPQPERM1").unwrap_or(&bytes)).unwrap();
+    let mut graph = Graph::open(&dir).unwrap();
+    let predicate = graph.iter_ids().next().unwrap()[1];
+    assert_eq!(graph.store().scan_order(&[None, Some(predicate), None], Some(0)), Perm::Pos);
+    // Packing the small child copies the root's unchanged base files.
+    graph.compact().unwrap();
+    drop(graph);
+    assert!(std::fs::read(stats).unwrap().ends_with(b"SPQPERM1"));
+    let reopened = Graph::open(&dir).unwrap();
+    assert_eq!(reopened.len(), 2);
+    for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+        assert!(reopened.store().scan_perm(&[None; 3], perm).is_none());
+    }
+}
+
 type SyncEvents = Vec<(String, std::path::PathBuf)>;
 
 struct SyncTrace(std::rc::Rc<std::cell::RefCell<SyncEvents>>);

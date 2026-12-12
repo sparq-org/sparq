@@ -3014,17 +3014,7 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        // Compute per-predicate stats once (a one-time POS/PSO scan) and persist them so
-        // query-open never re-scans those indexes — keeping out-of-core open fast + small.
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
+        TripleStore::finish_external(dir).map_err(|e| e.to_string())?;
         std::fs::remove_dir_all(&tmp).ok();
         // Sync the completed root, including the final statistics cache.
         fsync_files_in(dir).map_err(|e| e.to_string())?;
@@ -3420,15 +3410,7 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
+        TripleStore::finish_external(dir).map_err(|e| e.to_string())?;
         std::fs::remove_dir_all(&tmp).ok();
         // Sync the completed default-only image, including its statistics cache.
         fsync_files_in(dir).map_err(|e| e.to_string())?;
@@ -15561,7 +15543,14 @@ mod tests {
         assert!(Graph::build_external(&data[..], "ntriples", &dir, 64).is_err());
         drop(held);
         Graph::build_external(&data[..], "ntriples", &dir, 64).unwrap();
-        assert_eq!(Graph::open(&dir).unwrap().len(), 1);
+        let rebuilt = Graph::open(&dir).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        let predicate = rebuilt.iter_ids().next().unwrap()[1];
+        assert_eq!(rebuilt.store().pred_stat(predicate).unwrap().count, 1);
+        for &perm in store::BUILT {
+            assert_eq!(rebuilt.store().scan_perm(&[None; 3], perm).unwrap().rows.len(), 1);
+        }
+        drop(rebuilt);
         std::fs::remove_dir_all(&dir).ok();
     }
     #[cfg(feature = "mmap")]

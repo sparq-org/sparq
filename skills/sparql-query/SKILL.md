@@ -292,6 +292,8 @@ Extension functions (SPARQL 17.6) and dataset views:
 
 Introspection: `explain(&Graph, &str)` (plan-only) and `explain_analyze(&Graph, &str)` (plan + per-
 operator execution trace) return human-readable TEXT (the default).
+The plan uses the opened graph's [available scan orders](../data-formats/SKILL.md#ordered-index-scans)
+when predicting merge joins. Runtime row counts can still change the join strategy.
 
 Structured EXPLAIN *(opt-in `explain-json` feature, OFF by default)* — a MACHINE-READABLE plan:
 `explain_plan(&Graph, &str)` and `explain_plan_analyze(&Graph, &str)` return a typed `PlanNode` tree

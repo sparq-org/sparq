@@ -14,9 +14,7 @@
 //! *physical* join strategy (bind/merge/hash/cross) per step partly from the
 //! ACTUAL intermediate row count at that point; the dry run predicts that choice
 //! from the same cardinality estimates the ordering uses. The predicted scan
-//! sort order replicates the store's permutation choice over the public
-//! [`sparq_core::store::BUILT`] set (differentially tested below against the
-//! store's real choice).
+//! sort order uses the same index metadata as the executor.
 //!
 //! [`explain_analyze`] EXECUTES the query (SELECT/ASK) with the thread-local
 //! operator trace installed (`exec::trace`): every `eval_graph_pattern`
@@ -28,7 +26,7 @@ use std::fmt::Write as _;
 
 use oxrdf::Variable;
 use rustc_hash::FxHashMap;
-use sparq_core::store::{Pattern as IdPattern, Perm, BUILT};
+use sparq_core::store::Pattern as IdPattern;
 use sparq_core::Graph;
 use spargebra::algebra::GraphPattern;
 use spargebra::term::TriplePattern;
@@ -322,7 +320,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
     let mut cs_ctx = exec::CsCtx::new(&prepared);
     let seed = exec::goo_seed(&prepared);
     let seed_sort_col = exec::goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
-    let mut sorted_by = predicted_sort_var(&prepared[seed], seed_sort_col);
+    let mut sorted_by = predicted_sort_var(graph, &prepared[seed], seed_sort_col);
     let mut vars: Vec<Variable> = Vec::new();
     add_vars(&mut vars, &prepared[seed]);
     let mut cur_card = prepared[seed].est as f64;
@@ -373,7 +371,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
         } else {
             let merge_var = sorted_by.clone().filter(|sv| pr.var_pos(sv).is_some());
             let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().and_then(|jv| pr.var_pos(jv)));
-            let rhs_sorted = predicted_sort_var(pr, scan_sort);
+            let rhs_sorted = predicted_sort_var(graph, pr, scan_sort);
             if let Some(jv) = merge_var.filter(|jv| rhs_sorted.as_ref() == Some(jv)) {
                 strategy = format!(
                     "merge join on ?{} with scan {}{} (est {} rows, sorted by ?{})",
@@ -439,47 +437,15 @@ fn sorted_note(sorted: &Option<Variable>) -> String {
 
 // ---- Predicted scan order ------------------------------------------------------
 
-/// The variable a scan's output would be sorted by: replicates the store's
-/// permutation choice (`PermSet::choose` / `choose_sorted`) over the public
-/// [`BUILT`] permutation set — bound positions must form the permutation's
-/// leading prefix; with a requested sort column, prefer the permutation whose
-/// first unbound column is that column. Differentially tested below against the
-/// store's actual choice.
-fn predicted_sort_var(p: &Prepared, sort_col: Option<usize>) -> Option<Variable> {
-    let perm = predicted_perm(&p.id_pat, sort_col);
+fn predicted_sort_var(graph: &Graph, p: &Prepared, sort_col: Option<usize>) -> Option<Variable> {
+    let perm = graph.store().scan_order(&p.id_pat, sort_col);
     perm.order().into_iter().find(|&c| p.id_pat[c].is_none()).and_then(|c| p.pos_vars[c].clone())
-}
-
-fn predicted_perm(id_pat: &IdPattern, sort_col: Option<usize>) -> Perm {
-    let bound = |i: usize| id_pat[i].is_some();
-    let total_bound = (0..3).filter(|&i| bound(i)).count();
-    let lead_of = |perm: Perm| {
-        let order = perm.order();
-        let mut lead = 0;
-        while lead < 3 && bound(order[lead]) {
-            lead += 1;
-        }
-        lead
-    };
-    if let Some(sc) = sort_col {
-        for &perm in BUILT {
-            let lead = lead_of(perm);
-            if lead == total_bound && lead < 3 && perm.order()[lead] == sc {
-                return perm;
-            }
-        }
-    }
-    for &perm in BUILT {
-        if lead_of(perm) == total_bound {
-            return perm;
-        }
-    }
-    Perm::Spo
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparq_core::store::{Perm, BUILT};
 
     const DATA: &str = r#"
         @prefix ex: <http://ex/> .
@@ -580,10 +546,29 @@ mod tests {
 
     #[test]
     fn predicted_perm_matches_store_choice() {
-        // The dry run's replicated permutation choice must agree with the
-        // store's actual `scan_sorted` choice for every bound-mask × sort-col
-        // combination (the differential guard against drift).
         let g = g();
+        check_perms(&g);
+        let tmp = std::env::temp_dir().join(format!("sparq-explain-compact-{}", std::process::id()));
+        std::fs::create_dir(&tmp).unwrap();
+        let dir = tmp.join("store");
+        g.save(&dir).unwrap();
+        for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+            std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+        }
+        let compact = Graph::open(&dir).unwrap();
+        let plan = explain(
+            &compact,
+            "PREFIX ex: <http://ex/> SELECT ?s ?x ?y WHERE { ?s ex:knows ?x . ?s ex:age ?y }",
+        )
+        .unwrap();
+        check_perms(&compact);
+        drop(compact);
+        std::fs::remove_dir_all(tmp).unwrap();
+        assert!(plan.contains("1. scan ?s <http://ex/knows> ?x (est 2 rows, sorted by ?x)"), "{plan}");
+        assert!(plan.contains("2. hash join on ?s"), "{plan}");
+    }
+
+    fn check_perms(g: &Graph) {
         let some_id = g.id_of(&oxrdf::Term::NamedNode(oxrdf::NamedNode::new("http://ex/knows").unwrap())).unwrap();
         let masks: Vec<IdPattern> = vec![
             [None, None, None],
@@ -593,15 +578,16 @@ mod tests {
             [Some(some_id), Some(some_id), None],
             [None, Some(some_id), Some(some_id)],
             [Some(some_id), None, Some(some_id)],
+            [Some(some_id); 3],
         ];
         for pat in &masks {
             for sort_col in [None, Some(0), Some(1), Some(2)] {
-                let predicted = predicted_perm(pat, sort_col);
+                let predicted = g.store().scan_order(pat, sort_col);
                 let actual = match sort_col {
                     Some(c) => g.store().scan_sorted(pat, c).perm,
                     None => g.store().scan(pat).perm,
                 };
-                assert_eq!(predicted as usize, actual as usize, "pattern {pat:?} sort {sort_col:?}");
+                assert_eq!(predicted, actual, "pattern {pat:?} sort {sort_col:?}");
             }
         }
     }
