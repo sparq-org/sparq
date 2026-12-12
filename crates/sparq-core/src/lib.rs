@@ -10004,6 +10004,19 @@ fn directive_snapshot(bytes: &[u8], dirs: &[(usize, usize)]) -> Vec<u8> {
     pre
 }
 
+/// Keep a delimiter after a statement cut. At EOF oxttl can drop the suffix
+/// after an escape in a prefixed name such as `:file\.ttl.`. Only the last
+/// chunk should see the document's actual EOF.
+#[cfg(feature = "parallel")]
+fn append_chunk_body(chunk: &mut Vec<u8>, bytes: &[u8], span: std::ops::Range<usize>) {
+    let at_eof = span.end == bytes.len();
+    chunk.reserve(span.len() + 2); // Include the newline and possible TriG closing brace.
+    chunk.extend_from_slice(&bytes[span]);
+    if !at_eof {
+        chunk.push(b'\n');
+    }
+}
+
 /// Split Turtle `bytes` into independently-parseable chunks for parallel parsing, or `None` to
 /// fall back to serial. Each chunk is `directive-snapshot + a run of statements`, so every
 /// prefix/base in scope at that chunk's start is re-declared in the chunk.
@@ -10103,7 +10116,7 @@ fn turtle_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
         let first = &group[0];
         let last = group.last()?;
         let mut chunk = directive_snapshot(bytes, &dirs[..first.dirs_before]);
-        chunk.extend_from_slice(&bytes[first.start..last.end]);
+        append_chunk_body(&mut chunk, bytes, first.start..last.end);
         chunks.push(chunk);
     }
     Some(chunks)
@@ -10362,9 +10375,9 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
     let mut start = 0;
     for group in stmts[..stmts.len() - 1].chunks_exact(per) {
         let cut = group.last()?;
-        chunk.extend_from_slice(&bytes[start..cut.end]);
+        append_chunk_body(&mut chunk, bytes, start..cut.end);
         if cut.graph.is_some() {
-            chunk.extend_from_slice(b"\n}");
+            chunk.push(b'}');
         }
         chunks.push(chunk);
 
@@ -10375,7 +10388,7 @@ fn trig_chunks(bytes: &[u8], target: usize) -> Option<Vec<Vec<u8>>> {
         }
         start = cut.end;
     }
-    chunk.extend_from_slice(&bytes[start..]);
+    append_chunk_body(&mut chunk, bytes, start..n);
     chunks.push(chunk);
     Some(chunks)
 }
@@ -11804,6 +11817,60 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap()
+    }
+
+    #[cfg(feature = "parallel")]
+    fn check_escaped_name_at_cut(load: impl Fn(&str) -> Result<Graph, String> + Sync) {
+        let pool = two_worker_pool();
+        let serial = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        // Five statements in two chunks put the cut after :s (rounding down
+        // would cut before it). Keep a second escaped name at the real EOF.
+        let parse = |workers: &rayon::ThreadPool, object: &str| {
+            let doc = format!(
+                "#{}\nPREFIX : <https://example.org/>\n\
+                 :a :p :b .\n:b :p :c .\n:s :p {object}\n:y :p :z .\n:z :p :end\\.ttl.",
+                " ".repeat(9000)
+            );
+            workers.install(|| load(&doc).map(|g| canon_dataset(&g)))
+        };
+        for (object, expected) in [
+            (r":file\.ttl.", "<https://example.org/file.ttl>"),
+            (
+                r#""data"^^:file\.ttl."#,
+                r#""data"^^<https://example.org/file.ttl>"#,
+            ),
+        ] {
+            let rows = parse(&pool, object).unwrap();
+            assert_eq!(
+                rows[""][2],
+                [
+                    "<https://example.org/s>",
+                    "<https://example.org/p>",
+                    expected
+                ]
+            );
+            assert_eq!(rows, parse(&serial, object).unwrap());
+        }
+        let invalid = r":file\.ttl..";
+        let error = parse(&serial, invalid).unwrap_err();
+        assert_eq!(parse(&pool, invalid).unwrap_err(), error);
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_turtle_escaped_name_at_cut() {
+        check_escaped_name_at_cut(|doc| {
+            Graph::parse_to_triples(doc, "ttl").map(|(dict, rows)| Graph::from_parts(dict, rows))
+        });
+    }
+
+    #[cfg(feature = "parallel")]
+    #[test]
+    fn parallel_trig_escaped_name_at_cut() {
+        check_escaped_name_at_cut(|doc| Graph::load_dataset(doc, "trig"));
     }
 
     #[cfg(feature = "parallel")]
