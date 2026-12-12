@@ -293,7 +293,9 @@ digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 copies for the graph dispatcher. The default view contains only the claims.
 The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
 IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
-encoding version 6 binds this dataset layout in both signature modes.
+encoding versions 6 and 7 bind this dataset layout in both signature modes.
+Version 7 also binds the disclosure pass for affected plans. Retain version 6
+for plans where the pass performs no transformation.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -423,6 +425,19 @@ Released SELECT cells preserve identity, kind, datatype and language but set
 and SELECT gadget share this conversion; `Layout` refuses released value metadata.
 Result-local blank-node labels retain their existing canonical form. Public request
 parameter cells keep their canonical value keys.
+
+Rebuild requests for changed plans. Size per-table bounds from the lowered
+nodes. `Plan::released_variables()` lists the SELECT variables and
+`result_schema()` lists the physical columns after removing eligible
+extensions. Lowering folds checked constant arithmetic in filters, including
+public subexpressions beside private operands. `Answer::release` applies the
+engine's term order to unsliced outer keys with a canonical row tie-break.
+Projected equality on language-tagged literals compares both lexical form
+and tag. `Answer::encode_for_plan` checks this sequence, projected terms
+and boolean expressions and, for `Plan::released_set()`, uniqueness.
+It returns the canonical circuit table. Raw `Answer::encode` only encodes
+terms. Verify through the method so that both release checks and proof
+verification run before consumption.
 
 For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
 committed Noir manifests unchanged, runs the operator contracts, portable host

@@ -11,7 +11,7 @@
 //! One New Dynamic Programming Algorithm for the Generation of Optimal Bushy Join
 //! Trees without Cross Products"*, VLDB 2006). It enumerates every connected
 //! subgraph of the BGP join graph and, for each, its connected complements, filling
-//! a DP table `best[S]` = the minimum-`Cout` join tree over the pattern set `S`. It
+//! a DP table `best[S]` with the minimum `Cout` and split for each pattern set `S`. It
 //! considers **bushy** trees and never introduces a cross product between two
 //! patterns that do not share a variable, so on shapes where greedy mis-orders it
 //! finds a provably `Cout`-optimal tree.
@@ -192,7 +192,7 @@ pub fn without_dp_planner<T>(f: impl FnOnce() -> T) -> T {
 /// A (bushy) join tree over pattern indices, the output of the DP enumerator. The
 /// executor evaluates it recursively: a `Leaf` scans one BGP pattern, a `Join`
 /// natural-joins the two sub-results.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum JoinTree {
     /// Scan the BGP pattern at this index.
     Leaf(usize),
@@ -383,9 +383,8 @@ impl QueryGraph {
     // ---- the DPccp csg-cmp-pair enumeration -----------------------------------
 
     /// Enumerates every connected-subgraph / connected-complement pair `(s1, s2)`
-    /// (disjoint, each connected, joined by ≥1 edge) exactly once, in an order where
-    /// both components are enumerated before their union — the emission order DPccp
-    /// relies on so `best[s1]` / `best[s2]` are final when the pair is combined.
+    /// (disjoint, each connected, joined by ≥1 edge) exactly once. The planner sorts
+    /// the pairs by union size before combining them.
     ///
     /// Returns `false` (aborting the walk) as soon as more than `cap` pairs have been
     /// emitted, so the caller can bound the `pairs` allocation + sort even though the
@@ -483,10 +482,25 @@ impl QueryGraph {
     }
 }
 
-/// Best plan found for a subset so far: the minimum-`Cout` join tree and its cost.
+/// The cheapest split of a subset. Each child is a smaller subset whose entry
+/// is final by the time we process the parent in increasing union-size order.
 struct Entry {
     cost: f64,
-    tree: JoinTree,
+    /// Left child mask, or zero for a singleton. The disjoint right child is
+    /// the rest of the parent mask.
+    left: u64,
+}
+
+/// Follow the winning splits once, keeping boxed trees out of the DP table.
+fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
+    let left = best.get(&s)?.left;
+    if left == 0 {
+        return Some(JoinTree::Leaf(s.trailing_zeros() as usize));
+    }
+    Some(JoinTree::Join(
+        Box::new(materialize_tree(best, left)?),
+        Box::new(materialize_tree(best, s ^ left)?),
+    ))
 }
 
 /// Runs the DPccp enumerator over `qg`, returning the minimum-`Cout` bushy join tree
@@ -535,7 +549,7 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
 
     let mut best: FxHashMap<u64, Entry> = FxHashMap::default();
     for v in 0..n {
-        best.insert(1u64 << v, Entry { cost: 0.0, tree: JoinTree::Leaf(v) });
+        best.insert(1u64 << v, Entry { cost: 0.0, left: 0 });
     }
     for (s1, s2) in pairs {
         let s = s1 | s2;
@@ -545,12 +559,10 @@ pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
         };
         let cost = cost1 + cost2 + qg.card(s);
         if best.get(&s).is_none_or(|e| cost < e.cost) {
-            let t1 = best[&s1].tree.clone();
-            let t2 = best[&s2].tree.clone();
-            best.insert(s, Entry { cost, tree: JoinTree::Join(Box::new(t1), Box::new(t2)) });
+            best.insert(s, Entry { cost, left: s1 });
         }
     }
-    best.remove(&full).map(|e| e.tree)
+    materialize_tree(&best, full)
 }
 
 #[cfg(test)]
@@ -652,6 +664,69 @@ mod tests {
         let (cost, span) = tree_cost(&g, &tree);
         assert_eq!(span, 0b1111);
         assert_eq!(Some(cost), ref_opt_cost(&g, 4));
+    }
+
+    // Any temporary candidate trees would be dropped before plan returns.
+    thread_local! {
+        static TREE_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Drop for JoinTree {
+        fn drop(&mut self) {
+            TREE_DROPS.set(TREE_DROPS.get() + 1);
+        }
+    }
+
+    #[test]
+    fn only_the_winning_tree_is_materialized() {
+        use JoinTree::Leaf;
+        let join = |l, r| JoinTree::Join(Box::new(l), Box::new(r));
+
+        // Pin the original planner's child order for tied costs and for a
+        // skewed cycle where later splits improve on earlier candidates.
+        let cases = [
+            (
+                qg(&[10.0; 8], &[(0xff, 5.0)]),
+                join(
+                    join(join(Leaf(0), Leaf(7)), join(Leaf(5), Leaf(6))),
+                    join(join(Leaf(1), Leaf(4)), join(Leaf(2), Leaf(3))),
+                ),
+            ),
+            (
+                qg(
+                    &[10.0, 100_000.0, 20.0, 500.0, 5.0, 2000.0, 40.0, 100.0],
+                    &[
+                        (0x03, 5.0),
+                        (0x06, 10.0),
+                        (0x0c, 20.0),
+                        (0x18, 5.0),
+                        (0x30, 5.0),
+                        (0x60, 10.0),
+                        (0xc0, 20.0),
+                        (0x81, 5.0),
+                        (0x55, 5.0),
+                    ],
+                ),
+                join(
+                    join(
+                        join(
+                            join(join(Leaf(0), Leaf(6)), Leaf(7)),
+                            join(join(Leaf(2), Leaf(4)), Leaf(3)),
+                        ),
+                        Leaf(5),
+                    ),
+                    Leaf(1),
+                ),
+            ),
+        ];
+        for (g, expected) in cases {
+            TREE_DROPS.set(0);
+            let tree = plan(&g, DEFAULT_MAX_SUBGRAPHS).expect("connected graph must plan");
+            assert_eq!(tree, expected);
+            assert_eq!(TREE_DROPS.get(), 0, "discarded a candidate tree");
+            drop(tree);
+            assert_eq!(TREE_DROPS.get(), 2 * g.n - 1, "one node per leaf and join");
+        }
     }
 
     #[test]
