@@ -987,8 +987,11 @@ SPARQL Update `USING` identity behavior.
   Decoding validates uncached integers and decimals without filling the cache.
   `select_decoded` compares only the rounded `f64` images, so a positive decimal
   can tie with zero. Use `chunk.select_numeric(&graph, column, VecCmp::Gt(0.0))`
-  to resolve ties against the original IDs. For integer and decimal cells the
-  threshold denotes its shortest round-tripping decimal spelling.
+  to resolve ties against the original IDs. For integer and decimal cells,
+  `select_numeric` uses the exact integer value of an integral `f64` threshold,
+  even when its shortest spelling changes the last digits. Fractional thresholds
+  use their shortest round-tripping decimal spelling, so `VecCmp::Eq(0.1)`
+  matches the decimal `0.1`.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).

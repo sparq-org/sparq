@@ -180,6 +180,44 @@ fn uncached_decimal_kernels_match_scalar_filters() {
 }
 
 #[test]
+fn integral_threshold_distinguishes_exact_value_from_rounded_neighbors() {
+    // All three values round to the same float. Its shortest spelling can
+    // denote a different integer even when the center is exactly representable.
+    let timestamp = 1_700_000_000_123_456_768_i128;
+    for n in [timestamp, -timestamp, 1 << 60, -(1 << 60), 1 << 100] {
+        let t = n as f64;
+        assert_eq!(t as i128, n);
+        for suffix in ["", ".0"] {
+            let ttl = format!(
+                "<urn:a> <urn:v> {}{suffix} .\n\
+                 <urn:b> <urn:v> {n}{suffix} .\n\
+                 <urn:c> <urn:v> {}{suffix} .",
+                n - 1,
+                n + 1,
+            );
+            let graph = Graph::load_str(&ttl, "turtle").unwrap();
+            let ids = object_ids(&graph, "SELECT ?o WHERE { ?s <urn:v> ?o } ORDER BY ?s");
+            let chunk = DataChunk::from_columns(vec![ids], 3).unwrap();
+            assert_eq!(chunk.decode_numeric_column(&graph, 0), [t; 3]);
+
+            for (cmp, expected) in [
+                (VecCmp::Eq(t), &[1][..]),
+                (VecCmp::Lt(t), &[0]),
+                (VecCmp::Le(t), &[0, 1]),
+                (VecCmp::Gt(t), &[2]),
+                (VecCmp::Ge(t), &[1, 2]),
+            ] {
+                assert_eq!(
+                    chunk.select_numeric(&graph, 0, cmp),
+                    expected,
+                    "{cmp:?} on {ttl}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn overflowing_decimals_are_finite_and_missing_ids_are_unknown() {
     let huge = format!("1{}.0", "0".repeat(310));
     let graph = Graph::load_str(

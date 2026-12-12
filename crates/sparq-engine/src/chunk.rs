@@ -256,10 +256,11 @@ impl DataChunk {
     /// Invalid, non-numeric and unbound cells never pass. An out-of-range
     /// column returns an empty [`SelVec`].
     ///
-    /// For integer and decimal cells the threshold denotes its shortest
-    /// round-tripping decimal spelling. Recheck ties using the original id,
-    /// including nonzero values that underflow to zero. For comparisons of
-    /// rounded images alone use [`Self::select_decoded`].
+    /// For integer and decimal cells, an integral threshold denotes its exact
+    /// integer value. A fractional threshold denotes its shortest round-tripping
+    /// decimal spelling (e.g. `0.1`). Ties are rechecked using the original id,
+    /// including nonzero values that underflow to zero. For comparisons of rounded
+    /// images alone use [`Self::select_decoded`].
     #[must_use]
     pub fn select_numeric(&self, graph: &Graph, c: usize, cmp: VecCmp) -> SelVec {
         let Some(col) = self.columns.get(c) else {
@@ -279,7 +280,14 @@ impl DataChunk {
                     order = if threshold.is_infinite() {
                         0.0_f64.total_cmp(&threshold)
                     } else {
-                        let rhs = threshold_lexical.get_or_insert_with(|| threshold.to_string());
+                        let rhs = threshold_lexical.get_or_insert_with(|| {
+                            // The shortest spelling can change a large integer's low digits.
+                            if threshold.fract() == 0.0 {
+                                format!("{threshold:.0}")
+                            } else {
+                                threshold.to_string()
+                            }
+                        });
                         cmp_plain_decimal(&lexical, rhs).unwrap_or(order)
                     };
                 }
