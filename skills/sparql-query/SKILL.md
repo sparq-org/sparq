@@ -1324,6 +1324,8 @@ SPARQL Update `USING` identity behavior.
   pattern and falls back if the candidate set grows too large. Text EXPLAIN shows bound scans
   for direct lookups and labels the fallback plan for runtime enumeration. ANALYZE records
   the stored terms and IDs and distinguishes an empty enumeration from a dictionary miss.
+  If an absent pattern constant rules out the group before scanning, ANALYZE omits the
+  candidate IDs. A probe that runs and finds no rows still appears in the trace.
   The original FILTER rechecks candidates, so decimals that round to the same floating-point
   value stay distinct. A projected variable retains its stored term, e.g.
   `"1"^^xsd:boolean` when the constant was `true`. The algebra rewrite remains IRI-only.

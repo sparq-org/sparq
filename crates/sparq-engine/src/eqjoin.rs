@@ -694,9 +694,14 @@ pub(super) fn try_literal_seed(
 
     FIRED.with(|f| f.set(f.get() + 1));
     let var = plan.var;
+    let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
     let mut result: Option<Bindings> = None;
     for &id in &plan.ids {
-        let mut part = eval_bgp_binary_seeded(graph, patterns, pat_filters, &[(var, id)])?;
+        // Every candidate is a resolved ID. An absent pattern constant rules
+        // out the whole group before any probe, including the other aliases.
+        let Some(mut part) = eval_flat_binary(graph, patterns, pat_filters, &[(var, id)])? else {
+            return Ok(Some(empty()));
+        };
         if part.rows.is_empty() {
             continue;
         }
@@ -720,9 +725,7 @@ pub(super) fn try_literal_seed(
     if trace::enabled() {
         trace::literal_seed(graph, &plan);
     }
-    Ok(Some(result.unwrap_or_else(|| {
-        Bindings::unsorted(collect_vars(patterns), vec![])
-    })))
+    Ok(Some(result.unwrap_or_else(empty)))
 }
 
 /// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
@@ -1173,6 +1176,45 @@ mod tests {
                     );
                 }
                 assert_eq!(actual.actual, Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_seed_analyze_omits_probes_skipped_during_preparation() {
+        let g = Graph::load_str(r#"<urn:s> <urn:p> "a" ."#, "turtle").unwrap();
+        let a = g
+            .id_of(&Term::Literal(Literal::new_simple_literal("a")))
+            .unwrap();
+        let label = format!(r#"literal seed ?v = "a" (ID {a})"#);
+        // Both return zero rows. The absent predicate stops preparation, while
+        // urn:s resolves in the dictionary but has no triples as a predicate.
+        for (body, expected) in [
+            ("?s <urn:p> ?v . ?s <urn:missing> ?o", vec![]),
+            (
+                "?s <urn:s> ?v",
+                vec![[None, Some(iri_id(&g, "urn:s")), Some(a)]],
+            ),
+        ] {
+            let q = format!(r#"SELECT ?s WHERE {{ {body} . FILTER(?v = "a") }}"#);
+            assert!(assert_on_off_equal(&g, &q).is_empty());
+            let check = |trace: &str, scans: Vec<IdPattern>| {
+                assert_eq!(scans, expected, "{q}");
+                if expected.is_empty() {
+                    assert!(!trace.contains("literal seed"), "{trace}");
+                } else {
+                    assert!(trace.contains(&label), "{trace}");
+                }
+            };
+            let (text, scans) = with_scans(|| crate::explain_analyze(&g, &q).unwrap());
+            let (_, trace) = text.split_once("Execution trace").unwrap();
+            assert!(trace.contains("Total: 0 result"), "{trace}");
+            check(trace, scans);
+            #[cfg(feature = "explain-json")]
+            {
+                let (plan, scans) = with_scans(|| crate::explain_plan_analyze(&g, &q).unwrap());
+                assert_eq!(plan.actual, Some(0));
+                check(&plan.operator, scans);
             }
         }
     }
