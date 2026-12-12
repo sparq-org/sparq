@@ -1161,13 +1161,18 @@ SPARQL Update `USING` identity behavior.
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
   because every left row survives. For small left results it can seed the right side once per
-  distinct group of shared IRI bindings using the SIP rules above. The join stops once enough
-  solutions satisfy the slice, even within a group of repeated keys. A left row survives
+  distinct group of shared IRI bindings using the SIP rules above. For a final slice the
+  join can stop within a group of repeated keys. A left row survives
   unmatched only after all candidates fail compatibility or the OPTIONAL condition.
   An unconditional single-pattern scan can also stop early when the seed covers every shared
-  variable. Small ranges are scanned once in full. Captured EXISTS bindings, strict numeric
-  capacity and temporal year limits keep the ordinary right evaluation and join.
+  variable. Small ranges that fit the budget are scanned once in full. If seeding would
+  leave a join disconnected from other scans, OPTIONAL keeps the original right plan to
+  avoid a premature Cartesian product.
+  Captured EXISTS bindings, strict numeric capacity and temporal year limits also keep the
+  ordinary right evaluation and join.
   `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
+  An OPTIONAL inside that probe keeps the full left block and all its matches because
+  the enclosing join can reject earlier solutions.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.

@@ -446,6 +446,40 @@ pub(super) enum SipJoin<'a> {
     },
 }
 
+/// Replacing a shared variable by a constant can disconnect a BGP. The
+/// greedy planner may then cross an unrelated scan with the first scan
+/// of another component before a selective join reduces that component.
+/// A seeded star of independent scans has no such join left to perform.
+fn optional_seed_may_cross_early(
+    p: &GraphPattern,
+    seeded: impl Fn(&Variable) -> bool + Copy,
+) -> bool {
+    use GraphPattern as G;
+    let mixed_components = |patterns: &[TriplePattern]| {
+        if patterns.len() < 3 {
+            return false;
+        }
+        let (_, count) = pattern_components(patterns, seeded);
+        count > 1 && count < patterns.len()
+    };
+
+    match p {
+        G::Bgp { patterns } => mixed_components(patterns),
+        G::Filter { inner, .. } => optional_seed_may_cross_early(inner, seeded),
+        G::Join { .. } if is_conjunctive(p) => {
+            // The evaluator plans adjacent conjunctive groups together.
+            let mut patterns = Vec::new();
+            flatten_conjunction(p, &mut patterns, &mut Vec::new());
+            mixed_components(&patterns)
+        }
+        G::Join { left, right } | G::Union { left, right } => {
+            optional_seed_may_cross_early(left, seeded)
+                || optional_seed_may_cross_early(right, seeded)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluate the right child once per distinct group of certain IRI keys.
 /// Inner joins return the full bag. OPTIONAL stops once enough complete
 /// solutions have been emitted. Return `None` to use the ordinary join.
@@ -488,6 +522,13 @@ pub(super) fn try_sip_join(
         }
     }
     if push.is_empty() {
+        return Ok(None);
+    }
+    // Every group substitutes the same variables. Decline before building
+    // groups if that would leave a join disconnected from other scans.
+    if matches!(join, SipJoin::CappedOptional { .. })
+        && optional_seed_may_cross_early(right, |v| push.iter().any(|(key, ..)| key == v))
+    {
         return Ok(None);
     }
     // Group left rows by their pushed-value combination `C` (dedup for EVALUATION,

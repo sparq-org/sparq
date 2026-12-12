@@ -47,7 +47,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // any rows are valid.
             if let Some(len) = length {
                 if let Some(cap) = start.checked_add(*len) {
-                    if let Some(mut b) = try_capped(graph, local, inner, cap)? {
+                    if let Some(mut b) = try_capped(graph, local, inner, cap, CapUse::Slice)? {
                         slice_bindings(&mut b, *start, *length);
                         return Ok(b);
                     }
@@ -1410,6 +1410,12 @@ pub(super) fn probe_anchor_distinct(
     Ok(Some((out, scanned)))
 }
 
+#[derive(Clone, Copy)]
+enum CapUse {
+    Slice,
+    JoinProbe,
+}
+
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
 /// contract every arm preserves (and the `Slice` caller relies on): the returned
 /// rows are a sub-multiset of the full result, and a return of FEWER than `cap`
@@ -1429,11 +1435,12 @@ pub(super) fn probe_anchor_distinct(
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
 /// the full result, and a bare FILTER over a non-conjunctive inner cannot count
 /// capped rows soundly (a row may only count once it has passed every filter).
-pub(super) fn try_capped(
+fn try_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     inner: &GraphPattern,
     cap: usize,
+    usage: CapUse,
 ) -> Result<Option<Bindings>, String> {
     // zk-trace: early termination would consume only part of each scan range,
     // recording a TRUNCATED input set — but the completeness witness (the
@@ -1449,9 +1456,9 @@ pub(super) fn try_capped(
     }
     match inner {
         GraphPattern::Project { inner, variables } => {
-            Ok(try_capped(graph, local, inner, cap)?.map(|b| project_bindings(b, variables)))
+            Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
         }
-        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap),
+        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap, usage),
         p if is_conjunctive(p) => {
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
@@ -1475,7 +1482,7 @@ pub(super) fn try_capped(
             // Left branch first; the right branch is only touched when the left did
             // not already satisfy the cap (the ASK short-circuit: a non-empty left
             // branch answers the query alone).
-            let l = match try_capped(graph, local, left, cap)? {
+            let l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, left)?,
             };
@@ -1487,14 +1494,14 @@ pub(super) fn try_capped(
             }
             // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
             // contract): the union needs only `cap - |l|` further rows.
-            let r = match try_capped(graph, local, right, cap - l.rows.len())? {
+            let r = match try_capped(graph, local, right, cap - l.rows.len(), usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, right)?,
             };
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let l = match try_capped(graph, local, left, cap)? {
+            let l = match try_capped(graph, local, left, cap, CapUse::JoinProbe)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1524,10 +1531,7 @@ pub(super) fn try_capped(
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
-            // Every left row contributes at least one solution. A capped block
-            // can overshoot, so keep only the rows needed before deciding whether
-            // the left side is small enough to seed the right.
-            let mut l = match try_capped(graph, local, left, cap)? {
+            let mut l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1541,23 +1545,34 @@ pub(super) fn try_capped(
                 let r = eval_graph_pattern(graph, local, right)?;
                 return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
             }
+            // Every left row survives OPTIONAL, so a final slice can trim
+            // the block and its matches. An enclosing Join can reject either
+            // prefix. Keep the whole probe to avoid restarting on a false miss.
+            let cap = match usage {
+                CapUse::Slice => cap,
+                CapUse::JoinProbe => usize::MAX,
+            };
             l.rows.truncate(cap);
             if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
                 return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
             }
             // Reject scope boundaries before building SIP key groups.
             use GraphPattern as G;
+            let mut small_scan = None;
             let candidate = match right.as_ref() {
                 _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS || trace::enabled() => false,
                 G::Bgp { patterns } if patterns.len() == 1 && has_quoted_triple_term(&patterns[0]) => false,
                 G::Bgp { patterns } if patterns.len() == 1 => {
-                    // Apply the binary planner's bind-join crossover.
-                    let threshold = l.rows.len().saturating_mul(8);
-                    if let Some(r) = try_single_scan(graph, &patterns[0], None, None, Some(threshold))? {
-                        budget::check_with_width(r.rows.len(), r.vars.len())?;
-                        return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
-                    }
-                    true
+                    // Apply the binary planner's bind-join crossover. A probe
+                    // has to read all matches anyway, so scan a small right
+                    // side directly when it fits the budget.
+                    let crossover = l.rows.len().saturating_mul(8);
+                    let threshold = match usage {
+                        CapUse::Slice => crossover,
+                        CapUse::JoinProbe => crossover.max(SIP_MAX_SMALL_ROWS),
+                    };
+                    small_scan = try_single_scan(graph, &patterns[0], None, None, Some(threshold))?;
+                    small_scan.is_none()
                 }
                 G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
                 _ => false,
@@ -1568,13 +1583,23 @@ pub(super) fn try_capped(
                     return Ok(Some(joined));
                 }
             }
-            let r = eval_graph_pattern(graph, local, right)?;
-            Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?))
+            let r = match small_scan {
+                Some(r) => {
+                    budget::check_with_width(r.rows.len(), r.vars.len())?;
+                    r
+                }
+                None => eval_graph_pattern(graph, local, right)?,
+            };
+            // Even if seeding would disconnect the right, the final join
+            // only needs to emit the slice. Probes still retain all matches.
+            let joined = left_outer_join_capped(graph, local, l, r, expression.as_ref(), cap)?;
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            Ok(Some(joined))
         }
         GraphPattern::Extend { inner, variable, expression } => {
             // BIND is row-count preserving (an expression error leaves the variable
             // unbound, the row is kept), so extending a capped subset is sound.
-            let b = match try_capped(graph, local, inner, cap)? {
+            let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1599,8 +1624,11 @@ pub(super) fn try_single_scan(
         let vars = collect_vars(std::slice::from_ref(tp));
         return Ok(Some(Bindings::unsorted(vars, vec![])));
     }
-    if max_range.is_some_and(|max| graph.store().estimate(&pat) > max) {
-        return Ok(None);
+    if let Some(max) = max_range {
+        let rows = graph.store().estimate(&pat);
+        if rows > max || !budget::fits(rows, vars.iter().flatten().count()) {
+            return Ok(None);
+        }
     }
     Ok(Some(scan_to_bindings(
         graph,

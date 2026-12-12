@@ -441,6 +441,15 @@ pub(crate) fn check(rows: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// A planner estimate must not trip the sticky budget before a scan runs.
+pub(super) fn fits(rows: usize, width_in_ids: usize) -> bool {
+    ACTIVE.with(|c| {
+        let mut limits = c.get();
+        limits.byte_width = width_in_ids.max(1).saturating_mul(BYTES_PER_ID);
+        rows <= limits.max_rows && limits.bytes(rows) <= limits.max_bytes
+    })
+}
+
 /// Checks materialized rows at their own width and restores the caller's width.
 #[inline]
 pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), String> {
@@ -530,7 +539,6 @@ pub(in crate::exec) fn check_temporal(value: &str, datatype: &str) -> Result<(),
     Ok(())
 }
 
-#[inline]
 pub(in crate::exec) fn evaluation_capacity_active() -> bool {
     ACTIVE.with(|a| a.get().temporal_year_range.is_some() || a.get().strict_numeric_capacity)
 }

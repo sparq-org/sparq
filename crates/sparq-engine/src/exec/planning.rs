@@ -422,3 +422,54 @@ pub(crate) fn collect_vars(patterns: &[TriplePattern]) -> Vec<Variable> {
     }
     vars
 }
+
+/// Connected components of the pattern set under the "shares a variable" relation:
+/// returns (component index per pattern, component count). Component indices are
+/// dense and ordered by first appearance. Seeded variables become constants
+/// and no longer connect patterns.
+pub(super) fn pattern_components(
+    patterns: &[TriplePattern],
+    seeded: impl Fn(&Variable) -> bool,
+) -> (Vec<usize>, usize) {
+    let n = patterns.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], x: usize) -> usize {
+        let mut r = x;
+        while parent[r] != r {
+            r = parent[r];
+        }
+        let mut c = x;
+        while parent[c] != r {
+            let next = parent[c];
+            parent[c] = r;
+            c = next;
+        }
+        r
+    }
+    let mut first_use: FxHashMap<Variable, usize> = FxHashMap::default();
+    for (i, tp) in patterns.iter().enumerate() {
+        let vars = [tp_var(&tp.subject), nnp_var(&tp.predicate), tp_var(&tp.object)];
+        for v in vars.into_iter().flatten().filter(|v| !seeded(v)) {
+            match first_use.get(&v) {
+                Some(&j) => {
+                    let (ri, rj) = (find(&mut parent, i), find(&mut parent, j));
+                    if ri != rj {
+                        parent[ri] = rj;
+                    }
+                }
+                None => {
+                    first_use.insert(v, i);
+                }
+            }
+        }
+    }
+    let mut label: FxHashMap<usize, usize> = FxHashMap::default();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        let next = label.len();
+        out.push(*label.entry(r).or_insert(next));
+    }
+    let k = label.len();
+    (out, k)
+}
