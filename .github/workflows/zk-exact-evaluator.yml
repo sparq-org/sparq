@@ -161,6 +161,10 @@ jobs:
         # Native fixture/adapter tests; this step generates no receipt.
         run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --example exact_experiment
 
+      - name: Test the answer receipt bridge against a development receipt
+        if: steps.changes.outputs.proof_required == 'true'
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt
+
       - name: Export source-bound actual guest and genuine proof evidence
         if: steps.changes.outputs.proof_required == 'true'
         # Executes native regressions, every real guest/proof test, and Clippy.
