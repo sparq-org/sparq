@@ -28,6 +28,25 @@ fn take_observed() -> (usize, usize, usize) {
     OBSERVED.with(|state| state.replace((0, 0, 0)))
 }
 
+#[test]
+fn values_seed_drives_index_probes_through_a_star() {
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..40 {
+        ttl.push_str(&format!("ex:n{i} ex:city ex:c{i} ; ex:age {i} ; ex:name \"n{i}\" .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let query = "PREFIX ex: <http://ex/> SELECT ?s ?age ?name WHERE {
+        ?s ex:city ?city ; ex:age ?age ; ex:name ?name .
+        VALUES ?city { ex:c1 ex:c2 ex:c2 }
+    }";
+    take_observed();
+    let rows = crate::query(&graph, query).unwrap();
+    assert_eq!(rows.len(), 3);
+    // One matching subject per distinct city. Both remaining predicates
+    // should be probed for that subject, even with the DP planner enabled.
+    assert_eq!(take_observed().2, 4);
+}
+
 /// `ex:n2` carries TWO ages, so one run must fan out to two matches.
 const TTL: &str = "@prefix ex: <http://ex/> .\n\
         ex:n1 ex:age 10 .\n\

@@ -3,10 +3,10 @@
 //!
 //! When `Join(A, B)` is evaluated and the already-evaluated side `A` is SMALL,
 //! the engine evaluates the big child `B` CORRELATED on A's bindings: for each
-//! distinct binding of A's variables that are CERTAINLY bound in B (and bound to
-//! an IRI in A), the IRI is substituted as a constant into B's patterns (pushed
-//! into UNION branches / BGP scans / filters), so a scan seeds from the constant
-//! instead of running blind. The load-bearing invariant is BAG-SEMANTICS
+//! distinct binding of A's variables that are CERTAINLY bound in B (and bound in
+//! A), flat BGP scans can use the term id directly. Other eligible patterns
+//! use IRI substitution. A trailing VALUES table can also drive a BGP.
+//! The load-bearing invariant is BAG-SEMANTICS
 //! RESULT-EQUIVALENCE with correlation on vs off (multiplicities must match).
 //!
 //! Coverage:
@@ -23,7 +23,7 @@
 //!   * `public_toggle_and_stats`      — the `sip_testing` public surface.
 
 use sparq_core::Graph;
-use sparq_engine::{ask, query, sip_testing};
+use sparq_engine::{ask, ask_with_budget, query, query_with_budget, sip_testing, QueryBudget};
 
 const PFX: &str = "PREFIX ex: <http://example.org/>\n\
                    PREFIX foaf: <http://xmlns.com/foaf/0.1/>\n\
@@ -279,4 +279,382 @@ fn public_toggle_and_stats() {
     sip_testing::reset_stats();
     let (fired, rows, bindings) = sip_testing::stats();
     assert!(!fired && rows == 0 && bindings == 0, "stats not cleared by reset");
+}
+
+#[test]
+fn trailing_values_seed_the_focus_scan_once_per_distinct_key() {
+    let mut ttl = String::from("ex:c1 a ex:GraduateCourse . ex:c2 a ex:GraduateCourse .");
+    for i in 0..100 {
+        ttl.push_str(&format!("ex:s{i} ex:takesCourse ex:c1, ex:c2 .\n"));
+    }
+    let g = load(&ttl);
+    let bgp = "?this ex:takesCourse ?value . ?value a ex:GraduateCourse .";
+    for (values, rows, stats) in [
+        ("VALUES ?this {ex:s99}", 2, (true, 2, 1)),
+        (
+            "VALUES (?this ?tag) {(ex:absent 0) (ex:s3 1) (ex:s3 1) (ex:s3 UNDEF) (ex:s4 2)}",
+            8,
+            (true, 4, 3),
+        ),
+    ] {
+        let q = format!("SELECT * WHERE {{ {bgp} {values} }}");
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(on, off);
+        assert_eq!(on.len(), rows);
+        assert_eq!(sip_testing::stats(), stats);
+    }
+}
+
+fn focus_graph() -> Graph {
+    load(
+        "ex:a ex:p ex:x . ex:b ex:p ex:y . ex:c ex:p ex:z .
+         ex:x a ex:T . ex:y a ex:T . ex:z a ex:T .",
+    )
+}
+
+fn one_row_budget() -> QueryBudget {
+    QueryBudget {
+        max_rows: Some(1),
+        ..QueryBudget::unlimited()
+    }
+}
+
+#[test]
+fn prepared_focus_query_avoids_the_full_intermediate_under_a_row_limit() {
+    use sparq_engine::{query_prepared_with_budget, PreparedQuery};
+    let g = focus_graph();
+    let q = PreparedQuery::parse(&format!(
+        "{PFX}SELECT ?s ?v WHERE {{ ?s ex:p ?v . ?v a ex:T }} VALUES ?s {{ ex:c }}"
+    ))
+    .unwrap();
+    let budget = one_row_budget();
+    let previous = sip_testing::set_enabled(false);
+    let cold = query_prepared_with_budget(&g, &q, &budget);
+    sip_testing::set_enabled(true);
+    let seeded = query_prepared_with_budget(&g, &q, &budget);
+    sip_testing::set_enabled(previous);
+    assert_eq!(cold.unwrap_err(), "query budget exceeded (max-rows)");
+    let rows = seeded.unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][1].as_ref().unwrap().to_string(),
+        "<http://example.org/z>"
+    );
+}
+
+#[test]
+fn empty_seeded_graph_preserves_columns_for_later_graphs() {
+    let later_miss = "?s :p ?x . ?x :q ?v ; :r ?z .";
+    let mut wide = String::from(":b :p :x .");
+    for i in 0..12 {
+        wide.push_str(&format!(" :a{i} :q 1 ; :r 1 ."));
+    }
+    for (first, bgp) in [
+        // The key exists in the dictionary but the first scan misses.
+        (":a :p :x . :x :q 1 . :b :r 1 .", "?s :p ?x . ?x :q ?z ."),
+        // The second step misses before :r, via a scan or an indexed bind join.
+        (":b :p :x . :a :q 1 . :x :r 1 .", later_miss),
+        (wide.as_str(), later_miss),
+    ] {
+        let g = Graph::load_dataset(
+            &format!("@prefix : <urn:> . :g1 {{ {first} }} :g2 {{ :b :p :y . :y :q 2 ; :r 2 . :a :r 2 . }}"),
+            "trig",
+        )
+        .unwrap();
+        for filter in ["", "FILTER(BOUND(?z))"] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT ?g ?s ?x ?z WHERE {{
+                    GRAPH ?g {{ {bgp} VALUES ?s {{ :b }} }} {filter} }}"
+            );
+            sip_testing::reset_stats();
+            let (off, on) = on_off(&g, &q);
+            assert_eq!(on, off, "{q}");
+            assert_eq!(on.len(), 1);
+            assert_eq!(on[0][0].as_deref(), Some("<urn:g2>"));
+            assert_eq!(
+                on[0][3].as_deref(),
+                Some(r#""2"^^<http://www.w3.org/2001/XMLSchema#integer>"#)
+            );
+            assert!(sip_testing::stats().0);
+        }
+    }
+}
+
+#[test]
+fn selective_star_keeps_its_seed_under_row_and_byte_caps() {
+    let g = load(
+        "ex:a ex:p 1 ; ex:q 2 ; ex:r 3 .
+         ex:b ex:p 4 ; ex:q 5 ; ex:r 6 .
+         ex:c ex:p 7 ; ex:q 8 ; ex:r 9 .",
+    );
+    let bgp = "?s ex:p ?p ; ex:q ?q ; ex:r ?r .";
+    let values = "VALUES ?s { ex:a }";
+    for (left, right) in [(values, bgp), (bgp, values)] {
+        let q = format!("{PFX}SELECT * WHERE {{ {left} {right} }}");
+        let prev = sip_testing::set_enabled(false);
+        let expected = query(&g, &q).unwrap();
+        sip_testing::set_enabled(prev);
+        assert_eq!(expected.len(), 1);
+        for (max_rows, max_bytes) in [(Some(1), None), (None, Some(24))] {
+            let budget = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..QueryBudget::unlimited()
+            };
+            sip_testing::reset_stats();
+            assert_eq!(
+                query_with_budget(&g, &q, &budget).unwrap().rows,
+                expected.rows
+            );
+            assert_eq!(sip_testing::stats(), (true, 1, 1));
+        }
+    }
+}
+
+#[test]
+fn declining_a_trailing_table_preserves_local_term_byte_accounting() {
+    let ttl: String = (0..100)
+        .map(|i| format!("ex:s{i} ex:p ex:v{i} .\n"))
+        .collect();
+    let g = load(&ttl);
+    let q = format!(
+        "{PFX}SELECT * WHERE {{
+        ?s ex:p ?x . VALUES (?s ?x) {{ (ex:s0 UNDEF) (UNDEF ex:missing) }} }}"
+    );
+    // The complete BGP just fits before the local term is interned.
+    let budget = QueryBudget {
+        max_bytes: Some(800),
+        ..QueryBudget::unlimited()
+    };
+    sip_testing::reset_stats();
+    let rows = query_with_budget(&g, &q, &budget).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][1].as_ref().unwrap().to_string(),
+        "<http://example.org/v0>"
+    );
+    assert!(!sip_testing::stats().0);
+}
+
+#[test]
+fn capped_focus_seeds_before_the_first_block() {
+    let g = focus_graph();
+    let body = "{ ?s ex:p ?v . ?v a ex:T . VALUES ?s { ex:c } }";
+    let budget = one_row_budget();
+    sip_testing::reset_stats();
+    assert_eq!(
+        ask_with_budget(&g, &format!("{PFX}ASK {body}"), &budget),
+        Ok(true)
+    );
+    assert_eq!(sip_testing::stats(), (true, 1, 1));
+    sip_testing::reset_stats();
+    let q = format!("{PFX}SELECT ?v WHERE {body} LIMIT 1");
+    let rows = query_with_budget(&g, &q, &budget).unwrap().rows;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0][0].as_ref().unwrap().to_string(),
+        "<http://example.org/z>"
+    );
+    assert_eq!(sip_testing::stats(), (true, 1, 1));
+}
+
+#[test]
+fn capped_values_stop_after_a_complete_match_even_for_high_fanout() {
+    let mut ttl = String::from("ex:a ex:p ex:x .");
+    for i in 0..100 {
+        ttl.push_str(&format!("ex:x ex:q ex:v{i} . ex:v{i} a ex:T ."));
+    }
+    let g = load(&ttl);
+    let budget = one_row_budget();
+    for bgp in [
+        "?s ex:q ?v . VALUES ?s { ex:x }",
+        "?s ex:q ?v . ?v a ex:T . VALUES ?s { ex:x }",
+        "?s ex:p ?x . ?x ex:q ?v . VALUES ?s { ex:a }",
+        "VALUES ?s { ex:a } ?s ex:p ?x . ?x ex:q ?v .",
+    ] {
+        let sel = format!("{PFX}SELECT * WHERE {{ {bgp} }}");
+        assert_eq!(
+            query_with_budget(&g, &sel, &budget).unwrap_err(),
+            "query budget exceeded (max-rows)"
+        );
+        sip_testing::reset_stats();
+        assert_eq!(
+            ask_with_budget(&g, &format!("{PFX}ASK {{ {bgp} }}"), &budget),
+            Ok(true)
+        );
+        assert_eq!(sip_testing::stats(), (true, 1, 1));
+        assert_eq!(
+            query_with_budget(&g, &format!("{sel} LIMIT 1"), &budget)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn capped_values_count_only_compatible_solutions() {
+    // Make :q the smaller scan so ?v is still free at both positions.
+    let g = load("ex:a ex:p ex:x, ex:y, ex:z . ex:y ex:q ex:y . ex:x ex:q ex:y .");
+    let bgp = "?s ex:p ?v . ?v ex:q ?v .";
+    let values = "VALUES (?s ?v) { (ex:missing UNDEF) (ex:a ex:x) (ex:a UNDEF) (ex:a UNDEF) }";
+    let body = format!("{{ {bgp} {values} }}");
+    // A local id misses, a repeated slot rejects x, and only the two UNDEF
+    // rows can join the surviving y. OFFSET must count their multiplicity.
+    for (offset, expected) in [(0, true), (1, true), (2, false)] {
+        let q = format!("{PFX}ASK {body} OFFSET {offset} LIMIT 1");
+        sip_testing::reset_stats();
+        assert_eq!(ask(&g, &q), Ok(expected));
+        assert_eq!(sip_testing::stats(), (true, 1, 2));
+    }
+    let q = format!("{PFX}SELECT ?v WHERE {body} LIMIT 0");
+    let zero = QueryBudget {
+        max_rows: Some(0),
+        ..QueryBudget::unlimited()
+    };
+    assert!(query_with_budget(&g, &q, &zero).unwrap().rows.is_empty());
+    for miss in ["?s ex:absent ?v", "?s ex:q ?v"] {
+        let q = format!("{PFX}ASK {{ {miss} VALUES ?s {{ ex:a }} }}");
+        sip_testing::reset_stats();
+        assert_eq!(ask(&g, &q), Ok(false));
+        assert_eq!(sip_testing::stats(), (true, 0, 1));
+    }
+}
+
+#[test]
+fn selective_pattern_precedes_many_to_many_join_with_or_without_a_budget() {
+    // Only q0 has a rank. Seeding ?k first can join every matching ?p with
+    // every subject tagged ex:g before checking that last pattern.
+    let mut ttl = String::from("ex:q0 ex:rank 1 .");
+    for i in 0..10 {
+        ttl.push_str(&format!(
+            "ex:p{i} ex:key ex:K; ex:tag ex:g . ex:q{i} ex:key ex:L; ex:tag ex:g . ex:z{i} ex:rank 2 ."
+        ));
+    }
+    let g = load(&ttl);
+    let bgp = "?p ex:key ?k; ex:tag ?tag . ?q ex:tag ?tag; ex:rank ?rank .";
+    let values = "VALUES ?k { ex:K }";
+    let budget = QueryBudget {
+        max_rows: Some(30),
+        ..QueryBudget::unlimited()
+    };
+    for (left, right) in [(bgp, values), (values, bgp)] {
+        let q = format!("{PFX}SELECT ?p ?q WHERE {{ {left} {right} }}");
+        sip_testing::reset_stats();
+        let answer = query_with_budget(&g, &q, &budget).unwrap();
+        assert_eq!(answer.len(), 10);
+        assert!(!sip_testing::stats().0);
+    }
+    // Uncapped execution must also keep the original BGP ahead of VALUES.
+    // The unseeded BGP produces both sets of tagged subjects before filtering.
+    let q = format!("{PFX}SELECT ?p ?q WHERE {{ {bgp} {values} }}");
+    sip_testing::reset_stats();
+    let trace = sparq_engine::explain_analyze(&g, &q).unwrap();
+    let (before_values, _) = trace.split_once("Values  rows=").unwrap();
+    assert!(
+        before_values
+            .lines()
+            .any(|line| line.trim_start().starts_with("BGP ") && line.contains("rows=20 ")),
+        "{trace}"
+    );
+    assert!(!sip_testing::stats().0);
+}
+
+#[test]
+fn small_materialized_side_seeds_exact_non_iri_keys() {
+    let g = load(
+        r#"ex:a ex:p 1 . ex:b ex:p "01"^^xsd:integer . ex:c ex:p 2 .
+           ex:d ex:p _:node . ex:e ex:seed _:node ."#,
+    );
+    for driver in ["BIND(1 AS ?k)", "{ SELECT ?k WHERE {ex:e ex:seed ?k} }"] {
+        let q = format!("SELECT ?s ?k WHERE {{ {driver} ?s ex:p ?k }}");
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(on, off);
+        assert_eq!(on.len(), 1);
+        assert_eq!(sip_testing::stats(), (true, 1, 1), "{driver}");
+    }
+}
+
+#[test]
+fn trailing_values_leave_a_cyclic_bgp_on_the_trie_plan() {
+    let g = load("ex:a ex:p ex:b . ex:b ex:p ex:c . ex:c ex:p ex:a .");
+    for limit in ["", "LIMIT 1"] {
+        let q = format!(
+            "SELECT ?x ?y WHERE {{
+            ?s ex:p ?x . ?x ex:p ?y . ?y ex:p ?s . VALUES ?s {{ ex:a }} }} {limit}"
+        );
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(on, off);
+        assert_eq!(on.len(), 1);
+        assert!(!sip_testing::stats().0);
+    }
+}
+
+#[test]
+fn trailing_values_decline_over_the_limit_or_without_a_total_key() {
+    let g = load("ex:a ex:p 1 . ex:b ex:p 2 .");
+    // Pin both sides of the cutoff independently of the production constant.
+    for (column, cells, rows, seeded) in [
+        ("?s", "ex:a ".repeat(64), 64, true),
+        ("?s", "ex:a ".repeat(65), 65, false),
+        ("?s", "ex:a UNDEF".into(), 3, false),
+        ("?x", "ex:a".into(), 2, false),
+        ("?s", String::new(), 0, false),
+    ] {
+        let q = format!("SELECT * WHERE {{ ?s ex:p ?v VALUES {column} {{ {cells} }} }}");
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(on, off);
+        assert_eq!(on.len(), rows);
+        assert_eq!(sip_testing::stats().0, seeded, "{q}");
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn seeded_bgp_matches_materialize_then_join(
+        edges in proptest::collection::vec((0..8u8, 0..3u8, 0..8u8), 0..40),
+        values in proptest::collection::vec((0..10u8, 0..4u8, 0..10u8, 0..3u8), 1..10),
+        partial in proptest::bool::ANY,
+        cap in 1..12usize,
+    ) {
+        let mut ttl = String::from("ex:s0 ex:p0 ex:s0 . ex:s0 ex:score 0 .");
+        for (s, p, o) in edges {
+            ttl.push_str(&format!("ex:s{s} ex:p{p} ex:s{o} . ex:s{o} ex:score {o} .\n"));
+        }
+        let g = load(&ttl);
+        let mut table = String::from("VALUES (?s ?p ?n ?tag) { (ex:s0 ex:p0 0 1) (ex:s0 ex:p0 0 1)");
+        for (s, p, n, tag) in values {
+            let n = if partial && n % 2 == 0 { "UNDEF".into() } else { n.to_string() };
+            table.push_str(&format!(" (ex:s{s} ex:p{p} {n} {tag})"));
+        }
+        table.push('}');
+        for bgp in [
+            "?s ?p ?o . ?o ex:score ?n .",
+            "?s ?p ?s . ?s ex:score ?n .",
+            "?o ?p ?s . ?o ex:score ?n . ?o ?q ?m .",
+        ] {
+            let q = format!("SELECT ?tag ?n ?s ?p ?o ?q ?m WHERE {{ {bgp} {table} }}");
+            sip_testing::reset_stats();
+            let (off, on) = on_off(&g, &q);
+            proptest::prop_assert_eq!(&on, &off, "{}", q);
+            proptest::prop_assert!(on.len() >= 2);
+            proptest::prop_assert!(sip_testing::stats().0);
+            // LIMIT without ORDER BY may pick any sub-bag of the full answer.
+            // A limit beyond the end must include every duplicate.
+            for limit in [cap, off.len() + 1] {
+                sip_testing::reset_stats();
+                let limited = multiset(&g, &format!("{q} LIMIT {limit}"));
+                proptest::prop_assert!(sip_testing::stats().0);
+                proptest::prop_assert_eq!(limited.len(), off.len().min(limit));
+                let mut rest = off.iter();
+                for row in &limited {
+                    proptest::prop_assert!(rest.any(|candidate| candidate == row), "{}", q);
+                }
+            }
+        }
+    }
 }

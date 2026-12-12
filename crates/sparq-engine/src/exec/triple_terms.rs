@@ -195,10 +195,13 @@ pub(super) fn eval_bgp_binary_seeded(
     if patterns.is_empty() {
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
     }
+    // GRAPH ?g can take its shared schema from an empty first graph. A
+    // short-circuited scan or join must include the unvisited patterns too.
+    let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
     // L1 dataset view: the conjunctive-flattening path calls this directly
     // (bypassing eval_bgp), so the empty-default short-circuit must be here too.
     if view::default_is_empty() {
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok(empty());
     }
     // Triple-term patterns with variables (F14): the conjunctive-flattening path calls
     // this directly (bypassing eval_bgp), so the decomposition must happen here too.
@@ -228,20 +231,15 @@ pub(super) fn eval_bgp_binary_seeded(
                 }
             }
         }
-        return Ok(Bindings::unsorted(collect_vars(patterns), vec![]));
+        return Ok(empty());
     }
 
-    // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
-    // feature is compiled AND a planner is installed on this thread (`with_dp_planner`*),
-    // enumerate connected-subgraph-complement pairs (DPccp) for a Cout-optimal BUSHY join
-    // tree and evaluate that, instead of the greedy GOO order below. Falls back to greedy
-    // (returns `None`) when no planner is installed, the BGP join graph is disconnected /
-    // has an all-constant pattern (no single connected plan), or the connected-subgraph
-    // count exceeds the budget. A BGP is a commutative/associative natural join, so the DP
-    // tree yields the SAME rows as greedy (differentially tested); the default build
-    // (feature off) is byte-identical — this whole block compiles away.
+    // (sq-iywur) Optional DP join-order planner path.
+    // DP leaves scan independently. For a seeded BGP that would repeat the
+    // unbound leaf scans for every key. The greedy loop can carry the seed
+    // forward via indexed bind joins on the next patterns.
     #[cfg(feature = "dp-planner")]
-    if let Some(cfg) = crate::dp::active() {
+    if let Some(cfg) = crate::dp::active().filter(|_| seeds.is_empty()) {
         if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg) {
             return Ok(bindings);
         }
@@ -294,7 +292,7 @@ pub(super) fn eval_bgp_binary_seeded(
         None,
     );
     if !seeds.is_empty() && result.rows.is_empty() {
-        return Ok(result);
+        return Ok(empty());
     }
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
@@ -334,7 +332,7 @@ pub(super) fn eval_bgp_binary_seeded(
             result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i));
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
-                break;
+                return Ok(empty());
             }
             continue;
         }
@@ -392,7 +390,7 @@ pub(super) fn eval_bgp_binary_seeded(
         record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
 
         if result.rows.is_empty() {
-            break;
+            return Ok(empty());
         }
     }
     for left in completed.into_iter().rev() {

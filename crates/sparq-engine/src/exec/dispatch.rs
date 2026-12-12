@@ -1509,6 +1509,16 @@ pub(super) fn try_capped(
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
+            // A literal table can drive capped probes in either position.
+            // Decide before asking for the first unbound BGP block.
+            let (bgp, values) = if matches!(left.as_ref(), GraphPattern::Values { .. }) {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            if let Some(joined) = try_values_bgp(graph, local, bgp, values, Some(cap))? {
+                return Ok(Some(joined));
+            }
             let l = match try_capped(graph, local, left, cap)? {
                 Some(b) => b,
                 None => return Ok(None),
@@ -2682,6 +2692,9 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             Ok(b)
         }
         GraphPattern::Join { left, right } => {
+            if let Some(joined) = try_values_bgp(graph, local, left, right, None)? {
+                return Ok(joined);
+            }
             // Bind-join pushdown: if one side is a SERVICE and the other has already
             // bound its join variables, push those bindings to the remote as a VALUES
             // block instead of materialising the whole remote relation. Join is
@@ -2708,7 +2721,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             }
             // Sideways information passing (SIP): when the already-evaluated `l` is
             // SMALL, evaluate the big `right` child CORRELATED on it — seeding scans
-            // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
+            // (incl. inside UNION branches) from `l`'s bound terms.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
             if let Some(joined) = try_sip_join(graph, local, &l, right)? {
