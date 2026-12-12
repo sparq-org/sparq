@@ -46,8 +46,11 @@ With `mmap`, SPO, POS and OSP must agree on the base row count. A compact writer
 leaves the other slots empty. Current writers append `SPQPERM1` after the counted
 records in `predstats.bin`. Without this marker, readers use only the three
 required orders because earlier compact updates could leave obsolete optional
-orders of the same length. Saving preserves unavailable orders as empty slots.
-Rebuild from triples with a full writer to restore all six orders.
+orders of the same length. A full writer restores all six orders on save or
+base rewrite, deriving missing orders from the required indexes one at a time.
+This adds sorting and temporary memory during migration. To prepare a legacy
+store for use by an older full reader, use a full build to save it into a fresh
+directory.
 
 ## Literal validity and cache eligibility
 

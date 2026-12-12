@@ -211,10 +211,7 @@ fn check_archive(replace: bool) {
             let copied = std::fs::copy(original.join(&file), dir.join(file)).unwrap();
             assert_eq!(copied, if BUILT.contains(&perm) { base_len } else { 0 });
         }
-        let stats = dir.join("predstats.bin");
-        let bytes = std::fs::read(&stats).unwrap();
-        let count = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
-        std::fs::write(stats, &bytes[..8 + 28 * count]).unwrap();
+        use_legacy_stats(&dir);
     } else {
         graph.save(&dir).unwrap();
         for perm in optional {
@@ -223,6 +220,13 @@ fn check_archive(replace: bool) {
     }
     check_archive_pairs(&dir, &expected, false);
     std::fs::remove_dir_all(tmp).unwrap();
+}
+
+fn use_legacy_stats(dir: &std::path::Path) {
+    let stats = dir.join("predstats.bin");
+    let bytes = std::fs::read(&stats).unwrap();
+    let count = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    std::fs::write(stats, &bytes[..8 + 28 * count]).unwrap();
 }
 
 fn check_archive_pairs(dir: &std::path::Path, expected: &[(String, String)], batch: bool) {
@@ -263,32 +267,84 @@ fn last_run_is_budgeted_at_join_width_before_residual_filter() {
     let query = "PREFIX ex: <http://ex/> SELECT ?key ?rank ?value WHERE {
         { ?key ex:seed ?rank . FILTER(?rank >= 0) }
         ?key ex:payload ?value . FILTER(?value = ?rank) }";
-    let capped = format!("{query} LIMIT 1");
-    let bytes = 33 * 3 * std::mem::size_of::<Id>();
     for (g, scans) in [
         (Graph::load_str(&ttl, "turtle").unwrap(), subject_scans(2)),
         (Graph::load_str_compressed(&ttl, "turtle").unwrap(), 2),
     ] {
         assert!(id(&g, "http://ex/a") < id(&g, "http://ex/b"));
-        let mut limit = crate::QueryBudget::unlimited();
-        limit.max_rows = Some(33);
-        limit.max_bytes = Some(bytes);
-        assert_eq!(
-            crate::query_with_budget(&g, query, &limit).unwrap().len(),
-            1
-        );
-        for (rows, bytes, cause) in [
-            (Some(10), None, "max-rows"),
+        check_join_budget(&g, query, 33, 3, 10, scans);
+    }
+}
+
+#[test]
+fn hash_after_bind_charges_the_last_probe_before_filtering() {
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> .
+        ex:a ex:seed 9 . ex:b ex:seed 1,2,3,4,5,6,7,8 .
+        ex:a ex:payload ex:z . ex:b ex:payload ex:x, ex:y .
+        ex:x ex:other 0 . ex:y ex:other 2,10,11,12,13,14,15,16,17,18,19,20 .\n",
+    );
+    for i in 1..=80 {
+        ttl.push_str(&format!("ex:r{i} ex:payload ex:z .\n"));
+    }
+    let query = "PREFIX ex: <http://ex/> SELECT ?s ?rank ?key ?v WHERE {
+        { ?s ex:seed ?rank . FILTER(?rank >= 0) }
+        ?s ex:payload ?key . ?key ex:other ?v . FILTER(?rank = ?v) }";
+    // The bind produces 17 rows. The final ex:y probe takes 92 rows to 104.
+    for (g, scans) in [
+        (Graph::load_str(&ttl, "turtle").unwrap(), subject_scans(2)),
+        (Graph::load_str_compressed(&ttl, "turtle").unwrap(), 2),
+    ] {
+        // The DP tree uses generic joins and never runs the bind kernel.
+        let check = || check_join_budget(&g, query, 104, 4, 96, scans);
+        #[cfg(feature = "dp-planner")]
+        crate::without_dp_planner(check);
+        #[cfg(not(feature = "dp-planner"))]
+        check();
+    }
+}
+
+#[test]
+fn legacy_hash_instead_of_subject_merge_charges_the_whole_join() {
+    let tmp = std::env::temp_dir().join(format!("sparq-legacy-budget-{}", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let dir = tmp.join("store");
+    let graph = Graph::load_str(
+        "@prefix ex: <http://ex/> .
+        ex:a ex:p 1,2,3,4,5 ; ex:q 1,2,3,4,5 . ex:b ex:p 0 ; ex:q 0 .",
+        "ttl",
+    )
+    .unwrap();
+    graph.save(&dir).unwrap();
+    use_legacy_stats(&dir);
+    let g = Graph::open(&dir).unwrap();
+    let query = "PREFIX ex: <http://ex/> SELECT ?s ?x ?y WHERE {
+        ?s ex:p ?x . ?s ex:q ?y . FILTER(?x + ?y = 0) }";
+    check_join_budget(&g, query, 26, 3, 22, 0);
+    drop(g);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+fn check_join_budget(g: &Graph, query: &str, rows: usize, width: usize, cap: usize, scans: usize) {
+    let bytes = rows * width * std::mem::size_of::<Id>();
+    for query in [query, &format!("{query} LIMIT 1")] {
+        let mut limit = crate::QueryBudget {
+            max_rows: Some(rows),
+            max_bytes: Some(bytes),
+            ..crate::QueryBudget::unlimited()
+        };
+        assert_eq!(crate::query_with_budget(g, query, &limit).unwrap().len(), 1);
+        for (max_rows, max_bytes, cause) in [
+            (Some(cap), None, "max-rows"),
+            (None, Some(cap * std::mem::size_of::<Id>()), "max-bytes"),
             (None, Some(bytes - 1), "max-bytes"),
         ] {
-            limit.max_rows = rows;
-            limit.max_bytes = bytes;
-            for query in [query, &capped] {
-                take_observed();
-                let err = crate::query_with_budget(&g, query, &limit).unwrap_err();
-                assert_eq!(err, format!("query budget exceeded ({cause})"));
-                assert_eq!(take_observed().1, scans);
-            }
+            limit.max_rows = max_rows;
+            limit.max_bytes = max_bytes;
+            take_observed();
+            let err = crate::query_with_budget(g, query, &limit).unwrap_err();
+            assert_eq!(err, format!("query budget exceeded ({cause})"));
+            assert_eq!(take_observed().1, scans);
         }
     }
 }

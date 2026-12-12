@@ -1741,6 +1741,9 @@ pub(super) fn eval_bgp_binary_capped(
                     capped_rhs_tests::step(start, i, "cross", scan_sort, scanned, rhs.sorted_by.as_ref());
                     result = cross_product_ref(&result, rhs);
                 }
+                // As in eval_bgp_binary, charge the completed join before
+                // residual filters can shrink this block to the requested cap.
+                budget::check_with_width(result.rows.len(), result.vars.len())?;
             }
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {

@@ -363,6 +363,9 @@ pub(super) fn eval_bgp_binary(graph: &Graph, patterns: &[TriplePattern], pat_fil
         } else {
             result = cross_product(result, rhs);
         }
+        // The last probe can grow the join past its limit without another
+        // loop poll. Charge it before a later step or FILTER discards rows.
+        budget::check_with_width(result.rows.len(), result.vars.len())?;
         record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
 
         if result.rows.is_empty() {

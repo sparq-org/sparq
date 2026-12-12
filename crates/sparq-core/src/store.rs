@@ -733,7 +733,7 @@ impl TripleStore {
     /// under its lock, through [`Graph::save`](crate::Graph::save) and the builders.
     #[cfg(feature = "mmap")]
     pub(crate) fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.save_with(dir, false)
+        self.save_with(dir, false, None)
     }
 
     /// Like [`save`](Self::save) but writes each permutation BLOCK-COMPRESSED (the
@@ -742,26 +742,70 @@ impl TripleStore {
     /// raw directories keep working and the two formats can be mixed.
     #[cfg(feature = "mmap")]
     pub(crate) fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        self.save_with(dir, true)
+        self.save_with(dir, true, None)
+    }
+
+    /// Copy unchanged indexes verbatim during clean migration. Reconstruct
+    /// any missing orders in the same storage mode as the required base.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn copy_base_permutations(
+        &self,
+        base: &std::path::Path,
+        staged: &std::path::Path,
+    ) -> std::io::Result<()> {
+        debug_assert!(self.overlay.is_none());
+        let compressed = matches!(self.perms[Perm::Spo as usize], PermData::Compressed(_));
+        self.save_with(staged, compressed, Some(base))
     }
 
     #[cfg(feature = "mmap")]
-    fn save_with(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
+    fn save_with(
+        &self,
+        dir: &std::path::Path,
+        compressed: bool,
+        copy_from: Option<&std::path::Path>,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        for (i, p) in self.perms.iter().enumerate() {
-            let path = dir.join(format!("perm{i}.bin"));
-            let perm = Perm::ALL[i];
-            // Only fold updates into maintained, complete base orders.
-            // Merging into an omitted slot would persist just the inserts.
-            if !BUILT.contains(&perm) || !self.complete_index(perm) {
+        for perm in Perm::ALL {
+            let name = format!("perm{}.bin", perm as usize);
+            let path = dir.join(&name);
+            if !BUILT.contains(&perm) {
                 crate::write_fresh(&path, &[])?;
                 continue;
             }
+            let source = if self.complete_index(perm) {
+                // On an empty base even an ignored slot has the right length
+                // in memory. Its file can still contain obsolete rows.
+                if let Some(base) = copy_from.filter(|_| self.perms[perm as usize].len() != 0) {
+                    let mut file = std::fs::File::open(base.join(name))?;
+                    let mut target = crate::FreshFile::create(&path)?;
+                    std::io::copy(&mut file, &mut target)?;
+                    target.commit()?;
+                    continue;
+                }
+                perm
+            } else {
+                // Old full readers trust all six slots. Rebuild an unavailable
+                // order from a required index with the same trailing column
+                // order, then fold in the overlay exactly once.
+                match perm {
+                    Perm::Sop => Perm::Osp,
+                    Perm::Pso => Perm::Spo,
+                    Perm::Ops => Perm::Pos,
+                    _ => unreachable!("required indexes are complete at open"),
+                }
+            };
             // Raw modes borrow zero-copy; a compressed perm is decoded back to raw rows so
             // `save` is total (e.g. a `load_str_compressed` graph can still be persisted).
+            let p = &self.perms[source as usize];
             let rows: std::borrow::Cow<[[Id; 3]]> = match p {
                 PermData::Compressed(c) => std::borrow::Cow::Owned(c.decode_all()),
                 _ => std::borrow::Cow::Borrowed(p.as_slice()),
+            };
+            let rows = if source == perm {
+                rows
+            } else {
+                std::borrow::Cow::Owned(Self::derive_perm(&rows, source, perm))
             };
             let rows = match &self.overlay {
                 Some(ov) => std::borrow::Cow::Owned(ov.merge(&rows, perm, [Id::MIN; 3], [Id::MAX; 3])),
@@ -780,28 +824,6 @@ impl TripleStore {
             }
         }
         self.save_pred_stats(dir)
-    }
-
-    /// Copies the unchanged indexes into a staged base without decoding them.
-    #[cfg(feature = "mmap")]
-    pub(crate) fn copy_base_permutations(
-        &self,
-        base: &std::path::Path,
-        staged: &std::path::Path,
-    ) -> std::io::Result<()> {
-        debug_assert!(self.overlay.is_none());
-        for (i, p) in self.perms.iter().enumerate() {
-            let name = format!("perm{i}.bin");
-            let mut target = crate::FreshFile::create(&staged.join(&name))?;
-            // Only copy orders accepted at open. A migration writes new
-            // statistics and must not promote an unverified legacy slot.
-            if p.len() != 0 && self.complete_index(Perm::ALL[i]) {
-                let mut source = std::fs::File::open(base.join(name))?;
-                std::io::copy(&mut source, &mut target)?;
-            }
-            target.commit()?;
-        }
-        self.save_pred_stats(staged)
     }
 
     /// Persists per-predicate statistics in ascending predicate-ID order.
