@@ -59,6 +59,8 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;

@@ -329,6 +329,12 @@
   features: "value-join"
   test: true
 
+# Exercise the structured plan estimates and probe labels against real scans.
+- name: "sparq-engine (value-join + explain-json)"
+  crate: "sparq-engine"
+  features: "value-join,explain-json"
+  test: true
+
 # sq-7d3dj.30.11 (#1785): the `id-filter-fastpath` opt-in id-level `=`/`!=`
 # FILTER fast path gates ALL 19 of its tests behind
 # `#[cfg(all(test, feature = "id-filter-fastpath"))]` — the `idfast_unit` module in
