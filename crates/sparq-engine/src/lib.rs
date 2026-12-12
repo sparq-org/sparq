@@ -1287,7 +1287,8 @@ pub fn query_prepared_with_budget_detailed(
 ///
 /// The alternate store must use `graph`'s dictionary IDs. All other occurrences
 /// scan the default graph. An optional input pattern supplies bindings for
-/// the join and uses a single NOW instant. The entire query shares one budget.
+/// the join and uses a single NOW instant with no BASE, even when nested.
+/// The entire query shares one budget.
 /// Empty results retain the input and pattern variables.
 ///
 /// # Errors
@@ -1311,6 +1312,7 @@ pub fn query_bgp_with_pattern_source(
     }
     let semantics = budget.ebv_semantics.unwrap_or_default();
     exec::budget::with_query_budget(budget, semantics, || {
+        let _query_base = exec::set_query_base(None);
         exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
             .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
     })
@@ -2709,6 +2711,45 @@ mod tests {
     }
 
     #[test]
+    fn pattern_source_scopes_base_inside_a_registered_function() {
+        let graph = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+        let nested = move || {
+            let result = query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns("<urn:a> <urn:p> <urn:b>"),
+                (0, graph.store()),
+                Some(&source_input(r#"BIND(IRI("child") AS ?iri)"#)),
+                &QueryBudget::default(),
+            )
+            .unwrap();
+            assert_eq!(result.rows, [vec![None]]);
+        };
+        nested();
+        let mut registry = FunctionRegistry::new();
+        registry.register("urn:nested", move |_| {
+            nested();
+            Ok(oxrdf::Literal::from(true).into())
+        });
+        let outer = query_with_functions(
+            &Graph::default(),
+            r#"BASE <https://example.org/outer/> SELECT ?ok ?iri WHERE {
+                BIND(<urn:nested>() AS ?ok) BIND(IRI("child") AS ?iri)
+            }"#,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(outer.rows[0][0], Some(oxrdf::Literal::from(true).into()));
+        assert_eq!(
+            outer.rows[0][1],
+            Some(
+                oxrdf::NamedNode::new("https://example.org/outer/child")
+                    .unwrap()
+                    .into()
+            )
+        );
+    }
+
+    #[test]
     fn pattern_source_cyclic_join_restricts_one_trie_and_keeps_input_duplicates() {
         let graph = Graph::load_str(
             "@prefix : <urn:> .
@@ -2756,6 +2797,111 @@ mod tests {
             0,
         );
         assert!(empty.rows.is_empty());
+    }
+
+    fn assert_source_iris<const N: usize>(
+        result: &QueryResult,
+        names: [&str; N],
+        expected: &[[&str; N]],
+    ) {
+        assert_eq!(result.vars.len(), N);
+        let cols = names.map(|name| result.vars.iter().position(|v| v.as_str() == name).unwrap());
+        let mut rows: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| {
+                cols.map(|i| match &row[i] {
+                    Some(Term::NamedNode(iri)) => iri.as_str(),
+                    cell => panic!("Expected an IRI, got {cell:?}"),
+                })
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn pattern_source_nested_key_restricts_matches_before_projection() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :r :claim <<(:s :p <<(:a :q :s)>>)>>, <<(:s :p <<(:b :q :s)>>)>>,
+                       <<(:s :p <<(:c :q :s)>>)>>, <<(:s :p <<(:a :q :other)>>)>> .",
+            "turtle",
+        )
+        .unwrap();
+        let input = source_input("VALUES ?x { <urn:a> <urn:b> }");
+        let run = |body| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (0, graph.store()),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(2),
+                    ..QueryBudget::default()
+                },
+            )
+            .unwrap()
+        };
+        let result = run("?r <urn:claim> <<(?s <urn:p> <<(?x ?pred ?s)>>)>>");
+        assert_source_iris(
+            &result,
+            ["x", "r", "s", "pred"],
+            &[
+                ["urn:a", "urn:r", "urn:s", "urn:q"],
+                ["urn:b", "urn:r", "urn:s", "urn:q"],
+            ],
+        );
+        let empty = run("?r <urn:claim> <<(?s <urn:p> <<(?x <urn:missing> ?s)>>)>>");
+        assert!(empty.rows.is_empty());
+    }
+
+    #[test]
+    fn pattern_source_preserves_key_pairs_and_partial_bindings() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :a :p :hub ; :r :u, :v, :w . :b :p :hub ; :r :u, :v, :w .
+             :c :p :hub ; :r :u, :v, :w . :hub :q :u, :v, :w .",
+            "turtle",
+        )
+        .unwrap();
+        // Only the (s, z) pairs are always bound. Matching the two columns
+        // independently would admit every pair and exhaust the budget.
+        let input = source_input(
+            "VALUES (?z ?m ?s ?tag) {
+                (<urn:u> UNDEF <urn:a> <urn:one>) (<urn:u> UNDEF <urn:a> <urn:one>)
+                (<urn:v> <urn:hub> <urn:b> <urn:two>) (<urn:w> <urn:other> <urn:c> <urn:three>)
+            }",
+        );
+        for block in [
+            "?s <urn:p> ?m . ?m <urn:q> ?z",
+            "?s <urn:p> ?m . ?m <urn:q> ?z . ?s <urn:r> ?z",
+        ] {
+            let patterns = source_patterns(block);
+            let run = |input| {
+                query_bgp_with_pattern_source(
+                    &graph,
+                    &patterns,
+                    (1, graph.store()),
+                    Some(input),
+                    &QueryBudget {
+                        max_rows: Some(4),
+                        ..QueryBudget::default()
+                    },
+                )
+                .unwrap()
+            };
+            assert_source_iris(
+                &run(&input),
+                ["s", "m", "z", "tag"],
+                &[
+                    ["urn:a", "urn:hub", "urn:u", "urn:one"],
+                    ["urn:a", "urn:hub", "urn:u", "urn:one"],
+                    ["urn:b", "urn:hub", "urn:v", "urn:two"],
+                ],
+            );
+            assert!(run(&source_input("VALUES ?tag {}")).rows.is_empty());
+        }
     }
 
     #[test]

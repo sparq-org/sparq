@@ -105,6 +105,10 @@ pub(super) fn join_quoted_constraints(
     for constraint in constraints {
         bindings = join_bindings(bindings, quoted_relation(graph, constraint));
     }
+    project_quoted_bindings(bindings)
+}
+
+pub(super) fn project_quoted_bindings(bindings: Bindings) -> Result<Bindings, String> {
     budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
     // Each BGP reuses the same synthetic variable names. Drop their columns
     // after unification so separate BGPs share only actual pattern bindings.

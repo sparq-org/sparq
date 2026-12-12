@@ -105,8 +105,12 @@ stages the union of its variants' new triples before publishing them together.
 Predicate postings restrict the slice before building a delta index. The
 engine plans the selected occurrence with its triple-block siblings using the
 working graph's dictionary IDs. A selective scan can precede the join with
-an earlier binding table. Cyclic blocks use Leapfrog Triejoin with the selected
-occurrence's trie built from the delta index. Before an earlier FILTER,
+an earlier binding table. Cyclic blocks and blocks with input keys spread
+across scans or triple terms use Leapfrog Triejoin. The selected occurrence
+reads the delta index. A trie of distinct key tuples from fully bound input
+columns restricts enumeration. Structural relations expose variables inside
+triple terms during that same join. Joining the original input restores
+multiplicity and checks partially bound columns. Before an earlier FILTER,
 bindings that share a key with the selected occurrence can be checked against
 that index. The engine's unary XSD constructors inherit their argument's
 volatility. Filters with volatile or opaque extension calls keep full-pass

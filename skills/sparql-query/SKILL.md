@@ -196,8 +196,11 @@ For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
 zero-based occurrence reading an alternate `TripleStore`. Build that store
 with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
 `Some(&pattern)` to join the solutions of an input pattern. The input uses one
-`NOW()` instant. The planner can start with a selective scan before joining
-the input and uses Leapfrog Triejoin for cyclic blocks. Empty results retain
+`NOW()` instant and has no BASE, even inside a registered function. The
+planner can start with a selective scan before joining the input. For cyclic
+blocks or input keys spread across scans or triple terms, Leapfrog Triejoin
+can restrict matches using key tuples bound in every input row. The final
+join preserves duplicate solutions and handles UNDEF. Empty results retain
 all input and block variables, including those inside triple terms. The whole
 join shares one budget and returns a `QueryResult` or a typed `QueryFailure`.
 

@@ -71,15 +71,63 @@ pub(super) fn build_trie(
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(_graph, id_pat, pos_vars, &zk_matched, false);
     }
+    (sorted_trie(tuples), levels)
+}
+
+fn sorted_trie(mut tuples: Vec<Vec<Id>>) -> sjoin::Trie {
     tuples.sort_unstable();
     tuples.dedup();
-    (sjoin::Trie { tuples }, levels)
+    sjoin::Trie { tuples }
+}
+
+/// Can the first connecting scan supply a strict subset of the input keys?
+pub(super) fn split_input_keys(patterns: &[TriplePattern], input: &Bindings) -> bool {
+    if patterns.len() < 2 || input.vars.len() < 2 {
+        return false;
+    }
+    let mut keys = collect_vars(patterns);
+    keys.retain(|v| input.col(v).is_some());
+    keys.len() > 1
+        && patterns.iter().any(|tp| {
+            let vars = [
+                tp_var(&tp.subject),
+                nnp_var(&tp.predicate),
+                tp_var(&tp.object),
+            ];
+            let matches = keys
+                .iter()
+                .filter(|v| vars.iter().flatten().any(|x| x == *v))
+                .count();
+            matches > 0 && matches < keys.len()
+        })
+}
+
+/// Project a relation in global trie order. UNDEF is a wildcard, so a
+/// column with even one unbound value must wait for the compatibility join.
+fn binding_trie(table: &Bindings, order: &[Variable]) -> Option<(sjoin::Trie, Vec<usize>)> {
+    let (levels, columns): (Vec<_>, Vec<_>) = order
+        .iter()
+        .enumerate()
+        .filter_map(|(level, v)| Some((level, table.col(v)?)))
+        .filter(|&(_, col)| table.rows.iter().all(|row| row[col] != NO_ID))
+        .unzip();
+    if columns.is_empty() {
+        return None;
+    }
+    let tuples = table
+        .rows
+        .iter()
+        .map(|row| columns.iter().map(|&col| row[col]).collect())
+        .collect();
+    Some((sorted_trie(tuples), levels))
 }
 
 pub(super) fn eval_bgp_wcoj<'a>(
     graph: &Graph,
     patterns: &[TriplePattern],
     store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    input: Option<&Bindings>,
+    constraints: &[QuotedConstraint],
 ) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
@@ -100,7 +148,10 @@ pub(super) fn eval_bgp_wcoj<'a>(
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    let mut order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    for constraint in constraints {
+        collect_quoted_vars(&constraint.pattern, &mut order_vars);
+    }
     let n_levels = order_vars.len();
 
     let var_levels: FxHashMap<Variable, usize> =
@@ -131,6 +182,22 @@ pub(super) fn eval_bgp_wcoj<'a>(
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
     }
 
+    // Each structural relation links the synthetic slot to its inner
+    // variables. They participate in the same intersection as the input.
+    for constraint in constraints {
+        let relation = quoted_relation(graph, constraint);
+        if relation.rows.is_empty() {
+            return Ok(Bindings::unsorted(order_vars, vec![]));
+        }
+        let (trie, levels) = binding_trie(&relation, &order_vars).expect("bound triple-term slot");
+        tries.push(trie);
+        trie_levels.push(levels);
+    }
+    if let Some((trie, levels)) = input.and_then(|table| binding_trie(table, &order_vars)) {
+        tries.push(trie);
+        trie_levels.push(levels);
+    }
+
     // Participating tries per global level.
     let mut parts_at_level: Vec<Vec<usize>> = vec![Vec::new(); n_levels];
     for (ti, levels) in trie_levels.iter().enumerate() {
@@ -149,7 +216,16 @@ pub(super) fn eval_bgp_wcoj<'a>(
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
-    Ok(Bindings { vars: order_vars, rows: out, sorted_by })
+    let bindings = Bindings {
+        vars: order_vars,
+        rows: out,
+        sorted_by,
+    };
+    if constraints.is_empty() {
+        Ok(bindings)
+    } else {
+        project_quoted_bindings(bindings)
+    }
 }
 
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first

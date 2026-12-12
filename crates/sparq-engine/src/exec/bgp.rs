@@ -751,6 +751,10 @@ pub(super) fn eval_bgp_from<const MIXED: bool>(
     } else {
         (None, None)
     };
+    if input.as_ref().is_some_and(|table| table.rows.is_empty()) {
+        // The entry point recovers the full schema on an empty result.
+        return Ok(Bindings::unsorted(vec![], vec![]));
+    }
     if patterns.is_empty() {
         return Ok(input.unwrap_or_else(|| Bindings::unsorted(vec![], vec![Row::new()])));
     }
@@ -763,20 +767,31 @@ pub(super) fn eval_bgp_from<const MIXED: bool>(
     // RDF 1.2 triple-term patterns with variables decompose into synthetic-variable
     // slots + structural-unification relations, joined by the ordinary machinery (F14).
     let (rewritten, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
+    if !constraints.is_empty() && input.is_none() {
         // zk-trace: structural-unification relations scan the store without
         // per-pattern attribution — mark Op::QuotedTriples so a consumer
         // fails closed (ZkTrace::first_uncaptured).
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let bindings = eval_bgp_from::<MIXED>(graph, &rewritten, alternate, input)?;
+        let bindings = eval_bgp_from::<MIXED>(graph, &rewritten, alternate, None)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
-    if !bgp_uses_binary(patterns) {
-        let bindings = eval_bgp_wcoj(graph, patterns, |i| match alternate {
+    // Even an acyclic block can form a cycle with the input table. If a
+    // scan supplies only part of the key, joining on it can multiply rows
+    // before another scan or triple-term constraint supplies the rest.
+    if !constraints.is_empty()
+        || !bgp_uses_binary(patterns)
+        || input
+            .as_ref()
+            .is_some_and(|table| split_input_keys(patterns, table))
+    {
+        let store_for = |i| match alternate {
             Some((index, store)) if index == i => store,
             _ => graph.store(),
-        })?;
+        };
+        let bindings = eval_bgp_wcoj(graph, &rewritten, store_for, input.as_ref(), &constraints)?;
+        // The key trie is a semijoin. Restore multiplicity, unbound cells
+        // and the columns that were private to the input.
         return Ok(match input {
             Some(input) => join_bindings(input, bindings),
             None => bindings,

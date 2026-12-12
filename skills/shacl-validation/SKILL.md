@@ -89,7 +89,8 @@ The default-off `sparql-rl` feature exposes parsing, inScope/inUse checks,
 stratification and `infer`/`infer_with_limits`. Inference returns only new
 triples and uses one incremental working graph; IMPORTS is refused. It adds no
 dependencies and is independent of `shacl-af`. Recursive delta occurrences join
-within their triple block under the query budget. A supported unary XSD cast
+within their triple block under the query budget. Earlier bindings can
+restrict cyclic matches and joins on keys inside triple terms. A supported unary XSD cast
 in a FILTER preserves the volatility of its argument. See the [API, semantics and limits](references/sparql-rl.md).
 
 ## Key APIs

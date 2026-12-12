@@ -1887,6 +1887,86 @@ mod tests {
     }
 
     #[test]
+    fn delta_joins_on_a_key_inside_a_triple_term() {
+        let base = graph(
+            ":s0 :in true . :r0 :src <<(:s0 :p :o)>> .
+             :s1 :in true . :r1 :src <<(:s1 :p :o)>> .
+             :s2 :in true . :r2 :src <<(:s2 :p :o)>> .",
+        );
+        let source = "PREFIX : <urn:test:>
+            RULE { ?x :seen ?r } WHERE {
+                ?x :in true FILTER(isIRI(?x))
+                ?r :claim <<(?x :p ?o)>>
+            }
+            RULE { ?r :claim ?t } WHERE { ?r :src ?t }";
+        let limits = Limits {
+            max_rows: 3,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":s0 :seen :r0 . :r0 :claim <<(:s0 :p :o)>> .
+                 :s1 :seen :r1 . :r1 :claim <<(:s1 :p :o)>> .
+                 :s2 :seen :r2 . :r2 :claim <<(:s2 :p :o)>> ."
+            ))
+        );
+    }
+
+    #[test]
+    fn delta_joins_on_both_input_keys_in_either_pattern_order() {
+        let base = graph(
+            ":s :in :x0, :x1, :x2 ; :src :r0, :r1, :r2 .
+             :r0 :about :x0 . :r1 :about :x1 . :r2 :about :x2 .",
+        );
+        let expected = triples(&graph(
+            ":s :claim :r0, :r1, :r2 .
+             :x0 :seen :r0 . :x1 :seen :r1 . :x2 :seen :r2 .",
+        ));
+        let limits = Limits {
+            max_rows: 3,
+            ..Limits::default()
+        };
+        for block in ["?s :claim ?r . ?r :about ?x", "?r :about ?x . ?s :claim ?r"] {
+            let source = format!(
+                "PREFIX : <urn:test:>
+                 RULE {{ ?x :seen ?r }} WHERE {{ ?s :in ?x FILTER(isIRI(?x)) {block} }}
+                 RULE {{ ?s :claim ?r }} WHERE {{ ?s :src ?r }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn cyclic_delta_block_restricts_enumeration_to_the_input() {
+        let base = graph(
+            ":keep :gate true ; :edge :m ; :r :z . :m :q :z .
+             :other0 :edge :m0, :m1 ; :r :z0, :z1 .
+             :other1 :edge :m0, :m1 ; :r :z0, :z1 .
+             :m0 :q :z0, :z1 . :m1 :q :z0, :z1 .",
+        );
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :seen ?z } WHERE {
+                ?s :gate true FILTER(isIRI(?s))
+                ?s :p ?m . ?m :q ?z . ?s :r ?z
+            }
+            RULE { ?s :p ?m } WHERE { ?s :edge ?m }";
+        let limits = Limits {
+            max_rows: 5,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":keep :p :m ; :seen :z . :other0 :p :m0, :m1 . :other1 :p :m0, :m1 ."
+            ))
+        );
+    }
+
+    #[test]
     fn cyclic_delta_block_avoids_pairwise_fanout_in_either_order() {
         let base = graph(
             ":a0 :edge :hub ; :r :z0 . :a1 :edge :hub ; :r :z1 . :a2 :edge :hub ; :r :z2 .
@@ -2062,9 +2142,13 @@ mod tests {
             assert!(error.message.contains(message), "{error}");
             assert_eq!(triples(&base), original);
         }
+        // The last permitted query reads both new triples. No later FILTER
+        // or CONSTRUCT can mask a missing row budget on the delta scan.
         let source = "PREFIX : <urn:test:>
-            RULE { ?from :reach :b, :c } WHERE { ?s :reach ?from FILTER(?from = :a) }";
-        assert_eq!(compare(&base, source, &Limits::default()).len(), 2);
+            RULE { ?s :out ?o } WHERE { ?s :p ?o }
+            RULE { :a :p :one } WHERE {}
+            RULE { :b :p :two } WHERE {}";
+        assert_eq!(compare(&base, source, &Limits::default()).len(), 4);
         EVALUATED_ROWS.with(|c| c.set(0));
         let error = infer_with_limits(
             &base,
@@ -2072,12 +2156,14 @@ mod tests {
             BASE,
             &Limits {
                 max_rows: 1,
+                max_queries: 6,
                 ..Limits::default()
             },
         )
         .unwrap_err();
         assert_eq!(error.kind, RuleErrorKind::Limit);
-        assert_eq!(EVALUATED_ROWS.with(std::cell::Cell::get), 1);
+        assert!(error.message.contains("max-rows"), "{error}");
+        assert_eq!(EVALUATED_ROWS.with(std::cell::Cell::get), 2);
         assert_eq!(triples(&base), original);
 
         let closed = "PREFIX : <urn:test:>
