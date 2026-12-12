@@ -300,33 +300,8 @@ pub(super) fn scan_to_bindings(
         Some(c) => graph.store().scan_sorted(id_pat, c),
         None => graph.store().scan(id_pat),
     };
-    // The TRUE sort column is the first unbound canonical column in the chosen
-    // permutation's order — NOT necessarily the requested `sort_col`: with fewer than
-    // six permutations the store may not have the requested order, in which case the
-    // engine must report the real one so merge joins fall back to hash and range-
-    // pruning is skipped (both keyed off the truthful `sorted_by` / `actual_sort`).
-    let actual_sort = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none());
+    let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
-
-    // Range-pruning: when the pushed-down filter is on the scan's ACTUAL sort column and
-    // that column holds inline integers (which sort by value), binary-search to the
-    // passing value range instead of scanning + filtering the whole relation. Safe
-    // only when EVERY value in the column is inline (so no dictionary-encoded
-    // numeric in another datatype, scattered below INLINE_BASE, is skipped).
-    let mut scan_rows: &[[Id; 3]] = scan.rows.as_ref();
-    if let Some((fpos, cmp)) = filter {
-        if actual_sort == Some(fpos) && scan_rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
-            scan_rows = match inline_pass_values(cmp) {
-                Some((lo, hi)) => {
-                    let (lo_id, hi_id) = (dict::INLINE_BASE + lo, dict::INLINE_BASE + hi);
-                    let start = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] < lo_id);
-                    let end = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] <= hi_id);
-                    &scan_rows[start..end]
-                }
-                None => &[],
-            };
-        }
-    }
 
     // Per-row builder: apply the semi-join prefilter (if any) and the pushed-down
     // filter, then project (with the repeated-variable consistency check); `None`

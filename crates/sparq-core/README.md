@@ -67,7 +67,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution. Differential tests and the W3C rdf-turtle suite check parity up to anonymous
   blank node labels. With `parallel`, large Turtle loads can also use multiple threads when
   `load_str_with_base` or `parse_to_triples_with_base` supplies the initial base IRI.
-- **Triple-pattern scans** — look up any triple pattern over the loaded graph.
+- **Triple-pattern scans** — `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch.
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.

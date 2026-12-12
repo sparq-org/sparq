@@ -15,6 +15,11 @@ use crate::dict::Id;
 /// waste per probe but a larger directory; 128 keeps the directory at ~0.16 B/triple.
 pub const BLOCK: usize = 128;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DECODED_BLOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Magic prefix of the COMPRESSED on-disk permutation file format (see
 /// [`CompressedPerm::write_to`]). Distinguishes a compressed `perm{i}.bin` from the raw
 /// little-endian `[u32;3]` format on open: a raw file starts with the FIRST (i.e.
@@ -771,6 +776,9 @@ impl CompressedPerm {
     /// Decodes the block starting at byte `off` into `out` (appending).
     #[inline]
     fn decode_block_at(&self, off: usize, out: &mut Vec<[Id; 3]>) {
+        #[cfg(test)]
+        DECODED_BLOCKS.with(|count| count.set(count.get() + 1));
+
         // sq-7d3dj.32.2.6 / sq-7d3dj.32.2.7 — dispatch on the perm's block-stream
         // format. With `mmap` off (the wasm in-RAM path) there is only V1 and this is the
         // original code verbatim; with `mmap` on, a V2-magic file opened by `from_mmap` reads
@@ -884,19 +892,14 @@ impl CompressedPerm {
         first_count + (last - first - 1) * BLOCK + last_count
     }
 
-    /// Returns the rows in `[lo, hi]` (inclusive, comparing full triples) by decoding
-    /// only the blocks that span that key range, then trimming. The result is sorted —
-    /// identical to a binary-search range over the raw permutation.
-    pub fn range(&self, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
-        if self.dir.is_empty() || lo > hi {
-            return Vec::new();
-        }
+    /// Candidate block offsets in index order, shared by buffered and lazy scans.
+    fn range_blocks(&self, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = usize> + '_ {
         // First block whose first-key could contain `lo`: the last block with first-key
         // <= lo (a key in [lo,hi] could start partway into that block).
         let first = self.dir.partition_point(|&(k, _)| k <= lo).saturating_sub(1);
         // Last block whose first-key <= hi (blocks after it are entirely > hi).
         let last = self.dir.partition_point(|&(k, _)| k <= hi).saturating_sub(1);
-        let last = last.max(first);
+        let end = if self.dir.is_empty() || lo > hi { 0 } else { last + 1 };
 
         // sq-wihld — when the LEADING column is equality-bound (`lo[0] == hi[0]`,
         // i.e. a point/prefix lookup on a constant subject/object), an OPT-IN per-block Bloom
@@ -911,15 +914,43 @@ impl CompressedPerm {
             _ => None,
         };
 
-        let mut decoded = Vec::with_capacity((last - first + 1) * BLOCK);
-        for b in first..=last {
-            #[cfg(feature = "block-bloom")]
-            if let (Some(key), Some(bloom)) = (bloom_key, &self.bloom) {
-                if !bloom.maybe_contains(b, key) {
-                    continue; // block provably holds no row with this leading id.
-                }
+        let blocks = first..end;
+        #[cfg(feature = "block-bloom")]
+        let blocks = blocks.filter(move |&b| match (bloom_key, &self.bloom) {
+            (Some(key), Some(bloom)) => bloom.maybe_contains(b, key),
+            _ => true,
+        });
+        blocks.map(|b| self.dir[b].1 as usize)
+    }
+
+    /// Reuse one decode buffer. A break leaves all subsequent blocks untouched.
+    pub(crate) fn visit_range(
+        &self,
+        lo: [Id; 3],
+        hi: [Id; 3],
+        mut visit: impl FnMut(&[[Id; 3]]) -> std::ops::ControlFlow<()>,
+    ) -> std::ops::ControlFlow<()> {
+        let mut rows = Vec::with_capacity(BLOCK);
+        for off in self.range_blocks(lo, hi) {
+            rows.clear();
+            self.decode_block_at(off, &mut rows);
+            let start = rows.partition_point(|r| *r < lo);
+            let end = rows.partition_point(|r| *r <= hi);
+            if start < end {
+                visit(&rows[start..end])?;
             }
-            self.decode_block_at(self.dir[b].1 as usize, &mut decoded);
+        }
+        std::ops::ControlFlow::Continue(())
+    }
+
+    /// Returns the rows in `[lo, hi]` (inclusive, comparing full triples) by decoding
+    /// only the blocks that span that key range, then trimming. The result is sorted —
+    /// identical to a binary-search range over the raw permutation.
+    pub fn range(&self, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
+        let blocks = self.range_blocks(lo, hi);
+        let mut decoded = Vec::with_capacity(blocks.size_hint().1.unwrap_or(0) * BLOCK);
+        for off in blocks {
+            self.decode_block_at(off, &mut decoded);
         }
         // Trim to the exact inclusive range.
         let s = decoded.partition_point(|r| *r < lo);

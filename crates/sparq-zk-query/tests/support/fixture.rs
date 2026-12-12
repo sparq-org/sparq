@@ -100,6 +100,17 @@ pub const DIFFERENTIAL_QUERIES: &[&str] = &[
     "SELECT ?s WHERE {?s <urn:p> ?x} LIMIT 0",
 ];
 
+/// Compare released RDF rows in sequence for queries with no unresolved ties.
+#[allow(dead_code)]
+pub fn assert_engine_sequence(query: &str, rdf: &str, answer: &sparq_zk_query::answer::Answer) {
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let expected = sparq_engine::query(&graph, query).unwrap();
+    let sparq_zk_query::answer::Answer::Select { rows, .. } = answer else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(rows, &expected.rows, "{query}");
+}
+
 #[allow(dead_code)]
 pub fn assert_engine(query: &str, rdf: &str, actual: &sparq_zk_query::interp::ResultValue) {
     assert_engine_with_encoder(query, rdf, actual, &FixtureEncoder)

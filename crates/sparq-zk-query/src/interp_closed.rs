@@ -200,7 +200,7 @@ pub(super) fn evaluate(
                         let (pass, error) = condition
                             .as_ref()
                             .map(|e| {
-                                eval(e, &eval_vars, &eval_row, params, &plan.parameters)
+                                eval::<false>(e, &eval_vars, &eval_row, params, &plan.parameters)
                                     .and_then(Value::ebv)
                             })
                             .transpose()?
@@ -361,20 +361,8 @@ pub(super) fn evaluate(
             let mut output = vec![];
             for (i, r) in rows(*input).iter().enumerate() {
                 let (eval_vars, eval_row) = context_row(*context, schema(*input), r);
-                let (value, error) = predicate_value(
-                    predicate,
-                    i,
-                    &eval_vars,
-                    &eval_row,
-                    params,
-                    tables,
-                    plan,
-                )?;
-                let bound = if error {
-                    Cell::default()
-                } else {
-                    crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())?
-                };
+                let bound =
+                    boolean::<false>(predicate, i, &eval_vars, &eval_row, params, tables, plan)?;
                 output.push(
                     vars.iter()
                         .map(|v| {
@@ -398,7 +386,7 @@ pub(super) fn evaluate(
             for (i, r) in rows(*input).iter().enumerate() {
                 let (vars, row) = context_row(*context, schema(*input), r);
                 let (v, e) =
-                    predicate_value(predicate, i, &vars, &row, params, tables, plan)?;
+                    predicate_value::<false>(predicate, i, &vars, &row, params, tables, plan)?;
                 if v && !e {
                     output.push(r.clone());
                 }
@@ -407,7 +395,24 @@ pub(super) fn evaluate(
         }
     })
 }
-fn predicate_value(
+pub(crate) fn boolean<const RELEASED: bool>(
+    p: &Predicate,
+    index: usize,
+    vars: &[Var],
+    row: &[Cell],
+    params: &[Option<Cell>],
+    tables: &[Table],
+    plan: &Plan,
+) -> Result<Cell, Error> {
+    let (value, error) = predicate_value::<RELEASED>(p, index, vars, row, params, tables, plan)?;
+    if error {
+        Ok(Cell::default())
+    } else {
+        crate::credential::SuiteEncoder.encode(&oxrdf::Literal::from(value).into())
+    }
+}
+
+pub(crate) fn predicate_value<const RELEASED: bool>(
     p: &Predicate,
     index: usize,
     vars: &[Var],
@@ -418,7 +423,9 @@ fn predicate_value(
 ) -> Result<(bool, bool), Error> {
     Ok(match p {
         Predicate::Arithmetic(e) => e.evaluate(vars, row, params)?,
-        Predicate::Expression(e) => eval(e, vars, row, params, &plan.parameters)?.ebv()?,
+        Predicate::Expression(e) => {
+            eval::<RELEASED>(e, vars, row, params, &plan.parameters)?.ebv()?
+        }
         Predicate::Exists(ids) => (!tables[ids[index] as usize].rows.is_empty(), false),
         Predicate::Membership {
             variable,
@@ -450,12 +457,12 @@ fn predicate_value(
             (found, false)
         }
         Predicate::Not(a) => {
-            let (v, e) = predicate_value(a, index, vars, row, params, tables, plan)?;
+            let (v, e) = predicate_value::<RELEASED>(a, index, vars, row, params, tables, plan)?;
             (!v, e)
         }
         Predicate::And(a, b) | Predicate::Or(a, b) => {
-            let (a, ae) = predicate_value(a, index, vars, row, params, tables, plan)?;
-            let (b, be) = predicate_value(b, index, vars, row, params, tables, plan)?;
+            let (a, ae) = predicate_value::<RELEASED>(a, index, vars, row, params, tables, plan)?;
+            let (b, be) = predicate_value::<RELEASED>(b, index, vars, row, params, tables, plan)?;
             if matches!(p, Predicate::And(..)) {
                 (a && b, (ae || be) && !(!a && !ae || !b && !be))
             } else {

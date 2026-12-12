@@ -5,6 +5,8 @@ description: Issue ground RDF credentials and present or verify an open-world SP
 
 # zkRDF selective disclosure
 
+Research grade and externally unaudited.
+
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
 predicates, projected terms, constants, repeated placeholders and tested bounds.
@@ -58,3 +60,15 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - The draft byte API (`bbs::sign`, `verify`, `proof_gen`, `proof_verify`) is
   separate from the RDF profile. For RDF use `issue` and the crate-level
   `prove` and `verify` so that all term slots and bounds are bound together.
+
+## Shared answer verifier
+
+Use [`sparq_zk_answers::ZkRdf`](../zk-answers/SKILL.md) in the detached
+`proof-methods` workspace to offer zkRDF alongside other methods. Put issued
+credentials in `Wallet::zkrdf`, pin `Key::Bbs(issuer.public_key())` in an
+`IssuerKey` and include `ZkRdf.declaration()` and `Mode::Disclosed` in the request.
+Call `sparq_zk_answers::prove` and `sparq_zk_answers::verify` with `&ZkRdf`.
+The adapter orders BBS keys by verification method IRI, uses the audience as
+the domain and binds the full request digest as the inner challenge. The common
+verifier checks expiry and consumes the original challenge through the shared
+store. A verified answer still describes only the disclosed view.
