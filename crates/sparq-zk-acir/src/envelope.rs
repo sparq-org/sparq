@@ -161,6 +161,8 @@ impl Slot<'_> {
         let time = |t: W| c.linear(&[(pow2(176), t)], Fr::from(3) * pow2(240) + pow2(239));
         if features.validity {
             let now = time(p[14]);
+            let mut endpoints = 0;
+            let mut valid = true;
             for (name, start) in [("validFrom", true), ("validUntil", false)] {
                 let value = self.get(self.subject, &format!("{VC}{name}")).0;
                 self.reads.check(c, value, self.active, self.plan)?;
@@ -171,6 +173,21 @@ impl Slot<'_> {
                     c.lt(value[4], now, 248)
                 };
                 c.forbid(self.active, outside);
+                if c.val(value[0]) == ONE {
+                    endpoints += 1;
+                    valid &= c.val(value[3]) == Fr::from(3) && c.val(outside) == ZERO;
+                }
+            }
+            // Classify open intervals only for admission. The circuit above
+            // always requires both endpoints. Noir falls back to creation
+            // when neither endpoint is signed.
+            if endpoints == 0 {
+                valid = c.val(created[3]) == Fr::from(3) && c.val(created[4]) <= c.val(now);
+            }
+            if c.val(self.active) == ONE && endpoints < 2 && valid {
+                return Err(Error::Unsupported(
+                    "ACIR validity requires both endpoints".into(),
+                ));
             }
         }
         if features.freshness {
@@ -248,7 +265,7 @@ impl Slot<'_> {
                 expected,
             );
         }
-        property(
+        let size = property(
             c,
             self.rows,
             Some(entry),
@@ -256,6 +273,15 @@ impl Slot<'_> {
             None,
             c.zero(),
         );
+        // The zero-count constraint stays in the program. Only an explicit
+        // integer one is a supported size on the Noir side.
+        if c.val(size[0]) == ONE {
+            let one = sparq_merkle_suite::poseidon::term_cell(&oxrdf::Literal::from(1).into(), 0)
+                .unwrap();
+            if c.val(size[5]) == one.dt && c.val(size[4]) == one.key {
+                return Err(Error::Unsupported("ACIR explicit statusSize".into()));
+            }
+        }
         // The profile fixes the clear bit, list length, index and actual
         // depth. No independent root or direction hints enter the proof.
         let mut root = c.constant(sparq_zk_query::envelope_policy::status_leaf(false));

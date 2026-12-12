@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import measure
-from cases import case
+from cases import DATE, VC, case, typed
 
 
 class Campaign(unittest.TestCase):
@@ -67,6 +67,68 @@ class Campaign(unittest.TestCase):
                 result = measure.evidence([dict(row, case="query")], ["query"])
                 self.assertIn(reason, result["query"]["acir"]["refusal"])
 
+    def test_release_refusal_precedes_measurement_on_both_paths(self):
+        fixture = case(
+            "SELECT ?k WHERE { VALUES ?k { 'opaque'^^<urn:type> } } ORDER BY ?k",
+            [""],
+            1,
+            2,
+        )
+        args = Namespace(admission=True, gates_only=False, controls=False)
+        for path in ("acir", "noir"):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as tmp:
+                row = measure.attempt(Path(tmp), fixture, path, 1, args, {}, None)
+                self.assertEqual(row["status"], "refused")
+                self.assertIn("ORDER BY literal datatype or lexical form", row["error"])
+
+    def test_noir_solves_excluded_envelopes_and_resume_skips_direct_refusals(self):
+        start = typed("urn:vc", VC + "validFrom", "2020-01-01T00:00:00Z", "dateTime")
+        size = typed(
+            "urn:entry",
+            "https://www.w3.org/ns/credentials/status#statusSize",
+            "1",
+            "integer",
+        )
+        fixtures = {
+            "from": case("ASK {}", [start], 1, 4, envelope={"validity": True}),
+            "created": case(
+                "ASK {}", [""], 1, 4, created=DATE, envelope={"validity": True}
+            ),
+            "size": case("ASK {}", [size], 1, 16, envelope={"status": True}),
+        }
+        manifest = self.out / "coverage.json"
+        entries = []
+        for name in fixtures:
+            reason = (
+                "ACIR explicit statusSize"
+                if name == "size"
+                else "ACIR validity requires both endpoints"
+            )
+            entries.append(
+                dict(
+                    id=name, reason=reason + " is not yet supported by the query method"
+                )
+            )
+        manifest.write_text(json.dumps({"cases": entries}))
+        with patch.object(measure, "MANIFEST", manifest), patch.object(
+            measure, "cases", return_value=fixtures.items()
+        ):
+            self.run_cases(".*", "--controls")
+            rows = self.rows("controls.jsonl")
+            self.assertEqual(len(rows), 2 * len(fixtures))
+            for entry in entries:
+                direct, noir = [row for row in rows if row["case"] == entry["id"]]
+                self.assertEqual(
+                    (direct["path"], direct["status"]), ("acir", "refused")
+                )
+                self.assertEqual(direct["error"], entry["reason"])
+                self.assertEqual(
+                    (noir["path"], noir["controls"]), ("noir", measure.CONTROLS)
+                )
+            with patch.object(measure, "attempt") as retry:
+                self.run_cases(".*", "--controls")
+                retry.assert_not_called()
+
     def test_feature_controls_require_the_operator_rejection(self):
         for diagnostic in [
             "Assertion failed: table order at ops_closed_group.nr:1",
@@ -106,6 +168,7 @@ class Campaign(unittest.TestCase):
             "released-bindings",
             "consumer-degree",
             "solid-target-recycled-min",
+            "corpus-aggregate-group-having",
         ]
         self.run_cases("(?:" + "|".join(cases) + ")", "--admission")
         records = self.rows("admission.jsonl")
@@ -115,6 +178,8 @@ class Campaign(unittest.TestCase):
             self.assertEqual(direct["status"], "admitted")
             self.assertEqual(noir["status"], "admitted")
             self.assertEqual(direct["statement_sha256"], noir["statement_sha256"])
+            for row in (direct, noir):
+                self.assertGreaterEqual(row["answer_verify_s"], 0)
 
     def test_feature_controls_run_on_both_backends(self):
         expected = {
@@ -149,6 +214,7 @@ class Campaign(unittest.TestCase):
                 path=path,
                 rep=i,
                 verified=True,
+                answer_verify_s=0,
                 plan="p",
                 statement_sha256="s",
             )
@@ -160,6 +226,10 @@ class Campaign(unittest.TestCase):
             return measure.evidence(rows, ["a"])["a"]
 
         self.assertFalse(entry()["paired"])
+        del rows[0]["answer_verify_s"]
+        with self.assertRaisesRegex(ValueError, "missing released answer verification"):
+            entry()
+        rows[0]["answer_verify_s"] = 0
         for row in (rows[0], rows[5]):
             row["controls"] = ["table", "result", "request_digest", "credential"]
         self.assertTrue(entry()["paired"])

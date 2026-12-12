@@ -476,7 +476,12 @@ impl Compiler {
     }
 }
 
-fn release_vocabulary(credentials: &[Credential], vocabulary: &[Term]) -> Result<Vec<Term>, Error> {
+/// Combine caller-supplied result terms with the terms in each credential
+/// for [`Answer::release`]. This reads the documents without authenticating them.
+pub fn release_vocabulary(
+    credentials: &[Credential],
+    vocabulary: &[Term],
+) -> Result<Vec<Term>, Error> {
     let mut terms = vocabulary.to_vec();
     for credential in credentials {
         for quad in credential.quads()? {

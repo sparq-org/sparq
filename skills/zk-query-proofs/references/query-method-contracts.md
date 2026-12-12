@@ -320,6 +320,9 @@ and adds its assertion to the reserved graph.
 the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
+The native helper `driver::release_vocabulary(&credentials, &result_terms)?` adds
+credential subjects, predicates and objects to the caller's terms. It reads the
+documents without authenticating them. `Compiler::prove` calls it internally.
 
 #### Credential openings
 
@@ -621,12 +624,15 @@ reconstruction. Each implementation configures its own CRS. The Noir constructor
 continues to use `with_crs_path`. The standalone `emit` function produces low-level
 artifacts for experiments and does no request or challenge handling.
 Standalone emission applies the same `EnvelopeWitness::check_slots` limits as the driver.
+Present no holder evidence when there are no credentials.
 Leave each credential's status list empty when the plan has no status consumer.
 For split SELECT plans use `Trace::witness_result` for the proved columns.
 Verify the full answer through `Compiler::verify`, which replays the released checks.
 Direct holder binding requires one common key across all issuers. Status requires
 a signed credentialStatus row and canonical field words for the root and both paths.
-Issuer-scoped binding, optional status and released graph labels return `Unsupported`.
+Validity requires both signed endpoints and the status entry must omit `statusSize`.
+Issuer-scoped binding, open validity intervals, explicit status size one, optional
+status and released graph labels return `Unsupported`.
 Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
 for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.

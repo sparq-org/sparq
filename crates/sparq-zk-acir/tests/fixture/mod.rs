@@ -3,9 +3,10 @@ use serde_json::{json, Value};
 use sparq_merkle_suite::poseidon;
 use sparq_zk::{sig, Fr};
 use sparq_zk_query::{
+    answer::Answer,
     capacity::{Bounds, OpeningProfile},
     credential::{self, Credential, SuiteEncoder},
-    driver::BackendWitness,
+    driver::{release_vocabulary, BackendWitness},
     envelope_policy::{self, PolicyInput},
     interp::{self, EncodeTerm, ResultValue, Trace},
     lower,
@@ -15,6 +16,7 @@ use sparq_zk_query::{
     witness::{self, EnvelopeWitness},
     Error,
 };
+use std::time::{Duration, Instant};
 
 pub const SALT: [u8; 32] = [3; 32];
 pub const DIGEST: [u8; 32] = [7; 32];
@@ -201,11 +203,32 @@ impl Fixture {
         Ok(())
     }
     fn public_for(&self, trace: &Trace) -> Result<Vec<u8>, Error> {
+        self.statement(
+            credential::dataset_commitment(&self.credentials, SALT)?,
+            trace.witness_result(&self.plan)?,
+        )
+    }
+
+    // Keep the raw trace path above for circuit controls. Campaign admission
+    // also reconstructs the statement independently from the released RDF.
+    pub fn check_release(&self, terms: &[oxrdf::Term]) -> Result<Duration, Error> {
+        let vocabulary = release_vocabulary(&self.credentials, terms)?;
+        let answer = Answer::release(&self.trace.result, &self.plan, &vocabulary, &SuiteEncoder)?;
+        let commitment = credential::dataset_commitment(&self.credentials, SALT)?;
+        let start = Instant::now();
+        let expected = self.statement(commitment, answer.encode_for_plan(&self.plan)?)?;
+        if expected != self.public {
+            return Err(Error::Invalid("released statement mismatch".into()));
+        }
+        Ok(start.elapsed())
+    }
+
+    fn statement(&self, input_commitment: [u8; 32], result: ResultValue) -> Result<Vec<u8>, Error> {
         let statement = Statement {
             request_digest: DIGEST,
-            input_commitment: credential::dataset_commitment(&self.credentials, SALT)?,
+            input_commitment,
             signature_mode: 1,
-            result: trace.witness_result(&self.plan)?,
+            result,
         };
         let envelope = envelope_policy::derive(&self.policy)?.into();
         Ok(statement::public_input_bytes(

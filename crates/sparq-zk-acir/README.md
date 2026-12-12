@@ -3,10 +3,10 @@
 
 Opt-in, unpublished Rust backend for authenticated query plans. Research grade and externally unaudited.
 Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
-Prepare a fresh key for this backend. Verify the full answer with `Compiler::verify`.
-Direct execution requires the pinned `bb`. The paired experiment also requires the pinned `nargo`.
+Prepare a fresh key with pinned `bb` and verify the full answer with `Compiler::verify`. Paired runs also need pinned `nargo`.
 Propagate `Unsupported` or `Capacity` for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
-`emit` applies `EnvelopeWitness::check_slots`. When status is enabled, use the signed row and canonical field words. Otherwise omit status evidence.
+`emit` applies `EnvelopeWitness::check_slots`. Empty presentations require empty evidence.
+Validity needs both signed endpoints. For status, omit `statusSize` and use the signed row and canonical field words. Otherwise omit status evidence.
 Include computed SUM and AVG literals in the [result vocabulary](../../skills/zk-query-proofs/references/query-method-contracts.md#result-vocabulary).
 
 | Noir source or gadget | Direct emitter |
@@ -25,6 +25,6 @@ Use exact decimal AVG, canonical SAMPLE and default graph negated sets within th
 Run `cargo test -p sparq-zk-acir` and the pinned live tests with `cargo test -p sparq-zk-acir -- --ignored`.
 With msgpack, `CARGO_TARGET_DIR` and the CRS in `/tmp/sparq_noir_query_crs`, run `cargo build --release -p sparq-zk-acir --example campaign` then
 `python3 crates/sparq-zk-acir/examples/measure.py /tmp/acir-results` from the repository root.
-Use a fresh output directory per build. Repeat the same command to resume, or select cases with `--cases REGEX`.
-Use `--admission` for host inventory, `--controls` for altered inputs or `--path acir` / `--path noir` for one backend.
-Use `--gates-only` to collect deterministic counts without proving. Add `--attribute` for per-gadget costs.
+Use a fresh directory per build. Repeat to resume or select cases with `--cases REGEX`. Add `--attribute` for per-gadget costs.
+Admission checks the released RDF answer. Records separate `answer_verify_s` for shared checks and statement reconstruction from `verify_s` for bb.
+Use `--admission` for host inventory, `--controls` for altered inputs, `--gates-only` for counts without proving or `--path acir` / `--path noir` for one backend.

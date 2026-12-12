@@ -104,8 +104,10 @@ purpose encodings, length, depth and root determine the accepted snapshot leaf.
 Validity requires both signed endpoints. Inclusive containment implies their order.
 Freshness requires a checked creation time. Omitted consumers require their disabled
 public words. The profile admits no issuer exceptions or missing-status exception.
-Witness preparation returns `Unsupported` for issuer-scoped holder binding and
-status `allowMissing`. Status evidence selects the signed credentialStatus
+Witness preparation returns `Unsupported` for issuer-scoped holder binding,
+status `allowMissing`, explicit integer status size one and valid intervals
+with missing endpoints. Empty presentations require empty holder evidence.
+Status evidence selects the signed credentialStatus
 row and uses canonical field encodings for its root and both sibling paths.
 When status is disabled, both backends require empty status evidence lists.
 
@@ -199,8 +201,13 @@ paired observations under comparable load. No unmeasured plan inherits a timing 
 Build the release example as described in the [crate README](../crates/sparq-zk-acir/README.md).
 The default Python campaign measures both implementations. The example uses public
 synthetic requests and test keys. A separate live test exercises stored request
-reconstruction and challenge consumption. Each proof job checks the verifier-derived
-key and public bytes and verifies before appending a record. The first repetition
+reconstruction and challenge consumption. Admission releases the RDF answer using
+credential terms and the fixture's result vocabulary. It checks the full answer
+with `Answer::encode_for_plan` and compares the reconstructed statement with the
+trace statement. The campaign records these checks and reconstruction in
+`answer_verify_s`, excluding holder-side release. Each proof job checks the
+verifier-derived key and public bytes and times bb verification separately in
+`verify_s` before appending a record. The first repetition
 also runs four common negative controls per implementation. The result control
 changes the public answer and recomputes its binding with all operator tables
 unchanged. It requires rejection at the answer comparison. For the cases

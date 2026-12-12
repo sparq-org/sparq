@@ -47,12 +47,15 @@ pub struct EnvelopeWitness {
 }
 
 impl EnvelopeWitness {
-    /// Check slot limits and reject status evidence without a status consumer.
+    /// Check slot limits, holder coverage for empty presentations and disabled status lists.
     pub fn check_slots(&self, plan: &Plan, credentials: &[Credential]) -> Result<(), Error> {
         if self.holders.len() > plan.capacity().credentials as usize
             || self.credentials.len() > credentials.len()
         {
             return Err(Error::Capacity("envelope evidence slots".into()));
+        }
+        if credentials.is_empty() && !self.holders.is_empty() {
+            return Err(Error::Invalid("holder evidence coverage".into()));
         }
         if !plan.envelope_features().status
             && self.credentials.iter().any(|slot| !slot.statuses.is_empty())

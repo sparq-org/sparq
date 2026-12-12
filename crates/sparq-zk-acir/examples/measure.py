@@ -23,6 +23,7 @@ TARGET = ["-t", "noir-recursive"]
 CRS = ["--crs_path", "/tmp/sparq_noir_query_crs"]
 CONTROLS = ["table", "result", "request_digest", "credential"]
 BIN = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/campaign"
+MANIFEST = Path(__file__).resolve().parents[1] / "coverage.json"
 
 
 def facts():
@@ -221,6 +222,7 @@ def measure(d, info, path, rss, check, attribute, gates_only):
         return output
 
     sample["generate_s"] = info[path + "_generate_s"]
+    sample["answer_verify_s"] = info["answer_verify_s"]
     if direct:
         sample["compile_s"] = 0
         if not gates_only:
@@ -343,6 +345,8 @@ def evidence(records, names, manifest=None):
                 )
             side["attributed"] = True
         if row.get("verified"):
+            if "answer_verify_s" not in row:
+                raise ValueError("missing released answer verification")
             reps = side.setdefault("verified_reps", [])
             if row["rep"] in reps:
                 raise ValueError(
@@ -402,6 +406,7 @@ def summary(records, out, inventory):
             "write_vk_s",
             "prove_s",
             "verify_s",
+            "answer_verify_s",
             "proof_bytes",
             "vk_bytes",
             "peak_rss_kib",
@@ -432,12 +437,13 @@ def summary(records, out, inventory):
             "Only pairs with at least five verified repetitions and all required rejections per path meet the timing criterion. "
             "See raw.jsonl for machine and version information and summary.json for medians and inclusive IQRs. "
             "RSS is the maximum child process high-water mark including the common input generator. "
-            "Witness timing includes serialization. Noir compilation is forced. "
+            "Witness timing includes serialization. Answer verification covers RDF checks and statement reconstruction. "
+            "Proof verification times bb separately. Noir compilation is forced. "
             "Direct generation emits the circuit, so no separate compilation is required."
         ),
         "",
-        "| Case | Path | Samples | Gates | Dyadic | Prove s (IQR) | Verify s (IQR) |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        "| Case | Path | Samples | Gates | Dyadic | Prove s (IQR) | bb verify s (IQR) | Answer verify s (IQR) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for x in result:
 
@@ -450,7 +456,8 @@ def summary(records, out, inventory):
 
         lines.append(
             f"| {x['case']} | {x['path']} | {x['repetitions']} | {x['circuit_size']['median']} "
-            f"| {x['dyadic']['median']} | {metric('prove_s')} | {metric('verify_s')} |"
+            f"| {x['dyadic']['median']} | {metric('prove_s')} | {metric('verify_s')} "
+            f"| {metric('answer_verify_s')} |"
         )
     lines += ["", "## Named refusals", "", "| Case | Path | Reason |", "|---|---|---|"]
     for name, case in inventory.items():
@@ -589,10 +596,9 @@ def main():
 
     catalogue = json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())
     pinned = {x["example"]["name"]: x["planHash"] for x in catalogue["entries"]}
-    manifest = Path(__file__).resolve().parents[1] / "coverage.json"
     expected = (
-        {r["id"]: r for r in json.loads(manifest.read_text())["cases"]}
-        if manifest.exists()
+        {r["id"]: r for r in json.loads(MANIFEST.read_text())["cases"]}
+        if MANIFEST.exists()
         else {}
     )
     if expected and fixtures.keys() != expected.keys():

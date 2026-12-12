@@ -150,6 +150,32 @@ fn projected_bindings_use_only_the_proved_columns_in_the_statement() {
 }
 
 #[test]
+fn campaign_checks_released_columns_and_their_statement() {
+    let mut f = Fixture::new(&catalogue("released-bindings")).unwrap();
+    f.check_release(&[]).unwrap();
+    let original = f.public.clone();
+    let ResultValue::Select { variables, rows } = &mut f.trace.result else {
+        unreachable!()
+    };
+    assert_eq!(variables[1], "adult");
+    assert_ne!(rows[0][1], rows[1][1]);
+    rows[0][1] = rows[1][1];
+    f.reconstruct().unwrap();
+    assert_eq!(f.public, original);
+    assert_eq!(
+        f.check_release(&[]),
+        Err(Error::Invalid("released expression".into()))
+    );
+
+    let mut f = Fixture::new(&catalogue("authenticated-smoke")).unwrap();
+    f.trace = f.altered_result();
+    assert_eq!(
+        f.check_release(&[]),
+        Err(Error::Invalid("released statement mismatch".into()))
+    );
+}
+
+#[test]
 fn result_controls_rebind_only_the_answer_including_empty_selects() {
     for query in [
         "SELECT ?x { VALUES ?x { 1 2 } }",
@@ -407,6 +433,26 @@ fn assert_both_refuse(f: &Fixture, error: Error) {
     assert_eq!(f.noir_toml().err(), Some(error));
 }
 
+fn empty_presentation() -> Fixture {
+    let mut case = catalogue("authenticated-smoke");
+    case["envelope"] = serde_json::json!({"holder": true});
+    case["roster"] = serde_json::json!({"urn:issuer": 19});
+    case["sources"] = serde_json::json!([]);
+    Fixture::new(&case).unwrap()
+}
+
+#[test]
+fn empty_presentation_requires_empty_holder_evidence() {
+    let mut f = empty_presentation();
+    assert_eq!(f.evidence.holders.len(), 1);
+    assert_both_refuse(&f, Error::Invalid("holder evidence coverage".into()));
+
+    f.evidence.holders.clear();
+    f.noir_toml().unwrap();
+    let solved = emit(&f.plan, Some(f.input())).unwrap();
+    assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+}
+
 #[test]
 fn evidence_is_bounded_by_presented_credentials_and_holder_capacity() {
     let mut enabled = envelope_case();
@@ -559,16 +605,85 @@ fn direct_admission_names_excluded_policies_with_matching_evidence() {
     }
 }
 
+fn validity_case(from: Option<u32>, until: Option<u32>, created: Option<u32>) -> Fixture {
+    let mut case = catalogue("authenticated-smoke");
+    case["envelope"] = serde_json::json!({"validity": true});
+    case["bounds"]["quadsPerCredential"] = 4.into();
+    let date = |year| format!("{year}-01-01T00:00:00Z");
+    case["created"] = created.map(date).into();
+    let mut source = String::new();
+    for (name, year) in [("validFrom", from), ("validUntil", until)] {
+        if let Some(year) = year {
+            let value = typed(&date(year), "dateTime");
+            source += &format!("<urn:vc> <https://www.w3.org/2018/credentials#{name}> {value} .\n");
+        }
+    }
+    case["sources"][0] = source.into();
+    Fixture::new(&case).unwrap()
+}
+
 #[test]
-#[ignore = "requires pinned nargo and bb"]
-fn noir_solves_both_policies_refused_by_direct_admission() {
+fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
+    let valid = validity_case(Some(2020), Some(2030), None);
+    let program = emit(&valid.plan, None).unwrap();
+    assert_eq!(
+        program.artifact,
+        emit(&valid.plan, Some(valid.input())).unwrap().artifact
+    );
+    for f in [
+        validity_case(Some(2020), None, None),
+        validity_case(None, Some(2030), None),
+        validity_case(None, None, Some(2020)),
+    ] {
+        assert_eq!(f.plan.hash(), valid.plan.hash());
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Unsupported(
+                "ACIR validity requires both endpoints".into()
+            ))
+        );
+    }
+    for f in [
+        validity_case(Some(2019), Some(2020), None),
+        validity_case(None, Some(2020), None),
+        validity_case(Some(2030), None, None),
+        validity_case(None, None, Some(2030)),
+        validity_case(None, None, None),
+    ] {
+        assert_eq!(
+            emit(&f.plan, Some(f.input())).err(),
+            Some(Error::Invalid("ACIR constraint in validity".into()))
+        );
+    }
+}
+
+#[test]
+fn status_profile_distinguishes_explicit_size_from_invalid_size() {
+    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
+    for (entry, value, expected) in [
+        ("urn:other", typed("1", "integer"), None),
+        (
+            "urn:entry",
+            typed("01", "integer"),
+            Some(Error::Unsupported("ACIR explicit statusSize".into())),
+        ),
+        ("urn:entry", typed("2", "integer"), invalid.clone()),
+        ("urn:entry", typed("1.0", "decimal"), invalid),
+    ] {
+        let mut case = envelope_case();
+        case["sources"][0] =
+            format!("<{entry}> <https://www.w3.org/ns/credentials/status#statusSize> {value} .")
+                .into();
+        let f = Fixture::new(&case).unwrap();
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+    }
+}
+
+fn noir_prover(f: &Fixture, root: &Path) -> sparq_zk_compose::driver::ProgramProver {
     use sparq_zk_compose::driver::ProgramProver;
-    let root = tempfile::tempdir().unwrap();
-    let fixtures = excluded_policies();
-    let (first, _) = &fixtures[0];
-    let package = sparq_zk_query::codegen::generate(&first.plan).unwrap();
+    let package = sparq_zk_query::codegen::generate(&f.plan).unwrap();
     for (name, source) in package.files {
-        let path = root.path().join(name);
+        let path = root.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
     }
@@ -578,10 +693,30 @@ fn noir_solves_both_policies_refused_by_direct_admission() {
     use std::os::windows::fs::symlink_dir as symlink;
     symlink(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"),
-        root.path().join("zk"),
+        root.join("zk"),
     )
     .unwrap();
-    let prover = ProgramProver::new(root.path(), &package.name).unwrap();
+    ProgramProver::new(root, &package.name).unwrap()
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_empty_presentation_only_with_empty_holder_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let mut f = empty_presentation();
+    assert_both_refuse(&f, Error::Invalid("holder evidence coverage".into()));
+    f.evidence.holders.clear();
+    noir_prover(&f, root.path())
+        .execute(&f.noir_toml().unwrap(), "empty")
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_both_policies_refused_by_direct_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let fixtures = excluded_policies();
+    let prover = noir_prover(&fixtures[0].0, root.path());
     for (f, reason) in fixtures {
         prover.execute(&f.noir_toml().unwrap(), "policy").unwrap();
         assert_eq!(
@@ -607,6 +742,10 @@ fn holder_status_and_time_are_bound_to_one_credential() {
     );
     f.evidence.credentials[0].statuses[0].root[31] ^= 1;
     f.evidence.holders[0].signature.s += ark_ed_on_bn254::Fr::from(1);
+    assert_eq!(
+        f.noir_toml().err(),
+        Some(Error::Invalid("holder signature".into()))
+    );
     assert!(
         matches!(emit(&f.plan,Some(f.input())),Err(Error::Invalid(ref why)) if why.contains("holder signature"))
     );
@@ -805,6 +944,7 @@ fn computed_average_needs_its_canonical_decimal_in_the_release_vocabulary() {
         Err(Error::Invalid("missing RDF result term".into()))
     );
     let value = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL).into();
+    f.check_release(std::slice::from_ref(&value)).unwrap();
     let answer = release(std::slice::from_ref(&value)).unwrap();
     assert_eq!(
         answer,

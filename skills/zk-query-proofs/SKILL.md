@@ -70,7 +70,9 @@ cover portable planning, canonical envelope policy, verifier-selected capacities
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
+Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.
+For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its literal
 and operand limits before proving. Include computed SUM and AVG terms in the

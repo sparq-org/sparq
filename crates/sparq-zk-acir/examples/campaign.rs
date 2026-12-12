@@ -16,12 +16,19 @@ fn run(
     if let Some(name) = case.as_str() {
         case = fixture::catalogue(name);
     }
+    let f = Fixture::new(&case)?;
+    let terms = case["resultTerms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|value| value.as_str().unwrap().parse::<oxrdf::Term>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let answer_verify = f.check_release(&terms)?.as_secs_f64();
+    fs::write(dir.join("expected"), &f.public)?;
     if backend == "acir" {
-        let p = fixture::plan(&case)?;
         let start = Instant::now();
-        let prepared = emit(&p, None)?;
+        let prepared = emit(&f.plan, None)?;
         let prepare = start.elapsed().as_secs_f64();
-        let f = Fixture::new(&case)?;
         let start = Instant::now();
         let acir = emit(&f.plan, Some(f.input()))?;
         let witness = start.elapsed().as_secs_f64();
@@ -31,18 +38,16 @@ fn run(
         );
         fs::write(dir.join("direct.json"), acir.artifact.to_string())?;
         fs::write(dir.join("direct.gz"), acir.witness.unwrap())?;
-        fs::write(dir.join("expected"), &f.public)?;
         let outputs = if controls { f.controls() } else { Vec::new() };
         return Ok(json!({
             "operator_controls": outputs,
-            "plan": format!("query_{}", &statement::hex(p.hash())[2..]),
+            "plan": format!("query_{}", &statement::hex(f.plan.hash())[2..]),
+            "answer_verify_s": answer_verify,
             "acir_generate_s": prepare, "acir_witness_s": witness,
             "opcodes": acir.opcodes, "sections": acir.sections
         }));
     }
     assert_eq!(backend, "noir");
-    let f = Fixture::new(&case)?;
-    fs::write(dir.join("expected"), &f.public)?;
     let start = Instant::now();
     let package = codegen::generate(&f.plan)?;
     let generate = start.elapsed().as_secs_f64();
@@ -71,7 +76,7 @@ fn run(
     }
     Ok(
         json!({"plan": package.name, "noir_generate_s": generate, "noir_render_s": render,
-        "operator_controls": outputs}),
+        "answer_verify_s": answer_verify, "operator_controls": outputs}),
     )
 }
 

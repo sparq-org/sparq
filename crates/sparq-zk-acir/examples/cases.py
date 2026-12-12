@@ -301,4 +301,8 @@ def cases():
     local = json.loads((ROOT / "zk/noir-query/fixtures/conformance.json").read_text())
     for row in corpus["cases"] + local:
         doc = row.get("dataset", (base / corpus["default_dataset"]).read_text())
-        yield "corpus-" + row["id"], case(row["query"], [doc], 4, 16)
+        # Computed literals can be absent from both the source and the plan.
+        # Supply only a vocabulary. The trace still determines every binding.
+        result = row["expected"].get("result", {}).get("Select", {})
+        terms = sorted({t for r in result.get("rows", []) for t in r if t})
+        yield "corpus-" + row["id"], case(row["query"], [doc], 4, 16, resultTerms=terms)
