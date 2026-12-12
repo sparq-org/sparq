@@ -344,7 +344,7 @@ pub(super) fn try_capped_component_join(
                     .expect("build pattern");
                 let pattern = &prepared[i];
                 let probes = block.rows.len();
-                if probes <= pattern.est && !worth_indexing(probes, pattern.est) {
+                if probes <= pattern.est && probes <= CAPPED_SEED_BLOCK {
                     return Ok(scan_for_probes(graph, pattern, rv, &block, lv));
                 }
             }
@@ -842,27 +842,62 @@ pub(super) fn try_literal_seed(
     Ok(Some(result.unwrap_or_else(empty)))
 }
 
-/// Compare direct pair checks with building an owned-key table and probing it.
-/// Charge a conservative scan per doubling in build size for allocation and
-/// locality. This bounds repeated scans even when a large catalog has no hits.
-fn worth_indexing(probes: usize, build: usize) -> bool {
-    let levels = (usize::BITS - build.leading_zeros()) as usize;
-    let scan_cost = probes.saturating_mul(build);
-    let index_cost = build.saturating_mul(levels).saturating_add(probes);
-    scan_cost > index_cost
-}
-
-/// A hard key on either side must reach the exact residual checks.
-fn candidate_key(graph: &Graph, probes: &[JKey], id: Id) -> bool {
-    if probes.contains(&JKey::Hard) {
-        return true;
+/// Compare the work saved by indexing with the cost of owning and hashing
+/// keys. A comparison reads the key kind and scalar or length, then can
+/// stop at the first differing word. Hashing must read the whole payload.
+/// Count every build row as distinct and retain the locality charge of one
+/// word per doubling of the table. Ties and hard pairs favour scanning.
+fn worth_indexing(graph: &Graph, left: &[Row], lc: usize, right: &[Row], rc: usize) -> bool {
+    const WORD: usize = size_of::<usize>();
+    let levels = (usize::BITS - right.len().leading_zeros()) as usize;
+    let entry = size_of::<(JKey, &Row)>() + levels * WORD;
+    // Even the most expensive comparison cannot pay for the fixed entry.
+    if right.len() <= 1 || left.len().saturating_mul(3 * WORD) <= entry {
+        return false;
     }
-    let key = key_of(graph, id);
-    key == JKey::Hard || probes.contains(&key)
+
+    let payload = |id| {
+        // Measure stored strings without allocating a temporary owned key.
+        if id != NO_ID && !is_local(id) && !dict::is_inline(id) {
+            if let dict::TermParts::Lit {
+                value,
+                datatype,
+                lang,
+            } = graph.dict().term_parts(id)
+            {
+                if let Some(tag) = lang {
+                    return Some(value.len() + dict::split_lang_dir(tag).0.len());
+                }
+                if datatype == xsd::STRING.as_str() {
+                    return Some(value.len());
+                }
+            }
+        }
+        (key_of(graph, id) != JKey::Hard).then_some(0)
+    };
+    let mut probes = 0usize;
+    let mut index_cost = right.len().saturating_mul(entry);
+    for bytes in left.iter().filter_map(|row| payload(row[lc])) {
+        probes += 1;
+        index_cost = index_cost.saturating_add(2 * WORD + bytes);
+    }
+    let mut per_scan = 0usize;
+    for bytes in right.iter().filter_map(|row| payload(row[rc])) {
+        per_scan = per_scan.saturating_add(2 * WORD + bytes.min(WORD));
+        index_cost = index_cost.saturating_add(bytes);
+    }
+    probes.saturating_mul(per_scan) > index_cost
 }
 
-/// Discard unrelated rows before materializing the single-pattern scan.
-/// Classify each catalog key once against the short list of probe keys.
+/// An unkeyable build value always needs the exact residual check.
+fn candidate_key(graph: &Graph, id: Id, matches: impl FnOnce(&JKey) -> bool) -> bool {
+    let key = key_of(graph, id);
+    key == JKey::Hard || matches(&key)
+}
+
+/// For a single bounded block, hash the probe keys before retaining any
+/// catalog rows. Only membership is deduplicated, never the probe rows.
+/// A hard key on either side must reach the exact residual checks.
 fn scan_for_probes(
     graph: &Graph,
     pattern: &Prepared,
@@ -872,12 +907,13 @@ fn scan_for_probes(
 ) -> Bindings {
     let col = pattern.var_pos(rv).expect("build key");
     let lc = block.col(lv).expect("probe key");
-    let keys: SmallVec<[JKey; 1]> = block
+    let keys: FxHashSet<_> = block
         .rows
         .iter()
         .map(|row| key_of(graph, row[lc]))
         .collect();
-    let accepts = |spo: [Id; 3]| candidate_key(graph, &keys, spo[col]);
+    let all = keys.contains(&JKey::Hard);
+    let accepts = |spo: [Id; 3]| all || candidate_key(graph, spo[col], |key| keys.contains(key));
     scan_to_bindings_from(
         (graph, graph.store(), accepts),
         &pattern.id_pat,
@@ -933,9 +969,9 @@ impl<'a> CappedBuild<'a> {
             }
             _ => (None, &[][..], self.right.rows.as_slice()),
         };
-        let direct = scan
-            .iter()
-            .filter(move |row| candidate_key(graph, std::slice::from_ref(&key), row[self.col]));
+        let direct = scan.iter().filter(move |row| {
+            key == JKey::Hard || candidate_key(graph, row[self.col], |other| *other == key)
+        });
         matches
             .into_iter()
             .flatten()
@@ -955,10 +991,11 @@ impl<'a> CappedBuild<'a> {
     ) -> Result<Bindings, String> {
         #[cfg(test)]
         PROBE_ROWS.set(PROBE_ROWS.get() + left.rows.len());
-        if self.index.is_none() && worth_indexing(left.rows.len(), self.right.rows.len()) {
+        let lc = left.col(lv).expect("probe key");
+        if self.index.is_none() && worth_indexing(graph, &left.rows, lc, &self.right.rows, self.col)
+        {
             self.index = Some(CappedValueIndex::new(graph, self.right, self.col));
         }
-        let lc = left.col(lv).expect("probe key");
         let mut vars = left.vars;
         vars.extend_from_slice(&self.right.vars);
         let mut out = Bindings::unsorted(vars, Vec::new());
@@ -1914,6 +1951,59 @@ mod tests {
     }
 
     #[test]
+    fn capped_literal_catalog_cost_includes_key_bytes() {
+        for width in [1024, 5] {
+            let prefix = "a".repeat(width - 5);
+            let mut ttl = String::from("PREFIX : <urn:>\n");
+            for i in 0..20000 {
+                ttl.push_str(&format!(":i{i} :abstract \"{prefix}{i:05}\" .\n"));
+            }
+            let counts = [2, 8, 10, 15, 16, 24];
+            for k in counts {
+                for i in 19999..19999 + k {
+                    ttl.push_str(&format!(":incoming{k} :summary \"{prefix}{i:05}\" .\n"));
+                }
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            for k in counts {
+                // Only the last item matches. A local filter keeps all the
+                // same rows but requires materializing the build first.
+                for filtered in [false, true] {
+                    let filter = if filtered {
+                        "FILTER(?item != :absent)"
+                    } else {
+                        ""
+                    };
+                    let body = format!(
+                        "{{ :incoming{k} :summary ?x . {{ ?item :abstract ?y {filter} }}
+                            FILTER(?x = ?y) }}"
+                    );
+                    for ask in [true, false] {
+                        INDEX_BUILDS.set(0);
+                        PEAK_ROWS.set(0);
+                        PROBE_ROWS.set(0);
+                        if ask {
+                            assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {body}")).unwrap());
+                        } else {
+                            let q = format!("PREFIX : <urn:> SELECT ?item WHERE {body} LIMIT 1");
+                            assert_eq!(bag(&g, &q), [vec!["?item=<urn:i19999>"]]);
+                        }
+                        assert_eq!(PROBE_ROWS.get(), k);
+                        assert_eq!(
+                            (INDEX_BUILDS.get(), PEAK_ROWS.get()),
+                            (
+                                usize::from(filtered && width == 5 && k >= 10),
+                                if filtered { 20000 } else { 1 }
+                            ),
+                            "width={width} k={k} filtered={filtered} ask={ask}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn capped_index_cost_tracks_the_filtered_build_size() {
         let g = catalog(0..8);
         // The component filter keeps this on the shared materialized path.
@@ -1953,6 +2043,47 @@ mod tests {
             assert_eq!(rows.len(), expected);
             assert_eq!(INDEX_BUILDS.get(), 0);
         }
+    }
+
+    #[cfg(feature = "explain-json")]
+    #[test]
+    fn capped_joins_trace_both_executed_inputs() {
+        let g = Graph::load_str(
+            "PREFIX : <urn:> :l :p 1 . :r :q 1 . :s :other 5 .",
+            "turtle",
+        )
+        .unwrap();
+        for (keyword, operator) in [("", "Join"), ("OPTIONAL", "LeftJoin (OPTIONAL)")] {
+            let q = format!(
+                "PREFIX : <urn:> SELECT ?x ?z WHERE {{
+                {{ :l :p ?x . :r :q ?y . FILTER(?x = ?y) }}
+                {keyword} {{ VALUES ?z {{ 5 }} }}
+            }} LIMIT 1"
+            );
+            let plan = crate::explain_plan_analyze(&g, &q).unwrap();
+            assert_eq!(plan.operator, operator);
+            assert_eq!(plan.actual, Some(1));
+            assert_eq!(plan.children.len(), 2);
+            assert!(plan.children[0].operator.starts_with("BGP"));
+            assert_eq!(plan.children[0].actual, Some(1));
+            assert_eq!(plan.children[1].operator, "Values");
+            assert_eq!(plan.children[1].actual, Some(1));
+        }
+        // The first capped left row misses. The full retry must replace
+        // the failed probe, even inside another traced operator.
+        let g = Graph::load_str("PREFIX : <urn:> :l :p 1, 2 .", "turtle").unwrap();
+        let q = "PREFIX : <urn:> SELECT ?x WHERE {
+            { :l :p ?x . VALUES ?x { 2 } } UNION { VALUES ?x { 3 } }
+        } LIMIT 1";
+        let plan = crate::explain_plan_analyze(&g, q).unwrap();
+        assert_eq!(plan.operator, "Union");
+        assert_eq!(plan.children.len(), 1);
+        let join = &plan.children[0];
+        assert_eq!(join.operator, "Join");
+        assert_eq!(join.actual, Some(1));
+        assert_eq!(join.children.len(), 2);
+        assert_eq!(join.children[0].actual, Some(2));
+        assert_eq!(join.children[1].operator, "Values");
     }
 
     #[cfg(feature = "explain-json")]

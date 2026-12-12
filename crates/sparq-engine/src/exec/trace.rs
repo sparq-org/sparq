@@ -66,12 +66,30 @@ pub(crate) fn enter(label: String) -> usize {
     })
 }
 
-pub(crate) fn exit(idx: usize, rows: usize, nanos: u64) {
+pub(super) fn timed<T>(eval: impl FnOnce() -> T) -> (T, u64) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    let r = eval();
+    #[cfg(not(target_arch = "wasm32"))]
+    let nanos = start.elapsed().as_nanos() as u64;
+    // `Instant` is unusable on wasm32-unknown-unknown (it panics): rows only there.
+    #[cfg(target_arch = "wasm32")]
+    let nanos = 0u64;
+    (r, nanos)
+}
+
+pub(crate) fn exit(idx: usize, rows: Option<usize>, nanos: u64) {
     DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-    NODES.with(|n| {
-        if let Some(node) = n.borrow_mut().get_mut(idx) {
-            node.rows = rows;
-            node.nanos = nanos;
+    NODES.with_borrow_mut(|nodes| {
+        // A declined capped probe will be retried in full. Discard the
+        // speculative subtree so it cannot hide the successful retry.
+        if let Some(rows) = rows {
+            if let Some(node) = nodes.get_mut(idx) {
+                node.rows = rows;
+                node.nanos = nanos;
+            }
+        } else {
+            nodes.truncate(idx);
         }
     });
 }

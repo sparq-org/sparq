@@ -1449,6 +1449,36 @@ fn try_capped(
     if view::default_is_empty() {
         return Ok(None); // empty-default view: the general path short-circuits at the BGP
     }
+    // A capped binary operator can trace both a capped input and a full
+    // input. Keep them under one parent, including when nested in UNION.
+    #[cfg(feature = "value-join")]
+    if trace::enabled()
+        && matches!(
+            inner,
+            GraphPattern::Join { .. } | GraphPattern::LeftJoin { .. } | GraphPattern::Union { .. }
+        )
+        && !is_conjunctive(inner)
+    {
+        let idx = trace::enter(trace_label(inner, true, Some(usage)));
+        let (result, nanos) = trace::timed(|| try_capped_inner(graph, local, inner, cap, usage));
+        let rows = result
+            .as_ref()
+            .ok()
+            .and_then(|b| b.as_ref())
+            .map(|b| b.rows.len());
+        trace::exit(idx, rows, nanos);
+        return result;
+    }
+    try_capped_inner(graph, local, inner, cap, usage)
+}
+
+fn try_capped_inner(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    inner: &GraphPattern,
+    cap: usize,
+    usage: CapUse,
+) -> Result<Option<Bindings>, String> {
     match inner {
         GraphPattern::Project { inner, variables } => {
             Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
@@ -1492,28 +1522,20 @@ fn try_capped(
             eval().map(Some)
         }
         GraphPattern::Union { left, right } => {
-            let mut eval = || {
-                let mut arm =
-                    |p: &GraphPattern, limit| match try_capped(graph, local, p, limit, usage)? {
-                        Some(b) => Ok(b),
-                        None => eval_graph_pattern(graph, local, p),
-                    };
-                let l = arm(left, cap)?;
-                let r = if l.rows.len() >= cap {
-                    // Skip the right arm but keep its variables in the union header.
-                    Bindings::unsorted(in_scope_vars(right), vec![])
-                } else {
-                    // A short left result is complete. Only the remainder is needed.
-                    arm(right, cap - l.rows.len())?
-                };
-                Ok(union_bindings(l, r))
+            let mut arm = |p: &GraphPattern, limit| match try_capped(graph, local, p, limit, usage)?
+            {
+                Some(b) => Ok(b),
+                None => eval_graph_pattern(graph, local, p),
             };
-            // Keep a traced capped BGP and a fallback arm under the same root.
-            #[cfg(feature = "value-join")]
-            if trace::enabled() {
-                return eval_graph_pattern_traced(graph, inner, &[], Some(usage), eval).map(Some);
-            }
-            eval().map(Some)
+            let l = arm(left, cap)?;
+            let r = if l.rows.len() >= cap {
+                // Skip the right arm but keep its variables in the union header.
+                Bindings::unsorted(in_scope_vars(right), vec![])
+            } else {
+                // A short left result is complete. Only the remainder is needed.
+                arm(right, cap - l.rows.len())?
+            };
+            Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
             let probe = usage.through_join();
@@ -2725,15 +2747,8 @@ fn eval_graph_pattern_traced(
             trace::set_est(idx, est);
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    let start = std::time::Instant::now();
-    let r = eval();
-    #[cfg(not(target_arch = "wasm32"))]
-    let nanos = start.elapsed().as_nanos() as u64;
-    // `Instant` is unusable on wasm32-unknown-unknown (it panics): rows only there.
-    #[cfg(target_arch = "wasm32")]
-    let nanos = 0u64;
-    trace::exit(idx, r.as_ref().map_or(0, |b| b.rows.len()), nanos);
+    let (r, nanos) = trace::timed(eval);
+    trace::exit(idx, r.as_ref().ok().map(|b| b.rows.len()), nanos);
     r
 }
 
