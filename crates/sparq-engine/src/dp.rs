@@ -69,6 +69,11 @@ const DEFAULT_MAX_SUBGRAPHS: usize = 4096;
 /// planned greedily.
 const MAX_PATTERNS: usize = 63;
 
+/// Check before allocating the query graph as well as at the planner boundary.
+pub(crate) fn can_plan(patterns: usize, max_subgraphs: usize) -> bool {
+    (3..=MAX_PATTERNS).contains(&patterns) && max_subgraphs != 0
+}
+
 /// Multiplier that derives the csg/cmp **pair** budget from `max_subgraphs`. The
 /// connected-subgraph count (the DP-table size) bounds `max_subgraphs`, but the number
 /// of csg/cmp *pairs* the DP materialises grows super-linearly in it (≈`#csg^1.585` on
@@ -518,7 +523,7 @@ fn materialize_tree(best: &FxHashMap<u64, Entry>, s: u64) -> Option<JoinTree> {
 ///   `pairs` allocation + sort even for a very large `max_subgraphs`).
 pub(crate) fn plan(qg: &QueryGraph, max_subgraphs: usize) -> Option<JoinTree> {
     let n = qg.n;
-    if !(3..=MAX_PATTERNS).contains(&n) || max_subgraphs == 0 {
+    if !can_plan(n, max_subgraphs) {
         return None;
     }
     // `n <= MAX_PATTERNS` (63) after the guard above, so the shift never overflows and

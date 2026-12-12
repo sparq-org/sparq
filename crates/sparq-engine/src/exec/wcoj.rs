@@ -284,22 +284,29 @@ pub(super) fn scan_to_bindings(
     // signature and per-row path are byte-identical.
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
-    let mut vars: Vec<Variable> = Vec::new();
-    let mut var_positions: Vec<Vec<usize>> = Vec::new();
-    for (pos, v) in pos_vars.iter().enumerate() {
-        if let Some(v) = v {
-            if let Some(idx) = vars.iter().position(|x| x == v) {
-                var_positions[idx].push(pos);
-            } else {
-                vars.push(v.clone());
-                var_positions.push(vec![pos]);
-            }
-        }
-    }
     let scan = match sort_col {
         Some(c) => graph.store().scan_sorted(id_pat, c),
         None => graph.store().scan(id_pat),
     };
+    // Compile the projection once in the actual index order. A fallback
+    // scan can visit the entire relation, even for a tiny join input.
+    let mut stored = [0; 3];
+    for (col, pos) in scan.perm.order().into_iter().enumerate() {
+        stored[pos] = col;
+    }
+    let mut vars: Vec<Variable> = Vec::new();
+    let mut projection = [0; 3];
+    let mut repeats = SmallVec::<[(usize, usize); 2]>::new();
+    for (pos, v) in pos_vars.iter().enumerate() {
+        if let Some(v) = v {
+            if let Some(idx) = vars.iter().position(|x| x == v) {
+                repeats.push((projection[idx], stored[pos]));
+            } else {
+                projection[vars.len()] = stored[pos];
+                vars.push(v.clone());
+            }
+        }
+    }
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
 
@@ -307,31 +314,26 @@ pub(super) fn scan_to_bindings(
     // filter, then project (with the repeated-variable consistency check); `None`
     // drops the row.
     let build_row = |row: &[Id; 3]| -> Option<Row> {
-        let spo = scan.to_spo(row);
         // (sq-gr8mb / §A3) Semi-join prefilter: drop a row whose connecting-
         // variable id is absent from the other side's join-key set — it cannot survive the
         // downstream join. EXACT membership, so the result is unchanged (only this wasted
         // row is skipped before projection). Checked first: it is the cheapest reject.
         #[cfg(feature = "semijoin-bitmap")]
         if let Some((jpos, kf)) = prefilter {
-            if !kf.contains(spo[jpos]) {
+            if !kf.contains(row[stored[jpos]]) {
                 return None;
             }
         }
         if let Some((fpos, cmp)) = filter {
-            if !cmp.test_id(graph, spo[fpos]) {
+            if !cmp.test_id(graph, row[stored[fpos]]) {
                 return None;
             }
         }
-        let mut out = Row::with_capacity(vars.len());
-        for positions in &var_positions {
-            let v0 = spo[positions[0]];
-            if positions.iter().any(|&p| spo[p] != v0) {
-                return None;
-            }
-            out.push(v0);
+        if repeats.iter().any(|&(a, b)| row[a] != row[b]) {
+            return None;
         }
-        Some(out)
+        let [a, b, c] = projection;
+        Some(Row::from_buf_and_len([row[a], row[b], row[c], NO_ID], vars.len()))
     };
 
     // zk-trace hook (feature `zk`, armed recorder only): record the matched
@@ -544,12 +546,15 @@ pub(super) fn bind_join(
 ) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
-    let new_positions: SmallVec<[usize; 2]> = (0..3)
-        .filter(|&p| p != pp && pos_vars[p].is_some())
-        .collect();
+    let mut new_positions = [0; 2];
+    let mut width = 0;
     let mut out_vars = result.vars;
-    for &p in &new_positions {
-        out_vars.push(pos_vars[p].clone().unwrap());
+    for (p, var) in pos_vars.iter().enumerate() {
+        if let Some(v) = var.as_ref().filter(|_| p != pp) {
+            new_positions[width] = p;
+            width += 1;
+            out_vars.push(v.clone());
+        }
     }
 
     // Stale metadata must never split a key across runs. The input is owned,
@@ -621,8 +626,10 @@ pub(super) fn bind_join(
             if crate::zk::enabled() {
                 zk_matched.push(pspo);
             }
-            let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
-            sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
+            // The bound slot leaves at most two columns. Project directly
+            // into a fixed buffer, including for a fully bound probe.
+            let new_vals = new_positions.map(|p| pspo[p]);
+            sjoin::bind_combine_rows(run, &new_vals[..width], &mut out_rows);
         }
     }
     // The last run has no following poll. Charge the full intermediate

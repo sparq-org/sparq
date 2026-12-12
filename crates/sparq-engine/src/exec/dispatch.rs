@@ -2713,6 +2713,11 @@ pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p:
 
 pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
+    // A bare BGP is already flat. Borrow its patterns, including when a
+    // trailing VALUES table was declined, instead of cloning every term.
+    if let GraphPattern::Bgp { patterns } = p {
+        return eval_flat_conjunctive(graph, local, patterns, Vec::new());
+    }
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
@@ -2730,7 +2735,6 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         return eval_flat_conjunctive(graph, local, &patterns, filters);
     }
     match p {
-        GraphPattern::Bgp { patterns } => eval_bgp(graph, patterns),
         GraphPattern::Filter { expr, inner } => {
             // (sq-zz8z, gh-51) Prefix-scoped-aggregate fast path: a
             // `GRAPH ?g { … } FILTER(STRSTARTS(STR(?g), "prefix"))` (the PSS multi-tenant

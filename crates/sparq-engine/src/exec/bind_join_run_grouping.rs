@@ -5,9 +5,66 @@ use sparq_core::store::{Perm, BUILT};
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
 std::thread_local! {
+    pub(super) static NDV_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static GOO_PICKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static OBSERVED: std::cell::RefCell<(usize, Vec<Perm>)> = const {
         std::cell::RefCell::new((0, Vec::new()))
     };
+}
+
+#[test]
+fn two_scan_queries_need_no_distinct_value_estimates() {
+    let g = Graph::load_str(
+        "PREFIX : <urn:> :a :follows :b, :c . :b :city :x . :c :city :x . :d :city :y .",
+        "turtle",
+    )
+    .unwrap();
+    NDV_LOOKUPS.take();
+    let q = "PREFIX : <urn:> SELECT DISTINCT ?city WHERE { :a :follows/:city ?city } ORDER BY ?city";
+    let json = crate::query_json(&g, q).unwrap();
+    let results: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        results["results"]["bindings"],
+        serde_json::json!([{"city": {"type": "uri", "value": "urn:x"}}])
+    );
+    assert_eq!(NDV_LOOKUPS.take(), 0);
+
+    // Reverse the patterns so the smaller scan is the second one.
+    let q = "PREFIX : <urn:> SELECT ?s ?city WHERE { ?mid :city ?city . ?s :follows ?mid }";
+    let result = crate::query(&g, q).unwrap();
+    assert_eq!(result.len(), 2);
+    for row in result.rows {
+        assert_eq!(row[0].as_ref().unwrap().to_string(), "<urn:a>");
+        assert_eq!(row[1].as_ref().unwrap().to_string(), "<urn:x>");
+    }
+    assert_eq!(NDV_LOOKUPS.take(), 0);
+}
+
+#[test]
+fn selective_rank_declines_without_replaying_the_ordinary_order() {
+    let mut ttl = String::from("PREFIX : <urn:> :q0 :rank 1 .\n");
+    for i in 0..10 {
+        ttl.push_str(&format!(
+            ":p{i} :key :K ; :tag :g . :q{i} :key :L ; :tag :g . :z{i} :rank 2 .\n"
+        ));
+    }
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?p ?q WHERE {
+        ?p :key ?k ; :tag ?tag . ?q :tag ?tag ; :rank ?rank . VALUES ?k { :K }
+    }";
+    let prev = sip::set_enabled(false);
+    GOO_PICKS.take();
+    let ordinary = crate::query(&g, q).unwrap();
+    let baseline = GOO_PICKS.take();
+    sip::set_enabled(prev);
+    sip::reset_stats();
+    let actual = crate::query(&g, q).unwrap();
+    assert_eq!(ordinary.len(), 10);
+    assert_eq!(query_bag(actual), query_bag(ordinary));
+    assert!(!sip::stats().0);
+    // At most one dry run of the four scans. The ordinary plan starts
+    // with :rank and the seeded plan with :key, so their prefixes differ.
+    assert!(GOO_PICKS.take() <= baseline + 3);
 }
 
 pub(super) fn observe_sort() {

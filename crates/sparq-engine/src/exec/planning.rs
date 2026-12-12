@@ -251,6 +251,8 @@ pub(crate) fn goo_pick(
     cur_card: f64,
     cs: &CsCtx,
 ) -> (usize, f64, bool) {
+    #[cfg(test)]
+    bind_join_run_grouping::GOO_PICKS.with(|n| n.set(n.get() + 1));
     let mut best: Option<(usize, f64)> = None;
     for i in 0..prepared.len() {
         if done[i] {
@@ -299,6 +301,8 @@ pub(crate) fn goo_pick(
 /// the pattern's cardinality (an upper bound) when the predicate is unbound or the
 /// other terminal is bound (so the column is effectively keyed).
 pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est: usize) -> f64 {
+    #[cfg(test)]
+    bind_join_run_grouping::NDV_LOOKUPS.with(|n| n.set(n.get() + 1));
     let est = (est as f64).max(1.0);
     #[cfg(feature = "persistent-stats")]
     if let Some(ndv) = id_pat[1].and_then(|pid| crate::stats::predicate_ndv(pid, pos)) {
@@ -334,7 +338,7 @@ pub(super) fn eval_bgp_dp(
     cfg: crate::dp::DpConfig,
 ) -> Option<Bindings> {
     let n = prepared.len();
-    if !(2..=63).contains(&n) {
+    if !crate::dp::can_plan(n, cfg.max_subgraphs) {
         return None;
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern

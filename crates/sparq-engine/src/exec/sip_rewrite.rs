@@ -681,6 +681,11 @@ fn seed_columns<R>(
             }
             if ordinary.is_empty() {
                 let unseeded = prepare_bgp(graph, patterns).ok()?;
+                // A different first scan already disproves prefix equality.
+                // Avoid replaying the plan we're about to execute on fallback.
+                if goo_seed(&unseeded) != order[0] {
+                    return None;
+                }
                 visit_goo_order(graph, &unseeded, |i, _| ordinary.push(i));
             }
             if order.as_slice() != ordinary {

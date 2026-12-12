@@ -294,26 +294,29 @@ pub(super) fn eval_bgp_binary_seeded(
     if !seeds.is_empty() && result.rows.is_empty() {
         return Ok(empty());
     }
-    let mut done = vec![false; prepared.len()];
-    done[seed] = true;
-    cs_ctx.note_done(seed);
-
-    // Running estimate of the result cardinality and the per-variable distinct
-    // count (ndv), used to score the next join.
+    let mut done = SmallVec::<[bool; 8]>::from_elem(false, prepared.len());
+    let mut previous = seed;
     let mut cur_card = prepared[seed].est as f64;
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
-    record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
 
     // Binding a shared key can split a connected BGP. GOO exhausts each
     // component before starting the next. Keep its logical cardinality model,
     // but defer products until all the selective joins have run.
     let mut completed = Vec::new();
-    for _ in 1..prepared.len() {
-        // Pick the connected candidate with the smallest estimated output.
-        let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
-        cur_card = new_card;
-        done[i] = true;
-        cs_ctx.note_done(i);
+    for step in 1..prepared.len() {
+        done[previous] = true;
+        // Only build selectivity statistics when there is a choice. In
+        // particular, a two-pattern BGP needs just the initial seed choice.
+        let i = if step + 1 == prepared.len() {
+            done.iter().position(|&d| !d).unwrap()
+        } else {
+            cs_ctx.note_done(previous);
+            record_pattern_ndv(graph, &prepared, previous, cur_card, &mut var_ndv, &cs_ctx);
+            let (i, card, _) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
+            cur_card = card;
+            i
+        };
+        previous = i;
 
         // Index-nested-loop (bind) join: when the running result is MUCH smaller than
         // the next pattern and exactly one variable connects them, look up each result
@@ -330,7 +333,6 @@ pub(super) fn eval_bgp_binary_seeded(
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
             result = bind_join(graph, result, &prepared[i].id_pat, &prepared[i].pos_vars, rk, pp, pfilter(i))?;
-            record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 return Ok(empty());
             }
@@ -390,8 +392,6 @@ pub(super) fn eval_bgp_binary_seeded(
         // The last probe can grow the join past its limit without another
         // loop poll. Charge it before a later step or FILTER discards rows.
         budget::check_with_width(result.rows.len(), result.vars.len())?;
-        record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
-
         if result.rows.is_empty() {
             return Ok(empty());
         }
