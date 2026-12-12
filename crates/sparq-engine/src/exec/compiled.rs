@@ -1991,10 +1991,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             }
             return Err(format!("unsupported SPARQL function: Custom({})", nn.as_str()));
         }
-        // With every default feature on, the arms above are exhaustive (the
-        // `F::Custom` arm is no longer guarded on arity); this arm is reached
-        // only when the feature-gated builtins (regex / digest / native-only
-        // UUID) are compiled out — i.e. the wasm build.
+        // The default native build can exhaust all variants above.
+        // Disabled builtins and variants enabled only in the parser
+        // (e.g. ADJUST via feature unification) fail before requesting
+        // any argument. Scalar programs must preserve that order.
         #[allow(unreachable_patterns)]
         other => return Err(format!("unsupported SPARQL function: {other:?}")),
     })
