@@ -194,6 +194,14 @@ cargo build -p sparq-cli --features hdt
 
 ## Key APIs
 
+To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
+Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
+The callback receives a borrowed `Scan` batch. Use `batch.to_spo(row)` on each element of
+`batch.rows.iter()` to recover canonical IDs. Return `std::ops::ControlFlow::Continue(())`
+to keep reading or `Break(())` to stop before the next block. Raw ranges can arrive as
+one slice. Compressed scans reuse a decode buffer, and pending inserts use the store's
+cached permutation order.
+
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 
 ```rust
