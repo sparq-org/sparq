@@ -1,5 +1,6 @@
 use super::*;
 use oxrdf::NamedNode;
+use sparq_core::store::{Perm, BUILT};
 
 // Thread-local observation keeps parallel tests independent and compiles out of
 // production. Small reachability fixtures execute on the calling thread.
@@ -35,7 +36,7 @@ const TTL: &str = "@prefix ex: <http://ex/> .\n\
         ex:n3 ex:age 30 .\n";
 
 fn id(g: &Graph, iri: &str) -> Id {
-    g.dict.lookup(&Term::NamedNode(NamedNode::new(iri).unwrap()))
+    g.dict().lookup(&Term::NamedNode(NamedNode::new(iri).unwrap()))
 }
 
 /// Runs `bind_join` of `result` (one column `?k`, subject position) with
@@ -58,7 +59,7 @@ fn expected(g: &Graph, subjects: &[Id]) -> Vec<(Id, Id)> {
         .iter()
         .zip(["10", "20", "21", "30"])
         .map(|(s, a)| {
-            (id(g, s), g.dict.lookup_lit(a, "http://www.w3.org/2001/XMLSchema#integer", None))
+            (id(g, s), g.dict().lookup_lit(a, "http://www.w3.org/2001/XMLSchema#integer", None))
         })
         .collect();
     let mut out: Vec<(Id, Id)> =
@@ -142,11 +143,13 @@ fn query_bag(result: crate::QueryResult) -> Vec<String> {
 }
 
 #[test]
-fn sparql_seed_scan_reaches_verified_runs_and_filter_scan_reaches_hash_fallback() {
+fn sparql_seed_scan_uses_available_order_and_filter_scan_reaches_hash_fallback() {
     let g = query_graph();
     take_observed();
     let sorted = crate::query(&g, SORTED_QUERY).unwrap();
-    assert_eq!(take_observed(), (1, 0, 32), "shared-key seed scan must reach run grouping");
+    // Only PSO can sort the predicate-bound seed by its shared subject key.
+    let expected = if BUILT.contains(&Perm::Pso) { (1, 0, 32) } else { (0, 1, 32) };
+    assert_eq!(take_observed(), expected, "seed grouping must match the available index order");
     assert_eq!(sorted.rows.len(), 64, "each seed has two payload matches");
     take_observed();
     let hashed = crate::query(&g, HASH_QUERY).unwrap();
@@ -158,7 +161,8 @@ fn sparql_seed_scan_reaches_verified_runs_and_filter_scan_reaches_hash_fallback(
 fn sparql_join_budget_fails_instead_of_returning_a_partial_bag() {
     let g = query_graph();
     let limit = crate::QueryBudget { max_rows: Some(40), ..crate::QueryBudget::unlimited() };
-    for (query, expected_path) in [(SORTED_QUERY, (1, 0)), (HASH_QUERY, (0, 1))] {
+    let seed_path = if BUILT.contains(&Perm::Pso) { (1, 0) } else { (0, 1) };
+    for (query, expected_path) in [(SORTED_QUERY, seed_path), (HASH_QUERY, (0, 1))] {
         take_observed();
         let err = crate::query_with_budget(&g, query, &limit).unwrap_err();
         assert_eq!(err, "query budget exceeded (max-rows)");
@@ -197,7 +201,7 @@ enum Fault {
 /// emission order.
 fn naive_bind_join(g: &Graph, rows: &[Row], age: Id, fault: Fault) -> Vec<[Id; 3]> {
     let pat: IdPattern = [None, Some(age), None];
-    let scan = g.store.scan(&pat);
+    let scan = g.store().scan(&pat);
     let triples: Vec<[Id; 3]> = scan.rows.iter().map(|r| scan.to_spo(r)).collect();
     let mut out: Vec<[Id; 3]> = Vec::new();
     let mut emitted_keys: Vec<Id> = Vec::new();

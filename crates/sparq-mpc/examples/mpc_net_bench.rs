@@ -29,9 +29,8 @@
 //                --query sort --parties 5 --scale 8 --json     # sq-bdbv
 //
 // The four cells: `aggregate` + `join` are single-round (deal → local op → open);
-// `shuffle` (AS-Waksman switches) + `sort` (Batcher compare-exchanges) are
-// MULTI-round — one `Swap` per network gate — so their `rounds` count is the
-// network's gate count, the per-switch/per-comparison wall-clock the bead asks for.
+// `shuffle` sends one message per AS-Waksman switch. `sort` sends one message
+// per Batcher comparator layer. Each message counts as one logical round.
 //
 // (Building the example wires the sibling `mpc_party` binary the driver spawns.)
 
@@ -62,7 +61,7 @@ use std::process::{Child, Command, Stdio};
 #[cfg(feature = "insecure-test-rng")]
 use sparq_mpc::bench::{check_aggregate, check_hidden_join, QueryClass};
 #[cfg(feature = "insecure-test-rng")]
-use sparq_mpc::transport::{Channel, Coordinator, NetworkCell};
+use sparq_mpc::transport::{Channel, Coordinator, NetworkCell, PublicPermutation};
 #[cfg(feature = "insecure-test-rng")]
 use sparq_mpc::ShamirBackend;
 
@@ -205,13 +204,21 @@ fn run(
             // Same canonical input as the in-process reference; report the multiset-
             // invariant column sum + the per-switch round count. sq-bdbv.
             let col: Vec<u64> = (0..scale as u64).map(|i| i * 7 + 1).collect();
-            let (opened, gates) = coord.shuffle(&mut dealer, &col)?;
+            // This tier's permutation is public (every switch's endpoints and its
+            // control bit go to every party in the clear), so the entry point takes
+            // an explicit acknowledgement. A bench measures the switch network; it
+            // is not a private-output path.
+            let (opened, gates) = coord.shuffle_public_permutation(
+                &mut dealer,
+                &col,
+                PublicPermutation::acknowledged(),
+            )?;
             (opened.iter().copied().sum(), gates)
         }
         QueryClass::ObliviousSort => {
             let col: Vec<u64> = (0..scale as u64).map(|i| scale as u64 - i).collect();
-            let (opened, gates) = coord.sort(&mut dealer, &col)?;
-            (opened.iter().copied().sum(), gates)
+            let (opened, rounds) = coord.sort(&mut dealer, &col)?;
+            (opened.iter().copied().sum(), rounds)
         }
         QueryClass::HiddenBoundedPath => {
             // Unreachable from the CLI (no string maps to it); the analytic cost is
@@ -221,7 +228,9 @@ fn run(
         }
     };
     let wall_clock = start.elapsed();
-    let (bytes_sent, bytes_recv) = coord.byte_totals();
+    let (bytes_sent, bytes_recv) = coord
+        .byte_totals()
+        .expect("the measured byte totals fit u64");
 
     // Reap the party processes (they exit on Done).
     for mut c in children {
@@ -300,7 +309,8 @@ fn cell_json(cell: &NetworkCell, reference: u64) -> String {
         cell.wall_clock.as_micros(),
         cell.bytes_sent,
         cell.bytes_recv,
-        cell.total_bytes(),
+        cell.total_bytes()
+            .expect("the measured byte total fits u64"),
         cell.rounds,
     )
 }
@@ -330,7 +340,8 @@ fn print_human(cell: &NetworkCell, reference: u64) {
         cell.wall_clock.as_micros(),
         cell.bytes_sent,
         cell.bytes_recv,
-        cell.total_bytes(),
+        cell.total_bytes()
+            .expect("the measured byte total fits u64"),
         cell.rounds,
     );
 }

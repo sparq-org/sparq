@@ -38,10 +38,14 @@
 //! BGP-join obliviousness-cost analysis (RQ2b). No fake crypto here.
 
 use crate::batched::{BatchedShares, RowBinding};
-use crate::compare::secure_equal_to_bit;
+use crate::compare::secure_equal_to_bit_through;
 use crate::field::Fp;
 use crate::oblivious_join::{self, Candidate, MatchBit, ObliviousOutputCost};
 use crate::partial::{HolderId, MpcError, PartialResult};
+use crate::randomness::{
+    checked_shared_nonzero_mask, checked_vss_own_input, require_source_matches,
+    DistributedRandomness,
+};
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
 use oxrdf::{Term, Variable};
 use std::collections::BTreeMap;
@@ -90,6 +94,8 @@ pub trait GlobalJoin {
     /// performs full SPARQL compatible-mapping semantics over *all* shared
     /// columns (not just the planner-named key), so a malicious planner cannot
     /// induce a result that disagrees with PAG evaluation over the union.
+    /// Validate each partial's row arity and unique projected variables before
+    /// indexing any row, including when only one partial is supplied.
     fn join(&self, partials: &[PartialResult], plan: &JoinPlan) -> Result<PartialResult, MpcError>;
 }
 
@@ -127,6 +133,43 @@ impl DisclosedKeyJoin {
     }
 }
 
+impl DisclosedKeyJoin {
+    /// [`GlobalJoin::join`] over exactly TWO relations, taking both by reference.
+    ///
+    /// The slice form has to clone its first input to seed the fold; a two-input
+    /// equi-join does not, and every join in `bounded_path` is a two-input join
+    /// whose left side is an accumulator the caller still owns and whose right side
+    /// is a BORROWED edge relation. Same preconditions, same result.
+    pub(crate) fn join_pair(
+        &self,
+        left: &PartialResult,
+        right: &PartialResult,
+        plan: &JoinPlan,
+    ) -> Result<PartialResult, MpcError> {
+        if !plan.key_disclosed {
+            return Err(MpcError::not_yet(
+                "hidden-value (private-key) cross-holder join — circuit-PSI / oblivious join",
+                "M3 MpcBackend + Q2 (trust model) + Q3 (BGP-join obliviousness cost, RQ2b)",
+            ));
+        }
+        for p in [left, right] {
+            if !p.vars.contains(&plan.join_var) {
+                return Err(MpcError::Protocol(format!(
+                    "holder {} did not disclose the join key ?{} (vars: {})",
+                    p.holder,
+                    plan.join_var.as_str(),
+                    p.vars
+                        .iter()
+                        .map(|v| format!("?{}", v.as_str()))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )));
+            }
+        }
+        join_two(left, right)
+    }
+}
+
 impl GlobalJoin for DisclosedKeyJoin {
     fn join(&self, partials: &[PartialResult], plan: &JoinPlan) -> Result<PartialResult, MpcError> {
         // The hidden-value path is the deferred, fork-gated one: PRIVATE join
@@ -148,6 +191,7 @@ impl GlobalJoin for DisclosedKeyJoin {
         // actually projected by every partial — a planner that names a key a
         // holder did not disclose must FAIL, not silently yield an empty join.
         for p in partials {
+            p.check_shape()?;
             if !p.vars.contains(&plan.join_var) {
                 return Err(MpcError::Protocol(format!(
                     "holder {} did not disclose the join key ?{} (vars: {})",
@@ -316,10 +360,10 @@ fn canonicalize_rows(rows: &mut [Vec<Option<Term>>]) {
 // M3 — the HIDDEN-VALUE join (the path M2 deferred).
 // =====================================================================
 
-/// A holder's contribution to a hidden-value join: rows whose JOIN KEY is
-/// PRIVATE (already encoded as a field element — see [`HiddenValueJoin`] doc on
+/// Internal table for the capped equality match-count reference, carrying a
+/// PRIVATE key (already encoded as a field element — see [`HiddenValueJoin`] doc on
 /// the encoding contract) plus the DISCLOSED payload columns that may be opened
-/// on a match.
+/// by a caller. This table is not an operator input.
 ///
 /// The key is `Fp` because the secret-shared equality primitive operates over
 /// the field; the holder encodes its private key term into `Fp` via the
@@ -330,14 +374,30 @@ fn canonicalize_rows(rows: &mut [Vec<Option<Term>>]) {
 /// false-match collision before any key is shared. The in-circuit proof that the
 /// opened key equals `encode_term(term)` for the holder's real term stays the M4
 /// collaborative-proof job (the encoder is its on-ramp).
-#[derive(Debug, Clone)]
-pub struct HiddenKeyedRows {
+/// `Debug` is hand-written: `rows` pairs each PRIVATE join key with that row's
+/// payload terms, so a derived `Debug` would route the keys to `Fp`'s rendering and
+/// print the payload beside them. What is kept is the public shape — the holder,
+/// the disclosed payload column names, and the row count, which this join already
+/// treats as public (input cardinality, L3).
+#[derive(Clone)]
+pub(crate) struct HiddenKeyedRows {
     /// The holder that owns these rows.
     pub holder: HolderId,
     /// Disclosed payload column names (NOT including the hidden key).
     pub payload_vars: Vec<Variable>,
     /// One entry per row: `(private_key_fp, disclosed_payload_terms)`.
     pub rows: Vec<(Fp, Vec<Option<Term>>)>,
+}
+
+impl std::fmt::Debug for HiddenKeyedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HiddenKeyedRows")
+            .field("holder", &self.holder)
+            .field("payload_vars", &self.payload_vars)
+            .field("rows", &"<redacted>")
+            .field("row_count", &self.rows.len())
+            .finish()
+    }
 }
 
 /// The hidden-value cross-holder join over PRIVATE join keys (M3).
@@ -365,10 +425,10 @@ pub struct HiddenKeyedRows {
 ///   hidden). The keys are NEVER reconstructed.
 ///
 /// SCAFFOLDED / out of scope (honestly stated, not faked):
-/// - The `O(|L|·|R|)` all-pairs comparison is the naive oblivious join. A real
-///   circuit-PSI uses oblivious hashing / cuckoo bins to cut this to ~linear;
-///   that optimisation (Q3, RQ2b — BGP-join obliviousness cost) is NOT done. The
-///   all-pairs version is correct but not the SOTA cost profile.
+/// - Candidate comparisons follow the explicit [`RowBinding`]. A common
+///   [`RowBinding::Keyed`] group still requires `|L|·|R|` equality tests. Oblivious
+///   hashing / cuckoo bins could reduce that work; this optimisation (Q3, RQ2b)
+///   remains deferred.
 /// - The field encoding of the key now has a documented, collision-resistant
 ///   construction — [`crate::term_encode::encode_term`] (domain-separated SHA-512
 ///   folded into the field) with a stated birthday bound, plus
@@ -382,15 +442,12 @@ pub struct HiddenKeyedRows {
 /// - Malicious security (a party feeding inconsistent shares) is NOT provided —
 ///   semi-honest only, exactly as [`ShamirBackend`] states.
 ///
-/// ## Feasibility envelope (honest, per the skill — minutes, not seconds)
+/// ## Cost
 ///
-/// Communication: ONE multiplication round PER candidate pair → `|L|·|R|` secure
-/// equality tests, each an open of one field element across the parties. On a
-/// real network that all-pairs structure is the cost center the skill flags
-/// ("joins are the cost center; obliviousness forces worst-case padding"). For
-/// the viable regime (≤10³–10⁴ rows/holder, LAN) this is the
-/// minutes-to-tens-of-minutes envelope (ORQ SOSP'25), NOT sub-second. We do not
-/// extrapolate beyond it.
+/// Each candidate pair requires a secure equality test. With a common
+/// [`RowBinding::Keyed`] group, [`Self::batched_join`] tests `|L|·|R|` pairs;
+/// the output bound limits candidate materialisation but does not reduce that
+/// equality work. This is not a sub-second join at scale.
 #[derive(Debug, Clone)]
 pub struct HiddenValueJoin {
     backend: ShamirBackend,
@@ -413,9 +470,9 @@ impl HiddenValueJoin {
     /// ## Leakage — the L2 match-graph leak (characterised, sq-4vgx)
     ///
     /// The match bit IS opened (the `m == 0?` test reconstructs `m`). For ONE pair
-    /// that single bit is the minimum a join must compute, but the all-pairs driver
-    /// [`Self::join`] calls this on EVERY `(i, j)`, so the party driving the opens
-    /// learns the **entire bipartite match graph** — exactly which left row matched
+    /// that single bit is the minimum a join must compute. Calling the primitive
+    /// on every `(i, j)` lets the party driving the opens observe each pair and
+    /// learn the **entire bipartite match graph** — exactly which left row matched
     /// which right row — even though the keys themselves stay hidden (`m` is a
     /// uniform nonzero for unequal keys, so neither key nor their difference leaks).
     /// That match graph reveals the join-key fan-out / multiplicity distribution (a
@@ -440,16 +497,46 @@ impl HiddenValueJoin {
     /// NOT claimed otherwise (pinned by a boundary test; a true fix needs a MAC,
     /// deferred WI-4 / bead sq-6d6g). Detection at `n > 2t + 1` thus requires
     /// running the equality test on MORE than the minimal party count.
-    fn secure_equal(&self, dealer: &mut ShamirDealer, a: Fp, b: Fp) -> Result<bool, MpcError> {
+    ///
+    /// **Randomness routed through the seam (sq-yyro, issue #6117).** Both key
+    /// sharings are dealt with [`DistributedRandomness::vss_own_input`] rather than
+    /// the dealer's inherent `share`, so a dealer-less source can be swapped in
+    /// behind the same trait. For [`ShamirDealer`] that method *is* `share`, so the
+    /// draws — and therefore the output — are unchanged; a source that cannot
+    /// verifiably share a holder's own input (PRSS today) fails closed here.
+    pub(crate) fn secure_equal(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        a: Fp,
+        b: Fp,
+    ) -> Result<bool, MpcError> {
         // Secret-share both keys, then run the shared-input core. The scalar path
         // deals its own shares; the batched path deals a whole key COLUMN up front
         // (a `BatchedShares`) and passes the per-row sharings straight in.
-        let sa = dealer.share(a);
-        let sb = dealer.share(b);
-        self.secure_equal_shared(dealer, &sa, &sb)
+        let (n, t) = Self::equality_params(source)?;
+        let sa = checked_vss_own_input(source, n, a)?;
+        let sb = checked_vss_own_input(source, n, b)?;
+        Self::secure_equal_core(source, n, t, &sa, &sb)
     }
 
-    /// The match-bit core of [`Self::secure_equal`], over keys that are ALREADY
+    /// Read the source's `(n, t)` ONCE and refuse metadata outside the
+    /// honest-majority headroom one multiplication needs (`2t+1 <= n`, checked so
+    /// a misreported `t` cannot wrap past the guard). Every later use of `n` / `t`
+    /// in the equality path is this validated pair, never a re-read.
+    fn equality_params(source: &dyn DistributedRandomness) -> Result<(usize, usize), MpcError> {
+        let (n, t) = (source.parties(), source.threshold());
+        if t.checked_mul(2)
+            .and_then(|v| v.checked_add(1))
+            .is_none_or(|r| r > n)
+        {
+            return Err(MpcError::Protocol(format!(
+                "secure_equal needs n >= 2t+1 (n={n}, t={t})"
+            )));
+        }
+        Ok((n, t))
+    }
+
+    /// The match-bit core of the scalar `secure_equal`, over keys that are ALREADY
     /// secret-shared. This is the entry point the batched join uses so the
     /// `BatchedShares` dealt up front by [`BatchedHiddenInput::shared_keys`] are the
     /// actual sharings compared — the keys are dealt ONCE, not re-shared per
@@ -482,26 +569,42 @@ impl HiddenValueJoin {
     /// of scope for the honest-majority equality test and would change the trust
     /// model. The arithmetic and behaviour are pinned by the `sq-ji5f` properties
     /// in `adversarial_tests` (`honest_majority_equality_open_*`).
+    ///
+    /// **Randomness routed through the seam (sq-yyro, issue #6117).** The nonzero
+    /// equality mask `[r]` now comes from
+    /// [`DistributedRandomness::shared_nonzero_mask`] instead of the dealer's own
+    /// `draw_nonzero_fp` + `share`. For [`ShamirDealer`] that method is exactly
+    /// those two calls in that order, so the drawn values — and the opened `m` —
+    /// are unchanged; `(n, t)` are likewise read off the source. The `r ≠ 0`
+    /// structural contract that this verdict rests on is the seam method's, and the
+    /// ACTIVE-adversary `r = 0` defense remains a follow-on bead (see the
+    /// [`crate::randomness`] module note) — nothing stronger is claimed here.
     fn secure_equal_shared(
         &self,
-        dealer: &mut ShamirDealer,
+        source: &mut dyn DistributedRandomness,
         sa: &[Share],
         sb: &[Share],
     ) -> Result<bool, MpcError> {
-        let t = dealer.threshold();
-        // Honest-majority headroom: one multiplication needs 2t+1 <= n parties.
-        if dealer.parties() < 2 * t + 1 {
-            return Err(MpcError::Protocol(format!(
-                "secure_equal needs n >= 2t+1 (n={}, t={})",
-                dealer.parties(),
-                t
-            )));
-        }
-        // Fresh nonzero mask r from the masking RNG (a CSPRNG in production —
-        // sq-1vt). Zero is rejected inside `draw_nonzero_fp`: masking by zero
-        // would make m=0 even for unequal keys (a false match).
-        let mask_value = dealer.draw_nonzero_fp();
-        let r = dealer.share(mask_value);
+        let (n, t) = Self::equality_params(source)?;
+        Self::secure_equal_core(source, n, t, sa, sb)
+    }
+
+    /// The masked-product equality core shared by the scalar `secure_equal` and
+    /// [`Self::secure_equal_shared`], over the source's already-validated
+    /// `(n, t)` ([`Self::equality_params`]).
+    fn secure_equal_core(
+        source: &mut dyn DistributedRandomness,
+        n: usize,
+        t: usize,
+        sa: &[Share],
+        sb: &[Share],
+    ) -> Result<bool, MpcError> {
+        // Fresh nonzero mask r through the randomness seam (the single-dealer
+        // simulation draws it from its masking CSPRNG — sq-1vt). Nonzero is
+        // load-bearing and part of the seam method's structural contract: masking
+        // by zero would make m=0 even for unequal keys (a false match). Its shape is
+        // checked against the validated `n` before it is paired with `d`.
+        let r = checked_shared_nonzero_mask(source, n)?;
         // d = a - b (local, degree t).
         let d = shamir::sub_shares(sa, sb)?;
         // m = d * r (one multiplication, degree 2t).
@@ -509,58 +612,6 @@ impl HiddenValueJoin {
         // Open m at degree 2t. m == 0  <=>  d == 0  <=>  a == b.
         let m = shamir::reconstruct_degree(&m_shares, 2 * t)?;
         Ok(m == Fp::zero())
-    }
-
-    /// Join two holders' hidden-keyed rows on the PRIVATE key, disclosing only
-    /// the payload columns of matching pairs. Output schema is
-    /// `left.payload_vars ++ right.payload_vars` (the key is NOT projected — it
-    /// stays hidden). Result is attributed to the synthetic federation holder and
-    /// canonicalised so the disclosed multiset is order-independent.
-    ///
-    /// ## Leakage — this is the CHEAP-but-LEAKY tier (L2 not closed; sq-4vgx)
-    ///
-    /// This all-pairs loop opens `secure_equal` for EVERY `(i, j)` pair, so
-    /// the party driving the opens learns the full **bipartite match graph** — which
-    /// left row matched which right row (leak **L2**; see `secure_equal` and
-    /// `research/mpc-sparql-capability-matrix.md` §5). The keys/values stay hidden,
-    /// but the match-graph fan-out fingerprints the hidden key distribution. The
-    /// output is also exactly the true match count (leak **L1**). Use this only when
-    /// the per-pair match structure is acceptable to reveal; for the oblivious
-    /// output use [`Self::batched_join`] (bounds L1/L2 of the result set) and for the
-    /// decision-time fix use [`Self::fully_oblivious_batched_join`] (the per-pair bit
-    /// is secret-shared, never opened). The L2 leak here is PINNED by
-    /// `secure_equal_leaks_full_bipartite_match_graph`.
-    pub fn join(
-        &self,
-        left: &HiddenKeyedRows,
-        right: &HiddenKeyedRows,
-    ) -> Result<PartialResult, MpcError> {
-        // Mint a fresh dealer (production: a fresh OS-seeded CSPRNG — sq-1vt) so
-        // this protocol run's masks are independent and unpredictable. The
-        // backend itself holds no live RNG state, so this never reuses a
-        // keystream across joins.
-        let mut dealer = self.backend.dealer();
-
-        let mut out_vars = left.payload_vars.clone();
-        out_vars.extend(right.payload_vars.iter().cloned());
-
-        let mut out_rows: Vec<Vec<Option<Term>>> = Vec::new();
-        // The all-pairs oblivious comparison (see struct doc on the cost / Q3).
-        for (lkey, lpay) in &left.rows {
-            for (rkey, rpay) in &right.rows {
-                if self.secure_equal(&mut dealer, *lkey, *rkey)? {
-                    let mut merged = lpay.clone();
-                    merged.extend(rpay.iter().cloned());
-                    out_rows.push(merged);
-                }
-            }
-        }
-        canonicalize_rows(&mut out_rows);
-        Ok(PartialResult {
-            holder: HolderId::new("federation"),
-            vars: out_vars,
-            rows: out_rows,
-        })
     }
 }
 
@@ -572,14 +623,10 @@ impl HiddenValueJoin {
 // cardinality / ordering hidden.
 // =====================================================================
 
-/// A holder's BATCHED contribution to a hidden-value join: a COLUMN of rows
-/// addressed under an explicit [`RowBinding`] (sq-dwb5). The single-scalar
-/// [`HiddenKeyedRows`] caps a holder to an unstructured bag of rows; this carries
-/// the same per-row `(private_key_fp, disclosed_payload)` pairs **plus the
-/// row-binding contract** that says how rows correlate across holders.
-///
-/// Why a dedicated type (vs reusing [`HiddenKeyedRows`]). The row-binding is
-/// load-bearing for correctness: it decides which `(i, j)` pairs are even
+/// A holder's BATCHED contribution to a hidden-value join: a COLUMN of
+/// `(private_key_fp, disclosed_payload)` rows addressed under an explicit
+/// [`RowBinding`] (sq-dwb5). The row-binding contract says how rows correlate
+/// across holders and decides which `(i, j)` pairs are even
 /// *candidates* (every pair under `Positional` aligned columns vs only same-key
 /// pairs under `Keyed`). It must travel WITH the rows so the join cannot silently
 /// correlate them the wrong way (the `batched.rs` contract).
@@ -587,7 +634,9 @@ impl HiddenValueJoin {
 /// ## Privacy of the key column (the sq-dwb5 primitive, actually used)
 ///
 /// [`Self::shared_keys`] runs the holder's private key column through
-/// [`crate::shamir::ShamirDealer::share_batch`] → a [`BatchedShares`], so each
+/// [`DistributedRandomness::vss_own_input`], one row at a time (for the
+/// single-dealer simulation, exactly [`crate::shamir::ShamirDealer::share_batch`])
+/// → a [`BatchedShares`], so each
 /// row's key gets its OWN fresh degree-`t` masking polynomial and any `≤ t`
 /// parties' shares of the whole key column are jointly independent of every key
 /// (the batched-Shamir hiding property). This is the structural reason the keys
@@ -596,7 +645,10 @@ impl HiddenValueJoin {
 /// and are NEVER reconstructed from shares — exactly as the four-flatmates aggregate
 /// uses its salary column. The DISCLOSED payload columns ride alongside in the clear
 /// (disclosure-minimisation, convention #4 — only the *key* is hidden).
-#[derive(Debug, Clone)]
+/// `Debug` is hand-written because `rows` carries the private key of each row
+/// next to its payload. The binding IS printed
+/// — a [`RowBinding::Keyed`] holds the DISCLOSED public row keys (convention #4).
+#[derive(Clone)]
 pub struct BatchedHiddenInput {
     /// The holder that owns this column.
     pub holder: HolderId,
@@ -609,31 +661,59 @@ pub struct BatchedHiddenInput {
     pub binding: RowBinding,
 }
 
+impl std::fmt::Debug for BatchedHiddenInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchedHiddenInput")
+            .field("holder", &self.holder)
+            .field("payload_vars", &self.payload_vars)
+            .field("rows", &"<redacted>")
+            .field("row_count", &self.rows.len())
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
 impl BatchedHiddenInput {
-    /// Assemble a batched hidden input, validating the [`RowBinding::Keyed`] key
-    /// count against the row count (a mismatch is an ambiguous binding → a protocol
-    /// error, mirroring [`BatchedShares::new`]).
+    /// Assemble a batched hidden input, validating each payload row's arity and
+    /// the [`RowBinding::Keyed`] key count against the row count. Shape errors
+    /// identify the holder, expected arity and row index, or key and row counts,
+    /// without key strings or term values.
     pub fn new(
         holder: HolderId,
         payload_vars: Vec<Variable>,
         rows: Vec<(Fp, Vec<Option<Term>>)>,
         binding: RowBinding,
     ) -> Result<Self, MpcError> {
-        if let RowBinding::Keyed(keys) = &binding {
-            if keys.len() != rows.len() {
-                return Err(MpcError::Protocol(format!(
-                    "BatchedHiddenInput: keyed binding has {} keys but {} rows",
-                    keys.len(),
-                    rows.len()
-                )));
-            }
-        }
-        Ok(BatchedHiddenInput {
+        let input = BatchedHiddenInput {
             holder,
             payload_vars,
             rows,
             binding,
-        })
+        };
+        input.check_shape()?;
+        Ok(input)
+    }
+
+    fn check_shape(&self) -> Result<(), MpcError> {
+        if let RowBinding::Keyed(keys) = &self.binding {
+            if keys.len() != self.rows.len() {
+                return Err(MpcError::Protocol(format!(
+                    "BatchedHiddenInput: keyed binding has {} keys but {} rows",
+                    keys.len(),
+                    self.rows.len()
+                )));
+            }
+        }
+        let expected = self.payload_vars.len();
+        for (index, (_, row)) in self.rows.iter().enumerate() {
+            if row.len() != expected {
+                return Err(MpcError::Protocol(format!(
+                    "holder {} expected arity {expected} at row {index}",
+                    self.holder,
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Number of rows in this batch.
@@ -650,9 +730,35 @@ impl BatchedHiddenInput {
     /// the same [`RowBinding`] — the sq-dwb5 batched primitive, actually used. Each
     /// key gets a fresh degree-`t` masking polynomial; the cleartext column is
     /// consumed only to deal the batch.
+    ///
+    /// Each key is drawn through the [`DistributedRandomness`] seam
+    /// ([`DistributedRandomness::vss_own_input`]), in row order — for
+    /// [`ShamirDealer`] exactly the [`ShamirDealer::share_batch`] it always was, so
+    /// the shares are unchanged. Payload arity and the keyed binding count are
+    /// checked before any sharing is drawn.
     pub fn shared_keys(&self, dealer: &mut ShamirDealer) -> Result<BatchedShares, MpcError> {
-        let keys: Vec<Fp> = self.rows.iter().map(|(k, _)| *k).collect();
-        BatchedShares::new(dealer.share_batch(&keys), self.binding.clone())
+        let n = dealer.parties();
+        self.shared_keys_through(dealer, n)
+    }
+
+    /// [`Self::shared_keys`] over any randomness source: one
+    /// [`DistributedRandomness::vss_own_input`] per row, in row order, each refused
+    /// unless it is the canonical sharing for the caller's (already validated)
+    /// party count `n`. A source that cannot share a holder's own input (PRSS
+    /// today) fails closed with its own error. Input shape is checked before any
+    /// draw, including when the input was built through public fields.
+    pub(crate) fn shared_keys_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        n: usize,
+    ) -> Result<BatchedShares, MpcError> {
+        self.check_shape()?;
+        let shares = self
+            .rows
+            .iter()
+            .map(|(k, _)| checked_vss_own_input(source, n, *k))
+            .collect::<Result<Vec<_>, _>>()?;
+        BatchedShares::new(shares, self.binding.clone())
     }
 }
 
@@ -662,9 +768,56 @@ impl BatchedHiddenInput {
 pub type BatchedJoinOutput = (PartialResult, ObliviousOutputCost);
 
 impl HiddenValueJoin {
+    /// The output stage's PUBLIC-ONLY caps, run at THIS operator's entry — before a
+    /// key is dealt, an equality bit drawn or a candidate built.
+    ///
+    /// What it checks is the padded bound and the output arity, both the caller's
+    /// own numbers. The backend constructor enforces the party ceiling.
+    /// The DEFAULT width is a function of the candidates' own rows, so the width's
+    /// caps and the aggregate slot work
+    /// are decided at the stage, over the rows it packs — which is this crate's
+    /// long-standing draw schedule. An entry check that guessed a width from the
+    /// batches' widest term refused runs the stage itself accepts.
+    fn preflight_output_shape(&self, arity: usize, bound: usize) -> Result<(), MpcError> {
+        oblivious_join::check_output_entry_caps(
+            &oblivious_join::PayloadWidths::derived(arity),
+            bound,
+            self.backend.parties(),
+            self.backend.threshold(),
+        )
+    }
+
+    /// The bound contract every candidate-materialising entry runs FIRST: refuse an
+    /// over-cap `B`, then check both inputs' payload arity and keyed binding
+    /// counts, count the candidates without enumerating them, and require `B` to
+    /// cover that count.
+    ///
+    /// Each candidate costs one equality sharing on the way to the output stage and
+    /// one materialised slot inside it, so leaving the cardinality to the output
+    /// stage's own check means the work is already done by the time it refuses.
+    ///
+    /// The `B` cap comes FIRST and on its own, because counting is not free: a
+    /// `Keyed` binding counts the fan-out through a map keyed by the right-hand
+    /// rows, so an over-cap `B` would otherwise allocate that map before being
+    /// refused. Once the cap has passed, the map is sized by the caller's own row
+    /// count — work they asked for — and the coverage check follows the count.
+    fn preflight_candidate_bound(
+        &self,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        bound: usize,
+    ) -> Result<usize, MpcError> {
+        oblivious_join::check_output_bound_cap(bound)?;
+        left.check_shape()?;
+        right.check_shape()?;
+        let count = candidate_pair_count(&left.binding, &right.binding, left.len(), right.len())?;
+        oblivious_join::check_output_bound(bound, count)?;
+        Ok(count)
+    }
+
     /// **The batched hidden-value join (sq-khf9).** Join two holders' BATCHED
-    /// row-columns on a PRIVATE key, ranging over MANY rows per holder rather than
-    /// the single bag [`Self::join`] consumed, and route the result through the
+    /// row-columns on a PRIVATE key under an explicit candidate binding and public
+    /// bound, and route the result through the
     /// **oblivious output transform** ([`crate::oblivious_join`]) so the output
     /// cardinality (bounded to the public `bound` `B`) and ordering reveal nothing
     /// about WHICH rows matched.
@@ -687,11 +840,17 @@ impl HiddenValueJoin {
     /// 3. For each candidate pair the match is decided by the existing
     ///    `Self::secure_equal` over the secret-shared keys — the join key/value is
     ///    NEVER opened; only the match bit is (see the honesty note).
-    /// 4. The candidates feed [`crate::oblivious_join::oblivious_join_output`] with
+    /// 4. The candidates feed
+    ///    [`crate::oblivious_join::oblivious_join_output`] (drawing from the same
+    ///    randomness source as steps 1–3) with
     ///    [`MatchBit::Public`] bits and the public bound `B`: non-matches become
     ///    indistinguishable dummies, the slots are oblivious-shuffled, and exactly
-    ///    `B` are revealed — so the OUTPUT does not leak the true match count
-    ///    (bounded to `B`) or which input pair produced which row.
+    ///    `B` are revealed — so the OUTPUT does not leak which input pair produced
+    ///    which row, and the revealed output size is `B`. The true count depends on
+    ///    the OUTPUT MODE: this path takes the ALL-PARTY one, where every compute
+    ///    party opens the `B` tags and so learns the exact count; the recipient-only
+    ///    mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]) leaves
+    ///    the count to the designated recipient alone.
     ///
     /// ## Privacy property enforced (state it precisely — empirical-honesty rule)
     ///
@@ -700,13 +859,18 @@ impl HiddenValueJoin {
     ///   unequal keys `m` is uniform nonzero — it reveals ONLY the match bit, never
     ///   either key or their difference (the sq-dwb5 batched-Shamir hiding lifts this
     ///   to the whole column: ≤ t parties' views are independent of every key).
-    /// - **The OUTPUT cardinality + ordering are oblivious** to the protocol/parties:
-    ///   bounded to the public `B`, shuffled so position → candidate linkage is
-    ///   destroyed (`oblivious_join` L1-bounded / L2-destroyed at the OUTPUT).
+    /// - **The OUTPUT ordering is oblivious** to the protocol/parties: shuffled so
+    ///   position → candidate linkage is destroyed (`oblivious_join` L2-destroyed at
+    ///   the OUTPUT), and the cardinality is bounded to the public `B` (L1-bounded).
+    ///   The exact count is NOT hidden from the compute parties on this path: it is
+    ///   the all-party output mode, whose tag opens are in every compute party's
+    ///   transcript. Keeping the count out of their transcript is the recipient-only
+    ///   mode ([`crate::oblivious_join::oblivious_set_output_to_recipient`]); hiding
+    ///   it from the recipient as well is the separate DP-cardinality mode
+    ///   (bead sq-shk5).
     ///
     /// HONESTY (the gated half — NOT faked). The per-candidate match BIT is still
-    /// *opened* by `secure_equal` (the same L2-at-decision leak the scalar
-    /// [`Self::join`] has): deriving a SECRET-shared match bit from the keys WITHOUT
+    /// *opened* by `secure_equal_shared`: deriving a SECRET-shared match bit WITHOUT
     /// opening it needs a secure equality-to-shared-bit (bead sq-rrz4 on the
     /// degree-reduction round sq-dvuc), the gate `oblivious_join`'s hidden-key entry
     /// point names. So this closes the OUTPUT leaks (L1/L2 of the result set) but not
@@ -724,22 +888,64 @@ impl HiddenValueJoin {
     /// - `bound` must cover the candidate count (`oblivious_join_output` fails closed
     ///   otherwise — never truncating a candidate, which could drop a true match).
     /// - Both holders must agree on the disclosed payload arity per side; the output
-    ///   schema is `left.payload_vars ++ right.payload_vars`.
+    ///   schema is `left.payload_vars ++ right.payload_vars`. Every row is checked
+    ///   against its own holder's payload variables before any randomness draw.
     pub fn batched_join(
         &self,
         left: &BatchedHiddenInput,
         right: &BatchedHiddenInput,
         bound: usize,
     ) -> Result<BatchedJoinOutput, MpcError> {
+        // Preflight before a dealer exists: minting one is cheap, but it is still
+        // keystream state created for a run that is about to be refused.
+        self.preflight_output_shape(
+            left.payload_vars
+                .len()
+                .saturating_add(right.payload_vars.len()),
+            bound,
+        )?;
+        self.preflight_candidate_bound(left, right, bound)?;
+        // Mint ONE fresh dealer for this protocol run (production: a fresh OS-seeded
+        // CSPRNG, sq-1vt) — independent masks, never a reused keystream across joins
+        // — and one source for the whole run: the key sharings, the equality masks
+        // AND the oblivious output stage draw from it in sequence, where before the
+        // output stage minted a second dealer of its own.
+        self.batched_join_through(&mut self.backend.dealer(), left, right, bound)
+    }
+
+    /// [`Self::batched_join`] with the key sharings, the equality masks AND the
+    /// whole oblivious output stage (selector / real-tag / payload-limb sharings
+    /// and the shuffle) drawn through ONE `source`, in that order — where the
+    /// output stage previously minted a second dealer from the backend and
+    /// restarted the keystream. Refuses a source whose `(n, t)` differs from the
+    /// backend's before any draw; every drawn sharing is shape-checked where it is
+    /// consumed, and the shuffled column's shape on return. Shape checks only.
+    pub(crate) fn batched_join_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        bound: usize,
+    ) -> Result<BatchedJoinOutput, MpcError> {
+        // Validated before any draw or allocation: the candidates this entry builds
+        // below cost a draw each, and the output stage sizes its allocations and its
+        // shuffle network from `bound`. So the candidate CARDINALITY is counted
+        // without materialising the pairs, and `B` must be within the cap and cover
+        // it (see `candidate_pair_count`).
+        self.preflight_output_shape(
+            left.payload_vars
+                .len()
+                .saturating_add(right.payload_vars.len()),
+            bound,
+        )?;
+        self.preflight_candidate_bound(left, right, bound)?;
+        require_source_matches(source, &self.backend)?;
+        let n = self.backend.parties();
+
         // Output schema: left payload vars then right payload vars (the key is NOT
-        // projected — it stays hidden, exactly as the scalar HiddenValueJoin).
+        // projected — it stays hidden).
         let mut out_vars = left.payload_vars.clone();
         out_vars.extend(right.payload_vars.iter().cloned());
-        let payload_arity = out_vars.len();
-
-        // Mint ONE fresh dealer for this protocol run (production: a fresh OS-seeded
-        // CSPRNG, sq-1vt) — independent masks, never a reused keystream across joins.
-        let mut dealer = self.backend.dealer();
 
         // (1) Secret-share each holder's private key column as a BatchedShares (the
         // sq-dwb5 primitive): each row's key gets its OWN fresh degree-`t` masking
@@ -747,8 +953,8 @@ impl HiddenValueJoin {
         // keyed-binding key counts are validated. These are the SAME sharings the
         // comparisons below consume — the keys are dealt once, never re-shared per
         // candidate.
-        let l_shared = left.shared_keys(&mut dealer)?;
-        let r_shared = right.shared_keys(&mut dealer)?;
+        let l_shared = left.shared_keys_through(source, n)?;
+        let r_shared = right.shared_keys_through(source, n)?;
 
         // (2) Enumerate the candidate row pairs the RowBinding permits.
         let pairs = candidate_pairs(&left.binding, &right.binding, left.len(), right.len())?;
@@ -761,24 +967,12 @@ impl HiddenValueJoin {
             let (_lkey, lpay) = &left.rows[li];
             let (_rkey, rpay) = &right.rows[rj];
             let matched = self.secure_equal_shared(
-                &mut dealer,
+                source,
                 &l_shared.elements()[li],
                 &r_shared.elements()[rj],
             )?;
             let mut payload = lpay.clone();
             payload.extend(rpay.iter().cloned());
-            // Pad / validate to the uniform output arity so the oblivious output's
-            // recipient sees one schema (a short row is a malformed input, not a
-            // silent truncation).
-            if payload.len() != payload_arity {
-                return Err(MpcError::Protocol(format!(
-                    "batched_join: candidate payload arity {} != schema arity {payload_arity} \
-                     (left {} + right {} payload vars)",
-                    payload.len(),
-                    left.payload_vars.len(),
-                    right.payload_vars.len()
-                )));
-            }
             candidates.push(Candidate {
                 payload,
                 matched: MatchBit::Public(matched),
@@ -787,7 +981,15 @@ impl HiddenValueJoin {
 
         // (4) Route through the oblivious output transform: hide which candidates
         // matched (shuffle) and bound the revealed cardinality to the public `B`.
-        oblivious_join::oblivious_join_output(&self.backend, &candidates, out_vars, bound)
+        // It draws from the SAME `source` the key sharings and equality masks came
+        // from, so one continuous source covers the whole join.
+        oblivious_join::oblivious_join_output_through(
+            source,
+            &self.backend,
+            &candidates,
+            out_vars,
+            bound,
+        )
     }
 
     /// **The fully-oblivious batched hidden-value join (sq-xhaw).** The upgrade
@@ -819,8 +1021,8 @@ impl HiddenValueJoin {
     /// ## Cost (honest — this is the expensive path)
     ///
     /// `secure_equal_to_bit` is a bit-decomposition + AND-tree of secure
-    /// multiplications ([`crate::compare::COMPARE_BITS`] equalities + `COMPARE_BITS
-    /// − 1` ANDs, each one [`shamir::mul_shares_raw`] + one
+    /// multiplications (one equality per field bit, combined in an AND-tree,
+    /// each gate one [`shamir::mul_shares_raw`] + one
     /// [`crate::shamir::ShamirDealer::degree_reduce`] round), per candidate pair —
     /// **vastly** more multiplication rounds than `batched_join`'s single masked-open
     /// per pair. The reward is the per-pair confidentiality. This is the LAN,
@@ -836,9 +1038,8 @@ impl HiddenValueJoin {
     ///   match-graph leak `batched_join` has is **eliminated at the decision**.
     /// - **Output: oblivious.** Cardinality bounded to the public `B`, shuffled so
     ///   position→candidate linkage is destroyed (sq-jnkm transform, unchanged).
-    /// - **Operand range.** Both holders' private keys must be `< 2^COMPARE_BITS`
-    ///   (`secure_equal_to_bit` fails closed otherwise so the bit-decomposition is
-    ///   injective and field-equality ⇔ recovered-bit-equality).
+    /// - **Operand range.** Both holders can use any canonical [`Fp`] key,
+    ///   including every output of [`crate::term_encode::encode_term`].
     ///
     /// HONESTY (NOT an overclaim; privacy-claims gate is live, cite sq-qhy4).
     /// Semi-honest, honest-majority ONLY — unchanged from the [`ShamirBackend`] /
@@ -863,15 +1064,74 @@ impl HiddenValueJoin {
         right: &BatchedHiddenInput,
         bound: usize,
     ) -> Result<BatchedJoinOutput, MpcError> {
+        // Preflight before a dealer exists, as in `batched_join`.
+        self.preflight_output_shape(
+            left.payload_vars
+                .len()
+                .saturating_add(right.payload_vars.len()),
+            bound,
+        )?;
+        self.preflight_candidate_bound(left, right, bound)?;
+        // ONE fresh dealer for this protocol run (production: fresh OS-seeded
+        // CSPRNG, sq-1vt) — independent masks, never a reused keystream across
+        // joins — and now one source for the whole run: the equality bits AND the
+        // oblivious output stage draw from it in sequence, where before the output
+        // stage minted a second dealer of its own.
+        self.fully_oblivious_batched_join_through(&mut self.backend.dealer(), left, right, bound)
+    }
+
+    /// [`Self::fully_oblivious_batched_join`] with the per-pair equality bits AND
+    /// the whole oblivious output stage (selector / tag / payload-limb sharings and
+    /// the shuffle) drawn through ONE `source`, in that order. Refuses a source
+    /// whose `(n, t)` differs from the backend's before any draw; every drawn
+    /// sharing is shape-checked where it is consumed, and the shuffled column's
+    /// shape on return. Shape checks only.
+    pub(crate) fn fully_oblivious_batched_join_through(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        bound: usize,
+    ) -> Result<BatchedJoinOutput, MpcError> {
+        // Validated before any draw or allocation, as in `batched_join_through`.
+        self.preflight_output_shape(
+            left.payload_vars
+                .len()
+                .saturating_add(right.payload_vars.len()),
+            bound,
+        )?;
+        self.preflight_candidate_bound(left, right, bound)?;
+        require_source_matches(source, &self.backend)?;
+
         // Output schema: left payload vars then right payload vars (key NOT projected).
         let mut out_vars = left.payload_vars.clone();
         out_vars.extend(right.payload_vars.iter().cloned());
-        let payload_arity = out_vars.len();
+        let candidates = self.fully_oblivious_candidates(source, left, right)?;
 
-        // One fresh dealer for this protocol run (production: fresh OS-seeded CSPRNG,
-        // sq-1vt) — independent masks, never a reused keystream across joins.
-        let mut dealer = self.backend.dealer();
+        // (3) Route through the oblivious output transform with the SECRET-SHARED
+        // selectors: the oblivious select consumes the shared bit directly (one
+        // `mul_shares_raw` per slot, no open), the slots are shuffled, and exactly
+        // `B` tags are revealed. Nothing per-pair is opened anywhere.
+        oblivious_join::oblivious_join_output_through(
+            source,
+            &self.backend,
+            &candidates,
+            out_vars,
+            bound,
+        )
+    }
 
+    /// Steps (1) and (2) of [`Self::fully_oblivious_batched_join_through`]: the
+    /// candidate row pairs the row-binding permits, each carrying its joined
+    /// payload row and a SECRET-SHARED match bit that is never opened. Split out so
+    /// the candidates (and the payload rows they carry) are reachable without
+    /// re-running the output stage.
+    fn fully_oblivious_candidates(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+    ) -> Result<Vec<Candidate>, MpcError> {
         // (1) Enumerate the candidate row pairs the RowBinding permits — the SAME
         // public candidate structure as `batched_join` (the candidate COUNT is a
         // public MPC assumption; only the per-pair match VERDICT is hidden here).
@@ -886,31 +1146,44 @@ impl HiddenValueJoin {
         for (li, rj) in pairs {
             let (lkey, lpay) = &left.rows[li];
             let (rkey, rpay) = &right.rows[rj];
-            let match_bit = secure_equal_to_bit(&mut dealer, *lkey, *rkey)?;
+            let match_bit = secure_equal_to_bit_through(source, *lkey, *rkey)?;
             let mut payload = lpay.clone();
             payload.extend(rpay.iter().cloned());
-            // Uniform output arity for the recipient (a short row is a malformed
-            // input, never a silent truncation).
-            if payload.len() != payload_arity {
-                return Err(MpcError::Protocol(format!(
-                    "fully_oblivious_batched_join: candidate payload arity {} != schema arity \
-                     {payload_arity} (left {} + right {} payload vars)",
-                    payload.len(),
-                    left.payload_vars.len(),
-                    right.payload_vars.len()
-                )));
-            }
             candidates.push(Candidate {
                 payload,
                 matched: MatchBit::SecretShared(match_bit),
             });
         }
+        Ok(candidates)
+    }
 
-        // (3) Route through the oblivious output transform with the SECRET-SHARED
-        // selectors: the oblivious select consumes the shared bit directly (one
-        // `mul_shares_raw` per slot, no open), the slots are shuffled, and exactly
-        // `B` tags are revealed. Nothing per-pair is opened anywhere.
-        oblivious_join::oblivious_join_output(&self.backend, &candidates, out_vars, bound)
+    /// Test-only instrumentation: the candidates
+    /// [`Self::fully_oblivious_batched_join_through`] builds, together with the
+    /// `(is_real, decoded_row)` of every slot the REAL output stage opens for them.
+    /// Same candidate construction and same output stage as the public path — it
+    /// just keeps the dummy slots' decoded payload rows, which `PartialResult`
+    /// cannot express.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fully_oblivious_candidates_and_opened_rows(
+        &self,
+        source: &mut dyn DistributedRandomness,
+        left: &BatchedHiddenInput,
+        right: &BatchedHiddenInput,
+        bound: usize,
+    ) -> Result<(Vec<Candidate>, Vec<(bool, Vec<Option<Term>>)>), MpcError> {
+        self.preflight_candidate_bound(left, right, bound)?;
+        require_source_matches(source, &self.backend)?;
+        let payload_arity = left.payload_vars.len() + right.payload_vars.len();
+        let candidates = self.fully_oblivious_candidates(source, left, right)?;
+        let slots = oblivious_join::opened_slot_rows_through(
+            source,
+            &self.backend,
+            &candidates,
+            payload_arity,
+            bound,
+        )?;
+        Ok((candidates, slots))
     }
 }
 
@@ -958,6 +1231,67 @@ fn candidate_pairs(
                 }
             }
             Ok(pairs)
+        }
+        _ => Err(MpcError::Protocol(
+            "batched_join: mixed row-bindings (one Positional, one Keyed) — \
+             both holders must share the same correlation contract"
+                .into(),
+        )),
+    }
+}
+
+/// The candidate count [`candidate_pairs`] would enumerate, computed WITHOUT
+/// materialising the pairs — the preflight every builder runs before it allocates
+/// a candidate or draws a sharing.
+///
+/// A `Keyed` binding fans out: the pair count is `Σ_i |bucket(key_i)|`, which can
+/// reach `llen · rlen`. Materialising the pairs to learn that count is the DoS
+/// itself, and the output stage's own `B >= candidates` check comes too late — one
+/// equality sharing is drawn per pair on the way there. So this counts with
+/// [`usize::checked_add`] and refuses on overflow, touching no holder data and
+/// allocating only the key buckets a clear-text equi-join needs anyway.
+///
+/// Those buckets ARE an allocation, sized by the caller's own row count, so the
+/// caller runs the `B` cap before calling this — see `preflight_candidate_bound`.
+///
+/// It mirrors [`candidate_pairs`] exactly, and
+/// `candidate_pair_count_matches_candidate_pairs` pins that it does.
+fn candidate_pair_count(
+    left: &RowBinding,
+    right: &RowBinding,
+    llen: usize,
+    rlen: usize,
+) -> Result<usize, MpcError> {
+    match (left, right) {
+        (RowBinding::Positional, RowBinding::Positional) => {
+            if llen != rlen {
+                return Err(MpcError::Protocol(format!(
+                    "batched_join (Positional): left has {} rows but right has {} — \
+                     index-correlated columns must be equal length",
+                    llen, rlen
+                )));
+            }
+            Ok(llen)
+        }
+        (RowBinding::Keyed(lkeys), RowBinding::Keyed(rkeys)) => {
+            let mut right_counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for k in rkeys.iter() {
+                *right_counts.entry(k.as_str()).or_default() += 1;
+            }
+            let mut total: usize = 0;
+            for k in lkeys.iter() {
+                if let Some(c) = right_counts.get(k.as_str()) {
+                    total = total.checked_add(*c).ok_or_else(|| {
+                        MpcError::Protocol(
+                            "batched_join (Keyed): the candidate fan-out overflows usize \
+                             — refusing before any candidate is materialised or any \
+                             sharing drawn"
+                                .to_string(),
+                        )
+                    })?;
+                }
+            }
+            Ok(total)
         }
         _ => Err(MpcError::Protocol(
             "batched_join: mixed row-bindings (one Positional, one Keyed) — \
@@ -1335,12 +1669,16 @@ mod hidden_value_tests {
         holder: &str,
         payload_vars: &[&str],
         rows: &[(u64, Vec<Option<Term>>)],
-    ) -> HiddenKeyedRows {
-        HiddenKeyedRows {
-            holder: HolderId::new(holder),
-            payload_vars: payload_vars.iter().map(|v| var(v)).collect(),
-            rows: rows.iter().map(|(k, p)| (Fp::new(*k), p.clone())).collect(),
-        }
+    ) -> BatchedHiddenInput {
+        // A common public group admits every pair without disclosing the
+        // private equality key; the caller still supplies the candidate bound.
+        BatchedHiddenInput::new(
+            HolderId::new(holder),
+            payload_vars.iter().map(|v| var(v)).collect(),
+            rows.iter().map(|(k, p)| (Fp::new(*k), p.clone())).collect(),
+            RowBinding::Keyed(vec!["candidate-group".to_string(); rows.len()]),
+        )
+        .unwrap()
     }
 
     /// The reference PLAINTEXT inner join over the union: combine `(lpay ++ rpay)`
@@ -1394,7 +1732,7 @@ mod hidden_value_tests {
         // Seeded test backend for reproducibility; production uses the CSPRNG.
         let backend = ShamirBackend::new_seeded(3, 0xBEEF).unwrap();
         let join = HiddenValueJoin::new(backend);
-        let got = join.join(&left, &right).unwrap();
+        let (got, _) = join.batched_join(&left, &right, 9).unwrap();
 
         // Disclosed schema is (name, city) — the key is NOT projected.
         assert_eq!(got.vars, vec![var("name"), var("city")]);
@@ -1417,8 +1755,13 @@ mod hidden_value_tests {
         let r_rows = vec![(3u64, vec![lit("x")]), (4, vec![lit("y")])];
         let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 7).unwrap());
         let got = join
-            .join(&keyed("L", &["l"], &l_rows), &keyed("R", &["r"], &r_rows))
-            .unwrap();
+            .batched_join(
+                &keyed("L", &["l"], &l_rows),
+                &keyed("R", &["r"], &r_rows),
+                4,
+            )
+            .unwrap()
+            .0;
         assert!(got.rows.is_empty());
         assert_eq!(
             multiset(&got.rows),
@@ -1439,8 +1782,13 @@ mod hidden_value_tests {
         let r_rows = vec![(42u64, vec![lit("R1")]), (42, vec![lit("R2")])];
         let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 123).unwrap());
         let got = join
-            .join(&keyed("L", &["l"], &l_rows), &keyed("R", &["r"], &r_rows))
-            .unwrap();
+            .batched_join(
+                &keyed("L", &["l"], &l_rows),
+                &keyed("R", &["r"], &r_rows),
+                6,
+            )
+            .unwrap()
+            .0;
         assert_eq!(got.rows.len(), 4, "2x2 cartesian on key 42");
         assert_eq!(
             multiset(&got.rows),
@@ -1455,8 +1803,13 @@ mod hidden_value_tests {
         let r_rows: Vec<(u64, Vec<Option<Term>>)> = vec![];
         let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 1).unwrap());
         let got = join
-            .join(&keyed("L", &["l"], &l_rows), &keyed("R", &["r"], &r_rows))
-            .unwrap();
+            .batched_join(
+                &keyed("L", &["l"], &l_rows),
+                &keyed("R", &["r"], &r_rows),
+                0,
+            )
+            .unwrap()
+            .0;
         assert!(got.rows.is_empty());
     }
 
@@ -1532,7 +1885,7 @@ mod hidden_value_tests {
     // ===================== sq-4vgx: PIN the L2 match-graph leak =====================
     //
     // The spike's deliverable: pin, with a test, exactly what the CHEAP-but-LEAKY
-    // scalar all-pairs path (`HiddenValueJoin::join` / `secure_equal`) reveals,
+    // scalar per-pair `secure_equal` calls disclose,
     // BEFORE any fix — so the privacy boundary between the leaky tier and the
     // oblivious tier (`fully_oblivious_batched_join`, sq-xhaw) is a regression-
     // guarded property, not just prose. These tests assert the leak EXISTS in the
@@ -1542,7 +1895,7 @@ mod hidden_value_tests {
     // but `fully_oblivious_*` already pins the no-open property — together they
     // fence the boundary.
 
-    /// PIN (sq-4vgx): the scalar all-pairs `secure_equal` driver learns the EXACT
+    /// PIN (sq-4vgx): repeating scalar `secure_equal` over every pair records the EXACT
     /// bipartite match graph. We play the role of the party driving the opens:
     /// call `secure_equal` on every `(i, j)` and collect each opened verdict. The
     /// recovered incidence matrix must equal the TRUE bipartite match graph — i.e.
@@ -1563,8 +1916,7 @@ mod hidden_value_tests {
         let join = HiddenValueJoin::new(ShamirBackend::new_seeded(5, 0x4F60).unwrap());
         let mut dealer = join.backend.dealer();
 
-        // Drive the opens exactly as `HiddenValueJoin::join` does — and record the
-        // per-pair verdict the driver observes.
+        // Call the scalar primitive per pair and record each opened verdict.
         let observed: Vec<Vec<bool>> = lkeys
             .iter()
             .map(|&lk| {
@@ -1675,6 +2027,191 @@ mod batched_hidden_value_tests {
 
     fn lit(s: &str) -> Option<Term> {
         Some(Term::Literal(oxrdf::Literal::new_simple_literal(s)))
+    }
+
+    /// Every candidate-materialising entry refuses an over-cap `B` with ZERO draws,
+    /// on a NON-EMPTY input — the point is that the refusal precedes the work, not
+    /// that an empty input does nothing. One equality sharing per candidate would
+    /// otherwise be drawn before the output stage's own check ran.
+    ///
+    /// Also pinned: an over-cap CANDIDATE count (not just an over-cap `B`) is
+    /// refused the same way, and so is a `Keyed` fan-out that overflows. The three
+    /// entries are `batched_join_through`, `fully_oblivious_batched_join_through`
+    /// and the test-only `fully_oblivious_candidates_and_opened_rows`.
+    /// The `B` cap runs before `candidate_pair_count` is CALLED, not just before
+    /// the draws — and the only way to observe "before the call" from outside is
+    /// the refusal's identity. So each case below is invalid in TWO ways at once:
+    /// the bound is over the cap, and the bindings are something the counter itself
+    /// would reject. A cap-first preflight names `MAX_OUTPUT_BOUND`; a
+    /// count-first one names the binding instead. That distinction is what pins the
+    /// ordering, and with it the fact that the counter's key-bucket map — the one
+    /// allocation in the preflight, sized by the caller's rows — is never built for
+    /// a run that is already refused.
+    #[test]
+    fn the_bound_cap_precedes_the_candidate_count_and_its_allocation() {
+        use crate::oblivious_join::MAX_OUTPUT_BOUND;
+        use crate::randomness::test_sources::DrawCountingSource;
+
+        let backend = ShamirBackend::new_seeded(5, 0xB0C1).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+
+        // (a) Positional columns of DIFFERENT length: the counter's own refusal.
+        let short = positional("l", &["x"], &[(7, vec![lit("a")])]);
+        let long = positional(
+            "r",
+            &["y"],
+            &[
+                (7, vec![lit("c")]),
+                (9, vec![lit("d")]),
+                (11, vec![lit("e")]),
+            ],
+        );
+        // (b) MIXED bindings: also the counter's own refusal.
+        let as_keyed = keyed("r", &["y"], &[("k", 7, vec![lit("c")])]);
+
+        for (label, l, r) in [
+            ("positional length mismatch", &short, &long),
+            ("mixed bindings", &short, &as_keyed),
+        ] {
+            // The counter really does refuse these on its own, with its own words —
+            // otherwise the discriminator below would prove nothing.
+            let legal = join
+                .batched_join_through(&mut DrawCountingSource::new(&mut backend.dealer()), l, r, 4)
+                .expect_err("a legal bound still leaves the binding invalid");
+            assert!(
+                matches!(&legal, MpcError::Protocol(m) if !m.contains("MAX_OUTPUT_BOUND")),
+                "{}: the binding refusal should not mention the cap: {:?}",
+                label,
+                legal
+            );
+
+            for bound in [usize::MAX, MAX_OUTPUT_BOUND + 1] {
+                let mut dealer = backend.dealer();
+                let mut counted = DrawCountingSource::new(&mut dealer);
+                let err = join
+                    .batched_join_through(&mut counted, l, r, bound)
+                    .expect_err("an over-cap bound must be refused");
+                assert!(
+                    matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+                    "{} B={}: the cap must refuse BEFORE the count, got {:?}",
+                    label,
+                    bound,
+                    err
+                );
+                assert_eq!(
+                    counted.draws(),
+                    0,
+                    "{} B={}: refused before any draw",
+                    label,
+                    bound
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_batched_entry_refuses_an_over_cap_bound_before_any_draw() {
+        use crate::oblivious_join::MAX_OUTPUT_BOUND;
+        use crate::randomness::test_sources::DrawCountingSource;
+
+        let backend = ShamirBackend::new_seeded(5, 0xB0FF).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let left = positional("l", &["x"], &[(7, vec![lit("a")]), (8, vec![lit("b")])]);
+        let right = positional("r", &["y"], &[(7, vec![lit("c")]), (9, vec![lit("d")])]);
+
+        for bound in [usize::MAX, MAX_OUTPUT_BOUND + 1] {
+            let mut dealer = backend.dealer();
+            let mut counted = DrawCountingSource::new(&mut dealer);
+            let err = join
+                .batched_join_through(&mut counted, &left, &right, bound)
+                .expect_err("batched_join_through must refuse an over-cap bound");
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+                "batched_join_through B={}: {:?}",
+                bound,
+                err
+            );
+            assert_eq!(counted.draws(), 0, "batched_join_through B={}", bound);
+
+            let mut dealer = backend.dealer();
+            let mut counted = DrawCountingSource::new(&mut dealer);
+            let err = join
+                .fully_oblivious_batched_join_through(&mut counted, &left, &right, bound)
+                .expect_err("fully_oblivious_batched_join_through must refuse it too");
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+                "fully_oblivious B={}: {:?}",
+                bound,
+                err
+            );
+            assert_eq!(counted.draws(), 0, "fully_oblivious B={}", bound);
+
+            let mut dealer = backend.dealer();
+            let mut counted = DrawCountingSource::new(&mut dealer);
+            let err = join
+                .fully_oblivious_candidates_and_opened_rows(&mut counted, &left, &right, bound)
+                .expect_err("the instrumented entry must refuse it too");
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+                "candidates_and_opened_rows B={}: {:?}",
+                bound,
+                err
+            );
+            assert_eq!(counted.draws(), 0, "candidates_and_opened_rows B={}", bound);
+        }
+
+        // An over-cap CANDIDATE count, with a `B` that is itself within the cap: the
+        // Keyed fan-out is counted without enumerating the pairs, so this refuses
+        // before the pair vector exists.
+        let many = (MAX_OUTPUT_BOUND / 8) + 1;
+        let lrows: Vec<(&str, u64, Vec<Option<Term>>)> =
+            (0..8).map(|_| ("k", 1u64, vec![lit("a")])).collect();
+        let rrows: Vec<(&str, u64, Vec<Option<Term>>)> =
+            (0..many).map(|_| ("k", 1u64, vec![lit("c")])).collect();
+        let lk = keyed("l", &["x"], &lrows);
+        let rk = keyed("r", &["y"], &rrows);
+        let mut dealer = backend.dealer();
+        let mut counted = DrawCountingSource::new(&mut dealer);
+        let err = join
+            .batched_join_through(&mut counted, &lk, &rk, MAX_OUTPUT_BOUND)
+            .expect_err("an over-cap candidate count must be refused");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+            "over-cap candidate count: {:?}",
+            err
+        );
+        assert_eq!(
+            counted.draws(),
+            0,
+            "the candidate count must be refused before any draw"
+        );
+
+        // The same shapes at a legal bound still run, so the guard is not refusing
+        // everything.
+        assert!(join.batched_join(&left, &right, 4).is_ok());
+    }
+
+    /// The non-materialising counter must agree with the enumeration it stands in
+    /// for, or the preflight would guard a different number than the builders use.
+    #[test]
+    fn candidate_pair_count_matches_candidate_pairs() {
+        let pos = RowBinding::Positional;
+        let k_l = RowBinding::Keyed(vec!["a".into(), "b".into(), "a".into()]);
+        let k_r = RowBinding::Keyed(vec!["a".into(), "a".into(), "c".into(), "b".into()]);
+        let cases: Vec<(&RowBinding, &RowBinding, usize, usize)> =
+            vec![(&pos, &pos, 3, 3), (&k_l, &k_r, 3, 4), (&k_r, &k_l, 4, 3)];
+        for (l, r, llen, rlen) in cases {
+            let counted = candidate_pair_count(l, r, llen, rlen).unwrap();
+            let enumerated = candidate_pairs(l, r, llen, rlen).unwrap().len();
+            assert_eq!(
+                counted, enumerated,
+                "the counter and the enumeration disagree for {} x {} rows",
+                llen, rlen
+            );
+        }
+        // And the refusals agree too.
+        assert!(candidate_pair_count(&pos, &pos, 2, 3).is_err());
+        assert!(candidate_pair_count(&pos, &k_r, 1, 1).is_err());
     }
 
     /// Build a POSITIONAL batched input from `(key, payload)` rows.
@@ -2201,6 +2738,33 @@ mod batched_hidden_value_tests {
         }
     }
 
+    #[test]
+    fn fully_oblivious_join_accepts_high_field_keys() {
+        let boundary = 1 << 60;
+        let max_key = (1 << 61) - 2;
+        let l = [
+            (boundary, vec![lit("L0")]),
+            (max_key, vec![lit("L1")]),
+            (boundary, vec![lit("L2")]),
+            (max_key, vec![lit("L3")]),
+        ];
+        let r = [
+            (boundary, vec![lit("R0")]),
+            (max_key, vec![lit("R1")]),
+            (0, vec![lit("R2")]),
+            (max_key - boundary, vec![lit("R3")]),
+        ];
+        let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 0x0BBE).unwrap());
+        let left = positional("L", &["lname"], &l);
+        let right = positional("R", &["rname"], &r);
+        let (result, cost) = join.fully_oblivious_batched_join(&left, &right, 4).unwrap();
+        assert_eq!(cost.bound, 4);
+        assert_eq!(
+            real_multiset(&result),
+            expect_multiset(&plaintext_positional(&l, &r))
+        );
+    }
+
     /// The fully-oblivious join agrees with the leaky-per-pair `batched_join` on the
     /// RESULT multiset (same correctness), differing only in WHAT leaks: the
     /// fully-oblivious path never opens a per-pair match bit. Cross-check across
@@ -2335,6 +2899,73 @@ mod batched_hidden_value_tests {
         assert_eq!(c1.bound, 5);
     }
 
+    /// THE guard for the output stage's payload select in the batched join: with
+    /// non-matching rows present, no rejected candidate's joined payload row appears
+    /// among the opened payloads of the `B` slots. The opened set is exactly the
+    /// matched rows plus the dummy encoding (two unbound cells).
+    ///
+    /// Asserted by comparing the candidates' OWN payload rows against what each slot
+    /// actually opened to, through `fully_oblivious_candidates_and_opened_rows` — the
+    /// same candidate construction and the same output stage the public path runs.
+    #[test]
+    fn rejected_batched_join_rows_payloads_open_to_the_dummy_encoding() {
+        // Keys 1 and 3 overlap positionally; rows 1 and 3 do not match.
+        let l = [
+            (1u64, vec![lit("a")]),
+            (2, vec![lit("b")]),
+            (3, vec![lit("c")]),
+            (4, vec![lit("d")]),
+        ];
+        let r = [
+            (1u64, vec![lit("p")]),
+            (9, vec![lit("q")]),
+            (3, vec![lit("r")]),
+            (8, vec![lit("s")]),
+        ];
+        let li = positional("L", &["x"], &l);
+        let ri = positional("R", &["y"], &r);
+        let render = |row: &[Option<Term>]| format!("{row:?}");
+        let matched: Vec<Vec<Option<Term>>> =
+            vec![vec![lit("a"), lit("p")], vec![lit("c"), lit("r")]];
+        let pad: Vec<Option<Term>> = vec![None, None];
+        for seed in 0..8u64 {
+            let backend = ShamirBackend::new_seeded(5, 0xB0_0000 + seed).unwrap();
+            let join = HiddenValueJoin::new(backend.clone());
+            let (candidates, slots) = join
+                .fully_oblivious_candidates_and_opened_rows(&mut backend.dealer(), &li, &ri, 6)
+                .unwrap();
+            assert_eq!(slots.len(), 6, "seed {seed}: exactly B slots");
+            let opened: Vec<String> = slots.iter().map(|(_, r)| render(r)).collect();
+            let mut rejected_seen = 0usize;
+            for c in &candidates {
+                if !matched.contains(&c.payload) {
+                    rejected_seen += 1;
+                    assert!(
+                        !opened.contains(&render(&c.payload)),
+                        "seed {seed}: a rejected row's payload was opened: {}",
+                        render(&c.payload)
+                    );
+                }
+            }
+            assert!(
+                rejected_seen > 0,
+                "seed {seed}: fixture must contain rejected candidates"
+            );
+            let distinct: std::collections::BTreeSet<String> = opened.into_iter().collect();
+            let mut want: std::collections::BTreeSet<String> =
+                matched.iter().map(|r| render(r)).collect();
+            want.insert(render(&pad));
+            assert_eq!(distinct, want, "seed {seed}: opened payload set");
+            for (is_real, row) in &slots {
+                if *is_real {
+                    assert!(matched.contains(row), "seed {seed}");
+                } else {
+                    assert_eq!(row, &pad, "seed {seed}: dummy slot payload");
+                }
+            }
+        }
+    }
+
     /// Fail-closed: a `bound` below the candidate count is rejected (never truncates
     /// a candidate, which could drop a true match) — same contract as `batched_join`.
     #[test]
@@ -2367,5 +2998,1100 @@ mod batched_hidden_value_tests {
         let r = keyed("R", &["y"], &[("k", 1u64, vec![lit("p")])]);
         let err = join.fully_oblivious_batched_join(&l, &r, 4).unwrap_err();
         assert!(matches!(err, MpcError::Protocol(m) if m.contains("row-binding")));
+    }
+}
+
+#[cfg(test)]
+mod randomness_seam_tests {
+    //! sq-yyro / issue #6117 — the hidden-value equality path draws its key
+    //! sharings and its nonzero equality mask through
+    //! [`DistributedRandomness`] instead of the dealer's inherent `share` /
+    //! `draw_nonzero_fp`. These tests pin that the single-dealer simulation draws
+    //! exactly what it drew before the routing, and that a PRSS source drives the
+    //! mask-only core correctly while failing closed on the input-sharing path.
+    use super::*;
+    use crate::prss::PrssRandomness;
+    use crate::shamir::ShamirBackend;
+
+    /// Pinned from the PRE-ROUTING code (`dealer.share` + `draw_nonzero_fp` +
+    /// `share` inline). `secure_equal` returns only a bit, so the WITNESS draw
+    /// after the calls is what pins the draw count: it is the next `draw_fp()`
+    /// from the same dealer, and it moves if the equality path consumes more or
+    /// fewer draws. It does not pin the order of the two key sharings, since
+    /// swapping them changes neither the bit nor the count.
+    #[test]
+    fn seeded_equality_path_draws_exactly_what_the_dealer_drew_before_the_seam() {
+        let backend = ShamirBackend::new_seeded(5, 0x5EED7).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let mut dealer = backend.dealer();
+        assert!(join
+            .secure_equal(&mut dealer, Fp::new(42), Fp::new(42))
+            .unwrap());
+        assert!(!join
+            .secure_equal(&mut dealer, Fp::new(42), Fp::new(43))
+            .unwrap());
+        assert_eq!(dealer.draw_fp().value(), 13364450358920826);
+
+        let sa = dealer.share(Fp::new(9));
+        let sb = dealer.share(Fp::new(9));
+        assert!(join.secure_equal_shared(&mut dealer, &sa, &sb).unwrap());
+        assert_eq!(dealer.draw_fp().value(), 1388396751701323652);
+    }
+
+    /// `secure_equal_shared` needs ONLY `shared_nonzero_mask` — which PRSS
+    /// genuinely implements, dealer-lessly — so a PRSS source must decide the
+    /// match CORRECTLY over keys that were already shared. PRSS draws from OS
+    /// entropy, so this asserts the verdict invariant, not pinned values.
+    #[test]
+    fn prss_decides_the_match_bit_correctly_over_already_shared_keys() {
+        let backend = ShamirBackend::new(5).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
+        let mut dealer = backend.dealer();
+        for (a, b, expected) in [
+            (7u64, 7u64, true),
+            (7, 8, false),
+            (0, 0, true),
+            (0, 1, false),
+        ] {
+            let sa = dealer.share(Fp::new(a));
+            let sb = dealer.share(Fp::new(b));
+            assert_eq!(
+                join.secure_equal_shared(&mut prss, &sa, &sb).unwrap(),
+                expected,
+                "PRSS-masked equality disagreed with the plaintext for ({a}, {b})"
+            );
+        }
+    }
+
+    /// Fail-closed: the scalar `secure_equal` must first share both keys, which
+    /// PRSS refuses (it generates correlated randomness; it does not verifiably
+    /// share a holder's own input). The refusal must surface as PRSS's own
+    /// `NotYetImplemented`, not an unverified sharing.
+    #[test]
+    fn prss_fails_closed_when_the_equality_path_must_share_the_keys() {
+        let backend = ShamirBackend::new(5).unwrap();
+        let join = HiddenValueJoin::new(backend);
+        let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
+        let outcome = join.secure_equal(&mut prss, Fp::new(1), Fp::new(1));
+        assert!(
+            matches!(outcome, Err(MpcError::NotYetImplemented { .. })),
+            "a PRSS source must refuse to share the join keys, got {:?}",
+            outcome
+        );
+    }
+
+    /// A source whose plain `shared_mask` deals ZERO and whose
+    /// `shared_nonzero_mask` deals a real nonzero value — the `r = 0` threat from
+    /// the [`crate::randomness`] module note, made deterministic.
+    ///
+    /// This is what pins the CHOICE of seam method at the equality call site: with
+    /// `r = 0` the opened `m = (a−b)·r` is `0` for every pair, so a call site that
+    /// drew the plain mask would report "equal" for UNEQUAL keys — a false match on
+    /// every row. The two methods consume the same number of RNG draws in the
+    /// single-dealer simulation, so the pinned-value test above cannot tell them
+    /// apart; this one can.
+    struct ZeroPlainMaskSource {
+        inner: ShamirDealer,
+    }
+    impl DistributedRandomness for ZeroPlainMaskSource {
+        fn randomness_model(&self) -> crate::randomness::RandomnessModel {
+            self.inner.randomness_model()
+        }
+        fn parties(&self) -> usize {
+            DistributedRandomness::parties(&self.inner)
+        }
+        fn threshold(&self) -> usize {
+            DistributedRandomness::threshold(&self.inner)
+        }
+        fn shared_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+            Ok(self.inner.share(Fp::zero()))
+        }
+        fn shared_nonzero_mask(&mut self) -> Result<Vec<Share>, MpcError> {
+            self.inner.shared_nonzero_mask()
+        }
+        fn vss_own_input(&mut self, secret: Fp) -> Result<Vec<Share>, MpcError> {
+            self.inner.vss_own_input(secret)
+        }
+        fn oblivious_shuffle(
+            &mut self,
+            col: crate::oblivious::SecretColumn,
+        ) -> Result<
+            (
+                crate::oblivious::SecretColumn,
+                crate::oblivious::ShuffleCost,
+            ),
+            MpcError,
+        > {
+            self.inner.oblivious_shuffle(col)
+        }
+    }
+
+    /// Both key sharings and the equality mask are shape-checked where they are
+    /// consumed. Each case corrupts exactly ONE draw and must be refused by the
+    /// shape check itself.
+    #[test]
+    fn malformed_draws_are_refused_at_every_equality_consumption_site() {
+        use crate::randomness::test_sources::{
+            MalformedSource, SeamMethod, ALL_MALFORMATIONS, SHAPE_REFUSAL,
+        };
+        let backend = ShamirBackend::new_seeded(5, 0xE9A5).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let sa = backend.dealer().share(Fp::new(11));
+        let sb = backend.dealer().share(Fp::new(12));
+        for how in ALL_MALFORMATIONS {
+            for (label, method, skip, scalar) in [
+                ("key a", SeamMethod::VssOwnInput, 0, true),
+                ("key b", SeamMethod::VssOwnInput, 1, true),
+                ("mask (scalar path)", SeamMethod::SharedNonzeroMask, 0, true),
+                (
+                    "mask (shared path)",
+                    SeamMethod::SharedNonzeroMask,
+                    0,
+                    false,
+                ),
+            ] {
+                let mut src = MalformedSource::new(backend.dealer(), method, skip, how);
+                let outcome = if scalar {
+                    join.secure_equal(&mut src, Fp::new(11), Fp::new(12))
+                } else {
+                    join.secure_equal_shared(&mut src, &sa, &sb)
+                };
+                match outcome {
+                    Err(MpcError::Protocol(m)) => {
+                        assert!(
+                            m.contains(SHAPE_REFUSAL),
+                            "{label}, {how:?}: wrong check: {m}"
+                        )
+                    }
+                    other => panic!("{label}, {how:?}: must fail closed, got {other:?}"),
+                }
+                assert!(src.fired(), "{label}: the targeted draw never happened");
+            }
+        }
+    }
+
+    #[test]
+    fn the_equality_mask_comes_from_the_nonzero_seam_method() {
+        let backend = ShamirBackend::new_seeded(5, 0xE9A1).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let mut dealer = backend.dealer();
+        let sa = dealer.share(Fp::new(11));
+        let sb = dealer.share(Fp::new(12));
+        let mut source = ZeroPlainMaskSource {
+            inner: backend.dealer(),
+        };
+        // Drawing the NONZERO mask keeps the verdict honest; drawing the plain
+        // (here zero) mask would report a false match.
+        assert!(
+            !join.secure_equal_shared(&mut source, &sa, &sb).unwrap(),
+            "unequal keys must not match — the equality mask must be the nonzero one"
+        );
+        let sc = dealer.share(Fp::new(11));
+        assert!(join.secure_equal_shared(&mut source, &sa, &sc).unwrap());
+    }
+
+    // ---- Input dealing: `shared_keys` / `batched_join` (#6117 step 4) ----
+
+    fn lit(s: &str) -> Option<Term> {
+        Some(Term::Literal(oxrdf::Literal::new_simple_literal(s)))
+    }
+
+    fn input(
+        holder: &str,
+        var: &str,
+        rows: &[(u64, &str)],
+        binding: RowBinding,
+    ) -> BatchedHiddenInput {
+        BatchedHiddenInput::new(
+            HolderId::new(holder),
+            vec![Variable::new_unchecked(var)],
+            rows.iter()
+                .map(|(k, p)| (Fp::new(*k), vec![lit(p)]))
+                .collect(),
+            binding,
+        )
+        .unwrap()
+    }
+
+    fn ys(shares: &[Share]) -> Vec<u64> {
+        shares.iter().map(|s| s.y.value()).collect()
+    }
+
+    /// The positional fixture: keys `[5, 7, 9]` vs `[5, 8, 9]`, so rows 0 and 2 match.
+    fn positional_pair() -> (BatchedHiddenInput, BatchedHiddenInput) {
+        (
+            input(
+                "L",
+                "l",
+                &[(5, "l0"), (7, "l1"), (9, "l2")],
+                RowBinding::Positional,
+            ),
+            input(
+                "R",
+                "r",
+                &[(5, "r0"), (8, "r1"), (9, "r2")],
+                RowBinding::Positional,
+            ),
+        )
+    }
+
+    /// The keyed fixture (`n = 3`): disclosed keys `a`, `b` on both sides, in
+    /// different orders; only `a` carries equal hidden keys.
+    fn keyed_pair() -> (BatchedHiddenInput, BatchedHiddenInput) {
+        (
+            input(
+                "L",
+                "l",
+                &[(1, "la"), (2, "lb")],
+                RowBinding::Keyed(vec!["a".into(), "b".into()]),
+            ),
+            input(
+                "R",
+                "r",
+                &[(3, "rb"), (1, "ra")],
+                RowBinding::Keyed(vec!["b".into(), "a".into()]),
+            ),
+        )
+    }
+
+    fn rows_of(result: &PartialResult) -> Vec<Vec<Option<Term>>> {
+        result.rows.clone()
+    }
+
+    /// `shared_keys` pins its three returned sharings and a direct WITNESS draw,
+    /// both unchanged since the pre-routing code (`dealer.share_batch`).
+    ///
+    /// The two batched joins pin their output and a WITNESS draw from the join's
+    /// own dealer; the witness moves if the keys, the masks or the output stage
+    /// consume more or fewer draws. **Both witnesses moved in #6117 step 6**
+    /// (`1791168067962045003` → `459721877472897114` positional,
+    /// `604506784193922450` → `949282158979249119` keyed) because the oblivious
+    /// output stage now draws from the SAME source instead of minting a second
+    /// dealer: the join consumes 16 more draws on one keystream. The REVEALED
+    /// result and every modelled cost below are byte-identical to the pre-routing
+    /// values, and `seeded_batched_join_transcripts_are_pinned` shows the
+    /// key-and-mask PREFIX of the transcript is unchanged — only the output-stage
+    /// suffix is new.
+    #[test]
+    fn seeded_key_dealing_draws_exactly_what_the_dealer_drew_before_the_seam() {
+        let b = ShamirBackend::new_seeded(5, 0x5EED8).unwrap();
+        let l = input(
+            "L",
+            "a",
+            &[(11, "x"), (22, "y"), (33, "z")],
+            RowBinding::Positional,
+        );
+        let mut dealer = b.dealer();
+        let shared = l.shared_keys(&mut dealer).unwrap();
+        assert_eq!(
+            shared.elements().iter().map(|s| ys(s)).collect::<Vec<_>>(),
+            [
+                [
+                    1019715604101880969,
+                    1282736186249256194,
+                    789061746442125686,
+                    1844535293894183396,
+                    2143313819391735373
+                ],
+                [
+                    413971500113348580,
+                    1415338825238769910,
+                    698258966162570061,
+                    568574932098442984,
+                    1026286723046388679
+                ],
+                [
+                    1865313469515181088,
+                    469639919993982597,
+                    424665369863792462,
+                    1730389819124610683,
+                    2080970258562743309
+                ]
+            ]
+        );
+        assert_eq!(dealer.draw_fp().value(), 1086533885347419370);
+
+        let b = ShamirBackend::new_seeded(5, 0xBA7C1).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let (public, _) = join.batched_join(&l, &r, 3).unwrap();
+        let mut dealer = b.dealer();
+        let (through, cost) = join.batched_join_through(&mut dealer, &l, &r, 3).unwrap();
+        assert_eq!(
+            rows_of(&through),
+            vec![vec![lit("l0"), lit("r0")], vec![lit("l2"), lit("r2")]]
+        );
+        assert_eq!(rows_of(&public), rows_of(&through));
+        // Every modelled cost is identical to the pre-routing capture.
+        assert_eq!(
+            (
+                cost.bound,
+                cost.select_mults,
+                cost.opens,
+                cost.shuffle.items,
+                cost.shuffle.switches,
+                cost.shuffle.depth_rounds
+            ),
+            (3, 3, 3, 3, 12, 3)
+        );
+        assert_eq!(dealer.draw_fp().value(), 1985712154807401802);
+
+        let b = ShamirBackend::new_seeded(3, 0xBA7C2).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = keyed_pair();
+        let mut dealer = b.dealer();
+        let (through, cost) = join.batched_join_through(&mut dealer, &l, &r, 2).unwrap();
+        assert_eq!(rows_of(&through), vec![vec![lit("la"), lit("ra")]]);
+        assert_eq!(
+            (cost.bound, cost.shuffle.items, cost.shuffle.switches),
+            (2, 2, 4)
+        );
+        assert_eq!(dealer.draw_fp().value(), 2292455923086310036);
+    }
+
+    /// The COMPLETE seam transcript of a batched join — both key columns (left
+    /// then right, each in row order), one equality mask per candidate, then the
+    /// OUTPUT STAGE's sharings and its shuffle — folded into the order-sensitive
+    /// fingerprint. Swapping the two key columns, or re-ordering rows, changes it.
+    ///
+    /// **This is the #6117-step-6 guard.** The method list ends in the output
+    /// stage's `vss_own_input` run and its `oblivious_shuffle`: if
+    /// `batched_join_through` went back to minting its own dealer for the output
+    /// stage, the recorded log would stop at the equality masks and this
+    /// `assert_eq!` on `methods` would fail.
+    ///
+    /// The PREFIX fingerprints are the pre-routing whole-log pins
+    /// (`0x3928_3c3c_85e4_183f` / `0xbd36_3090_bbad_ff3c`, captured on the
+    /// pre-routing code by mapping each logged `share` to `vss_own_input` and each
+    /// `draw_nonzero_fp` + `share` pair to `shared_nonzero_mask`), asserted here
+    /// unchanged: the routing appended an output-stage SUFFIX and moved nothing in
+    /// the key/mask part. The full-log fingerprints are the new pins.
+    ///
+    /// The third case (`B = 5`, padding two pure-dummy slots onto the same three
+    /// candidates) is a NEW fixture: its method list and full-log fingerprint were
+    /// captured on the current code, so they pin today's behaviour forward and
+    /// make no pre-routing claim. Its PREFIX, however, is asserted against the
+    /// same pre-routing pin as the `B = 3` case.
+    #[test]
+    fn seeded_batched_join_transcripts_are_pinned() {
+        use crate::randomness::test_sources::{
+            fingerprint, prefix_before_first_shuffle, RecordingSource,
+        };
+        let b = ShamirBackend::new_seeded(5, 0xBA7C1).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let mut rec = RecordingSource::new(b.dealer());
+        join.batched_join_through(&mut rec, &l, &r, 3).unwrap();
+        let methods: Vec<&str> = rec.log.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            methods,
+            [
+                ["vss_own_input"; 6].as_slice(),
+                &["shared_nonzero_mask"; 3],
+                // The output stage: per slot a selector (a PUBLIC bit, lifted
+                // with its own sharing) + a real-tag sharing + `2t + 1 = 5`
+                // tag-reduction re-sharings, then per payload limb the limb
+                // sharing + 5 re-sharings — 25 per slot over three slots — and
+                // finally the shuffle over the three packed entries.
+                &["vss_own_input"; 75],
+                &["oblivious_shuffle"],
+            ]
+            .concat()
+        );
+        // Prefix unchanged from the pre-routing pin; suffix is the new output stage.
+        assert_eq!(fingerprint(&rec.log[..9]), 0x3928_3c3c_85e4_183f);
+        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
+        // fingerprint is the value the pre-re-randomisation code produced, so only
+        // the shuffle's own output and the draws after it moved.
+        assert_eq!(
+            fingerprint(prefix_before_first_shuffle(&rec.log)),
+            0x35e4_8905_57b6_816d
+        );
+        assert_eq!(fingerprint(&rec.log), 0xf563_03af_2cc8_0641);
+
+        let b = ShamirBackend::new_seeded(3, 0xBA7C2).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = keyed_pair();
+        let mut rec = RecordingSource::new(b.dealer());
+        join.batched_join_through(&mut rec, &l, &r, 2).unwrap();
+        let methods: Vec<&str> = rec.log.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            methods,
+            [
+                ["vss_own_input"; 4].as_slice(),
+                &["shared_nonzero_mask"; 2],
+                // At `n = 3`, `t = 1` each reduction re-shares through 3 parties:
+                // per slot the tag costs 2 + 3 = 5 and each of the three limbs
+                // 1 + 3 = 4, so 17 per slot over two slots.
+                &["vss_own_input"; 34],
+                &["oblivious_shuffle"],
+            ]
+            .concat()
+        );
+        assert_eq!(fingerprint(&rec.log[..6]), 0xbd36_3090_bbad_ff3c);
+        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
+        // fingerprint is the value the pre-re-randomisation code produced, so only
+        // the shuffle's own output and the draws after it moved.
+        assert_eq!(
+            fingerprint(prefix_before_first_shuffle(&rec.log)),
+            0x1ac1_763a_ba2c_84a9
+        );
+        assert_eq!(fingerprint(&rec.log), 0x4d93_31c7_2de2_08e0);
+
+        // `B = 5` over the SAME three candidates: the output stage pads with two
+        // PURE-DUMMY slots on top of the three real ones. That padding branch is
+        // where a regression can hide — a `bound > candidates.len()` special case
+        // that fell back to minting a dealer for the output stage would leave this
+        // log with only the key/mask prefix. The prefix fingerprint is the SAME pin
+        // as the `B = 3` case above (same backend seed, same first nine draws):
+        // only the output suffix differs with `B`.
+        let b = ShamirBackend::new_seeded(5, 0xBA7C1).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let mut rec = RecordingSource::new(b.dealer());
+        join.batched_join_through(&mut rec, &l, &r, 5).unwrap();
+        let methods: Vec<&str> = rec.log.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            methods,
+            [
+                ["vss_own_input"; 6].as_slice(),
+                &["shared_nonzero_mask"; 3],
+                // Five slots now, at the same 25 sharings per slot as the
+                // `B = 3` case (75 for three), then one shuffle over all five.
+                &["vss_own_input"; 125],
+                &["oblivious_shuffle"],
+            ]
+            .concat()
+        );
+        // Same prefix pin as `B = 3`: `B` changes only the output suffix.
+        assert_eq!(fingerprint(&rec.log[..9]), 0x3928_3c3c_85e4_183f);
+        // The draws BEFORE the shuffle are byte-for-byte unchanged: this prefix
+        // fingerprint is the value the pre-re-randomisation code produced, so only
+        // the shuffle's own output and the draws after it moved.
+        assert_eq!(
+            fingerprint(prefix_before_first_shuffle(&rec.log)),
+            0x33be_42c1_760b_6dbe
+        );
+        assert_eq!(fingerprint(&rec.log), 0xebc2_32c7_b6b7_cb63);
+    }
+
+    /// Every key sharing (any row of either column), every equality mask AND every
+    /// sharing the OUTPUT stage draws (real tag, pure-dummy selector, payload limb)
+    /// in a batched join is shape-checked where it is consumed: corrupting exactly
+    /// ONE draw must be refused by a shape check itself — either the stage's own
+    /// `checked_vss_own_input` or `shamir::degree_reduce_through`'s
+    /// `require_canonical_sharing` on a reduction re-sharing; both name the
+    /// canonical sharing, so the assertion below matches either wording. The 81
+    /// `vss_own_input` sites are the 6 key sharings plus the output stage's 75: per
+    /// slot a selector + a real-tag sharing + `2t + 1 = 5` tag-reduction
+    /// re-sharings, then per payload limb the limb sharing + 5 re-sharings.
+    #[test]
+    fn malformed_draws_are_refused_at_every_batched_join_consumption_site() {
+        use crate::randomness::test_sources::{MalformedSource, SeamMethod, ALL_MALFORMATIONS};
+        /// Either shape refusal's common substring (the stage's own, or the
+        /// reduction's "re-sharing" wording).
+        const ANY_SHAPE_REFUSAL: &str = "sharing that is not the canonical";
+        let b = ShamirBackend::new_seeded(5, 0xBA7C3).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let sites = (0..81)
+            .map(|k| (SeamMethod::VssOwnInput, k))
+            .chain((0..3).map(|k| (SeamMethod::SharedNonzeroMask, k)));
+        for (method, skip) in sites {
+            for how in ALL_MALFORMATIONS {
+                let mut src = MalformedSource::new(b.dealer(), method, skip, how);
+                match join.batched_join_through(&mut src, &l, &r, 3) {
+                    Err(MpcError::Protocol(m)) => assert!(
+                        m.contains(ANY_SHAPE_REFUSAL),
+                        "{method:?} #{skip}, {how:?}: wrong check: {m}"
+                    ),
+                    other => {
+                        panic!("{method:?} #{skip}, {how:?}: must fail closed, got {other:?}")
+                    }
+                }
+                assert!(
+                    src.fired(),
+                    "{method:?} #{skip}: the targeted draw never happened"
+                );
+            }
+        }
+    }
+
+    /// BOTH batched entries run the output stage's public-shape checks at their
+    /// OWN entry, before a key is dealt or an equality bit drawn. Derived widths
+    /// are resolved at the output stage, after these operators' own draws.
+    ///
+    /// The shape that refuses is a bound past
+    /// [`crate::oblivious_join::MAX_OUTPUT_BOUND`], a public number, so neither
+    /// entry needs a candidate to decide it. Without the entry check, both paths
+    /// deal every key and draw every equality bit and only then let the output
+    /// stage refuse; `RecordingSource`'s empty log is what distinguishes the two.
+    #[test]
+    fn both_batched_entries_refuse_the_output_bound_cap_before_any_draw() {
+        use crate::oblivious_join::MAX_OUTPUT_BOUND;
+        use crate::randomness::test_sources::RecordingSource;
+        let b = ShamirBackend::new_seeded(5, 0xBA7D1).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+
+        let mut rec = RecordingSource::new(b.dealer());
+        let err = join
+            .batched_join_through(&mut rec, &l, &r, MAX_OUTPUT_BOUND + 1)
+            .expect_err("an output bound past the cap must be refused");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+            "{:?}",
+            err
+        );
+        assert!(rec.log.is_empty(), "batched_join drew before refusing");
+
+        let mut rec = RecordingSource::new(b.dealer());
+        let err = join
+            .fully_oblivious_batched_join_through(&mut rec, &l, &r, MAX_OUTPUT_BOUND + 1)
+            .expect_err("an output bound past the cap must be refused");
+        assert!(
+            matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+            "{:?}",
+            err
+        );
+        assert!(
+            rec.log.is_empty(),
+            "fully_oblivious_batched_join drew before refusing"
+        );
+    }
+
+    #[test]
+    fn batched_join_accepts_key_sharing_without_output_slots() {
+        use crate::randomness::test_sources::RecordingSource;
+        let backend = ShamirBackend::new_seeded(5, 0xBA7D3).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        let left = input("L", "l", &[(5, "x")], RowBinding::Keyed(vec!["a".into()]));
+        let right = input("R", "r", &[(7, "y")], RowBinding::Keyed(vec!["b".into()]));
+        let empty = input("E", "e", &[], RowBinding::Keyed(vec![]));
+        for (left, right) in [(&left, &right), (&left, &empty), (&empty, &right)] {
+            let mut source = RecordingSource::new(backend.dealer());
+            let output = join.batched_join_through(&mut source, left, right, 0);
+            assert!(output.is_ok());
+            let (result, cost) = output.unwrap();
+            assert!(result.rows.is_empty());
+            assert_eq!(cost.bound, 0);
+            assert_eq!(cost.opens, 0);
+            let output = join.batched_join(left, right, 0);
+            assert!(output.is_ok());
+            let (result, cost) = output.unwrap();
+            assert!(result.rows.is_empty());
+            assert_eq!(cost.bound, 0);
+            assert_eq!(cost.opens, 0);
+            // The fully oblivious path shares only candidate keys; these groups
+            // do not overlap, so it has no party-dependent work at all.
+            let (result, _) = join.fully_oblivious_batched_join(left, right, 0).unwrap();
+            assert!(result.rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn public_batched_entries_check_bound_caps_before_input_shape() {
+        use crate::oblivious_join::MAX_OUTPUT_BOUND;
+        let join = HiddenValueJoin::new(ShamirBackend::new_seeded(5, 0xBA7D2).unwrap());
+        let (mut left, right) = positional_pair();
+        // Public fields may be changed after construction. The bound cap must
+        // precede even this malformed input's shape and candidate checks.
+        left.rows[0].1.clear();
+        for result in [
+            join.batched_join(&left, &right, MAX_OUTPUT_BOUND + 1),
+            join.fully_oblivious_batched_join(&left, &right, MAX_OUTPUT_BOUND + 1),
+        ] {
+            let err = result.expect_err("the public bound cap must run first");
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("MAX_OUTPUT_BOUND")),
+                "{:?}",
+                err
+            );
+        }
+    }
+
+    /// A source whose `(n, t)` differs from the backend's is refused before any
+    /// key is dealt. A misreported threshold yields canonically SHAPED sharings,
+    /// so only the source-match check catches it.
+    #[test]
+    fn batched_join_refuses_a_mismatched_source_before_any_draw() {
+        use crate::randomness::test_sources::{MisreportedThresholdSource, RecordingSource};
+        const MISMATCH_REFUSAL: &str = "its sharings would not compose with the backend's";
+        let b = ShamirBackend::new_seeded(5, 0xBA7C4).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        for t in [0, 1] {
+            let mut src = MisreportedThresholdSource {
+                inner: b.dealer(),
+                t,
+            };
+            match join.batched_join_through(&mut src, &l, &r, 3) {
+                Err(MpcError::Protocol(m)) => {
+                    assert!(m.contains(MISMATCH_REFUSAL), "t={t}: wrong check: {m}")
+                }
+                other => panic!("t={t}: must fail closed, got {other:?}"),
+            }
+        }
+        let mut rec = RecordingSource::new(ShamirBackend::new_seeded(3, 0xBA7C4).unwrap().dealer());
+        let outcome = join.batched_join_through(&mut rec, &l, &r, 3);
+        assert!(
+            matches!(&outcome, Err(MpcError::Protocol(m)) if m.contains(MISMATCH_REFUSAL)),
+            "got {outcome:?}"
+        );
+        assert!(rec.log.is_empty(), "drew before refusing");
+    }
+
+    /// The batched join's output stage now shuffles through the caller's source,
+    /// so the column it gets back is SHAPE-checked rather than trusted: each
+    /// corruption must be refused by the shuffle shape check itself (#6117 step 6).
+    #[test]
+    fn a_malformed_shuffled_column_is_refused_by_the_batched_join() {
+        use crate::randomness::test_sources::{
+            MalformedShuffleSource, ALL_SHUFFLE_MALFORMATIONS, SHUFFLE_SHAPE_REFUSAL,
+        };
+        let b = ShamirBackend::new_seeded(5, 0xBA7C5).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        for how in ALL_SHUFFLE_MALFORMATIONS {
+            let mut src = MalformedShuffleSource::new(b.dealer(), how);
+            match join.batched_join_through(&mut src, &l, &r, 3) {
+                Err(MpcError::Protocol(m)) => assert!(
+                    m.contains(SHUFFLE_SHAPE_REFUSAL),
+                    "{how:?}: wrong check: {m}"
+                ),
+                other => panic!("{how:?}: must fail closed, got {other:?}"),
+            }
+            assert!(src.fired(), "{how:?}: the shuffle never happened");
+        }
+    }
+
+    // ---- The fully-oblivious join's output stage (#6117 step 5) ----
+
+    /// The fully-oblivious fixture: the positional pair at `bound = 4`, so the
+    /// three candidates get one pure-dummy padding slot. At `n = 5`, `t = 2` each
+    /// degree reduction re-shares through `2t + 1 = 5` parties, so the output stage
+    /// draws 97 sharings — per candidate a real-tag sharing + 5 reduction
+    /// re-sharings (the selector is the SHARED equality bit, which costs no draw),
+    /// for the padding slot a zero-selector + a real-tag sharing + 5 re-sharings,
+    /// then for each of the three payload limbs per slot the limb sharing + 5
+    /// re-sharings — and then one shuffle.
+    const OUTPUT_STAGE_DRAWS: usize = 98;
+
+    /// Pin the canonicalised rows, output-stage costs, and the next dealer draw
+    /// after the full-width equality checks and padded output.
+    #[test]
+    fn seeded_fully_oblivious_join_rows_and_draws_are_pinned() {
+        let b = ShamirBackend::new_seeded(5, 0x0B16).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let mut dealer = b.dealer();
+        let (through, cost) = join
+            .fully_oblivious_batched_join_through(&mut dealer, &l, &r, 4)
+            .unwrap();
+        assert_eq!(
+            rows_of(&through),
+            vec![vec![lit("l0"), lit("r0")], vec![lit("l2"), lit("r2")]]
+        );
+        assert_eq!(cost.bound, 4);
+        assert_eq!(cost.shuffle.items, 4);
+        assert_eq!(cost.shuffle.switches, 20);
+        // One degree reduction per selected element: the tag plus its three limbs,
+        // over four slots.
+        assert_eq!(cost.degree_reductions, 16);
+        assert_eq!(dealer.draw_fp().value(), 856546262678734701);
+
+        // The public entry point mints its own dealer from the same seeded
+        // backend, so it reproduces the same run.
+        let (public, _) = join.fully_oblivious_batched_join(&l, &r, 4).unwrap();
+        assert_eq!(rows_of(&public), rows_of(&through));
+    }
+
+    /// The OUTPUT-STAGE suffix of the fully-oblivious join's seam transcript —
+    /// every sharing in consumption order then the shuffled column — folded into
+    /// the order-sensitive fingerprint. The full-width per-pair equality checks
+    /// consume draws from the same source before this suffix.
+    #[test]
+    fn seeded_fully_oblivious_output_stage_transcript_is_pinned() {
+        use crate::randomness::test_sources::{fingerprint, RecordingSource};
+        let b = ShamirBackend::new_seeded(5, 0x0B16).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        let mut rec = RecordingSource::new(b.dealer());
+        join.fully_oblivious_batched_join_through(&mut rec, &l, &r, 4)
+            .unwrap();
+        assert!(
+            rec.log.len() > OUTPUT_STAGE_DRAWS,
+            "the equality chain must have drawn through the same source first"
+        );
+        let suffix = &rec.log[rec.log.len() - OUTPUT_STAGE_DRAWS..];
+        let methods: Vec<&str> = suffix.iter().map(|(m, _)| *m).collect();
+        assert_eq!(
+            methods,
+            [
+                ["vss_own_input"; OUTPUT_STAGE_DRAWS - 1].as_slice(),
+                &["oblivious_shuffle"]
+            ]
+            .concat()
+        );
+        assert_eq!(fingerprint(suffix), 0x2761_c8ae_530a_0b6b);
+    }
+
+    /// A source whose `(n, t)` differs from the backend's is refused before the
+    /// fully-oblivious join draws anything at all.
+    #[test]
+    fn fully_oblivious_join_refuses_a_mismatched_source_before_any_draw() {
+        use crate::randomness::test_sources::{MisreportedThresholdSource, RecordingSource};
+        const MISMATCH_REFUSAL: &str = "its sharings would not compose with the backend's";
+        let b = ShamirBackend::new_seeded(5, 0x0B1A).unwrap();
+        let join = HiddenValueJoin::new(b.clone());
+        let (l, r) = positional_pair();
+        for t in [0, 1] {
+            let mut src = MisreportedThresholdSource {
+                inner: b.dealer(),
+                t,
+            };
+            match join.fully_oblivious_batched_join_through(&mut src, &l, &r, 4) {
+                Err(MpcError::Protocol(m)) => {
+                    assert!(m.contains(MISMATCH_REFUSAL), "t={t}: wrong check: {m}")
+                }
+                other => panic!("t={t}: must fail closed, got {other:?}"),
+            }
+        }
+        let mut rec = RecordingSource::new(ShamirBackend::new_seeded(3, 0x0B1A).unwrap().dealer());
+        let outcome = join.fully_oblivious_batched_join_through(&mut rec, &l, &r, 4);
+        assert!(
+            matches!(&outcome, Err(MpcError::Protocol(m)) if m.contains(MISMATCH_REFUSAL)),
+            "got {outcome:?}"
+        );
+        assert!(rec.log.is_empty(), "drew before refusing");
+    }
+
+    /// The batched join must first share both key columns, which PRSS refuses —
+    /// the refusal must surface as PRSS's own `NotYetImplemented`, for both the
+    /// key dealing alone and the whole join.
+    #[test]
+    fn prss_fails_closed_when_the_batched_join_must_share_the_keys() {
+        let backend = ShamirBackend::new(5).unwrap();
+        let join = HiddenValueJoin::new(backend);
+        let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
+        let (l, r) = positional_pair();
+        assert!(matches!(
+            l.shared_keys_through(&mut prss, 5),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
+        assert!(matches!(
+            join.batched_join_through(&mut prss, &l, &r, 3),
+            Err(MpcError::NotYetImplemented { .. })
+        ));
+    }
+
+    /// EMPTY inputs on both sides: no key to share and no candidate to compare,
+    /// so the key/equality stages draw nothing at all. The join must still fail
+    /// closed under PRSS, because the OUTPUT stage draws through the same source
+    /// for its `B = 2` pure-dummy slots (#6117 step 6). Before that routing this
+    /// shape ran to completion under PRSS, since the output stage minted its own
+    /// dealer and never touched the caller's source — so this is the shape that
+    /// pins the routing rather than the key dealing.
+    #[test]
+    fn prss_fails_closed_on_an_empty_batched_join_whose_only_draws_are_the_output_stage() {
+        let backend = ShamirBackend::new(5).unwrap();
+        let join = HiddenValueJoin::new(backend);
+        let empty = |holder: &str, var: &str| input(holder, var, &[], RowBinding::Positional);
+        let (l, r) = (empty("L", "l"), empty("R", "r"));
+        // The key dealing itself is draw-free here: an empty column shares nothing,
+        // so PRSS has nothing to refuse and succeeds.
+        let mut prss = PrssRandomness::with_simulated_setup(5).unwrap();
+        assert!(l.shared_keys_through(&mut prss, 5).is_ok());
+        // The whole join nonetheless fails closed — the refusal comes from the
+        // output stage, which is only reachable because it draws from `prss`.
+        let outcome = join.batched_join_through(&mut prss, &l, &r, 2);
+        assert!(
+            matches!(outcome, Err(MpcError::NotYetImplemented { .. })),
+            "got {:?}",
+            outcome
+        );
+    }
+}
+
+#[cfg(test)]
+mod keyed_binding_shape_tests {
+    use super::*;
+    use crate::randomness::test_sources::RecordingSource;
+    use crate::shamir::dealer_mints;
+
+    fn input(holder: &str, key_count: usize) -> BatchedHiddenInput {
+        BatchedHiddenInput {
+            holder: HolderId::new(holder),
+            payload_vars: vec![Variable::new_unchecked(holder)],
+            rows: vec![(
+                Fp::new(7),
+                vec![Some(Term::Literal(oxrdf::Literal::new_simple_literal(
+                    "key-count-term-sentinel",
+                )))],
+            )],
+            binding: RowBinding::Keyed(vec!["a".into(); key_count]),
+        }
+    }
+
+    fn binding_error(key_count: usize) -> MpcError {
+        MpcError::Protocol(format!(
+            "BatchedHiddenInput: keyed binding has {key_count} keys but 1 rows"
+        ))
+    }
+
+    #[test]
+    fn constructor_checks_keyed_binding_count_with_unchanged_error() {
+        for key_count in [2, 0] {
+            let bad = input("constructor", key_count);
+            assert_eq!(bad.check_shape(), Err(binding_error(key_count)));
+            assert_eq!(
+                BatchedHiddenInput::new(bad.holder, bad.payload_vars, bad.rows, bad.binding)
+                    .unwrap_err(),
+                binding_error(key_count),
+            );
+        }
+    }
+
+    fn public_join_checks_keyed_binding_count(fully_oblivious: bool) {
+        let join = HiddenValueJoin::new(ShamirBackend::new_seeded(3, 0xA817).unwrap());
+        for key_count in [2, 0] {
+            for bad_left in [true, false] {
+                let left = input("left", if bad_left { key_count } else { 1 });
+                let right = input("right", if bad_left { 1 } else { key_count });
+                dealer_mints::reset();
+                // The surplus-left case is exactly Keyed(["a", "a"]) with
+                // one row, Keyed(["a"]) with one row, and bound 2.
+                let result = std::panic::catch_unwind(|| {
+                    if fully_oblivious {
+                        join.fully_oblivious_batched_join(&left, &right, 2)
+                    } else {
+                        join.batched_join(&left, &right, 2)
+                    }
+                });
+                assert!(result.is_ok(), "a mismatched binding must return an error");
+                assert_eq!(result.unwrap().unwrap_err(), binding_error(key_count));
+                // Public wrappers own their dealer: no mint also means no draw.
+                assert_eq!(dealer_mints::count(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_join_checks_keyed_binding_count_before_minting() {
+        public_join_checks_keyed_binding_count(false);
+    }
+
+    #[test]
+    fn fully_oblivious_batched_join_checks_keyed_binding_count_without_panicking() {
+        public_join_checks_keyed_binding_count(true);
+    }
+
+    fn join_through_checks_keyed_binding_count(entry: usize) {
+        let backend = ShamirBackend::new_seeded(3, 0xA817).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        for key_count in [2, 0] {
+            for bad_left in [true, false] {
+                let left = input("left", if bad_left { key_count } else { 1 });
+                let right = input("right", if bad_left { 1 } else { key_count });
+                let mut source = RecordingSource::new(backend.dealer());
+                let result = match entry {
+                    0 => join
+                        .batched_join_through(&mut source, &left, &right, 2)
+                        .map(|_| ()),
+                    1 => join
+                        .fully_oblivious_batched_join_through(&mut source, &left, &right, 2)
+                        .map(|_| ()),
+                    _ => join
+                        .fully_oblivious_candidates_and_opened_rows(&mut source, &left, &right, 2)
+                        .map(|_| ()),
+                };
+                assert!(
+                    source.log.is_empty(),
+                    "binding shape must precede every draw"
+                );
+                assert_eq!(result.unwrap_err(), binding_error(key_count));
+            }
+        }
+    }
+
+    #[test]
+    fn batched_join_through_checks_keyed_binding_count_before_any_draw() {
+        join_through_checks_keyed_binding_count(0);
+    }
+
+    #[test]
+    fn fully_oblivious_batched_join_through_checks_keyed_binding_count_before_any_draw() {
+        join_through_checks_keyed_binding_count(1);
+    }
+
+    #[test]
+    fn candidate_instrumentation_checks_keyed_binding_count_before_any_draw() {
+        join_through_checks_keyed_binding_count(2);
+    }
+
+    #[test]
+    fn shared_keys_checks_keyed_binding_count_before_any_draw() {
+        let backend = ShamirBackend::new_seeded(3, 0xA817).unwrap();
+        for holder in ["left", "right"] {
+            for key_count in [2, 0] {
+                let mut dealer = backend.dealer();
+                let mut reference = backend.dealer();
+                assert_eq!(
+                    input(holder, key_count)
+                        .shared_keys(&mut dealer)
+                        .unwrap_err(),
+                    binding_error(key_count),
+                );
+                assert_eq!(dealer.draw_fp(), reference.draw_fp());
+            }
+        }
+    }
+
+    #[test]
+    fn shared_keys_through_checks_keyed_binding_count_before_any_draw() {
+        let backend = ShamirBackend::new_seeded(3, 0xA817).unwrap();
+        for holder in ["left", "right"] {
+            for key_count in [2, 0] {
+                let mut source = RecordingSource::new(backend.dealer());
+                let result = input(holder, key_count).shared_keys_through(&mut source, 3);
+                assert!(
+                    source.log.is_empty(),
+                    "binding shape must precede every draw"
+                );
+                assert_eq!(result.unwrap_err(), binding_error(key_count));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod payload_shape_tests {
+    use super::*;
+    use crate::randomness::test_sources::RecordingSource;
+
+    fn input(holder: &str, width: usize) -> BatchedHiddenInput {
+        let cell = Some(Term::Literal(oxrdf::Literal::new_simple_literal(
+            "payload-shape-sentinel",
+        )));
+        BatchedHiddenInput {
+            holder: HolderId::new(holder),
+            payload_vars: vec![Variable::new_unchecked(holder)],
+            rows: vec![
+                (Fp::new(7), vec![cell.clone()]),
+                (Fp::new(7), vec![cell; width]),
+            ],
+            binding: RowBinding::Keyed(vec!["common".into(), "unmatched".into()]),
+        }
+    }
+
+    fn shape_error(holder: &str, index: usize) -> MpcError {
+        MpcError::Protocol(format!("holder {holder} expected arity 1 at row {index}"))
+    }
+
+    #[test]
+    fn constructor_checks_payload_arity_for_every_row() {
+        for width in [0, 2] {
+            for index in [0, 1] {
+                let mut bad = input("constructor", width);
+                bad.rows.swap(index, 1);
+                assert_eq!(bad.check_shape(), Err(shape_error("constructor", index)));
+                assert_eq!(
+                    BatchedHiddenInput::new(bad.holder, bad.payload_vars, bad.rows, bad.binding)
+                        .unwrap_err(),
+                    shape_error("constructor", index),
+                );
+            }
+        }
+        let valid = input("valid", 1);
+        assert!(BatchedHiddenInput::new(
+            valid.holder,
+            valid.payload_vars,
+            valid.rows,
+            valid.binding,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn shared_keys_checks_payload_arity_before_drawing() {
+        let backend = ShamirBackend::new_seeded(3, 0xA817).unwrap();
+        for width in [0, 2] {
+            let mut dealer = backend.dealer();
+            let mut reference = backend.dealer();
+            assert_eq!(
+                input("shared", width).shared_keys(&mut dealer).unwrap_err(),
+                shape_error("shared", 1),
+            );
+            assert_eq!(dealer.draw_fp(), reference.draw_fp());
+        }
+    }
+
+    #[test]
+    fn join_entries_check_each_payload_side_before_any_draw() {
+        let backend = ShamirBackend::new_seeded(3, 0xA817).unwrap();
+        let join = HiddenValueJoin::new(backend.clone());
+        for entry in 0..3 {
+            for no_candidates in [false, true] {
+                let mut left = input("left", 0);
+                let mut right = input("right", 2);
+                // The malformed row has no candidate even when row 0 pairs.
+                right.binding = RowBinding::Keyed(vec![
+                    if no_candidates { "different" } else { "common" }.into(),
+                    "right-only".into(),
+                ]);
+                for holder in ["left", "right"] {
+                    let mut source = RecordingSource::new(backend.dealer());
+                    let err = match entry {
+                        0 => join
+                            .batched_join_through(&mut source, &left, &right, 1)
+                            .unwrap_err(),
+                        1 => join
+                            .fully_oblivious_batched_join_through(&mut source, &left, &right, 1)
+                            .unwrap_err(),
+                        _ => join
+                            .fully_oblivious_candidates_and_opened_rows(
+                                &mut source,
+                                &left,
+                                &right,
+                                1,
+                            )
+                            .unwrap_err(),
+                    };
+                    assert!(
+                        source.log.is_empty(),
+                        "payload shape must precede every draw"
+                    );
+                    assert_eq!(err, shape_error(holder, 1));
+                    left.rows[1].1.push(None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn internal_keyed_rows_redact_keys_and_payloads() {
+        let keyed = HiddenKeyedRows {
+            holder: HolderId::new("h"),
+            payload_vars: vec![Variable::new_unchecked("name")],
+            rows: vec![(
+                Fp::new(987_654_321_987),
+                vec![Some(Term::Literal(oxrdf::Literal::new_simple_literal(
+                    "SENTINEL-PAYLOAD-24681357",
+                )))],
+            )],
+        };
+        for rendered in [
+            format!("{keyed:?}"),
+            format!("{keyed:#?}"),
+            format!("{:?}", Some(vec![&keyed])),
+            format!("{:#?}", Some(vec![&keyed])),
+        ] {
+            assert!(!rendered.contains("987654321987"));
+            assert!(!rendered.contains("SENTINEL-PAYLOAD-24681357"));
+            assert!(rendered.contains('h') && rendered.contains("name"));
+            assert!(rendered.contains("row_count"));
+        }
+        assert!(format!("{keyed:?}").contains("row_count: 1"));
     }
 }

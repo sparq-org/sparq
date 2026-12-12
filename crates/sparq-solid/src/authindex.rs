@@ -215,6 +215,16 @@ pub fn triple_principal(agent: &str, client: &str, issuer: &str) -> String {
     format!("urn:sparq:triple?agent={a}&client={c}&issuer={i}")
 }
 
+/// Three-valued outcome of an ACP `noneOf` exception matcher against a session. A
+/// provenance (`acp:CreatorAgent`/`acp:OwnerAgent`) matcher on a resource with no
+/// recorded creator (resp. owner) is `Undecided` rather than `No`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Accepts {
+    Yes,
+    No,
+    Undecided,
+}
+
 #[derive(Debug, Default)]
 struct ConditionalGrant {
     allow: bool,
@@ -267,6 +277,75 @@ struct ConditionalGrant {
 /// assert!(index.accessible(&alice, Mode::Write).is_empty()); // fail-closed
 /// # Ok::<(), String>(())
 /// ```
+/// The auth-view predicate marking a resource whose ACP access-control document the loader
+/// rejected (`<r> auth:withheld true`), covering what is below it too; only the loader emits
+/// it. (WAC uses [`REJECTED_ACL`] and [`ACCEPTED_ACL`] instead.)
+pub(crate) const WITHHELD: &str = "https://sparq.dev/ns/auth#withheld";
+/// The auth-view predicate marking a resource whose own WAC ACL the loader rejected
+/// (`<r> auth:rejectedAcl true`). It governs the resource and everything below it down to
+/// the next resource with an ACL of its own, whether or not those exist yet.
+pub(crate) const REJECTED_ACL: &str = "https://sparq.dev/ns/auth#rejectedAcl";
+/// The auth-view predicate marking a resource whose own WAC ACL the loader accepted
+/// (`<r> auth:acceptedAcl true`), emitted when some ACL was rejected: where the walk up from
+/// a resource to its governing ACL stops.
+pub(crate) const ACCEPTED_ACL: &str = "https://sparq.dev/ns/auth#acceptedAcl";
+
+/// The resources withheld from every grant source.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Withheld {
+    /// ACP: resources (and, for a container, everything below it) whose access-control
+    /// document was rejected.
+    acp: FxHashSet<String>,
+    /// WAC: resources whose own ACL was rejected.
+    rejected_acl: FxHashSet<String>,
+    /// WAC: resources whose own ACL was accepted (only kept when an ACL was rejected).
+    accepted_acl: FxHashSet<String>,
+}
+
+impl Withheld {
+    fn is_empty(&self) -> bool {
+        self.acp.is_empty() && self.rejected_acl.is_empty()
+    }
+
+    /// Whether `graph` (stored or not) is withheld: in or below a withheld ACP resource, or
+    /// governed by a rejected WAC ACL (the nearest one at or above it, as WAC resolves it). An
+    /// access-control document counts as the resource it controls.
+    fn holds(&self, graph: &str) -> bool {
+        // An access-control document is governed through the resource it controls (Control
+        // on that resource reads and writes it); under ACP it is also a resource of its own,
+        // governed by its own access-control resource.
+        let governed = graph
+            .strip_suffix(crate::loader::ACL_SUFFIX)
+            .or_else(|| graph.strip_suffix(crate::loader::ACR_SUFFIX))
+            .unwrap_or(graph);
+        let blocked = |g: &str| {
+            self.acp.contains(g)
+                || g.match_indices('/')
+                    .any(|(i, _)| self.acp.contains(&g[..=i]))
+        };
+        if !self.acp.is_empty() && (blocked(graph) || blocked(governed)) {
+            return true;
+        }
+        let graph = governed;
+        if self.rejected_acl.is_empty() {
+            return false;
+        }
+        let mut cur = graph;
+        loop {
+            if self.rejected_acl.contains(cur) {
+                return true;
+            }
+            if self.accepted_acl.contains(cur) {
+                return false;
+            }
+            match crate::loader::parent_iri(cur) {
+                Some(parent) => cur = parent,
+                None => return false,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AuthIndex {
     /// (principal IRI, mode) → per-graph-ORIGIN → graphs, for simple allow / deny triples.
@@ -294,6 +373,15 @@ pub struct AuthIndex {
     matcher_clients: FxHashMap<String, FxHashSet<String>>,
     /// sq-3jtd.6 — the issuer-dimension twin of `matcher_clients`.
     matcher_issuers: FxHashMap<String, FxHashSet<String>>,
+    /// Provenance (`acp:CreatorAgent`/`acp:OwnerAgent`) matcher instances whose resource
+    /// has no recorded creator (resp. owner): the matcher is UNDECIDED there, neither
+    /// accepting nor rejecting, so a conditional ALLOW that needs the exception decided
+    /// does not apply and a conditional DENY that needs it does
+    /// ([`AuthIndex::cond_applies`]).
+    matcher_undecided: FxHashSet<String>,
+    /// Resources whose access-control document the loader rejected: no grant applies to
+    /// them, whichever source installed it.
+    withheld: Withheld,
 }
 
 impl AuthIndex {
@@ -306,7 +394,7 @@ impl AuthIndex {
     pub fn from_graph(graph: &Graph) -> AuthIndex {
         let mut ix = AuthIndex::default();
         let auth_name = Term::NamedNode(NamedNode::new_unchecked(AUTH_GRAPH));
-        let Some((_, sub)) = graph.named.iter().find(|(n, _)| *n == auth_name) else {
+        let Some(sub) = graph.named_graph(&auth_name) else {
             return ix;
         };
         let mut cond: FxHashMap<String, ConditionalGrant> = FxHashMap::default();
@@ -316,6 +404,21 @@ impl AuthIndex {
                 Term::NamedNode(n) => n.as_str().to_owned(),
                 _ => continue,
             };
+            match p.as_str() {
+                WITHHELD => {
+                    ix.withheld.acp.insert(subj);
+                    continue;
+                }
+                REJECTED_ACL => {
+                    ix.withheld.rejected_acl.insert(subj);
+                    continue;
+                }
+                ACCEPTED_ACL => {
+                    ix.withheld.accepted_acl.insert(subj);
+                    continue;
+                }
+                _ => {}
+            }
             if let Some((mode, is_allow)) = Mode::from_pred(p.as_str()) {
                 if let Term::NamedNode(g) = &t[2] {
                     let map = if is_allow { &mut ix.allow } else { &mut ix.deny };
@@ -345,6 +448,11 @@ impl AuthIndex {
                             set.insert(o.as_str().to_owned());
                         }
                     }
+                    // The third truth value: this instance's resource has no recorded
+                    // creator/owner of the matcher's kind (the object names the kind).
+                    "https://sparq.dev/ns/solidx#provUndecided" => {
+                        ix.matcher_undecided.insert(subj);
+                    }
                     _ => {}
                 }
                 continue;
@@ -371,7 +479,28 @@ impl AuthIndex {
             let origin = g.graph.as_ref().map(|n| crate::loader::iri_origin(n.as_str()).to_owned()).unwrap_or_default();
             ix.cond.entry(origin).or_default().push(g);
         }
+        // Withheld resources get no grant from any source; denies stay.
+        if !ix.withheld.is_empty() {
+            let withheld = std::mem::take(&mut ix.withheld);
+            let open = |g: &NamedNode| !withheld.holds(g.as_str());
+            for buckets in ix.allow.values_mut() {
+                for graphs in buckets.values_mut() {
+                    graphs.retain(open);
+                }
+            }
+            for grants in ix.cond.values_mut() {
+                grants.retain(|g| !g.allow || g.graph.as_ref().is_none_or(open));
+            }
+            ix.withheld = withheld;
+        }
         ix
+    }
+
+    /// Whether `graph` is withheld: its access-control document, or a container's above
+    /// it, was rejected, so no grant applies to it whatever its source.
+    #[cfg_attr(not(feature = "odrl-bridge"), allow(dead_code))]
+    pub(crate) fn is_withheld(&self, graph: &str) -> bool {
+        self.withheld.holds(graph)
     }
 
     /// The session's agent-dimension principals (most-specific last).
@@ -415,15 +544,39 @@ impl AuthIndex {
 
     /// Does `matcher` accept this session? (Used for ACP noneOf exceptions: an
     /// accepting exception matcher suppresses the conditional grant.)
-    fn matcher_accepts(&self, matcher: &str, s: &Session) -> bool {
-        let agent_ok = match self.matcher_agents.get(matcher) {
-            None => false, // no accept-set materialized -> cannot accept
+    ///
+    /// Three-valued, and the AGENT dimension is decided ONCE for the whole matcher,
+    /// jointly over all of its `acp:agent` alternatives — `acp:CreatorAgent`,
+    /// `acp:OwnerAgent` and concrete WebIDs together — as a three-valued OR, because ACP
+    /// values within one attribute are disjunctive. `matcher_agents` already holds the
+    /// union of the alternatives that ARE decided for this resource (a recorded creator or
+    /// owner, plus the matcher's own concrete/lattice values), and `matcher_undecided`
+    /// holds the matcher iff ANY of its alternatives is undecided there. So: `Yes` if some
+    /// alternative accepts the session; `Undecided` if none accepts but some alternative is
+    /// undecided; `No` only when every alternative is decided and none accepts. A matcher
+    /// mixing a recorded creator with an unrecorded owner is therefore `Undecided` for a
+    /// session that is not that creator — never `No`.
+    ///
+    /// The client and issuer dimensions are conjunctive with the agent one and always
+    /// decided, so a session they reject makes the whole matcher `No` whatever the agent
+    /// dimension says.
+    fn matcher_accepts(&self, matcher: &str, s: &Session) -> Accepts {
+        let agent_accepts = match self.matcher_agents.get(matcher) {
+            None => false, // no decided alternative accepts (the set may not exist at all)
             Some(set) => {
                 set.contains(PUBLIC)
                     || s.agent
                         .map(|a| set.contains(AUTHENTICATED) || set.contains(a))
                         .unwrap_or(false)
             }
+        };
+        // The joint three-valued OR over the matcher's agent alternatives.
+        let agent = if agent_accepts {
+            Accepts::Yes
+        } else if self.matcher_undecided.contains(matcher) {
+            Accepts::Undecided
+        } else {
+            Accepts::No
         };
         let client_ok = match self.matcher_clients.get(matcher) {
             None => false,
@@ -438,7 +591,10 @@ impl AuthIndex {
                 set.contains(ANY_ISSUER) || s.issuer.map(|i| set.contains(i)).unwrap_or(false)
             }
         };
-        agent_ok && client_ok && issuer_ok
+        if !(client_ok && issuer_ok) {
+            return Accepts::No;
+        }
+        agent
     }
 
     /// Does a conditional grant's (agent, client, issuer) head apply to this session,
@@ -453,11 +609,20 @@ impl AuthIndex {
         let client_ok = g.client == ANY_CLIENT || s.client == Some(g.client.as_str());
         let issuer_ok = g.issuer == ANY_ISSUER || s.issuer == Some(g.issuer.as_str());
         let window_ok = window_admits(g.not_before.as_deref(), g.not_after.as_deref(), s.now);
-        agent_ok
-            && client_ok
-            && issuer_ok
-            && window_ok
-            && !g.except.iter().any(|m| self.matcher_accepts(m, s))
+        if !(agent_ok && client_ok && issuer_ok && window_ok) {
+            return false;
+        }
+        let mut undecided = false;
+        for m in &g.except {
+            match self.matcher_accepts(m, s) {
+                Accepts::Yes => return false,
+                Accepts::Undecided => undecided = true,
+                Accepts::No => {}
+            }
+        }
+        // An undecided exception leaves the grant itself undecided: an ALLOW that needs
+        // the exception decided does not apply, a DENY that needs it does.
+        !undecided || !g.allow
     }
 
     /// The sorted, deduplicated graph set this session may access in `mode`:
@@ -579,16 +744,27 @@ impl AuthIndex {
         self_conds == other_conds
     }
 
-    /// Returns `true` iff `matcher_agents`, `matcher_clients`, and `matcher_issuers` are
-    /// identical between `self` and `other`. These matcher maps are **not** origin-bucketed:
-    /// a change in any matcher can affect conditional-grant outcomes in any origin, so a
-    /// matcher difference triggers full cache invalidation in `reindex_with` (the
-    /// diff-based approach falls back to `Full` when matchers change).
+    /// Returns `true` iff every piece of matcher state [`AuthIndex::matcher_accepts`]
+    /// reads — `matcher_agents`, `matcher_clients`, `matcher_issuers` AND
+    /// `matcher_undecided` — is identical between `self` and `other`. These matcher maps
+    /// are **not** origin-bucketed: a change in any matcher can affect conditional-grant
+    /// outcomes in any origin, so a matcher difference triggers full cache invalidation in
+    /// `reindex_with` (the diff-based approach falls back to `Full` when matchers change).
     /// sq-b7k7u fix.
+    ///
+    /// `matcher_undecided` belongs here for the same reason the accept-sets do: a write
+    /// can leave every accept-set and every conditional-grant head untouched and change
+    /// only whether a provenance matcher instance is undecided (e.g. an `.acr` that adds
+    /// `acp:agent acp:CreatorAgent` to an existing `acp:OwnerAgent` matcher on a resource
+    /// with no recorded creator). That flips `matcher_accepts` from `No` to `Undecided`
+    /// and so flips the decision, with nothing else in the index moving — omitting it
+    /// leaves a warmed session answering from a cache the write should have dropped.
     pub(crate) fn matchers_eq(&self, other: &AuthIndex) -> bool {
         self.matcher_agents == other.matcher_agents
             && self.matcher_clients == other.matcher_clients
             && self.matcher_issuers == other.matcher_issuers
+            && self.matcher_undecided == other.matcher_undecided
+            && self.withheld == other.withheld
     }
 
     /// Whether the auth view explicitly denies `mode` on `graph` to this session: a deny

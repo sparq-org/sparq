@@ -5,7 +5,7 @@
 # NON-merge-queue lane modelled on site-e2e.yml / js.yml. It validates the things a dev box
 # without the webview system libraries (webkit2gtk / WebView2 / WKWebView) cannot:
 #   1. the shared framework-agnostic TS client (packages/sparq-client) typechecks,
-#   2. the site still builds AND typechecks (next lint + tsc) consuming that shared package,
+#   2. the site still builds AND typechecks (ESLint CLI + tsc) consuming that shared package,
 #   3. the Tauri crate (gui/src-tauri) compiles + clippies CLEAN against the real engine, on
 #      EVERY desktop platform the release matrix ships (macOS / Linux x64 + arm64 / Windows).
 #
@@ -92,6 +92,8 @@ concurrency:
 
 jobs:
   shared-client:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: shared TS client typecheck
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -101,7 +103,7 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -120,6 +122,8 @@ jobs:
         run: npm test
 
   site-with-shared-client:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: site build + typecheck (consuming @sparq/client)
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -141,7 +145,7 @@ jobs:
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -206,6 +210,8 @@ jobs:
   # (no `advisory` keyword): it is TS + a static export, fully reproducible on a Linux runner
   # without any webview system libraries, so a break here is a real regression.
   gui-app:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "operational GUI frontend (build + lint + typecheck, both targets)"
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -227,7 +233,7 @@ jobs:
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -330,6 +336,8 @@ jobs:
   # PATH SCOPE: gui/** + packages/** (changes to the shared @sparq/client can affect the frontend).
   # The job is NOT in the `merge_group` event; it carries no advisory-registry entry.
   gui-mock-ipc:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI Playwright mocked-IPC lane"
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -349,7 +357,7 @@ jobs:
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -427,6 +435,8 @@ jobs:
   # is diagnostic and stays in `tauri-e2e`, where webkit2gtk is actually installed; the script
   # exits 0 when those tools are absent, so the regression guard runs cleanly here.
   gui-hermetic-guards:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI hermetic guards (browserName tripwire + no-sleep-gate)"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -459,6 +469,8 @@ jobs:
   # release matrix cannot drift. macOS/Windows ship their webview (WKWebView / WebView2) with
   # the OS, so only the Linux rows install the webkit2gtk system libraries.
   tauri-build:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI build + clippy (${{ matrix.label }}, advisory)"
     runs-on: ${{ matrix.os }}
     continue-on-error: true
@@ -467,13 +479,13 @@ jobs:
       # Do not let one platform's failure cancel the others — each row is independent
       # diagnostic signal while the leg is advisory.
       fail-fast: false
+      # A pull request builds the x64 Linux row only; the macOS, Windows and arm64 rows run on
+      # the push to main (and on dispatch). They are advisory, so a PR never waited on them, and
+      # they were most of this workflow's runner time.
       matrix:
-        include:
-          - { os: macos-14, label: arm64-darwin }
-          - { os: macos-15-intel, label: x64-darwin }
-          - { os: ubuntu-latest, label: x64-linux }
-          - { os: ubuntu-24.04-arm, label: arm64-linux }
-          - { os: windows-latest, label: win-x64 }
+        include: ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"os":"ubuntu-latest","label":"x64-linux"}]'
+          || '[{"os":"macos-14","label":"arm64-darwin"},{"os":"macos-15-intel","label":"x64-darwin"},{"os":"ubuntu-latest","label":"x64-linux"},{"os":"ubuntu-24.04-arm","label":"arm64-linux"},{"os":"windows-latest","label":"win-x64"}]') }}
     defaults:
       run:
         working-directory: gui/src-tauri
@@ -594,7 +606,7 @@ jobs:
   #
   # STABILIZATION (research/web-gui-test-program.md §5.3):
   #   * tauri-driver PINNED to 2.0.6 (compatible with Tauri 2.11.x on this workspace).
-  #   * WebKitWebDriver: installed from the runner's webkit2gtk-driver apt package (intentionally
+  #   * WebKitWebDriver: installed from the runner's webkitgtk-webdriver apt package, formerly webkit2gtk-driver (intentionally
   #     matched to the runner image's webkit2gtk; its version is logged in CI for debugging).
   #   * xvfb-run --auto-servernum (already present; a virtual display is mandatory on Linux).
   #   * workers=1: the smoke is a single-process script (no parallelism; inherent).
@@ -613,6 +625,8 @@ jobs:
   # DELETING the registry entry. #3773: only the environment-coupled webview work is
   # legitimately advisory here — the two hermetic guards were hoisted out.
   tauri-e2e:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: "GUI tauri-driver e2e (Linux, advisory)"
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -623,7 +637,7 @@ jobs:
       - name: Install Tauri system dependencies (+ WebKitWebDriver, xvfb)
         run: |
           sudo apt-get update
-          # webkit2gtk-driver provides WebKitWebDriver, the WebDriver server tauri-driver
+          # webkitgtk-webdriver (formerly webkit2gtk-driver) provides WebKitWebDriver, the WebDriver server tauri-driver
           # proxies on Linux. The version is intentionally matched to the runner image's
           # webkit2gtk (pinned by the runner; see version-check step below).
           # xvfb gives the headless runner a virtual display for the webview.
@@ -635,7 +649,7 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
-            webkit2gtk-driver \
+            webkitgtk-webdriver \
             dbus-x11 \
             xvfb
 
@@ -662,7 +676,7 @@ jobs:
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -757,7 +771,7 @@ jobs:
       # Both attempt-1/ and attempt-2/ subdirs are captured by the glob below.
       - name: Upload failure artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tauri-e2e-artifacts-${{ github.run_attempt }}
           path: gui/e2e/artifacts/
@@ -790,7 +804,7 @@ jobs:
             libappindicator3-dev \
             librsvg2-dev \
             patchelf \
-            webkit2gtk-driver \
+            webkitgtk-webdriver \
             dbus-x11 \
             xvfb
 
@@ -812,7 +826,7 @@ jobs:
           shared-key: site-wasm
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -885,7 +899,7 @@ jobs:
 
       - name: Upload probe failure artifacts
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tauri-e2e-probe-artifacts
           path: gui/e2e/artifacts/

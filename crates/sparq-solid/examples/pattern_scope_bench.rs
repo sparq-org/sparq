@@ -54,8 +54,8 @@ fn main() {
             None,
         )]);
         let scopes: FxHashMap<Term, GraphScope> = store
-            .graph
-            .named
+            .graph()
+            .named()
             .iter()
             .map(|(name, _)| (name.clone(), deny.clone()))
             .collect();

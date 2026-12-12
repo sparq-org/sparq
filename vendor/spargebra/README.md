@@ -15,6 +15,10 @@ The emitted tree is based on [SPARQL 1.1 Query Algebra](https://www.w3.org/TR/sp
 
 The API entry point for SPARQL queries is the [`Query`] struct and the API entry point for SPARQL updates is the [`Update`] struct.
 
+Query consumers that lower property paths themselves can use
+`SparqlParser::with_preserved_path_sequences()` to retain sequence expressions
+in the algebra. The standard parser expands top-level sequences into graph patterns.
+
 Support for [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) is also available behind the `sparql-12` feature.
 
 This crate is intended to be a building piece for SPARQL implementations in Rust like [Oxigraph](https://oxigraph.org).

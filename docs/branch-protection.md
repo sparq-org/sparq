@@ -17,7 +17,7 @@ There is exactly **one** required status check (maintainer decision, 2026-10-05)
 
 | Required check | Workflow | What it covers |
 |---|---|---|
-| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | clippy `-D warnings`, nextest + doctests on the core crates, and the W3C SPARQL conformance ratchet. The `ci-fast` job is an ordinary `needs:` aggregator over those three jobs — no cross-workflow polling. |
+| **`ci-fast`** | [`.github/workflows/ci-fast.yml`](../.github/workflows/ci-fast.yml) | Clippy `-D warnings`, nextest and doctests for the core crates and sparq-reason, and the W3C SPARQL conformance ratchet. The lint job also checks unsafe register locations and counts on PRs changing `crates/**/*.rs`, the register, snapshot, checker or its workflows, and on every non-PR run. The detached evaluator docs job builds rustdoc with `-D warnings` for `phase-cycles` and all features and checks generated adapter links when evaluator inputs change or the diff is uncertain. The `ci-fast` job requires success from each of these jobs through `needs`. |
 
 `strict_required_status_checks_policy` is `false` (PRs need not be rebased onto `main`
 before merging). `ci-fast` also runs on `merge_group`, so it works with or without the
@@ -30,21 +30,32 @@ not on pull requests:
 
 | Workflow | When it runs |
 |---|---|
-| `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, mutants, geiger, container smoke) | nightly + `workflow_dispatch` |
+| `ci.yml` (full workspace build/test, wasm, MSRV, all conformance ratchets, coverage, mutants, geiger, container smoke) | nightly + `workflow_dispatch`; the mutants sweep runs on the Saturday tick, or on dispatch with `-f mutation_sweep=true` |
 | `feature-matrix.yml` (opt-in feature legs) | nightly + `workflow_dispatch` |
 | `fuzz.yml` (cargo-fuzz + differential smoke) | nightly + `workflow_dispatch` |
 | `formal-verification.yml` (Kani `pr_gate` suites) | nightly + `workflow_dispatch` |
 | `supply-chain.yml` (cargo-deny, cargo-vet, SBOM, VEX) | push to `main` + nightly + `workflow_dispatch` |
 | `bench.yml` (benchmarks + regression ratchet) | push to `main` + nightly + `workflow_dispatch` + PRs labelled `bench` |
 | `nightly-full-sweep.yml` (site a11y / full-surface visual / cross-browser, tauri smoke) | nightly + `workflow_dispatch` |
+| `datalog-souffle.yml` (stratified-Datalog differential against a pinned Soufflé binary, run with `SPARQ_DATALOG_SOUFFLE_REQUIRED=1` so a missing binary fails instead of skipping) | nightly + `workflow_dispatch` |
 | `container-scan.yml`, `vectorized-feature-off.yml` | push to `main` (path-filtered) + `workflow_dispatch` (container-scan also nightly) |
 
 To run a heavy suite on a branch before merging, dispatch it on that branch, e.g.
 `gh workflow run ci.yml --ref <branch>`. **Add the `bench` label to a PR to run
 Benchmarks against `main`.**
 
+Only `bench.yml` subscribes to PR label events (additions only). An unrelated label
+skips its jobs and uses a unique concurrency group so it cannot cancel a benchmark
+run. The heavy suites (`ci.yml`, `feature-matrix.yml`, `fuzz.yml` and
+`vectorized-feature-off.yml`) have no PR trigger; use dispatch or their scheduled
+runs, where configured. None of these jobs is required, so skipped runs cannot
+shadow the required `ci-fast` check.
+
 Lightweight path-filtered PR workflows (docs-quality, js, python, gui, actionlint, …)
 still run on pull requests where their paths change; they report but do not block.
+The heavier ones (js, python, gui, the zk lanes, site e2e/visual, lws, notation3tests,
+xpath-differential, vectors-aarch64) skip draft PR heads and run when the PR is marked
+ready for review; `ci-fast` runs on drafts as before.
 Jobs whose name carries an `advisory`/`informational` token must be declared in
 [`.github/advisory-registry.json`](../.github/advisory-registry.json)
 (`scripts/check-advisory-registry.py` keeps names and declarations in sync).

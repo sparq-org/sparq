@@ -365,10 +365,12 @@ The opt-in `sparq-deterministic-paths` feature also lowers fixed-length path
 intermediates into checked monotonic `#sparq-path#` blank-node patterns, on native
 and guest targets. These are existential query variables, excluded from
 `SELECT *`; they are not generated RDF data. The leading `#` cannot be written
-in a source blank-node label, allowing the exact evaluator to admit only these
-internal patterns while rejecting source blank nodes. Normal parser builds keep
-the upstream allocator. The detached evaluator enables this feature explicitly;
-its internal algebra is for execution, not a portable SPARQL text serialization.
+in a source blank-node label, allowing the exact evaluator to distinguish
+internal patterns from source blank nodes. The parser reserves a legal label
+prefix absent from the source. SPARQL serialization uses the reserved label
+without the internal marker, including for CONSTRUCT and UPDATE. Normal parser
+builds keep the upstream allocator. The detached evaluator enables this feature
+explicitly.
 
 The opt-in `sparq-deterministic-blank-nodes` feature (enabled by sparq-engine's
 `deterministic-blank-nodes`) replaces random labels for anonymous nodes (`[]`,
@@ -388,3 +390,10 @@ The engine's `ebv_dialects` tests cover label retention, declarations in comment
 and literals, explicit conflicts, nested evaluation and metadata-preserving
 integration paths. This is local API plumbing for scoped EBV rules, not a full
 SPARQL 1.2 implementation or an upstream audit claim.
+
+## 13. Ordered parser collections on the zkVM target
+
+On `target_os = "zkvm"`, private parser maps use `BTreeMap`. Parser sets use
+a fixed-key hasher because oxrdf blank nodes do not implement `Ord`.
+This avoids host-seeded hash initialization during guest parsing.
+Native builds retain the upstream collection types and public parser signatures.

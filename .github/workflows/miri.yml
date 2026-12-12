@@ -203,7 +203,7 @@ jobs:
       # nextest = the process-per-test runner (see THE FIX above). Same pinned installer
       # action + tool the ci.yml test shards use.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: nextest
       - name: Cache cargo + target
@@ -287,3 +287,8 @@ jobs:
         run: cargo +nightly-2026-06-11 miri setup
       - name: cargo miri test --doc
         run: cargo +nightly-2026-06-11 miri test -p sparq-core --doc
+      - name: Owned store-file open under Miri
+        run: >-
+          cargo +nightly-2026-06-11 miri test -p sparq-core
+          --no-default-features --features mmap --lib
+          backing::tests::owned_open_miri -- --exact

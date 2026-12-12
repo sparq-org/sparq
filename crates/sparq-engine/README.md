@@ -34,9 +34,9 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
-  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) applies captured IRI/literal bindings before domain subtraction; unresolved shapes retain native practical behavior.
-  Nullable paths preserve constant seeds and variable node domains. Substitution admits
-  only positive shapes with locally bound FILTERs; scope-sensitive shapes and triple-term endpoints use potentially more expensive ordinary evaluation. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
+  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
+  Nullable paths preserve constant seeds and variable node domains. Path substitution admits
+  positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
   arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
@@ -54,14 +54,14 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Custom functions** — register Rust closures under function IRIs; see [`docs/extension-functions.md`](../../docs/extension-functions.md).
 - **Custom aggregates + window functions** *(opt-in `window-functions`, OFF by default)* —
   `CustomAggregateRegistry`, `window::apply_window` and `query_over` add named aggregates,
-  ranking/offset/aggregate windows and frames. Inline `OVER`/`WINDOW` is a **non-standard**
-  source rewrite confined to `query_over`; ordinary `query`/`ask` retain standard syntax.
-  See the [query guide](../../skills/sparql-query/SKILL.md) and rustdoc for supported forms.
+  ranking/offset/aggregate windows and frames. Window `ORDER BY` compares valid numeric
+  keys by value to determine peers. For **non-standard** inline `OVER`/`WINDOW` syntax,
+  use `query_over` or `query_over_with_budget` ([query guide](../../skills/sparql-query/SKILL.md)).
 - **Parameterized prepared queries** *(opt-in `params`, OFF by default)* —
-  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` bind typed values through
-  algebra rewriting, preventing bound data from altering query syntax. Unknown placeholders,
-  binder outputs and invalid term positions fail closed. The opt-in `templates` feature
-  adds named typed-JSON templates. [Query/update examples and restrictions](../../skills/sparql-query/SKILL.md).
+  `PreparedQuery::bind(name, oxrdf::Term)` / `PreparedUpdate::bind` substitute typed
+  values into algebra and reject unknown placeholders, binder outputs and invalid
+  term positions. `PreparedQuery::parse_with_transform` runs after binding and before
+  optimization. Capacity checks use the transformed, unoptimized algebra. [Query guide](../../skills/sparql-query/SKILL.md).
 - **Query-result cache** *(opt-in `result-cache`, OFF by default)* — bounded LRU
   `cache::ResultCache` keys SELECT/ASK by query algebra, caller graph version and resolved EBV semantics. The caller must advance its `u64` version on every mutation; `is_cacheable` rejects volatile functions,
   SERVICE and custom functions/aggregates. [Cache contract](../../skills/sparql-query/SKILL.md).
@@ -102,7 +102,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **Equality-FILTER value join** *(opt-in `value-join` feature, OFF by default)* — pattern components glued only by a `FILTER(?a = ?b)` equality join on a per-term-class **value** key (SPARQL `=` is value equality, not term identity) instead of cross-product-then-filter, with the original FILTER re-applied as the exact recheck (the `sq-lr2ii` high-precision-decimal class stays exact) and temporals/triple terms paired by the exact evaluator; anything not provably eligible declines to the verbatim plan. Result-identical (kill-switch differentials + an independent oracle); off, zero code compiles, no new deps.
 - **Vector-at-a-time columnar dispatch** *(opt-in `vectorized` feature, OFF by default)* — FILTER and aggregate operators use a columnar path for ≥ 256-row batches; the hybrid tri-mask delegates tie/unknown lanes to the scalar path (byte-identical). I5 probe counters (`reset_stats`/`stats_snapshot`/`VecStats`) are test-facing only. Off, zero code compiles, no new deps.
 - **Id-level term-identity FILTER fast path** *(opt-in `id-filter-fastpath` feature, OFF by default)* — a compiled `=`/`!=` over operands a static analysis proves non-literal (subject/predicate-only variables, constant IRIs, and — via a snapshot-aware predicate-range check — an object of a constant predicate whose object column has NO literals in the current store snapshot, the SP2Bench `dc:creator`/q08/q12b shape) is decided by dictionary-id (in)equality, and equal ids of ANY kind short-circuit `=` true (canonicalising dict → sameTerm), skipping the per-row term materialisation. The predicate-range verdict is re-checked against the LIVE graph every evaluation, so an UPDATE inserting a literal object simply declines the next query (never cross-snapshot). Unequal-id literals (numeric-promotion, the `sq-lr2ii` class) and possible type-errors fall through to the exact path. Result-identical (differential vs the exact oracle); off, no new deps.
-- **Characteristic-set anchor-incidence prune** *(opt-in `cs-anchor-incidence` feature, OFF by default)* — the DISTINCT predicate-projection semijoin (`SELECT DISTINCT ?p WHERE { anchor UNION probe }`, SP2Bench q09) precomputes, per anchor join position, the SET of predicates that relate SOME anchor member, so a candidate predicate absent from that set is pruned by an O(1) membership test instead of a large no-hit clipped block scan. Result-identical (the set only prunes provably-empty existence checks; differential vs the exact scan); conservatively declines on a graph with a pending-update overlay; off, zero code compiles, no new deps.
+- **Characteristic-set anchor-incidence prune** *(opt-in `cs-anchor-incidence` feature, OFF by default)* — for a DISTINCT predicate projection such as `SELECT DISTINCT ?p WHERE { ?person a :Person . ?person ?p :target }`, the semijoin skips predicate blocks with no matching anchor member. A constant subject or object restricts both the incidence set and the exact block scan. The cache is local to one pushdown and distinguishes each bound position and term. Pending updates or missing index orders fall back to exact evaluation. No new dependencies.
 - **Lazy top-k string sort key** *(opt-in `topk-lazy-strkey` feature, OFF by default)* — an `ORDER BY` on a plain `xsd:string` column with a `LIMIT` builds a zero-allocation id-carrying sort key (compared via the literal's zero-copy value bytes) instead of reconstructing + re-allocating the literal value per input row, so a top-k over a large scan pays no key allocation for the rows it discards. Byte-identical output (a full-output differential + W3C ORDER BY conformance); off, zero code compiles, no new deps.
 - **Audited cancellation pointer boundary** — the executor keeps its thread-local/rayon budget snapshot `Copy` with a non-owning cancellation pointer; a lifetime-bound guard keeps the caller's `Arc<AtomicBool>` alive through scoped worker joins, restores the previous budget scope on return or unwind, and clears the pointer when the outermost scope exits. The four `unsafe` sites are listed in the workspace unsafe register.
 - **SELECT-JSON entry cancellation** — a budget already expired or cancelled at evaluator entry refuses before scanning, queuing Rayon work, or emitting a header. Budgets that trip during evaluation retain the cooperative checks and error behavior.

@@ -16,26 +16,86 @@
 //! without a schema change.
 
 use serde::{Deserialize, Serialize};
-use sparq_zk::field::{field_from_hex_str, field_to_hex, Fr};
+use sparq_zk::field::{field_from_hex_str_strict, field_to_hex, Fr};
 // sq-h8rg (HolderPoP T2): the holder-key digest from the T1 message
 // family (`commitment_message_with_holder`) is computed via `holder_key_digest`;
 // the attested-holder-binding schema below wires it through the manifest.
 use sparq_zk::sig::{holder_key_digest, public_key_from_hex, HolderKeyError, PublicKey};
 
-/// Field element rendered as `0x`-prefixed 64-nibble hex — the same
-/// representation `<urn:sparq:zk>` registry literals use, so commitments and
-/// term encodings round-trip through the manifest verbatim.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Field hex with equality by field element and a canonical serialized form.
+/// Deserialization preserves input text; malformed or out-of-range text compares
+/// by raw spelling and is refused by [`Self::to_field`].
+#[derive(Debug, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct FieldHex(pub String);
+
+impl PartialEq for FieldHex {
+    fn eq(&self, other: &Self) -> bool {
+        match (self.to_field(), other.to_field()) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.0 == other.0,
+        }
+    }
+}
+
+impl Eq for FieldHex {}
+
+impl Serialize for FieldHex {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.canonical())
+    }
+}
 
 impl FieldHex {
     pub fn from_field(f: &Fr) -> Self {
         FieldHex(field_to_hex(f))
     }
-    /// Parse back to a field element. `None` if the hex is malformed.
+    /// Parse back to a field element, refusing malformed or out-of-range hex.
     pub fn to_field(&self) -> Option<Fr> {
-        field_from_hex_str(&self.0)
+        field_from_hex_str_strict(&self.0)
+    }
+    /// Canonical hex for a field element, or the original text if it is invalid.
+    /// Use this representation for string-keyed field sets and maps.
+    pub fn canonical(&self) -> String {
+        self.to_field().map(|f| field_to_hex(&f)).unwrap_or_else(|| self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod field_hex_tests {
+    use super::*;
+
+    #[test]
+    fn field_hex_values_and_wire_form() {
+        let canonical = FieldHex::from_field(&Fr::from(0xabcu64));
+        for text in ["abc", "0x0ABC", "0Xabc"] {
+            let h: FieldHex = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+            assert_eq!(h.0, text, "deserialization preserves spelling");
+            assert_eq!(h, canonical);
+            assert_eq!(h.canonical(), canonical.0);
+            assert_eq!(serde_json::to_string(&h).unwrap(), format!("\"{}\"", canonical.0));
+            let round_trip: FieldHex = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+            assert_eq!(round_trip, h);
+            assert_eq!(round_trip.0, canonical.0);
+        }
+        assert_ne!(canonical, FieldHex("0xabd".into()));
+        assert_eq!(FieldHex("0x0".into()), FieldHex::from_field(&Fr::from(0u64)));
+        let invalid = ["bad hex", "BAD HEX", "0xz", "0xZ",
+            "30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001"];
+        for (i, text) in invalid.iter().enumerate() {
+            let h = FieldHex((*text).into());
+            assert_eq!(h, h.clone());
+            assert_eq!(h.to_field(), None);
+            assert_eq!(h.canonical(), *text);
+            assert_ne!(h, canonical);
+            assert_ne!(h, FieldHex("0".into()));
+            for other in &invalid[i + 1..] {
+                assert_ne!(h, FieldHex((*other).into()));
+            }
+            let json = serde_json::to_string(&h).unwrap();
+            assert_eq!(json, format!("\"{text}\""));
+            assert_eq!(serde_json::from_str::<FieldHex>(&json).unwrap().0, *text);
+        }
     }
 }
 
@@ -683,6 +743,24 @@ pub enum CircuitId {
     /// `scan_k{k}_n{n}_r{r}` — a BGP triple-pattern scan over `k` graphs,
     /// `n` slots/graph, `r` disclosed rows.
     Scan { k: u32, n: u32, r: u32 },
+    /// Component-witnessed V2 scan; only `(1, 16, 4)` is compiled.
+    #[cfg(feature = "dual-leaf")]
+    ScanV2Dl {
+        #[serde(with = "v2_one")]
+        k: u32,
+        #[serde(with = "v2_sixteen")]
+        n: u32,
+        #[serde(with = "v2_four")]
+        r: u32,
+    },
+    /// Component-witnessed V2 join; only `(16, 16)` is compiled.
+    #[cfg(feature = "dual-leaf")]
+    JoinEqV2Dl {
+        #[serde(with = "v2_sixteen")]
+        n_a: u32,
+        #[serde(with = "v2_sixteen")]
+        n_b: u32,
+    },
     /// `filter_int_d{d}` — hidden xsd:integer FILTER with `d` decimal digits.
     FilterInt { d: u32 },
     /// `filter_f64_d{d}` — MANIFEST-COMPOSABLE hidden xsd:double FILTER with `d`
@@ -741,8 +819,8 @@ pub enum CircuitId {
     /// (no `[u8; D]` witness), so the per-`d` family collapses to ONE member per
     /// datatype class and the member selection no longer leaks `ceil(log10(value))`.
     ///
-    /// LEGAL ONLY against the `DualLeafV1` commitment method (and the
-    /// feature-gated `ValueOnlyV1` research dial) — a graph committed
+    /// LEGAL ONLY against the dual-leaf commitment methods `DualLeafV1` /
+    /// `DualLeafV2` (and the feature-gated `ValueOnlyV1` research dial) — a graph committed
     /// `string-canonical` has no `value_component`, so this member is unprovable
     /// against it. The `(method, circuit)` legality is enforced FAIL-CLOSED by
     /// [`crate::dispatch`] (sq-cfmv).
@@ -764,8 +842,9 @@ pub enum CircuitId {
     /// CANONICALISES the IEEE bits (`-0.0` → `+0.0`; any NaN → the canonical qNaN)
     /// before forming `value_component`, so two bit-distinct but
     /// SPARQL-numerically-equal terms collapse to ONE value handle. DIGIT-COUNT-FREE
-    /// (one member per datatype class). LEGAL ONLY against `DualLeafV1` / the
-    /// `ValueOnlyV1` research dial — fail-closed via `crate::dispatch`.
+    /// (one member per datatype class). LEGAL ONLY against `DualLeafV1` /
+    /// `DualLeafV2` / the `ValueOnlyV1` research dial — fail-closed via
+    /// `crate::dispatch`.
     ///
     /// DOCUMENTED RISK: carries the INV-VL downgrade (value↔lexical agreement is
     /// trusted-issuer-honesty, not machine-enforced; #769 accepted, CR-G8 / sq-qhy4).
@@ -786,7 +865,8 @@ pub enum CircuitId {
     /// never collide a value at another. DIGIT-COUNT-FREE AND scale-agnostic (ONE
     /// compiled member serves every scale — the scale lives in the public input),
     /// unlike the blake3 `FilterDecimal { id, fd }` family. LEGAL ONLY against
-    /// `DualLeafV1` / `ValueOnlyV1` — fail-closed via `crate::dispatch`.
+    /// `DualLeafV1` / `DualLeafV2` / `ValueOnlyV1` — fail-closed via
+    /// `crate::dispatch`.
     ///
     /// DOCUMENTED RISK: carries the INV-VL downgrade (CR-G8 / sq-qhy4). NOT
     /// externally audited; no soundness / privacy claim.
@@ -817,8 +897,8 @@ pub enum CircuitId {
     /// The hookable DOMAIN (strict XSD-canonical `Z`-timezoned lexicals only) is
     /// the host's §13.4 fail-closed predicate, not an in-circuit check — the same
     /// division of labour the decimal member uses for its canonical fraction width.
-    /// LEGAL ONLY against `DualLeafV1` / `ValueOnlyV1` — fail-closed via
-    /// `crate::dispatch`.
+    /// LEGAL ONLY against `DualLeafV1` / `DualLeafV2` / `ValueOnlyV1` —
+    /// fail-closed via `crate::dispatch`.
     ///
     /// DOCUMENTED RISK: carries the INV-VL downgrade, and the whole §13 rule set is
     /// itself an OPEN external-audit obligation (CR-G8 / sq-qhy4). NOT externally
@@ -827,6 +907,31 @@ pub enum CircuitId {
     // (`dual-leaf`), research-grade, NOT externally audited.
     #[cfg(feature = "dual-leaf")]
     FilterValueDlDateTime,
+    /// `filter_value_dl_bool` — DUAL-LEAF BIT-DOMAIN value-lane FILTER over a
+    /// committed `xsd:boolean`, the dedicated boolean sibling of
+    /// [`Self::FilterValueDl`].
+    ///
+    /// Its PUBLIC layout is byte-for-byte the integer member's, and it
+    /// additionally constrains BOTH the witnessed `VALUE_HOOK` and the public
+    /// `bound` to the bit domain `{0, 1}` in-circuit
+    /// (`hook * (hook - 1) == 0`, `bound * (bound - 1) == 0`). That is why it is a
+    /// SEPARATE member: a handle of `2` is inside [`Self::FilterValueDl`]'s `u64`
+    /// range decomposition but denotes no boolean value, and the integer lane
+    /// legitimately uses the whole `u64` domain, so the constraints could not be
+    /// added to the shared member without moving its gate count and its measured
+    /// evidence.
+    ///
+    /// The `DualLeafV2` boolean lane targets THIS member and pairs it with
+    /// [`boolean_lane_const_v2`]`()`. The `DualLeafV1` boolean lane keeps sharing
+    /// [`Self::FilterValueDl`] ([`crate::legacy_v1::build_filter_value_dl_boolean`]),
+    /// unchanged. Legality is the same as the other value-lane members' —
+    /// fail-closed via [`crate::dispatch`].
+    ///
+    /// DOCUMENTED RISK: carries the INV-VL downgrade (value↔lexical agreement is
+    /// trusted-issuer-honesty, not machine-enforced; #769 accepted, CR-G8 /
+    /// sq-qhy4). NOT externally audited; no soundness / privacy claim.
+    #[cfg(feature = "dual-leaf")]
+    FilterValueDlBool,
     /// `revoke_unset_d{depth}` — hidden-index status-list inclusion + bit-unset
     /// proof over a depth-`depth` Poseidon2 Merkle tree (sq-3e5 / sq-h2v). The
     /// proof's PUBLIC inputs are `challenge` + the status-list Merkle `root`; the
@@ -967,9 +1072,17 @@ pub enum CircuitId {
 
 impl CircuitId {
     /// The on-disk package directory name under `zk/compose/`.
-    pub fn package(&self) -> String {
-        match self {
+    ///
+    /// # Errors
+    /// Returns `UncompiledV2Member` for an uncompiled V2 shape.
+    pub fn package(&self) -> Result<String, CircuitIdError> {
+        self.validate()?;
+        Ok(match self {
             CircuitId::Scan { k, n, r } => format!("scan_k{k}_n{n}_r{r}"),
+            #[cfg(feature = "dual-leaf")]
+            CircuitId::ScanV2Dl { k, n, r } => format!("scan_v2dl_k{k}_n{n}_r{r}"),
+            #[cfg(feature = "dual-leaf")]
+            CircuitId::JoinEqV2Dl { n_a, n_b } => format!("join_eq_v2dl_na{n_a}_nb{n_b}"),
             CircuitId::FilterInt { d } => format!("filter_int_d{d}"),
             CircuitId::FilterF64 { d } => format!("filter_f64_d{d}"),
             // sq-7lrq: the `md` magnitude-digit count names the compiled
@@ -992,6 +1105,10 @@ impl CircuitId {
             // `datatype_const`, not the member name.
             #[cfg(feature = "dual-leaf")]
             CircuitId::FilterValueDlDateTime => "filter_value_dl_datetime".to_string(),
+            // The bit-domain xsd:boolean sibling: its own package, because its
+            // relation (and so its gate count) differs from the integer member's.
+            #[cfg(feature = "dual-leaf")]
+            CircuitId::FilterValueDlBool => "filter_value_dl_bool".to_string(),
             CircuitId::RevokeUnset { depth } => format!("revoke_unset_d{depth}"),
             // sq-kndw: the (status-list depth, accepted-set depth) pair
             // names the compiled fully-hidden member, e.g. revoke_hidden_ref_d10_a4.
@@ -1011,7 +1128,157 @@ impl CircuitId {
             // bounded-depth path member, e.g. `path_reach_d4_k2_n16`.
             #[cfg(feature = "extended-fragment")]
             CircuitId::PathReach { d, k, n } => format!("path_reach_d{d}_k{k}_n{n}"),
+        })
+    }
+
+    /// Check the compiled V2 shape without constructing a package name.
+    ///
+    /// # Errors
+    /// Returns `UncompiledV2Member` for any other V2 parameter tuple.
+    pub fn validate(&self) -> Result<(), CircuitIdError> {
+        #[cfg(feature = "dual-leaf")]
+        match self {
+            Self::ScanV2Dl { k: 1, n: 16, r: 4 }
+            | Self::JoinEqV2Dl { n_a: 16, n_b: 16 } => {},
+            Self::ScanV2Dl { .. } | Self::JoinEqV2Dl { .. } => {
+                return Err(CircuitIdError::UncompiledV2Member(format!("{self:?}")));
+            }
+            _ => {},
         }
+        Ok(())
+    }
+
+    /// Construct the compiled component-witnessed V2 scan.
+    ///
+    /// # Errors
+    /// Returns `UncompiledV2Member` unless the shape is `(1, 16, 4)`.
+    #[cfg(feature = "dual-leaf")]
+    pub fn scan_v2_dl(k: u32, n: u32, r: u32) -> Result<Self, CircuitIdError> {
+        let id = Self::ScanV2Dl { k, n, r };
+        id.validate()?;
+        Ok(id)
+    }
+
+    /// Construct the compiled component-witnessed V2 join.
+    ///
+    /// # Errors
+    /// Returns `UncompiledV2Member` unless both buckets are `16`.
+    #[cfg(feature = "dual-leaf")]
+    pub fn join_eq_v2_dl(n_a: u32, n_b: u32) -> Result<Self, CircuitIdError> {
+        let id = Self::JoinEqV2Dl { n_a, n_b };
+        id.validate()?;
+        Ok(id)
+    }
+
+    // Diagnostics must remain available even for a directly constructed invalid id.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn label(&self) -> String {
+        self.package().unwrap_or_else(|e| e.to_string())
+    }
+}
+
+/// Why a circuit member name or V2 shape was refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CircuitIdError {
+    /// No component-witnessed V2 member is compiled for this shape.
+    UncompiledV2Member(String),
+    /// The package name is not a circuit-family name in this build.
+    UnknownMember(String),
+}
+
+impl std::fmt::Display for CircuitIdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UncompiledV2Member(s) => write!(f, "UncompiledV2Member: {s}"),
+            Self::UnknownMember(s) => write!(f, "UnknownMember: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for CircuitIdError {}
+
+// Each V2 dimension is fixed by the only compiled member of its family.
+#[cfg(feature = "dual-leaf")]
+macro_rules! v2_dimension {
+    ($module:ident, $expected:literal) => {
+        mod $module {
+            use serde::{Deserialize, Deserializer, Serializer};
+            pub fn serialize<S: Serializer>(v: &u32, s: S) -> Result<S::Ok, S::Error> {
+                if *v != $expected {
+                    return Err(serde::ser::Error::custom("UncompiledV2Member"));
+                }
+                s.serialize_u32(*v)
+            }
+            pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+                let v = u32::deserialize(d)?;
+                if v != $expected {
+                    return Err(serde::de::Error::custom("UncompiledV2Member"));
+                }
+                Ok(v)
+            }
+        }
+    };
+}
+#[cfg(feature = "dual-leaf")]
+v2_dimension!(v2_one, 1);
+#[cfg(feature = "dual-leaf")]
+v2_dimension!(v2_four, 4);
+#[cfg(feature = "dual-leaf")]
+v2_dimension!(v2_sixteen, 16);
+
+impl std::str::FromStr for CircuitId {
+    type Err = CircuitIdError;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        // The serde schema owns the variant/field vocabulary. Require canonical
+        // spelling by comparing the resulting package name with the input.
+        let families: &[(&str, &str, &[&str])] = &[
+            ("scan_v2dl_k", "scan_v2_dl", &["k", "n", "r"]),
+            ("join_eq_v2dl_na", "join_eq_v2_dl", &["n_a", "n_b"]),
+            ("scan_k", "scan", &["k", "n", "r"]),
+            ("join_eq_na", "join_eq", &["n_a", "n_b"]),
+            ("filter_int_d", "filter_int", &["d"]),
+            ("filter_f64_d", "filter_f64", &["d"]),
+            ("filter_signed_int_d", "filter_signed_int", &["md"]),
+            ("filter_decimal_i", "filter_decimal", &["id", "fd"]),
+            ("revoke_unset_d", "revoke_unset", &["depth"]),
+            ("revoke_hidden_ref_d", "revoke_hidden_ref", &["depth", "set_depth"]),
+            ("hidden_issuer_d", "hidden_issuer", &["depth"]),
+            ("holder_set_d", "holder_set", &["depth"]),
+            ("path_reach_d", "path_reach", &["d", "k", "n"]),
+        ];
+        for &(prefix, kind, fields) in families {
+            if let Some(tail) = name.strip_prefix(prefix) {
+                let nums: Vec<_> = tail.split('_').collect();
+                let mut obj = serde_json::Map::new();
+                obj.insert("kind".into(), kind.into());
+                if nums.len() != fields.len() { break; }
+                for (i, (&key, part)) in fields.iter().zip(nums).enumerate() {
+                    let digits = if i == 0 { part } else { part.trim_start_matches(char::is_alphabetic) };
+                    let n: u32 = digits.parse().map_err(|_| CircuitIdError::UnknownMember(name.into()))?;
+                    obj.insert(key.into(), n.into());
+                }
+                let id: Self = serde_json::from_value(obj.into()).map_err(|_| {
+                    if prefix.contains("v2dl") {
+                        CircuitIdError::UncompiledV2Member(name.into())
+                    } else {
+                        CircuitIdError::UnknownMember(name.into())
+                    }
+                })?;
+                if id.package()? == name { return Ok(id); }
+                break;
+            }
+        }
+        // Fixed members use serde names except for the integer value member.
+        let kind = match name {
+            "filter_value_dl_int" => "filter_value_dl",
+            "filter_value_dl_datetime" => "filter_value_dl_date_time",
+            _ => name,
+        };
+        if let Ok(id) = serde_json::from_value::<Self>(serde_json::json!({"kind": kind})) {
+            if id.package()? == name { return Ok(id); }
+        }
+        Err(CircuitIdError::UnknownMember(name.into()))
     }
 }
 
@@ -1147,14 +1414,14 @@ pub enum ProofInputs {
     /// `datatype_const = blake3(datatype IRI)` is PUBLIC (it folds the datatype so
     /// a cross-datatype value collision cannot occur).
     ///
-    /// The `xsd:boolean` VALUE LANE SHARES THIS VARIANT (sq-5xdlk): the boolean
+    /// The `DualLeafV1` `xsd:boolean` VALUE LANE SHARES THIS VARIANT (sq-5xdlk): the boolean
     /// hooks `{0 = false, 1 = true}` lie inside this member's `u64` comparison
     /// domain, so no new Noir member exists — the boolean lane simply carries
-    /// `datatype_const = `[`boolean_datatype_const`]`()` and `bound ∈ {0, 1}`, and
+    /// `datatype_const = `[`crate::legacy_v1::boolean_datatype_const`]`()` and `bound ∈ {0, 1}`, and
     /// the lanes are separated by that public constant alone (it is folded into
     /// `value_component`, so an integer leaf's honest witness cannot satisfy a
     /// boolean member call, and vice versa). Build one with
-    /// [`crate::build::build_filter_value_dl_boolean`].
+    /// [`crate::legacy_v1::build_filter_value_dl_boolean`].
     ///
     /// DOCUMENTED RISK: this carries the INV-VL downgrade (value↔lexical agreement
     /// is trusted-issuer-honesty, not machine-enforced; #769 accepted, CR-G8 /
@@ -1175,7 +1442,7 @@ pub enum ProofInputs {
         /// `blake3(datatype IRI)` as a field — the public `DATATYPE_CONST` folded
         /// into `value_component`. This is what SELECTS the datatype lane:
         /// `blake3(xsd:integer)` for the integer lane,
-        /// [`boolean_datatype_const`]`()` for the boolean one.
+        /// [`crate::legacy_v1::boolean_datatype_const`]`()` for the V1 boolean one.
         datatype_const: FieldHex,
         /// The disclosed verdict.
         expected: bool,
@@ -1281,8 +1548,44 @@ pub enum ProofInputs {
         /// timeline as the value handle.
         bound_scaled_epoch: u64,
         /// `blake3(<datatype IRI> ‖ "@epochscale=3")` as a field — SELECTS the
-        /// dateTime lane ([`datetime_datatype_const`]) or the date lane
-        /// ([`date_datatype_const`]) and folds the scale.
+        /// dateTime lane (V1: [`crate::legacy_v1::datetime_datatype_const`]) or the date lane
+        /// (V1: [`crate::legacy_v1::date_datatype_const`]) and folds the scale.
+        datatype_const: FieldHex,
+        /// The disclosed verdict.
+        expected: bool,
+    },
+    /// filter_value_dl_bool: DUAL-LEAF BIT-DOMAIN value-lane FILTER over a
+    /// committed `xsd:boolean`. These fields are EXACTLY the `pub` parameters of
+    /// the `filter_value_dl_bool` member `main`
+    /// (`zk/compose/filter_value_dl_bool/src/main.nr`), in declaration order
+    /// AFTER the prepended `challenge`:
+    ///
+    /// ```text
+    /// [challenge, operand_enc, op, bound, datatype_const, expected]
+    /// ```
+    ///
+    /// Field-for-field the integer member's layout, by design — so the host
+    /// serialisation and the verifier's public-input reconstruction are the
+    /// integer lane's. What differs is the RELATION: the member constrains the
+    /// witnessed `VALUE_HOOK` and this `bound` to `{0, 1}`.
+    ///
+    /// `operand_enc` is the DUAL-LEAF `Enc` over the boolean handle; the
+    /// `VALUE_HOOK` and `lexical_component` are PRIVATE; `datatype_const` is the
+    /// boolean lane's constant ([`boolean_lane_const_v2`]) and is PUBLIC. Build
+    /// one with [`crate::build::build_filter_value_dl_bool`]. DOCUMENTED RISK:
+    /// INV-VL downgrade (CR-G8 / sq-qhy4); NOT externally audited.
+    #[cfg(feature = "dual-leaf")]
+    #[serde(rename = "filter_value_dl_bool")]
+    FilterValueDlBool {
+        id: CircuitId,
+        /// The hidden column's DUAL-LEAF boolean term encoding (the scan anchor).
+        operand_enc: FieldHex,
+        op: FilterOp,
+        /// The FILTER's constant operand as the boolean hook `0` = `false` /
+        /// `1` = `true`. The member refuses any other value.
+        bound: u64,
+        /// The boolean lane's constant as a field — the public `DATATYPE_CONST`
+        /// folded into `value_component`.
         datatype_const: FieldHex,
         /// The disclosed verdict.
         expected: bool,
@@ -1404,6 +1707,9 @@ impl ProofInputs {
             // sq-wz99x: dual-leaf dateTime/date value-lane FILTER.
             #[cfg(feature = "dual-leaf")]
             ProofInputs::FilterValueDlDateTime { id, .. } => id,
+            // The bit-domain xsd:boolean sibling of the integer value lane.
+            #[cfg(feature = "dual-leaf")]
+            ProofInputs::FilterValueDlBool { id, .. } => id,
             // sq-bwwl / sq-fi03 (step 3): hidden cross-credential JOIN.
             ProofInputs::JoinEq { id, .. } => id,
             // sq-3kd2g.6: bounded-depth path reachability.
@@ -1413,103 +1719,44 @@ impl ProofInputs {
     }
 }
 
-/// The PUBLIC `datatype_const` of the DUAL-LEAF `xsd:boolean` value lane
-/// (sq-5xdlk) — BLAKE3 key derivation over the `xsd:boolean` IRI, exactly the
-/// constant `sparq_zk::dual_leaf_boolean::encode_boolean` (the host half,
-/// sq-hh7a4) folds into the committed leaf's `value_component`.
+/// The PUBLIC `datatype_const` of the `DualLeafV2` `xsd:boolean` value lane —
+/// exactly the constant `sparq_zk::dual_leaf_v2::encode_boolean` folds into the
+/// committed leaf's `value_component`.
 ///
-/// # The boolean lane adds NO new Noir member
+/// It is derived in BLAKE3's key-derivation mode over the length-framed
+/// `(xsd:boolean IRI, "bit")` pair (`sparq_zk::dual_leaf_v2::boolean_lane_const`),
+/// so — under BLAKE3's mode domain separation and, after the 248-bit field
+/// reduction, its collision resistance — it differs from the plain datatype fold a
+/// V2 string-lane leaf carries, for every datatype byte string.
 ///
-/// It REUSES [`CircuitId::FilterValueDl`] (`filter_value_dl_int`): that member's
-/// `datatype_const` is already a PUBLIC input, and its `u64` comparison domain
-/// covers the boolean value hooks `{0 = false, 1 = true}` — so the XSD boolean
-/// order `false < true` (and hence the degenerate `LT`/`LE`/`GT`/`GE` results
-/// alongside `EQ`/`NE`) falls out of the integer comparison unchanged. The lane
-/// is therefore pure WIRING: host and verifier pick THIS constant instead of
-/// `blake3(xsd:integer)`.
+/// That split separates the CONSTANTS; it is not by itself what keeps a
+/// string-lane leaf off this lane. `datatype_const` is a PUBLIC INPUT this member
+/// takes UNPINNED, so a prover may present the plain fold in its place. What
+/// refuses a string-lane leaf is the handle it would have to witness: a degenerate
+/// `value_component` carries `sparq_zk::dual_leaf_v2::value_none`, which lies
+/// outside the reachable handle band and therefore outside this member's
+/// `{0, 1}` constraint (and outside the other value-lane members' `u64` range
+/// decomposition). A relying party must additionally PIN `datatype_const` to this
+/// constant for the lane it expects — that verifier-side binding is the sq-j506
+/// wiring, not a property of the constant.
 ///
-/// # Lane separation is the public `datatype_const`, and only that
+/// # Unlike the V1 boolean lane, this one has its OWN member
 ///
-/// `datatype_const` is folded into `value_component = h3(VALUE_HOOK,
-/// DATATYPE_CONST, LANG_NONE)`, and this constant differs from
-/// `blake3(xsd:integer)`. So the honest witness for a committed `"1"^^xsd:integer` leaf recomputes a
-/// DIFFERENT leaf under this constant and fails the member's
-/// `assert_eq(leaf, operand_enc)` binding — and symmetrically for a boolean leaf
-/// under the integer constant. The member range-checks the hook to `u64`, not to
-/// `{0, 1}`, so the constant also differs from the `blake3(datatype IRI)` any
-/// string-lane leaf folds with `VALUE_NONE`: it is derived in BLAKE3's
-/// key-derivation mode, a domain separate from the plain fold for every byte
-/// string, so neither an `xsd:boolean` nor an opaque-datatype leaf can be opened
-/// as a boolean value. That is a BINDING argument resting on Poseidon2
-/// preimage resistance (a prover free to search preimages is out of scope of this
-/// statement), NOT an audited soundness claim.
-///
-/// DOCUMENTED RISK: the boolean lane inherits the value lane's INV-VL downgrade
-/// — value↔lexical agreement is TRUSTED-ISSUER-HONESTY, not machine-enforced
-/// (#769 accepted; gap CR-G8 / sq-qhy4). The ZK estate is internally re-audited
-/// but NOT externally audited; nothing here is a soundness or privacy guarantee.
-// sq-5xdlk: boolean value-lane wiring. Opt-in (`dual-leaf`), NOT-yet-sound.
-#[cfg(feature = "dual-leaf")]
-pub fn boolean_datatype_const() -> FieldHex {
-    FieldHex(field_to_hex(&sparq_zk::dual_leaf_boolean::boolean_datatype_const()))
-}
-
-/// The PUBLIC `datatype_const` of the DUAL-LEAF `xsd:dateTime` value lane
-/// (sq-wz99x) — `blake3_field("<xsd:dateTime IRI>@epochscale=3")`, exactly the
-/// constant `sparq_zk::dual_leaf_datetime::encode_datetime` (the host half,
-/// sq-we9vs) folds into the committed leaf's `value_component`. It carries the
-/// lane-fixed sub-second scale `FS`, so a hook at one scale can never collide a
-/// hook at another (the B4 bind, the `@scale=` construction of the decimal lane).
-///
-/// Pair it with [`CircuitId::FilterValueDlDateTime`] /
-/// [`ProofInputs::FilterValueDlDateTime`]; build one with
-/// [`crate::build::build_filter_value_dl_datetime`].
+/// Pair it with [`CircuitId::FilterValueDlBool`] /
+/// [`ProofInputs::FilterValueDlBool`]; build one with
+/// [`crate::build::build_filter_value_dl_bool`]. That member constrains the
+/// witnessed handle AND the public bound to `{0, 1}` in-circuit, so a handle of
+/// `2` — which the shared integer member's `u64` range decomposition admits — is
+/// refused by the relation rather than only by the host encoder.
 ///
 /// DOCUMENTED RISK: inherits the value lane's INV-VL downgrade (#769 accepted,
-/// CR-G8 / sq-qhy4), and the §13 rule set is itself an OPEN external-audit
-/// obligation. NOT externally audited; no soundness / privacy claim.
-// sq-wz99x: dateTime lane constant. Opt-in (`dual-leaf`), NOT-yet-sound.
+/// CR-G8 / sq-qhy4). NOT externally audited; no soundness / privacy claim.
 #[cfg(feature = "dual-leaf")]
-pub fn datetime_datatype_const() -> FieldHex {
-    FieldHex(field_to_hex(
-        &sparq_zk::dual_leaf_datetime::datetime_datatype_const(),
-    ))
+pub fn boolean_lane_const_v2() -> FieldHex {
+    FieldHex(field_to_hex(&sparq_zk::dual_leaf_v2::boolean_lane_const()))
 }
 
-/// The PUBLIC `datatype_const` of the DUAL-LEAF `xsd:date` value lane (sq-wz99x)
-/// — `blake3_field("<xsd:date IRI>@epochscale=3")`, the constant
-/// `sparq_zk::dual_leaf_datetime::encode_date` folds into the committed leaf.
-///
-/// # The date lane adds NO second Noir member
-///
-/// It shares [`CircuitId::FilterValueDlDateTime`] with the dateTime lane: that
-/// member's `datatype_const` is a PUBLIC input, and a date's `VALUE_HOOK` is the
-/// scaled epoch of the date's STARTING instant (midnight UTC — XSD orders dates by
-/// their starting moment), which lives in the SAME signed-`u64` domain the member
-/// already compares. So the lane is pure WIRING: host and verifier pick THIS
-/// constant instead of [`datetime_datatype_const`]`()`.
-///
-/// # Lane separation is the public `datatype_const`, and only that
-///
-/// A date's hook is NUMERICALLY EQUAL to the dateTime hook of the same starting
-/// instant (`"1970-01-02Z"` and `"1970-01-02T00:00:00Z"` both hook `86_400_000`),
-/// so the constant is the ONLY thing keeping the two terms apart. Because it is
-/// folded into `value_component = h3(VALUE_HOOK, DATATYPE_CONST, LANG_NONE)` and
-/// the two constants differ, an honest date witness recomputes a DIFFERENT leaf
-/// under the dateTime constant and fails the member's
-/// `assert_eq(leaf, operand_enc)` binding — and symmetrically. That is a BINDING
-/// argument resting on Poseidon2 preimage resistance, NOT an audited soundness
-/// claim.
-///
-/// DOCUMENTED RISK: as [`datetime_datatype_const`] (CR-G8 / sq-qhy4). NOT
-/// externally audited; no soundness / privacy claim.
-// sq-wz99x: date lane constant. Opt-in (`dual-leaf`), NOT-yet-sound.
-#[cfg(feature = "dual-leaf")]
-pub fn date_datatype_const() -> FieldHex {
-    FieldHex(field_to_hex(
-        &sparq_zk::dual_leaf_datetime::date_datatype_const(),
-    ))
-}
+
 
 /// One composed sub-proof: the circuit member, its public inputs, and the
 /// raw bb proof bytes (hex). Composition is the verifier checking each
@@ -1533,7 +1780,7 @@ pub struct SubProof {
 /// # Canonical ordering (sq-y2wy)
 /// `binding_edges` is canonicalised by [`ProofManifest::canonicalize`] (applied
 /// before hashing/serialisation) to ascending `(from_proof, from_row, from_slot,
-/// to_proof)` — the field-declaration tuple, which is a TOTAL order over edges.
+/// to_proof, filter)` — the field-declaration tuple, which is a TOTAL order over edges.
 /// Each edge is SELF-CONTAINED (it carries its own scan/row/slot/filter indices),
 /// so reordering the edge VECTOR never invalidates those references: the verifier
 /// resolves every edge against `sub_proofs` by the edge's own indices, not by the
@@ -1550,6 +1797,11 @@ pub struct BindingEdge {
     pub from_slot: usize,
     /// Index into `sub_proofs` of the consuming filter proof.
     pub to_proof: usize,
+    /// Query FILTER conjunct index for value obligations; legacy edges omit it.
+    /// Flat verification requires `Some(index)` on V2 value edges and `None`
+    /// on string-lane edges. Extended verification refuses all value members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<usize>,
 }
 
 /// A hidden cross-credential JOIN edge (sq-bwwl / sq-fi03,
@@ -2273,14 +2525,36 @@ pub struct HiddenIssuerAttestation {
     /// input). Checked byte-equal to the relying party's authoritative root.
     pub key_set_root: FieldHex,
     /// The issuer-signed commitment message `m` the proof binds (the proof's
-    /// PUBLIC input). Checked equal to the message the verifier recomputes from the
-    /// disclosed commitment + salt + status reference.
+    /// PUBLIC input).
+    ///
+    /// For a HIDDEN-ONLY commitment — one with no clear
+    /// [`CommitmentAttestation`] — this field is ENFORCED, on EVERY entry
+    /// declared over that commitment: each must EQUAL one of the candidate
+    /// messages the verifier builds from the disclosed commitment + salt +
+    /// status reference (the method-UNBOUND `ZKSIG_C3` message plus the
+    /// method-bound `ZKSIG_M5` message of each recognised commitment method),
+    /// and all of them must equal the SAME candidate. Which candidate that is
+    /// authenticates the commitment's method (`crate::method_auth`), and the
+    /// relying party's `MethodPolicy` then applies to that method; a value equal
+    /// to no candidate, one that does not decode, or two entries selecting
+    /// different candidates are refused
+    /// (`crate::verifier::CheckError::HiddenIssuerMessageMismatch`). The bb
+    /// stage additionally byte-compares the proof's public input against the
+    /// message the verifier recomputes for the authenticated method, so this
+    /// field cannot select one method and bind another.
+    ///
+    /// In ADDITIVE mode — a clear [`CommitmentAttestation`] over the same
+    /// commitment alongside the hidden proof — the method comes from the clear
+    /// signature instead, and the bb stage binds the hidden proof to the message
+    /// of THAT method. This declared field must still equal that message: the
+    /// hidden-issuer stage checks every entry's declared `m` against the message
+    /// its proof is checked against before decoding any proof.
     pub message: FieldHex,
     /// The per-graph RDFC10 bnode salt this commitment was committed under (audit
     /// #9), hex. Carried HERE so the verifier can recompute the issuer-signed
-    /// message `m = commitment_message_with_status(C(G), salt, status_ref)` for a
-    /// HIDDEN-ONLY commitment — one with NO clear [`CommitmentAttestation`] from
-    /// which to read the salt (sq-xxg). The salt is NOT the privacy target (only
+    /// message `m` over `(C(G), salt, status_ref)` for a HIDDEN-ONLY commitment —
+    /// one with NO clear [`CommitmentAttestation`] from which to read the salt
+    /// (sq-xxg). The salt is NOT the privacy target (only
     /// WHICH issuer signed is hidden); disclosing it is consistent with the clear
     /// path, and it still participates in the salt-uniqueness guarantee (audit #9).
     ///
@@ -2289,6 +2563,14 @@ pub struct HiddenIssuerAttestation {
     /// exists — the original sq-z9l behaviour). A hidden-ONLY commitment (no clear
     /// attestation) MUST carry the salt here, or the verifier cannot recompute `m`
     /// and rejects the entry as unreferenced (fail-closed).
+    ///
+    /// On the hidden-ONLY path the salt is resolved by AGREEMENT over every entry
+    /// declared over the same commitment, not from whichever entry is listed first:
+    /// all of them must carry a salt, every one must decode to a field element, and
+    /// all must decode to the SAME one (hex spelling may differ). If any is absent
+    /// or malformed, or two disagree, the salt does not resolve and the commitment
+    /// is rejected as unreferenced — the same fail-closed outcome a single missing
+    /// salt produces, now independent of the order the entries are listed in.
     ///
     /// # Why the salt is not withheld (sq-93h, assessed — do not re-litigate)
     /// Disclosing it adds NO cross-presentation linkability, because [`Self::commitment`]
@@ -2493,11 +2775,14 @@ impl ProofManifest {
     /// deterministic in edge order WITHOUT mutating `self`: two manifests that
     /// differ only in edge order produce byte-identical JSON (and thus the same
     /// hash over those bytes).
+    ///
+    /// # Errors
+    /// Returns an error if a public field contains an uncompiled V2 circuit id.
     // sq-y2wy: canonicalise edge order before serialisation.
-    pub fn to_json(&self) -> String {
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
         let mut canonical = self.clone();
         canonical.canonicalize();
-        serde_json::to_string_pretty(&canonical).expect("manifest is serializable")
+        serde_json::to_string_pretty(&canonical)
     }
 
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
@@ -2562,12 +2847,15 @@ impl FragmentManifest {
 
     /// Serialise to pretty JSON (the embedded manifest is canonicalised via
     /// [`ProofManifest::to_json`]'s edge-ordering discipline on serialise).
-    pub fn to_json(&self) -> String {
+    ///
+    /// # Errors
+    /// Returns an error if the embedded manifest contains an uncompiled V2 circuit id.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
         // Canonicalise the embedded manifest's edge vectors, mirroring
         // `ProofManifest::to_json`, without mutating `self`.
         let mut canonical = self.clone();
         canonical.manifest.canonicalize();
-        serde_json::to_string_pretty(&canonical).expect("fragment manifest is serializable")
+        serde_json::to_string_pretty(&canonical)
     }
 
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
@@ -2730,7 +3018,7 @@ mod holder_binding_tests {
             fully_hidden_revocation: None,
         };
 
-        let json = manifest.to_json();
+        let json = manifest.to_json().unwrap();
         let back = ProofManifest::from_json(&json).expect("manifest round-trips");
         assert_eq!(back, manifest, "manifest with holder binding round-trips");
 
@@ -2864,13 +3152,13 @@ mod join_schema_tests {
     #[test]
     fn circuit_id_join_eq_packages_like_other_members() {
         assert_eq!(
-            CircuitId::JoinEq { n_a: 16, n_b: 16 }.package(),
+            CircuitId::JoinEq { n_a: 16, n_b: 16 }.package().unwrap(),
             "join_eq_na16_nb16",
             "matches the landed Noir member directory (PR #170)"
         );
         // Asymmetric buckets name distinctly (forward-looking; v1 compiles 16x16).
         assert_eq!(
-            CircuitId::JoinEq { n_a: 16, n_b: 64 }.package(),
+            CircuitId::JoinEq { n_a: 16, n_b: 64 }.package().unwrap(),
             "join_eq_na16_nb64"
         );
         // The id round-trips through serde with its `kind` tag like every variant.
@@ -3008,8 +3296,43 @@ mod canonical_edge_tests {
         }
     }
 
+    #[test]
+    fn manifest_json_canonicalizes_mixed_field_spellings() {
+        let mut canonical = manifest_with_edges(vec![], vec![]);
+        canonical.sub_proofs.push(SubProof {
+            inputs: ProofInputs::FilterInt {
+                id: CircuitId::FilterInt { d: 1 },
+                operand_enc: FieldHex::from_field(&Fr::from(0xabcu64)),
+                op: FilterOp::Eq, bound: 1, expected: true,
+            },
+            proof_hex: String::new(),
+        });
+        let mut mixed = canonical.clone();
+        mixed.binding = BindingMode::Challenge { challenge: FieldHex("01".into()) };
+        if let ProofInputs::FilterInt { operand_enc, .. } = &mut mixed.sub_proofs[0].inputs {
+            *operand_enc = FieldHex("0xABC".into());
+        }
+        assert_eq!(mixed.to_json().unwrap(), canonical.to_json().unwrap());
+        assert_eq!(ProofManifest::from_json(&mixed.to_json().unwrap()).unwrap(), canonical);
+    }
+
     fn binding_edge(from_proof: usize, from_row: usize, from_slot: usize, to_proof: usize) -> BindingEdge {
-        BindingEdge { from_proof, from_row, from_slot, to_proof }
+        BindingEdge { filter: None, from_proof, from_row, from_slot, to_proof }
+    }
+
+    #[test]
+    fn binding_edge_filter_is_optional_and_part_of_the_canonical_order() {
+        let legacy = binding_edge(0, 0, 2, 1);
+        let wire = r#"{"from_proof":0,"from_row":0,"from_slot":2,"to_proof":1}"#;
+        assert_eq!(serde_json::from_str::<BindingEdge>(wire).unwrap(), legacy);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), wire);
+        let first = BindingEdge { filter: Some(0), ..legacy.clone() };
+        let second = BindingEdge { filter: Some(1), ..legacy.clone() };
+        let mut m = manifest_with_edges(vec![second.clone(), first.clone(), legacy.clone()], vec![]);
+        m.canonicalize();
+        assert_eq!(m.binding_edges, vec![legacy, first.clone(), second]);
+        let wire = serde_json::to_string(&first).unwrap();
+        assert_eq!(serde_json::from_str::<BindingEdge>(&wire).unwrap(), first);
     }
 
     fn join_edge(scan_a: usize, graph_a: usize, scan_b: usize, graph_b: usize, join_proof: usize) -> JoinEdge {
@@ -3017,7 +3340,7 @@ mod canonical_edge_tests {
     }
 
     /// `canonicalize` sorts `binding_edges` to ascending
-    /// `(from_proof, from_row, from_slot, to_proof)` regardless of insertion order,
+    /// `(from_proof, from_row, from_slot, to_proof, filter)` regardless of insertion order,
     /// and is idempotent.
     #[test]
     fn binding_edges_canonicalise_to_total_order() {
@@ -3114,8 +3437,8 @@ mod canonical_edge_tests {
         let m_x = manifest_with_edges(binding_x, joins_x);
         let m_y = manifest_with_edges(binding_y, joins_y);
 
-        let json_x = m_x.to_json();
-        let json_y = m_y.to_json();
+        let json_x = m_x.to_json().unwrap();
+        let json_y = m_y.to_json().unwrap();
         assert_eq!(json_x, json_y, "edge-order-only difference => identical canonical JSON");
 
         // to_json does NOT mutate self (canonicalises a clone): the in-memory
@@ -3167,11 +3490,11 @@ mod path_schema_tests {
     #[test]
     fn path_reach_circuit_id_packages_like_the_other_members() {
         assert_eq!(
-            CircuitId::PathReach { d: 4, k: 2, n: 16 }.package(),
+            CircuitId::PathReach { d: 4, k: 2, n: 16 }.package().unwrap(),
             "path_reach_d4_k2_n16"
         );
         assert_eq!(
-            CircuitId::PathReach { d: 8, k: 1, n: 16 }.package(),
+            CircuitId::PathReach { d: 8, k: 1, n: 16 }.package().unwrap(),
             "path_reach_d8_k1_n16"
         );
     }
@@ -3307,7 +3630,7 @@ mod path_schema_tests {
             }],
         );
         assert_eq!(fm.r#type, "urn:sparq:zk:FragmentManifest");
-        let json = fm.to_json();
+        let json = fm.to_json().unwrap();
         let back = FragmentManifest::from_json(&json).expect("fragment manifest round-trips");
         assert_eq!(back, fm);
         assert_eq!(back.manifest, manifest);

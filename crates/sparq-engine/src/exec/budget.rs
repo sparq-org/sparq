@@ -441,6 +441,15 @@ pub(crate) fn check(rows: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks materialized rows at their own width and restores the caller's width.
+#[inline]
+pub(super) fn check_with_width(rows: usize, width_in_ids: usize) -> Result<(), String> {
+    let previous = set_width(width_in_ids);
+    let result = check(rows);
+    restore_width(previous);
+    result
+}
+
 // Read before Guard restores the parent frame. Only actual emitters
 // set these enums; arbitrary callback/evaluation error strings cannot do so.
 pub(crate) fn failure() -> Option<QueryFailure> {
@@ -608,6 +617,28 @@ mod nested_budget_tests {
         #[cfg(not(target_arch = "wasm32"))]
         assert_eq!(got.deadline, want.deadline);
         assert_eq!(EXCEEDED.with(Cell::get).map(BudgetExceeded::label), sticky);
+    }
+
+    #[test]
+    fn check_with_width_restores_caller_width_on_success_and_error() {
+        let budget = QueryBudget {
+            max_bytes: Some(4 * BYTES_PER_ID),
+            ..QueryBudget::unlimited()
+        };
+        with_budget(&budget, || {
+            set_width(2);
+            let caller = snapshot();
+
+            assert_eq!(check_with_width(1, 3), Ok(()));
+            assert_state(caller, None);
+            assert_eq!(check(2), Ok(()));
+
+            assert_eq!(
+                check_with_width(2, 3),
+                Err("query budget exceeded (max-bytes)".to_owned())
+            );
+            assert_state(caller, Some("max-bytes"));
+        });
     }
 
     #[test]

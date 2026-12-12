@@ -60,7 +60,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use crate::bench::QueryClass;
-use crate::field::Fp;
+use crate::field::{Fp, P};
 use crate::metrics::FIELD_BYTES;
 use crate::partial::MpcError;
 use crate::shamir::{self, ShamirBackend, ShamirDealer, Share};
@@ -97,23 +97,27 @@ pub enum Message {
     /// Coordinator → party: run this query-class step over the shares you hold.
     /// Carries the opcode so a party process is a thin protocol executor.
     Step(StepCode),
-    /// Coordinator → party (network-tier oblivious shuffle / sort, sq-bdbv): apply
-    /// ONE compare-exchange / permutation switch to the share-COLUMN you hold. The
-    /// gate acts on wire indices `(a, b)` (row positions, `a < b`); `swap` is the
-    /// public realised control bit / comparator outcome for THIS gate. A `swap`
-    /// exchanges the party's two share-points at those rows (pure-local relabeling,
-    /// degree `t` preserved — the same local swap the in-process
-    /// [`crate::oblivious`] network does); a non-swap leaves them. This is the
-    /// per-switch / per-comparison message the bead asks for — unlike the
-    /// single-round aggregate/join, the shuffle/sort drive one `Swap` per network
-    /// gate, so the round count is the network's gate count. The switch TOPOLOGY
-    /// (`a`, `b`) is data-INDEPENDENT (a function of the row count only — the
-    /// obliviousness substrate); only the boolean varies, and for the shuffle it is
-    /// a fresh random permutation's routing bit, for the disclosed-key sort the
-    /// public comparator outcome.
+    /// Coordinator → party: apply a single permutation switch to the party's
+    /// share column. The shuffle sends one frame per switch with its row indices
+    /// and public control bit.
     Swap { a: u32, b: u32, swap: bool },
+    /// Coordinator → party: apply one layer of disjoint compare-exchange gates
+    /// to the party's share column. The disclosed-key sort sends one frame per
+    /// layer, with a public comparator outcome for every gate.
+    SwapLayer(Vec<SwapGate>),
     /// Either direction: protocol is done for this cell; close cleanly.
     Done,
+}
+
+/// A compare-exchange instruction in a [`Message::SwapLayer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapGate {
+    /// First row index.
+    pub a: u32,
+    /// Second row index.
+    pub b: u32,
+    /// Whether to exchange the two rows.
+    pub swap: bool,
 }
 
 /// The per-cell protocol step a party executes (matches the in-process cells).
@@ -127,12 +131,9 @@ pub enum StepCode {
     /// back to open. The match bit is `product == 0`.
     MulAndOpen,
     /// Oblivious shuffle / sort (sq-bdbv): you hold ONE share-point per row (a
-    /// column of the secret-shared rows). Receive the dealt column, then a stream
-    /// of [`Message::Swap`] gates (the permutation network's switches / the sort
-    /// network's compare-exchanges, in application order), apply each locally to
-    /// your column, and on [`Message::Done`] send the whole permuted column back to
-    /// open. Multi-round: one `Swap` per network gate. The party never learns the
-    /// permutation as a whole — only the per-gate boolean — and never reconstructs.
+    /// column of the secret-shared rows). Receive the dealt column, then apply
+    /// [`Message::Swap`] switches or [`Message::SwapLayer`] layers in received
+    /// order. On [`Message::Done`], send the whole permuted column back to open.
     SwapNetworkAndOpen,
 }
 
@@ -160,10 +161,181 @@ const TAG_OPEN: u8 = 2;
 const TAG_STEP: u8 = 3;
 const TAG_DONE: u8 = 4;
 const TAG_SWAP: u8 = 5;
+const TAG_SWAP_LAYER: u8 = 6;
+const SWAP_GATE_BYTES: usize = 4 + 4 + 1;
+
+impl SwapGate {
+    fn write(self, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(&self.a.to_be_bytes());
+        buf.extend_from_slice(&self.b.to_be_bytes());
+        buf.push(u8::from(self.swap));
+    }
+
+    fn read(bytes: &[u8]) -> Result<Self, MpcError> {
+        if bytes.len() < SWAP_GATE_BYTES {
+            return Err(MpcError::Protocol("short Swap frame".into()));
+        }
+        let a = u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        let b = u32::from_be_bytes(bytes[4..8].try_into().unwrap());
+        let swap = match bytes[8] {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(MpcError::Protocol(format!(
+                    "Swap flag must be 0 or 1, got {other}"
+                )));
+            }
+        };
+        Ok(Self { a, b, swap })
+    }
+
+    fn checked_indices(self, width: usize) -> Result<(usize, usize), MpcError> {
+        let (a, b) = (self.a as usize, self.b as usize);
+        if a >= width || b >= width {
+            return Err(MpcError::Protocol(format!(
+                "Swap gate ({a},{b}) out of range for column length {width}"
+            )));
+        }
+        if a == b {
+            return Err(MpcError::Protocol(format!(
+                "Swap gate touches one wire twice (a == b == {a})"
+            )));
+        }
+        Ok((a, b))
+    }
+}
 
 fn write_share(buf: &mut Vec<u8>, s: &Share) {
     buf.extend_from_slice(&s.x.to_be_bytes());
     buf.extend_from_slice(&s.y.value().to_be_bytes());
+}
+
+/// Refuse a declared item count that the bytes still in the frame cannot possibly
+/// hold, BEFORE anything is reserved for it.
+///
+/// A length-prefixed decode reads its count from the frame, so the count is
+/// attacker-chosen while the frame is not: a `u32` count of `0xffffffff` at
+/// `8 + FIELD_BYTES` bytes an item asks for about 64 GiB, and
+/// `Vec::with_capacity` on that aborts the process rather than returning an error.
+/// Reading item by item and letting the short-frame check fail is not enough,
+/// because the reserve happens first.
+///
+/// The test is `declared <= remaining / per_item`. Dividing rather than
+/// multiplying `declared` by `per_item` means there is no product to overflow, and
+/// a `per_item` of zero — which no caller has, but which would make the division
+/// meaningless — is refused rather than panicking.
+fn checked_item_count(
+    what: &str,
+    declared: usize,
+    remaining: usize,
+    per_item: usize,
+) -> Result<usize, MpcError> {
+    if per_item == 0 {
+        return Err(MpcError::Protocol(format!(
+            "{}: zero-width items cannot be counted from a frame",
+            what
+        )));
+    }
+    let affordable = remaining / per_item;
+    if declared > affordable {
+        return Err(MpcError::Protocol(format!(
+            "{}: frame declares {} item(s) but its remaining {} byte(s) hold at most \
+             {} at {} byte(s) each — refusing before reserving",
+            what, declared, remaining, affordable, per_item
+        )));
+    }
+    Ok(declared)
+}
+
+fn read_item_count(
+    body: &[u8],
+    off: &mut usize,
+    what: &str,
+    per_item: usize,
+) -> Result<usize, MpcError> {
+    let end = *off + 4;
+    let count = body
+        .get(*off..end)
+        .ok_or_else(|| MpcError::Protocol(format!("short {what} header")))?;
+    *off = end;
+    let count = u32::from_be_bytes(count.try_into().unwrap()) as usize;
+    checked_item_count(what, count, body.len() - end, per_item)
+}
+
+/// Refuse a wire `u64` that is not a CANONICAL `Fp` representative (`>= `[`P`]).
+///
+/// Both halves of a wire `Share` are interpreted in `F_p`: the value through
+/// `Fp::new`, and the evaluation point wherever a column is interpolated over it
+/// (`Fp::new(share.x)`). `Fp::new` REDUCES, so a `>= P` word is a second encoding
+/// of a value that already has one — two different frames would decode to the same
+/// `Share`, which makes the encoding non-injective and a frame digest meaningless.
+/// Refuse it instead.
+///
+/// The refusal names the FIELD (`value` or `point`) and the modulus, both public.
+/// It does not print the word: a share's value is secret-shared data, and a
+/// refusal is exactly where such a word would otherwise reach a log.
+fn require_canonical(field: &str, word: u64) -> Result<(), MpcError> {
+    if word >= P {
+        return Err(MpcError::Protocol(format!(
+            "non-canonical Share {} on the wire: the word is not below the field modulus \
+             {}, and Fp reduces it, so two different frames would decode to one Share — \
+             refusing",
+            field, P
+        )));
+    }
+    Ok(())
+}
+
+/// How much a receiver may reserve for a body of `len` declared bytes BEFORE any
+/// of them have arrived: one [`RECV_CHUNK_BYTES`] chunk at most.
+///
+/// The declared length is the peer's own number, checked only against
+/// [`MAX_FRAME_BYTES`], so reserving `len` would let a 9-byte header commit the
+/// receiver to the whole cap. The body then grows as bytes actually arrive. This
+/// is the decision itself rather than a hint, so it is a named function with its
+/// own test: the reservation is not observable through the public API, and
+/// `a_declared_length_commits_at_most_one_chunk` can only pin the READ sizes.
+fn initial_body_capacity(len: usize) -> usize {
+    len.min(RECV_CHUNK_BYTES)
+}
+
+// The widest capacity the LAST body buffer held while filling, recorded by
+// `Channel::read_body_observed`. A finished body's own capacity says nothing about
+// how far ahead of the data the buffer ran while filling, and `recv` returns only
+// the message, so the chunk-step growth has no public observable. Tests read the
+// peak through here.
+#[cfg(test)]
+thread_local! {
+    static LAST_BODY_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// How far the LAST body buffer's capacity ever ran past twice the bytes that had
+// arrived at the time, recorded by `Channel::read_body_observed` at each
+// reservation. Zero means every reservation kept to the growth rule; a positive
+// value is the worst overshoot in bytes. This is the step-by-step observable the
+// finished buffer's capacity cannot show, because a fully-delivered body ends with
+// its capacity and its length equal whatever the growth rule did on the way.
+#[cfg(test)]
+thread_local! {
+    static LAST_BODY_OVERSHOOT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Add `bytes` to a running byte counter with CHECKED arithmetic.
+///
+/// The counters are reported as session totals, so a wrapped counter would
+/// under-report traffic and go unnoticed; an overflow is a refusal instead. The
+/// refusal names the counter and the public byte count.
+fn add_bytes(total: u64, bytes: usize, what: &str) -> Result<u64, MpcError> {
+    u64::try_from(bytes)
+        .ok()
+        .and_then(|b| total.checked_add(b))
+        .ok_or_else(|| {
+            MpcError::Protocol(format!(
+                "transport {} counter overflows u64 at {} more byte(s) — refusing rather \
+                 than wrapping to a smaller total",
+                what, bytes
+            ))
+        })
 }
 
 fn read_share(bytes: &[u8], off: &mut usize) -> Result<Share, MpcError> {
@@ -175,14 +347,80 @@ fn read_share(bytes: &[u8], off: &mut usize) -> Result<Share, MpcError> {
     *off += 8;
     let y = u64::from_be_bytes(bytes[*off..*off + FIELD_BYTES].try_into().unwrap());
     *off += FIELD_BYTES;
+    require_canonical("point", x)?;
+    require_canonical("value", y)?;
     Ok(Share { x, y: Fp::new(y) })
 }
 
 impl Message {
+    /// The message's KIND, as a fixed string — never its contents.
+    ///
+    /// A `Shares` or `Open` message carries share POINTS, so Debug-formatting an
+    /// unexpected message into a protocol error would put those values in the
+    /// error text. Every "expected X, got Y" refusal in this module names the
+    /// kind through this accessor instead; the kind is what the reader needs to
+    /// diagnose a desynchronised exchange.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Message::Shares(_) => "Shares",
+            Message::Open(_) => "Open",
+            Message::Step(_) => "Step",
+            Message::Swap { .. } => "Swap",
+            Message::SwapLayer(_) => "SwapLayer",
+            Message::Done => "Done",
+        }
+    }
+
+    /// The exact BODY length [`Self::encode`] will produce, in closed form from the
+    /// message's element count — no serialisation.
+    ///
+    /// Vector messages carry fixed-width items after a tag byte and a `u32`
+    /// count. Compute their size with checked arithmetic before allocating.
+    pub(crate) fn encoded_len(&self) -> Result<usize, MpcError> {
+        let (count, item_bytes) = match self {
+            Message::Shares(v) | Message::Open(v) => (v.len(), 8 + FIELD_BYTES),
+            Message::SwapLayer(gates) => (gates.len(), SWAP_GATE_BYTES),
+            Message::Step(_) => return Ok(2),
+            Message::Swap { .. } => return Ok(1 + SWAP_GATE_BYTES),
+            Message::Done => return Ok(1),
+        };
+        count
+            .checked_mul(item_bytes)
+            .and_then(|bytes| bytes.checked_add(5))
+            .ok_or_else(|| {
+                MpcError::Protocol(format!(
+                    "outbound {} frame of {count} item(s) overflows a usize body length",
+                    self.kind()
+                ))
+            })
+    }
+
     /// Serialise to a length-prefixed frame: `[u32 len][u8 tag][payload]`. `len`
     /// covers the tag + payload, so a reader frames on the prefix alone.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut body = Vec::new();
+    ///
+    /// Refuses a body that does not fit the framing: the same
+    /// [`MAX_FRAME_BYTES`] cap the receiver applies, and the `u32` length prefix
+    /// itself. The cast used to be unchecked, so a body of `2^32 + k` bytes would
+    /// have been framed as `k` and the peer would have read a prefix of the body as
+    /// a whole message. Both are public byte counts, so the refusal is closed form
+    /// and names only sizes. At today's cap the `u32` conversion cannot fail once
+    /// the cap has passed — 64 MiB fits a `u32` — so it is the belt the cap is the
+    /// braces for, and only the cap's own refusal is reachable from a caller.
+    ///
+    /// The cap is charged from `encoded_len`, a closed form of the message's
+    /// element count, BEFORE anything is serialised, so an over-cap message
+    /// refuses without building its body.
+    pub fn encode(&self) -> Result<Vec<u8>, MpcError> {
+        let declared = self.encoded_len()?;
+        if declared > MAX_FRAME_BYTES {
+            return Err(MpcError::Protocol(format!(
+                "outbound frame body of {} byte(s) exceeds the MAX_FRAME_BYTES cap of {} \
+                 — refusing to send it before it is serialised (the receiver applies the \
+                 same cap, so the frame could not be read either)",
+                declared, MAX_FRAME_BYTES
+            )));
+        }
+        let mut body = Vec::with_capacity(declared);
         match self {
             Message::Shares(v) => {
                 body.push(TAG_SHARES);
@@ -204,19 +442,65 @@ impl Message {
             }
             Message::Swap { a, b, swap } => {
                 body.push(TAG_SWAP);
-                body.extend_from_slice(&a.to_be_bytes());
-                body.extend_from_slice(&b.to_be_bytes());
-                body.push(if *swap { 1 } else { 0 });
+                SwapGate {
+                    a: *a,
+                    b: *b,
+                    swap: *swap,
+                }
+                .write(&mut body);
+            }
+            Message::SwapLayer(gates) => {
+                body.push(TAG_SWAP_LAYER);
+                body.extend_from_slice(&(gates.len() as u32).to_be_bytes());
+                for gate in gates {
+                    gate.write(&mut body);
+                }
             }
             Message::Done => body.push(TAG_DONE),
         }
+        debug_assert_eq!(body.len(), declared, "encoded_len must be exact");
+        let len = u32::try_from(body.len()).map_err(|_| {
+            MpcError::Protocol(format!(
+                "outbound frame body of {} byte(s) does not fit the u32 length prefix — \
+                 refusing (a wrapped prefix would frame a prefix of the body as a whole \
+                 message)",
+                body.len()
+            ))
+        })?;
         let mut frame = Vec::with_capacity(4 + body.len());
-        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&len.to_be_bytes());
         frame.extend_from_slice(&body);
-        frame
+        Ok(frame)
     }
 
+    /// Decode one frame BODY (`[u8 tag][payload]`), exactly and only.
+    ///
+    /// STRICT: the body must be exactly one message's encoding. A body with
+    /// TRAILING bytes past the decoded message is refused, not ignored — accepting
+    /// it would make the encoding non-injective (two different frames decoding to
+    /// one `Message`), so a frame digest or a replay check over the bytes would not
+    /// mean what it says. Every `Share` word must also be a canonical `Fp`
+    /// representative (see `require_canonical`), for the same reason.
+    ///
+    /// The refusals name the tag, the byte COUNTS and the modulus — all public
+    /// framing facts. No share value and no decoded payload appears in any of them.
     fn decode(body: &[u8]) -> Result<Message, MpcError> {
+        let (msg, consumed) = Self::decode_prefix(body)?;
+        if consumed != body.len() {
+            return Err(MpcError::Protocol(format!(
+                "frame has {} trailing byte(s) after a complete {} message — refusing \
+                 (a frame must be exactly one message's encoding, or two different \
+                 frames would decode to the same one)",
+                body.len() - consumed,
+                msg.kind()
+            )));
+        }
+        Ok(msg)
+    }
+
+    /// [`Self::decode`] without the trailing-byte check: the message and how many
+    /// bytes it consumed. Separate so the strictness lives in ONE place.
+    fn decode_prefix(body: &[u8]) -> Result<(Message, usize), MpcError> {
         if body.is_empty() {
             return Err(MpcError::Protocol("empty frame".into()));
         }
@@ -224,52 +508,64 @@ impl Message {
         let mut off = 1;
         match tag {
             TAG_SHARES | TAG_OPEN => {
-                if off + 4 > body.len() {
-                    return Err(MpcError::Protocol("short share-vec header".into()));
-                }
-                let count = u32::from_be_bytes(body[off..off + 4].try_into().unwrap()) as usize;
-                off += 4;
+                let count = read_item_count(body, &mut off, "share-vec", 8 + FIELD_BYTES)?;
                 let mut v = Vec::with_capacity(count);
                 for _ in 0..count {
                     v.push(read_share(body, &mut off)?);
                 }
-                Ok(if tag == TAG_SHARES {
+                let msg = if tag == TAG_SHARES {
                     Message::Shares(v)
                 } else {
                     Message::Open(v)
-                })
+                };
+                Ok((msg, off))
             }
             TAG_STEP => {
                 if off >= body.len() {
                     return Err(MpcError::Protocol("short Step frame".into()));
                 }
-                Ok(Message::Step(StepCode::from_byte(body[off])?))
+                let code = StepCode::from_byte(body[off])?;
+                Ok((Message::Step(code), off + 1))
             }
             TAG_SWAP => {
-                // 4 (a) + 4 (b) + 1 (swap flag).
-                if off + 9 > body.len() {
-                    return Err(MpcError::Protocol("short Swap frame".into()));
-                }
-                let a = u32::from_be_bytes(body[off..off + 4].try_into().unwrap());
-                off += 4;
-                let b = u32::from_be_bytes(body[off..off + 4].try_into().unwrap());
-                off += 4;
-                let swap = match body[off] {
-                    0 => false,
-                    1 => true,
-                    other => {
-                        return Err(MpcError::Protocol(format!(
-                            "Swap flag must be 0 or 1, got {other}"
-                        )))
-                    }
-                };
-                Ok(Message::Swap { a, b, swap })
+                let SwapGate { a, b, swap } = SwapGate::read(&body[off..])?;
+                Ok((Message::Swap { a, b, swap }, off + SWAP_GATE_BYTES))
             }
-            TAG_DONE => Ok(Message::Done),
+            TAG_SWAP_LAYER => {
+                let count = read_item_count(body, &mut off, "SwapLayer", SWAP_GATE_BYTES)?;
+                let end = off + count * SWAP_GATE_BYTES;
+                let gates = body[off..end]
+                    .chunks_exact(SWAP_GATE_BYTES)
+                    .map(SwapGate::read)
+                    .collect::<Result<_, _>>()?;
+                Ok((Message::SwapLayer(gates), end))
+            }
+            TAG_DONE => Ok((Message::Done, off)),
             other => Err(MpcError::Protocol(format!("unknown frame tag {other}"))),
         }
     }
 }
+
+/// Largest single frame body [`Channel::recv`] accepts before refusing with an
+/// [`MpcError::Protocol`] error.
+///
+/// The length prefix is the peer's number, so it is capped on its own, in closed
+/// form, before anything is reserved. A single frame over this harness carries a
+/// batch of 8-byte shares and never approaches this; the cap is there so a garbled
+/// or hostile header is a controlled refusal rather than an allocation request.
+///
+/// Capping the declared length is NOT on its own enough: see
+/// [`RECV_CHUNK_BYTES`] for the other half.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many body bytes [`Channel::recv`] reserves ahead of the bytes that have
+/// actually arrived.
+///
+/// [`MAX_FRAME_BYTES`] bounds what a frame may declare, but a four-byte header
+/// declaring the cap used to reserve the whole thing before a single body byte was
+/// read. The body is now read in chunks of this size with the buffer growing as
+/// bytes arrive, so the header bounds the TOTAL and this bounds the COMMITMENT.
+pub const RECV_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A framed, byte-counting message channel over any `Read + Write` stream
 /// (TcpStream on `127.0.0.1`, or a Unix-domain stream). Tracks bytes sent /
@@ -295,10 +591,12 @@ impl<S: Read + Write> Channel<S> {
     /// I/O errors surface as [`MpcError::Protocol`] (the crate's error type) so
     /// the coordinator / party loops can `?` uniformly.
     pub fn send(&mut self, msg: &Message) -> Result<(), MpcError> {
-        let frame = msg.encode();
+        let frame = msg.encode()?;
         self.write_all(&frame)?;
         self.flush()?;
-        self.bytes_sent += frame.len() as u64;
+        // Checked: the counters are reported as totals, and a wrapped total would
+        // under-report traffic rather than fail.
+        self.bytes_sent = add_bytes(self.bytes_sent, frame.len(), "bytes_sent")?;
         Ok(())
     }
 
@@ -315,23 +613,93 @@ impl<S: Read + Write> Channel<S> {
     }
 
     /// Block until one full frame is read and decoded.
+    ///
+    /// ## The declared length never commits the allocation
+    ///
+    /// The length prefix comes from the PEER. It is first refused above
+    /// [`MAX_FRAME_BYTES`] — a closed-form check on the declared number, before
+    /// anything is reserved — and then the body is read INCREMENTALLY, in
+    /// [`RECV_CHUNK_BYTES`] steps, each growth reserved to at most twice the bytes
+    /// that have arrived (and never past the declared length). So a four-byte
+    /// header can commit the receiver to one chunk, not to the whole declared
+    /// frame: a header declaring the cap with nothing behind it fails on the read,
+    /// having reserved one chunk. Reserving `len` up front, as this did, let the
+    /// header alone decide the allocation.
     pub fn recv(&mut self) -> Result<Message, MpcError> {
         let mut len_buf = [0u8; 4];
         self.read_exact(&mut len_buf)?;
         let len = u32::from_be_bytes(len_buf) as usize;
-        // Frame-length sanity cap: a single frame over this harness never exceeds
-        // a few hundred KiB (it carries a batch of 8-byte shares); reject an
-        // absurd length rather than allocating gigabytes on a garbled header.
-        const MAX_FRAME: usize = 64 * 1024 * 1024;
-        if len > MAX_FRAME {
+        // The declared length's cap FIRST: closed form on a public number, before
+        // a single byte is reserved.
+        if len > MAX_FRAME_BYTES {
             return Err(MpcError::Protocol(format!(
-                "frame length {len} exceeds cap"
+                "frame length {} exceeds the MAX_FRAME_BYTES cap of {} — refusing \
+                 before anything is reserved",
+                len, MAX_FRAME_BYTES
             )));
         }
-        let mut body = vec![0u8; len];
-        self.read_exact(&mut body)?;
-        self.bytes_recv += (4 + len) as u64;
+        let body = self.read_body(len)?;
+        self.bytes_recv = add_bytes(self.bytes_recv, len, "bytes_recv")
+            .and_then(|v| add_bytes(v, 4, "bytes_recv"))?;
         Message::decode(&body)
+    }
+
+    /// Read `len` body bytes, growing the buffer AS THEY ARRIVE rather than
+    /// reserving the declared length up front.
+    ///
+    /// The buffer starts at `initial_body_capacity(len)` and each further growth
+    /// goes to `min(len, max(needed, 2 × bytes_so_far))` with `reserve_exact`, so
+    /// the allocation never exceeds twice the bytes that have actually arrived (nor
+    /// the declared length), while still growing geometrically — reserving exactly
+    /// one chunk at a time instead would reallocate and copy once per chunk, which
+    /// on a large frame costs more copying than the frame itself. Plain
+    /// `extend_from_slice` runs the other way: a `Vec` doubling from 64 KiB can sit
+    /// tens of MiB ahead of the data, which is the commitment the header cap alone
+    /// does not bound.
+    ///
+    /// Returns the body, and (in tests) the widest capacity the buffer ever held,
+    /// which `read_body` has no other way to show a caller.
+    fn read_body(&mut self, len: usize) -> Result<Vec<u8>, MpcError> {
+        self.read_body_observed(len).map(|(body, _)| body)
+    }
+
+    /// [`Self::read_body`], also returning the buffer's PEAK capacity — the seam
+    /// the growth test observes, since a finished body's capacity says nothing
+    /// about how far ahead of the data the buffer ran while filling.
+    fn read_body_observed(&mut self, len: usize) -> Result<(Vec<u8>, usize), MpcError> {
+        let mut body: Vec<u8> = Vec::with_capacity(initial_body_capacity(len));
+        let mut peak = body.capacity();
+        let mut chunk = [0u8; RECV_CHUNK_BYTES];
+        let mut remaining = len;
+        while remaining > 0 {
+            let take = remaining.min(RECV_CHUNK_BYTES);
+            // Grow to at most twice what has arrived, and never past the declared
+            // length: geometric growth that is still bounded by the data.
+            let needed = body.len() + take;
+            if body.capacity() < needed {
+                let target = needed.max(body.len().saturating_mul(2)).min(len);
+                body.reserve_exact(target - body.len());
+                // The step-by-step bound, observed at the moment it is decided:
+                // capacity is at most twice what has arrived (or one chunk, while
+                // less than a chunk has).
+                #[cfg(test)]
+                {
+                    let allowed = body.len().saturating_mul(2).max(RECV_CHUNK_BYTES);
+                    let over = body.capacity().saturating_sub(allowed);
+                    LAST_BODY_OVERSHOOT.with(|c| c.set(c.get().max(over)));
+                }
+            }
+            peak = peak.max(body.capacity());
+            #[cfg(test)]
+            LAST_BODY_PEAK.with(|c| c.set(peak));
+            self.read_exact(&mut chunk[..take])?;
+            body.extend_from_slice(&chunk[..take]);
+            peak = peak.max(body.capacity());
+            #[cfg(test)]
+            LAST_BODY_PEAK.with(|c| c.set(peak));
+            remaining -= take;
+        }
+        Ok((body, peak))
     }
 
     fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), MpcError> {
@@ -362,7 +730,8 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                     Message::Shares(v) => v,
                     other => {
                         return Err(MpcError::Protocol(format!(
-                            "expected Shares, got {other:?}"
+                            "expected Shares, got {}",
+                            other.kind()
                         )))
                     }
                 };
@@ -402,7 +771,8 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                     Message::Shares(v) => v,
                     other => {
                         return Err(MpcError::Protocol(format!(
-                            "expected Shares, got {other:?}"
+                            "expected Shares, got {}",
+                            other.kind()
                         )))
                     }
                 };
@@ -423,18 +793,14 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                 chan.send(&Message::Open(products))?;
             }
             Message::Step(StepCode::SwapNetworkAndOpen) => {
-                // Next frame: this party's column — ONE share-point per row, all at
-                // this party's single evaluation point `x`. The party then receives
-                // a stream of `Swap` gates (one per network switch / compare-
-                // exchange) terminated by `Done`, applies each locally to its
-                // column, and sends the whole permuted column back to open. The
-                // party never reconstructs and never learns the permutation as a
-                // whole — only the per-gate public boolean. sq-bdbv.
+                // Receive one share-point per row, then apply the public swap
+                // instructions before returning the permuted column to open.
                 let mut column = match chan.recv()? {
                     Message::Shares(v) => v,
                     other => {
                         return Err(MpcError::Protocol(format!(
-                            "SwapNetworkAndOpen: expected Shares, got {other:?}"
+                            "SwapNetworkAndOpen: expected Shares, got {}",
+                            other.kind()
                         )))
                     }
                 };
@@ -449,26 +815,35 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
                 loop {
                     match chan.recv()? {
                         Message::Swap { a, b, swap } => {
-                            let (a, b) = (a as usize, b as usize);
-                            if a >= column.len() || b >= column.len() {
-                                return Err(MpcError::Protocol(format!(
-                                    "Swap gate ({a},{b}) out of range for column length {}",
-                                    column.len()
-                                )));
-                            }
-                            if a == b {
-                                return Err(MpcError::Protocol(format!(
-                                    "Swap gate touches one wire twice (a == b == {a})"
-                                )));
-                            }
+                            let (a, b) = SwapGate { a, b, swap }.checked_indices(column.len())?;
                             if swap {
                                 column.swap(a, b);
+                            }
+                        }
+                        Message::SwapLayer(gates) => {
+                            if gates.is_empty() {
+                                return Err(MpcError::Protocol("SwapLayer has no gates".into()));
+                            }
+                            let mut used = vec![false; column.len()];
+                            for gate in gates {
+                                let (a, b) = gate.checked_indices(column.len())?;
+                                if used[a] || used[b] {
+                                    return Err(MpcError::Protocol(
+                                        "SwapLayer gates must use disjoint rows".into(),
+                                    ));
+                                }
+                                used[a] = true;
+                                used[b] = true;
+                                if gate.swap {
+                                    column.swap(a, b);
+                                }
                             }
                         }
                         Message::Done => break,
                         other => {
                             return Err(MpcError::Protocol(format!(
-                                "SwapNetworkAndOpen: expected Swap or Done, got {other:?}"
+                                "SwapNetworkAndOpen: expected Swap, SwapLayer or Done, got {}",
+                                other.kind()
                             )))
                         }
                     }
@@ -478,7 +853,8 @@ pub fn run_party<S: Read + Write>(chan: &mut Channel<S>) -> Result<(), MpcError>
             Message::Done => return Ok(()),
             other => {
                 return Err(MpcError::Protocol(format!(
-                    "party got unexpected {other:?}"
+                    "party got an unexpected {} message",
+                    other.kind()
                 )))
             }
         }
@@ -513,16 +889,55 @@ pub struct NetworkCell {
     pub bytes_sent: u64,
     /// Total bytes the coordinator received across all party channels.
     pub bytes_recv: u64,
-    /// Number of logical communication rounds the coordinator drove (one deal +
-    /// one open per protocol step — the MEASURED round count, to cross-check the
-    /// modelled `round_count`).
+    /// Number of logical communication rounds the coordinator drove. For a
+    /// swap network this counts gate broadcasts (one per sort layer or shuffle
+    /// switch), excluding the setup and opening frames.
     pub rounds: u64,
 }
 
 impl NetworkCell {
     /// Total measured on-wire bytes (sent + received), coordinator's view.
-    pub fn total_bytes(&self) -> u64 {
-        self.bytes_sent + self.bytes_recv
+    pub fn total_bytes(&self) -> Result<u64, MpcError> {
+        self.bytes_sent.checked_add(self.bytes_recv).ok_or_else(|| {
+            MpcError::Protocol(
+                "measured byte total overflows u64 — refusing rather than reporting a \
+                 wrapped total"
+                    .into(),
+            )
+        })
+    }
+}
+
+/// Acknowledgement that a shuffle's PERMUTATION IS PUBLIC, required by
+/// [`Coordinator::shuffle_public_permutation`].
+///
+/// The transport tier drives the switch network by sending each switch's endpoints
+/// and its control bit in the clear to every party, so every party's view carries
+/// the composed permutation (see that method's docs). This marker exists so no
+/// caller can reach that behaviour without naming it: the plain
+/// `Coordinator::shuffle` is refused, and the only way through takes a value of
+/// this type, which can be built only by
+/// [`PublicPermutation::acknowledged`].
+///
+/// Pass it from a measurement or correctness harness. Do NOT pass it from a path
+/// whose output is meant to hide which row went where — that needs secret control
+/// bits, which this tier does not have.
+///
+/// [`run_cell_networked`] does not build one on a caller's behalf either: it takes
+/// `Option<PublicPermutation>` and refuses [`QueryClass::ObliviousShuffle`] when it
+/// is `None`.
+#[derive(Debug, Clone, Copy)]
+pub struct PublicPermutation {
+    /// Private, so the struct cannot be built by a literal elsewhere.
+    _acknowledged: (),
+}
+
+impl PublicPermutation {
+    /// Acknowledge that the permutation will be public to every party.
+    ///
+    /// Naming this function IS the opt-in; read [`PublicPermutation`] first.
+    pub fn acknowledged() -> Self {
+        PublicPermutation { _acknowledged: () }
     }
 }
 
@@ -550,10 +965,21 @@ impl<S: Read + Write> Coordinator<S> {
     }
 
     /// Total bytes the coordinator sent / received across all channels.
-    pub fn byte_totals(&self) -> (u64, u64) {
-        let sent = self.channels.iter().map(|c| c.bytes_sent).sum();
-        let recv = self.channels.iter().map(|c| c.bytes_recv).sum();
-        (sent, recv)
+    pub fn byte_totals(&self) -> Result<(u64, u64), MpcError> {
+        let overflow = || {
+            MpcError::Protocol(
+                "measured byte total over the channels overflows u64 — refusing rather \
+                 than reporting a wrapped total"
+                    .into(),
+            )
+        };
+        let mut sent = 0u64;
+        let mut recv = 0u64;
+        for c in &self.channels {
+            sent = sent.checked_add(c.bytes_sent).ok_or_else(overflow)?;
+            recv = recv.checked_add(c.bytes_recv).ok_or_else(overflow)?;
+        }
+        Ok((sent, recv))
     }
 
     /// Run the **cumulative-sum aggregate** over the parties: deal each holder's
@@ -615,9 +1041,12 @@ impl<S: Read + Write> Coordinator<S> {
             )));
         }
         // Build all candidate (d, r) sharings. d = keyL - keyR; r = fresh nonzero
-        // mask. Keys 0..scale on both sides. Pair count = scale².
-        let mut d_sharings: Vec<Vec<Share>> = Vec::with_capacity(scale * scale);
-        let mut r_sharings: Vec<Vec<Share>> = Vec::with_capacity(scale * scale);
+        // mask. Keys 0..scale on both sides. Pair count = scale², which is a product
+        // of a caller-chosen number with itself: counted with checked arithmetic and
+        // capped before either vector is reserved or a single mask is drawn.
+        let pairs = crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
+        let mut d_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
+        let mut r_sharings: Vec<Vec<Share>> = Vec::with_capacity(pairs);
         for lkey in 0..scale {
             for rkey in 0..scale {
                 let d = Fp::new(lkey as u64).sub(Fp::new(rkey as u64));
@@ -650,44 +1079,97 @@ impl<S: Read + Write> Coordinator<S> {
         Ok(matches)
     }
 
-    /// Run the **oblivious shuffle** over a `scale`-row secret-shared column
-    /// (sq-bdbv). The coordinator (playing the dealer, as the in-process
-    /// [`crate::oblivious::shuffle`] does) shares the `scale` row values, samples a
-    /// fresh uniformly-random secret permutation, routes it through the AS-Waksman
-    /// [`WaksmanNetwork`](crate::oblivious::WaksmanNetwork) to obtain the per-switch
-    /// control bits, then drives the network over the wire one switch at a time —
-    /// the multi-round per-switch exchange the bead asks for. Returns the opened
-    /// shuffled column (the reconstructed row values, in their permuted order) so
-    /// the caller can assert it is a permutation of the input multiset. The number
-    /// of switch rounds driven is reported via [`Coordinator`]'s caller (see
-    /// [`run_cell_networked`]).
+    /// Refused. Run the switch network over the wire with
+    /// [`Self::shuffle_public_permutation`] instead, which requires the caller to
+    /// acknowledge that **this shuffle's permutation is PUBLIC**.
     ///
-    /// `values` are the cleartext row values the dealer shares (the in-process
-    /// `check_shuffle` uses `i*7+1`; the network runner passes the same). The
-    /// permutation never leaves the coordinator's routing layer — only the
-    /// per-switch boolean (already part of a data-independent topology) crosses the
-    /// wire, exactly as the in-process simulation's local swap models.
+    /// ## Why it is refused rather than kept
+    ///
+    /// The coordinator (playing the dealer, as the in-process
+    /// [`crate::oblivious::shuffle`] does) shares the row values, samples a
+    /// permutation, routes it through the AS-Waksman
+    /// [`WaksmanNetwork`](crate::oblivious::WaksmanNetwork), and then drives the
+    /// network one switch at a time — sending each switch's endpoints AND its
+    /// control bit **in the clear** to EVERY party ([`Message::Swap`]), with each
+    /// party applying the swap to the column it holds. So every party sees the
+    /// whole control-bit sequence over a topology that is public by construction,
+    /// and keeps the intermediate column it swapped: the composed permutation is in
+    /// every party's view, and the output share vectors are the input ones
+    /// reordered. Opening the column at the end of the same call does not undo
+    /// that, because the views along the way are what carry it.
+    ///
+    /// That is fine for what this tier exists to do — MEASURE wall-clock, bytes on
+    /// the wire and the multiset-correctness of a multi-round network protocol —
+    /// and it is not a privacy shuffle. Hiding the permutation needs SECRET control
+    /// bits, i.e. the arithmetic conditional swap `x' = x + b·(y − x)` with `b`
+    /// secret-shared and one multiplication per switch. This tier does not have
+    /// that, and building it is not in scope here.
+    #[deprecated(
+        since = "0.1.7",
+        note = "the permutation is public; call shuffle_public_permutation with \
+                PublicPermutation::acknowledged()"
+    )]
     pub fn shuffle(
+        &mut self,
+        _dealer: &mut ShamirDealer,
+        _values: &[u64],
+    ) -> Result<(Vec<u64>, u64), MpcError> {
+        Err(MpcError::Protocol(
+            "Coordinator::shuffle: this transport shuffle's PERMUTATION IS PUBLIC - every \
+             party is sent each switch's endpoints and its control bit in the clear and \
+             keeps the column it swapped, so the composed permutation is in every party's \
+             view. It is a measurement harness for wall-clock and bytes-on-wire, not a \
+             privacy shuffle. A caller that accepts that calls \
+             `shuffle_public_permutation` and passes `PublicPermutation::acknowledged()`; \
+             a private-output path needs secret control bits, which this tier does not \
+             have"
+                .to_string(),
+        ))
+    }
+
+    /// [`Self::shuffle`] with the public-permutation property acknowledged — the
+    /// only way to run it.
+    ///
+    /// See [`PublicPermutation`] for what the caller is accepting. Use this for
+    /// measurement (wall-clock, bytes-on-wire, multiset correctness over the wire),
+    /// never to hide which row went where.
+    pub fn shuffle_public_permutation(
         &mut self,
         dealer: &mut ShamirDealer,
         values: &[u64],
+        _ack: PublicPermutation,
     ) -> Result<(Vec<u64>, u64), MpcError> {
         if values.is_empty() {
             return Err(MpcError::Protocol("shuffle: no rows (empty column)".into()));
         }
         let n_rows = values.len();
-        let net = crate::oblivious::WaksmanNetwork::new(n_rows);
+        let net = crate::oblivious::WaksmanNetwork::try_new(n_rows)?;
         // Sample the fresh secret permutation + route it to per-switch control bits.
         // Same unbiased sampler the in-process `shuffle` uses (no second RNG path).
         let perm = crate::oblivious::sample_random_permutation(dealer, n_rows)?;
         let bits = net.route(&perm)?;
-        let gates: Vec<(usize, usize)> = net.switches().iter().map(|s| (s.a, s.b)).collect();
-        let opened = self.run_swap_network(dealer, values, &gates, &bits)?;
+        if net.switches().len() != bits.len() {
+            return Err(MpcError::Protocol(format!(
+                "shuffle: {} switches != {} control bits",
+                net.switches().len(),
+                bits.len()
+            )));
+        }
+        let switches = net
+            .switches()
+            .iter()
+            .zip(bits)
+            .map(|(switch, swap)| Message::Swap {
+                a: switch.a as u32,
+                b: switch.b as u32,
+                swap,
+            });
+        let (opened, rounds) = self.run_swap_network(dealer, values, switches)?;
         // Reconstruct each row at degree t (a swap is local relabeling — degree t
         // preserved, so the open degree is the deal degree).
         let t = self.backend.threshold();
         let result = reconstruct_rows(&opened, t)?;
-        Ok((result, gates.len() as u64))
+        Ok((result, rounds))
     }
 
     /// Run the **oblivious sort** (disclosed-key ORDER BY path) over a `scale`-row
@@ -697,9 +1179,9 @@ impl<S: Read + Write> Coordinator<S> {
     /// compare-exchange sequence), decides each compare-exchange against the
     /// **disclosed** sort keys (the sound shippable regime — see
     /// [`crate::oblivious::sort_with_keys`]; the secret VALUES stay shared, only the
-    /// public keys drive the comparisons), and drives one compare-exchange per round
-    /// over the wire. Returns the opened sorted column (ascending) + the round
-    /// count. Mirrors the in-process `bench::check_sort`, but over the transport.
+    /// public keys drive the comparisons), and sends one [`Message::SwapLayer`]
+    /// per comparator layer. Returns the opened column and the number of sort
+    /// rounds, equal to the network depth.
     ///
     /// The comparator is over PUBLIC keys (here the keys equal the values, as the
     /// in-process gate does), so no secure comparator is needed; the access PATTERN
@@ -713,48 +1195,42 @@ impl<S: Read + Write> Coordinator<S> {
             return Err(MpcError::Protocol("sort: no rows (empty column)".into()));
         }
         let n_rows = values.len();
-        let net = crate::oblivious::SortingNetwork::new(n_rows);
-        // Disclosed keys = the row values (matches the in-process `sort_with_keys`
-        // gate, which swaps on strict greater-than → stable ascending). The keys are
-        // tracked in lockstep with the swap decisions so each gate's bit is the
-        // public comparator outcome AT THAT POINT in the network.
-        let mut keys: Vec<u64> = values.to_vec();
-        let gates: Vec<(usize, usize)> = net.compare_exchanges().to_vec();
-        let mut bits = Vec::with_capacity(gates.len());
-        for &(i, j) in &gates {
-            let swap = keys[i] > keys[j];
-            if swap {
-                keys.swap(i, j);
-            }
-            bits.push(swap);
-        }
-        let opened = self.run_swap_network(dealer, values, &gates, &bits)?;
+        let net = crate::oblivious::SortingNetwork::try_new(n_rows)?;
+        // Compare the original u64 keys, and update them after each swap so
+        // later layers see the same key order as the parties' share columns.
+        let mut keys = values.to_vec();
+        let layers = net.into_layers().into_iter().map(|layer| {
+            let gates = layer
+                .into_iter()
+                .map(|(i, j)| {
+                    let swap = keys[i] > keys[j];
+                    if swap {
+                        keys.swap(i, j);
+                    }
+                    SwapGate {
+                        a: i as u32,
+                        b: j as u32,
+                        swap,
+                    }
+                })
+                .collect();
+            Message::SwapLayer(gates)
+        });
+        let (opened, rounds) = self.run_swap_network(dealer, values, layers)?;
         let t = self.backend.threshold();
         let result = reconstruct_rows(&opened, t)?;
-        Ok((result, gates.len() as u64))
+        Ok((result, rounds))
     }
 
     /// Shared driver for the oblivious shuffle / sort network tier (sq-bdbv): deal
-    /// each party its share-COLUMN (one share-point per row), drive the gate stream
-    /// (`Step` → `Shares` → `Swap`* → `Done`), and collect each party's opened
-    /// permuted column. Returns `opened[row]` = the `Vec<Share>` for that output row
-    /// (one share per party), ready to reconstruct. The `gates`/`bits` are PUBLIC
-    /// (the data-independent topology + the per-gate control bit); the parties apply
-    /// them as local swaps — no field multiplication, degree `t` preserved.
+    /// each party its share column, broadcast one swap instruction frame per
+    /// round, then send `Done` and collect each party's permuted column.
     fn run_swap_network(
         &mut self,
         dealer: &mut ShamirDealer,
         values: &[u64],
-        gates: &[(usize, usize)],
-        bits: &[bool],
-    ) -> Result<Vec<Vec<Share>>, MpcError> {
-        if gates.len() != bits.len() {
-            return Err(MpcError::Protocol(format!(
-                "run_swap_network: {} gates != {} control bits",
-                gates.len(),
-                bits.len()
-            )));
-        }
+        instructions: impl IntoIterator<Item = Message>,
+    ) -> Result<(Vec<Vec<Share>>, u64), MpcError> {
         let n_rows = values.len();
         // Share each row value → a full sharing; party p gets the point at index p.
         let sharings: Vec<Vec<Share>> = values.iter().map(|&v| dealer.share(Fp::new(v))).collect();
@@ -764,17 +1240,12 @@ impl<S: Read + Write> Coordinator<S> {
             let column: Vec<Share> = sharings.iter().map(|s| s[p]).collect();
             chan.send(&Message::Shares(column))?;
         }
-        // Drive the gate stream: one `Swap` per network switch / compare-exchange,
-        // to EVERY party, then a `Done` that ends the swap phase. Multi-round: the
-        // round count is the gate count (unlike the single-round aggregate/join).
-        for (&(i, j), &swap) in gates.iter().zip(bits) {
+        let mut rounds = 0;
+        for instruction in instructions {
             for chan in self.channels.iter_mut() {
-                chan.send(&Message::Swap {
-                    a: i as u32,
-                    b: j as u32,
-                    swap,
-                })?;
+                chan.send(&instruction)?;
             }
+            rounds += 1;
         }
         for chan in self.channels.iter_mut() {
             chan.send(&Message::Done)?; // end of swap phase → party opens its column.
@@ -783,7 +1254,7 @@ impl<S: Read + Write> Coordinator<S> {
         let opened = self.collect_opens(n_rows)?;
         // End the cell (the outer Done the party's run loop returns on).
         self.broadcast_done()?;
-        Ok(opened)
+        Ok((opened, rounds))
     }
 
     /// Collect one [`Message::Open`] frame from every party and transpose it into
@@ -805,7 +1276,12 @@ impl<S: Read + Write> Coordinator<S> {
                         columns[i].push(s);
                     }
                 }
-                other => return Err(MpcError::Protocol(format!("expected Open, got {other:?}"))),
+                other => {
+                    return Err(MpcError::Protocol(format!(
+                        "expected Open, got {}",
+                        other.kind()
+                    )))
+                }
             }
         }
         Ok(columns)
@@ -851,13 +1327,49 @@ fn reconstruct_rows(opened: &[Vec<Share>], t: usize) -> Result<Vec<u64>, MpcErro
 /// processes (see the module note); the example binaries run real processes.
 ///
 /// `values` is consulted for the aggregate; `scale` for the hidden join.
+///
+/// [`QueryClass::ObliviousShuffle`] runs this tier's PUBLIC-permutation shuffle, so
+/// it is the caller that must acknowledge it: pass
+/// `Some(PublicPermutation::acknowledged())`. With `None` that class is refused and
+/// nothing is driven over the wire — the token is not manufactured here, or this
+/// function would be a way around [`Coordinator::shuffle_public_permutation`]'s
+/// opt-in. Every other class ignores the argument.
 pub fn run_cell_networked(
     query_class: QueryClass,
     backend: &ShamirBackend,
     dealer: &mut ShamirDealer,
     values: &[u64],
     scale: usize,
+    public_permutation: Option<PublicPermutation>,
 ) -> Result<NetworkCell, MpcError> {
+    if query_class == QueryClass::ObliviousShuffle && public_permutation.is_none() {
+        return Err(MpcError::Protocol(
+            "run_cell_networked: QueryClass::ObliviousShuffle drives the transport shuffle, whose PERMUTATION IS PUBLIC - every party is sent each switch's endpoints and its control bit in the clear. A caller that accepts that passes `Some(PublicPermutation::acknowledged())`; a private-output path needs secret control bits, which this tier does not have"
+                .to_string(),
+        ));
+    }
+    // `scale` sizes the canonical input column each class builds, so cap it HERE —
+    // before the listener is bound and before `n` party threads are spawned, let
+    // alone before `(0..scale)` is collected. An uncapped `scale` is not a slow run
+    // but a dead process: `usize::MAX` overflows the column build and `1 << 35`
+    // exhausts memory. Each class is capped against the bound its own work is
+    // proportional to; the two classes that do not read `scale` are capped by
+    // nothing, which is stated rather than left to inference.
+    match query_class {
+        // Both build a `scale`-row column and route it through a network of that
+        // width, so the network cap is the one that fits.
+        QueryClass::ObliviousShuffle | QueryClass::ObliviousSort => {
+            crate::oblivious::check_network_width("run_cell_networked", scale)?;
+        }
+        // All-pairs over `scale x scale` rows: the candidate cardinality is the
+        // bound, and it is checked here as well as inside `Coordinator::hidden_join`.
+        QueryClass::HiddenValueEquiJoin => {
+            crate::oblivious_join::checked_candidate_pairs(scale, scale)?;
+        }
+        // `CumulativeSumAggregate` is sized by the caller's own `values` slice and
+        // ignores `scale`; `HiddenBoundedPath` has no wire driver and refuses below.
+        QueryClass::CumulativeSumAggregate | QueryClass::HiddenBoundedPath => {}
+    }
     let n = backend.parties();
     // Bind a loopback listener; parties connect to it. Port 0 ⇒ OS-assigned.
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -914,9 +1426,17 @@ pub fn run_cell_networked(
             // duplicated, or corrupted), the load-bearing correctness anchor for a
             // shuffle (which must not reveal — or alter — the multiset). The full
             // permuted column + permutation-of-input check lives in the in-crate
-            // tests that call `Coordinator::shuffle` directly. sq-bdbv.
+            // tests that call `Coordinator::shuffle_public_permutation` directly.
+            // sq-bdbv.
             let col_values: Vec<u64> = (0..scale as u64).map(|i| i * 7 + 1).collect();
-            let (opened, gates) = coord.shuffle(dealer, &col_values)?;
+            // The caller's own token, checked for presence above: this function
+            // never builds one.
+            let ack = public_permutation.ok_or_else(|| {
+                MpcError::Protocol(
+                    "run_cell_networked: missing public-permutation acknowledgement".to_string(),
+                )
+            })?;
+            let (opened, gates) = coord.shuffle_public_permutation(dealer, &col_values, ack)?;
             (opened.iter().copied().sum(), gates)
         }
         QueryClass::ObliviousSort => {
@@ -926,8 +1446,8 @@ pub fn run_cell_networked(
             // ascending-order + permutation-of-input check lives in the in-crate
             // tests that call `Coordinator::sort` directly. sq-bdbv.
             let col_values: Vec<u64> = (0..scale as u64).map(|i| scale as u64 - i).collect();
-            let (opened, gates) = coord.sort(dealer, &col_values)?;
-            (opened.iter().copied().sum(), gates)
+            let (opened, rounds) = coord.sort(dealer, &col_values)?;
+            (opened.iter().copied().sum(), rounds)
         }
         QueryClass::HiddenBoundedPath => {
             // The hidden bounded property path (sq-py8h) has no live-wire
@@ -948,7 +1468,7 @@ pub fn run_cell_networked(
     };
     let wall_clock = start.elapsed();
 
-    let (bytes_sent, bytes_recv) = coord.byte_totals();
+    let (bytes_sent, bytes_recv) = coord.byte_totals()?;
 
     // Join the party threads (they exit on `Done`).
     for h in party_handles {
@@ -976,6 +1496,94 @@ pub fn run_cell_networked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receiver's PRE-ARRIVAL reservation is one chunk at most, whatever the
+    /// peer declared. `a_declared_length_commits_at_most_one_chunk` pins the read
+    /// sizes; this pins the reservation, which no public call reveals — a body
+    /// that is fully delivered ends up `len` bytes long either way, and one that
+    /// is not delivered returns an error instead of a buffer.
+    #[test]
+    fn the_pre_arrival_reservation_is_one_chunk_at_most() {
+        // A declared length at the frame cap reserves one chunk, not the cap.
+        assert_eq!(initial_body_capacity(MAX_FRAME_BYTES), RECV_CHUNK_BYTES);
+        assert_eq!(
+            initial_body_capacity(RECV_CHUNK_BYTES + 1),
+            RECV_CHUNK_BYTES
+        );
+        // A body that fits in one chunk is reserved exactly, so the common small
+        // frame still takes one allocation.
+        assert_eq!(initial_body_capacity(0), 0);
+        assert_eq!(initial_body_capacity(9), 9);
+        assert_eq!(initial_body_capacity(RECV_CHUNK_BYTES), RECV_CHUNK_BYTES);
+    }
+
+    /// Observe the actual receive buffer before any body arrives. Testing the
+    /// capacity helper alone would miss a caller that reserved the full length.
+    #[test]
+    fn recv_reserves_one_chunk_when_only_a_header_arrives() {
+        LAST_BODY_PEAK.with(|c| c.set(0));
+        let mut chan = Channel::new(std::io::Cursor::new(
+            (MAX_FRAME_BYTES as u32).to_be_bytes().to_vec(),
+        ));
+        assert!(chan.recv().is_err(), "the promised body is absent");
+        assert_eq!(LAST_BODY_PEAK.with(|c| c.get()), RECV_CHUNK_BYTES);
+    }
+
+    /// The body buffer never exceeds TWICE the bytes that have arrived (nor the
+    /// declared length), at the real `recv` call site.
+    ///
+    /// The declared-length cap and the one-chunk pre-arrival reservation bound
+    /// what the HEADER alone commits; neither bounds how far the buffer runs ahead
+    /// of the data once bytes are flowing. `extend_from_slice` on its own grows
+    /// geometrically with no ceiling, so a buffer doubling from one chunk ends
+    /// well past the body it is holding. `read_body_observed` reserves
+    /// `min(len, max(needed, 2 x arrived))` instead — still geometric, so a large
+    /// frame is not recopied once per chunk, but bounded by the data. The peak
+    /// capacity it records is the only place that difference shows: `recv` returns
+    /// the message, whose length is the same either way.
+    #[test]
+    fn the_body_buffer_never_exceeds_twice_the_bytes_that_arrived() {
+        // A body of several chunks, so geometric growth has room to overshoot.
+        let shares: Vec<Share> = (0..20_480u64)
+            .map(|i| Share {
+                x: i + 1,
+                y: Fp::new(i),
+            })
+            .collect();
+        let msg = Message::Shares(shares);
+        let frame = msg.encode().expect("a multi-chunk frame encodes");
+        let body_len = frame.len() - 4;
+        assert!(
+            body_len > 4 * RECV_CHUNK_BYTES,
+            "the fixture must span several chunks, got {} byte(s)",
+            body_len
+        );
+
+        LAST_BODY_PEAK.with(|c| c.set(0));
+        LAST_BODY_OVERSHOOT.with(|c| c.set(0));
+        let mut chan = Channel::new(std::io::Cursor::new(frame));
+        assert_eq!(chan.recv().expect("the frame decodes"), msg);
+
+        let peak = LAST_BODY_PEAK.with(|c| c.get());
+        assert!(peak > 0, "the body read must have been attempted");
+        assert!(
+            peak <= body_len,
+            "the buffer reached {} byte(s) of capacity for a {} byte body; growth is \
+             capped at the declared length",
+            peak,
+            body_len
+        );
+        // And the ceiling that matters while the bytes are still arriving,
+        // observed at every reservation the read actually made: capacity is at most
+        // twice what had arrived at the time. A fully-delivered body ends with its
+        // capacity equal to its length whatever the growth rule did on the way, so
+        // this is the only place the step-by-step bound is visible.
+        assert_eq!(
+            LAST_BODY_OVERSHOOT.with(|c| c.get()),
+            0,
+            "a reservation ran past twice the bytes that had arrived"
+        );
+    }
 
     // --- Codec round-trips every message variant. --------------------------
     #[test]
@@ -1011,7 +1619,7 @@ mod tests {
             Message::Done,
         ];
         for m in &msgs {
-            let frame = m.encode();
+            let frame = m.encode().expect("a small message frames");
             // Strip the 4-byte length prefix the way Channel::recv does.
             let len = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
             let body = &frame[4..4 + len];
@@ -1024,6 +1632,117 @@ mod tests {
     fn decode_rejects_garbage_tag() {
         assert!(Message::decode(&[0xFF]).is_err());
         assert!(Message::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn party_refuses_invalid_swap_layers() {
+        let point = Share {
+            x: 1,
+            y: Fp::zero(),
+        };
+        let gate = |a, b| SwapGate { a, b, swap: false };
+        for (gates, reason) in [
+            (vec![], "no gates"),
+            (vec![gate(0, 4)], "out of range"),
+            (vec![gate(0, 0)], "touches one wire twice"),
+            (vec![gate(0, 1), gate(2, 1)], "disjoint rows"),
+        ] {
+            let mut bytes = Vec::new();
+            for msg in [
+                Message::Step(StepCode::SwapNetworkAndOpen),
+                Message::Shares(vec![point; 4]),
+                Message::SwapLayer(gates),
+            ] {
+                bytes.extend(msg.encode().unwrap());
+            }
+            let err = run_party(&mut Channel::new(std::io::Cursor::new(bytes))).unwrap_err();
+            assert!(matches!(err, MpcError::Protocol(msg) if msg.contains(reason)));
+        }
+    }
+
+    /// A declared item count is refused when the frame's remaining bytes cannot
+    /// hold it, BEFORE anything is reserved for it.
+    ///
+    /// The nine-byte frame `00 00 00 05 01 ff ff ff ff` is a share-vec header
+    /// declaring `0xffffffff` items with no item bytes behind it. Reading item by
+    /// item would have failed too, but only after `Vec::with_capacity` had asked
+    /// for about 64 GiB, which aborts the process instead of returning an error —
+    /// so "it returns `Err`" is the whole point, and a test that only checked the
+    /// `Err` while the reserve still happened would have passed before this fix.
+    #[test]
+    fn a_declared_count_beyond_the_frame_is_refused_before_reserving() {
+        let per_item = 8 + FIELD_BYTES;
+
+        // The crafted frame's body, exactly as it arrives after the length prefix.
+        for tag in [TAG_SHARES, TAG_OPEN] {
+            let mut body = vec![tag];
+            body.extend_from_slice(&u32::MAX.to_be_bytes());
+            let err = Message::decode(&body).expect_err("an impossible count is refused");
+            assert!(
+                matches!(&err, MpcError::Protocol(m) if m.contains("refusing before reserving")),
+                "tag={}: {:?}",
+                tag,
+                err
+            );
+
+            // One item's worth of bytes present, many more declared.
+            let mut body = vec![tag];
+            body.extend_from_slice(&1000u32.to_be_bytes());
+            body.extend_from_slice(&1u64.to_be_bytes());
+            body.extend_from_slice(&[0u8; FIELD_BYTES]);
+            assert!(
+                Message::decode(&body).is_err(),
+                "tag={}: a count past the payload is refused",
+                tag
+            );
+
+            // Exactly affordable decodes; one more than affordable does not. This
+            // is the boundary, so an off-by-one in the check shows up here.
+            let mut exact = vec![tag];
+            exact.extend_from_slice(&2u32.to_be_bytes());
+            for x in 1..=2u64 {
+                exact.extend_from_slice(&x.to_be_bytes());
+                exact.extend_from_slice(&[0u8; FIELD_BYTES]);
+            }
+            Message::decode(&exact).expect("a count the frame can hold decodes");
+            let mut over = exact.clone();
+            over[1..5].copy_from_slice(&3u32.to_be_bytes());
+            assert!(
+                Message::decode(&over).is_err(),
+                "tag={}: one item more than the frame holds is refused",
+                tag
+            );
+        }
+
+        // The validator itself, including the boundary and the degenerate width.
+        assert_eq!(
+            checked_item_count("t", 4, 4 * per_item, per_item).unwrap(),
+            4
+        );
+        assert!(checked_item_count("t", 5, 4 * per_item, per_item).is_err());
+        assert!(checked_item_count("t", 1, 0, per_item).is_err());
+        assert_eq!(checked_item_count("t", 0, 0, per_item).unwrap(), 0);
+        assert!(
+            checked_item_count("t", 1, 8, 0).is_err(),
+            "a zero item width is refused, not divided by"
+        );
+
+        // Every other tag is fixed-width and already length-checked; a truncated
+        // body of each must still be an Err and never a panic.
+        for body in [
+            vec![TAG_STEP],
+            vec![TAG_SWAP],
+            vec![TAG_SWAP, 0, 0, 0, 1, 0, 0, 0],
+            vec![TAG_SHARES],
+            vec![TAG_OPEN, 0, 0],
+            vec![0xFE],
+        ] {
+            assert!(
+                Message::decode(&body).is_err(),
+                "a truncated or unknown frame must be an Err: {:?}",
+                body
+            );
+        }
     }
 
     // --- THE load-bearing test: networked result == in-process result. -----
@@ -1047,6 +1766,7 @@ mod tests {
                 &mut dealer,
                 &values,
                 1,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1055,7 +1775,10 @@ mod tests {
             );
             assert_eq!(cell.result, expected_plain);
             // The transport actually moved bytes and drove rounds.
-            assert!(cell.total_bytes() > 0, "n={n}: bytes must cross the wire");
+            assert!(
+                cell.total_bytes().unwrap() > 0,
+                "n={n}: bytes must cross the wire"
+            );
             assert_eq!(cell.rounds, 2);
             assert_eq!(cell.parties, n);
         }
@@ -1079,6 +1802,7 @@ mod tests {
                 &mut dealer,
                 &[],
                 scale,
+                None,
             )
             .unwrap();
             assert_eq!(
@@ -1086,7 +1810,7 @@ mod tests {
                 "n={n}: networked hidden-join match count must equal in-process"
             );
             assert_eq!(cell.result as usize, scale);
-            assert!(cell.total_bytes() > 0);
+            assert!(cell.total_bytes().unwrap() > 0);
         }
     }
 
@@ -1105,15 +1829,51 @@ mod tests {
             &mut dealer,
             &[],
             3,
+            None,
         )
         .unwrap();
         assert_eq!(cell.result as usize, 3);
     }
 
-    // sq-bdbv: the oblivious shuffle + sort now run over the SAME
-    // Coordinator/Channel transport, multi-round (one `Swap` per network gate). The
-    // load-bearing anchor is the networked result == in-process result, exactly as
-    // for the aggregate/join.
+    /// The transport shuffle is refused without the explicit opt-in, and the
+    /// refusal says why: this tier's permutation is public to every party.
+    ///
+    /// No network is needed to assert it — the refusal lands before anything is
+    /// dealt — so the test builds a coordinator over a pair of in-memory streams.
+    #[test]
+    fn the_transport_shuffle_is_refused_without_the_public_permutation_opt_in() {
+        let backend = ShamirBackend::new_seeded(3, 0x7A11).unwrap();
+        let mut dealer = backend.dealer();
+        let (coord, handles) = loopback_coordinator(&backend);
+        let mut coord = coord;
+        #[allow(deprecated)]
+        let refused = coord.shuffle(&mut dealer, &[1u64, 2, 3]);
+        match refused {
+            Err(MpcError::Protocol(m)) => {
+                assert!(
+                    m.contains("PERMUTATION IS PUBLIC"),
+                    "the refusal must say why: {m}"
+                );
+                assert!(
+                    m.contains("shuffle_public_permutation"),
+                    "the refusal must name the opt-in: {m}"
+                );
+            }
+            other => panic!("must fail closed without the opt-in, got {other:?}"),
+        }
+        // With the acknowledgement the same call runs and permutes the multiset.
+        let values = vec![11u64, 22, 33];
+        let (opened, gates) = coord
+            .shuffle_public_permutation(&mut dealer, &values, PublicPermutation::acknowledged())
+            .unwrap();
+        assert!(gates > 0);
+        let mut got = opened;
+        got.sort_unstable();
+        assert_eq!(got, values);
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+    }
 
     /// Helper: spin up `n` party threads over loopback and return a coordinator (the
     /// in-test stand-in for the process-per-party runner, same as
@@ -1146,6 +1906,47 @@ mod tests {
         (coord, handles)
     }
 
+    /// `Coordinator::hidden_join`'s OWN cap, tested directly on a Coordinator
+    /// rather than through `run_cell_networked`.
+    ///
+    /// Through the wire cell the two caps mask each other: the cell's own
+    /// preflight refuses first, so disabling either one alone leaves the other to
+    /// catch it and neither mutant shows. Driving the Coordinator directly isolates
+    /// this one, so it is pinned on its own terms.
+    #[test]
+    fn the_coordinators_hidden_join_caps_its_own_scale() {
+        let backend = ShamirBackend::new_seeded(3, 0xE9).unwrap();
+        let (mut coord, handles) = loopback_coordinator(&backend);
+        let mut dealer = backend.dealer();
+
+        // `scale^2` over the cap with `scale` itself under it, and the overflowing
+        // case. Both must be a typed refusal, not a wrapped length or an allocation.
+        // `scale` itself is legal (1024 is far below MAX_OUTPUT_BOUND); it is the
+        // SQUARE that is not, which is what distinguishes this cap from a width one.
+        for scale in [1usize << 10, usize::MAX] {
+            let err = coord
+                .hidden_join(&mut dealer, scale)
+                .expect_err("an over-cap pair count must be refused");
+            assert!(
+                matches!(&err, MpcError::Protocol(m)
+                    if m.contains("MAX_OUTPUT_BOUND") || m.contains("overflows usize")),
+                "scale={}: {:?}",
+                scale,
+                err
+            );
+        }
+        // A legal scale still runs the real wire join over the same Coordinator, so
+        // the cap refuses a size and not the operation.
+        let matches = coord
+            .hidden_join(&mut dealer, 4)
+            .expect("a legal scale still runs");
+        assert_eq!(matches, 4, "keys 0..4 on both sides match pairwise");
+
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+    }
+
     #[test]
     fn networked_shuffle_preserves_multiset_over_the_wire() {
         // A networked oblivious shuffle must open to a PERMUTATION of the input
@@ -1158,7 +1959,9 @@ mod tests {
             let values: Vec<u64> = (0..8u64).map(|i| i * 7 + 1).collect();
             let (mut coord, handles) = loopback_coordinator(&backend);
             let mut dealer = backend.dealer();
-            let (opened, gates) = coord.shuffle(&mut dealer, &values).unwrap();
+            let (opened, gates) = coord
+                .shuffle_public_permutation(&mut dealer, &values, PublicPermutation::acknowledged())
+                .unwrap();
             for h in handles {
                 h.join().unwrap().unwrap();
             }
@@ -1181,7 +1984,7 @@ mod tests {
             let values: Vec<u64> = (0..9u64).map(|i| 9 - i).collect();
             let (mut coord, handles) = loopback_coordinator(&backend);
             let mut dealer = backend.dealer();
-            let (opened, gates) = coord.sort(&mut dealer, &values).unwrap();
+            let (opened, rounds) = coord.sort(&mut dealer, &values).unwrap();
             for h in handles {
                 h.join().unwrap().unwrap();
             }
@@ -1194,10 +1997,135 @@ mod tests {
             got.sort_unstable();
             want.sort_unstable();
             assert_eq!(got, want, "n={n}: sort must preserve the multiset");
-            assert!(
-                gates > 0,
-                "n={n}: sort must drive > 0 compare-exchange rounds"
-            );
+            assert!(rounds > 0, "n={n}: sort must drive > 0 layer rounds");
+        }
+    }
+
+    #[cfg(unix)]
+    mod batched_sort {
+        use super::*;
+        use crate::oblivious::SortingNetwork;
+        use crate::rng::{InsecureTestRng, MpcRng};
+        use std::io::{self, Cursor};
+        use std::os::unix::net::UnixStream;
+
+        struct RecordingStream {
+            stream: UnixStream,
+            sent: Vec<u8>,
+        }
+
+        impl Read for RecordingStream {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.stream.read(buf)
+            }
+        }
+
+        impl Write for RecordingStream {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let written = self.stream.write(buf)?;
+                self.sent.extend_from_slice(&buf[..written]);
+                Ok(written)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.stream.flush()
+            }
+        }
+
+        fn sort_over_wire(parties: usize, values: &[u64]) -> (Vec<u64>, u64, Vec<Vec<u8>>) {
+            let backend = ShamirBackend::new_seeded(parties, 0xB47C4E).unwrap();
+            let mut dealer = backend.dealer();
+            let mut channels = Vec::new();
+            let mut handles = Vec::new();
+            for _ in 0..parties {
+                let (stream, party) = UnixStream::pair().unwrap();
+                handles.push(std::thread::spawn(move || {
+                    run_party(&mut Channel::new(party))
+                }));
+                channels.push(Channel::new(RecordingStream {
+                    stream,
+                    sent: Vec::new(),
+                }));
+            }
+            let mut coordinator = Coordinator::new(channels, backend).unwrap();
+            let (opened, rounds) = coordinator.sort(&mut dealer, values).unwrap();
+            for handle in handles {
+                handle.join().unwrap().unwrap();
+            }
+            let sent = coordinator
+                .channels
+                .into_iter()
+                .map(|chan| chan.stream.sent)
+                .collect();
+            (opened, rounds, sent)
+        }
+
+        #[test]
+        fn batched_sort_matches_unbatched_on_random_inputs() {
+            let mut rng = InsecureTestRng::new(0x50_47);
+            for parties in [2, 3, 5] {
+                for width in [1, 2, 3, 8, 9, 31, 32, 65] {
+                    let net = SortingNetwork::try_new(width).unwrap();
+                    for key_range in [8, P, u64::MAX] {
+                        let values: Vec<_> =
+                            (0..width).map(|_| rng.next_u64() % key_range).collect();
+                        // Evaluate the original gate stream one comparator at a time.
+                        let mut expected = values.clone();
+                        for &(i, j) in net.compare_exchanges() {
+                            if expected[i] > expected[j] {
+                                expected.swap(i, j);
+                            }
+                        }
+                        let expected: Vec<_> =
+                            expected.into_iter().map(|v| Fp::new(v).value()).collect();
+                        let (opened, _, _) = sort_over_wire(parties, &values);
+                        assert_eq!(
+                            opened, expected,
+                            "parties={parties} width={width} range={key_range}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn batched_sort_sends_one_frame_per_layer_to_each_party() {
+            for width in [1, 9, 1024] {
+                let net = SortingNetwork::try_new(width).unwrap();
+                let values: Vec<_> = (0..width as u64).rev().collect();
+                let (_, rounds, sent) = sort_over_wire(3, &values);
+                let depth = net.depth();
+                assert_eq!(rounds, depth as u64, "width={width}");
+                if width.is_power_of_two() {
+                    // The successive Batcher merges have depths 1 through log2(width).
+                    let merge_stages = width.ilog2() as usize;
+                    assert_eq!(depth, merge_stages * (merge_stages + 1) / 2);
+                }
+                if width > 1 {
+                    assert!(depth < net.gate_count(), "width={width}");
+                }
+                for bytes in sent {
+                    let mut wire = Channel::new(Cursor::new(bytes));
+                    assert_eq!(
+                        wire.recv().unwrap(),
+                        Message::Step(StepCode::SwapNetworkAndOpen)
+                    );
+                    assert!(
+                        matches!(wire.recv().unwrap(), Message::Shares(shares) if shares.len() == width)
+                    );
+                    let mut gate_count = 0;
+                    for _ in 0..depth {
+                        let Message::SwapLayer(gates) = wire.recv().unwrap() else {
+                            panic!("expected one batched frame for this layer");
+                        };
+                        gate_count += gates.len();
+                    }
+                    assert_eq!(gate_count, net.gate_count());
+                    assert_eq!(wire.recv().unwrap(), Message::Done);
+                    assert_eq!(wire.recv().unwrap(), Message::Done);
+                    assert_eq!(wire.stream.position() as usize, wire.stream.get_ref().len());
+                }
+            }
         }
     }
 
@@ -1214,12 +2142,18 @@ mod tests {
             assert!(check_shuffle(&mut dealer, backend.threshold(), 8).unwrap());
             // Networked: the column-sum result equals the canonical input sum.
             let mut dealer2 = backend.dealer();
-            let cell =
-                run_cell_networked(QueryClass::ObliviousShuffle, &backend, &mut dealer2, &[], 8)
-                    .unwrap();
+            let cell = run_cell_networked(
+                QueryClass::ObliviousShuffle,
+                &backend,
+                &mut dealer2,
+                &[],
+                8,
+                Some(PublicPermutation::acknowledged()),
+            )
+            .unwrap();
             let want: u64 = (0..8u64).map(|i| i * 7 + 1).sum();
             assert_eq!(cell.result, want, "n={n}: networked shuffle multiset sum");
-            assert!(cell.total_bytes() > 0);
+            assert!(cell.total_bytes().unwrap() > 0);
             assert!(cell.rounds > 1, "shuffle is multi-round (per-switch)");
         }
     }
@@ -1232,17 +2166,154 @@ mod tests {
             let mut dealer = backend.dealer();
             assert!(check_sort(&mut dealer, backend.threshold(), 9).unwrap());
             let mut dealer2 = backend.dealer();
-            let cell =
-                run_cell_networked(QueryClass::ObliviousSort, &backend, &mut dealer2, &[], 9)
-                    .unwrap();
+            let cell = run_cell_networked(
+                QueryClass::ObliviousSort,
+                &backend,
+                &mut dealer2,
+                &[],
+                9,
+                None,
+            )
+            .unwrap();
             let want: u64 = (1..=9u64).sum();
             assert_eq!(cell.result, want, "n={n}: networked sort multiset sum");
-            assert!(cell.total_bytes() > 0);
+            assert!(cell.total_bytes().unwrap() > 0);
+            let net = crate::oblivious::SortingNetwork::try_new(9).unwrap();
+            assert_eq!(cell.rounds, net.depth() as u64);
+        }
+    }
+
+    /// `run_cell_networked` is public and drives the public-permutation shuffle, so
+    /// it must not manufacture the acknowledgement for its caller. Without the token
+    /// the shuffle class is refused, and the refusal lands before any wire work.
+    /// `scale` sizes the canonical column each class builds, so an uncapped one is
+    /// not a slow cell but a dead process: `usize::MAX` overflows the `(0..scale)`
+    /// build and a merely large value exhausts memory. The cap sits at the top of
+    /// the function, ahead of the listener and the party threads, so the refusal
+    /// costs no socket and no thread — which is also why this test can afford to
+    /// try `usize::MAX` at all.
+    #[test]
+    fn run_cell_networked_refuses_an_over_cap_scale_without_panicking() {
+        use crate::oblivious::MAX_NETWORK_WIDTH;
+        use crate::oblivious_join::MAX_OUTPUT_BOUND;
+
+        let backend = ShamirBackend::new_seeded(3, 0xE8).unwrap();
+
+        for scale in [MAX_NETWORK_WIDTH + 1, usize::MAX] {
+            // Both network classes cap on the width. The shuffle class is passed its
+            // opt-in token, so the refusal under test is the size one and not the
+            // acknowledgement one.
+            for (class, token) in [
+                (
+                    QueryClass::ObliviousShuffle,
+                    Some(PublicPermutation::acknowledged()),
+                ),
+                (QueryClass::ObliviousSort, None),
+            ] {
+                let mut dealer = backend.dealer();
+                let err = run_cell_networked(class, &backend, &mut dealer, &[], scale, token)
+                    .expect_err("an over-cap scale must be refused");
+                assert!(
+                    matches!(&err, MpcError::Protocol(m) if m.contains("MAX_NETWORK_WIDTH")),
+                    "{:?} scale={}: {:?}",
+                    class,
+                    scale,
+                    err
+                );
+            }
+
+            // The all-pairs class caps on the candidate cardinality instead.
+            let mut dealer = backend.dealer();
+            let err = run_cell_networked(
+                QueryClass::HiddenValueEquiJoin,
+                &backend,
+                &mut dealer,
+                &[],
+                scale,
+                None,
+            )
+            .expect_err("an over-cap scale must be refused");
+            // `usize::MAX` squared refuses on the overflow; a merely over-cap
+            // scale refuses on the cap. Both are the same guard, reached by its
+            // two arms, and both must be a typed refusal rather than a wrap.
             assert!(
-                cell.rounds > 1,
-                "sort is multi-round (per-compare-exchange)"
+                matches!(&err, MpcError::Protocol(m)
+                    if m.contains("MAX_OUTPUT_BOUND") || m.contains("overflows usize")),
+                "HiddenValueEquiJoin scale={}: {:?}",
+                scale,
+                err
             );
         }
+
+        // `scale` below the cap but whose SQUARE is above it: the join class must
+        // still refuse, which is what distinguishes its cap from the width one.
+        let square_over = 1usize << 10;
+        assert!(
+            square_over <= MAX_NETWORK_WIDTH && square_over * square_over > MAX_OUTPUT_BOUND,
+            "the fixture must be legal as a width but illegal as a pair count"
+        );
+        let mut dealer = backend.dealer();
+        assert!(
+            run_cell_networked(
+                QueryClass::HiddenValueEquiJoin,
+                &backend,
+                &mut dealer,
+                &[],
+                square_over,
+                None,
+            )
+            .is_err(),
+            "scale^2 above the cap must be refused even though scale is not"
+        );
+
+        // And a legal scale still runs the real wire cell, so the caps refuse a
+        // size rather than the class.
+        let mut dealer = backend.dealer();
+        run_cell_networked(
+            QueryClass::ObliviousSort,
+            &backend,
+            &mut dealer,
+            &[],
+            8,
+            None,
+        )
+        .expect("a legal scale still runs");
+    }
+
+    #[test]
+    fn run_cell_networked_refuses_the_shuffle_class_without_the_opt_in() {
+        let backend = ShamirBackend::new_seeded(3, 0xE7).unwrap();
+        let mut dealer = backend.dealer();
+        let err = run_cell_networked(
+            QueryClass::ObliviousShuffle,
+            &backend,
+            &mut dealer,
+            &[],
+            8,
+            None,
+        )
+        .unwrap_err();
+        match err {
+            MpcError::Protocol(msg) => assert!(
+                msg.contains("PERMUTATION IS PUBLIC")
+                    && msg.contains("PublicPermutation::acknowledged"),
+                "got: {}",
+                msg
+            ),
+            other => panic!("expected a Protocol refusal, got {:?}", other),
+        }
+        // And the same cell goes through once the caller names it.
+        let mut dealer = backend.dealer();
+        let cell = run_cell_networked(
+            QueryClass::ObliviousShuffle,
+            &backend,
+            &mut dealer,
+            &[],
+            8,
+            Some(PublicPermutation::acknowledged()),
+        )
+        .unwrap();
+        assert_eq!(cell.result, (0..8u64).map(|i| i * 7 + 1).sum::<u64>());
     }
 
     #[test]
@@ -1250,8 +2321,15 @@ mod tests {
         // Empty input must FAIL CLOSED (mirrors the aggregate empty-input guard).
         let backend = ShamirBackend::new_seeded(3, 0xE3).unwrap();
         let mut dealer = backend.dealer();
-        let err = run_cell_networked(QueryClass::ObliviousShuffle, &backend, &mut dealer, &[], 0)
-            .unwrap_err();
+        let err = run_cell_networked(
+            QueryClass::ObliviousShuffle,
+            &backend,
+            &mut dealer,
+            &[],
+            0,
+            Some(PublicPermutation::acknowledged()),
+        )
+        .unwrap_err();
         match err {
             MpcError::Protocol(msg) => assert!(msg.contains("no rows"), "got: {msg}"),
             other => panic!("expected Protocol error, got {other:?}"),
@@ -1271,6 +2349,7 @@ mod tests {
             &mut dealer,
             &[],
             1,
+            None,
         )
         .unwrap_err();
         match err {
@@ -1279,6 +2358,173 @@ mod tests {
                 "expected a 'no shared inputs' protocol error, got: {msg}"
             ),
             other => panic!("expected Protocol error, got {other:?}"),
+        }
+    }
+
+    /// A desynchronised exchange is refused by NAMING THE MESSAGE KIND, never by
+    /// rendering the message.
+    ///
+    /// `Shares` and `Open` carry share points, so Debug-formatting an unexpected
+    /// message into the refusal would put those points in the error text. Each
+    /// case below sends a wrong-but-well-formed message whose share value is
+    /// distinctive, and asserts the value appears in neither `Display` nor
+    /// `Debug` of the resulting error while the kind does.
+    #[test]
+    fn a_wrong_message_is_refused_by_kind_without_rendering_its_shares() {
+        let marked = |y: u64| {
+            vec![Share {
+                x: 1,
+                y: Fp::new(y),
+            }]
+        };
+        let shown = |e: &MpcError| format!("{} || {:?}", e, e);
+
+        // (a) Party side, mid-step: a `Step` is acknowledged, then the party is
+        // handed `Open` where it expects `Shares`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let party = std::thread::spawn(move || -> Result<(), MpcError> {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).ok();
+            run_party(&mut Channel::new(stream))
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).ok();
+        let mut chan = Channel::new(stream);
+        chan.send(&Message::Step(StepCode::SumAndOpen)).unwrap();
+        chan.send(&Message::Open(marked(121_212))).unwrap();
+        let err = party.join().unwrap().unwrap_err();
+        let text = shown(&err);
+        assert!(
+            !text.contains("121212"),
+            "the unexpected message's share value must not be rendered: {}",
+            text
+        );
+        assert!(
+            text.contains("expected Shares, got Open"),
+            "the kind is named instead: {}",
+            text
+        );
+
+        // (b) Party side, at the top of the loop: a `Shares` frame where only a
+        // `Step` or `Done` is legal.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let party = std::thread::spawn(move || -> Result<(), MpcError> {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).ok();
+            run_party(&mut Channel::new(stream))
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).ok();
+        let mut chan = Channel::new(stream);
+        chan.send(&Message::Shares(marked(343_434))).unwrap();
+        let err = party.join().unwrap().unwrap_err();
+        let text = shown(&err);
+        assert!(!text.contains("343434"), "{}", text);
+        assert!(
+            text.contains("unexpected Shares message"),
+            "the kind is named instead: {}",
+            text
+        );
+
+        // (b2) The same refusal on the other two step opcodes, so each site is
+        // pinned on its own: `MulAndOpen` expects `Shares`, and the swap network
+        // expects first `Shares` and then swap instructions or `Done`.
+        for (step, then, expected) in [
+            (
+                StepCode::MulAndOpen,
+                Message::Open(marked(454_545)),
+                "expected Shares, got Open",
+            ),
+            (
+                StepCode::SwapNetworkAndOpen,
+                Message::Open(marked(676_767)),
+                "SwapNetworkAndOpen: expected Shares, got Open",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let party = std::thread::spawn(move || -> Result<(), MpcError> {
+                let stream = TcpStream::connect(addr).unwrap();
+                stream.set_nodelay(true).ok();
+                run_party(&mut Channel::new(stream))
+            });
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).ok();
+            let mut chan = Channel::new(stream);
+            chan.send(&Message::Step(step)).unwrap();
+            let marker = match &then {
+                Message::Open(v) | Message::Shares(v) => v[0].y.value().to_string(),
+                _ => unreachable!("the wrong-kind messages above all carry shares"),
+            };
+            chan.send(&then).unwrap();
+            let err = party.join().unwrap().unwrap_err();
+            let text = shown(&err);
+            assert!(!text.contains(&marker), "{}", text);
+            assert!(text.contains(expected), "{}", text);
+        }
+
+        // (b3) Mid-swap-phase: a well-formed column, then a message that is
+        // neither a swap instruction nor `Done`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let party = std::thread::spawn(move || -> Result<(), MpcError> {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_nodelay(true).ok();
+            run_party(&mut Channel::new(stream))
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nodelay(true).ok();
+        let mut chan = Channel::new(stream);
+        chan.send(&Message::Step(StepCode::SwapNetworkAndOpen))
+            .unwrap();
+        chan.send(&Message::Shares(marked(1))).unwrap();
+        chan.send(&Message::Open(marked(898_989))).unwrap();
+        let err = party.join().unwrap().unwrap_err();
+        let text = shown(&err);
+        assert!(!text.contains("898989"), "{}", text);
+        assert!(
+            text.contains("SwapNetworkAndOpen: expected Swap, SwapLayer or Done, got Open"),
+            "{}",
+            text
+        );
+
+        // (c) Coordinator side: a party answers the open round with `Shares`.
+        let backend = ShamirBackend::new_seeded(3, 0x0FEE).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut fakes = Vec::new();
+        for _ in 0..backend.parties() {
+            fakes.push(std::thread::spawn(move || {
+                let stream = TcpStream::connect(addr).unwrap();
+                stream.set_nodelay(true).ok();
+                let mut chan = Channel::new(stream);
+                // The wrong KIND, with a distinctive share value.
+                chan.send(&Message::Shares(vec![Share {
+                    x: 1,
+                    y: Fp::new(565_656),
+                }]))
+                .unwrap();
+            }));
+        }
+        let mut channels = Vec::new();
+        for _ in 0..backend.parties() {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).ok();
+            channels.push(Channel::new(stream));
+        }
+        let mut coord = Coordinator::new(channels, backend).unwrap();
+        let err = coord.collect_opens(1).unwrap_err();
+        let text = shown(&err);
+        assert!(
+            !text.contains("565656"),
+            "the share value must not be rendered: {}",
+            text
+        );
+        assert!(text.contains("expected Open, got Shares"), "{}", text);
+        for f in fakes {
+            f.join().unwrap();
         }
     }
 }

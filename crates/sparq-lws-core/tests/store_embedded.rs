@@ -37,6 +37,75 @@ fn store() -> impl Store {
 }
 
 #[tokio::test]
+async fn durable_middle_delete_and_post_compaction_rewrites_preserve_other_resources() {
+    struct TestDir(std::path::PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = TestDir(std::env::temp_dir().join(format!(
+        "sparq-lws-durability-{}-{nonce}", std::process::id()
+    )));
+    std::fs::create_dir(&dir.0).unwrap();
+    let path = dir.0.join("store");
+    let meta = |key: &str| ResourceMeta {
+        content_type: "text/turtle".into(),
+        blob_key: key.into(),
+        etag: format!("\"{key}\""),
+        last_modified: None,
+        append_seq: 0,
+    };
+    let mut client = EmbeddedSparqClient::open_or_create(&path).unwrap();
+    let parent = "https://pod.example/alice/";
+    let first = "https://pod.example/alice/first";
+    let removed = "https://pod.example/alice/removed";
+    let last = "https://pod.example/alice/last";
+    let added = "https://pod.example/alice/added";
+    client.put_meta(parent, meta("parent")).await.unwrap();
+    for (child, key) in [(first, "first"), (removed, "removed"), (last, "last")] {
+        client.create_child(parent, child, meta(key)).await.unwrap();
+    }
+    client.delete_meta(removed).await.unwrap();
+    client.remove_child(parent, removed).await.unwrap();
+    drop(client);
+    client = EmbeddedSparqClient::open(&path).unwrap();
+    assert!(!client.exists(removed).await.unwrap());
+    assert_eq!(client.get_meta(first).await.unwrap(), meta("first"));
+    assert_eq!(client.get_meta(last).await.unwrap(), meta("last"));
+    client
+        .create_child(parent, added, meta("added"))
+        .await
+        .unwrap();
+    client.compact().await.unwrap();
+    client.put_meta(last, meta("after-compact")).await.unwrap();
+    client
+        .put_meta(parent, meta("parent-after-compact"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        // Reopen without saving: these records must survive in the replacement logs.
+        drop(client);
+        client = EmbeddedSparqClient::open(&path).unwrap();
+        assert_eq!(
+            client.get_meta(parent).await.unwrap(),
+            meta("parent-after-compact")
+        );
+        assert_eq!(client.get_meta(first).await.unwrap(), meta("first"));
+        assert_eq!(client.get_meta(last).await.unwrap(), meta("after-compact"));
+        assert_eq!(client.get_meta(added).await.unwrap(), meta("added"));
+        assert!(!client.exists(removed).await.unwrap());
+        let mut children = client.list_children(parent).await.unwrap();
+        children.sort();
+        assert_eq!(children, vec![added, first, last]);
+    }
+}
+
+#[tokio::test]
 async fn read_of_a_missing_resource_is_not_found() {
     let s = store();
     assert!(matches!(
@@ -199,6 +268,7 @@ async fn create_child_commits_metadata_and_membership_atomically_on_the_engine()
         blob_key: "k".into(),
         etag: "\"e\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
 
     let err = sparq
@@ -235,6 +305,7 @@ async fn modified_time_round_trips_through_the_real_engine() {
         blob_key: "k".into(),
         etag: "\"e\"".into(),
         last_modified: Some(t),
+        append_seq: 0,
     };
     sparq.put_meta(iri, meta).await.unwrap();
     let read_back = sparq.get_meta(iri).await.unwrap();
@@ -251,6 +322,7 @@ async fn modified_time_round_trips_through_the_real_engine() {
         blob_key: "k2".into(),
         etag: "\"e2\"".into(),
         last_modified: Some(t2),
+        append_seq: 0,
     };
     sparq.put_meta(iri, meta2).await.unwrap();
     let after = sparq.get_meta(iri).await.unwrap();
@@ -267,6 +339,7 @@ async fn modified_time_round_trips_through_the_real_engine() {
         blob_key: "k3".into(),
         etag: "\"e3\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
     sparq.put_meta(none_iri, meta_none).await.unwrap();
     assert_eq!(
@@ -506,6 +579,7 @@ async fn referenced_blob_keys_on_the_embedded_client_collects_all_pointers() {
         blob_key: bk.into(),
         etag: "\"e\"".into(),
         last_modified: None,
+        append_seq: 0,
     };
     sparq
         .put_meta("https://pod.example/a", m("k1"))
@@ -546,6 +620,7 @@ async fn named_graph_isolation_mutating_one_resource_never_bleeds_into_another()
         blob_key: bk.into(),
         etag: format!("\"{etag}\""),
         last_modified: None,
+        append_seq: 0,
     };
     let a = "https://pod.example/alice/a";
     let b = "https://pod.example/alice/b";
@@ -602,6 +677,7 @@ async fn concurrent_same_child_creates_commit_exactly_one_untorn_record() {
                 blob_key: "kc".into(),
                 etag: "\"ec\"".into(),
                 last_modified: None,
+                append_seq: 0,
             },
         )
         .await
@@ -620,6 +696,7 @@ async fn concurrent_same_child_creates_commit_exactly_one_untorn_record() {
                         blob_key: format!("k{i}"),
                         etag: format!("\"e{i}\""),
                         last_modified: None,
+                        append_seq: 0,
                     },
                 )
                 .await
@@ -665,6 +742,7 @@ async fn concurrent_delete_if_empty_vs_create_child_never_leaves_a_torn_state() 
             blob_key: bk.into(),
             etag: "\"e\"".into(),
             last_modified: None,
+            append_seq: 0,
         };
         let parent = "https://pod.example/";
         let container = "https://pod.example/dir/";
@@ -720,4 +798,21 @@ async fn concurrent_delete_if_empty_vs_create_child_never_leaves_a_torn_state() 
             ),
         }
     }
+}
+
+/// A marker raise is one step on the engine: a later raise to an earlier time is a no-op, and
+/// the raise needs no blob.
+#[tokio::test]
+async fn a_marker_raise_never_lowers_what_is_stored() {
+    let store = store();
+    let iri = "https://pod.example/.lws/subscriptions/#high-water";
+    assert!(store.raises_markers());
+    assert_eq!(store.read_marker(iri).await.unwrap(), None);
+    assert_eq!(store.raise_marker(iri, 300).await.unwrap(), 300);
+    assert_eq!(store.raise_marker(iri, 200).await.unwrap(), 300);
+    assert_eq!(
+        store.read_marker(iri).await.unwrap().as_deref(),
+        Some("300")
+    );
+    assert_eq!(store.raise_marker(iri, 400).await.unwrap(), 400);
 }

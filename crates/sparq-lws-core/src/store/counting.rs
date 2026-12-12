@@ -30,14 +30,12 @@
 //! make the witness sound under real concurrency — overlapping windows each get their own correct
 //! peak, and one window can never erase another's.
 //!
-//! ## Query-count mapping (per [`SparqClient`] method, mirroring `HttpSparqClient`)
-//! - `get_meta` / `exists` / `list_children` / `referenced_blob_keys` / `read_plan`: **1 query**
-//!   (`read_plan` is the ONE combined read-plan SELECT on the live client — §3.1; the in-memory
-//!   double answers it in one atomic index pass, so the 1-query model holds for it too).
-//! - `put_meta` / `delete_meta` / `remove_child`: **1 update**.
-//! - `create_child`: **1 update + 1 query** (the guarded insert, then the create-marker ASK).
-//! - `delete_meta_if_empty`: **1 update**, then **1 query** (marker ASK) when the outcome is
-//!   `Deleted`, else **2 queries** (marker ASK + exists ASK).
+//! ## Protocol mapping (per [`SparqClient`] method, mirroring `HttpSparqClient`)
+//! Reads issue their query. Successful metadata and containment mutations issue their guarded
+//! update, completion confirmation and best-effort cleanup. Resource deletes also read their
+//! captured blob key before cleanup; replacements first read the previous metadata. A refused
+//! conditional create or delete reads the current epoch before classifying its missing marker.
+//! History methods have no HTTP implementation and model an index lookup or atomic mutation.
 //!
 //! Error paths are counted best-effort (the live client may abort mid-sequence); the pinned tests
 //! only assert success paths, where the mapping is exact.
@@ -56,6 +54,9 @@ use super::sparq::{DeleteOutcome, ReadPlan, ResourceMeta, SparqClient, SparqErro
 /// `Arc` and diffs [`snapshot`](BackendCounters::snapshot)s around one operation.
 #[derive(Debug, Default)]
 pub struct BackendCounters {
+    #[cfg(test)]
+    methods: Mutex<Vec<&'static str>>,
+
     /// SPARQL Protocol **query** requests (SELECT / ASK / CONSTRUCT) the live client would issue.
     sparql_queries: AtomicU64,
     /// SPARQL Protocol **update** requests.
@@ -141,6 +142,20 @@ impl CounterSnapshot {
 }
 
 impl BackendCounters {
+    #[cfg(test)]
+    fn record_method(&self, method: &'static str) {
+        self.methods.lock().expect("methods lock").push(method);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_methods(&self) -> std::collections::BTreeMap<&'static str, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for method in std::mem::take(&mut *self.methods.lock().expect("methods lock")) {
+            *counts.entry(method).or_default() += 1;
+        }
+        counts
+    }
+
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -296,16 +311,145 @@ impl<S: SparqClient> CountingSparqClient<S> {
 
 #[async_trait]
 impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
+    async fn begin_epoch(&self, lease: &super::LifecycleGuard) -> Result<u64, SparqError> {
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(2);
+        self.counters.count_update();
+        self.inner.begin_epoch(lease).await
+    }
+
+    fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle> {
+        self.inner.lifecycle()
+    }
+
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &super::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.reset_marker");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        let result = self.inner.reset_marker(iri, value, lease).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
+    }
+
+    async fn replace_meta_retaining(
+        &self,
+        iri: &str,
+        meta: ResourceMeta,
+        member: &str,
+        fields: crate::store::history::VersionFields,
+    ) -> Result<Vec<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.replace_meta_retaining");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner
+            .replace_meta_retaining(iri, meta, member, fields)
+            .await
+    }
+    async fn move_to_trash(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        member: &str,
+        fields: crate::store::history::TrashFields,
+    ) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.move_to_trash");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner.move_to_trash(iri, parent, member, fields).await
+    }
+    async fn restore_from_trash(
+        &self,
+        member: &str,
+        target: &str,
+        parent: &str,
+    ) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.restore_from_trash");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner.restore_from_trash(member, target, parent).await
+    }
+    async fn versions(
+        &self,
+        original: Option<&str>,
+    ) -> Result<Vec<crate::store::history::VersionEntry>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.versions");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.versions(original).await
+    }
+    async fn trash_entries(&self) -> Result<Vec<crate::store::history::TrashEntry>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.trash_entries");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.trash_entries().await
+    }
+    async fn version_entry(
+        &self,
+        member: &str,
+    ) -> Result<Option<crate::store::history::VersionEntry>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.version_entry");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.version_entry(member).await
+    }
+    async fn trash_entry(
+        &self,
+        member: &str,
+    ) -> Result<Option<crate::store::history::TrashEntry>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.trash_entry");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.trash_entry(member).await
+    }
+    async fn expired_history(
+        &self,
+        versions_before: std::time::SystemTime,
+        trash_before: std::time::SystemTime,
+        limit: usize,
+    ) -> Result<Vec<crate::store::history::ExpiredEntry>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.expired_history");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner
+            .expired_history(versions_before, trash_before, limit)
+            .await
+    }
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.get_meta");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.get_meta(iri).await
     }
 
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.put_meta");
         let _g = self.counters.op_guard();
         self.counters.count_update();
-        self.inner.put_meta(iri, meta).await
+        self.counters.count_queries(1);
+        let result = self.inner.put_meta(iri, meta).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
     }
 
     async fn replace_meta(
@@ -313,24 +457,140 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         iri: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.replace_meta");
         let _g = self.counters.op_guard();
-        // The live client has no atomic replace: it pays the trait default's metadata SELECT plus
-        // the upsert UPDATE. Forwarded to `inner` so a wrapped atomic override still answers.
-        self.counters.count_queries(1);
+        // Model the prior-record read, guarded upsert, marker confirmation and cleanup.
+        // Forward to `inner` so a wrapped atomic override still answers.
+        self.counters.count_queries(2);
         self.counters.count_update();
-        self.inner.replace_meta(iri, meta).await
+        let result = self.inner.replace_meta(iri, meta).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
     }
 
     async fn exists(&self, iri: &str) -> Result<bool, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.exists");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.exists(iri).await
     }
 
-    async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
+    fn exclusive(&self) -> Result<(), SparqError> {
+        self.inner.exclusive()
+    }
+
+    async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.begin_reclaim");
         let _g = self.counters.op_guard();
         self.counters.count_update();
-        self.inner.delete_meta(iri).await
+        self.counters.count_queries(1);
+        self.inner.begin_reclaim_with_appends(blob_key).await
+    }
+
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.fold_appends");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        self.counters.count_update();
+        self.inner.fold_appends(iri, expected, blob_key).await
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.publish_append");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        self.counters.count_update();
+        self.inner.publish_append(iri, key, blob_key).await
+    }
+
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.begin_reclaim");
+        let _g = self.counters.op_guard();
+        // The live client: the guarded update, then the ASK that reads it back.
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        self.inner.begin_reclaim(blob_key).await
+    }
+
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.end_reclaim");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner.end_reclaim(blob_key).await
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.reclaiming");
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.reclaiming().await
+    }
+
+    async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.delete_meta");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        let result = self.inner.delete_meta(iri).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
+    }
+
+    async fn delete_resource_retiring(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<crate::store::history::RetiredResource, SparqError> {
+        #[cfg(test)]
+        self.counters
+            .record_method("index.delete_resource_retiring");
+        let _g = self.counters.op_guard();
+        let result = self.inner.delete_resource_retiring(iri, parent).await;
+        if !matches!(result, Err(SparqError::Unsupported)) {
+            self.counters.count_queries(1);
+            self.counters.count_update();
+            if parent.is_some() {
+                self.counters.count_update();
+            }
+        }
+        result
+    }
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.delete_resource");
+        let _g = self.counters.op_guard();
+        // The HTTP client confirms the atomic delete, reads its receipt, then cleans up.
+        self.counters.count_queries(2);
+        self.counters.count_update();
+        let result = self.inner.delete_resource(iri, parent).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
     }
 
     async fn delete_meta_if_empty(
@@ -338,17 +598,18 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<DeleteOutcome, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.delete_meta_if_empty");
         let _g = self.counters.op_guard();
-        // The live client: 1 guarded update, then the marker ASK; a non-Deleted outcome needs the
-        // second (exists) ASK to split NotEmpty from NotFound.
         self.counters.count_update();
         let outcome = self.inner.delete_meta_if_empty(iri, parent).await?;
-        self.counters
-            .count_queries(if outcome == DeleteOutcome::Deleted {
-                1
-            } else {
-                2
-            });
+        self.counters.count_queries(1);
+        if outcome == DeleteOutcome::Deleted {
+            self.counters.count_update();
+        } else {
+            // Epoch SELECT, then existence ASK after an absent completion marker.
+            self.counters.count_queries(2);
+        }
         Ok(outcome)
     }
 
@@ -358,28 +619,82 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.create_child");
         let _g = self.counters.op_guard();
-        // The live client: 1 guarded update + 1 create-marker ASK (issued for BOTH the created and
-        // the container-missing outcome — the ASK is how NotFound is learned).
         self.counters.count_update();
         self.counters.count_queries(1);
-        self.inner.create_child(container, child, meta).await
+        let result = self.inner.create_child(container, child, meta).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        } else if matches!(result, Err(SparqError::NotFound)) {
+            self.counters.count_queries(1);
+        }
+        result
+    }
+
+    async fn replace_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.replace_child");
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.counters.count_queries(1);
+        let result = self.inner.replace_child(container, child, meta).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        } else if matches!(result, Err(SparqError::NotFound)) {
+            self.counters.count_queries(1);
+        }
+        result
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.remove_child");
         let _g = self.counters.op_guard();
         self.counters.count_update();
-        self.inner.remove_child(container, child).await
+        self.counters.count_queries(1);
+        let result = self.inner.remove_child(container, child).await;
+        if result.is_ok() {
+            self.counters.count_update();
+        }
+        result
     }
 
     async fn fence(&self, fence: &super::sparq::Fence) -> Result<(), SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.fence");
         // The live client: one update (the fence).
         let _g = self.counters.op_guard();
         self.counters.count_update();
         self.inner.fence(fence).await
     }
 
+    fn raises_markers(&self) -> bool {
+        self.inner.raises_markers()
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        self.inner.call_timeout()
+    }
+
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.raise_marker");
+        // One update: the read and the write are one step.
+        let _g = self.counters.op_guard();
+        self.counters.count_update();
+        self.inner.raise_marker(iri, value).await
+    }
+
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.list_children");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.list_children(container).await
@@ -390,12 +705,16 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         container: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<String>>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.list_children_within");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.list_children_within(container, max_bytes).await
     }
 
     async fn referenced_blob_keys(&self) -> Result<HashSet<String>, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.referenced_blob_keys");
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.referenced_blob_keys().await
@@ -406,6 +725,8 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
         target: &str,
         acl_candidates: &[String],
     ) -> Result<ReadPlan, SparqError> {
+        #[cfg(test)]
+        self.counters.record_method("index.read_plan");
         let _g = self.counters.op_guard();
         // ONE combined SELECT on the live client (§3.1) — the read-2 win this decorator exists to
         // evidence. Forwarded to `inner` (never the default loop), so the wrapped client's
@@ -430,37 +751,87 @@ impl<B: BlobStore> CountingBlobStore<B> {
 
 #[async_trait]
 impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
+    fn requires_envelope(&self) -> bool {
+        self.inner.requires_envelope()
+    }
+
     async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.get");
         let _g = self.counters.op_guard();
         self.counters.blob_gets.fetch_add(1, Ordering::Relaxed);
         self.inner.get(key).await
     }
 
+    async fn get_scoped(&self, scope: &super::BlobScope, key: &str) -> Result<Bytes, BlobError> {
+        let _g = self.counters.op_guard();
+        self.counters.blob_gets.fetch_add(1, Ordering::Relaxed);
+        self.inner.get_scoped(scope, key).await
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.put");
         let _g = self.counters.op_guard();
         self.counters.blob_puts.fetch_add(1, Ordering::Relaxed);
         self.inner.put(key, body).await
     }
 
+    async fn put_scoped(
+        &self,
+        scope: &super::BlobScope,
+        key: &str,
+        body: Bytes,
+    ) -> Result<(), BlobError> {
+        let _g = self.counters.op_guard();
+        self.counters.blob_puts.fetch_add(1, Ordering::Relaxed);
+        self.inner.put_scoped(scope, key, body).await
+    }
+
     async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.exists");
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner.exists(key).await
     }
 
     async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.delete");
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner.delete(key).await
     }
 
     async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.list");
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner.list().await
     }
 
+    async fn list_stream(
+        &self,
+    ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError> {
+        use futures_util::StreamExt;
+        let guard = self.counters.op_guard();
+        self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
+        let stream = self.inner.list_stream().await?;
+        Ok(futures_util::stream::unfold(
+            (stream, guard),
+            |(mut stream, guard)| async move {
+                let entry = stream.next().await?;
+                Some((entry, (stream, guard)))
+            },
+        )
+        .boxed())
+    }
+
     async fn stat(&self, key: &str) -> Result<Option<BlobEntry>, BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.stat");
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner.stat(key).await
@@ -471,6 +842,8 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
         key: &str,
         expected_generation: u64,
     ) -> Result<bool, BlobError> {
+        #[cfg(test)]
+        self.counters.record_method("blob.delete_if_unchanged");
         let _g = self.counters.op_guard();
         self.counters.blob_others.fetch_add(1, Ordering::Relaxed);
         self.inner
@@ -480,9 +853,159 @@ impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
 }
 
 #[cfg(test)]
+impl CountingSparqClient<super::InMemorySparqClient> {
+    pub(crate) async fn plant_marker(&self, iri: &str, value: &str) -> Result<(), SparqError> {
+        self.inner.plant_marker(iri, value).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::{InMemoryBlobStore, InMemorySparqClient};
+
+    #[tokio::test]
+    async fn listing_guard_lives_until_exhaustion_or_drop() {
+        use futures_util::StreamExt;
+        let counters = BackendCounters::new();
+        let blob = CountingBlobStore::new(InMemoryBlobStore::new(), Arc::clone(&counters));
+        blob.put("key", Bytes::new()).await.unwrap();
+        let mut stream = blob.list_stream().await.unwrap();
+        assert_eq!(counters.conc.lock().unwrap().in_flight, 1);
+        assert!(stream.next().await.unwrap().is_ok());
+        assert_eq!(counters.conc.lock().unwrap().in_flight, 1);
+        assert!(stream.next().await.is_none());
+        assert_eq!(counters.conc.lock().unwrap().in_flight, 0);
+        let stream = blob.list_stream().await.unwrap();
+        assert_eq!(counters.conc.lock().unwrap().in_flight, 1);
+        drop(stream);
+        assert_eq!(counters.conc.lock().unwrap().in_flight, 0);
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "unexpected backend methods")]
+    async fn a_history_lookup_is_visible_to_the_empty_log_assertion() {
+        let counters = BackendCounters::new();
+        let sparq = CountingSparqClient::new(InMemorySparqClient::new(), Arc::clone(&counters));
+        assert!(counters.take_methods().is_empty());
+        sparq.versions(None).await.unwrap();
+        let calls = counters.take_methods();
+        assert!(calls.is_empty(), "unexpected backend methods: {calls:?}");
+    }
+
+    #[tokio::test]
+    async fn mutation_and_history_methods_are_recorded_once() {
+        use crate::store::history::{TrashFields, VersionFields};
+        use std::time::SystemTime;
+
+        let counters = BackendCounters::new();
+        let sparq = CountingSparqClient::new(InMemorySparqClient::new(), Arc::clone(&counters));
+        let parent = "https://p/c/";
+        let child = "https://p/c/doc";
+        let version = "urn:x-sparq-lws:versions/v1";
+        let trash = "urn:x-sparq-lws:trash/t1";
+        let meta = ResourceMeta {
+            content_type: "text/plain".into(),
+            blob_key: "k1".into(),
+            etag: "\"e1\"".into(),
+            last_modified: Some(SystemTime::UNIX_EPOCH),
+            append_seq: 0,
+        };
+        sparq.put_meta(parent, meta.clone()).await.unwrap();
+        counters.take_methods();
+        macro_rules! check {
+            ($call:expr, $method:literal, $queries:expr, $updates:expr) => {{
+                let scope = counters.measure();
+                let result = $call.await.unwrap();
+                assert_eq!(counters.take_methods(), [($method, 1)].into());
+                let delta = scope.delta();
+                assert_eq!(
+                    (delta.sparql_queries, delta.sparql_updates),
+                    ($queries, $updates)
+                );
+                assert_eq!(delta.max_in_flight, 1);
+                result
+            }};
+        }
+        check!(
+            sparq.replace_child(parent, child, meta.clone()),
+            "index.replace_child",
+            1,
+            2
+        );
+        check!(
+            sparq.replace_meta_retaining(
+                child,
+                meta,
+                version,
+                VersionFields {
+                    original: child.into(),
+                    max_versions: 2,
+                }
+            ),
+            "index.replace_meta_retaining",
+            0,
+            1
+        );
+        assert_eq!(
+            check!(sparq.versions(None), "index.versions", 1, 0).len(),
+            1
+        );
+        assert!(check!(sparq.version_entry(version), "index.version_entry", 1, 0).is_some());
+        check!(
+            sparq.move_to_trash(
+                child,
+                Some(parent),
+                trash,
+                TrashFields {
+                    original: child.into(),
+                    trashed_at: SystemTime::UNIX_EPOCH,
+                    deleted_by: None,
+                    deleter_could_read: true,
+                }
+            ),
+            "index.move_to_trash",
+            0,
+            1
+        );
+        assert_eq!(
+            check!(sparq.trash_entries(), "index.trash_entries", 1, 0).len(),
+            1
+        );
+        assert!(check!(sparq.trash_entry(trash), "index.trash_entry", 1, 0).is_some());
+        assert!(!check!(
+            sparq.expired_history(SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH, 10),
+            "index.expired_history",
+            1,
+            0
+        )
+        .is_empty());
+        check!(
+            sparq.restore_from_trash(trash, child, parent),
+            "index.restore_from_trash",
+            0,
+            1
+        );
+        assert_eq!(
+            check!(
+                sparq.delete_resource_retiring(child, Some(parent)),
+                "index.delete_resource_retiring",
+                1,
+                2
+            )
+            .live_key,
+            Some("k1".into())
+        );
+        assert_eq!(
+            check!(
+                sparq.delete_resource(child, None),
+                "index.delete_resource",
+                2,
+                2
+            ),
+            None
+        );
+    }
 
     #[tokio::test]
     async fn counters_pin_the_per_method_mapping() {
@@ -495,10 +1018,11 @@ mod tests {
             blob_key: "k1".into(),
             etag: "\"e1\"".into(),
             last_modified: None,
+            append_seq: 0,
         };
         sparq.put_meta("https://p/c/", meta.clone()).await.unwrap();
         let s0 = counters.snapshot();
-        assert_eq!((s0.sparql_updates, s0.sparql_queries), (1, 0));
+        assert_eq!((s0.sparql_updates, s0.sparql_queries), (2, 1));
 
         sparq.get_meta("https://p/c/").await.unwrap();
         sparq.exists("https://p/c/").await.unwrap();
@@ -512,16 +1036,16 @@ mod tests {
         let d2 = counters.snapshot().since(&s0);
         assert_eq!((d2.blob_puts, d2.blob_gets), (1, 1));
 
-        // create_child = 1 update + 1 (marker-ASK-modelled) query.
+        // A confirmed create includes its marker cleanup.
         let before = counters.snapshot();
         sparq
             .create_child("https://p/c/", "https://p/c/doc", meta.clone())
             .await
             .unwrap();
         let d3 = counters.snapshot().since(&before);
-        assert_eq!((d3.sparql_updates, d3.sparql_queries), (1, 1));
+        assert_eq!((d3.sparql_updates, d3.sparql_queries), (2, 1));
 
-        // delete_meta_if_empty on a NON-empty container: 1 update + 2 queries (marker + exists ASK).
+        // A non-empty delete reads the epoch before classifying the missing marker.
         let before = counters.snapshot();
         let outcome = sparq
             .delete_meta_if_empty("https://p/c/", None)
@@ -529,7 +1053,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, DeleteOutcome::NotEmpty);
         let d4 = counters.snapshot().since(&before);
-        assert_eq!((d4.sparql_updates, d4.sparql_queries), (1, 2));
+        assert_eq!((d4.sparql_updates, d4.sparql_queries), (1, 3));
 
         // Sequential calls throughout ⇒ the await-depth witness stays 1.
         assert_eq!(counters.snapshot().max_in_flight, 1);

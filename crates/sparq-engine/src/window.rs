@@ -85,10 +85,7 @@ use crate::QueryResult;
 /// unbound). Used by [`WindowAggregate::Custom`].
 pub type WindowFold = Box<dyn Fn(&[Option<Term>]) -> Option<Term>>;
 
-/// A window sort key: a variable plus a direction. Comparison follows a
-/// SPARQL-ORDER-BY-like total order over the bound terms (see [`cmp_terms`]):
-/// numeric literals by value, everything else by a stable lexical/kind order;
-/// an unbound cell sorts first (ascending).
+/// A window sort key specifies a variable and a direction for the [`cmp_terms`] order.
 #[derive(Debug, Clone)]
 pub struct SortKey {
     pub var: Variable,
@@ -562,11 +559,19 @@ fn eval_window_aggregate(agg: &WindowAggregate, cells: &[Option<Term>]) -> Optio
     match agg {
         WindowAggregate::Count => Some(int_term(cells.iter().filter(|c| c.is_some()).count() as i64)),
         WindowAggregate::Sum => {
-            let sum: f64 = cells.iter().filter_map(|c| c.as_ref()).filter_map(numeric_value).sum();
+            let sum: f64 = cells
+                .iter()
+                .filter_map(|c| c.as_ref())
+                .filter_map(aggregate_numeric_value)
+                .sum();
             Some(num_term(sum))
         }
         WindowAggregate::Avg => {
-            let vals: Vec<f64> = cells.iter().filter_map(|c| c.as_ref()).filter_map(numeric_value).collect();
+            let vals: Vec<f64> = cells
+                .iter()
+                .filter_map(|c| c.as_ref())
+                .filter_map(aggregate_numeric_value)
+                .collect();
             if vals.is_empty() {
                 None
             } else {
@@ -587,21 +592,19 @@ fn eval_window_aggregate(agg: &WindowAggregate, cells: &[Option<Term>]) -> Optio
     }
 }
 
-/// The numeric VALUE of a term, if it is a numeric literal (xsd integer / decimal
-/// / float / double, or anything whose lexical form parses as an `f64`).
-fn numeric_value(t: &Term) -> Option<f64> {
+/// The floating-point input for window SUM and AVG, parsed from the literal's lexical form.
+fn aggregate_numeric_value(t: &Term) -> Option<f64> {
     match t {
         Term::Literal(l) => l.value().parse::<f64>().ok(),
         _ => None,
     }
 }
 
-/// A SPARQL-ORDER-BY-like total order over optional bound terms, self-contained
-/// so the window pass needs no engine internals. Ordering: unbound (`None`) sorts
-/// FIRST; then by KIND (blank < IRI < literal — a stable, deterministic order);
-/// within literals, two NUMERIC literals compare by value, otherwise by
-/// `(datatype, language, lexical)`. This is a TOTAL order (every pair is
-/// comparable), which a window sort requires.
+/// The ascending window order is unbound, blank node, IRI, literal, then triple term.
+/// Valid numeric literals sort before other literals and compare by value using the
+/// engine's numeric order, with `NaN` first. Equal numeric values compare equal across
+/// datatypes and spellings. Other literals compare by datatype, language
+/// tag, and lexical form.
 pub fn cmp_terms(a: Option<&Term>, b: Option<&Term>) -> Ordering {
     match (a, b) {
         (None, None) => Ordering::Equal,
@@ -624,18 +627,20 @@ fn kind_rank(t: &Term) -> u8 {
 fn cmp_bound(x: &Term, y: &Term) -> Ordering {
     match (x, y) {
         (Term::Literal(lx), Term::Literal(ly)) => {
-            if let (Some(nx), Some(ny)) = (numeric_value(&Term::Literal(lx.clone())), numeric_value(&Term::Literal(ly.clone()))) {
-                if let Some(o) = nx.partial_cmp(&ny) {
-                    if o != Ordering::Equal {
-                        return o;
-                    }
-                }
+            let is_numeric = |l: &Literal| {
+                sparq_core::numeric_literal_valid(l.value(), l.datatype().as_str())
+            };
+            match (is_numeric(lx), is_numeric(ly)) {
+                (true, true) => crate::exec::compare_numeric_literals(lx, ly),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => lx
+                    .datatype()
+                    .as_str()
+                    .cmp(ly.datatype().as_str())
+                    .then_with(|| lx.language().unwrap_or("").cmp(ly.language().unwrap_or("")))
+                    .then_with(|| lx.value().cmp(ly.value())),
             }
-            lx.datatype()
-                .as_str()
-                .cmp(ly.datatype().as_str())
-                .then_with(|| lx.language().unwrap_or("").cmp(ly.language().unwrap_or("")))
-                .then_with(|| lx.value().cmp(ly.value()))
         }
         (Term::NamedNode(a), Term::NamedNode(b)) => a.as_str().cmp(b.as_str()),
         (Term::BlankNode(a), Term::BlankNode(b)) => a.as_str().cmp(b.as_str()),
@@ -671,6 +676,7 @@ fn num_term(v: f64) -> Term {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxrdf::vocab::xsd;
     use oxrdf::NamedNode as NN;
 
     fn var(s: &str) -> Variable {
@@ -699,6 +705,59 @@ mod tests {
 
     fn val(r: &QueryResult, row: usize, col: usize) -> String {
         r.rows[row][col].as_ref().unwrap().to_string()
+    }
+
+    fn assert_ordered_pair(a: Term, b: Term) {
+        assert_eq!(cmp_terms(Some(&a), Some(&b)), Ordering::Less, "{a} vs {b}");
+        assert_eq!(
+            cmp_terms(Some(&b), Some(&a)),
+            Ordering::Greater,
+            "{b} vs {a}"
+        );
+    }
+
+    #[test]
+    fn order_keys_use_literal_datatypes() {
+        for (datatype, first, second) in [
+            (xsd::STRING.into_owned(), "10", "2"),
+            (NN::new("http://ex/custom").unwrap(), "10", "2"),
+            (xsd::INTEGER.into_owned(), "10.5", "2.5"),
+            (xsd::DECIMAL.into_owned(), "10e0", "2e0"),
+            (xsd::BYTE.into_owned(), "1000", "200"),
+        ] {
+            assert_ordered_pair(
+                Literal::new_typed_literal(first, datatype.clone()).into(),
+                Literal::new_typed_literal(second, datatype).into(),
+            );
+        }
+    }
+
+    #[test]
+    fn order_keys_recheck_collapsed_exact_values() {
+        let zeros = "0".repeat(324);
+        for (datatype, first, second) in [
+            (xsd::DECIMAL, format!("0.{zeros}1"), format!("+0.{zeros}2")),
+            (
+                xsd::DECIMAL,
+                "1.00000000000000001".into(),
+                "+01.00000000000000002".into(),
+            ),
+            (
+                xsd::INTEGER,
+                "9007199254740992".into(),
+                "+9007199254740993".into(),
+            ),
+            (
+                xsd::INTEGER,
+                format!("9{}", "0".repeat(309)),
+                format!("1{}", "0".repeat(310)),
+            ),
+        ] {
+            assert_ordered_pair(
+                Literal::new_typed_literal(first, datatype).into(),
+                Literal::new_typed_literal(second, datatype).into(),
+            );
+        }
     }
 
     #[test]

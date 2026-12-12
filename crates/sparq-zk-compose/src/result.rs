@@ -12,31 +12,41 @@
 //!
 //! Private integer predicates retain lexical-to-value binding and accept only
 //! canonical nonnegative `xsd:integer` values through [`MAX_PRIVATE_INTEGER`].
+//! A hidden canonical timezone-free `xsd:date` predicate opens the same literal
+//! bytes used to derive its Gregorian comparison key.
 //! Public predicates run in the independent verifier. An all-public predicate
 //! query selects the member without any numeric predicate circuitry.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::driver::{CircuitProver, DriverError};
 use crate::manifest::{DisclosedTerm, FieldHex, StatusListSnapshot};
 use crate::planner::signed::{NumericProfile, SignedDisclosureQuery};
 use crate::planner::{
-    optimize_disclosure_admitted, plan_disclosure_admitted, DisclosureQuery, MembershipRef,
-    OptimizationCompletion, OptimizationLimits, PlannerLimits, QueryKind, QuerySlot,
+    optimize_disclosure_admitted, plan_disclosure_admitted, AdmittedIssuerQuery, DisclosureQuery,
+    MembershipRef, OptimizationCompletion, OptimizationLimits, PlannerLimits, QueryKind, QuerySlot,
 };
 use crate::revocation::{
     accepted_set_root, accepted_set_witness, merkle_root, merkle_witness, AcceptedStatusEntry,
 };
-use crate::verifier::{SeenNonces, VerifierNonce};
+use crate::verifier::VerifierNonce;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::verifier::SeenNonces;
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sparq_zk::commit::GraphCommitment;
+use crate::method_auth::{
+    candidate_messages, classify, AuthenticatedMethod, CommitmentMessageInputs,
+};
+use sparq_zk::commit::{CommitmentMethod, GraphCommitment};
 use sparq_zk::encode::encode_term;
 use sparq_zk::field::{
     field_from_hash_bytes, field_from_hex_str, field_to_be_bytes_32, field_to_hex, Fr,
 };
 use sparq_zk::sig::{self, PublicKey, Signature};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 /// Maximum canonical nonnegative private integer accepted by the full-width profile.
@@ -54,6 +64,45 @@ const POLICY_DEPTH: u32 = 4;
 /// Separately versioned signed-integer successful-result preparation and verification.
 pub mod signed;
 
+fn select_package(
+    contract: NumericContract,
+    query: &DisclosureQuery,
+    credentials: usize,
+    numeric_filters: usize,
+    depth: u32,
+    legacy: bool,
+) -> Result<(&'static str, u32), ResultError> {
+    let hidden_in = query
+        .in_filters
+        .iter()
+        .filter(|f| !query.projection.contains(&f.variable))
+        .count();
+    if hidden_in == 0 {
+        return contract.package(credentials, numeric_filters, depth, legacy);
+    }
+    if hidden_in != 1
+        || numeric_filters != 0
+        || depth != 10
+        || legacy
+        || !matches!(contract, NumericContract::Unsigned(_))
+    {
+        return Err(reject("hidden IN requires one membership predicate, no hidden numeric predicates and status depth ten"));
+    }
+    if !matches!(
+        contract,
+        NumericContract::Unsigned(PrivateIntegerCapacity::TwoDigits)
+    ) {
+        return Err(reject("hidden IN requires the default integer capacity"));
+    }
+    match credentials {
+        1 => Ok(("result_v5_k1_n16_p3_r4_f1_in_d10", BOUND_VERSION)),
+        2 => Ok(("result_v5_k2_n16_p3_r4_f1_in_d10", BOUND_VERSION)),
+        _ => Err(reject("hidden IN credential capacity")),
+    }
+}
+
+
+
 // Adversarial corpus access stays test-only; private witnesses are not a public API.
 #[cfg(test)]
 mod proof_bindings;
@@ -64,6 +113,7 @@ mod proof_bindings;
 enum NumericContract {
     Unsigned(PrivateIntegerCapacity),
     Signed,
+    Date,
     // beadzkp-15.1: opt-in version four; unsigned public filters only.
     PublicPattern,
 }
@@ -71,7 +121,7 @@ enum NumericContract {
 impl NumericContract {
     fn profile(self) -> NumericProfile {
         match self {
-            Self::Unsigned(_) | Self::PublicPattern => NumericProfile::Unsigned,
+            Self::Unsigned(_) | Self::Date | Self::PublicPattern => NumericProfile::Unsigned,
             Self::Signed => NumericProfile::Signed,
         }
     }
@@ -86,24 +136,96 @@ impl NumericContract {
 
     fn accepts_version(self, version: u32) -> bool {
         match self {
-            Self::Unsigned(_) => matches!(version, 1 | 2),
+            Self::Unsigned(_) => matches!(version, 1 | 2 | BOUND_VERSION),
             Self::Signed => version == signed::VERSION,
+            Self::Date => version == BOUND_VERSION,
             Self::PublicPattern => version == PUBLIC_PATTERN_VERSION,
         }
     }
 
+    /// The member this contract issues and verifies through.
+    ///
+    /// sq-j506: for the UNSIGNED family, the default selects a METHOD-BOUND
+    /// `result_v5_*` member and refuses a capacity bucket that has none, rather
+    /// than silently using a method-unbound legacy member. `admit_unbound_legacy`
+    /// routes back to the legacy map. Whatever family selected it, the chosen
+    /// member then passes through the single boundness check in
+    /// `require_method_bound_or_opt_in`, so the signed and public-pattern
+    /// families — which have no method-bound member yet (sq-j506) — are refused
+    /// by default and reachable only under the written-down opt-in.
     fn package(
         self,
         credentials: usize,
         filters: usize,
         depth: u32,
+        admit_unbound_legacy: bool,
     ) -> Result<(&'static str, u32), ResultError> {
-        match self {
+        let selected = match self {
+            Self::Unsigned(capacity) if !admit_unbound_legacy => {
+                bound_package(credentials, filters, capacity, depth)
+            }
             Self::Unsigned(capacity) => package(credentials, filters, capacity, depth),
             Self::Signed => signed::package(credentials, filters, depth),
+            Self::Date => date_package(credentials, filters, depth),
             Self::PublicPattern => public_pattern_package(credentials, filters, depth),
-        }
+        }?;
+        require_method_bound_or_opt_in(selected, admit_unbound_legacy)
     }
+
+    /// Every contract variant, for the exhaustive boundness test.
+    ///
+    /// The match below is the enforcement: adding a variant makes it
+    /// non-exhaustive, so this cannot silently go stale, and the per-arm
+    /// coverage assertion fails if a variant is missing from the list.
+    #[cfg(test)]
+    fn every() -> Vec<Self> {
+        let all = vec![
+            Self::Unsigned(PrivateIntegerCapacity::TwoDigits),
+            Self::Unsigned(PrivateIntegerCapacity::FullU64),
+            Self::Signed,
+            Self::Date,
+            Self::PublicPattern,
+        ];
+        let mut covered = [false; 4];
+        for contract in &all {
+            match contract {
+                Self::Unsigned(_) => covered[0] = true,
+                Self::Signed => covered[1] = true,
+                Self::Date => covered[3] = true,
+                Self::PublicPattern => covered[2] = true,
+            }
+        }
+        assert!(
+            covered.iter().all(|seen| *seen),
+            "NumericContract::every() does not list every variant"
+        );
+        all
+    }
+}
+
+/// The one boundness check every selected successful-result member passes through.
+///
+/// A member folds the method-bound presentation message only when its contract
+/// version is [`BOUND_VERSION`]; every other version folds the method-unbound
+/// message, so using it attests no commitment method and is the written-down
+/// downgrade `ResultPolicy::admit_unbound_legacy` names. Keeping this as a single
+/// check on the SELECTED member — rather than one arm per contract family — means
+/// a family added later is refused by default until it has a method-bound member,
+/// instead of inheriting the legacy behaviour by omission.
+fn require_method_bound_or_opt_in(
+    selected: (&'static str, u32),
+    admit_unbound_legacy: bool,
+) -> Result<(&'static str, u32), ResultError> {
+    if selected.1 != BOUND_VERSION && !admit_unbound_legacy {
+        return Err(reject(format!(
+            "the successful-result member {} folds the method-unbound message, so it \
+attests no commitment method; this contract family has no method-bound member \
+(ResultPolicy::admit_unbound_legacy is the written-down downgrade for \
+already-issued material)",
+            selected.0
+        )));
+    }
+    Ok(selected)
 }
 
 // beadzkp-15.1: version-four public-pattern contract. Research-grade,
@@ -206,9 +328,13 @@ fn parse_numeric_query(
 
 /// A private credential and its existing issuer-authenticated status reference.
 ///
-/// The signature must cover `commitment_message_with_status(root, salt,
-/// status_ref_digest(list, index, version))`. No signature conversion or holder
-/// re-attestation occurs. This type deliberately has no serialization or Debug.
+/// The signature must cover the METHOD-BOUND presentation message
+/// `presentation_message_with_status_and_scheme(root, salt,
+/// status_ref_digest(list, index, version), scheme_iri_to_field(
+/// CommitmentMethod::StringCanonicalV1.scheme_iri()))` (`ZKSIG_M5`) — so the
+/// issuer attests the STRING-CANONICAL commitment method, not just the
+/// commitment. A method-unbound (`ZKSIG_C3`) signature is refused. No signature
+/// conversion or holder re-attestation occurs. This type deliberately has no serialization or Debug.
 pub struct ResultCredential {
     /// Canonical string-encoded graph signed by the issuer.
     pub graph: GraphCommitment,
@@ -241,6 +367,22 @@ pub struct ResultPolicy {
     pub min_version: u64,
     /// Newest accepted publication version.
     pub max_version: u64,
+    /// sq-j506: act on method-UNBOUND legacy credentials, and issue through the
+    /// legacy members.
+    ///
+    /// `false` — the default — acts only on a credential whose issuer attested
+    /// the string-canonical commitment METHOD (the `ZKSIG_M5` presentation
+    /// message the `result_v5_*` members authenticate over). A method-unbound
+    /// `ZKSIG_C3` attestation is refused with a named error.
+    ///
+    /// `true` is the written-down downgrade, the same shape as
+    /// [`crate::method_auth::MethodPolicy::admit_unbound`]. It exists because
+    /// the unbound members are a RETAINED contract: 30 are shipped and the four
+    /// `result_v1_*` ones are pinned to an immutable verification-key baseline,
+    /// so proofs already issued against them must keep verifying. Taking it
+    /// means acting on a credential that names no commitment method, which is
+    /// the property the method-bound family exists to remove.
+    pub admit_unbound_legacy: bool,
 }
 
 // Capacity is public; the exact decimal length remains a private witness.
@@ -337,7 +479,9 @@ pub struct ResultWork {
 pub struct PreparedResult {
     presentation: ResultPresentation,
     package: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
     toml: String,
+    witness_inputs: BTreeMap<String, Value>,
     public_inputs: Vec<u8>,
     work: ResultWork,
 }
@@ -350,6 +494,7 @@ pub enum ResultError {
     /// Search ended before finding a complete feasible plan; infeasibility is unknown.
     SearchExhausted,
     /// Prover/backend failure; never interpreted as successful verification.
+    #[cfg(not(target_arch = "wasm32"))]
     Driver(DriverError),
 }
 
@@ -361,16 +506,123 @@ impl std::fmt::Display for ResultError {
                 f,
                 "successful-result search exhausted without a feasible plan"
             ),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Driver(e) => e.fmt(f),
         }
     }
 }
 impl std::error::Error for ResultError {}
+#[cfg(not(target_arch = "wasm32"))]
 impl From<DriverError> for ResultError {
     fn from(e: DriverError) -> Self {
         Self::Driver(e)
     }
 }
+/// The METHOD-BOUND presentation message (`ZKSIG_M5`) this relation
+/// authenticates a credential over, and the one in-circuit
+/// `authenticate_credentials` / `result_check` recompute.
+///
+/// The folded scheme digest is the STRING-CANONICAL method's, fixed: the
+/// relation proves `h3(Enc(s), Enc(p), Enc(o))` leaves over the
+/// string-canonical term encoding and nothing else, so it is baked into the
+/// circuit as `compose_core::result::SCHEME_STRING_CANONICAL_V1` rather than
+/// taken as a public input. `tests/result_scheme_pin.rs` pins the Noir literal
+/// to this derivation.
+fn result_presentation_message(commitment: &Fr, salt: &Fr, status_ref: &Fr) -> Fr {
+    sig::presentation_message_with_status_and_scheme(
+        commitment,
+        salt,
+        status_ref,
+        &sig::scheme_iri_to_field(CommitmentMethod::StringCanonicalV1.scheme_iri()),
+    )
+}
+
+/// Which issuer message the relation of the member in hand folds.
+///
+/// sq-j506: the returned message is fed straight to the in-circuit Schnorr
+/// check, so it has to be the message THAT member recomputes. Deriving it from
+/// the policy flag alone would hand a method-bound message to a legacy relation
+/// that folds the unbound one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FoldedMessage {
+    /// A `result_v5_*` member: the method-bound `ZKSIG_M5` presentation message.
+    MethodBound,
+    /// A retained legacy member: the method-unbound `ZKSIG_C3` commitment message.
+    Unbound,
+    /// Candidate admission, before any member is selected: either message, so
+    /// eligibility is decided by the policy alone and the selected member's own
+    /// check still applies afterwards.
+    BeforeSelection,
+}
+
+/// Authenticate one credential's COMMITMENT METHOD from its issuer signature and
+/// refuse anything the member in hand cannot prove over.
+///
+/// Fail-closed, and the refusal is per-cause:
+/// - an attested method other than `StringCanonicalV1` (a dual-leaf credential,
+///   say) is refused even though its signature is perfectly valid — its leaves
+///   are not the shape this relation proves;
+/// - a method-UNBOUND attestation (the legacy `ZKSIG_C3`
+///   `commitment_message_with_status`) is refused by default: it attests the
+///   commitment, the salt and the status reference but NO method, and this
+///   relation will not substitute a default one.
+///   `ResultPolicy::admit_unbound_legacy` is the written-down opt-in;
+/// - a credential whose attestation class does not match the message the
+///   selected member folds is refused, rather than witnessed into a proof that
+///   could not succeed.
+///
+/// On success the returned field is the exact message the in-circuit Schnorr
+/// check runs against, so host acceptance and circuit acceptance cannot diverge.
+fn authenticate_string_canonical(
+    folds: FoldedMessage,
+    admit_unbound_legacy: bool,
+    issuer: &PublicKey,
+    signature: &Signature,
+    commitment: &Fr,
+    salt: &Fr,
+    status_ref: &Fr,
+) -> Result<Fr, ResultError> {
+    let candidates = candidate_messages(&CommitmentMessageInputs {
+        commitment,
+        salt,
+        status_ref,
+        holder_digest: None,
+    });
+    let authenticated = classify(&candidates, |m| sig::verify(issuer, m, signature))
+        .map_err(|e| reject(e.to_string()))?;
+    match authenticated {
+        AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1)
+            if folds == FoldedMessage::Unbound =>
+        {
+            Err(reject(
+                "the selected successful-result member folds the method-unbound message, \
+so a method-bound attestation cannot be presented through it; this capacity \
+bucket has no method-bound member",
+            ))
+        }
+        AuthenticatedMethod::Bound(CommitmentMethod::StringCanonicalV1) => {
+            Ok(result_presentation_message(commitment, salt, status_ref))
+        }
+        AuthenticatedMethod::Bound(m) => Err(reject(format!(
+            "the authenticated commitment method {} is not the string-canonical method this relation proves",
+            m.scheme_iri()
+        ))),
+        // sq-j506: the method-UNBOUND `ZKSIG_C3` attestation is what the RETAINED
+        // `result_v1_*` / `result_v2_*` / `result_v3_*` / `result_v4_*` members
+        // recompute, so the written-down downgrade returns exactly that message
+        // -- host acceptance and circuit acceptance still cannot diverge,
+        // because the message returned is the one the member in hand folds.
+        AuthenticatedMethod::Unbound
+            if admit_unbound_legacy && folds != FoldedMessage::MethodBound =>
+        {
+            Ok(sig::commitment_message_with_status(commitment, salt, status_ref))
+        }
+        AuthenticatedMethod::Unbound => Err(reject(
+            "the issuer signature attests no commitment method; this relation requires an attested string-canonical commitment (ResultPolicy::admit_unbound_legacy is the written-down downgrade for already-issued material)",
+        )),
+    }
+}
+
 fn reject(message: impl Into<String>) -> ResultError {
     ResultError::Rejected(message.into())
 }
@@ -431,6 +683,72 @@ impl ResultPolicy {
             .collect()
     }
 }
+
+/// The METHOD-BOUND member for a capacity bucket, or a named refusal.
+///
+/// Hidden integer predicates use the full-width members at every status depth.
+/// Predicate-free members retain their existing shallow status capacity.
+fn bound_package(
+    credentials: usize,
+    hidden_filters: usize,
+    capacity: PrivateIntegerCapacity,
+    depth: u32,
+) -> Result<(&'static str, u32), ResultError> {
+    let bits = match (hidden_filters == 0, capacity) {
+        (true, PrivateIntegerCapacity::TwoDigits) => 0,
+        (true, PrivateIntegerCapacity::FullU64) => {
+            return Err(reject("numeric capacity without a private predicate"))
+        }
+        (false, PrivateIntegerCapacity::TwoDigits) => 8,
+        (false, PrivateIntegerCapacity::FullU64) => 64,
+    };
+    match (credentials, bits, depth) {
+        (1, 0, 10) => Ok(("result_v5_k1_n16_p3_r4_f0_d10", BOUND_VERSION)),
+        (2, 0, 10) => Ok(("result_v5_k2_n16_p3_r4_f0_d10", BOUND_VERSION)),
+        (1, 64, 10) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d10", BOUND_VERSION)),
+        (1, 64, 17) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d17", BOUND_VERSION)),
+        (1, 64, 20) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d20", BOUND_VERSION)),
+        (2, 64, 10) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d10", BOUND_VERSION)),
+        (2, 64, 17) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d17", BOUND_VERSION)),
+        (2, 64, 20) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d20", BOUND_VERSION)),
+        _ => Err(reject(
+            "no method-bound successful-result member at this capacity bucket; \
+use full-width capacity for hidden integers or a supported public-predicate bucket, \
+or take the written-down ResultPolicy::admit_unbound_legacy downgrade",
+        )),
+    }
+}
+
+fn date_package(
+    credentials: usize,
+    filters: usize,
+    depth: u32,
+) -> Result<(&'static str, u32), ResultError> {
+    match (credentials, filters, depth) {
+        (1, 1, 10) => Ok(("result_v5_k1_n16_p3_r4_f1_date_d10", BOUND_VERSION)),
+        (2, 1, 10) => Ok(("result_v5_k2_n16_p3_r4_f1_date_d10", BOUND_VERSION)),
+        _ => Err(reject(
+            "no method-bound xsd:date member at this capacity bucket",
+        )),
+    }
+}
+
+fn unsigned_contract(
+    capacity: PrivateIntegerCapacity,
+    query: &DisclosureQuery,
+) -> Result<NumericContract, ResultError> {
+    if crate::planner::date::hidden_date(query).map_err(|e| reject(e.to_string()))? {
+        if capacity != PrivateIntegerCapacity::FullU64 {
+            return Err(reject("xsd:date member requires full key capacity"));
+        }
+        Ok(NumericContract::Date)
+    } else {
+        Ok(NumericContract::Unsigned(capacity))
+    }
+}
+
+/// Contract version of the method-bound `result_v5_*` members.
+pub const BOUND_VERSION: u32 = 5;
 
 fn package(
     credentials: usize,
@@ -546,6 +864,21 @@ fn public_statement(
     policy: &ResultPolicy,
     nonce: &VerifierNonce,
 ) -> Result<PublicStatement, ResultError> {
+    public_statement_with_admission(p, policy, nonce, None)
+}
+
+fn public_statement_with_admission(
+    p: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    admitted: Option<DisclosureQuery>,
+) -> Result<PublicStatement, ResultError> {
+    if matches!(p.version, 1 | 2) && !policy.admit_unbound_legacy {
+        return Err(reject(
+            "no method-bound successful-result member verifies a method-unbound legacy presentation; \
+use ResultPolicy::admit_unbound_legacy for already-issued material",
+        ));
+    }
     // beadzkp-15.1: dispatch uses only the public version; the
     // specialized pattern is then re-derived from the query, never the witness.
     let contract = if p.version == PUBLIC_PATTERN_VERSION {
@@ -554,16 +887,33 @@ fn public_statement(
         }
         NumericContract::PublicPattern
     } else {
-        NumericContract::Unsigned(p.integer_capacity)
+        match &admitted {
+            Some(query) => unsigned_contract(p.integer_capacity, query)?,
+            None => unsigned_contract(
+                p.integer_capacity,
+                &DisclosureQuery::parse(&p.query).map_err(|e| reject(e.to_string()))?,
+            )?,
+        }
     };
-    public_statement_for(p.into(), contract, policy, nonce)
+    public_statement_for_admitted(p.into(), contract, policy, nonce, admitted)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn public_statement_for(
     p: PresentationView<'_>,
     contract: NumericContract,
     policy: &ResultPolicy,
     nonce: &VerifierNonce,
+) -> Result<PublicStatement, ResultError> {
+    public_statement_for_admitted(p, contract, policy, nonce, None)
+}
+
+fn public_statement_for_admitted(
+    p: PresentationView<'_>,
+    contract: NumericContract,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    admitted: Option<DisclosureQuery>,
 ) -> Result<PublicStatement, ResultError> {
     if !contract.accepts_version(p.version) || p.challenge != &nonce.as_field_hex() {
         return Err(reject("version or challenge mismatch"));
@@ -571,7 +921,11 @@ fn public_statement_for(
     if p.issuer_slots.is_empty() || p.issuer_slots.len() > MAX_CREDENTIALS {
         return Err(reject("unsupported credential capacity bucket"));
     }
-    let query = contract.parse(p.query)?;
+    let query = match (admitted, contract) {
+        (Some(query), NumericContract::PublicPattern) => public_prefix(query)?,
+        (Some(query), _) => query,
+        (None, _) => contract.parse(p.query)?,
+    };
     // Keep ASK out of this first wire contract; no accidental false/absence claim.
     if query.kind != QueryKind::SelectDistinct {
         return Err(reject("only SELECT DISTINCT is supported"));
@@ -614,6 +968,19 @@ fn public_statement_for(
         }
         rows.push(row);
     }
+    for filter in &query.in_filters {
+        if !query.projection.contains(&filter.variable) {
+            continue;
+        }
+        for row in &rows {
+            if !row
+                .get(&filter.variable)
+                .is_some_and(|value| filter.accepts(value))
+            {
+                return Err(reject("public IN FILTER is false"));
+            }
+        }
+    }
     let hidden_filters: Vec<_> = query
         .filters
         .iter()
@@ -629,13 +996,11 @@ fn public_statement_for(
         }
         if expected.contains(&filter.variable) {
             for row in &rows {
-                let value = contract
-                    .profile()
-                    .value(&row[&filter.variable])
+                let value = filter.value(contract.profile(), &row[&filter.variable])
                     .ok_or_else(|| {
                         reject(match contract {
-                            NumericContract::Unsigned(_) | NumericContract::PublicPattern => {
-                                "public FILTER operand is not a canonical nonnegative integer"
+                            NumericContract::Unsigned(_) | NumericContract::Date | NumericContract::PublicPattern => {
+                                "public FILTER operand does not match the canonical integer or xsd:date datatype"
                             }
                             NumericContract::Signed => {
                                 "public FILTER operand is not a canonical signed integer"
@@ -651,7 +1016,12 @@ fn public_statement_for(
     let entries = policy.entries()?;
     let status_depth = policy.status_depth()?;
     let (package, version) =
-        contract.package(p.issuer_slots.len(), hidden_filters.len(), status_depth)?;
+        select_package(contract, &query,
+            p.issuer_slots.len(),
+            hidden_filters.len(),
+            status_depth,
+            policy.admit_unbound_legacy,
+        )?;
     if p.version != version {
         return Err(reject(
             "version does not match independently derived capacity profile",
@@ -712,9 +1082,14 @@ fn public_statement_for(
         ("filter_count", json!(hidden_filters.len())),
     ];
     if !hidden_filters.is_empty() {
-        let mut fvars = [1u32; F];
-        let mut ops = [0u32; F];
-        let mut bounds = [0u64; F];
+        let slots = if matches!(contract, NumericContract::Date) {
+            1
+        } else {
+            F
+        };
+        let mut fvars = vec![1u32; slots];
+        let mut ops = vec![0u32; slots];
+        let mut bounds = vec![0u64; slots];
         for (f, &index) in hidden_filters.iter().enumerate() {
             let filter = &query.filters[index];
             fvars[f] = (vars
@@ -729,6 +1104,21 @@ fn public_statement_for(
             ("filter_vars", json!(fvars)),
             ("filter_ops", json!(ops)),
             ("filter_bounds", json!(bounds)),
+        ]);
+    }
+    if let Some(filter) = query.in_filters.iter()
+        .find(|f| !query.projection.contains(&f.variable))
+    {
+        let variable = vars.iter().position(|v| v == &filter.variable)
+            .ok_or_else(|| reject("unbound IN variable"))? + 1;
+        let mut constants = vec![field_to_hex(&Fr::from(0u64)); 16];
+        for (slot, term) in filter.constants.iter().enumerate() {
+            constants[slot] = field_to_hex(&field(term)?);
+        }
+        fields.extend([
+            ("in_filter_var", json!(variable)),
+            ("in_filter_count", json!(filter.constants.len())),
+            ("in_filter_constants", json!(constants)),
         ]);
     }
     if matches!(contract, NumericContract::PublicPattern) {
@@ -797,10 +1187,12 @@ pub enum WitnessSelection {
 /// Chooses whether to disclose the small private-integer capacity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IntegerCapacityPolicy {
-    /// Use the small member when every selected private operand is at most 99.
+    /// Choose the smallest admitted range bucket; method-bound hidden integers
+    /// use full width, while legacy opt-in issuance retains its small bucket.
     #[default]
     Smallest,
-    /// Use the full-u64 member for any private predicate, hiding the small bucket.
+    /// Use the full-u64 member for hidden integer comparisons, hiding the small bucket.
+    /// Hidden IN requires the default capacity policy.
     HideInU64,
 }
 
@@ -876,6 +1268,33 @@ pub fn prepare_result_with_options(
     )
 }
 
+/// Prepares a result for an adapter-admitted query.
+///
+/// The adapter must resolve [AdmittedIssuerQuery::issuer] through receiver policy
+/// and supply only credentials signed by that key when a scope is present.
+///
+/// # Errors
+/// Returns the same witness and capacity errors as [prepare_result_with_options].
+pub fn prepare_admitted_result(
+    query: &AdmittedIssuerQuery<'_>,
+    credentials: &[ResultCredential],
+    rows: &[BTreeMap<String, Term>],
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    options: ResultOptions,
+) -> Result<PreparedResult, ResultError> {
+    prepare_result_contract(
+        (query.original(), Some(query.disclosure().clone())),
+        credentials,
+        rows,
+        policy,
+        nonce,
+        options,
+        NumericProfile::Unsigned,
+        false,
+    )
+}
+
 // beadzkp-15.1: explicit opt-in; ResultOptions is unchanged so
 // existing struct literals and default dispatch keep their behavior.
 /// Prepares a version-four result whose first public pattern skips typed openings.
@@ -902,7 +1321,7 @@ pub fn prepare_result_public_pattern(
     options: ResultOptions,
 ) -> Result<PreparedResult, ResultError> {
     prepare_result_contract(
-        query,
+        (query, None),
         credentials,
         rows,
         policy,
@@ -923,7 +1342,7 @@ fn prepare_result_numeric(
     profile: NumericProfile,
 ) -> Result<PreparedResult, ResultError> {
     prepare_result_contract(
-        query,
+        (query, None),
         credentials,
         rows,
         policy,
@@ -936,7 +1355,7 @@ fn prepare_result_numeric(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_result_contract(
-    query: &str,
+    (query, admitted): (&str, Option<DisclosureQuery>),
     credentials: &[ResultCredential],
     rows: &[BTreeMap<String, Term>],
     policy: &ResultPolicy,
@@ -950,7 +1369,20 @@ fn prepare_result_contract(
     if credentials.len() > crate::planner::MAX_DISCLOSURE_CREDENTIALS {
         return Err(reject("input credentials exceed disclosure planning limit"));
     }
-    let mut parsed = parse_numeric_query(query, profile)?;
+    let mut parsed = match admitted {
+        Some(query) => query,
+        None => parse_numeric_query(query, profile)?,
+    };
+    if options.integer_capacity == IntegerCapacityPolicy::HideInU64
+        && parsed
+            .in_filters
+            .iter()
+            .any(|filter| !parsed.projection.contains(&filter.variable))
+    {
+        return Err(reject("hidden IN requires the default integer capacity"));
+    }
+    let hidden_date =
+        crate::planner::date::hidden_date(&parsed).map_err(|e| reject(e.to_string()))?;
     let entries = policy.entries()?;
     let status_depth = policy.status_depth()?;
     // beadzkp-15.1: unsupported opt-in shapes reject before search.
@@ -969,6 +1401,7 @@ fn prepare_result_contract(
             return Err(reject("unsupported public-pattern capacity bucket"));
         }
     }
+    let mut method_refusal = None;
     let eligible: Vec<bool> = credentials
         .iter()
         .map(|c| {
@@ -1008,11 +1441,31 @@ fn prepare_result_contract(
                 c.status_index,
                 c.status_version,
             );
-            let message =
-                sig::commitment_message_with_status(&c.graph.commitment, &c.graph.salt, &reference);
-            sig::verify(&c.issuer, &message, &c.signature)
+            // The METHOD must authenticate as string-canonical, not merely the
+            // signature as valid: a dual-leaf credential's leaves are not the
+            // shape this relation proves.
+            match authenticate_string_canonical(
+                FoldedMessage::BeforeSelection,
+                policy.admit_unbound_legacy,
+                &c.issuer,
+                &c.signature,
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference,
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    method_refusal = Some(error);
+                    false
+                }
+            }
         })
         .collect();
+    if !eligible.iter().any(|eligible| *eligible) {
+        if let Some(error) = method_refusal {
+            return Err(error);
+        }
+    }
     let graphs: Vec<_> = credentials.iter().map(|c| c.graph.clone()).collect();
     let admit = |pattern: usize, witness: MembershipRef, triple: &Triple| {
         if !eligible[witness.credential] {
@@ -1025,7 +1478,11 @@ fn prepare_result_contract(
             if let QuerySlot::Variable(v) = &parsed.patterns[pattern][slot] {
                 if !parsed.projection.contains(v) && parsed.filters.iter().any(|f| &f.variable == v)
                 {
-                    return profile.value(term).is_some();
+                    return parsed
+                        .filters
+                        .iter()
+                        .filter(|f| &f.variable == v)
+                        .all(|f| f.value(profile, term).is_some());
                 }
             }
             true
@@ -1133,6 +1590,8 @@ fn prepare_result_contract(
     }
     let integer_capacity = if hidden_filters != 0
         && (matches!(profile, NumericProfile::Signed)
+            || hidden_date
+            || !policy.admit_unbound_legacy
             || needs_wide
             || options.integer_capacity == IntegerCapacityPolicy::HideInU64)
     {
@@ -1142,10 +1601,19 @@ fn prepare_result_contract(
     };
     let contract = match profile {
         _ if public_pattern => NumericContract::PublicPattern,
-        NumericProfile::Unsigned => NumericContract::Unsigned(integer_capacity),
+        NumericProfile::Unsigned => unsigned_contract(integer_capacity, &parsed)?,
         NumericProfile::Signed => NumericContract::Signed,
     };
-    let (_, version) = contract.package(used.len(), hidden_filters, status_depth)?;
+    let (_, version) =
+        select_package(contract, &parsed, used.len(), hidden_filters, status_depth, policy.admit_unbound_legacy)?;
+    // sq-j506: the issuer message every selected credential is witnessed under is
+    // the one THIS member's relation folds, so a method-bound attestation is never
+    // witnessed into a legacy member (or the reverse).
+    let folded = if version == BOUND_VERSION {
+        FoldedMessage::MethodBound
+    } else {
+        FoldedMessage::Unbound
+    };
     // Shared private storage only: the signed wrapper emits its separate wire
     // type, omitting this unsigned-only capacity field, after proving succeeds.
     let presentation = ResultPresentation {
@@ -1167,7 +1635,13 @@ fn prepare_result_contract(
             .collect(),
         proof: Vec::new(),
     };
-    let statement = public_statement_for((&presentation).into(), contract, policy, nonce)?;
+    let statement = public_statement_for_admitted(
+        (&presentation).into(),
+        contract,
+        policy,
+        nonce,
+        Some(parsed),
+    )?;
     let public_inputs = public_bytes(&statement.fields)?;
     let mut fields = statement.fields.clone();
     let zero = field_to_hex(&Fr::from(0u64));
@@ -1211,11 +1685,15 @@ fn prepare_result_contract(
         }
         let list = sig::status_list_id_to_field(&c.status_list);
         let reference = sig::status_ref_digest(&list, c.status_index, c.status_version);
-        let message =
-            sig::commitment_message_with_status(&c.graph.commitment, &c.graph.salt, &reference);
-        if !sig::verify(&c.issuer, &message, &c.signature) {
-            return Err(reject("credential issuer signature invalid"));
-        }
+        let message = authenticate_string_canonical(
+            folded,
+            policy.admit_unbound_legacy,
+            &c.issuer,
+            &c.signature,
+            &c.graph.commitment,
+            &c.graph.salt,
+            &reference,
+        )?;
         let w = sig::in_circuit_witness(&c.issuer, &message, &c.signature)
             .ok_or_else(|| reject("issuer witness unavailable"))?;
         signatures.push([w.r_x, w.r_y, w.s, w.e, w.e_k].map(|f| field_to_hex(&f)));
@@ -1248,7 +1726,9 @@ fn prepare_result_contract(
     let mut values = vec![vec![zero.clone(); V]; R];
     let mut selected_types = [[[0u32; 3]; P]; R];
     let mut selected_hashes = vec![vec![vec![zero; 3]; P]; R];
-    let mut filter_values = [[0u64; F]; R];
+    let filter_slots = if hidden_date { 1 } else { F };
+    let mut filter_values = vec![vec![0u64; filter_slots]; R];
+    let mut date_literals = vec![vec![vec![0u8; 53]; filter_slots]; R];
     let mut memberships = BTreeSet::new();
     for (r, row) in plan.rows.iter().enumerate() {
         let mut bindings = BTreeMap::new();
@@ -1287,10 +1767,10 @@ fn prepare_result_contract(
         for (f, &index) in statement.hidden_filters.iter().enumerate() {
             let filter = &statement.query.filters[index];
             let term = &bindings[&filter.variable];
-            let value = profile.value(term).ok_or_else(|| {
+            let value = filter.value(profile, term).ok_or_else(|| {
                 reject(match profile {
                     NumericProfile::Unsigned => {
-                        "private FILTER operand is not a canonical nonnegative integer"
+                        "private FILTER operand does not match the canonical integer or xsd:date datatype"
                     }
                     NumericProfile::Signed => {
                         "private FILTER operand is not a canonical signed integer"
@@ -1303,6 +1783,9 @@ fn prepare_result_contract(
                 return Err(reject("private FILTER exceeds bounded integer lane"));
             }
             filter_values[r][f] = value;
+            if hidden_date {
+                date_literals[r][f] = term.to_string().into_bytes();
+            }
         }
     }
     fields.extend([
@@ -1325,24 +1808,33 @@ fn prepare_result_contract(
     ]);
     if !statement.hidden_filters.is_empty() {
         fields.push(("filter_values", json!(filter_values)));
+        if hidden_date {
+            fields.push(("date_literals", json!(date_literals)));
+        }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let toml = fields
         .iter()
         .map(|(name, value)| format!("{name} = {}\n", toml_witness_value(value)))
         .collect();
+    let parsed = &statement.query;
     let work = ResultWork {
         selected_credentials,
         shared_memberships: memberships.len(),
         witness_uses: rows.len() * parsed.patterns.len(),
-        public_predicates: rows.len() * (parsed.filters.len() - statement.hidden_filters.len()),
-        private_predicates: rows.len() * statement.hidden_filters.len(),
+        public_predicates: rows.len() * (parsed.filters.len() - statement.hidden_filters.len()
+            + parsed.in_filters.iter().filter(|f| parsed.projection.contains(&f.variable)).count()),
+        private_predicates: rows.len() * (statement.hidden_filters.len()
+            + parsed.in_filters.iter().filter(|f| !parsed.projection.contains(&f.variable)).count()),
         signature_checks: used.len(),
         optimization,
     };
     Ok(PreparedResult {
         presentation,
         package: statement.package,
+        #[cfg(not(target_arch = "wasm32"))]
         toml,
+        witness_inputs: fields.into_iter().map(|(name, value)| (name.to_owned(), toml_witness_value(&value))).collect(),
         public_inputs,
         work,
     })
@@ -1362,6 +1854,7 @@ fn toml_witness_value(value: &Value) -> Value {
 }
 
 // beadzkp-13.5: exact version field, not a substring of lossy stdout.
+#[cfg(not(target_arch = "wasm32"))]
 fn pinned_toolchain() -> Result<(), ResultError> {
     for (tool, version) in crate::toolchain::PINNED_TOOLS {
         let out = Command::new(tool)
@@ -1376,6 +1869,26 @@ fn pinned_toolchain() -> Result<(), ResultError> {
 }
 
 impl PreparedResult {
+    /// Exact private input map for the selected circuit ABI. Contains credential secrets.
+    pub fn witness_inputs(&self) -> &BTreeMap<String, Value> {
+        &self.witness_inputs
+    }
+
+    /// Canonical member derived by the shared relation.
+    pub fn member(&self) -> &str {
+        self.package
+    }
+
+    /// Public presentation with an empty proof, ready for a subprocess-free backend.
+    pub fn presentation_skeleton(&self) -> &ResultPresentation {
+        &self.presentation
+    }
+
+    /// Independently derived public input bytes in circuit ABI order.
+    pub fn public_inputs(&self) -> &[u8] {
+        &self.public_inputs
+    }
+
     /// Returns prover-local work counts without any hidden term values.
     pub fn work(&self) -> &ResultWork {
         &self.work
@@ -1389,6 +1902,7 @@ impl PreparedResult {
     /// # Errors
     /// Rejects mismatched toolchain versions, invalid tags, unsatisfiable
     /// witnesses, backend failures, and public-input serialization drift.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn prove(
         &self,
         prover: &CircuitProver,
@@ -1420,6 +1934,77 @@ pub struct VerifiedResult {
     pub rows: Vec<BTreeMap<String, Term>>,
 }
 
+/// Independently reconstructed successful-result public inputs and canonical member.
+#[derive(Debug)]
+pub struct ReconstructedResult {
+    /// Member selected from the expected query and verifier policy.
+    pub member: &'static str,
+    /// Public inputs in the exact circuit ABI order, big-endian field words.
+    pub public_inputs: Vec<u8>,
+    /// Released mappings admitted by the shared verifier checks.
+    pub released: Vec<BTreeMap<String, Term>>,
+}
+
+fn expected_statement(
+    expected_query: &str,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<PublicStatement, ResultError> {
+    if presentation.query != expected_query {
+        return Err(reject("query differs from relying-party request"));
+    }
+    public_statement(presentation, policy, nonce)
+}
+
+/// Runs the same independent statement reconstruction used by the native verifier.
+///
+/// This performs no proof verification and grants no acceptance on its own.
+/// # Errors
+/// Rejects mismatched query, challenge, policy, released terms, version or capacity.
+pub fn reconstruct_result_public_inputs(
+    expected_query: &str,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<ReconstructedResult, ResultError> {
+    let statement = expected_statement(expected_query, presentation, policy, nonce)?;
+    Ok(ReconstructedResult {
+        member: statement.package,
+        public_inputs: public_bytes(&statement.fields)?,
+        released: statement.rows,
+    })
+}
+
+/// Reconstructs a result statement from the adapter-admitted receiver query.
+///
+/// The adapter must resolve [AdmittedIssuerQuery::issuer] through receiver policy
+/// and check the authenticated issuer slots before accepting the proof.
+///
+/// # Errors
+/// Returns the same statement errors as [reconstruct_result_public_inputs].
+pub fn reconstruct_admitted_result_public_inputs(
+    expected_query: &AdmittedIssuerQuery<'_>,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<ReconstructedResult, ResultError> {
+    if presentation.query != expected_query.original() {
+        return Err(reject("query differs from relying-party request"));
+    }
+    let statement = public_statement_with_admission(
+        presentation,
+        policy,
+        nonce,
+        Some(expected_query.disclosure().clone()),
+    )?;
+    Ok(ReconstructedResult {
+        member: statement.package,
+        public_inputs: public_bytes(&statement.fields)?,
+        released: statement.rows,
+    })
+}
+
 /// Verifies a released result against the relying party's exact request and policy.
 ///
 /// Re-parses the query, checks public predicates, reconstructs every public input
@@ -1429,6 +2014,7 @@ pub struct VerifiedResult {
 ///
 /// # Errors
 /// Rejects any statement, policy, nonce, proof or pinned-toolchain mismatch.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_result(
     expected_query: &str,
     presentation: &ResultPresentation,
@@ -1438,10 +2024,7 @@ pub fn verify_result(
     prover: &CircuitProver,
     work_dir: &Path,
 ) -> Result<VerifiedResult, ResultError> {
-    if presentation.query != expected_query {
-        return Err(reject("query differs from relying-party request"));
-    }
-    let statement = public_statement(presentation, policy, nonce)?;
+    let statement = expected_statement(expected_query, presentation, policy, nonce)?;
     verify_statement(
         expected_query,
         &presentation.proof,
@@ -1453,6 +2036,7 @@ pub fn verify_result(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_statement(
     expected_query: &str,
     proof: &[u8],
@@ -1481,6 +2065,9 @@ fn verify_statement(
 }
 
 #[cfg(test)]
+mod method_predicates;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::verifier::InMemorySeenNonces;
@@ -1491,6 +2078,84 @@ mod tests {
     const QUERY: &str = "SELECT DISTINCT ?name WHERE { ?person <urn:name> ?name . ?person <urn:age> ?age . ?person <urn:licensed> <urn:yes> . FILTER(?age >= 18) }";
     const PUBLIC_QUERY: &str =
         "SELECT DISTINCT ?age WHERE { ?person <urn:age> ?age . FILTER(?age >= 18) }";
+
+    #[test]
+    fn hidden_in_selects_only_its_bound_member_and_supported_capacity() {
+        let query = DisclosureQuery::parse("SELECT DISTINCT ?person WHERE { ?person <urn:degree> ?value . FILTER(?value IN (\"BSc\", \"MSc\")) }").unwrap();
+        let contract = NumericContract::Unsigned(PrivateIntegerCapacity::TwoDigits);
+        for (credentials, member) in [
+            (1, "result_v5_k1_n16_p3_r4_f1_in_d10"),
+            (2, "result_v5_k2_n16_p3_r4_f1_in_d10"),
+        ] {
+            assert_eq!(select_package(contract, &query, credentials, 0, 10, false).unwrap(), (member, BOUND_VERSION));
+        }
+        assert!(select_package(contract, &query, 1, 1, 10, false).is_err());
+        assert!(select_package(contract, &query, 1, 0, 17, false).is_err());
+        assert!(select_package(contract, &query, 1, 0, 10, true).is_err());
+        let mut repeated = query.clone();
+        repeated.in_filters.push(query.in_filters[0].clone());
+        assert!(select_package(contract, &repeated, 1, 0, 10, false).is_err());
+    }
+
+    #[test]
+    fn reconstruct_hidden_in_requires_the_default_integer_capacity() {
+        let (fixtures, mut policy, nonce, _) = fixture();
+        policy.admit_unbound_legacy = false;
+        let rows = vec![BTreeMap::from([("person".into(), iri("urn:alice").into())])];
+        let credentials = [
+            credential_signed_over(
+                vec![triple(
+                    "urn:alice",
+                    "urn:degree",
+                    Literal::new_simple_literal("BSc").into(),
+                )],
+                1,
+                fixtures[0].status_index,
+                &fixtures[0].status_list,
+                result_presentation_message,
+            ),
+            credential_signed_over(
+                fixtures[1].graph.canonical.triples.clone(),
+                2,
+                fixtures[1].status_index,
+                &fixtures[1].status_list,
+                result_presentation_message,
+            ),
+        ];
+        for (count, member, extra_pattern) in [
+            (1, "result_v5_k1_n16_p3_r4_f1_in_d10", ""),
+            (
+                2,
+                "result_v5_k2_n16_p3_r4_f1_in_d10",
+                "?person <urn:licensed> <urn:yes> .",
+            ),
+        ] {
+            let query = format!(
+                "SELECT DISTINCT ?person WHERE {{ ?person <urn:degree> ?value . {extra_pattern} FILTER(?value IN (\"BSc\", \"MSc\")) }}"
+            );
+            let prepared =
+                prepare_result(&query, &credentials[..count], &rows, &policy, &nonce).unwrap();
+            let mut presentation = prepared.presentation;
+            assert_eq!(
+                presentation.integer_capacity,
+                PrivateIntegerCapacity::TwoDigits
+            );
+            let reconstructed =
+                reconstruct_result_public_inputs(&query, &presentation, &policy, &nonce).unwrap();
+            assert_eq!(reconstructed.member, member);
+            assert_eq!(reconstructed.public_inputs, prepared.public_inputs);
+
+            presentation.integer_capacity = PrivateIntegerCapacity::FullU64;
+            let Err(error) = reconstruct_result_public_inputs(&query, &presentation, &policy, &nonce)
+            else {
+                panic!("nondefault integer capacity accepted for {member}");
+            };
+            assert!(error
+                .to_string()
+                .contains("hidden IN requires the default integer capacity"));
+        }
+    }
+
 
     fn iri(s: &str) -> NamedNode {
         NamedNode::new(s).unwrap()
@@ -1504,6 +2169,11 @@ mod tests {
     fn triple(s: &str, p: &str, o: Term) -> Triple {
         Triple::new(iri(s), iri(p), o)
     }
+    /// sq-j506: signs the method-UNBOUND `ZKSIG_C3` message, because
+    /// [`fixture`]'s policy takes the `admit_unbound_legacy` downgrade and so
+    /// selects a RETAINED legacy member, whose relation folds exactly that
+    /// message. Method-bound fixtures are built with
+    /// [`credential_signed_over`] and a default policy.
     fn credential(triples: Vec<Triple>, seed: u64, index: u64, list: &str) -> ResultCredential {
         let graph = commit_triples(&triples, Fr::from(seed + 100)).unwrap();
         let sk = SecretKey::from_seed(seed);
@@ -1570,6 +2240,12 @@ mod tests {
             ],
             min_version: 7,
             max_version: 7,
+            // sq-j506: these fixtures exercise the CAPACITY buckets, most of which
+            // have no method-bound member yet, so they take the written-down
+            // legacy downgrade. The method-binding behaviour has its own guards
+            // (`issuance_selects_a_method_bound_member_or_refuses_by_name`,
+            // `the_written_down_downgrade_accepts_method_unbound_legacy_material`).
+            admit_unbound_legacy: true,
         };
         let nonce = VerifierNonce::from_field(Fr::from(424242u64));
         let rows = vec![BTreeMap::from([(
@@ -1646,6 +2322,613 @@ mod tests {
         nonce: &VerifierNonce,
     ) -> Result<Vec<u8>, ResultError> {
         public_bytes(&public_statement(p, policy, nonce)?.fields)
+    }
+
+    /// A credential signed over a message OTHER than the method-bound
+    /// string-canonical one, built with the same fixture shape as
+    /// [`credential`] so only the signed object differs.
+    fn credential_signed_over(
+        triples: Vec<Triple>,
+        seed: u64,
+        index: u64,
+        list: &str,
+        message_of: impl Fn(&Fr, &Fr, &Fr) -> Fr,
+    ) -> ResultCredential {
+        let graph = commit_triples(&triples, Fr::from(seed + 100)).unwrap();
+        let sk = SecretKey::from_seed(seed);
+        let status = sig::status_ref_digest(&sig::status_list_id_to_field(list), index, 7);
+        let message = message_of(&graph.commitment, &graph.salt, &status);
+        ResultCredential {
+            graph,
+            issuer: sk.public_key(),
+            signature: sig::sign_deterministic(&sk, &message),
+            status_list: list.into(),
+            status_version: 7,
+            status_index: index,
+        }
+    }
+
+    /// The honest fixture authenticates as an attested string-canonical
+    /// commitment, and the message handed to the circuit is the one the host
+    /// verified. Without this the refusals below could pass vacuously.
+    #[test]
+    fn a_method_bound_string_canonical_credential_authenticates() {
+        let c = credential_signed_over(
+            vec![triple(
+                "urn:alice",
+                "urn:name",
+                Term::Literal(Literal::new_simple_literal("Alice")),
+            )],
+            1,
+            3,
+            "urn:status:people",
+            result_presentation_message,
+        );
+        let c = &c;
+        let reference = sig::status_ref_digest(
+            &sig::status_list_id_to_field(&c.status_list),
+            c.status_index,
+            c.status_version,
+        );
+        let message = authenticate_string_canonical(
+            FoldedMessage::MethodBound,
+            false,
+            &c.issuer,
+            &c.signature,
+            &c.graph.commitment,
+            &c.graph.salt,
+            &reference,
+        )
+        .expect("a method-bound string-canonical credential authenticates");
+        assert_eq!(
+            field_to_hex(&message),
+            field_to_hex(&result_presentation_message(
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference
+            ))
+        );
+        assert!(sig::verify(&c.issuer, &message, &c.signature));
+    }
+
+    /// A LEGACY method-unbound credential (`ZKSIG_C3`) is refused: its signature
+    /// is valid, but it attests no commitment method and this relation will not
+    /// substitute a default one.
+    #[test]
+    fn a_method_unbound_credential_is_refused() {
+        let c = credential_signed_over(
+            vec![triple(
+                "urn:alice",
+                "urn:name",
+                Term::Literal(Literal::new_simple_literal("Alice")),
+            )],
+            1,
+            3,
+            "urn:status:people",
+            sig::commitment_message_with_status,
+        );
+        let reference = sig::status_ref_digest(
+            &sig::status_list_id_to_field(&c.status_list),
+            c.status_index,
+            c.status_version,
+        );
+        // The signature itself is perfectly valid over the object it was made
+        // against — the refusal is about WHICH object that is.
+        assert!(sig::verify(
+            &c.issuer,
+            &sig::commitment_message_with_status(&c.graph.commitment, &c.graph.salt, &reference),
+            &c.signature
+        ));
+        let err = authenticate_string_canonical(
+            FoldedMessage::MethodBound,
+            false,
+            &c.issuer,
+            &c.signature,
+            &c.graph.commitment,
+            &c.graph.salt,
+            &reference,
+        )
+        .expect_err("a method-unbound credential must not authenticate");
+        assert!(
+            err.to_string().contains("attests no commitment method"),
+            "unexpected refusal: {}",
+            err
+        );
+    }
+
+    /// THE OPT-IN. The same method-unbound credential the test above refuses is
+    /// ACCEPTED under `ResultPolicy::admit_unbound_legacy`, and the message it
+    /// returns is the legacy `ZKSIG_C3` one -- exactly what the retained
+    /// `result_v1_*` / `result_v2_*` / `result_v3_*` relations recompute, so host
+    /// and circuit still cannot diverge. The opt-in is the whole difference.
+    #[test]
+    fn the_written_down_downgrade_accepts_method_unbound_legacy_material() {
+        let c = credential_signed_over(
+            vec![triple(
+                "urn:alice",
+                "urn:name",
+                Term::Literal(Literal::new_simple_literal("Alice")),
+            )],
+            1,
+            3,
+            "urn:status:people",
+            sig::commitment_message_with_status,
+        );
+        let reference = sig::status_ref_digest(
+            &sig::status_list_id_to_field(&c.status_list),
+            c.status_index,
+            c.status_version,
+        );
+        let message = authenticate_string_canonical(
+            FoldedMessage::Unbound,
+            true,
+            &c.issuer,
+            &c.signature,
+            &c.graph.commitment,
+            &c.graph.salt,
+            &reference,
+        )
+        .expect("the written-down downgrade accepts already-issued unbound material");
+        assert_eq!(
+            field_to_hex(&message),
+            field_to_hex(&sig::commitment_message_with_status(
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference
+            )),
+            "the downgrade must return the legacy ZKSIG_C3 message the retained relations fold"
+        );
+        // And NOT the method-bound one, so the two paths stay distinguishable.
+        assert_ne!(
+            field_to_hex(&message),
+            field_to_hex(&result_presentation_message(
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference
+            ))
+        );
+    }
+
+    /// The returned message follows the MEMBER, not the policy flag. A
+    /// method-bound attestation presented through a retained legacy member is
+    /// refused by name: that relation folds the method-unbound message, so
+    /// witnessing the bound message into it could not prove anyway, and the
+    /// reverse pairing is refused too.
+    #[test]
+    fn the_message_follows_the_selected_member_in_both_directions() {
+        let bound = credential_signed_over(
+            vec![triple(
+                "urn:alice",
+                "urn:name",
+                Term::Literal(Literal::new_simple_literal("Alice")),
+            )],
+            1,
+            3,
+            "urn:status:people",
+            result_presentation_message,
+        );
+        let unbound = credential_signed_over(
+            vec![triple(
+                "urn:alice",
+                "urn:name",
+                Term::Literal(Literal::new_simple_literal("Alice")),
+            )],
+            1,
+            3,
+            "urn:status:people",
+            sig::commitment_message_with_status,
+        );
+        let reference = sig::status_ref_digest(
+            &sig::status_list_id_to_field(&bound.status_list),
+            bound.status_index,
+            bound.status_version,
+        );
+        // A method-bound credential through a legacy member -- refused even
+        // though the downgrade is taken, because the pairing is incoherent.
+        let err = authenticate_string_canonical(
+            FoldedMessage::Unbound,
+            true,
+            &bound.issuer,
+            &bound.signature,
+            &bound.graph.commitment,
+            &bound.graph.salt,
+            &reference,
+        )
+        .expect_err("a bound attestation must not be witnessed into a legacy relation");
+        assert!(
+            err.to_string().contains("folds the method-unbound message"),
+            "unexpected refusal: {}",
+            err
+        );
+        // And an unbound credential through a method-bound member, downgrade or
+        // not.
+        for admit in [false, true] {
+            let err = authenticate_string_canonical(
+                FoldedMessage::MethodBound,
+                admit,
+                &unbound.issuer,
+                &unbound.signature,
+                &unbound.graph.commitment,
+                &unbound.graph.salt,
+                &reference,
+            )
+            .expect_err("the downgrade must not reach a method-bound member");
+            assert!(
+                err.to_string().contains("attests no commitment method"),
+                "unexpected refusal: {}",
+                err
+            );
+        }
+        // Each is accepted in its own coherent pairing, so neither refusal
+        // above is vacuous.
+        for (c, folds, admit) in [
+            (&bound, FoldedMessage::MethodBound, false),
+            (&unbound, FoldedMessage::Unbound, true),
+        ] {
+            authenticate_string_canonical(
+                folds,
+                admit,
+                &c.issuer,
+                &c.signature,
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference,
+            )
+            .expect("the coherent pairing authenticates");
+        }
+    }
+
+    /// Issuance is METHOD-BOUND by default: a covered capacity bucket selects a
+    /// `result_v5_*` member at contract version 5, and an uncovered one is
+    /// refused by name rather than silently issued through a method-unbound
+    /// legacy member.
+    #[test]
+    fn issuance_selects_a_method_bound_member_or_refuses_by_name() {
+        let unsigned = NumericContract::Unsigned(PrivateIntegerCapacity::TwoDigits);
+        for credentials in [1usize, 2] {
+            let (package, version) = unsigned
+                .package(credentials, 0, 10, false)
+                .expect("the covered buckets have a method-bound member");
+            assert_eq!(version, BOUND_VERSION);
+            assert!(
+                package.starts_with("result_v5_"),
+                "default issuance must select a method-bound member, got {}",
+                package
+            );
+        }
+        // An uncovered bucket: status depth 17 has no method-bound member yet.
+        let err = unsigned
+            .package(1, 0, 17, false)
+            .expect_err("an uncovered bucket must be refused, not silently downgraded");
+        assert!(
+            err.to_string().contains("no method-bound successful-result member"),
+            "unexpected refusal: {}",
+            err
+        );
+        // ...and the written-down downgrade routes it back to the legacy member.
+        let (legacy, legacy_version) = unsigned
+            .package(1, 0, 17, true)
+            .expect("the downgrade issues through the legacy map");
+        assert_eq!(legacy_version, 2);
+        assert_eq!(legacy, "result_v2_k1_n16_p3_r4_f0_i0_d17");
+    }
+
+    /// Exhaustive: under the DEFAULT policy, NO contract variant and no capacity
+    /// point may select a method-unbound member.
+    ///
+    /// The variants come from [`NumericContract::every`], whose match stops
+    /// compiling when one is added, and the capacity points are swept from the
+    /// contract's own parameter space — credential slots, hidden-filter slots and
+    /// status depths, each one past its bound — so every member family is reached
+    /// without a hand-maintained list of member names. Whatever the written-down
+    /// downgrade can reach must be refused by name without it.
+    #[test]
+    fn no_contract_selects_a_method_unbound_member_under_the_default_policy() {
+        // `+ 1` past the deepest published status tree, so the sweep covers a
+        // depth no member exists at, exactly as it covers a credential slot and
+        // a hidden-filter slot past their bounds.
+        let past_bound = STATUS_DEPTHS.iter().copied().max().unwrap() + 1;
+        let depths: Vec<u32> = STATUS_DEPTHS
+            .iter()
+            .copied()
+            .chain([0, POLICY_DEPTH, PUBLIC_PATTERN_STATUS_DEPTH, past_bound])
+            .collect();
+        let (mut bound, mut refused) = (0usize, 0usize);
+        for contract in NumericContract::every() {
+            for credentials in 0..=MAX_CREDENTIALS + 1 {
+                for filters in 0..=F + 1 {
+                    for depth in depths.iter().copied() {
+                        let default = contract.package(credentials, filters, depth, false);
+                        let legacy = contract.package(credentials, filters, depth, true);
+                        match (&default, &legacy) {
+                            (Ok((member, version)), _) => {
+                                assert_eq!(
+                                    *version, BOUND_VERSION,
+                                    "default policy selected unbound member {}",
+                                    member
+                                );
+                                assert!(
+                                    member.starts_with("result_v5_"),
+                                    "default policy selected unbound member {}",
+                                    member
+                                );
+                                bound += 1;
+                            }
+                            // Reachable only through the opt-in: the default must
+                            // refuse it, and say why by name.
+                            (Err(e), Ok((member, version))) => {
+                                assert_ne!(
+                                    *version, BOUND_VERSION,
+                                    "a method-bound member must not need the opt-in: {}",
+                                    member
+                                );
+                                let text = e.to_string();
+                                assert!(
+                                    text.contains("no method-bound successful-result member")
+                                        || (text.contains("folds the method-unbound message")
+                                            && text.contains(member)),
+                                    "unexpected refusal for {}: {}",
+                                    member,
+                                    text
+                                );
+                                refused += 1;
+                            }
+                            // Outside every contract's capacity: refused either way.
+                            (Err(_), Err(_)) => {}
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            bound > 0 && refused > 0,
+            "the sweep reached {} bound and {} downgrade-only capacity points",
+            bound,
+            refused
+        );
+    }
+
+    /// The default-policy refusal reaches the PUBLIC entry point, not only
+    /// `NumericContract::package`: [`verify_result`] itself refuses a
+    /// presentation over a retained legacy member, and it does so before any
+    /// proof work, so the refusal needs no toolchain. Under
+    /// `ResultPolicy::admit_unbound_legacy` the same call gets past member
+    /// selection and fails only later, on the absent proof — which is what makes
+    /// the refusal above attributable to the policy and nothing else.
+    ///
+    /// For the unsigned family this refusal comes from the `bound_package` arm
+    /// of `NumericContract::package`, not from `require_method_bound_or_opt_in`:
+    /// a refactor that drops that arm must keep this test red.
+    #[test]
+    fn verify_result_refuses_a_legacy_member_under_the_default_policy() {
+        let (credentials, policy, nonce, rows) = fixture();
+        let prepared = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
+        let member = prepared.package;
+        assert_ne!(
+            prepared.presentation.version, BOUND_VERSION,
+            "{} is method-bound; this control needs a retained legacy member",
+            member
+        );
+        let driver = CircuitProver::from_crate_root();
+        let dir = std::env::temp_dir().join(format!(
+            "sparq_result_legacy_entry_{}",
+            std::process::id()
+        ));
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let Err(ResultError::Rejected(refusal)) = verify_result(
+            QUERY,
+            &prepared.presentation,
+            &bound,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("refused"),
+        ) else {
+            panic!("the default policy must refuse a legacy member at verify_result");
+        };
+        assert!(
+            refusal.contains("no method-bound successful-result member"),
+            "unexpected refusal for {}: {}",
+            member,
+            refusal
+        );
+        let Err(ResultError::Rejected(later)) = verify_result(
+            QUERY,
+            &prepared.presentation,
+            &policy,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("admitted"),
+        ) else {
+            panic!("the downgrade must carry an unproved presentation past member selection");
+        };
+        assert_eq!(
+            later, "missing proof",
+            "the downgrade must fail only on the absent proof, not on member selection"
+        );
+    }
+
+    /// The admitted direction end to end at the public entry point: a GENUINE
+    /// proof over a retained legacy member verifies under the written-down
+    /// downgrade and is refused by name without it. Same presentation, same
+    /// proof, same nonce — only the policy differs.
+    #[test]
+    #[ignore = "requires pinned nargo and bb; proves a retained legacy member and verifies it through verify_result"]
+    fn result_real_legacy_member_verifies_only_under_the_written_down_downgrade() {
+        let Some(live) = crate::support::gate(
+            "result_real_legacy_member_verifies_only_under_the_written_down_downgrade",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
+        pinned_toolchain().unwrap();
+        let (credentials, policy, nonce, rows) = fixture();
+        let prepared = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
+        let member = prepared.package;
+        assert_ne!(prepared.presentation.version, BOUND_VERSION);
+        let dir = std::env::temp_dir().join(format!(
+            "sparq_result_legacy_live_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = CircuitProver::from_crate_root();
+        let p = prepared
+            .prove(&driver, &dir.join("proof"), "--result_legacy_downgrade-v1")
+            .unwrap();
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let Err(ResultError::Rejected(refusal)) = verify_result(
+            QUERY,
+            &p,
+            &bound,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("refused"),
+        ) else {
+            panic!("a proved legacy member must still be refused by the default policy");
+        };
+        assert!(
+            refusal.contains("no method-bound successful-result member"),
+            "unexpected refusal for {}: {}",
+            member,
+            refusal
+        );
+        let verified = verify_result(
+            QUERY,
+            &p,
+            &policy,
+            &nonce,
+            &InMemorySeenNonces::default(),
+            &driver,
+            &dir.join("admitted"),
+        )
+        .expect("the written-down downgrade verifies already-issued legacy material");
+        assert_eq!(verified.rows, rows);
+        crate::support::complete(live);
+    }
+
+    /// `challenge` carries no arithmetic constraint of its own, so the host pins
+    /// it twice: by equality against the relying party's own nonce in
+    /// `public_statement_for`, and as a public input the proof is checked
+    /// against. Swapping the envelope alone trips the first pin; swapping the
+    /// verifier nonce with it passes that equality, and the second pin is what
+    /// refuses it — the reconstructed public inputs no longer match the ones the
+    /// proof was produced over.
+    #[test]
+    fn a_swapped_challenge_moves_the_public_inputs_the_proof_is_checked_against() {
+        let (credentials, policy, nonce, rows) = fixture();
+        let prepared = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
+        let honest = &prepared.presentation;
+        assert_eq!(
+            statement_bytes(honest, &policy, &nonce).unwrap(),
+            prepared.public_inputs
+        );
+        let fresh = VerifierNonce::from_field(Fr::from(999_999u64));
+        let mut swapped = honest.clone();
+        swapped.challenge = fresh.as_field_hex();
+        assert!(
+            matches!(
+                public_statement(&swapped, &policy, &nonce),
+                Err(ResultError::Rejected(ref s)) if s == "version or challenge mismatch"
+            ),
+            "the equality pin must refuse a swapped envelope challenge"
+        );
+        assert_ne!(
+            statement_bytes(&swapped, &policy, &fresh).unwrap(),
+            prepared.public_inputs,
+            "the challenge must enter the public inputs the proof is checked against"
+        );
+    }
+
+    /// A credential whose issuer attested a DIFFERENT method is refused even
+    /// though its method-bound signature is valid: its leaves are not the shape
+    /// this relation proves.
+    #[test]
+    fn a_credential_attesting_another_method_is_refused() {
+        for method in CommitmentMethod::recognised()
+            .iter()
+            .filter(|m| **m != CommitmentMethod::StringCanonicalV1)
+        {
+            let c = credential_signed_over(
+                vec![triple(
+                    "urn:alice",
+                    "urn:name",
+                    Term::Literal(Literal::new_simple_literal("Alice")),
+                )],
+                1,
+                3,
+                "urn:status:people",
+                |root, salt, status| {
+                    sig::presentation_message_with_status_and_scheme(
+                        root,
+                        salt,
+                        status,
+                        &sig::scheme_iri_to_field(method.scheme_iri()),
+                    )
+                },
+            );
+            let reference = sig::status_ref_digest(
+                &sig::status_list_id_to_field(&c.status_list),
+                c.status_index,
+                c.status_version,
+            );
+            let err = authenticate_string_canonical(
+                FoldedMessage::MethodBound,
+                false,
+                &c.issuer,
+                &c.signature,
+                &c.graph.commitment,
+                &c.graph.salt,
+                &reference,
+            )
+            .expect_err("only the string-canonical method may authenticate here");
+            assert!(
+                err.to_string().contains("is not the string-canonical method"),
+                "unexpected refusal for {}: {}",
+                method.scheme_iri(),
+                err
+            );
+        }
+    }
+
+    /// The refusal reaches the top-level entry point: a wallet of method-unbound
+    /// credentials prepares no result at all.
+    #[test]
+    fn preparing_a_result_from_method_unbound_credentials_fails() {
+        let (honest, policy, nonce, rows) = fixture();
+        let legacy: Vec<_> = honest
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                credential_signed_over(
+                    c.graph.canonical.triples.clone(),
+                    (i + 1) as u64,
+                    c.status_index,
+                    &c.status_list,
+                    sig::commitment_message_with_status,
+                )
+            })
+            .collect();
+        assert!(
+            prepare_result(QUERY, &honest, &rows, &policy, &nonce).is_ok(),
+            "the honest wallet must prepare, or the refusal below is vacuous"
+        );
+        // sq-j506: the shared fixture policy takes the legacy downgrade (most
+        // capacity buckets have no method-bound member yet), so this refusal is
+        // asserted under the DEFAULT method-bound policy -- which is the policy
+        // the refusal is a property of.
+        let bound = ResultPolicy { admit_unbound_legacy: false, ..policy.clone() };
+        assert!(prepare_result(QUERY, &legacy, &rows, &bound, &nonce).is_err());
+        // ...and the SAME legacy credentials prepare under the written-down
+        // downgrade, so the refusal is about the policy and not about the wallet.
+        assert!(prepare_result(QUERY, &legacy, &rows, &policy, &nonce).is_ok());
     }
 
     #[test]
@@ -1759,6 +3042,36 @@ mod tests {
         assert_eq!(statement.package, "result_v4_k2_n16_p3_r4_f0_d10");
     }
 
+    /// VERIFICATION side, version-four family: a `result_v4_*` member folds the
+    /// method-unbound message, so the verifier's own statement derivation refuses
+    /// it under the default policy and names the member it selected; only the
+    /// written-down downgrade admits it. sq-j506: the boundness check runs on the
+    /// SELECTED member, so a family with no method-bound member cannot inherit
+    /// the legacy behaviour by omission.
+    #[test]
+    fn public_pattern_verification_requires_the_written_down_downgrade() {
+        let (credentials, policy, nonce, _) = fixture();
+        let rows = alice_name_rows();
+        let prepared =
+            prepare_public(PUBLIC_NAME_QUERY, &credentials, &rows, &policy, &nonce).unwrap();
+        let bound = ResultPolicy {
+            admit_unbound_legacy: false,
+            ..policy.clone()
+        };
+        let err = public_statement(&prepared.presentation, &bound, &nonce)
+            .expect_err("a method-unbound member needs the written-down opt-in");
+        let text = err.to_string();
+        assert!(
+            text.contains("folds the method-unbound message")
+                && text.contains("result_v4_k1_n16_p3_r4_f0_d10"),
+            "the refusal must name the selected member: {}",
+            text
+        );
+        let statement = public_statement(&prepared.presentation, &policy, &nonce)
+            .expect("the downgrade admits already-issued version-four material");
+        assert_eq!(statement.package, "result_v4_k1_n16_p3_r4_f0_d10");
+    }
+
     #[test]
     fn public_pattern_rejects_absent_revoked_and_untrusted_support() {
         let (credentials, policy, nonce, _) = fixture();
@@ -1829,6 +3142,7 @@ mod tests {
                 projection: Vec::new(),
                 patterns: vec![pattern],
                 filters: Vec::new(),
+                in_filters: Vec::new(),
             };
             assert!(public_triples(&query, &rows).is_err());
         }
@@ -1841,6 +3155,7 @@ mod tests {
                 QuerySlot::Variable("o".into()),
             ]],
             filters: Vec::new(),
+            in_filters: Vec::new(),
         };
         let blank_rows = vec![BTreeMap::from([(
             "o".into(),
@@ -1917,6 +3232,12 @@ mod tests {
     #[test]
     #[ignore = "requires pinned nargo and bb plus a new SPARQ_PUBLIC_PATTERN_EVIDENCE directory"]
     fn result_real_public_pattern_k1_k2_proofs_and_verifier_controls() {
+        let Some(live) = crate::support::gate(
+            "result_real_public_pattern_k1_k2_proofs_and_verifier_controls",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let evidence = public_pattern_evidence_dir();
         let (credentials, policy, nonce, _) = fixture();
@@ -2008,6 +3329,18 @@ mod tests {
                 ) else {
                     panic!("{name}: {kind} substitution was not a typed verifier rejection");
                 };
+                // The swapped-challenge control satisfies every host-side pin —
+                // the envelope and the verifier's own nonce agree — so it is
+                // meaningful only if the CRYPTOGRAPHIC check is what refused it.
+                // A bare "some typed rejection" would also pass on a host
+                // refusal and leave the proof's challenge binding unexercised.
+                if kind == "nonce" {
+                    assert_eq!(
+                        reason, "cryptographic proof rejected",
+                        "{}: a swapped challenge must be refused by the proof check",
+                        name
+                    );
+                }
                 controls.push(json!({"kind": kind, "error": reason}));
             }
             let expected_rows: Vec<BTreeMap<_, _>> = rows
@@ -2051,12 +3384,19 @@ mod tests {
             &serde_json::to_vec_pretty(&summary).unwrap(),
         );
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     /// beadzkp-15.1: version-four witness mutations reach their intended constraints.
     #[test]
     #[ignore = "requires pinned nargo; version-four constraint execution"]
     fn result_relation_public_pattern_rejects_tampered_retained_witnesses() {
+        let Some(live) = crate::support::gate(
+            "result_relation_public_pattern_rejects_tampered_retained_witnesses",
+            &["nargo"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let (credentials, policy, nonce, _) = fixture();
         let rows = vec![BTreeMap::from([(
@@ -2135,6 +3475,7 @@ mod tests {
                 Ok(_) => panic!("{name}: tampered witness satisfied the relation"),
             }
         }
+        crate::support::complete(live);
     }
 
     #[test]
@@ -2244,6 +3585,12 @@ mod tests {
     #[test]
     #[ignore = "requires pinned nargo and bb; proves optimized witness selection reaches K1"]
     fn result_real_joint_optimization_reaches_one_credential_member() {
+        let Some(live) = crate::support::gate(
+            "result_real_joint_optimization_reaches_one_credential_member",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let (credentials, policy, nonce, rows) = shared_alternative_fixture();
         let prepared = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
@@ -2268,7 +3615,7 @@ mod tests {
             "name".into(),
             disclosed(&Term::Literal(Literal::new_simple_literal("Mallory"))).unwrap(),
         );
-        assert!(verify_result(
+        let rejected = verify_result(
             QUERY,
             &tampered,
             &policy,
@@ -2276,9 +3623,13 @@ mod tests {
             &InMemorySeenNonces::default(),
             &driver,
             &dir
-        )
-        .is_err());
+        );
+        assert!(
+            matches!(&rejected, Err(ResultError::Rejected(reason)) if reason == "cryptographic proof rejected"),
+            "tampered released row must fail proof verification, got {rejected:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
+        crate::support::complete(live);
     }
 
     fn prepared() -> PreparedResult {
@@ -2411,10 +3762,16 @@ mod tests {
         let p = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
         let mut malformed = p.presentation.clone();
         malformed.version = 2;
+        // zk-toolchain-gate: allow a malformed version is refused by the statement check;
+        //   traced with a recording nargo/bb shim on PATH, this test spawns nothing
         assert!(public_statement(&malformed, &policy, &nonce).is_err());
         let other = VerifierNonce::from_field(Fr::from(777u64));
+        // zk-toolchain-gate: allow a wrong request nonce is refused by the same check, before
+        //   any proving
         assert!(public_statement(&p.presentation, &policy, &other).is_err());
         policy.trusted_issuers.remove(0);
+        // zk-toolchain-gate: allow an untrusted issuer is refused by the same check, before any
+        //   proving
         assert!(public_statement(&p.presentation, &policy, &nonce).is_err());
         let error = verify_result(
             PUBLIC_QUERY,
@@ -2571,6 +3928,12 @@ mod tests {
             }],
             min_version: 7,
             max_version: 7,
+            // sq-j506: these fixtures exercise the CAPACITY buckets, most of which
+            // have no method-bound member yet, so they take the written-down
+            // legacy downgrade. The method-binding behaviour has its own guards
+            // (`issuance_selects_a_method_bound_member_or_refuses_by_name`,
+            // `the_written_down_downgrade_accepts_method_unbound_legacy_material`).
+            admit_unbound_legacy: true,
         };
         (
             c,
@@ -2751,6 +4114,12 @@ mod tests {
     #[test]
     #[ignore = "requires pinned nargo; run explicitly in zk-toolchain lane"]
     fn result_relation_rejects_tampered_private_witnesses() {
+        let Some(live) = crate::support::gate(
+            "result_relation_rejects_tampered_private_witnesses",
+            &["nargo"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let p = prepared();
         let driver = CircuitProver::from_crate_root();
@@ -2758,30 +4127,37 @@ mod tests {
         let mutations = [
             (
                 "signature",
+                "schnorr verification equation failed",
                 alter_input(&p.toml, "signatures", |v| v[0][2] = json!("0x01")),
             ),
             (
                 "status",
+                "challenge reduction not bound to its preimage",
                 alter_input(&p.toml, "status_indices", |v| v[0] = json!("0x05")),
             ),
             (
                 "joined_value",
+                "joined variable mismatch",
                 alter_input(&p.toml, "values", |v| v[0][2] = json!("0x01")),
             ),
             (
                 "hidden_integer",
+                "operand encoding mismatch",
                 alter_input(&p.toml, "filter_values", |v| v[0][0] = json!(12)),
             ),
             (
                 "blank_type",
+                "selected blank or unsupported term",
                 alter_input(&p.toml, "selected_types", |v| v[0][0][0] = json!(3)),
             ),
             (
                 "padding_leaf",
+                "selected padding leaf",
                 alter_input(&p.toml, "selected_leaves", |v| v[0][0] = json!(15)),
             ),
             (
                 "issuer_identity",
+                "identity issuer key rejected",
                 alter_input(&p.toml, "issuer_keys", |v| {
                     v[0][0] = json!("0x00");
                     v[0][1] = json!("0x01");
@@ -2789,22 +4165,38 @@ mod tests {
             ),
             (
                 "status_policy",
+                "credential status outside verifier policy",
                 alter_input(&p.toml, "accepted_root", |v| *v = json!("0x01")),
             ),
         ];
-        for (name, inputs) in mutations {
+        // The honest witness of the same package proves first, so a refusal below
+        // is about the mutated input and not this package or toolchain.
+        driver
+            .private_package_witness(p.package, &p.toml, "result_tamper_honest")
+            .expect("the honest witness satisfies the relation");
+        for (name, expected, inputs) in mutations {
             let tag = format!("result_tamper_{name}");
-            let result = driver.private_package_witness(p.package, &inputs, &tag);
-            assert!(
-                result.is_err(),
-                "malicious witness {name} unexpectedly satisfied the circuit"
-            );
+            match driver.private_package_witness(p.package, &inputs, &tag) {
+                Err(DriverError::Tool { tool, stderr }) => assert!(
+                    tool.starts_with("nargo") && stderr.contains(expected),
+                    "{name}: expected `{expected}`, got `{tool}`:\n{stderr}"
+                ),
+                Err(other) => panic!("{name}: infrastructure failure, not a constraint: {other}"),
+                Ok(_) => panic!("malicious witness {name} unexpectedly satisfied the circuit"),
+            }
         }
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo and bb; validates every public capacity/member combination"]
     fn result_real_capacity_and_predicate_member_matrix() {
+        let Some(live) = crate::support::gate(
+            "result_real_capacity_and_predicate_member_matrix",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let (credentials, policy, nonce, _) = fixture();
         let hidden_query =
@@ -2864,6 +4256,7 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     #[test]
@@ -2888,6 +4281,11 @@ mod tests {
     #[test]
     #[ignore = "requires pinned nargo and bb; checks signed-TOML and full-u64 boundaries"]
     fn result_real_full_u64_filter_bounds() {
+        let Some(live) =
+            crate::support::gate("result_real_full_u64_filter_bounds", &["nargo", "bb"])
+        else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let (credentials, policy, nonce, _) = fixture();
         let rows = vec![BTreeMap::from([(
@@ -2922,12 +4320,18 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     /// Every expanded wrapper executes; representative full proofs cover each new status depth.
     #[test]
     #[ignore = "requires pinned nargo and bb; full-u64/status-capacity matrix and adversarial proofs"]
     fn result_real_expanded_capacity_matrix() {
+        let Some(live) =
+            crate::support::gate("result_real_expanded_capacity_matrix", &["nargo", "bb"])
+        else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
         let dir =
@@ -3054,11 +4458,18 @@ mod tests {
         }
         assert_eq!(exercised.len(), 14);
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo; private full-u64 boundary execution independent of host admission"]
     fn result_relation_executes_full_width_private_boundaries() {
+        let Some(live) = crate::support::gate(
+            "result_relation_executes_full_width_private_boundaries",
+            &["nargo"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
         let query = "SELECT DISTINCT ?person WHERE { ?person <urn:age> ?age FILTER(?age >= 0) }";
@@ -3080,11 +4491,18 @@ mod tests {
                 .private_package_witness(p.package, &p.toml, "private_u64_boundary")
                 .is_ok());
         }
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo; expanded tiny-profile witness narrowing must not wrap"]
     fn result_relation_tiny_capacity_rejects_wrapping_private_values() {
+        let Some(live) = crate::support::gate(
+            "result_relation_tiny_capacity_rejects_wrapping_private_values",
+            &["nargo"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
         let query = "SELECT DISTINCT ?person WHERE { ?person <urn:age> ?age FILTER(?age >= 0) }";
@@ -3113,16 +4531,30 @@ mod tests {
                 // 298 truncated to u8 is 42, so deleting the pre-cast guard would accept
                 // this malicious private value while the signed lexical token stays 42.
                 let malicious = alter_input(&p.toml, "filter_values", |v| v[0][0] = json!(298));
-                assert!(driver
-                    .private_package_witness(p.package, &malicious, "tiny_wrap")
-                    .is_err());
+                match driver.private_package_witness(p.package, &malicious, "tiny_wrap") {
+                    Err(DriverError::Tool { tool, stderr }) => assert!(
+                        tool == "nargo execute"
+                            && stderr.contains("integer exceeds successful-result lane"),
+                        "{package}: wrapping value must fail before its u8 cast, got {tool}: {stderr}",
+                        package = p.package,
+                    ),
+                    Err(other) => panic!("expected the tiny-integer capacity diagnostic, got {other:?}"),
+                    Ok(_) => panic!("a wrapping tiny-integer value produced a witness"),
+                }
             }
         }
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo and bb; preserves actual baseline v1 verification keys"]
     fn result_legacy_v1_keys_match_pinned_foundation_keys() {
+        let Some(live) = crate::support::gate(
+            "result_legacy_v1_keys_match_pinned_foundation_keys",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         // Expected bytes were built from the independent foundation713 archive.
         pinned_toolchain().unwrap();
         let expected: Value = serde_json::from_str(include_str!(
@@ -3141,11 +4573,18 @@ mod tests {
         }
         assert_eq!(expected["members"].as_object().unwrap().len(), 4);
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     #[test]
     #[ignore = "requires pinned nargo and bb; genuine expanded tiny and predicate-free proofs"]
     fn result_real_proofs_cover_expanded_tiny_and_predicate_free_public_abis() {
+        let Some(live) = crate::support::gate(
+            "result_real_proofs_cover_expanded_tiny_and_predicate_free_public_abis",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         // These are genuine proofs, separately counted from wrapper executions.
         pinned_toolchain().unwrap();
         let driver = CircuitProver::from_crate_root();
@@ -3194,12 +4633,19 @@ mod tests {
             assert_eq!(&checked.rows, &rows);
         }
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(live);
     }
 
     /// Full proofs anchor ABI reconstruction, proof mode, independent policy and request binding.
     #[test]
     #[ignore = "requires pinned nargo and bb; run explicitly in zk-toolchain lane"]
     fn result_real_proof_and_adversarial_verifier() {
+        let Some(gate) = crate::support::gate(
+            "result_real_proof_and_adversarial_verifier",
+            &["nargo", "bb"],
+        ) else {
+            return;
+        };
         pinned_toolchain().unwrap();
         let (credentials, policy, nonce, rows) = fixture();
         let prepared = prepare_result(QUERY, &credentials, &rows, &policy, &nonce).unwrap();
@@ -3337,21 +4783,31 @@ mod tests {
             &dir.join("substitution")
         )
         .is_err());
-        // Changing both the envelope and verifier nonce passes host equality;
-        // the old cryptographic proof must still reject the different challenge.
+        // Changing both the envelope and verifier nonce passes host equality, so
+        // every host-side pin is satisfied and only the CRYPTOGRAPHIC check can
+        // refuse the different challenge. Pin that specific refusal: an
+        // `is_err()` here would also be satisfied by a host rejection, which
+        // would leave the proof's challenge binding unexercised.
         let fresh_nonce = VerifierNonce::from_field(Fr::from(999_999u64));
         let mut rechallenged = p.clone();
         rechallenged.challenge = fresh_nonce.as_field_hex();
-        assert!(verify_result(
+        let rechallenged_refusal = verify_result(
             QUERY,
             &rechallenged,
             &policy,
             &fresh_nonce,
             &InMemorySeenNonces::default(),
             &driver,
-            &dir.join("challenge_binding")
-        )
-        .is_err());
+            &dir.join("challenge_binding"),
+        );
+        assert!(
+            matches!(
+                rechallenged_refusal,
+                Err(ResultError::Rejected(ref s)) if s == "cryptographic proof rejected"
+            ),
+            "a swapped challenge must be refused by the proof check, got {:?}",
+            rechallenged_refusal.map(|v| v.rows)
+        );
 
         // VKs can be shared between backend modes. Test an actual non-ZK proof,
         // rather than incorrectly assuming the VK itself records masking mode.
@@ -3379,7 +4835,7 @@ mod tests {
             );
         }
         let private_path = witness.path.clone();
-        let out = Command::new("bb")
+        let out = crate::support::live_tool(&gate, "bb")
             .args(["prove", "-b"])
             .arg(driver.compile_package(prepared.package).unwrap())
             .arg("-w")
@@ -3409,5 +4865,6 @@ mod tests {
         )
         .is_err());
         std::fs::remove_dir_all(dir).unwrap();
+        crate::support::complete(gate);
     }
 }
