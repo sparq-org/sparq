@@ -728,66 +728,34 @@ fn read_site_keys_bind_complete_consumer_inputs_and_lexical_openings() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
-    use sparq_zk_query::{
-        codegen::generate,
-        credential::assemble_issuer_dataset,
-        interp::{evaluate_dataset, ResultValue},
-        witness::{prover_toml_enveloped, EnvelopeInput},
-    };
-
     let Some(gate) = support::gate(
         "mixed_arithmetic_predicate_executes_with_authenticated_reads",
         &["nargo", "bb"],
     ) else {
         return;
     };
-    let fixtures: Vec<Value> =
-        serde_json::from_str(include_str!("../../../zk/noir-query/fixtures/conformance.json"))
-            .unwrap();
+    let fixtures: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../zk/noir-query/fixtures/conformance.json"
+    ))
+    .unwrap();
     let fixture = fixtures
         .iter()
         .find(|fixture| fixture["id"] == "exists-mixed-arithmetic-boolean")
         .unwrap();
     let query = fixture["query"].as_str().unwrap();
     let source = fixture["dataset"].as_str().unwrap();
-    let plan = lower(
-        query,
-        Bounds {
-            credentials: 1,
-            quads_per_credential: 4,
-            rows_per_table: 2,
-        },
-    )
-    .unwrap();
-    let digest = [7; 32];
-    let data = [authenticated::canonical_sign(source, 0)];
-    let policy = authenticated::canonical_policy();
-    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
-    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
-    assert_eq!(trace.result, ResultValue::Ask(true));
-    fixture_support::assert_engine_with_encoder(query, source, &trace.result, &SuiteEncoder);
-
-    let input = prover_toml_enveloped(
-        &plan,
-        &data,
-        &trace,
-        digest,
-        [3; 32],
-        EnvelopeInput {
-            policy: &policy,
-            evidence: &Default::default(),
-            revealed: None,
-        },
-    )
-    .unwrap();
-    let package = generate(&plan).unwrap();
+    let (plan, input) = arithmetic_witness(query, source).unwrap();
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
     let workspace = fixture_support::Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
     driver.execute(&input, "mixed_arithmetic_honest").unwrap();
 
     let honest = parse(&input);
     let reject = |witness, tag, reason| {
-        let error = driver.execute(&render(witness), tag).unwrap_err().to_string();
+        let error = driver
+            .execute(&render(witness), tag)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(reason), "{tag}: {error}");
     };
     let mut altered = honest.clone();
@@ -804,6 +772,99 @@ fn mixed_arithmetic_predicate_executes_with_authenticated_reads() {
         "mixed_arithmetic_request",
         "authenticated statement binding",
     );
+    support::complete(gate);
+}
+
+fn arithmetic_witness(
+    query: &str,
+    source: &str,
+) -> Result<(sparq_zk_query::plan::Plan, String), sparq_zk_query::Error> {
+    use sparq_zk_query::{
+        credential::assemble_issuer_dataset,
+        interp::{evaluate_dataset, ResultValue},
+        witness::{prover_toml_enveloped, EnvelopeInput},
+    };
+
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 2,
+        },
+    )?;
+    let digest = [7; 32];
+    let data = [authenticated::canonical_sign(source, 0)];
+    let policy = authenticated::canonical_policy();
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest)?;
+    let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
+    assert_eq!(trace.result, ResultValue::Ask(true));
+    fixture_support::assert_engine_with_encoder(query, source, &trace.result, &SuiteEncoder);
+
+    let input = prover_toml_enveloped(
+        &plan,
+        &data,
+        &trace,
+        digest,
+        [3; 32],
+        EnvelopeInput {
+            policy: &policy,
+            evidence: &Default::default(),
+            revealed: None,
+        },
+    )?;
+    Ok((plan, input))
+}
+
+const PRIVATE_INT: &str = r#"<urn:s> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#int> ."#;
+const ADD_ONE: &str = "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 2) }";
+const ADD_PUBLIC_INT: &str = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+    ASK { <urn:s> <urn:p> ?n FILTER (?n + "1"^^xsd:int = 2) }"#;
+
+fn assert_private_subtype_refused(query: &str, source: &str) {
+    assert_eq!(
+        arithmetic_witness(query, source).map(|_| ()),
+        Err(sparq_zk_query::Error::Unsupported(
+            "N0 credential value datatype".into()
+        ))
+    );
+}
+
+#[test]
+fn closed_arithmetic_checks_private_reads_before_proving() {
+    use sparq_zk_query::Error;
+    // A matching numeric key alone does not make a credential cell public.
+    let different = PRIVATE_INT.replace(r#""1""#, r#""01""#);
+    assert_private_subtype_refused(ADD_ONE, PRIVATE_INT);
+    assert_private_subtype_refused(ADD_PUBLIC_INT, &different);
+    let long = format!(
+        r#"<urn:s> <urn:p> "{}1"^^<http://www.w3.org/2001/XMLSchema#integer> ."#,
+        "0".repeat(sparq_zk_query::credential::SCALAR_CAPACITY)
+    );
+    assert_eq!(
+        arithmetic_witness(ADD_ONE, &long).map(|_| ()),
+        Err(Error::Capacity("read scalar lexical bytes".into()))
+    );
+    arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn closed_arithmetic_executes_exact_public_subtype_read() {
+    let Some(gate) = support::gate(
+        "closed_arithmetic_executes_exact_public_subtype_read",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let optional = "ASK { <urn:s> <urn:p> ?n OPTIONAL { VALUES ?y { <urn:ok> }
+        FILTER (EXISTS {} && (?n + 1 = 2)) } }";
+    assert_private_subtype_refused(optional, PRIVATE_INT);
+    let (plan, input) = arithmetic_witness(ADD_PUBLIC_INT, PRIVATE_INT).unwrap();
+    let package = sparq_zk_query::codegen::generate(&plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    driver.execute(&input, "exact_public_subtype").unwrap();
     support::complete(gate);
 }
 

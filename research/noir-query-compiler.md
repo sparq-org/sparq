@@ -59,6 +59,13 @@ operations, with a single branch for a statically singleton or empty left input.
    separate prevents a passing extension for one row from suppressing fallback
    for another compatible row, including one with unbound variables.
 
+When captures for all pairs of slots would exhaust the plan limit, a plain
+basic graph pattern in the default graph can use a semi-join even with
+unbound shared variables. Only the bound variables restrict matches, just
+as in substitution. The compiler sizes each capture for one occurrence.
+With a VALUES right input, its public row count also bounds each merge,
+filter and fallback branch. The union retains the full output bucket.
+
 The existing plan encoding commits to the captures, predicates and branch
 wiring. Each intermediate and the final bag must fit their bounds. Changing
 the left input bucket of an unrolled OPTIONAL requires lowering again.

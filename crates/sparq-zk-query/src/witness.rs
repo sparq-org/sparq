@@ -741,7 +741,7 @@ fn prover_toml_authenticated_mode(
 
 // Identity-only source terms do not need the narrower scalar parser profile.
 // Admit those bounds only when a private lexical opening is consumed as a value.
-fn value_read_opening(
+pub(crate) fn value_read_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,
 ) -> Result<serde_json::Value, Error> {

@@ -77,6 +77,9 @@ the candidate `?y`. It can combine these tests with other supported filters.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
 (including XSD integer subtypes in VALUES) or decimals. An IRI or blank
 node compares unequal to a numeric result. Float and double operands refuse.
+A private arithmetic operand must fit the credential read profile unless
+its complete cell equals a public parameter. Matching the numeric value
+alone is insufficient.
 In an enclosing EXISTS or NOT EXISTS, keep outer
 variables used by a subquery in its projection and keep outer references out of
 OPTIONAL right operands. Its subprocess driver

@@ -133,6 +133,10 @@ fn bucket(value: u32, choices: &[u32], name: &str) -> Result<u32, Error> {
         .ok_or_else(|| Error::Capacity(name.into()))
 }
 
+pub(crate) fn row_bucket(rows: u32) -> Result<u32, Error> {
+    bucket(rows, &[2, 4, 8, 16, 32], "rows per table")
+}
+
 impl Bounds {
     /// Choose the smallest bucket admitting each public request bound.
     pub fn capacity(self) -> Result<Capacity, Error> {
@@ -143,11 +147,7 @@ impl Bounds {
                 &[4, 8, 16, 64],
                 "quads per credential",
             )?,
-            rows_per_table: bucket(
-                self.rows_per_table,
-                &[2, 4, 8, 16, 32],
-                "rows per table",
-            )?,
+            rows_per_table: row_bucket(self.rows_per_table)?,
         })
     }
 

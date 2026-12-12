@@ -28,6 +28,7 @@ use crate::{capacity::Bounds, plan::*, Error};
 use spargebra::{algebra::GraphPattern, SparqlParser};
 
 pub(crate) const MAX_PARAMETERS: usize = 1024;
+pub(crate) const MAX_NODES: usize = 256;
 
 /// Lower a self-contained query using only public request bounds.
 pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
@@ -107,7 +108,7 @@ impl Builder {
             }
             _ => (),
         }
-        if self.plan.nodes.len() >= 256
+        if self.plan.nodes.len() >= MAX_NODES
             || variables.len() > 16
             || self.plan.parameters.len() > MAX_PARAMETERS
         {

@@ -10,8 +10,7 @@ use sparq_zk_query::{
     codegen::generate_operator_fixture,
     interp::{evaluate, EncodeTerm, ResultValue, Trace},
     lower::lower,
-    plan::{Operator, Parameter},
-    plan_closed::ClosedOperator,
+    plan::Parameter,
     witness::prover_toml,
     Error,
 };
@@ -28,10 +27,69 @@ const INEQUALITY: &str = "SELECT ?n ?y WHERE { VALUES ?n { 1 } OPTIONAL {
     VALUES ?y { <urn:ok> } FILTER (EXISTS {} && (?n + 1 != ?y)) } }";
 const BLANK: &str = "_:b <urn:p> <urn:o> .";
 
+const BAD_SIGN: &str = r#"ASK { FILTER ((+"++1"^^xsd:integer) + "1"^^xsd:int != <urn:ok>) }"#;
+const SUBTRACTION: &str = r#"ASK { FILTER ("5"^^xsd:int - 2 - 1 = 2) }"#;
+
+// The engine and circuit share a parser, so check the ASK results independently.
+const ASK_CASES: &[(&str, bool)] = &[
+    (BAD_SIGN, false),
+    (r#"ASK { FILTER ((-"--1"^^xsd:integer) + 1 = 0) }"#, false),
+    (r#"ASK { FILTER ((+"+-1"^^xsd:integer) + 1 = 0) }"#, false),
+    (r#"ASK { FILTER (!(+"++1"^^xsd:integer = 2)) }"#, false),
+    (r#"ASK { FILTER (!(+"++0"^^xsd:integer)) }"#, false),
+    (r#"ASK { FILTER (-(+"++1"^^xsd:integer) + 1 = 0) }"#, false),
+    (r#"ASK { FILTER (-(-1) + 1 = 2) }"#, true),
+    (
+        r#"ASK { FILTER (true || (+"++1"^^xsd:integer = 2)) }"#,
+        true,
+    ),
+    (
+        r#"ASK { FILTER (!(false && ((-"--1"^^xsd:decimal) + 1 = 0))) }"#,
+        true,
+    ),
+    (r#"ASK { FILTER (!(2 IN (+"++1"^^xsd:integer))) }"#, false),
+    (r#"ASK { FILTER (1 IN (+"++1"^^xsd:integer, 1)) }"#, true),
+    (r#"ASK { FILTER ((-"+1"^^xsd:integer) + 1 = 0) }"#, true),
+    (SUBTRACTION, true),
+    (r#"ASK { FILTER ("5"^^xsd:int - (2 - 1) = 2) }"#, false),
+    ("ASK { VALUES ?x { 5 } FILTER (?x - 2 - 1 = 2) }", true),
+];
+
+#[test]
+fn signed_and_chained_arithmetic_have_the_expected_ask_results() {
+    for &(body, expected) in ASK_CASES {
+        let query = format!("{PREFIX} {body}");
+        let trace = evaluate(&lower(&query, B).unwrap(), &[], &FixtureEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{body}");
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
+}
+
+#[test]
+fn unary_minus_preserves_unrepresentable_numbers() {
+    for term in [
+        r#""NaN"^^xsd:double"#,
+        r#""0.0000000000000000001"^^xsd:decimal"#,
+    ] {
+        let query = format!("{PREFIX} ASK {{ FILTER (-{term} = 0) }}");
+        let plan = lower(&query, B).unwrap();
+        assert_eq!(
+            evaluate(&plan, &[], &FixtureEncoder).unwrap_err(),
+            Error::Capacity("literal comparison range".into()),
+            "{query}"
+        );
+    }
+}
+
 fn cases() -> impl Iterator<Item = (&'static str, &'static str)> {
     [
         (SUBTYPE, ""),
         (INEQUALITY, ""),
+        (
+            r#"SELECT ?y { OPTIONAL { VALUES ?y { <urn:ok> }
+            FILTER (EXISTS {} && ((+"++1"^^xsd:integer) + 1 != ?y)) } }"#,
+            "",
+        ),
         (
             r#"SELECT ?n { VALUES ?n { "1"^^xsd:int } FILTER (?n + 1 = 2) }"#,
             "",
@@ -176,7 +234,7 @@ fn closed_arithmetic_witness_controls() {
     let Some(gate) = support::gate("closed_arithmetic_witness_controls", &["nargo", "bb"]) else {
         return;
     };
-    for (body, rdf) in cases() {
+    for (body, rdf) in cases().chain(ASK_CASES.iter().map(|&(q, _)| (q, ""))) {
         let query = format!("{PREFIX} {body}");
         let plan = lower(&query, B).unwrap();
         let data = fixtures::dataset(rdf).0;
@@ -192,22 +250,8 @@ fn closed_arithmetic_witness_controls() {
         driver
             .execute(&honest, "honest")
             .unwrap_or_else(|e| panic!("{query}: {e}"));
-        if matches!(body, SUBTYPE | INEQUALITY) {
-            let filter = plan
-                .nodes()
-                .iter()
-                .position(|n| matches!(n.operator, Operator::Closed(ClosedOperator::Filter { .. })))
-                .unwrap();
-            let mut dropped = trace.clone();
-            assert!(dropped.tables[filter].rows.pop().is_some());
-            fixtures::assert_execution_refused(
-                &driver,
-                &render(&dropped, 7),
-                "dropped",
-                "Assertion failed:",
-            );
-            fixtures::assert_result_refused(&driver, &trace, |changed| render(changed, 7));
-            fixtures::assert_digest_refused(&driver, &honest, &render(&trace, 8));
+        if matches!(body, SUBTYPE | INEQUALITY | BAD_SIGN | SUBTRACTION) {
+            fixtures::assert_filter_controls(&driver, &plan, &trace, &honest, render);
         }
     }
     for &(operand, comparison, reason) in REFUSALS {

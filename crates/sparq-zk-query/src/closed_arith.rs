@@ -88,7 +88,7 @@ impl Integer {
         else {
             return;
         };
-        let Ok((n, false)) = self.evaluate(&[], &[], &params) else {
+        let Ok(Operand::Number(n)) = self.evaluate(&[], &[], &params) else {
             return;
         };
         let magnitude = Fr::from(n.unsigned_abs());

@@ -397,3 +397,14 @@ On `target_os = "zkvm"`, private parser maps use `BTreeMap`. Parser sets use
 a fixed-key hasher because oxrdf blank nodes do not implement `Ord`.
 This avoids host-seeded hash initialization during guest parsing.
 Native builds retain the upstream collection types and public parser signatures.
+
+## 14. Left-associative arithmetic
+
+The parser folds each chain of additive or multiplicative operators from
+the left. Parentheses override grouping. Thus `5 - 2 - 1` means `(5 - 2) - 1`
+and `8 / 2 * 2` means `(8 / 2) * 2`. This implements
+[SPARQL rules 116 and 117](https://www.w3.org/TR/sparql11-query/#rAdditiveExpression)
+with [XPath associativity](https://www.w3.org/TR/2010/REC-xpath20-20101214/#id-precedence-order).
+The [upstream parser](https://github.com/oxigraph/oxigraph/blob/main/lib/spargebra/src/parser.rs)
+uses left-associative infix rules. The vendored grammar uses PEG repetitions
+and a fold for each precedence level.

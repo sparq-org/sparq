@@ -174,6 +174,40 @@ impl Builder {
         self.closed_push(C::Capture { input, row, parent }, vars)
     }
 
+    /// An unrolled OPTIONAL would need one capture per pair of row slots.
+    /// Keep the old plans wherever that expansion fits. For a plain BGP,
+    /// substitution just restricts matching triples on bound variables.
+    /// A compatibility test leaves each unbound variable free to match.
+    fn optional_bgp(
+        &mut self,
+        body: &GraphPattern,
+        input: NodeId,
+    ) -> Result<Option<NodeId>, Error> {
+        let rows = self.plan.capacity.rows_per_table as usize;
+        if rows * rows < super::MAX_NODES || !matches!(body, GraphPattern::Bgp { .. }) {
+            return Ok(None);
+        }
+        let Operator::Join(left, right) = self.plan.nodes[input as usize].operator else {
+            return Ok(None);
+        };
+        let capture = &mut self.plan.nodes[left as usize];
+        if !matches!(
+            capture.operator,
+            Operator::Closed(C::Capture { parent: None, .. })
+        ) {
+            return Ok(None);
+        }
+        // Use the smallest supported buckets for the singleton and any
+        // fixed VALUES input. A singleton merge cannot enlarge the latter.
+        capture.output.capacity = crate::capacity::row_bucket(1)?;
+        if let Operator::Values(values) = &self.plan.nodes[right as usize].operator {
+            let capacity = crate::capacity::row_bucket(values.len().max(1) as u32)?;
+            self.plan.nodes[right as usize].output.capacity = capacity;
+            self.plan.nodes[input as usize].output.capacity = capacity;
+        }
+        self.closed_in(body, None, None).map(Some)
+    }
+
     pub(super) fn closed_predicate(
         &mut self,
         e: &Expression,
@@ -184,8 +218,13 @@ impl Builder {
         use Expression as E;
         Ok(match e {
             E::Exists(body) => {
-                if context.is_none() && graph.is_none() && self.uncorrelated(body, input) {
-                    return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                if context.is_none() && graph.is_none() {
+                    if self.uncorrelated(body, input) {
+                        return Ok(Predicate::SemiJoin(self.closed_in(body, None, None)?));
+                    }
+                    if let Some(id) = self.optional_bgp(body, input)? {
+                        return Ok(Predicate::SemiJoin(id));
+                    }
                 }
                 let mut rights = vec![];
                 for row in 0..self.plan.capacity.rows_per_table {
@@ -287,6 +326,11 @@ impl Builder {
             let merged = self.join(one, right)?;
             let passing = self.closed_filter(merged, expr, context, graph)?;
             let branch = self.left_join(one, passing, None, None)?;
+            // Filtering and singleton fallback cannot exceed the merge
+            // bucket. Only the union needs room for all occurrences.
+            let capacity = self.plan.nodes[merged as usize].output.capacity;
+            self.plan.nodes[passing as usize].output.capacity = capacity;
+            self.plan.nodes[branch as usize].output.capacity = capacity;
             output = Some(self.union_branch(output, branch)?);
         }
         Ok(output.expect("positive row capacity"))

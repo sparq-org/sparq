@@ -1454,3 +1454,27 @@ mod numeric_fast_slow_path_agreement {
         );
     }
 }
+
+#[test]
+fn arithmetic_chains_in_ask_respect_precedence_and_parentheses() {
+    let graph = Graph::load_str("", "ntriples").unwrap();
+    for (expression, expected) in [
+        (r#""5"^^xsd:int - 2 - 1 = 2"#, true),
+        (r#""5"^^xsd:int - (2 - 1) = 2"#, false),
+        ("5 - 2 + 1 = 4", true),
+        ("8 / 2 / 2 = 2", true),
+        ("8 / (2 / 2) = 8", true),
+        ("8 / 2 * 2 = 8", true),
+        ("8 / (2 * 2) = 2", true),
+        ("8 - 2 * 3 - 1 = 1", true),
+    ] {
+        let query = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ASK {{ FILTER ({expression}) }}"
+        );
+        assert_eq!(
+            sparq_engine::ask(&graph, &query).unwrap(),
+            expected,
+            "{query}"
+        );
+    }
+}

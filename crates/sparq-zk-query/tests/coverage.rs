@@ -95,6 +95,59 @@ const B: Bounds = Bounds {
     rows_per_table: 4,
 };
 
+fn package_optional_cases() -> impl Iterator<Item = (Value, sparq_zk_query::plan::Plan)> {
+    let bounds = Bounds {
+        rows_per_table: 16,
+        ..B
+    };
+    let corpus = corpus();
+    [
+        "optional-exists-merged-conjunct",
+        "optional-not-exists-unbound",
+    ]
+    .into_iter()
+    .map(move |id| {
+        let case = corpus["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == id)
+            .unwrap();
+        let plan = lower(case["query"].as_str().unwrap(), bounds).unwrap();
+        (case.clone(), plan)
+    })
+}
+
+#[test]
+fn optional_exists_matches_the_engine_at_package_compiler_bounds() {
+    for (case, plan) in package_optional_cases() {
+        host_fixture(&case, &plan);
+        sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn optional_exists_package_witness_controls() {
+    let Some(gate) = support::gate("optional_exists_package_witness_controls", &["nargo", "bb"])
+    else {
+        return;
+    };
+    for (case, plan) in package_optional_cases() {
+        let (data, trace) = host_fixture(&case, &plan);
+        let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
+        let workspace = Workspace::new(&package);
+        let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+        let render = |t: &Trace, digest| {
+            prover_toml(&plan, &data, &FixtureEncoder, t, [digest; 32], [3; 32]).unwrap()
+        };
+        let honest = render(&trace, 7);
+        driver.execute(&honest, "honest").unwrap();
+        fixture_support::assert_filter_controls(&driver, &plan, &trace, &honest, render);
+    }
+    support::complete(gate);
+}
+
 #[test]
 fn workspaces_for_the_same_plan_can_coexist() {
     let plan = lower("ASK {}", B).unwrap();

@@ -592,8 +592,17 @@ arithmetic keeps its capacity channel and refuses overflow.
 Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
 keys. The built-in XSD integer subtypes promote to integer, including in
 `VALUES`. A decimal operand promotes the result to decimal. Private credential
-reads still require a datatype supported by the opening profile. Float and
-double operands refuse with `floating-point arithmetic`.
+reads require a supported datatype and lexical length. A complete cell
+matching a verifier-encoded parameter needs no private opening. For example,
+`"1"^^xsd:int` and `"01"^^xsd:int` have the same value but different cells.
+The holder refuses an unsupported private datatype before proving with
+`N0 credential value datatype`.
+
+Unary signs apply only after lexical validation. An invalid numeric operand
+raises a SPARQL expression error, which a surrounding AND or OR can mask.
+Representable float and double operands refuse with `floating-point arithmetic`.
+An unrepresentable key, including a variable bound to NaN, triggers a
+numeric capacity refusal.
 
 A successful numeric result compares unequal to an IRI or blank node in
 either operand order. Ordering these terms produces a type error, as does
@@ -607,8 +616,10 @@ integer/decimal SUM subqueries and grouped HAVING. Inside OPTIONAL, combine
 existence tests with `&&`, `||`, `!` or separate FILTER clauses. The condition
 runs on each compatible merge. A false or erroneous condition rejects that
 merge. Each left occurrence with no passing merge survives once, with any
-right-only variables unbound. Each candidate table, body and combined output
-must fit. Keep the unrolled left input's row bucket fixed when using
+right-only variables unbound. For a plain basic graph pattern in the default
+graph, a semi-join can avoid building a capture for every pair of slots.
+Unbound shared variables remain free to match. Each candidate table, body
+and combined output must fit. Keep the unrolled left input's row bucket fixed when using
 `with_row_bounds`. An EXISTS used as a value operand remains unsupported.
 For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
 refuses a subquery that uses an outer variable without projecting it. `EXISTS

@@ -1075,6 +1075,30 @@ enum Either<L, R> {
 const MAX_RECURSION_DEPTH: usize = 128;
 
 #[cfg(test)]
+mod arithmetic_tests {
+    use super::SparqlParser;
+
+    #[test]
+    fn arithmetic_chains_match_the_left_grouped_tree() {
+        let parse = |expr: &str| {
+            SparqlParser::new()
+                .parse_query(&format!("ASK {{ FILTER ({expr}) }}"))
+                .unwrap()
+        };
+        for (chain, left, right) in [
+            ("5 - 2 - 1", "(5 - 2) - 1", "5 - (2 - 1)"),
+            ("5-2+1", "(5 - 2) + 1", "5 - (2 + 1)"),
+            ("8 / 2 / 2", "(8 / 2) / 2", "8 / (2 / 2)"),
+            ("8/2*2", "(8 / 2) * 2", "8 / (2 * 2)"),
+            ("8 + 2 * 3 - 1", "(8 + (2 * 3)) - 1", "8 + ((2 * 3) - 1)"),
+        ] {
+            assert_eq!(parse(chain), parse(left), "{chain}");
+            assert_ne!(parse(chain), parse(right), "{chain}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod path_sequence_tests {
     use super::*;
 
@@ -2613,25 +2637,28 @@ parser! {
 
         rule NumericExpression() -> Expression = AdditiveExpression()
 
-        rule AdditiveExpression() -> Expression = a:MultiplicativeExpression() _ o:AdditiveExpression_inner()? { match o {
-            Some(("+", b)) => Expression::Add(Box::new(a), Box::new(b)),
-            Some(("-", b)) => Expression::Subtract(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a,
-        } }
-        rule AdditiveExpression_inner() -> (&'input str, Expression) = s: $("+" / "-") _ e:AdditiveExpression() {
-            (s, e)
-        }
+        // SPARQL [116] and [117] associate to the left within each precedence level.
+        rule AdditiveExpression() -> Expression =
+            first:MultiplicativeExpression() rest:(op:['+' | '-'] _ rhs:MultiplicativeExpression() { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '+' {
+                        Expression::Add(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Subtract(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
-        rule MultiplicativeExpression() -> Expression = a:UnaryExpression() _ o: MultiplicativeExpression_inner()? { match o {
-            Some(("*", b)) => Expression::Multiply(Box::new(a), Box::new(b)),
-            Some(("/", b)) => Expression::Divide(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a
-        } }
-        rule MultiplicativeExpression_inner() -> (&'input str, Expression) = s: $("*" / "/") _ e:MultiplicativeExpression() {
-            (s, e)
-        }
+        rule MultiplicativeExpression() -> Expression =
+            first:UnaryExpression() _ rest:(op:['*' | '/'] _ rhs:UnaryExpression() _ { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '*' {
+                        Expression::Multiply(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Divide(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
         // [OPUS-4.8] The "!" alternative recurses directly into UnaryExpression
         // (`!!!…`), a stack-growth cycle independent of BrackettedExpression;
