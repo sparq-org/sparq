@@ -80,9 +80,25 @@ pub mod auth_cache;
 #[path = "auth_wasm.rs"]
 mod auth_wasm_native_tests;
 pub mod authz;
+// The `Accept` grammar every sparq HTTP surface shares, compiled from its one source file in
+// sparq-core: the pure Solid tier (`--no-default-features`) does not depend on sparq-core, and the
+// file is standard library only.
+#[path = "../../sparq-core/src/accept.rs"]
+pub(crate) mod accept;
+// Specificity ranking is used by native LWS and the optional SPARQL endpoint.
+#[cfg(any(not(target_arch = "wasm32"), feature = "sparql-endpoint", test))]
+#[path = "../../sparq-core/src/accept/specificity.rs"]
+mod accept_specificity;
 pub mod body_limit;
 mod clock;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod describe;
+#[cfg(all(feature = "crdt-sync", not(target_arch = "wasm32")))]
+pub mod crdt;
+pub(crate) mod entity_tag;
 pub mod error;
+#[cfg(not(target_arch = "wasm32"))]
+mod history_http;
 pub(crate) mod http_date;
 /// Provider-issued WebIDs hosted OUTSIDE the pod — the identity host (the RSS adaptation of PSS
 /// `decisions/0020`; design in `research/lws-design-records.md` §4). The id-docs live in a reserved
@@ -115,6 +131,8 @@ pub mod redis_replay;
 pub mod seed;
 #[cfg(feature = "sparql-endpoint")]
 mod sparql_endpoint;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql_protocol;
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tls;

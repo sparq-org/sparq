@@ -9,6 +9,841 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
+  listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
+  remains storage-relative routing behind a prefix-stripping proxy. The bare
+  mount root redirects with `308` to its trailing-slash URL, preserving the query.
+  Paths outside the mount, dot segments after the prefix, and protected-resource
+  metadata paths under the storage prefix return `404`; origin-level discovery
+  stays unchanged. Unrecognized non-empty switch values fail startup.
+
+- **sparq-lws-core:** lifecycle starts establish a writer epoch before intent recovery.
+  HTTP index updates carry that epoch alongside their per-operation nonce guards.
+  In-memory and embedded clients need no durable epoch. The HTTP backend remains
+  refused for LWS because it does not assure exclusive index ownership.
+
+### Fixed
+
+- **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
+  paths. Short walks use balanced constant-graph branches; longer walks retain
+  the VALUES plan. Embedded reads retain one actor snapshot; both clients retain
+  metadata validation and candidate order.
+
+- **sparq-lws-core:** metadata writes, resource deletes, containment removals and
+  append/fold publication use fenced HTTP updates. Resource deletion detaches its
+  parent edge in the same write.
+  Journals retain unsettled write and metadata-delete fences through rollback and
+  commit, including removal of legacy membership edges. Regression coverage checks
+  that unsettled rewrites retain their fence and candidate bytes.
+- **sparq-lws-core (LWS):** authentication challenges for paths without dot segments
+  name RFC 9728 metadata for the requested resource or service endpoint, preserving
+  encoded paths and trailing slashes.
+  Paths with literal or percent-encoded dot segments retain storage-root metadata in
+  challenges, and their derived metadata paths return `404`. Metadata is served
+  independently of resource existence and caller identity. Linkset
+  edits that change `up`, and content replacements with `Prefer: set-linkset` that change it,
+  return `409 Conflict` before writing when they declare a different parent; plain content
+  replacements leave `up` unchanged. Quiet container listings run concurrently. A listing
+  that encounters a busy member or detects an overlapping change is redone once under the
+  exclusive container lock. If the server cannot acquire that lock within the usual lock
+  wait, it returns `503` with `Retry-After`. Storage descriptions also link the root
+  container type.
+  The builtin LWS.net ratchet checks exact expected failure names and requires their removal when they pass.
+
+### Changed
+
+- **sparq-lws-core:** insert-only LDP PATCH without Read stores inserts beside a
+  Turtle, N-Triples or N-Quads document and returns `204` with no Location or ETag
+  for both append and creation. Other stored types remain refused from index
+  metadata; creation still requires Append on the container. New public
+  `Store::append` and `SparqClient::publish_append` support
+  merged reads, replacement, put-back and reclamation. Reader-triggered folding uses
+  `SparqClient::fold_appends` to replace a matching snapshot with merged bytes while
+  preserving its validators; merged snapshots are cached and insert fetches overlap.
+  Individual inserts and layout-only folds do not create history versions.
+  The wasm persistence journal
+  records and replays stored inserts.
+  **Breaking:** `ResourceMeta` gains the public `append_seq: u64` field; downstream
+  struct literals must initialize it. Insert-only PATCH on a container by a writer
+  without Read now returns `403` (`401` for anonymous callers), whether present or
+  absent. All `If-Match` and `If-None-Match` headers on that path require Read,
+  including `*`. The unused metadata-only `bump_append` API has been removed.
+- **Breaking — sparq-lws-core:** the public `update_create_child_fenced` and
+  `update_delete_container_if_empty_fenced` builders take an `epoch` parameter after
+  their nonce. Other public `*_fenced` builders also require the epoch. The internal
+  `fence_guard` takes `Option<u64>` in place of a boolean; `None` selects an unfenced
+  update. `update_begin_epoch(epoch, owner)` records the start's owner nonce alongside
+  the epoch. HTTP updates carrying a superseded epoch are reported as refused.
+  Confirmed completion markers and delete receipts are removed with best-effort cleanup.
+
+- **Release cadence guard:** the one-release v0.1.8 exception is removed now that v0.1.8 is
+  out; only the v0.1.3 recovery evidence can shorten the 24-hour minimum again.
+
+## [0.1.8] - 2026-11-05
+
+Patch release that publishes `@sparq-org/sparq` with `checkOwlDl` (its 0.1.7 npm publish
+stopped at `npm ci`) and fixes that release path. Publication is not implied by this entry;
+verify the tagged run and every registry and release artifact. crates.io publication still
+waits on the bootstrap. npm users of `@sparq-org/sparq` move from 0.1.6, so they also get
+every 0.1.7 change listed below.
+
+### Added
+
+- **@sparq-org/sparq:** `checkOwlDl(tbox, abox?, options?)`, `store.checkOwlDl` and
+  `openOwlDlSession()` for OWL 2 DL consistency, profile checking and classification, backed by
+  a separate `wasm-dl/` bundle loaded on first use. They were in the 0.1.7 source but reach npm
+  first in this release.
+
+### Changed
+
+- **Release cadence guard:** a maintainer-authorized, one-release exception admits v0.1.8
+  directly after the exact v0.1.7 tag, with pinned tag evidence and definitive crates.io
+  absence, because v0.1.7's `@sparq-org/sparq` npm publish failed. All other versions keep
+  the 24-hour minimum.
+
+### Fixed
+
+- **npm release:** v0.1.7's `@sparq-org/sparq` npm publish stopped at `npm ci`
+  (`@sparq-org/solid-server`, `@sparq-org/eyereasoner-compat` and PyPI `sparq-rdf` 0.1.7 did
+  publish). The publish npm (11.x) refuses a `package-lock.json` that cannot satisfy every
+  manifest, and `@sparq-org/solid-server` pinned its native platform packages at a version npm
+  did not have, so the lock could not record them. The source manifest no longer pins them;
+  `publish.yml` adds the pins only in a dispatch that publishes those packages first. The `js`
+  workflow now runs `npm ci` with the publish npm on PRs that touch an npm workspace manifest
+  or the lock. `@sparq-org/solid-server@0.1.7` carries those unsatisfiable pins: it installs,
+  but an npm 11 `npm ci` of a project locked to it fails, so use 0.1.8.
+
+## [0.1.7] - 2026-11-04
+
+Patch release carrying the exact SHACL numeric range comparison (#7294) and the changes
+merged since 0.1.6. Publication is not implied by this entry; verify the tagged run and
+every registry and release artifact. crates.io publication still waits on the bootstrap.
+
+### Added
+
+- **@sparq-org/solid-server:** native Solid (`--native`) and LWS (`--protocol lws`) launch
+  modes that run the `sparq-lws-core` executable from an optional
+  `@sparq-org/solid-server-native-<platform>` package (#7248). Those platform packages are not
+  on npm yet, so in 0.1.7 the npm install serves the WebAssembly mode only and the native
+  modes report the missing package. To run the native server in 0.1.7, run `sparq-lws-core`
+  directly (a source build or the `ghcr.io/sparq-org/sparq-lws-core` image) instead of
+  through the npm CLI.
+- **sparq-core / sparq-engine:** durable UPDATE journals now record named-graph creation and
+  removal alongside triple changes, with ordered replay and support for the previous journal
+  format. Hardens named-graph layout recovery alongside directory ownership support:
+  stable manifest slots, checked allocation and cleanup, complete durability barriers, and
+  shared write refusal after indeterminate log writes. Removing a child from the attached
+  in-memory set no longer removes its on-disk manifest entry; durable drop methods change the
+  persisted set. Read-only opens leave undeclared slots alone; writable cleanup failures warn
+  with the affected path. Cleanup follows opening the complete declared tree and preserves
+  separate stores and held descendant locks. Journal format upgrades use durable file
+  publication. Invalid declared layouts leave slots intact, and linked named-graph
+  containers are refused before cleanup or batch-drop publication.
+- **sparq-core (`mmap`): one writer per store directory.** A store is locked while a graph is
+  open from it: `<dir>.lock` beside the directory, taken when it exists or can be created, then
+  `sparq.lock` inside it, always, in that order, by every opener. A second writable open, save,
+  build or compaction of the same store fails at once (`WouldBlock`) instead of corrupting it;
+  `Graph::open_read_only` opens share the lock with each other. A store whose parent directory
+  is not writable (a mount root, say) still opens, writable or read-only, held by its inside
+  lock alone; a compaction, vacuum or restore there (they rename the directory) is refused with
+  an error naming the parent. Compaction and restore swaps stage the new base under a recorded
+  staging name, recover an interrupted swap at once, and roll back on a failure; a swap that
+  can neither complete nor roll back freezes the graph: `Graph::is_frozen` reports it, every
+  write is refused, and the embedded LWS store and the Python `Graph` (`frozen` property) report
+  it as an error instead of serving it. New: `Graph::open_read_only`, `Graph::restore_in_place`,
+  `Graph::is_backed_by`, `Graph::check_writable`, `Graph::is_frozen`, `Graph::into_dict`, and
+  `dir_lock::{store_root, is_inside_store, is_reserved_store_path}`.
+- **sparq-cli:** output files (`--out`, `reason`, tabular conversions) are written under a fresh
+  name beside the target and renamed into place; an output path that names a store, a path
+  inside one or a reserved name (lock files, in any letter case) is refused (exit 2), and a
+  symbolic link is followed to the file it names, which is the file replaced.
+- **sparq-zk-compose (`dual-leaf`):** complete dispatch coverage for the V2 component-witnessed
+  scan `(1,16,4)` and join `(16,16)` members with dedicated `CircuitId` variants.
+  V2 ids are legal only under `DualLeafV2`. Checked constructors, serde and package-name
+  parsing refuse uncompiled V2 shapes. Canonical VK selection uses the dedicated packages.
+  Extended-fragment and value-FILTER refusals remain closed. Experimental and unaudited.
+
+- **sparq-zk / sparq-zk-compose (opt-in `dual-leaf`):** `DualLeafV2` routes all six value lanes,
+  and the host builds every lane's value-lane sub-proof inputs from typed operands.
+  `dual_leaf_v2::is_hookable_datatype` and `encode_literal` now route `xsd:boolean`,
+  `xsd:dateTime` and `xsd:date` as well as `xsd:integer`, `xsd:decimal` and `xsd:double`, so a
+  graph committed under `DualLeafV2` carries a real value hook, under that datatype's own lane
+  constant, for every literal on them — which is what a value-lane FILTER member needs the
+  committed leaf to be. Two deliberate consequences. The three newly routed lanes inherit the
+  fail-closed ingest rule, so any lexical outside their §13.2 value domain (non-canonical spellings such as
+  `"1"^^xsd:boolean` or a `24:00:00` instant, and also XSD-canonical forms the domain excludes:
+  an untimezoned or non-`Z` `xsd:dateTime`/`xsd:date`, or more than three fraction digits) now fails the WHOLE commitment instead
+  of taking the degenerate string lane. And **a V2 commitment over a graph that CONTAINS a
+  literal on one of those three lanes changes**; every leaf on the three already-routed lanes,
+  every degenerate string-lane leaf, every IRI and blank-node leaf, and the whole-graph
+  commitment over a graph of only those are BYTE-IDENTICAL, pinned by a fixed vector captured
+  before the change. `DualLeafV1`'s routing is unchanged, so an already-issued V1 graph is
+  unaffected. Beside this, `build::build_filter_value_dl_{int, f64, decimal}(&Literal, FilterOp,
+  bound: &Literal)` complete the V2 builder set next to the existing `_bool` / `_datetime` /
+  `_date` entries, over ONE shared assembly: both operands go through the lane's own
+  `dual_leaf_v2` encoder, the COMMITTED literal's lane constant is carried, and the disclosed
+  verdict is COMPUTED by that member's host verdict mirror (`build::integer_verdict`,
+  `build::double_bits_verdict`, the shared `build::signed_epoch_verdict`) rather than taken from
+  the caller. The decimal lane rescales the FILTER constant to the committed literal's scale
+  EXACTLY — never rounded — refusing an inexact or overflowing rescale with
+  `BuildValueDlV2Error::DecimalScaleNotRepresentable`, through the same two functions
+  `value_pin` pins with. `BuiltFilterValueDlNumeric::lane_proof` feeds the checked typed prove
+  entry, so the `Prover.toml` is rendered from validated typed fields and never from caller TOML.
+  Every lane's builder output satisfies `value_pin::check_value_lane_pin` for the matching typed
+  FILTER, and changing any single pinned field of it — member, lane constant, op, bound, verdict
+  — is refused with that field's own `PinError`. **The value-lane verifier gates are UNCHANGED
+  and still CLOSED:** `verifier::prefilter_manifest_structure` refuses every value-lane sub-proof
+  at stage 0 with `CheckError::ValueLaneSubProofNotAccepted`, the stage-2 operand match,
+  `filter_edge_true` and `encode_pattern_slot` are untouched, and a test asserts per lane that a
+  manifest assembled entirely by these builders is still refused. Host-side Rust only; no `.nr`
+  source changed. Research grade, NOT externally audited (`sq-qhy4`); the value lanes carry the
+  #769-accepted INV-VL downgrade (CR-G8). No soundness or privacy claim.
+  <!-- privacy-claims-allow: opt-in host routing + build helpers; the INV-VL downgrade and the external audit are framed as OPEN obligations; the verifier gates are stated as unchanged and closed; asserts no soundness/privacy property; sq-qhy4 / CR-G8 -->
+
+- **sparq-zk-compose:** verifier-side **authenticated commitment method**. The verifier no longer has
+  to assume which commitment method a committed graph was made under, and it does not read one from
+  the manifest either — it RECOVERS it from the issuer signature. `method_auth` builds one candidate
+  signed message per `CommitmentMethod::recognised()` method from values the verifier already
+  established (the commitment, the issuer-attested salt, the issuer-bound status reference, and the
+  attested holder digest when the attestation is holder-bound) plus the method-UNBOUND message, and
+  `classify` reports which one the presented signature verifies over: `AuthenticatedMethod::Bound(m)`
+  or `AuthenticatedMethod::Unbound`. `MethodPolicy` is the relying party's decision over the answer,
+  carried on the external trust anchor as `KeySet::with_method_policy` (the
+  `with_hidden_issuer_depth` precedent, so no public verifier signature changes):
+  `MethodPolicy::current()` is the default, `require_method_bound()` refuses an attestation that binds
+  no method (`CheckError::MethodNotAuthenticated`), and `admit_legacy_dual_leaf_v1()` is the
+  written-down opt-in for an attested superseded method (refused otherwise with
+  `CheckError::MethodNotAdmitted`); more than one method's message verifying is
+  `CheckError::AmbiguousMethod`. For a HIDDEN-ONLY commitment the method is selected by the hidden
+  entry's declared `message`, which must EQUAL one of the candidates — a value matching none of them
+  is refused with `CheckError::HiddenIssuerMessageMismatch`, and the policy applies to the method the
+  hidden-issuer proof is then required to bind. Every entry over a hidden-only commitment is checked,
+  and they must all select the same candidate, so the message check does not depend on the order
+  the entries are listed in. New PRESENTATION message shapes and signers in `sparq-zk`, each under its own
+  domain tag: `sig::presentation_message_with_status_and_scheme` (`ZKSIG_M5`, for a bearer
+  attestation) and `sig::commitment_message_with_holder_and_scheme`
+  (`ZKSIG_M4`, the one shape binding both a holder key and a method), signed with
+  `SecretKey::{sign_presentation_with_status_and_scheme, sign_commitment_with_holder_and_scheme}`. A
+  REGISTRY entry's own `ZKSIG_M3` signature is deliberately NOT a presentation attestation — recording
+  a commitment in an issuer's registry is a separate statement from authorising its presentation, so
+  presenting one as a clear attestation reports `CheckError::InvalidIssuerSignature`. Back-compatible
+  with ONE qualification, about the declared `message` of hidden-issuer entries: a hidden-issuer entry's declared `message` was previously not read at all,
+  and over a hidden-only commitment it is now required to equal a verifier-built candidate (for every
+  entry over that commitment), so a hidden-only manifest whose declared message is empty,
+  not decodable as a field element, or unmatched is now refused with `CheckError::HiddenIssuerMessageMismatch`;
+  a refusal of a malformed hidden-only manifest may also be reported earlier, in the pre-filter, than
+  it was before. The hidden-issuer stage likewise requires EVERY entry's declared `message`, including
+  one over a commitment that also has a clear attestation, to equal the message its proof is checked
+  against, and that check may now be reported ahead of an entry's depth or proof refusal. Otherwise
+  every manifest that verified before still verifies under the default
+  policy — an attestation over the method-unbound `ZKSIG_C3`/`ZKSIG_C4` message authenticates as
+  `Unbound`, which the default policy accepts, and a bad signature still reports
+  `CheckError::InvalidIssuerSignature`. The newly accepted manifests are only those carrying an
+  issuer signature over a method-bound PRESENTATION message (`ZKSIG_M5`/`ZKSIG_M4`). Not externally
+  audited (sq-qhy4); no soundness or
+  privacy property is claimed.
+- **sparq-zk:** `verify::fragment_typed_filters` re-derives a query's FILTER obligations keeping each
+  constant as the typed `oxrdf::Literal` the query spells (`verify::TypedQueryFilter { variable, op,
+  constant }`), for a relying party that needs the constant's datatype and lexical form rather than a
+  `u64`. It shares one private walker with `fragment_filters`, whose behaviour and error strings are
+  unchanged (a regression test asserts the messages verbatim), and widens the datatype axis only: the
+  admitted comparison shape is still `?var op <literal>` after the `const op ?var` flip, with
+  everything else fail-closed. Also `commit::CommitmentMethod::recognised()`, the enumeration
+  counterpart of `from_scheme_iri`.
+- **sparq-zk-compose:** `value_pin` holds the relying party's **pinned value-lane inputs** for the
+  dual-leaf lanes (OFF-by-default `dual-leaf` feature): given an authenticated `DualLeafV2` method and
+  a typed query FILTER, `expected_value_lane` / `check_value_lane_pin` state what a value-lane
+  sub-proof's member, lane constant (for the decimal lane, the scale it names), op, bound and verdict
+  would have to be, each equality failing closed with its own `PinError`; `scan_method` requires every
+  commitment a scan draws from to have authenticated the same method, and `check_lane_routed` refuses
+  a lane the whole-graph commitment builder does not route. **The value-lane verifier gates stay
+  CLOSED:** the unconditional stage-0 `CheckError::ValueLaneSubProofNotAccepted` refusal is unchanged
+  and still first, the stage-2 binding-edge operand match and `filter_edge_true` are untouched, and a
+  manifest every one of whose pins holds is still refused (a test asserts exactly that). Computing a
+  pin is not enforcing one; the gate-opening change is separate. Research-grade, not externally
+  audited (sq-qhy4); the value lanes carry the #769-accepted INV-VL downgrade (CR-G8).
+- **sparq-zk:** `dual_leaf_v2` is a second dual-leaf commitment method (`CommitmentMethod::DualLeafV2`,
+  scheme IRI `https://sparq.dev/ns/zk#poseidon2-dualleaf-v2`) behind the OFF-by-default `dual-leaf`
+  feature. It keeps V1's leaf shapes and re-derives the constants: lane constants in BLAKE3's
+  key-derivation mode over the length-framed `(datatype IRI, lane params)` pair, the degenerate fold
+  left in the plain mode, and a `value_none()` re-derived until it falls outside the reachable
+  value-handle band, which `is_in_handle_band` decides and a test asserts — the checkable invariant
+  `research/zk-field-native-encoding.md` §14.1 asks for, discharging that reserved-tag requirement on
+  the HOST side. The in-circuit half landed with the component-witnessed members in the entry below: the
+  `zk/dual-leaf-v2` Noir library mirrors the sentinel and its band check, and
+  `compose_core::dual_leaf_v2_leaf` applies it at the `scan_v2dl_*` / `join_eq_v2dl_*` witnessed
+  component sites, which no `CircuitId` names. On the value-lane FILTER members a sentinel is
+  still refused only because their `u64` range decomposition cannot represent it. V1's constants, vectors and public API are
+  unchanged and V1 stays recognised and verifiable, but it is no longer production-selectable. The
+  §14.1 `LANG_NONE` separation is asserted on the host side only (see the hardening entry below). Both versions carry the same #769-accepted INV-VL
+  downgrade; not externally audited (CR-G8 / sq-qhy4).
+- **sparq-zk-compose:** `filter_value_dl_bool` is the `DualLeafV2` `xsd:boolean` lane's dedicated
+  member — `filter_value_dl_int`'s public layout field-for-field, plus in-circuit constraints that the
+  witnessed `VALUE_HOOK` and the public bound lie in `{0, 1}`, so a handle the integer member's `u64`
+  range decomposition admits is refused by the relation. Wired through `CircuitId::FilterValueDlBool`,
+  `ProofInputs::FilterValueDlBool`, `manifest::boolean_lane_const_v2`,
+  `build::build_filter_value_dl_bool`, `toml::filter_value_dl_bool_prover_toml`, the verifier's
+  public-input reconstruction and the dispatch matrix. The `DualLeafV1` boolean lane keeps sharing the
+  integer member, unchanged. The boolean, dateTime and date lanes have V2 builders; the integer,
+  decimal and double lanes have V2 host encoders and V2 renderers but no V2 `build` helper yet. No
+  soundness or privacy claim.
+
+- **sparq-zk-compose (opt-in `successful-results`):** METHOD-BOUND successful-result issuance,
+  added beside the retained contract rather than replacing it. Two new members,
+  `result_v5_k1_n16_p3_r4_f0_d10` and `result_v5_k2_n16_p3_r4_f0_d10`, compile a new
+  `compose_core::result_m5::result_check_m5` relation that folds the METHOD-BOUND presentation
+  message `sig::presentation_message_with_status_and_scheme(root, salt, status_ref,
+  scheme_iri_to_field(CommitmentMethod::StringCanonicalV1.scheme_iri()))` (`ZKSIG_M5`), so the
+  issuer attests the string-canonical commitment METHOD and not merely the commitment. The scheme
+  digest is a compile-time constant of the relation, so the public ABI is the version-1 f=0 one
+  unchanged and the verifier's public-input reconstruction does not move. `prepare_result` selects
+  these members by default at one or two credentials with no private predicate and status depth 10,
+  and refuses any other bucket by name instead of silently issuing a method-unbound proof.
+  `compose_core::result` and `compose_core::result_public` are byte-for-byte as they were, so every
+  shipped version-1 to version-4 member keeps its compiled circuit, ABI and verification-key bytes
+  and the fixed-foundation rebuild check passes unchanged.
+  `crates/sparq-zk-compose/tests/result_scheme_pin.rs` pins the new relation as the legacy one with
+  only the signed message substituted, with a control test that the substitution does change it.
+  Gate-count baselines and the constraint-count pack cover the two members. Research grade, NOT
+  externally audited (`sq-qhy4`). No soundness or privacy claim.
+  <!-- privacy-claims-allow: describes an added method-bound relation and its retained legacy contract; the external audit is named as an OPEN obligation and the downgrade is written down; asserts no soundness/privacy property; sq-qhy4 -->
+
+### Changed
+
+- **Breaking — LWS capacity refusals:** subscription and access-request bounds now return the
+  same `429` response; service-pool exhaustion returns that response instead of `507`.
+  General storage refusals retain `507`. The new public `ServerError::ServicePoolFull`,
+  `BlobError::ServicePoolFull` and `SparqError::ServicePoolFull` variants require downstream
+  exhaustive matches to handle them. Notification recipients are selected on
+  a task the write response never awaits, using the subscriptions, grants and resource state
+  captured at commit.
+
+- **Breaking — sparq-lws-core:** LWS resource DELETE requires Read for `If-None-Match: *`.
+  A non-reader's data DELETE with `If-Match: *` is treated as unconditional: settled present
+  and absent targets answer `204`, subject to the same full-budget and set-aside-parent checks.
+  Other `If-Match` values on DELETE, including malformed or empty lists, require Read too.
+  POST with either bare `*` works without Read. Concrete tags and
+  applicable dates require Read on every method. LDP exempts bare `*`, and LWS service
+  containers retain their existence-only handling. Conditional POST to the storage root
+  needs no Read when `Accept` selects its public description.
+- **Breaking — sparq-lws-core:** `Store::lifecycle` is required and returns `Arc<Lifecycle>`;
+  `CompositeStore` clones share it. `SparqClient::reset_marker` requires a lifecycle guard;
+  wrappers must forward it, or a marker reset is refused by the trait default.
+- **sparq-core (BREAKING API):** `Graph::dict` and `Graph::store` are no longer public fields;
+  read them with `Graph::dict()` / `Graph::store()`, and take the dictionary out with
+  `Graph::into_dict()` (rebuild with `Graph::from_parts`). These openers and writers of a
+  store's files became crate-internal, so a store's files are reachable only through the
+  locked `Graph`: `Dict::{save, save_mmap, open_mmap, fork}`, `TripleStore::{open, save,
+  save_compressed, save_pred_stats, fork}`, `compress::CompressedPermWriter::{create, create_with,
+  finish}`, and `extsort::{spill_run, kway_merge, kway_merge_compressed, external_sort,
+  external_sort_compressed, map_perm}`. Migration: open, save and build through `Graph`
+  (`Graph::open`, `Graph::save`, `Graph::build_external*`), fork through `Graph::fork`, and restore an
+  open store with `Graph::restore_in_place` (`Graph::restore_into_durable` refuses a directory a
+  graph is open from).
+- **Breaking — sparq-zk-compose:** `CircuitId::package()` now returns
+  `Result<String, CircuitIdError>`. `ProofManifest::to_json()` and
+  `FragmentManifest::to_json()` now return `Result<String, serde_json::Error>`;
+  hand-built uncompiled V2 ids return an error instead of panicking.
+  With `dual-leaf`, opaque scan/join ids are refused under `DualLeafV2`;
+  use the dedicated V2 component-witnessed ids instead.
+- **sparq-zk-compose (`dual-leaf`):** restore the explicit `admit_unbound()` downgrade:
+  all-Unbound sub-proofs resolve as `StringCanonicalV1`, matching pattern encoding.
+  Opaque scans/joins remain legal; mixed Unbound + Bound sub-proofs remain refused.
+  Under `admit_unbound` the commitment is ASSUMED string-canonical; nothing checks it.
+  The downgrade is sound only if the issuer signed unbound messages over
+  string-canonical commitments alone. A dual-leaf commitment signed unbound cannot
+  use the V2 members, and its opaque presentations are not sound.
+  Orphan sub-proofs still require method-independent members.
+
+- **sparq-zk-compose:** the verifier now selects each sub-proof's circuit member — and therefore
+  its canonical verification key — from the AUTHENTICATED commitment method of the commitments
+  that sub-proof is bound to, instead of from the manifest's declared `CircuitId` alone. The
+  method is derived per sub-proof: a `Scan` (and an `extended-fragment` `PathReach`) resolves
+  every commitment in its own `commitments` vector, a `JoinEq` resolves the ENDPOINT commitments
+  of every declared `JoinEdge` that covers it (`sub_proofs[edge.scan_a].commitments[edge.graph_a]`
+  and `sub_proofs[edge.scan_b].commitments[edge.graph_b]`) rather than its own prover-declared
+  `commit_a`/`commit_b`, and a `Filter*` member inherits the method of the source scan of every
+  validated binding edge that binds it; all of them must agree. The declared id is resolved through the
+  `(commitment-method x circuit)` dispatch matrix (`dispatch::resolve_circuit`, opt-in behind
+  `dual-leaf`) and only the resolved member is used. Five new fail-closed refusals:
+  `CheckError::MemberNotLegalForMethod` (the member is not legal for that method),
+  `CheckError::SubProofMethodUnresolved` (no single method could be derived — differing methods
+  across bound commitments, a mixture of attested and unattested ones, an unparseable bound
+  commitment, or a sub-proof with no derivable method whose member is not legal under every
+  admissible method), `CheckError::SubProofCommitmentNotAuthenticated` (a bound commitment is
+  ABSENT from the authenticated map, so nothing was authenticated for it at all),
+  `CheckError::AuxiliaryMemberIdInSubProof` (a manifest sub-proof declares an id that belongs to
+  one of the auxiliary bb roles below) and `CheckError::MemberNotForFixedRole`. Absence from the
+  authenticated map is NOT read as `Unbound`: it is refused by name. Under the explicit
+  `admit_unbound()` downgrade, a sub-proof all of whose
+  bound commitments authenticate as Unbound resolves as `StringCanonicalV1`:
+  opaque scan/join members remain legal. Under `admit_unbound` the commitment is
+  ASSUMED string-canonical; nothing checks it. The downgrade is sound only if the
+  issuer signed unbound messages over string-canonical commitments alone. A dual-leaf
+  commitment signed unbound cannot use the V2 members, and its opaque presentations
+  are not sound. Under the default policy,
+  unbound attestations are refused upstream. Under `dual-leaf`, orphan sub-proofs require
+  method-independent members; without it, they retain their declared member.
+  A sub-proof bound to a commitment covered only by a hidden-issuer
+  proof defers its resolution until after `bind_hidden_issuer_attestations`, so a candidate
+  method is never read as authenticated. The five auxiliary bb gates (hidden and fully-hidden
+  revocation, hidden issuer, holder PoK, holder set) are method-independent by construction —
+  their member is fixed by the relying party's own policy or registry and declared nowhere in the
+  manifest — and each now selects it through a named per-role fixed-member path that refuses any
+  id outside its own role. This adds refusals and no acceptance. **Behaviour change:** a manifest
+  whose sub-proof binds commitments that authenticated different methods, or a mixture of
+  attested and unattested ones, used to be accepted and is now refused. For a `Scan` that is
+  narrower than it sounds: `CheckError::ScanPatternMethodsMixed` already refused commitments
+  whose methods disagree on the pattern-constant ENCODER, so what is newly refused there is the
+  pairing of a method-UNBOUND commitment with a `StringCanonicalV1` one, which share one encoder.
+  A `Filter*` and a `JoinEq` had no such check. An edge-less FILTER over a member legal under
+  every admissible method still verifies. **Scope:** method folding and both resolution
+  passes now run in every build. The dispatch matrix and `MemberNotLegalForMethod` remain
+  behind the OFF-by-default `dual-leaf` feature. Without it, a successful fold retains the
+  declared member under the existing method-policy and encoder checks. The other four
+  refusals above, the stage 2g′ endpoint gate, `CheckError::JoinProofNotBoundToAnEdge`,
+  `FixedMemberRole` and its per-role selection path are unconditional.
+  Not externally audited (sq-qhy4); no soundness or privacy property is claimed as
+  achieved.
+
+- **sparq-zk-compose:** the hidden-join gate's ENDPOINT half now runs in BOTH stage-1 regimes.
+  `bind_joins` enforces two separable things — the endpoint resolution plus commitment-matching
+  (each declared `JoinEdge`'s join proof must carry public `commit_a`/`commit_b` byte-equal to the
+  two referenced scans' `commitments[graph_*]`), which reads only the manifest, and the slot
+  binding, which re-derives the query's patterns. The first is now its own gate
+  (`bind_join_endpoints`, stage 2g′) and is no longer deferred with the second in the
+  `extended-fragment` regime; only the slot binding and the N-way chain check remain deferred
+  there (sq-1zf94). It is also what the `JoinEq` member resolution above reads its endpoints from.
+  **Behaviour change (`extended-fragment` only):** a declared hidden `JoinEdge` whose join proof
+  names commitments other than its endpoint scans' is now refused
+  (`CheckError::JoinCommitmentMismatch`) instead of standing as a prover-declared linkage, and a
+  hidden join one of whose endpoints is a bounded-path (`PathReach`) sub-proof rather than a
+  `Scan` is refused fail-closed (`CheckError::JoinEdgeKindMismatch`). The flat regime's ENDPOINT
+  verdicts are unchanged — it already ran that half of the gate — but see the coverage rule
+  below, which is new in both regimes. In BOTH regimes and in EVERY feature state, a
+  `JoinEq` sub-proof that no `JoinEdge` names is now refused
+  (`CheckError::JoinProofNotBoundToAnEdge`): its `commit_a`/`commit_b` were free of the manifest's
+  declared linkage, and no later gate read them. Adds refusals and no acceptance.
+
+- **sparq-zk-compose (opt-in `extended-fragment`):** the extended-fragment verifier now REFUSES
+  the query/presentation shapes it does not discharge, instead of accepting them.
+  (1) A query one of whose re-derived branches carries a `FILTER` is refused by the routing gate
+  (`FragmentDispatchError::FilterNotDischarged { branch, filters }`): the flat FILTER obligation
+  lives in `bind_query_correctness`, which this regime skips, and nothing on this path reads
+  `FragmentBranch::filters`, so an accepted presentation would have answered the query as though
+  the FILTER were absent. Checked over EVERY branch, attributed or not; the branch-local typed
+  FILTER obligation that would lift it does not exist yet.
+  (2) A `VALUES` cell now constrains its variable whether or not that variable is PROJECTED:
+  `bind_fragment_join_coherence` merges every selected non-`UNDEF` cell — re-encoded by the
+  verifier from the query text, never a prover encoding — into the branch coherence map before
+  the atoms are read, so the scan slot or `PathReach` endpoint carrying the variable must equal
+  it. `bind_fragment_solution` still binds only the PROJECTED cells, having no disclosed term for
+  the rest; before the merge an unprojected `VALUES` variable entered no map at all. Two blocks
+  pinning one variable to disagreeing cells is `FragmentJoinError::ValuesCellIncoherent`, a cell
+  the verifier cannot re-encode is `ValuesCellUnencodable`, and an atom disagreeing with a seeded
+  cell is `Incoherent` against that atom.
+  (3) The branch coherence maps refuse a DISAGREEING duplicate rather than overwriting it, so a
+  variable occurring twice in ONE atom is compared: a path whose subject and object are the same
+  variable (`ASK { ?x <p>+ ?x }`) must carry `src_enc` equal to `dst_enc`, and the two slots of a
+  self-joining BGP atom must agree in the selected row.
+  (4) `verify_fragment_manifest` refuses a presentation carrying NO `BranchWitness`
+  (`CheckError::FragmentNoBranchWitness`): every branch-local layer iterates the witnesses, so an
+  empty vector left all four of them with nothing to check and the accept would have rested on the
+  crypto stage alone. `dispatch_fragment`'s per-branch ROUTING stays a deliberate no-op over such a
+  manifest, since it is also used over stage-1-style presentations; its query-hygiene, FILTER
+  and id checks still run.
+  (5) A disclosed binding must be BOUND BY THE ATTRIBUTED BRANCH, projected, and unique.
+  `bind_fragment_solution` and `bind_fragment_scans` build the re-encoded disclosed map through one
+  shared admissibility rule: a branch binds the variables of its pattern `SlotPattern::Var` slots,
+  its `path_reach` subject/object positions, and the `VALUES` columns whose SELECTED row carries a
+  non-`UNDEF` cell. A disclosed variable outside that set is refused
+  (`FragmentSolutionError::SolutionVariableNotBoundByBranch`) — previously a solution could carry a
+  variable the attributed branch binds nowhere (the other arm of a `UNION`, a branch with no atoms,
+  or a `VALUES` column selected at an `UNDEF` row) and every obligation over it was simply absent.
+  A variable the query does not project is refused (`SolutionVariableNotProjected`), and a second
+  binding of one variable is refused (`DuplicateSolutionVariable`) instead of silently replacing the
+  first, which went unchecked.
+  (6) A `VALUES` cell is encoded under the commitment method the branch's scans AUTHENTICATE:
+  `bind_fragment_join_coherence` now takes `&AuthenticatedMethods`, resolves one pattern-constant
+  encoder across the branch's scans and encodes each seeded cell with `encode_pattern_slot` under
+  it, so the cell is comparable to the slots and endpoints it constrains under the authenticated
+  method rather than under string-canonical always. A branch whose scans resolve no single method,
+  or disagree, is refused (`FragmentJoinError::ValuesMethodUnresolved`). This is a breaking change
+  to that function's signature; it is `pub` behind the opt-in feature and has no callers outside
+  the crate's own verifier path.
+  (7) The lane has ONE encoding policy. `verify_fragment_manifest` reads the authenticated-method
+  map BEFORE the first layer that re-encodes a disclosed term and refuses a presentation referring
+  to a commitment that authenticated any method other than
+  `sparq_zk::commit::CommitmentMethod::StringCanonicalV1`
+  (`CheckError::FragmentUnsupportedCommitmentMethod`; a method-UNATTESTED commitment is admitted,
+  its pattern encoder being the same one). The layers re-encode a disclosed term with `encode_term`
+  — string-canonical — and compare the result against disclosed scan-row slots and `PathReach`
+  endpoint encodings, which is coherent only under that method; under another, an HONEST
+  presentation would be refused for an encoding mismatch and nothing would be admitted, so the
+  combination is refused by name instead. This is a bound on the lane, not a property established
+  about any proof, and one coherent policy across all four surfaces is the deferred follow-up. Two
+  consequences of reading the map earlier: an unattested or revoked commitment is now reported
+  before the disclosed-solution layer rather than after it (both refusals, same accept set), and
+  `bind_fragment_join_coherence` stays method-aware for the `VALUES` seed even though the lane
+  admits only the one method.
+  All of these ADD refusals and open nothing. The feature is OFF by default, so no default-build
+  verdict changes with them, and no new dependency is added. Research grade, NOT externally audited
+  (`sq-qhy4`). No soundness or privacy claim.
+  <!-- privacy-claims-allow: describes added fail-closed refusals on an opt-in research lane, each with the obligation it does NOT yet discharge named; the external audit is restated as an OPEN obligation; asserts no soundness/privacy property as achieved; sq-qhy4 -->
+
+- **sparq-zk-compose (extended-fragment):** a scan attributed to a branch witness must disclose
+  at least one ACTIVE row (`FragmentScanError::NoActiveRow`). The scan circuit admits an empty
+  result, and a fully ground pattern binds no variable, so the ground-pattern shortcut in
+  `bind_fragment_scans` previously accepted a branch over a triple the graph lacks (for example
+  `ASK { <a> <p> <b> }`, or a `VALUES`-supplied answer beside a ground pattern). The check now runs
+  ahead of that shortcut for every attributed scan. A standalone empty scan proof is unaffected.
+  Adds a refusal and opens nothing.
+
+- **sparq-zk:** every query extractor refuses a solution SLICE (`LIMIT` and/or `OFFSET`) at any
+  depth, under one shared reason, instead of descending through it: `verify::fragment_query`'s
+  top-level modifier peel and its subquery arm, and the flat `verify::fragment_patterns`,
+  `verify::fragment_filters` and `verify::fragment_expr_trees` walkers. A proof of this design
+  states that a disclosed solution is a MEMBER of the query's answer, and a slice makes that
+  unprovable from the disclosed data in both directions: a positive `OFFSET` can empty a
+  non-empty answer (`SELECT ?x WHERE { VALUES ?x { <urn:a> } } OFFSET 1` has no solutions at all),
+  `LIMIT 0` always empties it, and a `LIMIT` smaller than the answer selects an
+  implementation-nondeterministic subset. Peeling the modifier off therefore proved membership in
+  the UNSLICED answer and accepted a solution the query text excludes. `DISTINCT` / `REDUCED` are
+  still peeled. `sparq_zk_compose::planner` already refused to PLAN a sliced query, so no honest
+  consumer in the estate asks for one. Adds refusals and opens nothing.
+
+- **sparq-zk-compose:** stage 2g′ (`bind_join_endpoints`) collects the covered join-proof indices
+  in the SAME pass that validates the declared edges, so the coverage rule is a set lookup per
+  sub-proof rather than a re-walk of `join_edges` for each one, and the `JoinEq` arm of the
+  per-sub-proof member resolution reads a per-manifest index of validated endpoints
+  (`JoinEndpointIndex`, built once) rather than re-validating the matching edges for every
+  sub-proof it is asked about. Both vectors are prover-controlled, so neither product is a cost a
+  presentation can choose any more. No verdict changes: the same edges are validated and the same
+  endpoints are read.
+
+- **sparq-lws-core (notifications):** subscription expiry is decided against a durable
+  high-water time stored in the index, so a restart with the clock stepped back does not revive
+  an expired subscription. On the first start after upgrading, and after a restore that drops
+  index-only records, every subscription with an `expires` is removed and its subscriber must
+  subscribe again; subscriptions without one are kept. Notifications now start only over a store
+  that can raise that time atomically (the in-memory and embedded indexes); `LwsState::new`
+  fails over any other. While the time cannot be stored, notification endpoints answer `503`
+  and nothing is delivered. A stored time ahead of the clock stands (subscriptions expiring
+  before it stay expired); to recover from a clock that jumped forward, correct the clock and
+  start once with `SOLID_SERVER_LWS_RESET_SUBSCRIPTION_CLOCK=1` (`LwsConfig::reset_subscription_clock`),
+  which, while the state is built, removes every subscription with an `expires` and then stores
+  the clock.
+  An `LwsState` now holds a lease per store handle (shared by every clone of its store,
+  `LwsState::store`, and by any `Tracked` wrapper of one) while it lives: a second `LwsState`
+  built over a clone or a wrapper of a running state's store is refused, so a state that replaces
+  another must be built after the old one is dropped. A store that keeps no lease of its own
+  (`Store::lifecycle` is `None`, as for a plain `CompositeStore`) gets a new one in each
+  `LwsState::new`, so two states built over clones of one such store each get their own lease;
+  a store opened again separately over the same backend has a lease of its own too. `Store::reset_marker` takes that lease's guard. `Tracked::new` takes its inner
+  store's lease and no longer accepts one from the caller, and the store's generic mutators refuse
+  an IRI shaped like the stored time, which changes only through `raise_marker` and
+  `reset_marker`.
+
+- **sparq-reason (N3 backward chaining):** a variable substitution is cheaper to COPY, with no
+  change to any name or answer. The `name -> term` map a premise evaluation and a backward proof
+  carry now holds the variable's name as a reference-counted string rather than an owned one, so
+  copying a substitution — which the backward path does once per candidate rule site and once per
+  solution, the join path once per candidate fact, and a formula multiset match once per pairing
+  it tries — no longer allocates a fresh name for every entry it carries. That mattered most where
+  the substitution is largest: a backward step's renamed variables stay in the substitution its
+  whole subtree inherits, so the copies grew with the depth of the proof in allocation count, not
+  merely in bytes. Alongside it, the unification of a backward goal against a rule conclusion
+  decides the cases it can decide — the two sides already equal, or either one an unbound variable
+  — on BORROWED terms, where it used to resolve and deep-copy both sides every time; only the
+  member-wise unification of two compounds still owns its two sides, and only the term actually
+  bound is copied. On the FORWARD side, a premise atom's variable names are now minted at most once
+  for the whole atom rather than once per candidate fact, so matching a join atom against its
+  candidates no longer allocates and frees a name per bound variable per row; a name is minted on
+  the first row that actually binds its position, so a position no candidate ever binds costs
+  nothing at all.
+
+  **The hasher is unchanged and the amount of hashing is unchanged.** A key is still hashed as the
+  variable name's bytes under SipHash, which is what keeps a crafted document from degrading the
+  map, and a lookup still computes one hash of the same bytes and lands in the same bucket — one
+  lookup per lookup, as before; the saving is in what a copy costs, not in what a lookup costs. No output depends on the
+  substitution's iteration order: every reader of a whole binding, including the proof-mode
+  tie-break, sorts it or asks a question of every entry. That substitution optimisation
+  preserved names, facts, proofs and refusals against its parent (#7080). The later #6943
+  correction below changes surviving backward names and their identity keys, `why()` strings
+  and `sparq-prov` IRIs; the W3C N3 inference conformance report remains unchanged.
+
+- **sparq-zk-compose / zk (sq-j506, #7121; Noir library #7103):** the `DualLeafV2` **component-witnessed** scan and
+  hidden-join circuit members, and a **method-aware** pattern-constant encoder. Two NEW Noir
+  members, `scan_v2dl_k1_n16_r4` and `join_eq_v2dl_na16_nb16`, recompute each graph's per-slot
+  term encodings from witnessed V2 leaf components through
+  `compose_core::dual_leaf_v2_leaf::recompute_term` — applying the reserved-sentinel band check
+  and the reserved language-tag check at the witnessed component sites — and then run the
+  UNCHANGED `scan_check` / `join_eq_check` bodies. The shipped `scan_*` / `join_eq_*` members and
+  the relation sources are byte-unchanged, so existing verification keys and all issued material
+  stay valid; each new member's public-input vector is its shipped counterpart's, and the two are
+  told apart by their verification keys. `verifier::encode_pattern_slot` now folds a query pattern
+  constant with the encoder the scan's AUTHENTICATED commitment method selects, with no fallback,
+  and `bind_scan_pattern_methods` adds two named refusals — `CheckError::ScanPatternMethodsMixed`
+  (a `K > 1` scan whose commitments select different encoders: one pattern constant cannot match
+  two encodings) and `CheckError::ScanPatternMethodNotEncodable`. `verifier::bind_fragment_scans`
+  takes the authenticated-method map as a second argument. **Gate order:** the attestation gate
+  that authenticates the methods runs AHEAD of the stage-1 query-binding gates, and
+  `bind_scan_pattern_methods` immediately after it, so every comparison site reads an
+  authenticated map rather than comparing string-canonically whatever the attested method was;
+  in the `extended-fragment` regime `verify_fragment_manifest` runs it before
+  `bind_fragment_scans`, which is that regime's only scan-slot binding. The gate SET is
+  unchanged and every gate still runs, so nothing that was refused becomes acceptable; what
+  changes is which refusal is reported first for a manifest that fails both an attestation check
+  and a structural check, and that the pattern gates now refuse strictly more. The value-lane and
+  V2-scan verifier gates stay CLOSED: nothing becomes acceptable, and every change here only
+  adds refusals.
+  **BEHAVIOUR CHANGE in a DEFAULT build:** a scan whose authenticated method is `DualLeafV1` or
+  `DualLeafV2` is now refused when the `dual-leaf` feature is off, because the host dual-leaf
+  encoders are behind that feature and the verifier must not re-check such a scan's pattern
+  constants string-canonically. Such a manifest used to be accepted. Research-grade, not
+  externally audited (sq-qhy4).
+
+- **sparq-zk-compose (BREAKING for `successful-results` users):** successful-result issuance and
+  verification are METHOD-BOUND by default. A method-UNBOUND (`ZKSIG_C3`) credential, which attests
+  no commitment method at all, is refused with a named error, and the new
+  `ResultPolicy::admit_unbound_legacy` field (a public struct field, so constructing `ResultPolicy`
+  requires it) is the written-down opt-in that acts on already-issued unbound material and issues
+  through the retained legacy members. It has the same shape and meaning as
+  `MethodPolicy::admit_unbound`: under it the commitment method rests on trusted-issuer honesty
+  rather than an attestation the circuit recomputes. The signed (`result_v3_*`) and public-pattern
+  (`result_v4_*`) families have no method-bound member yet, so they need that opt-in. The
+  requirement is ONE boundness check on the SELECTED member, not one arm per contract family, so a
+  family added later cannot inherit the legacy behaviour by omission. Each selected
+  credential is now witnessed under the message the SELECTED member's relation folds, and an
+  incoherent pairing — a method-bound attestation through a legacy member, or the reverse — is
+  refused by name rather than witnessed into a proof that could not succeed. Legacy proofs stay
+  verifiable; nothing previously refused is admitted.
+- **sparq-zk-compose (BREAKING for a relying party on default settings):** `MethodPolicy::current()`
+  — the default policy on `verifier::KeySet` — now **REFUSES** a method-UNBOUND commitment
+  attestation (`CheckError::MethodNotAuthenticated`) instead of accepting one. A commitment whose
+  method is not issuer-attested has no authenticated leaf shape, so there is nothing for a later
+  gate to pin a lane constant or a pattern-slot encoding against; refusing it by default is the
+  prerequisite that makes an authenticated method something a gate could rely on (sq-j506). A
+  manifest whose attestation signs only the `ZKSIG_C3`/`ZKSIG_C4` message verified before and is
+  now refused: re-issue over the method-bound `ZKSIG_M5`/`ZKSIG_M4` shapes, or state the downgrade
+  with `KeySet::with_method_policy(MethodPolicy::current().admit_unbound())`. The new
+  `MethodPolicy::admit_unbound()` is that written-down opt-in, and `require_method_bound()` takes
+  the requirement back again; the unbound dial and `admit_legacy_dual_leaf_v1()` are independent,
+  so neither widens the other. **It opens no gate:** the Stage-0 `ValueLaneSubProofNotAccepted`
+  value-lane refusals are untouched and stay closed. Research-grade, NOT externally audited
+  (sq-qhy4) — no soundness or privacy property is claimed as achieved.
+
+- **sparq-zk-compose (opt-in `successful-results`):** the successful-result relations now
+  authenticate every credential slot over the METHOD-BOUND presentation message
+  `sig::presentation_message_with_status_and_scheme` (`ZKSIG_M5`) instead of the method-UNBOUND
+  `commitment_message_with_status` (`ZKSIG_C3`), with the folded scheme digest fixed to the
+  STRING-CANONICAL method. The relations prove `h3(Enc(s), Enc(p), Enc(o))` leaves over the
+  string-canonical term encoding and nothing else, so the digest is a compile-time constant in the
+  circuit (`compose_core::result::SCHEME_STRING_CANONICAL_V1`, with `hashes::h5` for the arity the
+  message needs) rather than a public input — which makes the commitment method part of the
+  relation instead of a prover choice. The host refuses per cause: an attested method that is not
+  string-canonical, and a method-unbound attestation, which attests no method at all. There is no
+  opt-in for the unbound case here, because the circuit side has no unbound message to recompute.
+  A `ResultCredential` must therefore carry a `ZKSIG_M5` signature; an already-issued `ZKSIG_C3`
+  one is refused. `crates/sparq-zk-compose/tests/result_scheme_pin.rs` pins the message the circuit
+  recomputes from its own Noir literals to the one the host signs, so the two sides cannot drift
+  apart silently. Every `result_v1_*`/`result_v2_*`/`result_v3_*`/`result_v4_*` member routes
+  through the two shared library functions, so no member source changes; the `zk/compose` source
+  hashes and verification-key/gate evidence are regenerated by the dedicated-hardware measurement
+  run. NOT externally audited (sq-qhy4).
+- **sparq-reason (N3 backward chaining):** the per-goal cost of naming a backward renaming by
+  its proof-tree fingerprint is reduced. This optimisation preserved names and answers
+  against its parent; the later #6943 correction below changes surviving backward names. A goal's
+  canonical identity key is built into one pre-sized buffer with the length prefix written
+  straight into it, instead of a fresh string per term and a fresh string per length; the walk
+  that resolves a goal's variables to the end of their chains now BORROWS the terms it did not
+  have to rebuild, and keeps its occurs-check stack by reference; a candidate rule application
+  folds its node key once rather than three times, and renders its `__bw<n>.` application prefix without
+  allocating. `log:conclusion` on a nested formula with no `<=` rule no longer registers that
+  formula's scope salt: a purely forward nested closure can mint no name, so it no longer spends
+  the run's backward identity allowance nor grows the run's tables, and the salt's value is
+  unchanged either way. The naming optimisation itself preserved facts, proofs and
+  identity; the #6943 correction below changes surviving names and thus identity keys,
+  `why()` strings and `sparq-prov` IRIs. The W3C N3 inference report remains unchanged.
+
+  **This does change which runs are refused, in the direction of refusing fewer.** Nested
+  closures accumulate their salts run-wide against `max_join_rows × max_rounds` while each
+  closure gets a fresh join/round allowance of its own, so a document with no `<=` rule
+  anywhere but a deep CHAIN of nested `log:conclusion` closures could be refused with the
+  `backward proof-node limit exceeded` cut for backward naming it can never perform. Such a
+  document now answers under limits that previously refused it. A document that DOES have a
+  backward rule and also nests forward-only closures can still be refused under tight limits,
+  but the cut it is refused with may change from `backward proof-node limit exceeded` to a
+  forward-closure limit. Wherever both the old and the new behaviour answer, the answers are
+  identical; no run that previously answered is now refused.
+
+- **sparq-core (`sq-ycle`):** hardens named-graph layout recovery. Stable manifest slots,
+  checked allocation and removal, complete file-sync barriers, and ordered journal replay
+  integrate with exclusive directory locks and role markers. Read-only opens do no cleanup.
+  Whole-tree compaction keeps the existing rollback and frozen-view recovery behavior.
+  Layout-generation lookups follow path ancestors; ordinary slot records do not scan the log.
+  Dictionary metadata and named manifests write version 2 while reading version 1. A legacy
+  single-file dictionary must be re-saved before atomic UPDATE journaling. Preserve a backup
+  if an older executable must remain usable.
+
+- **sparq-zk-compose:** hardening — the salt a HIDDEN-ONLY commitment's issuer-signed message is
+  recomputed from is now resolved by AGREEMENT over every hidden-issuer entry declared over that
+  commitment, instead of from whichever entry the prover listed first. All such entries must carry
+  a salt, every one must decode to a field element, and all must decode to the SAME one (the hex
+  spelling may differ, since agreement is compared on the decoded element). If any is absent or
+  malformed, or two disagree, the salt does not resolve and the commitment is refused as
+  unreferenced — the same fail-closed outcome a single missing salt already produced. The previous
+  first-entry-wins resolution made that verdict depend on entry order (`[no salt, salt]` refused
+  while `[salt, no salt]` proceeded, and a second, disagreeing salt was never read). Under
+  `verify_manifest` the new rule refuses strictly more: the clear-attestation-preferred path is
+  unchanged, and no manifest that verified before is newly refused unless it carried a salt-less,
+  malformed-salt or disagreeing hidden-issuer entry over the same commitment. The structural
+  prefilter alone is not a verifier: there, an unresolved salt now skips the salt-reuse check, and
+  the full verifier refuses the commitment as unreferenced instead.
+- **sparq-zk:** doc correction — `RegistryEntry::issued_with_status` documented its signed message
+  as the method-unbound `commitment_message_with_status` (`ZKSIG_C3`); it signs the method-bound
+  `commitment_message_with_status_and_scheme` (`ZKSIG_M3`), which is what the code already did and
+  what `verify_commitment_signature_with_status` recomputes. No behaviour change.
+- **sparq-zk:** hardening — the dual-leaf encoders now assert the §14.1 `LANG_NONE` separation
+  on the host side instead of assuming it. `dual_leaf::degenerate_value_component` and
+  `dual_leaf_v2::degenerate_value_component` return `Result<Fr, DualLeafError>` and refuse a language
+  tag whose language constant equals the reserved `LANG_NONE` sentinel with the new
+  `DualLeafError::ReservedLanguageConstant`, so such a tag fails the literal, term, triple and
+  whole-graph encoders rather than being encoded; `checked_lang_const` (in both modules) is the gate.
+  A language constant is a 248-bit truncated BLAKE3 digest and `LANG_NONE` is the field element `1`,
+  so only a fixed-target preimage reaches the refusal. No committed value, vector or leaf changes. The
+  in-circuit half of the assert landed with the component-witnessed `scan_v2dl_*` /
+  `join_eq_v2dl_*` members, which no `CircuitId` names and so no verify path selects
+  (`research/zk-field-native-encoding.md` §14.1, §14.3).
+
+- **sparq-reason (N3):** rule existentials are now skolemized in a deterministic order, so for
+  the same parsed input, and as long as the binding values and firing sets are themselves
+  stable, their labels (`__sk<n>_<label>`), and the statement keys and `sparq-prov` entity IRIs
+  of facts carrying them, no longer depend on hash-set traversal order or hasher width (native
+  vs `wasm32`). Bindings that still carry traversal order (for example a `log:collectAllIn`
+  list) can still change those keys (#6844). Existing labels are renumbered, so these keys and
+  IRIs differ from those minted by earlier versions; regenerate stored ones. `why()` proof
+  trees can still vary with traversal order. Ranking each round's existential firings adds a
+  per-firing cost to rules with existential conclusions, since reduced (#6843). (#6749)
+
+- **sparq-reason (N3):** the per-round ranking that makes existential skolem labels
+  deterministic (#6749) now orders a round's firing keys by a packed prefix of the keys rather
+  than by comparing whole keys, and a binding whose firing already minted its existentials no
+  longer allocates its key. The labels, the statement keys and the proof steps are unchanged,
+  byte for byte; only the cost of arriving at them is lower. Measured against the pre-#6749
+  path on an existential-heavy closure, a wide-firing-key closure and a proof-mode run.
+  (#6843)
+
+- **sparq-zk:** `CommitmentMethod::DualLeafV1` is no longer production-selectable
+  (`is_production_selectable()` is `false` for it), and `secprop::production_method_iris()` yields the
+  V2 scheme IRI in its place. V1 stays recognised, decodable and verifiable for already-issued
+  graphs; the new `CommitmentMethod::checked_for_issuance` refuses it fail-closed when a NEW entry
+  selects a method. **Breaking — registry:** `RegistryEntry::scheme` is no longer a public field
+  (read it through `RegistryEntry::scheme()`); the method is set only at construction, by
+  `RegistryEntry::new_already_issued(doc, c, salt, method)` (records any recognised method, for
+  decoding and already-issued entries), `RegistryEntry::new_for_issuance(…)` and the signed
+  `RegistryEntry::{issued, issued_with_status}(…, method, …, sk)`, which return
+  `Result<_, MethodNotSelectable>` and refuse a non-selectable method. `with_method` is removed with
+  no replacement builder, so a recorded method cannot be rewritten after construction. The issuer
+  signature now covers the recorded method, for every method including `string-canonical`:
+  issuance signs the new `sig::commitment_message_with_scheme` /
+  `commitment_message_with_status_and_scheme`, which bind `sig::scheme_iri_to_field(scheme)`,
+  and `verify_commitment_signature{,_with_status}` recompute that message from the recorded
+  scheme, so an entry whose `zk:scheme` was changed after signing fails verification and an
+  unrecognised scheme fails closed. **Breaking — behaviour change:** a registry entry is never verified over the
+  method-independent `sig::commitment_message_with_salt` / `commitment_message_with_status`
+  message, so a registry signature made before this change does not verify. No such entry
+  shipped: `sparq-zk` is unpublished, and no released artifact calls the registry issuance
+  code. The manifest attestation path
+  (`verifier`'s issuer-signature check) is a separate message and is unchanged. Retiring V1 in a
+  deployed registry stays the operator's choice: an existing entry keeps its method. These host
+  entry points take a `commit::MethodUse` (`NewIssuance` is the default and is refused for a V1
+  method or constant; `LegacyAlreadyIssued` is the written-down opt-in for re-deriving or
+  re-verifying an already-issued commitment, and is a CALLER ASSERTION — nothing reads a
+  signature, entry or timestamp to confirm it): `dual_leaf::{commit_triples_dual,
+  commit_graph_dual}` (new `DualCommitError::MethodNotSelectable`),
+  `dispatch::resolve_circuit_for_use` (new `DispatchError::MethodNotSelectableForIssuance`) and
+  `sparq-zk-compose`'s `driver::CircuitProver::prove_value_lane` (below).
+  `dispatch::resolve_circuit` itself is unchanged — it is the verification view, so an
+  already-issued graph keeps resolving. Per-term encoders (`dual_leaf::encode_literal`,
+  `dual_leaf_boolean::encode_boolean`, `dual_leaf_datetime::{encode_datetime, encode_date}`, …) are
+  deliberately NOT gated: they produce components, not a commitment, a recorded entry, a rendered
+  `Prover.toml` or a proof.
+- **sparq-zk-compose:** **Breaking — V1 value-lane helpers move behind `legacy_v1`.** Everything
+  that produces a `DualLeafV1` value-lane constant is reachable only by naming the new
+  `legacy_v1` module: `legacy_v1::{boolean_datatype_const, datetime_datatype_const,
+  date_datatype_const}` (moved from `manifest`), `legacy_v1::{build_filter_value_dl_boolean,
+  build_filter_value_dl_datetime, build_filter_value_dl_date}` (returning
+  `legacy_v1::BuildValueDlV1Error::{Encode, Pairing}`) and the V1 renderers
+  `legacy_v1::filter_value_dl{,_boolean,_f64,_decimal,_datetime}_prover_toml`, each of which
+  admits V1 constants only (`DispatchError::NotALegacyV1LaneConst`). The ordinary names produce
+  V2 only: `build::{build_filter_value_dl_datetime, build_filter_value_dl_date}` now encode the
+  V2 dateTime/date lanes (returning `DualLeafError`), and every ordinary value-lane
+  `toml::filter_value_dl*_prover_toml` drops its `MethodUse` argument, returns
+  `Result<String, DispatchError>` and refuses a V1 constant. Verification-side V1 support is
+  unchanged: raw `bb` verification of a V1 proof, `dispatch::resolve_circuit`, the verifier's
+  id derivation and the `LegacyAlreadyIssued` pairing view all still accept V1 (the manifest
+  pre-filter refuses every value-lane sub-proof, V1 or V2, as before).
+- **sparq-zk-compose:** **Breaking — one typed checked prove entry.**
+  `driver::CircuitProver::prove_value_lane(method, use_, challenge, &value_lane::ValueLaneProof,
+  out_dir, tag)` replaces `prove_in_for_method` (removed, with
+  `DriverError::ProverTomlLaneMismatch` and `driver::top_level_datatype_const`). It takes no
+  circuit id and no TOML: the new `value_lane` module's `ValueLaneProof` (one typed variant per
+  lane, built with `ValueLaneProof::from_inputs(&ProofInputs, LaneWitness)` or a builder's
+  `lane_proof()`) carries the public inputs and private witnesses, the member is derived from the
+  lane by `ValueLane::member` (through `ValueLaneProof::circuit_id`), the table
+  `value_lane::derive_value_lane_member` and the verifier's id derivation also read, and the `Prover.toml` is rendered inside the entry by
+  `ValueLaneProof::checked_prover_toml` after the `(method, member, use)` dispatch, the
+  canonical-`FieldHex` check over every written field (challenge and private witnesses
+  included), the lane↔member allow-list and the method/constant version agreement
+  (`DispatchError::MethodLaneVersionMismatch`). A refusal precedes any `nargo`/`bb` subprocess.
+  The raw `CircuitProver::{prove, prove_in, gen_witness*}` entries stay ungated and are
+  documented as such. Every value-lane renderer, ordinary or legacy, refuses a non-canonical
+  `FieldHex` in any field it writes, using the same decoder as the dispatch check, so the
+  rendered text is always the flat form.
+- **sparq-zk-compose:** each value-lane `datatype_const` is now bound to its own member by an
+  AFFIRMATIVE allow-list decided on DECODED field elements.
+  `dispatch::check_lane_const_for_member(&CircuitId, &FieldHex, MethodUse)` and
+  `check_lane_member_pairing{,_for_use}` accept a constant on a member iff a shipped lane derives
+  it for that member — V1 integer and V1 boolean on `filter_value_dl_int`, V1/V2 double on
+  `filter_value_dl_f64`, V1/V2 decimal at any encodable scale (`fd ∈ 1..=19`) on
+  `filter_value_dl_decimal`, V1/V2 dateTime and date on `filter_value_dl_datetime`, V2 integer on
+  `filter_value_dl_int`, and the V2 boolean constant on `filter_value_dl_bool` and nothing else —
+  with a V1 constant accepted only under `MethodUse::LegacyAlreadyIssued`. A constant no lane
+  derives is refused on every member (`DispatchError::UnknownLaneConst`), a known constant on
+  another member is `LaneMemberMismatch`, a V1 constant for new issuance is
+  `LegacyLaneConstForIssuance`, and a text that is not the canonical rendering of the element it
+  decodes to is `NonCanonicalFieldHex` (`field_from_hex_str` also accepts uppercase, `0x`-less,
+  short and at-or-above-modulus spellings, which a text comparison would let through).
+  The `ProofInputs`-level `check_lane_member_pairing{,_for_use}` checks `operand_enc` and
+  `datatype_const` for canonical spelling, and every value-lane renderer and the checked prove
+  entry check every `FieldHex` they write (public inputs, challenge and private witnesses) with
+  the same decoder. The same pairing function runs at the value-lane builders, every value-lane
+  renderer, `CircuitProver::prove_value_lane` and stage 0 of
+  `verifier::prefilter_manifest_structure` (`CheckError::LaneMemberMismatch`). The
+  `ProofInputs`-level check additionally requires the VARIANT and the declared `id` to name the
+  same member (`DispatchError::ValueLaneVariantIdMismatch`), with the member derived from the
+  variant by `value_lane::derive_value_lane_member`, the function the verifier's id derivation
+  shares; a typed `ValueLaneProof` carries no separate id, so the checked prove entry cannot be
+  handed a crossed pair. The raw `CircuitProver::{prove, prove_in, gen_witness*}` entries stay
+  method- and lane-agnostic, so a caller rendering its own `Prover.toml` is outside this
+  boundary. `datatype_const` is a public input no member pins, which is why the decision lives
+  here. `check_lane_member_pairing_for_use` alone does not cross-check the method version
+  against the constant version under `MethodUse::LegacyAlreadyIssued`; `prove_value_lane` does
+  (a `DualLeafV1` method needs a V1 constant and a `DualLeafV2` method a V2 one; the
+  research-only `ValueOnlyV1`, reachable only under `LegacyAlreadyIssued`, has no dual-leaf
+  version and accepts either). This is a host
+  boundary plus one structural pre-filter refusal: the value-lane verifier gates stay closed
+  until the verifier authenticates the method and pins member, lane, scale and bound itself
+  (sq-j506).
+- **sparq-zk-compose:** `verifier::prefilter_manifest_structure` refuses EVERY value-lane
+  sub-proof (`CheckError::ValueLaneSubProofNotAccepted`). The refusal is unconditional on the
+  sub-proof being a value-lane member and inspects no edge; it is sound to refuse them wholesale
+  because `filter_edge_true` discharges a query FILTER only through a `filter_int` edge, so no
+  value-lane member can discharge an obligation in this verifier (that wiring is sq-j506).
+  **Behaviour change:** such a manifest was previously ACCEPTED, with the sub-proof
+  reconstructed and verified while discharging nothing. When sq-j506 wires the value-lane query
+  binding, this refusal is what it replaces with a real edge check.
 - **sparq-reason:** `MaterializedN3Graph::with_limits` builds the incremental N3 graph under
   a `ClosureLimits` (`new` uses the default). The counting path now sizes each builtin's
   argument list and result before building it and charges a round and fact allowance; past
@@ -26,6 +861,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `#[non_exhaustive]`, so the new field is additive. The `compiled-rules` evaluator's
   first round of each stratum is now naive, as the text engine's is, instead of seeding
   each join position with the whole store. (#6951)
+
+- **sparq-reason (N3):** a forward rule whose premise declares its own universal
+  (`{ @forAll :x. :x :p :o } => { … }`, W3C `simple_forAll_premise.n3`) now fires where
+  the store proves the quantified premise, instead of being refused. A premise universal
+  binds only a universal of the store: a document-level `@forAll` one, or inside a
+  `log:conclusion` / `log:supports` run that formula's own (never an enclosing formula's).
+  Distinct premise universals need distinct store universals, and no other variable of the
+  firing may mention one, at any depth, or bind a value holding a blank node (an
+  existential whose witness may depend on it). A ground fact never proves it. Supported where the
+  universal is a subject or object (or in a list or triple term there) of a
+  stored-predicate atom, in a document with no backward rules; every other placement (or a
+  premise that also holds a blank constant, as a rule inside a closed formula can), or
+  a document with backward rules, is still refused with the same error. N3 query
+  documents now use the forward firing's same independence check and placement limits;
+  backward rules in either data or query still cause the same refusal. The
+  `compiled-rules` engine compiles such a rule as one that never fires (its store is ground), and
+  `MaterializedN3Graph` evaluates it in fallback mode. (#6882)
 
 - **sparq-core:** `net::is_forbidden_ip` is the one outbound-address classifier behind the
   SSRF guards of SERVICE, sparq-fedclient and the LWS federation client, which re-export it
@@ -52,9 +904,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `sparq-secprop-vocab` registry, the ODRL profile Turtle and the admissibility ruleset text
   gain the new facts, so anything that pins those outputs byte for byte will see them
   (#6977).
-
-### Changed
-
 - **sparq-reason (N3):** matching a quoted-formula pattern against a quoted-formula value
   now has a step budget for its backtracking over statement pairings. A match that never
   backtracks is not limited; past the budget the formula does not match and the run
@@ -127,6 +976,330 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   serde_json's `raw_value` feature (#6911); sparq-engine-service drops `rustc-hash` (#6917).
 
 ### Fixed
+
+- **sparq-shacl:** `sh:minInclusive`, `sh:maxInclusive`, `sh:minExclusive`, `sh:maxExclusive`,
+  `sh:lessThan` and `sh:lessThanOrEquals` compare `xsd:decimal` and integer-family values
+  exactly, at any length, instead of as `f64`, so `1.000000000000000015` no longer passes
+  `sh:minInclusive 1.00000000000000002` and integers past 2^53 no longer pass an exact bound
+  they miss (#7294). A float or double operand promotes the pair as the SPARQL and XPath
+  specifications define, at any length. An ill-typed numeric literal, such as
+  `"1.5"^^xsd:integer`, is now out of range, as it is for a SPARQL comparison.
+- LWS content-only PATCH retains metadata from its Read authorization check for
+  notification capture, skips LWS metadata lookups in open mode, and reads metadata for a
+  closed-mode owner only when a non-owner subscription exists or is registering. If the early
+  read was omitted, commit rechecks after capturing registration eligibility, including parent
+  and ancestor subscriptions registered during the write.
+
+- LWS quarantined access requests no longer take places from live requests; held-back and
+  quarantined subscriptions count only against the owner's total. Record settlements reserve
+  places per principal only for unknown outcomes in closed mode, while the shared bound
+  covers each whole change. Principal permit waits release the high-water gate and listing
+  locks; pending-listing claims preserve conditional tag checks through memory confirmation.
+  Subscriptions claim only their subscriber's listing, leaving whole-listing owner creates
+  available. Claims replace released listing guards; only the subscriber record's container
+  publication guard remains, preserving whole-listing conditional-create windows.
+  Notification selection retains request admission through webhook queueing, and delayed
+  record announcements retain a shared or maintenance place through that work. Those places
+  are released before stream publication waits. Pending stream publications have a separate
+  storage-wide delivery bound. Known outcomes release their principal permit before memory
+  confirmation.
+  Principal bookkeeping ends with the last change; withdrawal eligibility uses the state
+  captured at commit.
+  Stream deactivation uses its subscriber's settlement places, preserving the expiry
+  sweeper's maintenance places and closing the stream before durable removal.
+
+- **sparq-lws-core:** marker recognition includes path-based storage roots for generic store and raw index mutations.
+- **sparq-lws-core:** separately assembled composites over clones of an index share its lifecycle lease.
+- **sparq-lws-core:** marker resets require a guard belonging to the store's and raw index client's backend lease.
+- **sparq-lws-core:** access grant/request lookups hide records owned by another principal;
+  subscription lookups clone only owned records. An unconditional LWS data DELETE allowed by an
+  unconstrained Delete grant without Read returns `204` for settled present or absent targets,
+  and for an absent prior during in-flight or set-aside creates, including anonymous callers
+  with public Delete grants. Read on an absent target is decided without stored metadata,
+  including partial create metadata and orphan creator records. Concurrent removals use the
+  settled-absent decision, including under the delete lock; a full set-aside budget returns
+  `503` with `Retry-After`, before checking whether the parent is set aside.
+  A set-aside change to a previously present resource retains `503`.
+  A set-aside parent container returns `503` for both present and absent children.
+  An absent delete changes and announces nothing. Pending metadata on a present resource and
+  type- or format-constrained Delete grants remain residual differences from absence.
+  Resource-linkset OPTIONS returns fixed `204` for every caller; unsupported methods return `405`,
+  both before backend reads, with `Allow`, `Accept-Patch` and the anchor `Link`. For readers too,
+  OPTIONS now returns `204` where an absent target previously returned `404` and a set-aside
+  target `503`. Anonymous grant denials skip metadata reads. For a non-creator, malformed
+  unrelated metadata fields such as `links` or `pending` no longer make `allowed()` answer `500`;
+  its fast path returns false. Raw index mutations refuse service-marker operands; marker resets
+  require a lifecycle guard.
+  Access decisions refresh grants after metadata reads, and malformed creator metadata remains
+  `InvalidMetadata`, so capability stream connects return `403`.
+
+- **sparq-lws-core (capability streams, follow-up to #7214):** readable set-aside topics,
+  store read errors, a halted notification service and bounded access checks that
+  cannot finish keep the subscription for reconnect. Connect returns `503` with `Retry-After`; an open
+  WebSocket closes with `1013` and SSE ends without withdrawal. Confirmed denial
+  still withdraws the subscription (`403`, `4403` or SSE `revoked`), including for hidden
+  topics and stored metadata that does not parse. Any readable topic wins even while
+  another topic waits; otherwise an undecided topic keeps the check undecided even
+  when another topic is denied.
+  A slow WebSocket consumer closes with `1013` and withdraws its subscription.
+- **sparq-lws-core (capability lookup):** connections use a SHA-256 digest index
+  maintained with subscription registration, removal and restart.
+  A connection does not scan other principals' subscriptions. Duplicate stored digests
+  quarantine the second record; removing it preserves the digest mapping of the record still in force.
+- **sparq-zk-compose:** hardening: method-fold refusals now apply in every build.
+  Default builds now return `SubProofCommitmentNotAuthenticated` for a bound
+  commitment absent from the authenticated-method map, and `SubProofMethodUnresolved`
+  when bound commitments disagree or deferred resolution cannot complete after the
+  hidden-issuer gate. The `dual-leaf` dispatch matrix remains opt-in.
+- **sparq-lws-core (LWS records and notifications, follow-up to #7174):** putting a change back
+  while a request waits on it tries each step up to three times, each attempt waiting for a
+  fence two seconds at most (counted from the store's answer); a step whose write failed
+  unsettled and whose fence has not succeeded is set aside, its fence first, and never tried
+  again before that fence succeeds, in the request or in the background (the background
+  put-back and the start-up settling still wait as long as the store takes). A removal whose
+  fence lands with the record still stored is answered at once from the listing; one whose
+  outcome cannot be read after its fence stays out of force and is settled in the background.
+  A journal's commit fences an unsettled clearing of its intent before reading the intent. A service-container
+  create whose precondition compares no state (a bare `If-Match: *`) takes the container shared,
+  as an unconditional create does, so it no longer waits on a removal being settled or holds up
+  other creates. A background fence's attempts are capped at the store's own call timeout
+  (`Store::call_timeout`, new, defaulting to `STORE_CALL_TIMEOUT`; the `http` index reports the
+  timeout it was built with), clamped to between two seconds and one hour per attempt.
+  Forward removals and intent creates keep their unsettled fences through rollback and commit.
+  A settled removal whose outcome cannot be read stays out of force until the listing answers.
+  A WebSocket socket closes `1011` for the client to reconcile at the
+  next point where the subscriber may read the topic after any notification was dropped
+  (whether it could not be read or its check could not be made), instead of delivering later
+  ones; a receive token has at most one socket open at a time (a second connect gets `401`); pings
+  are answered while an access check runs. A due tick takes priority over inbound frames and
+  queued notifications, pre-empts a running notification or lag check and notes it as missed:
+  a reader gets `RECONCILE` for either dropped check, rather than `OVERFLOW` for a dropped lag
+  check. Within two periods of losing Read the socket closes: `1008` for a confirmed denial,
+  or `1011` if the timer check is undecided. Each check has at most one period; a slower check
+  counts as undecided and the client must resubscribe. An LDP write also refuses a dot segment around a
+  %-decoded slash (`..%2Fx`). A topic being created is decided as a URI where nothing is,
+  whatever metadata the change kept.
+
+- **sparq-reason (N3):** a quoted formula a backward (`<=`) rule RETURNS now carries the
+  bindings its proof made for it. A formula is opaque to substitution, so a variable the
+  proof produced survived the projection onto the goal — and the substitution that bound it
+  was dropped the moment the projection ended, so the value named a variable nothing would
+  ever bind, and that name — not the term the proof found — became part of the derived
+  fact's term identity, its `why()` string and its `sparq-prov` IRI:
+  `{ ?x :pattern ?f } <= { ( { ?x :p :b } ) list:member ?f }` proved for `:c` returned
+  `{ ?__bw<n>_x :p :b }` where the proof had bound that variable to `:c`, and now returns
+  `{ :c :p :b }`. Only what the PROOF produced is instantiated: a name the caller already
+  binds, and a name the goal itself writes, are the caller's to resolve and are left exactly
+  as they are, so a formula a caller supplies and a formula read from the store come back as
+  they went in. A variable no premise binds keeps its derivation fingerprint, escaped to
+  `__bx<fold>.name` before it enters the top-level fact store or query result. Nested
+  closures preserve only the enclosing live names present in their input formula; names
+  their own proofs mint escape before entering their store. Re-proving the same
+  goal in a later round therefore treats the stored name as an ordinary free variable.
+  Proof-support lookup uses the store's same spelling, preserving `why()` support when
+  a later round re-proves the goal. A quoted
+  formula's own `@forAll` binder is never bound by a proof, so it is untouched. Returned-formula
+  expectations pin the change from a leaked name to the term the proof bound. Backward names
+  use the internal `__bw<fold>.` prefix while their proof is live. For facts retaining
+  an unbound backward name, the changed spelling changes identity keys, `why()` strings
+  and `sparq-prov` IRIs; regenerate persisted lineage for those facts.
+
+- **sparq-reason (N3):** inside a backward (`<=`) proof, a clause, template or pattern that
+  arrives through a VARIABLE — `log:collectAllIn`, `log:forAllIn`, `log:includes`,
+  `log:notIncludes`, `log:supports` — is now resolved and MATCHED as the formula the document
+  configured, instead of being matched with variables in it that nothing could bind. Before
+  this, a containment pattern reached through a variable fell back to the EMPTY pattern unless
+  it was ground AS STORED, which made `log:includes` hold of everything and `log:notIncludes`
+  of nothing; and an aggregation clause was matched with its own variables still free, so it
+  constrained nothing, `log:forAllIn` held VACUOUSLY and fired a rule that must not fire, and
+  `log:collectAllIn` collected against a constraint that was not there. The common
+  "configured pattern" idiom — `:cfg :cl { ?x :type :T }` read through `?cl` and used as a
+  clause — is answered, with the answer a forward rule over the same premise gives.
+
+  Resolution follows a variable's chain until it reaches the VALUE, and then stops. The
+  variables written inside that value belong to it: they are renamed apart under a fresh
+  `__bp.<fold>.` prefix, one prefix per atom evaluation, so names shared between the arriving
+  values of one atom stay shared — `( ?template ?clause ?list )` whose template and clause
+  come from one configured list, and `( ?clause-a ?clause-b )` whose two clauses do. They are
+  never looked up in the live binding: a binding is one flat domain in which a stored
+  formula's own variable and a caller's can be spelled the same, so looking one up would read
+  whichever the document happened to spell, and the answer would turn on a caller's arbitrary
+  choice of variable name. Only the names the ENGINE minted are resolved — a backward
+  application's `__bw<fold>.` renaming, and the `__bp.` names of an outer atom — which is what
+  keeps a clause the rule built out of its own text sharing with the rule that wrote it.
+  The dot in the backward prefix cannot occur in a source variable name. Exact writers
+  give ordinary backward and escaped names legal, bijective spellings across the output
+  document, while retaining the existing refusal for backward copies of universals.
+  Exact serialization borrows one document-wide name plan for each statement and rule,
+  avoiding per-unit copies and discarded local plans. `reason_n3_pass_all` output with
+  unbound backward variables can grow on re-run: written names become ordinary source
+  variables on re-read, so re-derivation can add a distinct formula. This is a second
+  fixpoint exception beside fresh conclusion existentials; fully bound output still
+  reaches a fixpoint. A backward projection past the term-depth limit reports an `n3:`
+  refusal naming backward projection and the nested-container allowance.
+  A free minted name stays shared only if its canonical prefix names a live application
+  whose rule actually renamed that variable. Names from completed producers, padded IDs
+  and other source spellings are renamed apart for each containment match. These free
+  names cannot read unrelated caller bindings during preparation. Aggregation outputs
+  restore their original names, so no local `__bp.` name enters a derived fact. Scoped
+  operators read the registered ancestry, keeping ordinary proof paths to one fingerprint.
+
+  Stopping at the value is also what keeps a quoted formula OPAQUE. A clause written inline is
+  never spliced with the formula a variable beside it is bound to: a stored formula put into
+  an inline clause position stops being a term compared by identity and becomes a structural
+  PATTERN, so `( { :d :has ?f } { :k0 :ok ?f } ) log:forAllIn` would hold of two formulas that
+  are not the same formula. Slots nothing arrived through are untouched — a `{ … }` the rule
+  wrote, a variable with no binding entry (the ordinary spelling of a `collectAllIn`
+  template), anything that is not a variable — as is the SCOPE of an aggregation, which is the
+  data a clause is searched against rather than a pattern that has to match. A quoted
+  formula's own `@forAll` binder is never renamed, and an arriving `@forAll` formula is still
+  refused as an antecedent, because arrival is classified before anything is substituted.
+  Forward rules are unaffected: their atoms are never standardized apart, so nothing arrives
+  through an engine name there, and the as-stored rule below still governs them.
+
+- **sparq-reason (N3):** the projection of a backward proof onto its goal now resolves INSIDE
+  the value each variable lands on, not just up to it. A term a proof bound can itself hold
+  variables the same substitution binds, and stopping at the first value left them in the
+  derived fact: `{ ?s :pat { ?l :p :b } } <= { ( { ?y :q :r } ) list:member ?l . ?s :val ?y }`
+  returned `{ { ?__bw<n>_y :q :r } :p :b }` with `?y` bound all along, and now returns
+  `{ { :v :q :r } :p :b }`. Only names the engine minted are resolved, so a variable written
+  in data or by a caller is left as it is. The descent carries an occurs check and a cycle
+  guard, so a self-referential binding terminates as it did before. It also follows an ALIAS
+  CHAIN wherever it sits, not only inside a quoted formula: one hop of `?a → ?b → :c` leaves
+  `?b` behind, and in a list or a triple term nothing else resolved it, so
+  `{ ( ?x ?y ) :cl ( ?x ) } <= { :seed :value ?y }` asked as `( ?t ?t ) :cl ?cl` derived
+  NOTHING — the projection declined to bind `?cl` and the fact was dropped — where the same
+  position written `{ :a :q ?x }` derived `{ :a :q :c }`. Both now derive the value.
+
+  A binding whose values share subterms is a DAG, and resolving into it builds that DAG's
+  UNFOLDING, which can grow exponentially from a small N3 document. The size is computed
+  from borrowed terms before building, memoized by address and remaining depth and alias
+  allowances. Oversized terms are refused on size; structural nesting uses the run's
+  term-depth allowance, while alias fuel uses the binding length plus one, independently
+  of backward search depth. Excess structural depth fails with a named term-depth refusal
+  even in a positive-only rule. The existing structural bound is unchanged: a parsed-text
+  run allows 128 nested containers, so a fully nested 200-member chain is refused on depth;
+  a 200-member chain within that nesting allowance resolves fully. Ordinary
+  substitution is unchanged — a quoted formula is a value, and a formula a caller passes in
+  still comes back as the caller wrote it.
+
+- **sparq-lws-core (LWS notifications, type index, records):** notifications follow the
+  subscriber's current access. A WebSocket notification the subscriber may no longer read is
+  not sent and decides no close; an access timer (every 30 seconds, `ACCESS_RECHECK`) closes the
+  socket (1008) once read access is gone; a check that cannot be made closes it `1011` (on the
+  timer) or drops the notification and asks a subscriber that may read to reconcile
+  (`1011`) at the next tick. The receive token gates connecting only: an open socket is not
+  closed when it expires, and an expired token never connects again in the process. A webhook
+  subscription decides access before asking whether its topic exists, and a topic being created
+  is decided with nothing read of it. The type index decides read access before anything else is
+  asked of a resource, passes over one the caller may not read as one not there (failing only
+  when a grant names the caller itself), and charges linkset-record names nothing against its
+  budget. A record removal waits for its fence at most as long as for a lock in the request, and
+  in the background for longer each attempt up to the store's call timeout
+  (`STORE_CALL_TIMEOUT`); it keeps the container held until a removal left to settle in the
+  background is settled, and answers `507` when the store refuses it for want of room; a
+  subscription being cancelled hears nothing until it is back in force; a subscription create
+  decides its subscriber's due subscriptions before counting. An LDP write refuses a dot segment
+  a URL normaliser could resolve away (%-decoded, or between backslashes) with `400`; what is
+  stored under one can still be read and deleted.
+
+- **sparq-reason (N3):** with a `{ … }` formula (or `{}`) as the scope, a `log:includes`
+  / `log:notIncludes` / `log:supports` pattern given through a variable DIRECTLY bound to
+  a stored formula that holds no variable at any depth is matched as that formula, as
+  stored (its blank nodes are its existentials), the same as the formula written in the
+  rule; its statements are charged to the round's `max_join_rows` allowance. It was
+  matched as the empty pattern, so `log:includes` held whatever the formula held and
+  `log:notIncludes` never fired. Every other value (a formula holding a variable, a
+  non-formula value, an unbound variable) and every bound pattern with the store as the
+  scope still match as the empty pattern (#6943). Each containment matches its pattern's
+  blank nodes afresh: a witness found by one `log:includes` no longer constrains the next
+  one in the premise. (refs #6936, #6943)
+
+- **sparq-reason (N3):** three more N3 outputs no longer depend on hash-set traversal order,
+  so the same input gives byte-identical labels, proofs and `term_key` / `statement_keys` on
+  every run and every target. A `log:conclusion` / `log:supports` closure's DERIVED rows are
+  sorted into a canonical term order instead of the nested closure's fact-set order (a
+  formula's row order is part of its term identity). The rdf:first/rest cell labels minted
+  when a list value is interned (`_l<k>_<n>`) are numbered by interning every reachable list
+  value up front in that same order, instead of from a counter bumped as the rows arrived.
+  And where a round derives ONE fact several ways — a rule whose conclusion is symmetric or
+  has several triples firing under distinct bindings, two different rules, or the transitivity
+  fast path walking several intermediate paths — the proof step records the derivation with the
+  least premise vector rather than whichever one arrived first, so `why()` names the same
+  supporting facts every run. (refs #6844)
+
+- **sparq-reason (N3):** the backward chainer's freshened application names (`__bw<n>.`) now
+  address the DERIVATION they standardize apart, instead of counting applications. A rule
+  conclusion can bind a goal variable to a quoted formula that still holds that application's
+  renamed variables, and that value reaches a derived fact — so the name was part of the
+  fact's term identity (its `term_key` / `statement_keys`, its `why()` string, its
+  `sparq-prov` IRI) while the counter's value depended on how many applications had run
+  before it, and so on a fact set's traversal order and the hasher's width (native vs
+  `wasm32`). A name is now the FINGERPRINT of the derivation: a 64-bit fold of the evaluation
+  scope, the node's place in the proof tree (the premise-atom index, then the
+  `(rule, conclusion)` site index, plus a scoped operator's clause position) and the goal
+  being proved — folded step by step, each step from the one above it, so neither the name nor
+  the work of building it grows with the depth of the proof. The application uses the
+  internal `__bw<n>.` spelling; the later #6943 correction escapes surviving names to
+  `__bx<n>.` in facts and query output, changing affected identity keys, `why()` strings
+  and provenance IRIs. A name's length does not grow with the depth of the proof.
+  Two derivations that fold alike are refused — the run fails rather than let them share one
+  set of renamed variables, and the table that detects it belongs to the whole top-level run,
+  so a collision between a data closure, a query's own evaluation and a nested
+  `log:conclusion` closure is caught too. Every part a name is built from is registered the
+  same way, the goal included: it enters the name as an INTERNED id, not as a bare fold, so
+  two different goals cannot merge by folding alike, and it is identified from its FULLY
+  RESOLVED form — every variable walked to the end of its binding chain, through lists,
+  triple terms AND quoted formulas — so two goals that differ only past one binding (a
+  repeated query variable aliasing two renamed ones), or only inside a quoted formula whose
+  variable the caller bound and a `log:includes` premise reads, stay two goals instead of
+  merging and losing a row. Two branches that reach the SAME resolved goal do share one
+  renaming: their proofs' formula values are then one term rather than two α-variants, so a
+  query projecting only the proved value can return one row where the counter returned two
+  — the same collapse that makes the #6757 programs saturate. A branch the conclusion
+  projects still gets its own row. Sibling nested closures at one nesting
+  depth are also told apart, by the nested document's canonical key — its `term_key`s folded
+  in explicit `u64` arithmetic, NOT the pointer-width-dependent hash the import-cycle guard
+  uses, so a nested closure's names agree between native and `wasm32` as well. **A run can
+  now be refused for this:** the nodes and identities a run registers are charged to
+  `ClosureLimits::max_join_rows` × `ClosureLimits::max_rounds` — the per-round row allowance
+  times the rounds the run may take, since the tables accumulate over every round — and the
+  entry that would be one too many fails the run with a cut; a `(rule, conclusion)` site is
+  registered only once its conclusion unifies with the goal, so the sites a search rejects
+  cost nothing, and the DEFAULT `max_join_rows` is the unbounded sentinel, so a
+  default-limits run is never refused for it, and an evaluation with no `<=` rule in it
+  registers nothing at all, since no name it could mint would ever rename a variable. The
+  resolution that identifies a goal leaves a variable it is already inside the expansion of
+  as it is — a formula bound to `?x` may name `?x` itself, and that occurrence is the
+  formula's own — so a self-naming formula resolves to a finite term instead of being
+  refused; a goal the resolution does refuse (its depth or its term size) now FAILS the run
+  with that reason, where it used to come back as an empty proof that read as "not
+  provable"; and a site's fingerprint is checked against the run's table before it renames
+  anything, since a fold already held by another key renames the conclusion into names the
+  inherited bindings hold, which fails unification and would otherwise skip the check
+  entirely. Three
+  consequences: a fact carrying
+  a renamed variable has a different identity than before, so regenerate stored `sparq-prov`
+  IRIs for such facts; proofs of different goals keep the distinct values they had, including
+  values inside a quoted formula, which substitution does not reach; and a program whose only
+  round-to-round growth was that counter (the #6757 shape: a backward rule concluding a
+  formula with a variable, a forward rule copying it out) now SATURATES instead of being
+  refused at the closure limit, because re-proving one goal mints one name. A program that
+  diverges by growing its terms is still refused. (#6844)
+
+- **sparq-reason:** `MaterializedN3Graph::new` / `with_limits` now ignore a `base_facts`
+  entry with a variable outside a formula, as `insert` already does, instead of adding it
+  to the base.
+
+- **sparq-reason (N3):** a rule whose existential conclusion contains a quoted formula with
+  variables (e.g. `{ ?x :p :v } => { _:e :q { ?x :r :v } }`) now fires once per distinct
+  binding of those variables. Before, it could fire only once and drop the other bindings'
+  conclusions, so such closures can now be larger and may reach closure limits sooner. (#6749)
+
+- **sparq-reason:** deleting a fact that the rules document itself asserts from a
+  `MaterializedN3Graph` now sticks when the graph re-runs the batch engine (fallback mode),
+  and `why()` no longer cites such a deleted fact as a premise. The re-run took the
+  document's facts from its source text as well as from the graph's base.
 
 - **sparq-policy:** `contains` and `detect_conflicts` now prove containment and certain
   overlap through `odrl:and` / `odrl:or` / `odrl:xone` compound constraints where the
@@ -1010,7 +2183,9 @@ reproduce):
   single-pattern/FILTER comparisons short-circuit via index range-counting and are excluded
   from the claims above.
 
-[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/sparq-org/sparq/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/sparq-org/sparq/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/sparq-org/sparq/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/sparq-org/sparq/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/sparq-org/sparq/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/sparq-org/sparq/compare/v0.1.3...v0.1.4

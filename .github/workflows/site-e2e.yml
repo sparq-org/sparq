@@ -60,6 +60,8 @@ concurrency:
 
 jobs:
   site-e2e:
+    # Off draft PR heads: ready_for_review runs this lane on the head that will merge.
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: lint + unit + zk-prewarm smoke
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -77,7 +79,7 @@ jobs:
       # site member's dependency closure FROM the root lock (it does NOT run sibling members'
       # lifecycle scripts — verified: js/'s wasm `prepare` is not triggered. Rust is provisioned
       # separately below only for the native sparq-policy parity fixture; wasm-pack is not needed.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           cache: npm

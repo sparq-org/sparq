@@ -5,14 +5,16 @@ use crate::model::{
     sh, Component, ComponentDef, ComponentMeta, PreparedComponentValidator, ShapesModel, Target,
 };
 use crate::path::{Path, PathIds};
-use crate::report::{ShapeDiagnostic, ValidationResult};
-use crate::sparql::{ComponentResultFields, PreparedValidator};
+use crate::report::{SeverityPolicy, ShapeDiagnostic, ValidationResult};
+use crate::sparql::{BatchedSparqlResult, ComponentResultFields, PreparedValidator};
 use crate::view::GraphView;
 use oxrdf::{Literal, Term};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, split_lang_dir, Id, TermParts};
-use sparq_core::Graph;
+use sparq_core::parse_xsd_f64;
 use sparq_core::temporal::ExactTemporal;
+use sparq_core::Graph;
+use sparq_substrate::numeric::{cmp_decimal_parts, parse_xsd_f32};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -107,8 +109,9 @@ pub(crate) fn with_id_fastpath_disabled<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn validate_graph(
     data: &Graph,
     shapes: &ShapesModel,
+    severity: SeverityPolicy,
 ) -> (Vec<ValidationResult>, Vec<ShapeDiagnostic>) {
-    let mut v = Validator::new(data, shapes);
+    let mut v = Validator::new(data, shapes, severity);
     let mut out = Vec::new();
     for &sid in &shapes.targeted {
         // (sq-7d3dj.33.1) Enumerate this shape's focus nodes ONCE, then
@@ -118,15 +121,15 @@ pub(crate) fn validate_graph(
         // drains the primed per-focus results; a non-batchable constraint or a
         // nested/data-graph focus falls back to the per-focus path unchanged.
         let foci = v.focus_nodes(sid);
-        v.prime_sparql_batch(sid, &foci);
-        // (sq-7d3dj.33.5) If the shape has a SPARQL node expression
-        // (`sh:values [ sh:select … ]` / `[ sh:sparqlExpr … ]`), batch-evaluate it
-        // over ALL focus nodes in one query execution and cache the result map so
-        // `validate_shape` drains it per focus instead of re-running per focus node.
-        if let Some(idx) = v.shapes.shapes[sid].value_expr {
-            let data = v.data.graph();
-            let map = v.shapes.select_exprs[idx].eval_batch(data, &foci);
-            v.node_expr_cache = Some((sid, map));
+        let shape = &shapes.shapes[sid];
+        if !v.has_shape_conditions(sid) {
+            v.prime_sparql_batch(sid, &foci);
+            // Batch SPARQL value expressions over the same unconditional focus set.
+            if let Some(idx) = shape.value_expr {
+                let data = v.data.graph();
+                let map = shapes.select_exprs[idx].eval_batch(data, &foci);
+                v.node_expr_cache = Some((sid, map));
+            }
         }
         for focus in &foci {
             v.validate_shape(sid, focus, &mut out);
@@ -148,8 +151,12 @@ pub(crate) fn validate_graph(
 /// enumeration the real validation walk uses (plus the `sh:shape` data-graph
 /// targets), so it stays in lock-step with validation, including the SHACL-1.2
 /// data-dependent targets (`sh:targetWhere` / SPARQL-valued `sh:targetNode`).
-pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
-    let mut v = Validator::new(data, shapes);
+pub(crate) fn count_focus_nodes(
+    data: &Graph,
+    shapes: &ShapesModel,
+    severity: SeverityPolicy,
+) -> usize {
+    let mut v = Validator::new(data, shapes, severity);
     let mut all: Vec<Term> = Vec::new();
     for &sid in &shapes.targeted {
         all.extend(v.focus_nodes(sid));
@@ -166,15 +173,53 @@ pub(crate) fn count_focus_nodes(data: &Graph, shapes: &ShapesModel) -> usize {
 
 /// (sq-d1dw, `shacl-af`) True iff `node` conforms to the shape `sid`
 /// over `data` — i.e. validating `node` against that shape (as a standalone
-/// focus node, ignoring the shape's own targets) produces no results. The
-/// SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
+/// focus node, ignoring the shape's own targets) produces no disallowed results.
+/// The SHACL-AF rules module uses this to evaluate `sh:condition` gating: a rule
 /// fires for a focus node only when it conforms to every condition shape. Reuses
 /// the full constraint validator (Core + sh:sparql + nested shapes), so a
-/// condition may be any shape. Gated to the feature so it adds nothing when off.
+/// condition may be any shape. Node expressions also use this validation primitive.
+pub(crate) fn conforms_node(
+    data: &Graph,
+    shapes: &ShapesModel,
+    sid: usize,
+    node: &Term,
+    severity: SeverityPolicy,
+) -> bool {
+    Validator::new(data, shapes, severity).conforms(node, sid) == Conformance::Conforms
+}
+
 #[cfg(feature = "shacl-af")]
-pub(crate) fn conforms_node(data: &Graph, shapes: &ShapesModel, sid: usize, node: &Term) -> bool {
-    let mut v = Validator::new(data, shapes);
-    v.conforms(node, sid)
+pub(crate) fn conditions_met(
+    data: &Graph,
+    shapes: &ShapesModel,
+    conditions: &[usize],
+    focus: &Term,
+    severity: SeverityPolicy,
+) -> bool {
+    conditions.is_empty()
+        || Validator::new(data, shapes, severity).meets_conditions(conditions, focus, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conformance {
+    Conforms,
+    Nonconforming,
+    Failed,
+}
+
+/// Check every member so a processing failure surfaces even after the number
+/// of conforming members can no longer change a logical constraint's verdict.
+fn count_conforming(checks: impl Iterator<Item = Conformance>) -> Option<usize> {
+    let mut count = 0;
+    let mut failed = false;
+    for check in checks {
+        match check {
+            Conformance::Conforms => count += 1,
+            Conformance::Nonconforming => {}
+            Conformance::Failed => failed = true,
+        }
+    }
+    (!failed).then_some(count)
 }
 
 /// (sq-7d3dj.33.4) The value nodes of one (shape, focus) validation, in
@@ -218,13 +263,13 @@ struct ClassClosure {
 struct Validator<'a> {
     data: GraphView<'a>,
     shapes: &'a ShapesModel,
+    severity: SeverityPolicy,
     /// (focus, shape) pairs currently being validated — the recursion guard for
     /// cyclic sh:node / sh:property references (re-entry counts as conforming).
     stack: Vec<(Term, usize)>,
-    /// `(focus, shape) → bool` conformance memo, indexed by shape id. Only
-    /// CONTEXT-FREE results are stored — see [`conforms`](Validator::conforms)
-    /// for the cycle rule that keeps this sound under the recursion guard.
-    memo: Vec<FxHashMap<Term, bool>>,
+    /// Conformance memo, indexed by shape id. Stores only completed checks
+    /// independent of the call stack. See [`Self::conforms_at`].
+    memo: Vec<FxHashMap<Term, Conformance>>,
     /// The lowest stack depth the recursion guard re-entered since the current
     /// `conforms` frame was pushed (`usize::MAX` = none). A frame may be
     /// memoised only if no re-entry pointed BELOW it.
@@ -240,6 +285,9 @@ struct Validator<'a> {
     /// (the constraint needs every target node of the shape, but is evaluated once
     /// per focus node — compute the target scan once).
     uvf_targets: FxHashMap<usize, Vec<Term>>,
+    /// Each numeric `sh:min/max{In,Ex}clusive` bound, read once per run and keyed by
+    /// `(shape id, component index)`; `None` for a non-numeric bound.
+    num_bounds: FxHashMap<(usize, usize), Option<Rc<NumBound>>>,
     /// (sq-lz99x) Non-fatal author-time diagnostics for constraints
     /// that were SKIPPED because they could not be evaluated (currently: an
     /// uncompilable `sh:pattern` regex). De-duplicated per (shape, pattern, flags)
@@ -258,7 +306,7 @@ struct Validator<'a> {
     /// [`Validator::eval_sparql`], replacing the O(N_focus)-query per-focus loop.
     /// A `(sid, idx)` absent here (a non-batchable constraint, or a shape validated
     /// outside the top-level targeted loop) falls back to the per-focus path.
-    sparql_batch: FxHashMap<(usize, usize), FxHashMap<Term, Vec<ValidationResult>>>,
+    sparql_batch: FxHashMap<(usize, usize), FxHashMap<Term, BatchedSparqlResult>>,
     /// (sq-7d3dj.33.5) Pre-computed node-expression value-node map.
     /// Set to `Some((sid, map))` by [`validate_graph`] before iterating over a
     /// shape's focus nodes when the shape carries `sh:values [ sh:select … ]` /
@@ -271,11 +319,11 @@ struct Validator<'a> {
     /// so the per-focus walk never re-hashes a predicate IRI string.
     compiled_paths: Vec<Option<PathIds>>,
     /// (sq-7d3dj.33.4) Id-keyed layer over [`Self::memo`]: `(focus id,
-    /// shape) → bool` conformance, so the hot `sh:node` route (`conforms_id`)
+    /// shape) → Conformance`, so the hot `sh:node` route (`conforms_id`)
     /// resolves a memo hit from a u32 hash without materialising the focus term.
     /// An entry is stored ONLY when the Term-keyed memo stored one (the same
     /// context-free rule — see [`Validator::conforms`]).
-    memo_ids: Vec<FxHashMap<Id, bool>>,
+    memo_ids: Vec<FxHashMap<Id, Conformance>>,
     /// (sq-j9hls) Predicate ids of `rdf:type` / `rdfs:subClassOf` in
     /// the data dictionary (`None` = absent → no typed instances / no subclass
     /// edges), resolved once so the id-level class-instance checks and the
@@ -303,7 +351,7 @@ impl<'a> Validator<'a> {
     /// `validate_graph` / `count_focus_nodes` / `conforms_node`): builds the empty
     /// caches and eagerly compiles every shape's `sh:path` to its id-level form
     /// (cheap — shapes graphs are small; the data graph never mutates under `'a`).
-    fn new(data: &'a Graph, shapes: &'a ShapesModel) -> Self {
+    fn new(data: &'a Graph, shapes: &'a ShapesModel, severity: SeverityPolicy) -> Self {
         let view = GraphView::new(data);
         let compiled_paths = shapes
             .shapes
@@ -333,11 +381,13 @@ impl<'a> Validator<'a> {
         Validator {
             data: view,
             shapes,
+            severity,
             stack: Vec::new(),
             memo: vec![FxHashMap::default(); shapes.shapes.len()],
             min_reentry: usize::MAX,
             regexes: FxHashMap::default(),
             uvf_targets: FxHashMap::default(),
+            num_bounds: FxHashMap::default(),
             diagnostics: Vec::new(),
             active_meta: None,
             sparql_batch: FxHashMap::default(),
@@ -399,7 +449,7 @@ impl<'a> Validator<'a> {
         }
         candidates
             .into_iter()
-            .filter(|n| self.conforms(n, inner))
+            .filter(|n| self.conforms(n, inner) == Conformance::Conforms)
             .collect()
     }
 
@@ -429,8 +479,8 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// True iff `node` produces no results against `shape` (conformance
-    /// checking), memoised per `(focus, shape)` pair — shared shapes reached
+    /// Checks `node` against `shape` under the validator's severity policy.
+    /// Completed checks are memoised per `(focus, shape)` pair — shared shapes reached
     /// through several routes (sh:and members, a sh:node target re-visited per
     /// value, …) validate once.
     ///
@@ -444,19 +494,39 @@ impl<'a> Validator<'a> {
     /// re-entry pointed below that frame. A frame that closes its own cycle
     /// (re-entry at exactly its depth) is still memoisable — re-running it
     /// from an empty stack reproduces the same self-referential assumption.
-    fn conforms(&mut self, node: &Term, sid: usize) -> bool {
+    fn conforms(&mut self, node: &Term, sid: usize) -> Conformance {
         self.conforms_at(node, None, sid)
+    }
+
+    fn has_shape_conditions(&self, sid: usize) -> bool {
+        // Shape-owned conditions are a SHACL 1.2 feature. Rule-owned conditions
+        // are evaluated separately by the rule executors.
+        matches!(self.severity, SeverityPolicy::Shacl12)
+            && !self.shapes.shapes[sid].conditions.is_empty()
+    }
+
+    fn meets_conditions(
+        &mut self,
+        conditions: &[usize],
+        focus: &Term,
+        focus_id: Option<Option<Id>>,
+    ) -> bool {
+        count_conforming(
+            conditions
+                .iter()
+                .map(|&condition| self.conforms_at(focus, focus_id, condition)),
+        ) == Some(conditions.len())
     }
 
     /// (sq-7d3dj.33.4) [`Self::conforms`] with an optional focus-id hint
     /// forwarded to [`Self::validate_shape_at`] (see there); the recursion-guard /
     /// memo logic is unchanged.
-    fn conforms_at(&mut self, node: &Term, node_id: Option<Option<Id>>, sid: usize) -> bool {
+    fn conforms_at(&mut self, node: &Term, node_id: Option<Option<Id>>, sid: usize) -> Conformance {
         if let Some(i) = self.stack.iter().position(|(n, s)| n == node && *s == sid) {
             // Recursive re-entry: treat as conforming, and record how deep the
             // cycle reaches so the frames above it skip the memo.
             self.min_reentry = self.min_reentry.min(i);
-            return true;
+            return Conformance::Conforms;
         }
         if let Some(&cached) = self.memo[sid].get(node) {
             return cached;
@@ -465,16 +535,27 @@ impl<'a> Validator<'a> {
         let saved = std::mem::replace(&mut self.min_reentry, usize::MAX);
         self.stack.push((node.clone(), sid));
         let mut tmp = Vec::new();
+        let failures_before = crate::functions::failure_count();
         self.validate_shape_at(sid, node, node_id, &mut tmp);
         self.stack.pop();
-        let ok = tmp.is_empty();
-        if self.min_reentry >= depth {
-            // No re-entry escaped below this frame: the result is context-free.
-            self.memo[sid].insert(node.clone(), ok);
-        }
         // Propagate cycle reach to the enclosing frame.
-        self.min_reentry = saved.min(self.min_reentry);
-        ok
+        let reentry = self.min_reentry;
+        self.min_reentry = saved.min(reentry);
+        if crate::functions::failure_count() != failures_before {
+            return Conformance::Failed;
+        }
+        let outcome = if self
+            .severity
+            .conforms(&tmp, self.shapes.conformance_disallows())
+        {
+            Conformance::Conforms
+        } else {
+            Conformance::Nonconforming
+        };
+        if reentry >= depth {
+            self.memo[sid].insert(node.clone(), outcome);
+        }
+        outcome
     }
 
     /// (sq-7d3dj.33.4) Id-keyed [`Self::conforms`] — the hot `sh:node`
@@ -483,16 +564,16 @@ impl<'a> Validator<'a> {
     /// `conforms` (which owns the recursion guard + memo rule), and mirrors the
     /// verdict into `memo_ids` ONLY when the Term-keyed memo stored it — the same
     /// context-free rule, so the two memos never disagree.
-    fn conforms_id(&mut self, id: Id, sid: usize) -> bool {
+    fn conforms_id(&mut self, id: Id, sid: usize) -> Conformance {
         if let Some(&cached) = self.memo_ids[sid].get(&id) {
             return cached;
         }
         let term = self.data.term_of(id);
-        let ok = self.conforms_at(&term, Some(Some(id)), sid);
-        if self.memo[sid].contains_key(&term) {
-            self.memo_ids[sid].insert(id, ok);
+        let outcome = self.conforms_at(&term, Some(Some(id)), sid);
+        if let Some(&cached) = self.memo[sid].get(&term) {
+            self.memo_ids[sid].insert(id, cached);
         }
-        ok
+        outcome
     }
 
     // ---- extended id-level surfaces (sq-j9hls) -------------------------
@@ -732,8 +813,7 @@ impl<'a> Validator<'a> {
         // to `None` before the composite arm's `result()` read it (a silent
         // no-op). Saving the caller's meta here (take: the nested frame starts
         // clean, so an outer override can never leak INTO nested results — those
-        // carry the nested shape's own metas, the reading recorded in
-        // research/shacl12-conformance-gap.md §6) and restoring it on exit lets
+        // carry the nested shape's own metas) and restoring it on exit lets
         // the override survive the recursion for the composite's OWN result.
         let caller_meta = self.active_meta.take();
         #[cfg(test)]
@@ -749,43 +829,56 @@ impl<'a> Validator<'a> {
             Some(f) => f,
             None => self.data.id_of(focus),
         };
-        // (sq-rnkdh) SHACL 1.2 SPARQL-valued value nodes: when the shape
-        // carries `sh:values [ sh:select … ]` / `[ sh:sparqlExpr … ]`, the value
-        // nodes are COMPUTED by the node expression (`$this` = focus node) instead
-        // of derived by traversing `sh:path`. The reported `sh:resultPath` is still
-        // the shape's path (set in `result`), so only the value-node SET changes.
-        let mut values: ValueNodes = match shape.value_expr {
-            Some(idx) => {
-                // (sq-7d3dj.33.5) Use the pre-computed batch map when
-                // available (set by `validate_graph` before the focused shape loop);
-                // fall back to per-focus eval for nested/data-graph shapes.
-                let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
-                    if *csid == sid {
-                        map.get(focus).cloned()
-                    } else {
-                        None
-                    }
-                });
-                ValueNodes::Terms(crate::view::dedup(cached.unwrap_or_else(|| {
-                    shapes.select_exprs[idx].eval(self.data.graph(), focus)
-                })))
+        if let Some(idx) = shape.deactivated_expr {
+            let deactivated = shapes.select_exprs[idx].eval(self.data.graph(), focus);
+            if matches!(deactivated.as_slice(), [Term::Literal(l)]
+                if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" && matches!(l.value(), "true" | "1"))
+            {
+                self.active_meta = caller_meta;
+                return;
             }
-            None => match &shape.path {
-                Some(path) => match (&self.compiled_paths[sid], fid) {
-                    // Id fast path: walk the compiled path over ids.
-                    (Some(pids), Some(f)) => {
-                        #[cfg(test)]
-                        IDFAST_WALKS.with(|c| c.set(c.get() + 1));
-                        ValueNodes::Ids(pids.values_ids(&self.data, f))
-                    }
-                    _ => ValueNodes::Terms(path.values(&self.data, focus)),
-                },
-                // The focus node itself. Kept as the caller's EXACT term (never
-                // round-tripped through the dictionary), so a focus originating
-                // outside the data graph is reported verbatim.
-                None => ValueNodes::Terms(vec![focus.clone()]),
+        }
+        if self.has_shape_conditions(sid)
+            && !self.meets_conditions(&shape.conditions, focus, Some(fid))
+        {
+            self.active_meta = caller_meta;
+            return;
+        }
+        let mut values = match &shape.path {
+            Some(path) => match (&self.compiled_paths[sid], fid) {
+                (Some(pids), Some(f)) => {
+                    #[cfg(test)]
+                    IDFAST_WALKS.with(|c| c.set(c.get() + 1));
+                    ValueNodes::Ids(pids.values_ids(&self.data, f))
+                }
+                _ => ValueNodes::Terms(path.values(&self.data, focus)),
             },
+            None => ValueNodes::Terms(vec![focus.clone()]),
         };
+        if shape.value_expr.is_some()
+            || shape.value_constant.is_some()
+            || shape.default_expr.is_some()
+            || shape.default_constant.is_some()
+        {
+            let mut terms = values.materialize(&self.data).to_vec();
+            if let Some(idx) = shape.value_expr {
+                let cached = self.node_expr_cache.as_ref().and_then(|(csid, map)| {
+                    (*csid == sid).then(|| map.get(focus).cloned()).flatten()
+                });
+                terms
+                    .extend(cached.unwrap_or_else(|| {
+                        shapes.select_exprs[idx].eval(self.data.graph(), focus)
+                    }));
+            }
+            terms.extend(shape.value_constant.iter().cloned());
+            if terms.is_empty() {
+                terms.extend(shape.default_constant.iter().cloned());
+                if let Some(idx) = shape.default_expr {
+                    terms.extend(shapes.select_exprs[idx].eval(self.data.graph(), focus));
+                }
+            }
+            values = ValueNodes::Terms(crate::view::dedup(terms));
+        }
         // (sq-pb0wm) Per-constraint-statement RDF-1.2 reified-annotation
         // overrides, PARALLEL to `components`. A `{| sh:deactivated true |}` on a
         // single constraint statement suppresses ONLY that occurrence (the shape
@@ -1020,7 +1113,7 @@ impl<'a> Validator<'a> {
                 }
                 Component::Node(inner) => {
                     for &v in ids {
-                        if !self.conforms_id(v, *inner) {
+                        if self.conforms_id(v, *inner) == Conformance::Nonconforming {
                             out.push(self.result(
                                 sid,
                                 focus,
@@ -1178,7 +1271,7 @@ impl<'a> Validator<'a> {
                         }
                         if let TermParts::Lit {
                             lang: Some(slot), ..
-                        } = g.graph().dict.term_parts(v)
+                        } = g.graph().dict().term_parts(v)
                         {
                             let (tag, dir) = split_lang_dir(slot);
                             let key = match dir {
@@ -1332,6 +1425,7 @@ impl<'a> Validator<'a> {
             }
             Component::MinExclusive(b) => self.range(
                 sid,
+                comp_idx,
                 focus,
                 values,
                 b,
@@ -1341,6 +1435,7 @@ impl<'a> Validator<'a> {
             ),
             Component::MinInclusive(b) => self.range(
                 sid,
+                comp_idx,
                 focus,
                 values,
                 b,
@@ -1350,6 +1445,7 @@ impl<'a> Validator<'a> {
             ),
             Component::MaxExclusive(b) => self.range(
                 sid,
+                comp_idx,
                 focus,
                 values,
                 b,
@@ -1359,6 +1455,7 @@ impl<'a> Validator<'a> {
             ),
             Component::MaxInclusive(b) => self.range(
                 sid,
+                comp_idx,
                 focus,
                 values,
                 b,
@@ -1585,11 +1682,19 @@ impl<'a> Validator<'a> {
                 }
             }
             // (sq-sx15d) `sh:someValue` (SHACL 1.2) — EXISTENTIAL: at
-            // least one value node must conform to the nested shape. One result on
-            // the focus/path (NO sh:value) when NONE conform. An empty value set
-            // also fails (no value can satisfy the existential).
+            // least one value node must conform to the nested shape. If none do,
+            // propagate processing failures or report a violation on the focus/path.
             Component::SomeValue(inner) => {
-                if !values.iter().any(|v| self.conforms(v, *inner)) {
+                let mut failures = Vec::new();
+                for v in values {
+                    let (outcome, mut candidate_failures) =
+                        crate::functions::capture_failures(|| self.conforms(v, *inner));
+                    if outcome == Conformance::Conforms {
+                        return;
+                    }
+                    failures.append(&mut candidate_failures);
+                }
+                if failures.is_empty() {
                     out.push(self.result(
                         sid,
                         focus,
@@ -1597,6 +1702,10 @@ impl<'a> Validator<'a> {
                         "SomeValueConstraintComponent",
                         "No value node conforms to the sh:someValue shape".into(),
                     ));
+                } else {
+                    for failure in &failures {
+                        crate::functions::record_failure(failure);
+                    }
                 }
             }
             // (sq-sx15d) `sh:singleLine true` (SHACL 1.2) — each string
@@ -1622,9 +1731,17 @@ impl<'a> Validator<'a> {
             // be the named class or a transitive `rdfs:subClassOf`-descendant of it
             // (reuses the `sh:class` subclass closure).
             Component::RootClass(cls) => {
-                let closure = self.data.subclass_closure(cls);
+                let classes = if matches!(cls, Term::BlankNode(_)) {
+                    GraphView::new(&self.shapes.source).list(cls)
+                } else {
+                    vec![cls.clone()]
+                };
+                let closure: FxHashSet<Term> = classes
+                    .iter()
+                    .flat_map(|c| self.data.subclass_closure(c))
+                    .collect();
                 for v in values {
-                    if !closure.contains(v) {
+                    if !matches!(v, Term::NamedNode(_)) || !closure.contains(v) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1637,7 +1754,7 @@ impl<'a> Validator<'a> {
             }
             Component::Not(inner) => {
                 for v in values {
-                    if self.conforms(v, *inner) {
+                    if self.conforms(v, *inner) == Conformance::Conforms {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1650,7 +1767,8 @@ impl<'a> Validator<'a> {
             }
             Component::And(ids) => {
                 for v in values {
-                    if !ids.iter().all(|&s| self.conforms(v, s)) {
+                    let count = count_conforming(ids.iter().map(|&s| self.conforms(v, s)));
+                    if count.is_some_and(|n| n != ids.len()) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1663,7 +1781,7 @@ impl<'a> Validator<'a> {
             }
             Component::Or(ids) => {
                 for v in values {
-                    if !ids.iter().any(|&s| self.conforms(v, s)) {
+                    if count_conforming(ids.iter().map(|&s| self.conforms(v, s))) == Some(0) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1676,8 +1794,8 @@ impl<'a> Validator<'a> {
             }
             Component::Xone(ids) => {
                 for v in values {
-                    let n = ids.iter().filter(|&&s| self.conforms(v, s)).count();
-                    if n != 1 {
+                    let count = count_conforming(ids.iter().map(|&s| self.conforms(v, s)));
+                    if let Some(n) = count.filter(|&n| n != 1) {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1690,7 +1808,7 @@ impl<'a> Validator<'a> {
             }
             Component::Node(inner) => {
                 for v in values {
-                    if !self.conforms(v, *inner) {
+                    if self.conforms(v, *inner) == Conformance::Nonconforming {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1719,13 +1837,16 @@ impl<'a> Validator<'a> {
                         Some(p) => self.reifiers_of(focus, p, v),
                         None => Vec::new(),
                     };
-                    let conforms = if reifiers.is_empty() {
-                        // No reifier: conforms unless reification is required.
-                        !*required
+                    let violations = if reifiers.is_empty() {
+                        Some(usize::from(*required))
                     } else {
-                        reifiers.iter().all(|r| self.conforms(r, *inner))
+                        count_conforming(reifiers.iter().map(|r| self.conforms(r, *inner)))
+                            .map(|n| reifiers.len() - n)
                     };
-                    if !conforms {
+                    let Some(violations) = violations else {
+                        continue;
+                    };
+                    for _ in 0..violations {
                         out.push(self.result(
                             sid,
                             focus,
@@ -1750,9 +1871,14 @@ impl<'a> Validator<'a> {
                         self.min_reentry = self.min_reentry.min(i);
                         continue;
                     }
+                    let first_result = out.len();
+                    let failures_before = crate::functions::failure_count();
                     self.stack.push((v.clone(), *child));
                     self.validate_shape(*child, v, out);
                     self.stack.pop();
+                    if crate::functions::failure_count() != failures_before {
+                        out.truncate(first_result);
+                    }
                 }
             }
             Component::Qualified {
@@ -1762,13 +1888,20 @@ impl<'a> Validator<'a> {
                 disjoint,
                 siblings,
             } => {
-                let count = values
-                    .iter()
-                    .filter(|v| {
-                        self.conforms(v, *shape)
-                            && (!disjoint || !siblings.iter().any(|&s| self.conforms(v, s)))
-                    })
-                    .count() as u64;
+                let count =
+                    count_conforming(values.iter().map(|v| match self.conforms(v, *shape) {
+                        Conformance::Conforms if *disjoint => {
+                            match count_conforming(siblings.iter().map(|&s| self.conforms(v, s))) {
+                                Some(0) => Conformance::Conforms,
+                                Some(_) => Conformance::Nonconforming,
+                                None => Conformance::Failed,
+                            }
+                        }
+                        outcome => outcome,
+                    }));
+                let Some(count) = count.map(|n| n as u64) else {
+                    return;
+                };
                 if let Some(min) = min {
                     if count < *min {
                         // (sq-7os4t) A Qualified component merges
@@ -1914,17 +2047,28 @@ impl<'a> Validator<'a> {
             Component::MemberShape(member) => {
                 for v in values {
                     let members = self.data.list_strict(v);
+                    let failures_before = crate::functions::failure_count();
                     // Collect per-member sub-results before any top-level push, so
                     // the borrow of `self` for `member_details` is released first.
                     let details: Vec<ValidationResult> = match &members {
                         None => Vec::new(), // not a SHACL list — no members
                         Some(ms) => ms
                             .iter()
-                            .flat_map(|m| self.member_details(m, *member))
+                            .filter_map(|m| {
+                                let results = self.member_details(m, *member);
+                                (!self
+                                    .severity
+                                    .conforms(&results, self.shapes.conformance_disallows()))
+                                .then_some(results)
+                            })
+                            .flatten()
                             .collect(),
                     };
+                    if crate::functions::failure_count() != failures_before {
+                        continue;
+                    }
                     // Violation iff the value is not a well-formed list, or any
-                    // member produced a (detail) result.
+                    // member produced a disallowed result.
                     if members.is_none() || !details.is_empty() {
                         let mut r = self.result(
                             sid,
@@ -2020,12 +2164,7 @@ impl<'a> Validator<'a> {
                     }
                 }
             }
-            // (sq-vg3y) `sh:uniqueValuesFor` (SHACL-1.2): the values of the
-            // listed properties of a value node must be unique across ALL target
-            // nodes of the shape. For each value node V that shares the exact same
-            // value-set (for every listed property) with another target node Other,
-            // one result with Other as sh:value. No result if V has no values for
-            // ANY of the properties.
+            // One result per value node with a duplicated key, without sh:value.
             Component::UniqueValuesFor(props) => {
                 self.eval_unique_values_for(sid, focus, values, props, out)
             }
@@ -2062,7 +2201,16 @@ impl<'a> Validator<'a> {
                 let data = self.data.graph();
                 let expr = &self.shapes.expressions[*idx];
                 for v in values {
-                    let result = crate::rules::eval_parsed_expr(data, self.shapes, expr, v);
+                    let result = expr.eval(
+                        data,
+                        &self.data,
+                        self.shapes,
+                        focus,
+                        &[("value".to_string(), vec![v.clone()])]
+                            .into_iter()
+                            .collect(),
+                        self.severity,
+                    );
                     if !crate::rules::is_true_result(&result) {
                         out.push(self.result(
                             sid,
@@ -2089,8 +2237,13 @@ impl<'a> Validator<'a> {
                     let data = self.data.graph();
                     let expr = &self.shapes.expressions[*idx];
                     for v in values {
-                        let shape_terms =
-                            crate::rules::eval_parsed_expr(data, self.shapes, expr, v);
+                        let shape_terms = crate::rules::eval_parsed_expr(
+                            data,
+                            self.shapes,
+                            expr,
+                            v,
+                            self.severity,
+                        );
                         // Resolve each computed shape term to a parsed shape id. An
                         // unparsed term (no such shape) is skipped — lenient, per
                         // this crate's policy.
@@ -2103,7 +2256,7 @@ impl<'a> Validator<'a> {
                 }
                 for (v, sids) in checks {
                     for s in sids {
-                        if !self.conforms(&v, s) {
+                        if self.conforms(&v, s) == Conformance::Nonconforming {
                             out.push(
                                 self.result(
                                     sid,
@@ -2155,7 +2308,11 @@ impl<'a> Validator<'a> {
             source_constraint: Some(constraint.node.clone()),
             source_component: sh("SPARQLConstraintComponent"),
             severity,
-            messages: shape.messages.clone(),
+            messages: if fields.messages.is_empty() {
+                shape.messages.clone()
+            } else {
+                fields.messages
+            },
             default_message: fields.default_message,
             details: Vec::new(),
         }
@@ -2224,15 +2381,21 @@ impl<'a> Validator<'a> {
         // top-level targeted case). Every focus covered by the batch has an entry —
         // even with zero violations — so a `Some(_)` here means "already computed",
         // never "not yet run"; we must not fall through and re-execute per-focus.
-        if let Some(per_focus) = self.sparql_batch.get(&(sid, idx)) {
-            if let Some(results) = per_focus.get(focus) {
-                out.extend(results.iter().cloned());
-                return;
+        let constraint = &self.shapes.sparql[idx];
+        if let Some(batch) = self
+            .sparql_batch
+            .get(&(sid, idx))
+            .and_then(|per_focus| per_focus.get(focus))
+        {
+            // Record failures in the scope that consumes the batch entry.
+            for _ in 0..batch.failures {
+                crate::functions::record_failure(&constraint.node);
             }
+            out.extend(batch.results.iter().cloned());
+            return;
         }
         // Per-focus fallback: a non-batchable constraint, a focus outside the primed
         // set (a nested / `sh:shape` data-graph validation), or a single-focus shape.
-        let constraint = &self.shapes.sparql[idx];
         if constraint.deactivated {
             return;
         }
@@ -2280,7 +2443,7 @@ impl<'a> Validator<'a> {
                 None => return, // no usable validator for this shape kind (lenient)
             },
         };
-        let message = validator.message.clone();
+        let messages = validator.messages.clone();
         let component_iri = match &comp.node {
             Term::NamedNode(n) => n.as_str().to_string(),
             // A blank-node component has no IRI for sh:sourceConstraintComponent;
@@ -2290,12 +2453,11 @@ impl<'a> Validator<'a> {
 
         // Parameter pre-bindings, common to every value node / the SELECT run.
         // `$paramName` ← bound arg; absent optionals contribute no binding.
-        let mut param_bindings: Vec<(String, Term)> = Vec::with_capacity(args.len());
-        for (p, arg) in comp.parameters.iter().zip(args.iter()) {
-            if let Some(term) = arg {
-                param_bindings.push((p.var.clone(), term.clone()));
-            }
-        }
+        let param_bindings = comp
+            .parameters
+            .iter()
+            .zip(args.iter())
+            .filter_map(|(p, arg)| arg.as_ref().map(|term| (p.var.as_str(), term)));
         // `$PATH` (SHACL §6.3): a property PATH, not a term, so it cannot ride the
         // VALUES table the `$this`/`$value`/`$paramName` bindings use. Instead the
         // chosen validator is RE-PARSED per property shape with the path's SPARQL
@@ -2314,17 +2476,15 @@ impl<'a> Validator<'a> {
                 // violation reported on that value (SHACL §6.3).
                 for v in values {
                     let mut bindings: Vec<(&str, &Term)> = vec![("this", focus), ("value", v)];
-                    for (name, term) in &param_bindings {
-                        bindings.push((name.as_str(), term));
+                    for (name, term) in param_bindings.clone() {
+                        bindings.push((name, term));
                     }
                     if crate::sparql::ask_violates(query, data, &bindings) {
-                        let default_message = match &message {
-                            // {$param}/{$value}/{$this} substitution from the pre-bound terms.
-                            Some(tpl) => crate::sparql::substitute_bindings(tpl, &bindings),
-                            None => format!(
-                                "Value does not satisfy constraint component <{component_iri}>"
-                            ),
-                        };
+                        let result_messages =
+                            crate::sparql::substitute_message_bindings(&messages, &bindings);
+                        let default_message = format!(
+                            "Value does not satisfy constraint component <{component_iri}>"
+                        );
                         out.push(ValidationResult {
                             focus_node: focus.clone(),
                             path: shape_path.clone(),
@@ -2335,7 +2495,11 @@ impl<'a> Validator<'a> {
                             source_constraint: None,
                             source_component: component_iri.clone(),
                             severity: severity.clone(),
-                            messages: shape_messages.clone(),
+                            messages: if result_messages.is_empty() {
+                                shape_messages.clone()
+                            } else {
+                                result_messages
+                            },
                             default_message,
                             details: Vec::new(),
                         });
@@ -2345,15 +2509,15 @@ impl<'a> Validator<'a> {
             PreparedValidator::Select(query) => {
                 // One SELECT per focus node; each solution is a violation.
                 let mut bindings: Vec<(&str, &Term)> = vec![("this", focus)];
-                for (name, term) in &param_bindings {
-                    bindings.push((name.as_str(), term));
+                for (name, term) in param_bindings {
+                    bindings.push((name, term));
                 }
                 crate::sparql::select_validate(
                     query,
                     data,
                     focus,
                     &bindings,
-                    message.as_deref(),
+                    &messages,
                     |fields: ComponentResultFields| ValidationResult {
                         focus_node: fields.focus,
                         path: fields.path.or_else(|| shape_path.clone()),
@@ -2364,7 +2528,11 @@ impl<'a> Validator<'a> {
                         source_constraint: None,
                         source_component: component_iri.clone(),
                         severity: severity.clone(),
-                        messages: shape_messages.clone(),
+                        messages: if fields.messages.is_empty() {
+                            shape_messages.clone()
+                        } else {
+                            fields.messages
+                        },
                         default_message: fields.default_message,
                         details: Vec::new(),
                     },
@@ -2401,10 +2569,7 @@ impl<'a> Validator<'a> {
         allowed.into_iter().collect()
     }
 
-    /// (sq-vg3y) `sh:uniqueValuesFor` evaluation: for each value node V
-    /// (with at least one value across the listed properties), report each OTHER
-    /// target node of this shape that has the exact same per-property value sets as
-    /// V (with that other node as `sh:value`, V's focus as `sh:focusNode`).
+    /// Compare each value node's exact key against the shape's target nodes.
     fn eval_unique_values_for(
         &mut self,
         sid: usize,
@@ -2420,23 +2585,17 @@ impl<'a> Validator<'a> {
             if sig_v.iter().all(|s| s.is_empty()) {
                 continue; // V has no values for any property — never a violation
             }
-            for other in &targets {
-                if other == v {
-                    continue;
-                }
-                if value_signature(&self.data, other, props) == sig_v {
-                    out.push(
-                        self.result(
-                            sid,
-                            focus,
-                            Some(other.clone()),
-                            "UniqueValuesForConstraintComponent",
-                            "Another target node has the same values for the unique \
-                         properties"
-                                .into(),
-                        ),
-                    );
-                }
+            if targets
+                .iter()
+                .any(|other| other != v && value_signature(&self.data, other, props) == sig_v)
+            {
+                out.push(self.result(
+                    sid,
+                    focus,
+                    None,
+                    "UniqueValuesForConstraintComponent",
+                    "Another target node has the same values for the unique properties".into(),
+                ));
             }
         }
     }
@@ -2457,6 +2616,7 @@ impl<'a> Validator<'a> {
     fn range(
         &mut self,
         sid: usize,
+        comp_idx: usize,
         focus: &Term,
         values: &[Term],
         bound: &Term,
@@ -2464,8 +2624,23 @@ impl<'a> Validator<'a> {
         component: &str,
         out: &mut Vec<ValidationResult>,
     ) {
+        // A numeric bound is read once per validation run, not once per value.
+        let numeric = self
+            .num_bounds
+            .entry((sid, comp_idx))
+            .or_insert_with(|| NumBound::of(bound).map(Rc::new))
+            .clone();
         for v in values {
-            let ok = match cmp_terms(v, bound) {
+            let ord = match (&numeric, v) {
+                (Some(nb), Term::Literal(l)) => {
+                    let dt = l.datatype().as_str();
+                    num_kind(dt).and_then(|kind| nb.cmp_value(l.value(), kind, dt))
+                }
+                // A non-literal never compares with a number.
+                (Some(_), _) => None,
+                (None, _) => cmp_terms(v, bound),
+            };
+            let ok = match ord {
                 Some(ord) => accept.contains(&ord),
                 None => false, // not comparable: constraint not satisfied
             };
@@ -2669,8 +2844,7 @@ fn node_kind_matches(v: &Term, kind: &str) -> bool {
             matches!(local, "BlankNode" | "BlankNodeOrIRI" | "BlankNodeOrLiteral")
         }
         Term::Literal(_) => matches!(local, "Literal" | "BlankNodeOrLiteral" | "IRIOrLiteral"),
-        #[allow(unreachable_patterns)]
-        _ => false,
+        Term::Triple(_) => local == "TripleTerm",
     }
 }
 
@@ -2741,7 +2915,7 @@ fn datatype_ok_id(g: &GraphView, id: Id, dts: &[String]) -> bool {
     if is_inline(id) {
         return dts.iter().any(|dt| dt == XSD_INTEGER);
     }
-    match g.graph().dict.term_parts(id) {
+    match g.graph().dict().term_parts(id) {
         TermParts::Lit {
             value,
             datatype,
@@ -2758,7 +2932,7 @@ fn node_kind_matches_id(g: &GraphView, id: Id, kind: &str) -> bool {
         // Inline ids are xsd:integer literals.
         return matches!(local, "Literal" | "BlankNodeOrLiteral" | "IRIOrLiteral");
     }
-    match g.graph().dict.term_parts(id) {
+    match g.graph().dict().term_parts(id) {
         TermParts::Iri { .. } => matches!(local, "IRI" | "BlankNodeOrIRI" | "IRIOrLiteral"),
         TermParts::Lit { .. } => {
             matches!(local, "Literal" | "BlankNodeOrLiteral" | "IRIOrLiteral")
@@ -2766,9 +2940,8 @@ fn node_kind_matches_id(g: &GraphView, id: Id, kind: &str) -> bool {
         TermParts::Blank(_) => {
             matches!(local, "BlankNode" | "BlankNodeOrIRI" | "BlankNodeOrLiteral")
         }
-        // A triple term matches no SHACL node kind — same as the Term-level
-        // `node_kind_matches` catch-all.
-        TermParts::Triple(_) => false,
+        // Keep the id and Term paths consistent for RDF 1.2 triple terms.
+        TermParts::Triple(_) => local == "TripleTerm",
     }
 }
 
@@ -2784,7 +2957,7 @@ fn string_repr_id<'g>(g: &GraphView<'g>, id: Id) -> Option<Cow<'g, str>> {
             _ => None,
         };
     }
-    match g.graph().dict.term_parts(id) {
+    match g.graph().dict().term_parts(id) {
         TermParts::Iri { prefix, suffix } => Some(if prefix.is_empty() {
             Cow::Borrowed(suffix)
         } else {
@@ -2815,7 +2988,7 @@ fn equal_value(a: &Term, b: &Term) -> bool {
 
 /// SPARQL-operator-style comparison of two terms; `None` when not comparable
 /// (non-literals, or literals of incompatible / unordered types).
-fn cmp_terms(a: &Term, b: &Term) -> Option<Ordering> {
+pub(crate) fn cmp_terms(a: &Term, b: &Term) -> Option<Ordering> {
     match (a, b) {
         (Term::Literal(la), Term::Literal(lb)) => cmp_literals(la, lb),
         _ => None,
@@ -2825,10 +2998,8 @@ fn cmp_terms(a: &Term, b: &Term) -> Option<Ordering> {
 fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
     let (da, db) = (a.datatype(), b.datatype());
     let (da, db) = (da.as_str(), db.as_str());
-    if is_numeric(da) && is_numeric(db) {
-        let fa: f64 = a.value().parse().ok()?;
-        let fb: f64 = b.value().parse().ok()?;
-        return fa.partial_cmp(&fb);
+    if let (Some(ka), Some(kb)) = (num_kind(da), num_kind(db)) {
+        return cmp_numeric(a.value(), ka, da, b.value(), kb, db);
     }
     if a.language().is_none()
         && b.language().is_none()
@@ -2846,6 +3017,170 @@ fn cmp_literals(a: &Literal, b: &Literal) -> Option<Ordering> {
         return cmp_temporal(a.value(), da, b.value(), db);
     }
     None
+}
+
+/// The one numeric comparison every SHACL constraint uses (`sh:lessThan`,
+/// `sh:lessThanOrEquals`, `sh:min/maxInclusive`, `sh:min/maxExclusive`): SPARQL `<` / `=`
+/// on the values (SHACL Core §4.3), with XPath's promotion to the least common type.
+///
+/// Two `xsd:decimal` / integer-family values compare EXACTLY, at any length, by their
+/// lexicals: XSD gives both types arbitrary precision, so neither may round through `f64`
+/// (`1.000000000000000015` is below `1.00000000000000002`, and `18446744073709551616` is
+/// above `18446744073709551615`). Otherwise an `xsd:double` operand promotes the pair to
+/// `f64`, and an `xsd:float` operand (with no double) to `f32`, each operand converted from
+/// its lexical with one correctly-rounded conversion, whatever its length.
+/// `None` (incomparable, so a validation result) for an ill-typed lexical, such as
+/// `"1.5"^^xsd:integer` or an out-of-range `xsd:byte`, or a `NaN` operand.
+fn cmp_numeric(
+    a: &str,
+    ka: NumKind,
+    da: &str,
+    b: &str,
+    kb: NumKind,
+    db: &str,
+) -> Option<Ordering> {
+    match ka.max(kb) {
+        NumKind::Double => floating::<f64>(a, ka, da)?.partial_cmp(&floating::<f64>(b, kb, db)?),
+        NumKind::Float => floating::<f32>(a, ka, da)?.partial_cmp(&floating::<f32>(b, kb, db)?),
+        _ => Some(cmp_decimal_parts(
+            exact_parts(a, ka, da)?,
+            exact_parts(b, kb, db)?,
+        )),
+    }
+}
+
+/// The XSD numeric datatypes, in XPath promotion order: a pair compares in the greater kind.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum NumKind {
+    /// `xsd:integer`.
+    Integer,
+    /// An `xsd:integer` subtype, whose lexical carries a facet range.
+    IntegerSubtype,
+    Decimal,
+    Float,
+    Double,
+}
+
+/// A valid exact (integer-family or decimal) lexical, split for [`cmp_decimal_parts`]:
+/// `(negative, integer digits without leading zeros, fraction digits without trailing
+/// zeros)`. `None` if `v` is not a valid lexical of its datatype. A raw RDF lexical gets no
+/// XSD whitespace processing, so a padded value is ill-typed.
+fn exact_parts<'a>(v: &'a str, kind: NumKind, dt: &str) -> Option<(bool, &'a str, &'a str)> {
+    let b = v.as_bytes();
+    let n = b.len();
+    let (neg, start) = match b.first()? {
+        b'-' => (true, 1),
+        b'+' => (false, 1),
+        _ => (false, 0),
+    };
+    // One pass: ASCII digits, plus at most one `.` in a decimal.
+    let mut point = n;
+    for (j, &c) in b.iter().enumerate().skip(start) {
+        if !c.is_ascii_digit() {
+            if c != b'.' || kind != NumKind::Decimal || point != n {
+                return None;
+            }
+            point = j;
+        }
+    }
+    if n - start == usize::from(point != n) {
+        return None; // no digit at all
+    }
+    if kind == NumKind::IntegerSubtype && !sparq_core::numeric_literal_valid(v, dt) {
+        return None;
+    }
+    let mut int_start = start;
+    while int_start < point && b[int_start] == b'0' {
+        int_start += 1;
+    }
+    let (frac_start, mut frac_end) = if point == n { (n, n) } else { (point + 1, n) };
+    while frac_end > frac_start && b[frac_end - 1] == b'0' {
+        frac_end -= 1;
+    }
+    Some((neg, &v[int_start..point], &v[frac_start..frac_end]))
+}
+
+/// An operand promoted to the floating type `F` from its lexical: an XSD float/double
+/// spelling (`INF`, `-INF`, `NaN`, exponents) for a float/double operand, or the decimal
+/// lexical of an exact operand once [`exact_parts`] accepts it. An `xsd:float` read into
+/// `f64` is its `f32` value widened, as XPath promotes the float value, not the lexical.
+fn floating<F: XsdFloat>(v: &str, kind: NumKind, dt: &str) -> Option<F> {
+    match kind {
+        NumKind::Double => F::from_f64(parse_xsd_f64(v)?),
+        NumKind::Float => Some(F::from_f32(parse_xsd_f32(v)?)),
+        _ => {
+            exact_parts(v, kind, dt)?;
+            v.parse().ok()
+        }
+    }
+}
+
+/// The two floating promotion targets.
+trait XsdFloat: std::str::FromStr + PartialOrd {
+    /// `None` when narrowing a double would be needed: a double operand always puts the pair
+    /// in the `f64` tier, so this never narrows.
+    fn from_f64(v: f64) -> Option<Self>;
+    fn from_f32(v: f32) -> Self;
+}
+
+impl XsdFloat for f64 {
+    fn from_f64(v: f64) -> Option<f64> {
+        Some(v)
+    }
+    fn from_f32(v: f32) -> f64 {
+        f64::from(v)
+    }
+}
+
+impl XsdFloat for f32 {
+    fn from_f64(_: f64) -> Option<f32> {
+        None
+    }
+    fn from_f32(v: f32) -> f32 {
+        v
+    }
+}
+
+/// A numeric range bound, prepared for [`cmp_numeric`]'s comparison against many values.
+struct NumBound {
+    kind: NumKind,
+    /// The split lexical of a valid exact bound.
+    exact: Option<(bool, Box<str>, Box<str>)>,
+    /// The bound promoted to each floating type (`f32` is unused for a double bound, which
+    /// always puts the pair in the `f64` tier).
+    f64: Option<f64>,
+    f32: Option<f32>,
+}
+
+impl NumBound {
+    /// `None` for a non-numeric bound. An ill-typed numeric bound compares with nothing.
+    fn of(bound: &Term) -> Option<NumBound> {
+        let Term::Literal(l) = bound else { return None };
+        let (v, dt) = (l.value(), l.datatype().as_str());
+        let kind = num_kind(dt)?;
+        let exact = match kind {
+            NumKind::Float | NumKind::Double => None,
+            _ => exact_parts(v, kind, dt).map(|(n, i, f)| (n, i.into(), f.into())),
+        };
+        Some(NumBound {
+            kind,
+            exact,
+            f64: floating::<f64>(v, kind, dt),
+            f32: floating::<f32>(v, kind, dt),
+        })
+    }
+
+    /// [`cmp_numeric`] of a value against this bound.
+    fn cmp_value(&self, v: &str, kind: NumKind, dt: &str) -> Option<Ordering> {
+        match kind.max(self.kind) {
+            NumKind::Double => floating::<f64>(v, kind, dt)?.partial_cmp(&self.f64?),
+            NumKind::Float => floating::<f32>(v, kind, dt)?.partial_cmp(&self.f32?),
+            _ => {
+                let (n, i, f) = self.exact.as_ref()?;
+                Some(cmp_decimal_parts(exact_parts(v, kind, dt)?, (*n, i, f)))
+            }
+        }
+    }
 }
 
 /// The one temporal comparison every SHACL constraint uses (`sh:lessThan`,
@@ -2888,29 +3223,17 @@ fn xsd(local: &str) -> String {
     format!("{XSD}{local}")
 }
 
-fn is_numeric(dt: &str) -> bool {
-    let Some(local) = dt.strip_prefix(XSD) else {
-        return false;
-    };
-    matches!(
-        local,
-        "integer"
-            | "decimal"
-            | "double"
-            | "float"
-            | "long"
-            | "int"
-            | "short"
-            | "byte"
-            | "nonNegativeInteger"
-            | "positiveInteger"
-            | "nonPositiveInteger"
-            | "negativeInteger"
-            | "unsignedLong"
-            | "unsignedInt"
-            | "unsignedShort"
-            | "unsignedByte"
-    )
+fn num_kind(dt: &str) -> Option<NumKind> {
+    Some(match dt.strip_prefix(XSD)? {
+        "integer" => NumKind::Integer,
+        "decimal" => NumKind::Decimal,
+        "double" => NumKind::Double,
+        "float" => NumKind::Float,
+        "long" | "int" | "short" | "byte" | "nonNegativeInteger" | "positiveInteger"
+        | "nonPositiveInteger" | "negativeInteger" | "unsignedLong" | "unsignedInt"
+        | "unsignedShort" | "unsignedByte" => NumKind::IntegerSubtype,
+        _ => return None,
+    })
 }
 
 fn is_exact_temporal(dt: &str) -> bool {

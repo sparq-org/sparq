@@ -344,6 +344,7 @@ pub fn run_federated(
 /// produced by [`compare::disclose_threshold_verdict`]. Anything other than the
 /// expected single boolean literal is a protocol error (we never guess a verdict).
 fn verdict_from_partial(p: &PartialResult) -> Result<bool, MpcError> {
+    p.check_shape()?;
     if p.rows.len() != 1 || p.rows[0].len() != 1 {
         return Err(MpcError::Protocol(format!(
             "verdict partial must be exactly one row / one column, got {} row(s)",
@@ -354,12 +355,15 @@ fn verdict_from_partial(p: &PartialResult) -> Result<bool, MpcError> {
         Some(oxrdf::Term::Literal(l)) => match l.value() {
             "true" => Ok(true),
             "false" => Ok(false),
-            other => Err(MpcError::Protocol(format!(
-                "verdict partial carried a non-boolean literal {other:?}"
-            ))),
+            _ => Err(MpcError::Protocol(
+                // The lexical form is the holder's own datum; "not boolean" is
+                // the whole diagnosis.
+                "verdict partial carried a literal that is not `true` or `false`".to_string(),
+            )),
         },
         other => Err(MpcError::Protocol(format!(
-            "verdict partial must carry a boolean literal, got {other:?}"
+            "verdict partial must carry a boolean literal, got {}",
+            crate::partial::term_slot_kind(other.as_ref())
         ))),
     }
 }
@@ -845,5 +849,83 @@ mod tests {
             "same logical key-set in a different caller order must yield the SAME canonical \
              disclosed_key_set (and thus the same statement shape)"
         );
+    }
+
+    #[test]
+    fn verdict_partial_refuses_short_and_long_rows_before_reading_a_cell() {
+        // A one-cell boolean would previously be accepted regardless of vars.
+        // Also exercise empty rows so moving validation past the first index
+        // cannot substitute a different refusal for the shape diagnostic.
+        for (arity, width) in [(1, 0), (2, 1), (0, 1), (1, 2)] {
+            let p = PartialResult {
+                holder: HolderId::new("verdict-holder"),
+                vars: (0..arity)
+                    .map(|i| oxrdf::Variable::new_unchecked(format!("v{i}")))
+                    .collect(),
+                rows: vec![vec![
+                    Some(oxrdf::Term::Literal(oxrdf::Literal::from(true)));
+                    width
+                ]],
+            };
+            assert_eq!(
+                verdict_from_partial(&p),
+                Err(MpcError::Protocol(format!(
+                    "holder verdict-holder expected arity {arity} at row 0"
+                )))
+            );
+        }
+    }
+
+    #[test]
+    fn verdict_partial_refuses_duplicate_variables() {
+        for (names, column) in [(vec!["a", "a"], 1), (vec!["a", "b", "a"], 2)] {
+            let p = PartialResult {
+                holder: HolderId::new("verdict-holder"),
+                vars: names
+                    .into_iter()
+                    .map(oxrdf::Variable::new_unchecked)
+                    .collect(),
+                rows: vec![vec![None; column + 1]],
+            };
+            assert_eq!(
+                verdict_from_partial(&p),
+                Err(MpcError::Protocol(format!(
+                    "holder verdict-holder repeats a projected variable at column {column} (expected arity {})",
+                    p.vars.len(),
+                )))
+            );
+        }
+    }
+
+    /// The verdict-partial refusals name the binding's kind, never its content.
+    #[test]
+    fn verdict_partial_refusals_are_value_free() {
+        use crate::partial::{HolderId, PartialResult};
+        use oxrdf::{Literal, NamedNode, Term, Variable};
+        let one = |slot: Option<Term>| PartialResult {
+            holder: HolderId::new("h"),
+            vars: vec![Variable::new("v").unwrap()],
+            rows: vec![vec![slot]],
+        };
+        let shown = |e: &MpcError| format!("{} || {:?}", e, e);
+
+        let err = verdict_from_partial(&one(Some(Term::Literal(Literal::new_simple_literal(
+            "maybe-313131",
+        )))))
+        .unwrap_err();
+        let text = shown(&err);
+        assert!(
+            !text.contains("313131") && !text.contains("maybe"),
+            "{}",
+            text
+        );
+
+        let err = verdict_from_partial(&one(Some(Term::NamedNode(
+            NamedNode::new("http://ex/v-424242").unwrap(),
+        ))))
+        .unwrap_err();
+        let text = shown(&err);
+        assert!(!text.contains("424242"), "{}", text);
+        assert!(text.contains("got an IRI"), "{}", text);
     }
 }

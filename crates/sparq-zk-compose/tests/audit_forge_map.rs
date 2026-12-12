@@ -44,7 +44,7 @@
 //! the DEFAULT `cargo test` with no prover toolchain. Findings whose forgery
 //! requires a GENUINE (forged) `bb` proof to even be CONSTRUCTED — #1 and #2 (and
 //! the proof-bound variants of #7/#11) — are gated behind `#[ignore]` and
-//! `toolchain_available()`; they are written so the separate toolchain CI lane
+//! the shared LIVE gate in `tests/support/mod.rs`; they are written so the separate toolchain CI lane
 //! (bead **sq-f9tl**) can run them with `-- --ignored`. Each `#[ignore]` carries
 //! the reason inline.
 //!
@@ -79,6 +79,20 @@ const STATUS_INDEX: u64 = 3;
 const STATUS_VERSION: u64 = 1;
 const CHALLENGE_HEX: &str = "0x2a";
 const FIXTURE_SALT_BYTE: u8 = 7;
+
+/// The STRING-CANONICAL commitment method's `zk:scheme` digest — the method the
+/// fixtures below commit under, and the one their issuer now ATTESTS.
+///
+/// The fixtures sign the METHOD-BOUND presentation message (`ZKSIG_M5`) rather
+/// than the method-unbound `ZKSIG_C3`, because `MethodPolicy::current` now
+/// refuses an unbound attestation. A test whose SUBJECT is legacy unbound
+/// material keeps an unbound fixture and states `MethodPolicy::admit_unbound`
+/// explicitly instead.
+fn string_canonical_scheme() -> Fr {
+    sparq_zk::sig::scheme_iri_to_field(
+        sparq_zk::commit::CommitmentMethod::StringCanonicalV1.scheme_iri(),
+    )
+}
 
 fn iri(s: &str) -> NamedNode {
     NamedNode::new(s).unwrap()
@@ -137,7 +151,12 @@ fn attest_full(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestatio
     CommitmentAttestation {
         commitment: FieldHex::from_field(&commitment),
         issuer_public_key: public_key_to_hex(&sk.public_key()),
-        signature: sk.sign_commitment_with_status(&commitment, &salt, &status_ref),
+        signature: sk.sign_presentation_with_status_and_scheme(
+            &commitment,
+            &salt,
+            &status_ref,
+            &string_canonical_scheme(),
+        ),
         cryptosuite: SignatureScheme::Poseidon2SchnorrV1.cryptosuite_iri().to_string(),
         salt: Some(FieldHex::from_field(&salt)),
         status: Some(AttestedStatusRef {
@@ -150,16 +169,7 @@ fn attest_full(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestatio
     }
 }
 
-fn toolchain_available() -> bool {
-    fn on_path(tool: &str) -> bool {
-        std::process::Command::new(tool)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    on_path("nargo") && on_path("bb")
-}
+mod support;
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "sparq_zk_compose_auditmap_{name}_{}",
@@ -438,7 +448,7 @@ fn finding_05_filter_bound_substitution_rejected() {
     // forged bound is 17 (not the query's 18). 25 >= 17 = true, but bound != 18.
     let filter = filter_int_inputs(25, FilterOp::Ge, 17, true);
     // Edge points at the age object slot (slot 2) of scan row 0 → filter.
-    let edge = BindingEdge { from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 };
+    let edge = BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 };
     let m = scan_plus_filter_manifest(query, filter, Some(edge));
     match verify_full(&m, "f05_bound_sub") {
         Err(CheckError::UnboundFilter { variable }) => {
@@ -514,7 +524,7 @@ fn finding_07_operand_substitution_host_rejected() {
     // The filter declares operand_enc for value 99 — NOT the scanned age (25).
     let filter = filter_int_inputs(99, FilterOp::Ge, 18, true);
     // Edge claims the scanned age column (slot 2) feeds this filter.
-    let edge = BindingEdge { from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 };
+    let edge = BindingEdge { filter: None, from_proof: 0, from_row: 0, from_slot: 2, to_proof: 1 };
     let m = scan_plus_filter_manifest(query, filter, Some(edge));
     match verify_full(&m, "f07_operand_sub") {
         Err(CheckError::BindingInconsistent { edge: 0 }) => {}
@@ -915,10 +925,12 @@ fn composed_manifest(
 #[test]
 #[ignore = "toolchain lane (sq-f9tl): needs a real bb prove to forge a genuine-proof-over-different-statement (#1)"]
 fn finding_01_public_input_statement_substitution_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping #1 toolchain forge");
+    let Some(live) = support::gate(
+        "finding_01_public_input_statement_substitution_rejected",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let challenge = FieldHex(CHALLENGE_HEX.into());
     let prover = CircuitProver::from_crate_root();
     let (scan_inputs, scan_hex) = honest_age_scan(&challenge, &prover, "f01_scan");
@@ -932,6 +944,7 @@ fn finding_01_public_input_statement_substitution_rejected() {
         Err(CheckError::PublicInputMismatch { proof: 1 }) => {}
         other => panic!("#1: statement substitution must be PublicInputMismatch, got {other:?}"),
     }
+    support::complete(live);
 }
 
 /// #2 (CRITICAL) — bb verify uses the verifier-recomputed CANONICAL vk, never the
@@ -948,10 +961,12 @@ fn finding_01_public_input_statement_substitution_rejected() {
 #[test]
 #[ignore = "toolchain lane (sq-f9tl): needs a real bb prove/verify to exercise the canonical-vk path (#2)"]
 fn finding_02_canonical_vk_used_not_prover_vk() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping #2 toolchain control");
+    let Some(live) = support::gate(
+        "finding_02_canonical_vk_used_not_prover_vk",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let challenge = FieldHex(CHALLENGE_HEX.into());
     let prover = CircuitProver::from_crate_root();
     let (scan_inputs, scan_hex) = honest_age_scan(&challenge, &prover, "f02_scan");
@@ -962,6 +977,7 @@ fn finding_02_canonical_vk_used_not_prover_vk() {
         "#2: an honest composed manifest must verify through the verifier-recomputed canonical vk \
          (the prover-supplied vk is never trusted)",
     );
+    support::complete(live);
 }
 
 /// #7 (bb variant) — a GENUINE filter proof over a DIFFERENT operand than the
@@ -975,10 +991,12 @@ fn finding_02_canonical_vk_used_not_prover_vk() {
 #[test]
 #[ignore = "toolchain lane (sq-f9tl): needs a real bb prove to forge a genuine filter proof over a substituted operand (#7)"]
 fn finding_07_operand_substitution_bb_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping #7 bb forge");
+    let Some(live) = support::gate(
+        "finding_07_operand_substitution_bb_rejected",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let challenge = FieldHex(CHALLENGE_HEX.into());
     let prover = CircuitProver::from_crate_root();
     let (scan_inputs, scan_hex) = honest_age_scan(&challenge, &prover, "f07bb_scan");
@@ -994,6 +1012,7 @@ fn finding_07_operand_substitution_bb_rejected() {
         Err(CheckError::PublicInputMismatch { proof: 1 }) => {}
         other => panic!("#7 (bb): a substituted operand must be PublicInputMismatch, got {other:?}"),
     }
+    support::complete(live);
 }
 
 /// #11 (bb variant) — the n-relabel forge: a proof made against the `n=64` scan
@@ -1010,10 +1029,9 @@ fn finding_07_operand_substitution_bb_rejected() {
 #[test]
 #[ignore = "toolchain lane (sq-f9tl): needs a real bb prove against the scan_k2_n64_r8 member to forge the n-relabel (#11 bb variant)"]
 fn finding_11_n_relabel_bb_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping #11 bb n-relabel forge");
+    let Some(live) = support::gate("finding_11_n_relabel_bb_rejected", &["nargo", "bb"]) else {
         return;
-    }
+    };
     let challenge = FieldHex(CHALLENGE_HEX.into());
     let prover = CircuitProver::from_crate_root();
     let sk = test_issuer_sk(1);
@@ -1098,4 +1116,5 @@ fn finding_11_n_relabel_bb_rejected() {
              (ProofRejected / PublicInputMismatch), got {other:?}"
         ),
     }
+    support::complete(live);
 }

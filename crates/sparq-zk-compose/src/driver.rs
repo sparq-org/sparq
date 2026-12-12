@@ -13,6 +13,8 @@
 //! - `bb verify -p proof -i public_inputs -k vk` exits 0 on success.
 
 use crate::manifest::CircuitId;
+#[cfg(feature = "dual-leaf")]
+use sparq_zk::commit::{CommitmentMethod, MethodUse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -35,6 +37,14 @@ pub enum DriverError {
         stderr: String,
     },
     Io(std::io::Error),
+    /// A circuit id names an uncompiled V2 shape.
+    CircuitId(crate::manifest::CircuitIdError),
+    /// The checked value-lane prove entry [`CircuitProver::prove_value_lane`]
+    /// refused its inputs before any subprocess ran — e.g. a FRESH proof under a
+    /// method that is not selectable for new issuance, a lane constant on the
+    /// wrong member, or malformed/out-of-range field hex.
+    #[cfg(feature = "dual-leaf")]
+    Dispatch(crate::dispatch::DispatchError),
 }
 
 impl std::fmt::Display for DriverError {
@@ -46,12 +56,19 @@ impl std::fmt::Display for DriverError {
             DriverError::Tool { tool, stderr } => {
                 write!(f, "`{tool}` failed:\n{stderr}")
             }
+            DriverError::CircuitId(e) => write!(f, "{e}"),
             DriverError::Io(e) => write!(f, "io error: {e}"),
+            #[cfg(feature = "dual-leaf")]
+            DriverError::Dispatch(e) => write!(f, "dispatch refused the proof: {}", e),
         }
     }
 }
 
 impl std::error::Error for DriverError {}
+
+impl From<crate::manifest::CircuitIdError> for DriverError {
+    fn from(e: crate::manifest::CircuitIdError) -> Self { Self::CircuitId(e) }
+}
 
 impl From<std::io::Error> for DriverError {
     fn from(e: std::io::Error) -> Self {
@@ -167,13 +184,11 @@ impl NargoCacheLock {
 
 // The witness is born under 0700, before nargo creates it. Neither this
 // owner nor its credential-input path is serializable or printable with Debug.
-#[cfg(feature = "successful-results")]
 pub(crate) struct PrivateWitness {
     pub(crate) path: PathBuf,
     input_path: PathBuf,
     _scratch: ScratchDir,
 }
-#[cfg(feature = "successful-results")]
 impl Drop for PrivateWitness {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.input_path);
@@ -186,6 +201,7 @@ pub struct CircuitProver {
     compose_dir: PathBuf,
     /// bb verifier target (Noir circuits use `noir-recursive`).
     target: String,
+    crs_path: Option<PathBuf>,
     metrics: Option<Collector>,
 }
 
@@ -195,8 +211,32 @@ impl CircuitProver {
         CircuitProver {
             compose_dir: compose_dir.into(),
             target: "noir-recursive".to_string(),
+            crs_path: None,
             metrics: None,
         }
+    }
+
+    /// Use a caller-configured CRS cache; absent, bb uses its default directory.
+    pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.crs_path = Some(path.into());
+        self
+    }
+
+    fn configure_crs(&self, command: &mut Command) {
+        if let Some(path) = &self.crs_path {
+            command.arg("--crs_path").arg(path);
+        }
+    }
+
+    // Scope stub lookup to this instance's subprocesses, without changing the
+    // test process environment or affecting concurrently running live tests.
+    #[cfg(test)]
+    pub(crate) fn with_test_command_env<T>(
+        &self,
+        env: std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        test_command_environment::scope(self, env, run)
     }
 
     /// Enable bounded local driver timings without modifying proof statements.
@@ -234,6 +274,11 @@ impl CircuitProver {
         tool: &str,
         cmd: &mut Command,
     ) -> Result<(), DriverError> {
+        if tool == "bb" {
+            self.configure_crs(cmd);
+        }
+        #[cfg(test)]
+        test_command_environment::apply(self, cmd);
         let timer = self.timer(stage);
         run(tool, cmd)?;
         timer.finish(DriverStageOutcome::Success, None);
@@ -264,7 +309,7 @@ impl CircuitProver {
     /// are serialized across cooperating processes using this local workspace.
     /// Do not run external nargo writes or remove the cache during driver jobs.
     pub fn compile(&self, id: &CircuitId) -> Result<PathBuf, DriverError> {
-        self.compile_package(&id.package())
+        self.compile_package(&id.package()?)
     }
 
     // Crate-private package dispatch also serves the isolated result contract.
@@ -373,7 +418,7 @@ impl CircuitProver {
         prover_toml: &str,
         tag: &str,
     ) -> Result<PathBuf, DriverError> {
-        self.gen_package_witness(&id.package(), prover_toml, tag)
+        self.gen_package_witness(&id.package()?, prover_toml, tag)
     }
 
     // Callers supply a fixed, internally selected member name.
@@ -431,15 +476,17 @@ impl CircuitProver {
         // afterwards as the unsatisfiability signal.
         let _ = std::fs::remove_file(&witness_path);
         let timer = self.timer(DriverStage::NargoExecute);
-        let out = Command::new("nargo")
-            .arg("execute")
+        let mut command = Command::new("nargo");
+        command.arg("execute")
             .arg(witness_name)
             .arg("--package")
             .arg(pkg)
             .arg("--prover-name")
             .arg(prover_name)
-            .current_dir(&self.compose_dir)
-            .output()
+            .current_dir(&self.compose_dir);
+        #[cfg(test)]
+        test_command_environment::apply(self, &mut command);
+        let out = command.output()
             .map_err(|source| DriverError::Spawn {
                 tool: "nargo".into(),
                 source,
@@ -460,7 +507,6 @@ impl CircuitProver {
 
     // A caller tag is descriptive; the actual input/witness names are
     // allocated internally so even identical caller tags cannot collide.
-    #[cfg(feature = "successful-results")]
     pub(crate) fn private_package_witness(
         &self,
         pkg: &str,
@@ -495,7 +541,6 @@ impl CircuitProver {
         Ok(private)
     }
 
-    #[cfg(feature = "successful-results")]
     pub(crate) fn prove_private_package(
         &self,
         pkg: &str,
@@ -512,6 +557,12 @@ impl CircuitProver {
 
     /// Full prove: compile -> witness -> bb prove + write_vk. `out_dir` is a
     /// scratch directory the artifacts are written into.
+    ///
+    /// An UNGATED building block, like [`Self::prove_in`] and the
+    /// `gen_witness*` entries: it proves whatever `prover_toml` it is handed on
+    /// the member `id` names, with no method, lane or canonicality check. A
+    /// value-lane proof that should be checked goes through
+    /// `Self::prove_value_lane` instead (`dual-leaf` feature).
     ///
     /// NOTE: this uses the SHARED (untagged) witness path and so is only safe
     /// single-threaded against a given member; concurrent callers must use
@@ -538,7 +589,41 @@ impl CircuitProver {
         out_dir: &Path,
         tag: &str,
     ) -> Result<ProofArtifacts, DriverError> {
-        self.prove_package(&id.package(), prover_toml, out_dir, tag)
+        self.prove_package(&id.package()?, prover_toml, out_dir, tag)
+    }
+
+    /// The CHECKED value-lane prove entry: prove a typed
+    /// [`crate::value_lane::ValueLaneProof`] committed under `method`, for the
+    /// stated `use_`.
+    ///
+    /// It takes no circuit id and no TOML. The member is derived from the lane
+    /// ([`crate::value_lane::ValueLane::member`], the table the verifier's id
+    /// derivation also reads), and the `Prover.toml` is rendered here by
+    /// [`crate::value_lane::ValueLaneProof::checked_prover_toml`] from the
+    /// validated fields, after the `(method, member, use_)` dispatch, the
+    /// strict field parsing over every written field, the lane↔member
+    /// allow-list and the method/constant version agreement. A refusal is
+    /// [`DriverError::Dispatch`] and precedes any `nargo`/`bb` subprocess and any
+    /// scratch directory.
+    ///
+    /// Re-proving an ALREADY-ISSUED `DualLeafV1` graph passes
+    /// `CommitmentMethod::DualLeafV1` with
+    /// [`MethodUse::LegacyAlreadyIssued`]; a new proof passes
+    /// `CommitmentMethod::DualLeafV2` with [`MethodUse::NewIssuance`].
+    #[cfg(feature = "dual-leaf")]
+    pub fn prove_value_lane(
+        &self,
+        method: CommitmentMethod,
+        use_: MethodUse,
+        challenge: &crate::manifest::FieldHex,
+        proof: &crate::value_lane::ValueLaneProof,
+        out_dir: &Path,
+        tag: &str,
+    ) -> Result<ProofArtifacts, DriverError> {
+        let toml = proof
+            .checked_prover_toml(method, use_, challenge)
+            .map_err(DriverError::Dispatch)?;
+        self.prove_in(&proof.circuit_id(), &toml, out_dir, tag)
     }
 
     // Shares the explicit noir-recursive (ZK) backend with legacy members.
@@ -600,7 +685,7 @@ impl CircuitProver {
     /// vk to `bb prove --write_vk`, so this is the authentic member vk.
     // new verifier-side canonical-vk path (audit #2).
     pub fn canonical_vk(&self, id: &CircuitId, work_dir: &Path) -> Result<Vec<u8>, DriverError> {
-        self.canonical_package_vk(&id.package(), work_dir)
+        self.canonical_package_vk(&id.package()?, work_dir)
     }
 
     // Rebuilds a member key locally; never consumes an untrusted bundled VK.
@@ -650,8 +735,8 @@ impl CircuitProver {
         std::fs::write(&vk_p, vk)?;
 
         let timer = self.timer(DriverStage::BbVerify);
-        let out = Command::new("bb")
-            .arg("verify")
+        let mut command = Command::new("bb");
+        command.arg("verify")
             .arg("-p")
             .arg(&proof_p)
             .arg("-i")
@@ -659,8 +744,11 @@ impl CircuitProver {
             .arg("-k")
             .arg(&vk_p)
             .arg("-t")
-            .arg(&self.target)
-            .output()
+            .arg(&self.target);
+        self.configure_crs(&mut command);
+        #[cfg(test)]
+        test_command_environment::apply(self, &mut command);
+        let out = command.output()
             .map_err(|source| DriverError::Spawn {
                 tool: "bb".into(),
                 source,
@@ -689,6 +777,146 @@ impl CircuitProver {
     }
 }
 
+/// The existing driver over a locally generated package, with exact toolchain pins.
+/// Package sources and the workspace must be controlled by the caller.
+pub struct ProgramProver {
+    driver: CircuitProver,
+    package: String,
+}
+
+impl ProgramProver {
+    /// Use an explicitly configured CRS cache for all native key/proof operations.
+    pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.driver = self.driver.with_crs_path(path);
+        self
+    }
+    /// Select a generated package using a single identifier, never a path.
+    pub fn new(workspace: impl Into<PathBuf>, package: &str) -> Result<Self, DriverError> {
+        validate_witness_tag(package)?;
+        if package.is_empty()
+            || !package
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || package.as_bytes()[0].is_ascii_digit()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid generated package name",
+            )
+            .into());
+        }
+        Ok(Self {
+            driver: CircuitProver::new(workspace),
+            package: package.into(),
+        })
+    }
+
+    fn pins(&self) -> Result<(), DriverError> {
+        for (tool, _) in crate::toolchain::PINNED_TOOLS {
+            let out = Command::new(tool)
+                .arg("--version")
+                .output()
+                .map_err(|source| DriverError::Spawn {
+                    tool: tool.into(),
+                    source,
+                })?;
+            if !out.status.success() || !crate::toolchain::pinned_version_output(tool, &out.stdout)
+            {
+                return Err(DriverError::Tool {
+                    tool: tool.into(),
+                    stderr: "query method requires the pinned toolchain".into(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Compile to the driver's immutable content-addressed snapshot.
+    pub fn compile(&self) -> Result<PathBuf, DriverError> {
+        self.pins()?;
+        self.driver.compile_package(&self.package)
+    }
+
+    /// Execute with isolated private inputs and discard the resulting witness.
+    pub fn execute(&self, prover_toml: &str, tag: &str) -> Result<(), DriverError> {
+        validate_witness_tag(tag)?;
+        self.pins()?;
+        self.driver
+            .private_package_witness(&self.package, prover_toml, tag)?;
+        Ok(())
+    }
+
+    /// Prove through the shared private-witness and isolated-artifact driver.
+    pub fn prove(
+        &self,
+        prover_toml: &str,
+        work_dir: &Path,
+        tag: &str,
+    ) -> Result<ProofArtifacts, DriverError> {
+        validate_witness_tag(tag)?;
+        self.pins()?;
+        self.driver
+            .prove_private_package(&self.package, prover_toml, work_dir, tag)
+    }
+
+    /// Recompute the key from the locally generated program.
+    pub fn canonical_vk(&self, work_dir: &Path) -> Result<Vec<u8>, DriverError> {
+        self.pins()?;
+        self.driver.canonical_package_vk(&self.package, work_dir)
+    }
+
+    /// Verify only with independently reconstructed inputs and a locally pinned key.
+    pub fn verify_with(
+        &self,
+        proof: &[u8],
+        public_inputs: &[u8],
+        vk: &[u8],
+        work_dir: &Path,
+    ) -> Result<bool, DriverError> {
+        self.pins()?;
+        self.driver.verify_with(proof, public_inputs, vk, work_dir)
+    }
+}
+
+// Test-only, scoped to one borrowed prover on the current test thread. The
+// pointer is an identity token only; it is never dereferenced. The borrow keeps
+// the prover in place for the scope, and Drop restores nested scopes on panic.
+#[cfg(test)]
+mod test_command_environment {
+    use super::{CircuitProver, Command};
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::ffi::OsString;
+
+    type Environment = BTreeMap<OsString, OsString>;
+    type ScopedEnvironment = Option<(*const CircuitProver, Environment)>;
+    thread_local! {
+        static CURRENT: RefCell<ScopedEnvironment> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn scope<T>(prover: &CircuitProver, env: Environment, run: impl FnOnce() -> T) -> T {
+        struct Restore(ScopedEnvironment);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                CURRENT.with(|slot| { slot.replace(self.0.take()); });
+            }
+        }
+        let previous = CURRENT.with(|slot| slot.replace(Some((prover, env))));
+        let _restore = Restore(previous);
+        run()
+    }
+
+    pub(super) fn apply(prover: &CircuitProver, command: &mut Command) {
+        CURRENT.with(|slot| {
+            if let Some((owner, env)) = slot.borrow().as_ref() {
+                if std::ptr::eq(*owner, prover) {
+                    command.envs(env);
+                }
+            }
+        });
+    }
+}
+
 fn run(tool: &str, cmd: &mut Command) -> Result<(), DriverError> {
     let out = cmd.output().map_err(|source| DriverError::Spawn {
         tool: tool.into(),
@@ -712,6 +940,39 @@ fn run(tool: &str, cmd: &mut Command) -> Result<(), DriverError> {
 #[cfg(test)]
 mod driver_glue_tests {
     use super::*;
+
+    #[test]
+    fn test_command_environment_is_scoped_and_restored() {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        fn env(value: &str) -> BTreeMap<OsString, OsString> {
+            BTreeMap::from([("SPARQ_STUB_SCOPE".into(), value.into())])
+        }
+        fn configured(prover: &CircuitProver) -> BTreeMap<OsString, OsString> {
+            let mut command = Command::new("/usr/bin/true");
+            test_command_environment::apply(prover, &mut command);
+            command.get_envs().map(|(k, v)| (k.to_owned(), v.unwrap().to_owned())).collect()
+        }
+        let prover = CircuitProver::new("stub-scope");
+        let other = CircuitProver::new("stub-scope");
+        assert!(configured(&prover).is_empty());
+        prover.with_test_command_env(env("outer"), || {
+            assert_eq!(configured(&prover), env("outer"));
+            assert!(configured(&other).is_empty());
+            std::thread::scope(|scope| {
+                scope.spawn(|| assert!(configured(&prover).is_empty())).join().unwrap();
+            });
+            prover.with_test_command_env(env("inner"), || {
+                assert_eq!(configured(&prover), env("inner"));
+            });
+            assert_eq!(configured(&prover), env("outer"));
+            std::panic::catch_unwind(|| {
+                prover.with_test_command_env(env("panic"), || panic!("restore the outer environment"));
+            }).expect_err("the scoped panic must propagate");
+            assert_eq!(configured(&prover), env("outer"));
+        });
+        assert!(configured(&prover).is_empty());
+    }
 
     #[test]
     fn concurrent_verification_workspaces_never_share_artifact_paths() {
@@ -778,6 +1039,9 @@ mod driver_glue_tests {
         std::fs::write(&first, b"corrupted cache").unwrap();
         assert!(prover
             .snapshot_acir("member", b"first compiled circuit")
+            // zk-toolchain-gate: allow snapshot_acir rejects a corrupted cache entry by
+            //   comparing BYTES on disk; no tool is spawned on this path, so a missing tool
+            //   cannot produce this error
             .is_err());
         let metrics = prover.take_stage_metrics().unwrap();
         assert!(metrics.complete);
@@ -809,6 +1073,9 @@ mod driver_glue_tests {
             measured.run_stage(
                 DriverStage::BbProveAndWriteVk,
                 "deliberately absent",
+                // zk-toolchain-gate: allow a deliberately ABSENT program path drives the Spawn
+                //   arm of the error classifier; this module's tests are toolchain-FREE by design
+                //   (see the module comment)
                 &mut Command::new(absent)
             ),
             Err(DriverError::Spawn { .. })
@@ -854,6 +1121,9 @@ mod driver_glue_tests {
         std::fs::write(root.0.join("count"), "0").unwrap();
         let mut children: Vec<_> = (0..4)
             .map(|_| {
+                // zk-toolchain-gate: allow re-execs THIS test binary to serialize the nargo
+                //   cache lock across processes; the spawned program is the test binary, not a ZK
+                //   tool
                 Command::new(std::env::current_exe().unwrap())
                     .args([
                         "--exact",
@@ -885,6 +1155,12 @@ mod driver_glue_tests {
     #[test]
     #[ignore = "requires pinned nargo; stresses shared compiler cache and immutable snapshots"]
     fn real_concurrent_compile_returns_immutable_complete_acir() {
+        let Some(live) = crate::support::gate(
+            "real_concurrent_compile_returns_immutable_complete_acir",
+            &["nargo"],
+        ) else {
+            return;
+        };
         let id = CircuitId::FilterInt { d: 1 };
         let prover = CircuitProver::from_crate_root();
         let expected = std::fs::read(prover.compile(&id).unwrap()).unwrap();
@@ -912,6 +1188,7 @@ mod driver_glue_tests {
                 job.join().unwrap();
             }
         });
+        crate::support::complete(live);
     }
 
     /// A name no executable on a sane PATH resolves to — drives the `Spawn` arm
@@ -929,12 +1206,20 @@ mod driver_glue_tests {
     /// public `compile`/`prove`/`canonical_vk` wrappers rely on.
     #[test]
     fn run_missing_tool_is_spawn_error_not_panic() {
+        // zk-toolchain-gate: allow ABSENT_TOOL drives the Spawn arm deliberately: the assertion
+        //   below is that an absent tool is CLASSIFIED as Spawn, which is the contract the
+        //   wrappers rely on
         let err = run(ABSENT_TOOL, &mut Command::new(ABSENT_TOOL))
             .expect_err("a non-existent tool must surface an error, never spawn");
         match err {
+            // zk-toolchain-gate: allow the subject under test IS the Spawn classification,
+            //   asserted positively with a named variant and a panicking wildcard; it is not an
+            //   accepted soft pass
             DriverError::Spawn { tool, source } => {
                 assert_eq!(tool, ABSENT_TOOL, "the Spawn error names the failing tool");
                 // The io source is NotFound (the binary is not on PATH).
+                // zk-toolchain-gate: allow asserts the io source of that deliberate Spawn error
+                //   is NotFound; the absence is the input, not an excuse
                 assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
             }
             other => panic!("expected Spawn classification, got {:?}", other),
@@ -947,6 +1232,8 @@ mod driver_glue_tests {
     /// exit status, not on stderr content.
     #[test]
     fn run_failing_tool_is_tool_error_distinct_from_spawn() {
+        // zk-toolchain-gate: allow FAILING_TOOL is /usr/bin/false: a real binary that always
+        //   exits non-zero, which drives the Tool arm distinctly from Spawn
         let err = run("false", &mut Command::new(FAILING_TOOL))
             .expect_err("a non-zero exit must be an error");
         match err {
@@ -973,6 +1260,8 @@ mod driver_glue_tests {
     fn display_renders_each_variant_distinctly() {
         let spawn = DriverError::Spawn {
             tool: "nargo".into(),
+            // zk-toolchain-gate: allow constructs a DriverError value for a Display test;
+            //   nothing is spawned
             source: std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
         };
         let tool = DriverError::Tool {
@@ -1028,7 +1317,7 @@ mod driver_glue_tests {
     fn tagged_witness_paths_do_not_collide() {
         let tmp = std::env::temp_dir().join(format!("sq-bif6-driver-{}", std::process::id()));
         let id = CircuitId::FilterInt { d: 1 };
-        let pkg = id.package();
+        let pkg = id.package().unwrap();
         // The package dir must exist for the toml write to land.
         std::fs::create_dir_all(tmp.join(&pkg)).expect("scratch package dir");
         std::fs::create_dir_all(tmp.join("target")).expect("scratch target dir");
@@ -1041,6 +1330,9 @@ mod driver_glue_tests {
         let r_a = prover.gen_witness_tagged(&id, "challenge = \"0x1\"\n", "taga");
         let r_b = prover.gen_witness_tagged(&id, "challenge = \"0x2\"\n", "tagb");
         assert!(
+            // zk-toolchain-gate: allow documented either-way assertion: with or without nargo
+            //   this call errs, and the real assertion below is that the per-tag
+            //   Prover_<tag>.toml files were written first
             r_a.is_err() && r_b.is_err(),
             "no real witness without the toolchain"
         );
@@ -1083,7 +1375,7 @@ mod driver_glue_tests {
     fn unsafe_witness_tags_reject_before_any_artifact_write() {
         let scratch = ScratchDir::new(&std::env::temp_dir(), "bad_tag").unwrap();
         let id = CircuitId::FilterInt { d: 1 };
-        let pkg = id.package();
+        let pkg = id.package().unwrap();
         std::fs::create_dir_all(scratch.0.join(&pkg).join("Prover_escape")).unwrap();
         let sentinel = scratch.0.join("sentinel.toml");
         std::fs::write(&sentinel, "unchanged").unwrap();
@@ -1140,7 +1432,7 @@ mod driver_glue_tests {
     fn tagged_input_symlink_cannot_overwrite_its_target() {
         let scratch = ScratchDir::new(&std::env::temp_dir(), "symlink_tag").unwrap();
         let id = CircuitId::FilterInt { d: 1 };
-        let pkg = scratch.0.join(id.package());
+        let pkg = scratch.0.join(id.package().unwrap());
         std::fs::create_dir_all(&pkg).unwrap();
         let sentinel = scratch.0.join("sentinel.toml");
         std::fs::write(&sentinel, "unchanged").unwrap();

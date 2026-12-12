@@ -38,6 +38,91 @@ impl<T> Clone for SharedStore<T> {
 
 #[async_trait]
 impl<T: SparqClient> SparqClient for SharedStore<T> {
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        self.0.fold_appends(iri, expected, blob_key).await
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        self.0.publish_append(iri, key, blob_key).await
+    }
+
+    async fn begin_epoch(
+        &self,
+        lease: &sparq_lws_core::store::LifecycleGuard,
+    ) -> Result<u64, SparqError> {
+        self.0.begin_epoch(lease).await
+    }
+
+    fn lifecycle(&self) -> std::sync::Arc<sparq_lws_core::store::Lifecycle> {
+        self.0.lifecycle()
+    }
+
+    async fn replace_meta_retaining(
+        &self,
+        iri: &str,
+        meta: ResourceMeta,
+        member: &str,
+        fields: sparq_lws_core::store::history::VersionFields,
+    ) -> Result<Vec<String>, SparqError> {
+        self.0
+            .replace_meta_retaining(iri, meta, member, fields)
+            .await
+    }
+    async fn move_to_trash(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        member: &str,
+        fields: sparq_lws_core::store::history::TrashFields,
+    ) -> Result<(), SparqError> {
+        self.0.move_to_trash(iri, parent, member, fields).await
+    }
+    async fn restore_from_trash(
+        &self,
+        member: &str,
+        target: &str,
+        parent: &str,
+    ) -> Result<(), SparqError> {
+        self.0.restore_from_trash(member, target, parent).await
+    }
+    async fn versions(
+        &self,
+        original: Option<&str>,
+    ) -> Result<Vec<sparq_lws_core::store::history::VersionEntry>, SparqError> {
+        self.0.versions(original).await
+    }
+    async fn trash_entries(
+        &self,
+    ) -> Result<Vec<sparq_lws_core::store::history::TrashEntry>, SparqError> {
+        self.0.trash_entries().await
+    }
+    async fn version_entry(
+        &self,
+        member: &str,
+    ) -> Result<Option<sparq_lws_core::store::history::VersionEntry>, SparqError> {
+        self.0.version_entry(member).await
+    }
+    async fn trash_entry(
+        &self,
+        member: &str,
+    ) -> Result<Option<sparq_lws_core::store::history::TrashEntry>, SparqError> {
+        self.0.trash_entry(member).await
+    }
+    async fn expired_history(
+        &self,
+        versions_before: std::time::SystemTime,
+        trash_before: std::time::SystemTime,
+        limit: usize,
+    ) -> Result<Vec<sparq_lws_core::store::history::ExpiredEntry>, SparqError> {
+        self.0
+            .expired_history(versions_before, trash_before, limit)
+            .await
+    }
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         self.0.get_meta(iri).await
     }
@@ -58,8 +143,43 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         self.0.exists(iri).await
     }
 
+    async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
+        self.0.begin_reclaim_with_appends(blob_key).await
+    }
+
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        self.0.begin_reclaim(blob_key).await
+    }
+
+    fn exclusive(&self) -> Result<(), SparqError> {
+        self.0.exclusive()
+    }
+
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        self.0.end_reclaim(blob_key).await
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        self.0.reclaiming().await
+    }
+
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
         self.0.delete_meta(iri).await
+    }
+
+    async fn delete_resource_retiring(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<sparq_lws_core::store::history::RetiredResource, SparqError> {
+        self.0.delete_resource_retiring(iri, parent).await
+    }
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        self.0.delete_resource(iri, parent).await
     }
 
     async fn delete_meta_if_empty(
@@ -85,6 +205,27 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
 
     async fn fence(&self, fence: &sparq_lws_core::store::Fence) -> Result<(), SparqError> {
         self.0.fence(fence).await
+    }
+
+    fn raises_markers(&self) -> bool {
+        self.0.raises_markers()
+    }
+
+    fn call_timeout(&self) -> std::time::Duration {
+        self.0.call_timeout()
+    }
+
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &sparq_lws_core::store::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        self.0.reset_marker(iri, value, lease).await
+    }
+
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        self.0.raise_marker(iri, value).await
     }
 
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
@@ -114,12 +255,33 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
 
 #[async_trait]
 impl<T: BlobStore> BlobStore for SharedStore<T> {
+    fn requires_envelope(&self) -> bool {
+        self.0.requires_envelope()
+    }
+
     async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
         self.0.get(key).await
     }
 
+    async fn get_scoped(
+        &self,
+        scope: &sparq_lws_core::store::BlobScope,
+        key: &str,
+    ) -> Result<Bytes, BlobError> {
+        self.0.get_scoped(scope, key).await
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
         self.0.put(key, body).await
+    }
+
+    async fn put_scoped(
+        &self,
+        scope: &sparq_lws_core::store::BlobScope,
+        key: &str,
+        body: Bytes,
+    ) -> Result<(), BlobError> {
+        self.0.put_scoped(scope, key, body).await
     }
 
     async fn exists(&self, key: &str) -> Result<bool, BlobError> {
@@ -132,6 +294,12 @@ impl<T: BlobStore> BlobStore for SharedStore<T> {
 
     async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
         self.0.list().await
+    }
+
+    async fn list_stream(
+        &self,
+    ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError> {
+        self.0.list_stream().await
     }
 
     async fn stat(&self, key: &str) -> Result<Option<BlobEntry>, BlobError> {

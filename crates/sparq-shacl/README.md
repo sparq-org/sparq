@@ -54,27 +54,28 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 ## ✨ Features
 
 - **W3C core conformance — 98 / 98 (100%)** of the core `sht:Validate` entries of the
-  official [w3c/data-shapes](https://github.com/w3c/data-shapes) suite (pinned
-  `b6e73695`); `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
-- **SHACL 1.2 core constraints** — `sh:memberShape`/`sh:uniqueMembers`/
-  `sh:{min,max}ListLength`/`sh:uniqueValuesFor`/`sh:closed sh:ByTypes` (sq-vg3y),
-  disjunctive-list `sh:datatype`/`sh:nodeKind`/`sh:class`, path-valued comparands for
-  `sh:equals`/`sh:disjoint`/`sh:lessThan`/`sh:lessThanOrEquals`, `sh:subsetOf`/
-  `sh:someValue`/`sh:singleLine`/`sh:rootClass`, severity-threshold `conforms`
-  (shapes-graph `sh:conformanceDisallows` overrides the default {Violation,Warning,Info},
-  sq-5q76d), `sh:reifierShape`/`sh:reificationRequired` over RDF-1.2 reifiers, the
-  `rdf:dirLangString` `sh:uniqueLang` key (sq-0mjfd), and **per-constraint-statement
-  reified-annotation overrides** (`{| sh:deactivated/message/severity … |}` apply to ONLY that
-  occurrence, sq-pb0wm). The **full** vendored 1.2 suite is gated by a two-sided ratchet
-  (sq-6glcr): core / SPARQL (incl. `sht:Failure` rejection) / node-expr, in both feature
-  states — gap map in [`research/shacl12-conformance-gap.md`](../../research/shacl12-conformance-gap.md).
+  official [w3c/data-shapes](https://github.com/w3c/data-shapes) SHACL 1.0 suite.
+  Run `fetch-shacl-tests.sh` then `cargo test -p sparq-shacl --test w3c_core`.
+- **SHACL 1.2 Core constraints** cover lists, path comparisons, reifiers and
+  per-constraint severity, messages and deactivation. See the SHACL validation skill
+  for the full list and the [conformance gap map](../../research/shacl12-conformance-gap.md)
+  for the Core, SPARQL and node-expression ratchets.
+- **SHACL 1.2 conditional shapes** check focus nodes through `sh:condition`, including nested
+  shapes and shape-class superclasses. Failed checks surface as strict errors and
+  lenient diagnostics. Only conforming candidates qualify for `sh:targetWhere`.
+  A conforming `sh:someValue` candidate resolves the check even if another failed.
 - **SHACL-SPARQL + custom §6 components** — `sh:sparql` (§5.2, results carry
   `sh:sourceConstraint`; `$this`/`$value` pre-binding propagates into UNION branches,
   sibling joins and projecting sub-SELECTs, sq-mue75) and SPARQL-based constraint
   *components* (`sh:ConstraintComponent` + `sh:parameter`/`sh:validator`, §6), pinned
   by the W3C `sparql/*` sub-suites.
-- **SHACL Advanced Features (opt-in `shacl-af`)** — a rule **inference** step (`sh:rule` / `sh:values`, not part of
-  `validate`): `sh:TripleRule`, `sh:SPARQLRule`, value rules, node expressions, `sh:expression` / `sh:nodeByExpression`;
+- **SHACL 1.2 node expressions** — in both feature states,
+  `eval_node_expression_result(data, shapes, expr, focus, &scope)` distinguishes empty results
+  from failures. `sum` preserves decimal precision within capacity. Custom bodies work in SPARQL functions.
+  `sparql:encode-for-uri` and its earlier name `sparql:encode` both use `ENCODE_FOR_URI`.
+- **SHACL Advanced Features (opt-in `shacl-af`)** — `sh:TripleRule`, `sh:SPARQLRule`, value rules,
+  `sh:expression` and `sh:nodeByExpression`. `apply_rules` and standalone `conforms` use SHACL 1.0
+  result semantics. Use `conforms_shacl12` for SHACL 1.2 standalone shape checks.
   `validate_with_domain` (and its model variant) selects asserted facts or `data ∪ inferred`. `apply_rules_in_scope` /
   `expand_dataset` take a `GraphScope` and a `Destination`, keeping asserted named graphs (gh-6614). Off ⇒ none compiles.
 - **Differential fuzzing** — a deterministic SplitMix64 fuzzer (`tests/diff_fuzz.rs`)
@@ -85,10 +86,10 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
   `SubjectsOf`/`ObjectsOf` + implicit class targets, the SHACL-1.2 targets
   `sh:targetWhere`/`sh:shape`/`sh:ShapeClass` + SPARQL-valued targets & value nodes
   (`sh:select`/`sh:sparqlExpr`, sq-rnkdh), plus `sh:severity`/`sh:message`/`sh:deactivated`.
-- **SHACL Compact Syntax parser (opt-in `scs`)** — `parse_scs(text, base)` /
-  `parse_scs_to_graph(text, base)` turn a [W3C SHACL Compact Syntax](https://w3c.github.io/shacl/shacl-compact-syntax/)
-  document into the same shapes triples `validate` consumes; round-trips **32/32** of the
-  vendored W3C fixtures graph-isomorphically; zero new deps. Off ⇒ none compiles.
+- **SHACL Compact Syntax parser (opt-in `scs`)** — `parse_scs(text, base)` / `parse_scs_to_graph(text, base)` turn a
+  [W3C SHACL Compact Syntax](https://w3c.github.io/shacl/shacl-compact-syntax/) document into shapes triples `validate` consumes;
+  round-trips **32/32** vendored W3C fixtures graph-isomorphically; zero new deps. Off ⇒ none compiles.
+- **SPARQL-RL (opt-in `sparql-rl`, default off)** — `sparql_rl::{parse, check_well_formed, stratify, infer, infer_with_limits}` provide syntax, variable-scope checks, dependency stratification and inference over one incremental working graph. IMPORTS is refused. See the usage skill and module docs for limits and pinned conformance.
 - **Shapes-graph assembly (opt-in `imports`)** — `resolve_shapes_graph`/`resolve_imports`:
   `sh:shapesGraph` + cycle-guarded `owl:imports` closure via a caller-supplied loader. Off ⇒ none compiles.
 
@@ -102,18 +103,17 @@ and call `validate_with_model`. CLI: `cargo run -p sparq-shacl --example validat
 
 ## Scope and non-goals
 
-`validate_strict` returns `Err(ShaclFailure)` for an unsound SHACL-SPARQL pre-binding (`MINUS`/
-`VALUES`/`SERVICE` / a sub-`SELECT` dropping `$this` / a `BIND` re-binding it, sq-0mjfd) and for
-**ill-formed shapes-graph constructs** — the W3C-suite `sht:Failure` outcome: an unparsable
-`sh:path` or pathless property shape, a non-`xsd:integer` count/length, a malformed SHACL list,
-a non-node-kind `sh:nodeKind`, a non-IRI `sh:severity`, EITHER qualified parameter without the
-other, ANY `sh:entailment` (no regime is supported, SHACL §3.4), or a PRESENT `sh:select`/
-`sh:sparqlExpr`/`shacl-af` node expression that does not build — **fail-closed relative to this
-engine's parsers** (sq-11a, sq-ehq4g, sq-c1v3e); construct-local checks, not a full
-SHACL-of-SHACL pass. `validate` skips all of these leniently, surfacing each skip in
-`report.diagnostics` (joining the sq-lz99x uncompilable-`sh:pattern` skip there). Out of scope:
-`$shapesGraph` — see `bd list -l area:sparq-shacl`. Results are **not deduplicated** across
-traversal routes (a nested shape reports once per parent route); re-entrant recursion conforms.
+`validate_strict` returns `Err(ShaclFailure)` for inadmissible SHACL-SPARQL
+pre-binding, malformed shapes, unsupported entailment regimes, and declared rule
+execution failures. Default validation follows SHACL 1.2 admission rules;
+`validate_strict_shacl10` uses Appendix A admission, counts even nested results at any
+severity and ignores shape-owned `sh:condition` during evaluation. SHACL 1.2 rule entailments
+use `rules12` with `shacl-af`. `validate` exposes processing-failure diagnostics.
+These checks are not a complete SHACL-of-SHACL validation pass.
+SHACL-SPARQL constraints may query the shapes graph through `$shapesGraph`.
+SHACL 1.2 SPARQL rules may query the asserted base graph as `<urn:graph:base>`.
+Results are not deduplicated across traversal
+routes (a nested shape reports once per parent route); re-entrant recursion conforms.
 
 ## License
 

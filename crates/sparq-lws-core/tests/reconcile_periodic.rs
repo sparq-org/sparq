@@ -18,6 +18,46 @@ use sparq_lws_core::store::{
     BlobEntry, BlobError, BlobStore, InMemorySparqClient, ResourceMeta, SparqClient, DEFAULT_GRACE,
 };
 
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn shared_embedded_delete_is_one_atomic_job_and_returns_the_overwritten_key() {
+    use sparq_lws_core::store::embedded::EmbeddedSparqClient;
+
+    let client = EmbeddedSparqClient::in_memory().unwrap();
+    let shared = SharedStore::new(client.clone());
+    let parent = "https://pod.example/c/";
+    let child = "https://pod.example/c/item";
+    let meta = |key: &str| ResourceMeta {
+        content_type: "text/plain".into(),
+        blob_key: key.into(),
+        etag: format!("\"{key}\""),
+        last_modified: None,
+        append_seq: 0,
+    };
+    shared.put_meta(parent, meta("parent")).await.unwrap();
+    shared
+        .create_child(parent, child, meta("old"))
+        .await
+        .unwrap();
+    shared.replace_meta(child, meta("latest")).await.unwrap();
+    assert_eq!(shared.list_children(parent).await.unwrap(), [child]);
+    let before = client.engine_round_trips();
+    assert_eq!(
+        shared.delete_resource(child, Some(parent)).await.unwrap(),
+        Some("latest".into())
+    );
+    assert_eq!(
+        client.engine_round_trips() - before,
+        1,
+        "one indivisible actor job"
+    );
+    assert!(matches!(
+        shared.get_meta(child).await,
+        Err(sparq_lws_core::store::SparqError::NotFound)
+    ));
+    assert!(shared.list_children(parent).await.unwrap().is_empty());
+}
+
 #[derive(Clone)]
 struct TestBlob {
     body: Bytes,
@@ -33,7 +73,8 @@ struct TestBlobState {
 
 /// A deterministic blob seam that can represent the backend's fail-closed `last_modified = None`
 /// case. Its compare-and-delete holds one mutex across the comparison and removal, matching the
-/// atomicity contract the production reconciler requires.
+/// atomicity contract the production reconciler requires. Only streaming enumeration is supported,
+/// so the periodic path must preserve the backend's stream override through its shared handle.
 #[derive(Default)]
 struct TestBlobStore {
     state: Mutex<TestBlobState>,
@@ -104,7 +145,14 @@ impl BlobStore for TestBlobStore {
     }
 
     async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
-        Ok(self
+        Err(BlobError::Backend("snapshot enumeration unsupported".into()))
+    }
+
+    async fn list_stream(
+        &self,
+    ) -> Result<futures_util::stream::BoxStream<'_, Result<BlobEntry, BlobError>>, BlobError> {
+        use futures_util::StreamExt;
+        let entries: Vec<_> = self
             .state
             .lock()
             .map_err(|_| BlobError::Backend("poisoned".into()))?
@@ -115,7 +163,8 @@ impl BlobStore for TestBlobStore {
                 last_modified: entry.last_modified,
                 generation: Some(entry.generation),
             })
-            .collect())
+            .collect();
+        Ok(futures_util::stream::iter(entries.into_iter().map(Ok)).boxed())
     }
 
     async fn stat(&self, key: &str) -> Result<Option<BlobEntry>, BlobError> {
@@ -211,6 +260,10 @@ async fn runtime_flag_controls_periodic_sweep_without_weakening_delete_safety() 
         .insert("young-write-in-progress", Some(SystemTime::now()));
     blob.as_ref().insert("undated-orphan", None);
     blob.as_ref().insert("referenced-live", Some(old));
+    assert!(
+        blob.list().await.is_err(),
+        "this backend requires streaming enumeration"
+    );
     sparq
         .put_meta(
             "https://pod.example/live",
@@ -219,6 +272,7 @@ async fn runtime_flag_controls_periodic_sweep_without_weakening_delete_safety() 
                 blob_key: "referenced-live".into(),
                 etag: "\"live\"".into(),
                 last_modified: Some(SystemTime::now()),
+                append_seq: 0,
             },
         )
         .await
@@ -258,5 +312,57 @@ async fn runtime_flag_controls_periodic_sweep_without_weakening_delete_safety() 
     assert!(
         off_blob.exists("off-old-orphan").await.unwrap(),
         "with no task, an old orphan must remain untouched beyond an enabled tick interval"
+    );
+}
+
+#[cfg(feature = "crypt")]
+#[tokio::test]
+async fn shared_blob_adapter_preserves_scoped_encryption_writes() {
+    use sparq_lws_core::store::{
+        blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore},
+        CompositeStore, Store,
+    };
+    use sparq_lws_crypt::LocalKeyProvider;
+    use std::{fs::OpenOptions, io::Write, sync::Arc};
+
+    let mut id = [0; 16];
+    getrandom::getrandom(&mut id).unwrap();
+    let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("lane-3-shared-kek-{id}"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(&path).unwrap().write_all(&[0x51; 32]).unwrap();
+    let provider = LocalKeyProvider::from_file(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let index = SharedStore::new(InMemorySparqClient::new());
+    let raw = SharedStore::new(TestBlobStore::default());
+    let encrypted = EncryptingBlobStore::new(
+        raw.clone(),
+        provider,
+        Arc::new(index.clone()),
+        CryptScheme::Solid,
+        CryptOptions::default(),
+    )
+    .await
+    .unwrap();
+    let store = CompositeStore::with_body_cache(
+        index.clone(),
+        SharedStore::new(encrypted),
+        sparq_lws_core::store::BodyCache::disabled(),
+    );
+    let iri = "https://pod.example/alice/shared";
+    let body = Bytes::from_static(b"a scoped shared resource");
+    let meta = store.write(iri, body.clone(), "text/plain").await.unwrap();
+    assert!(raw.get(&meta.blob_key).await.unwrap().starts_with(b"SQLB"));
+    assert_eq!(store.read(iri).await.unwrap().body, body);
+    let other = "https://pod.example/bob/shared";
+    index.replace_meta(other, meta).await.unwrap();
+    assert!(
+        matches!(store.read(other).await, Err(sparq_lws_core::error::ServerError::Storage(e)) if e.contains("data-key pod"))
     );
 }

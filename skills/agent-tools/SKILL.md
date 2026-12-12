@@ -114,6 +114,10 @@ prompt is refused, never rendered around unvalidated text.
 + a materialized WAC/ACP authorization view), bound to ONE authenticated session fixed
 at construction — the MCP-Solid proposal draft's local-trusted-agent deployment mode
 (`site/specs/mcp-solid.typ` §6.4/§7.3/§9.3). Tools:
+Directory-backed input keeps its durable store: the `update` tool journals writes that
+survive reopening. Resource-slot tools (`resource_put`, `resource_delete`, and
+`container_create`, including ACL slot edits) return a clear error on such stores;
+their replacement and rollback require an in-memory dataset.
 
 | tool | wraps | notes |
 | --- | --- | --- |
@@ -124,9 +128,9 @@ at construction — the MCP-Solid proposal draft's local-trusted-agent deploymen
 | `shapes` | the same miner, one class | a class only unreadable documents use reports as absent |
 | `stats` | totals over the same projection | two sessions get different totals; no grants ⇒ zeros |
 | `update` *(gated)* | `PodStore::update_as_with_budget` / `update_as_acp_with_budget` | per-graph session write check, fail-closed; its SPARQL *evaluation* is bounded by the SAME per-call budget the read tools use (draft §9.4) — the one place an update evaluates SPARQL, its `DELETE`/`INSERT … WHERE`. The rest is NOT budgeted, and a request cap covers only the inline `INSERT`/`DELETE DATA`: `CLEAR`/`DROP` cost whatever the session may write, and `LOAD` is refused unless the embedder installs an allowlisted base |
-| `resource_put` *(gated)* | atomic named-graph swap (+ containment link on create) | `.acl`/`.acr` route through `put_acl`/`put_acl_acp` |
-| `resource_delete` *(gated)* | slot removal + containment unlink | non-empty containers rejected; `.acl` via `delete_acl` |
-| `container_create` *(gated)* | typed `ldp:BasicContainer` graph + containment | slash-terminated IRIs only |
+| `resource_put` *(gated)* | atomic named-graph swap (+ containment link on create) | `.acl`/`.acr` route through `put_acl`/`put_acl_acp`; a document it creates records the SESSION AGENT as creator for `acp:CreatorAgent` rules, while an existing resource, and any container the write brings into being above it, keeps its creator and owner (`PodStore::rematerialize_after_edit`); a rolled-back write changes no provenance, and a containment chain that cannot be completed adds nothing |
+| `resource_delete` *(gated)* | slot removal + containment unlink | containers with anything stored below them (or a non-empty listing) rejected; `.acl` via `delete_acl`; a resource that no longer exists afterwards (a deleted document, or an emptied container) loses its creator and owner unless its own `.acr` is still stored |
+| `container_create` *(gated)* | typed `ldp:BasicContainer` graph + containment | slash-terminated IRIs only; records the session agent as the created container's creator, like `resource_put` does for a document |
 
 Key contracts: a resource the session cannot read errors **byte-identically** to a
 nonexistent one (existence non-disclosure, draft §9.3); ACL writes are gated on
@@ -160,7 +164,12 @@ vocabularies (`ldp`/`acl`/`acp`/`solid`/…) registered for compaction. It is ON
 type, not an HTTP `Accept` list; `;`-parameters (`q=`) are ignored; anything else is a
 tool error naming what IS served, never a silent coercion. Negotiation is a pure
 function of the `accept` string evaluated BEFORE the read gate, so it cannot become an
-existence oracle. JSON-LD is INGEST-only (`resource_put` under the `jsonld` feature) —
+existence oracle. Resource and container writes check the store's
+`AuthBudget::max_resource_iri_bytes` and `max_resource_path_depth` before parsing content
+or creating containment graphs, using the materializer's allowance refusal kind and cap
+clause with `write refused` context. The bounds are inclusive. Control-document writes
+retain their separate write-through path;
+deletions can still remove names beyond the current caps. JSON-LD is INGEST-only (`resource_put` under the `jsonld` feature) —
 there is no JSON-LD writer, so `accept: application/ld+json` is refused.
 `resources/read` has no per-request `accept` in MCP, so it stays N-Triples.
 
@@ -196,6 +205,19 @@ no longer has a policy of its own) is authorized by the container that governs i
 and additionally requires that the topic itself was readable immediately BEFORE the
 deletion, so the ancestor fallback cannot re-grant read that a resource-specific ACL had
 revoked.
+
+The **authorization anchor** of a write is the target itself when the view can decide it —
+the store holds it as a resource (`PodStore::holds_resource`), or its own `.acl`/`.acr` is
+stored — else the nearest ancestor container that is one, which is the Solid creation rule:
+a create is authorized by the closest EXISTING container's policy. When no ancestor is one
+the decision fails closed.
+
+An ACP pod's trusted context (creator/owner facts and verified credentials) is the
+embedder's to assert. After a change that failed part way the store refuses to rebuild from
+facts that may no longer describe it, and the pod denies until the context is supplied again:
+`SolidMcpServer::supply_acp_context(&AccessProvenance, &VerifiedCredentials)` does that, and
+passing empty ones rebuilds with no such facts at all — the conservative choice when the
+embedder cannot restate them. It is an ACP-only call; a WAC server holds no such context.
 
 Emission is **pull-based**, matching the transport-agnostic dispatch core: a mutating
 tool call queues what it changed and the embedder drains it with

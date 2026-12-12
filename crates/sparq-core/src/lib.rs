@@ -3,7 +3,12 @@
 // block. Mechanically enforces the per-site argument the unsafe-register documents.
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+pub mod accept;
+#[path = "accept/specificity.rs"]
+mod accept_specificity;
 pub mod baseenc;
+#[cfg(feature = "mmap")]
+mod backing;
 pub mod civil;
 pub mod compress;
 pub mod dict;
@@ -18,6 +23,24 @@ pub mod dictspill;
 #[cfg(feature = "elias-fano")]
 pub mod eliasfano;
 #[cfg(feature = "mmap")]
+pub mod dir_lock;
+#[cfg(all(test, feature = "mmap"))]
+mod fault;
+#[cfg(feature = "mmap")]
+mod checkpoint;
+#[cfg(feature = "mmap")]
+mod child_base;
+#[cfg(feature = "mmap")]
+mod named_append;
+#[cfg(feature = "mmap")]
+mod group;
+#[cfg(all(test, feature = "mmap"))]
+mod crash;
+#[cfg(all(test, feature = "mmap"))]
+mod journal_tests;
+#[cfg(all(test, feature = "mmap"))]
+mod swap_tests;
+#[cfg(feature = "mmap")]
 pub mod extsort;
 // (sq-7d3dj.18) Prefix-memoized IRI-validation fast path in FRONT of the full
 // `oxiri` RFC-3987 automaton. OPT-IN behind `iri-fast` (OFF by default) so the lean default /
@@ -26,6 +49,10 @@ pub mod extsort;
 #[cfg(feature = "iri-fast")]
 pub mod iri;
 pub mod json;
+pub mod meter;
+mod named_index;
+#[cfg(test)]
+mod named_index_tests;
 pub mod net;
 mod nt;
 pub mod percent;
@@ -77,15 +104,22 @@ const NUMERIC_CACHE_FILE: &str = "numerics-v3.bin";
 // the XSD 1.1 year zero.
 const TEMPORAL_CACHE_FILE: &str = "temporals-v4.bin";
 
+#[cfg(test)]
+mod precision_gate_cost {
+    std::thread_local! {
+        pub static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
 /// An immutable, dictionary-encoded RDF graph ready for querying.
 pub struct Graph {
-    /// Term dictionary. Direct writes bypass numeric/temporal cache
-    /// and memo maintenance; use [`Self::from_parts`] to rebuild a graph from an
-    /// edited dictionary and its matching ID triples.
-    pub dict: Dict,
-    /// Indexes using [`Self::dict`]'s IDs. Direct replacement does not rebuild
-    /// private caches; use [`Self::from_parts`] for a coherent replacement graph.
-    pub store: TripleStore,
+    /// Term dictionary ([`dict`](Self::dict) reads it). Private: a directory-backed graph's
+    /// dictionary maps the store's files, which are reachable only through the graph. Use
+    /// [`Self::from_parts`] to build a graph from a dictionary and its matching ID triples.
+    dict: Dict,
+    /// Indexes using the dictionary's IDs ([`store`](Self::store) reads them). Private, like
+    /// the dictionary.
+    store: TripleStore,
     /// Parallel to the dictionary: the f64 value of each numeric literal (NaN for
     /// non-numeric terms). Lets the engine evaluate numeric filters / comparisons
     /// / ORDER BY without materialising the term and parsing its string each time
@@ -98,16 +132,16 @@ pub struct Graph {
     /// no extra allocation is made for graphs that never query a temporal value.
     exact_temporals: std::sync::OnceLock<rustc_hash::FxHashMap<Id, temporal::ExactCacheCell>>,
     /// (sq-lr2ii) Memoised guard against the engine's f64 sargable-FILTER fast
-    /// path deciding a comparison wrongly for an f64-INEXACT decimal. `0` = not yet computed,
-    /// `1` = known to hold NO such decimal (fast path safe), `2` = holds at least one (the
-    /// engine must decline the fast path and use the exact evaluator). Lazily filled by
-    /// [`has_high_precision_decimal`](Self::has_high_precision_decimal); reset to `0` by a
-    /// delta that appends terms (`apply_delta_mem`) so it is recomputed over the grown
-    /// dictionary. Interior-mutable so a shared `&Graph` can populate it; never observable in
-    /// results (pure correctness gate).
-    high_precision_decimal: std::sync::atomic::AtomicU8,
-    /// The `xsd:float` twin of `high_precision_decimal` (same `0`/`1`/`2` encoding, same
-    /// reset rule): whether the graph holds any `xsd:float` literal. Filled lazily by
+    /// path deciding a comparison wrongly for an f64-inexact decimal or an uncached
+    /// valid exact numeric. The low two bits encode `0` = not computed, `1` = safe,
+    /// `2` = unsafe (decline pushdown). The upper bits hold the highest dictionary ID
+    /// proved safe. Packing both into one atomic gives forks a consistent snapshot,
+    /// even while another reader initializes the memo. A safe memo checks only appended
+    /// IDs on growth; an unsafe verdict is sticky because terms are never removed.
+    /// Interior-mutable so a shared `&Graph` can populate this correctness gate.
+    high_precision_decimal: std::sync::atomic::AtomicU64,
+    /// Whether the graph holds any `xsd:float` literal (`0` = not computed,
+    /// `1` = absent, `2` = present); reset on dictionary growth. Filled lazily by
     /// [`has_float_literal`](Self::has_float_literal).
     float_literal: std::sync::atomic::AtomicU8,
     /// Named graphs (each a self-contained `Graph`), keyed by their name term. Empty for the
@@ -119,7 +153,19 @@ pub struct Graph {
     /// IRIs is therefore a SEPARATE sorted side structure
     /// ([`for_named_graphs_with_prefix`](Self::for_named_graphs_with_prefix)), never a reordering
     /// of this Vec.
-    pub named: Vec<(Term, Graph)>,
+    ///
+    /// Private: read it with [`named`](Self::named) / [`named_graph`](Self::named_graph). A
+    /// directory-backed graph's named graphs are its store's (declared slots, logged, under its
+    /// lock), so they change only through the durable methods
+    /// ([`ensure_named`](Self::ensure_named), [`apply_delta_to_named`](Self::apply_delta_to_named),
+    /// [`clear_named_durable`](Self::clear_named_durable),
+    /// [`drop_named_durable`](Self::drop_named_durable)) and are never taken out; an in-memory
+    /// graph's are added, replaced and removed with [`add_named`](Self::add_named),
+    /// [`set_named`](Self::set_named), [`remove_named`](Self::remove_named) and the like, which
+    /// refuse a directory-backed graph on either side.
+    named: Vec<(Term, Graph)>,
+    /// Exact term identity to Vec positions; independent of the prefix index and durable slots.
+    named_index: named_index::NamedIndex,
     /// (sq-zz8z, gh-51) Lazily-built sorted permutation of `named` indices, ordered by
     /// the UTF-8 bytes of each graph's IRI string, enabling a binary-search RANGE SCAN for a
     /// prefix-scoped `GRAPH ?g … FILTER(STRSTARTS(STR(?g), prefix))` instead of an O(graphs) full
@@ -129,21 +175,47 @@ pub struct Graph {
     /// length), so a stale cache is detected and rebuilt. Interior-mutable so a shared `&Graph`
     /// can populate it; never observable in results (pure acceleration).
     graph_prefix_index: std::sync::Mutex<Option<(usize, Vec<u32>)>>,
-    /// The write-ahead log for a DIRECTORY-BACKED graph (opened via [`open`](Self::open)):
-    /// every [`apply_delta`](Self::apply_delta) batch is appended + fsync'd here BEFORE it
-    /// is applied, and replayed into the delta-overlay on the next `open` — durability for
-    /// incremental updates. `None` for in-memory graphs (updates are overlay-only).
+    /// Durable backing and write-ahead-log state.
     #[cfg(feature = "mmap")]
-    wal: Option<Wal>,
+    wal: WriteState,
     /// (sq-ycle) The parent-level REDO JOURNAL (`dir/txn.log`) for a DIRECTORY-BACKED
     /// graph — the SINGLE atomic commit point for a whole multi-operation SPARQL UPDATE body. The
     /// resolved per-slot quad-delta of one `apply_effects` call is recorded here as ONE fsync'd
     /// frame BEFORE it is materialised across the per-graph WALs, so a crash mid-body can never
     /// leave a PARTIAL durable write (e.g. parent containment without the child graph). On the next
-    /// `open` a committed frame is redone idempotently and the journal truncated. `None` for
-    /// in-memory graphs (the per-`apply_effects` commit/clear are then no-ops). See [`TxnJournal`].
+    /// `open` committed frames are redone in order and the journal checkpointed. `None` for
+    /// in-memory graphs (the per-`apply_effects` commit/finish are then no-ops). See [`TxnJournal`].
     #[cfg(feature = "mmap")]
     txn: Option<TxnJournal>,
+    /// Shared durable-write and layout state for this graph tree.
+    #[cfg(feature = "mmap")]
+    tree: std::sync::Arc<TreeState>,
+    /// Layout generation associated with this handle.
+    #[cfg(feature = "mmap")]
+    generation: u64,
+    /// Next named-graph slot id to reserve.
+    #[cfg(feature = "mmap")]
+    next_slot: u32,
+    /// The exclusive lock on the directory this graph was opened from ([`dir_lock`]), held
+    /// while the graph lives: `None` for an in-memory graph. A named sub-graph of a
+    /// directory-backed graph holds its root's lock (the same `Arc`), so a sub-graph taken out
+    /// of [`named`](Self::named) keeps the root directory locked while it lives.
+    #[cfg(feature = "mmap")]
+    lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+    /// Why this graph refuses every write: it was opened read-only
+    /// ([`open_read_only`](Self::open_read_only)), or a failed directory swap left it without
+    /// a log it can trust (see [`restore_in_place`](Self::restore_in_place)). `None` normally.
+    #[cfg(feature = "mmap")]
+    detached: Option<Detached>,
+}
+
+/// Why a graph refuses every write ([`Graph::check_writable`]).
+#[cfg(feature = "mmap")]
+#[derive(Clone, Debug)]
+struct Detached {
+    why: String,
+    /// A failed directory swap froze it ([`Graph::is_frozen`]), as opposed to a read-only open.
+    frozen: bool,
 }
 
 /// (sq-5lf) An IMMUTABLE, logically-independent point-in-time view of a
@@ -680,12 +752,12 @@ fn temporals_of(dict: &Dict) -> Vec<TempCell> {
 #[cfg(feature = "mmap")]
 fn write_temporals(path: &std::path::Path, flags: &[u8], instants: &[f64]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut f = std::io::BufWriter::new(FreshFile::create(path)?);
     // SAFETY: reinterpret the contiguous f64 column as bytes for writing.
     let ibytes = unsafe { std::slice::from_raw_parts(instants.as_ptr().cast::<u8>(), std::mem::size_of_val(instants)) };
     f.write_all(ibytes)?;
     f.write_all(flags)?;
-    f.flush()
+    commit_fresh(f)
 }
 
 /// Parses an XSD floating-point lexical without normalizing whitespace.
@@ -1339,6 +1411,7 @@ impl Graph {
         }
         let mut g = g.unwrap_or_else(|| build_terms(&[]));
         g.named = named;
+        g.named_changed();
         Ok(g)
     }
 
@@ -1398,6 +1471,7 @@ impl Graph {
         }
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
         g.named = named;
+        g.named_changed();
         Ok(g)
     }
 
@@ -1473,14 +1547,45 @@ impl Graph {
         }
         let mut g = main.unwrap_or_else(|| Self::build(Dict::new(), Vec::new()));
         g.named = named;
+        g.named_changed();
         Ok(g)
     }
 
     /// Builds a graph from an already-interned dictionary + triple set (e.g. after opt-in
     /// reasoning materialized additional triples). Public counterpart of the internal
-    /// `build`.
+    /// `build`. A memory-mapped dictionary brings its store's lock: the graph holds it as its
+    /// own, so a [`save`](Self::save) into that directory is refused with the reason (it would
+    /// rewrite the files the dictionary maps) instead of waiting on a lock it already holds.
     pub fn from_parts(dict: Dict, triples: Vec<[Id; 3]>) -> Graph {
-        Self::build(dict, triples)
+        #[cfg(feature = "mmap")]
+        let lock = dict.lock_pin();
+        #[allow(unused_mut)]
+        let mut g = Self::build(dict, triples);
+        #[cfg(feature = "mmap")]
+        {
+            g.lock = lock;
+        }
+        g
+    }
+
+    /// The term dictionary: id <-> term, for reading. A memory-mapped dictionary keeps its
+    /// store's lock for as long as it (or any clone of it) lives.
+    #[inline]
+    pub fn dict(&self) -> &Dict {
+        &self.dict
+    }
+
+    /// The triple indexes (in the dictionary's ids), for reading.
+    #[inline]
+    pub fn store(&self) -> &TripleStore {
+        &self.store
+    }
+
+    /// Consumes this graph for its term dictionary, so a rebuilt graph
+    /// ([`from_parts`](Self::from_parts)) can reuse it. A memory-mapped dictionary carries its
+    /// store's lock with it. Take the [`named`](Self::named) graphs out first to keep them.
+    pub fn into_dict(self) -> Dict {
+        self.dict
     }
 
     /// (gh-1118) An empty, in-memory graph — the trivial, INFALLIBLE constructor.
@@ -1523,8 +1628,8 @@ impl Graph {
     /// The result is EXACTLY the set of graphs a full scan + `STRSTARTS(STR(?g), prefix)` filter
     /// would keep (an empty prefix matches every graph; a no-match prefix yields nothing), so the
     /// indexed path is observationally identical to the unindexed one — see the equivalence tests.
-    /// The index is built lazily on first use and cached, keyed by `named.len()` (the only thing
-    /// that changes when the SET of graph IRIs changes); a length change rebuilds it.
+    /// The index is built lazily on first use and cached. Named graph mutations invalidate it;
+    /// the stored length also detects a changed member count.
     pub fn for_named_graphs_with_prefix<F: FnMut(&Term, &Graph)>(&self, prefix: &str, mut f: F) {
         let n = self.named.len();
         if n == 0 {
@@ -1589,14 +1694,262 @@ impl Graph {
     ///
     /// It is the per-name companion to
     /// [`for_named_graphs_with_prefix`](Self::for_named_graphs_with_prefix) (which is
-    /// prefix-scoped). It is a linear scan over the `named` Vec (a dataset's distinct graphs are
-    /// typically few); for a prefix sweep use the indexed prefix method instead.
+    /// prefix-scoped). Exact names use a side index; duplicate names resolve to the first
+    /// entry, as with [`named_graph_index`](Self::named_graph_index).
     ///
     /// The DEFAULT graph is `self` itself — it is not part of `named` and is not returned here;
     /// pass `&graph` directly to scope introspect/sim/vectors to the default graph.
     #[inline]
     pub fn named_graph(&self, name: &Term) -> Option<&Graph> {
-        self.named.iter().find(|(n, _)| n == name).map(|(_, g)| g)
+        self.named_graph_index(name).map(|i| &self.named[i].1)
+    }
+
+    /// The first position of the exact name term in [`named`](Self::named), or `None`.
+    /// Uses an in-memory hash index. A position can change after removal; it is not a
+    /// durable slot id and must not be retained across changes to the named-graph list.
+    #[inline]
+    pub fn named_graph_index(&self, name: &Term) -> Option<usize> {
+        self.named_index.positions(&self.named, name).map(|p| p.first)
+    }
+
+    /// The named graphs, in their (positional) order: each a self-contained `Graph`, keyed by
+    /// its name term.
+    #[inline]
+    pub fn named(&self) -> &[(Term, Graph)] {
+        &self.named
+    }
+
+    /// `Err` unless the named graphs from position `from` on may be removed or moved: none of
+    /// them is directory-backed. A store's named graphs have manifest-recorded slots and
+    /// are logged: they change only through the durable methods, such as
+    /// [`ensure_named`](Self::ensure_named) and [`drop_named_durable`](Self::drop_named_durable),
+    /// and are never taken out or shifted. In-memory named graphs (a view a caller added) may
+    /// be removed as long as no store's named graph comes after them.
+    fn check_named_movable_from(&self, from: usize) -> Result<(), String> {
+        match self.named.iter().skip(from).find(|(_, g)| g.is_directory_backed()) {
+            Some((name, _)) => Err(format!(
+                "{name} is a named graph of this graph's store: it changes only through the \
+                 durable methods (apply_delta_to_named, clear_named_durable, drop_named_durable), \
+                 and is never taken out or moved"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// `Err` unless `g` may become a named graph of this graph: this graph accepts writes, and
+    /// `g` is in memory (no directory, no log) and accepts writes too. A store's named graph
+    /// never moves to another graph, or back into its own: it is logged in, and locked with,
+    /// the store it came from. A directory-backed destination creates named graphs through
+    /// `ensure_named` and writes their contents through logged inserts.
+    fn check_named_insertable(&self, g: &Graph) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        if self.is_directory_backed() {
+            return Err(
+                "a directory-backed dataset accepts named graphs through ensure_named \
+                 and apply_delta_to_named: fork the dataset for in-memory views"
+                    .to_owned(),
+            );
+        }
+        if g.is_directory_backed() {
+            return Err("a directory-backed graph cannot become a named graph of another graph \
+                 (its updates are logged in its own store): fork it for an in-memory copy"
+                .to_owned());
+        }
+        #[cfg(feature = "mmap")]
+        if let Some(d) = &g.detached {
+            return Err(format!(
+                "a graph that refuses writes cannot become a named graph ({}): fork it for a \
+                 writable in-memory copy",
+                d.why
+            ));
+        }
+        Ok(())
+    }
+
+    /// Bulk membership changes rebuild exact positions and invalidate the prefix order.
+    fn named_changed(&mut self) {
+        self.named_index = named_index::NamedIndex::from_named(&self.named);
+        *self.graph_prefix_index.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn push_named(&mut self, name: Term, graph: Graph) {
+        self.named.push((name, graph));
+        self.named_index.append(&self.named);
+        *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn remove_named_at(&mut self, i: usize) -> (Term, Graph) {
+        self.named_index.remove(&self.named, i);
+        let removed = self.named.remove(i);
+        *self.graph_prefix_index.get_mut().unwrap_or_else(|e| e.into_inner()) = None;
+        removed
+    }
+
+    #[cfg(all(test, feature = "mmap"))]
+    fn pop_named(&mut self) -> Option<(Term, Graph)> {
+        let i = self.named.len().checked_sub(1)?;
+        Some(self.remove_named_at(i))
+    }
+
+    /// Adds the in-memory graph `g` as a named graph called `name`, after the others (a second
+    /// graph of the same name is not merged). Refused when this graph refuses writes, and for a
+    /// directory-backed destination (use [`ensure_named`](Self::ensure_named) and logged
+    /// inserts), and for a `g` that is directory-backed or refuses writes.
+    pub fn add_named(&mut self, name: Term, g: Graph) -> Result<(), String> {
+        self.check_named_insertable(&g)?;
+        self.push_named(name, g);
+        Ok(())
+    }
+
+    /// Adds every `(name, graph)` of `graphs` as with [`add_named`](Self::add_named), all or
+    /// none: refused, changing nothing, when any could not be added.
+    pub fn extend_named(
+        &mut self,
+        graphs: impl IntoIterator<Item = (Term, Graph)>,
+    ) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        let graphs: Vec<_> = graphs.into_iter().collect();
+        for (_, g) in &graphs {
+            self.check_named_insertable(g)?;
+        }
+        self.named.extend(graphs);
+        self.named_changed();
+        Ok(())
+    }
+
+    /// Makes the in-memory graph `g` the named graph called `name`: in place of the first one
+    /// of that name, returned, or after the others. Refused, changing nothing, when this graph
+    /// refuses writes, when the one it would replace is a named graph of this graph's store
+    /// (those change only through the durable methods), and when `g` is directory-backed (a
+    /// store's named graph stays in its store: [`fork`](Self::fork) it for an in-memory copy)
+    /// or refuses writes. A directory-backed destination uses [`ensure_named`](Self::ensure_named)
+    /// and [`apply_delta_to_named`](Self::apply_delta_to_named) instead.
+    pub fn set_named(&mut self, name: Term, g: Graph) -> Result<Option<Graph>, String> {
+        self.check_named_insertable(&g)?;
+        let old = match self.named_graph_index(&name) {
+            Some(i) => {
+                if self.named[i].1.is_directory_backed() {
+                    return Err(format!(
+                        "{name} is a named graph of this graph's store: it changes only through \
+                         the durable methods"
+                    ));
+                }
+                Some(std::mem::replace(&mut self.named[i].1, g))
+            }
+            None => {
+                self.push_named(name, g);
+                None
+            }
+        };
+        Ok(old)
+    }
+
+    /// Removes the first named graph called `name` and returns it (`None` when there is none),
+    /// keeping the others in order. Refused, changing nothing, when it, or any named graph
+    /// after it, is a named graph of this graph's store (use
+    /// [`drop_named_durable`](Self::drop_named_durable)), or this graph refuses writes.
+    pub fn remove_named(&mut self, name: &Term) -> Result<Option<Graph>, String> {
+        self.refuse_if_detached()?;
+        let Some(i) = self.named_graph_index(name) else {
+            return Ok(None);
+        };
+        self.check_named_movable_from(i)?;
+        let removed = self.remove_named_at(i).1;
+        Ok(Some(removed))
+    }
+
+    /// Keeps only the named graphs for which `keep(name, graph)` is true, in order. Refused,
+    /// changing nothing, as [`remove_named`](Self::remove_named): when a graph it would drop,
+    /// or one after it, is a named graph of this graph's store.
+    pub fn retain_named(&mut self, mut keep: impl FnMut(&Term, &Graph) -> bool) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        let keeps: Vec<bool> = self.named.iter().map(|(n, g)| keep(n, g)).collect();
+        if let Some(first) = keeps.iter().position(|k| !k) {
+            self.check_named_movable_from(first)?;
+            let mut keeps = keeps.into_iter();
+            self.named.retain(|_| keeps.next().unwrap_or(true));
+            self.named_changed();
+        }
+        Ok(())
+    }
+
+    /// Takes every named graph out, in order, leaving none. Refused, changing nothing, when
+    /// any is a named graph of this graph's store, as [`remove_named`](Self::remove_named).
+    pub fn take_named(&mut self) -> Result<Vec<(Term, Graph)>, String> {
+        self.refuse_if_detached()?;
+        self.check_named_movable_from(0)?;
+        let taken = std::mem::take(&mut self.named);
+        self.named_changed();
+        Ok(taken)
+    }
+
+    /// Applies a delta to the named graph at position `i` (in [`named`](Self::named)): logged
+    /// first when it is a store's ([`apply_delta`](Self::apply_delta)). `Err` when there is no
+    /// named graph at `i`, or when this graph, or that named graph, refuses writes.
+    pub fn apply_delta_to_named(
+        &mut self,
+        i: usize,
+        inserts: &[[Term; 3]],
+        deletes: &[[Term; 3]],
+    ) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        let n = self.named.len();
+        let (_, g) = self
+            .named
+            .get_mut(i)
+            .ok_or_else(|| format!("no named graph at position {i} (there are {n})"))?;
+        g.apply_delta(inserts, deletes)
+    }
+
+    /// Replaces this graph's default graph with the one `rebuild` makes from its dictionary and
+    /// triples (in place: `rebuild` may add terms and triples, as a reasoner does), keeping its
+    /// named graphs, and the lock of its directory while anything it maps lives. The rebuilt
+    /// default graph is in memory: later updates to it are not logged. `Err`, changing
+    /// nothing, when this graph refuses writes or has an active durable group.
+    pub fn rebuild_default<R>(
+        &mut self,
+        rebuild: impl FnOnce(&mut Dict, &mut Vec<[Id; 3]>) -> R,
+    ) -> Result<R, String> {
+        self.refuse_group_replacement()?;
+        self.refuse_if_detached()?;
+        let mut triples: Vec<[Id; 3]> = self.iter_ids().collect();
+        let mut dict = std::mem::take(&mut self.dict);
+        let out = rebuild(&mut dict, &mut triples);
+        self.replace_default_unchecked(Graph::from_parts(dict, triples));
+        Ok(out)
+    }
+
+    /// Replaces this graph's default graph with `default`, an in-memory graph with no named
+    /// graphs of its own, keeping this graph's named graphs and the lock of its directory. The
+    /// new default graph is in memory: later updates to it are not logged. `Err`, changing
+    /// nothing, when this graph refuses writes, or `default` has named graphs, is
+    /// directory-backed or refuses writes. An active durable group also refuses replacement.
+    pub fn replace_default(&mut self, default: Graph) -> Result<(), String> {
+        self.refuse_group_replacement()?;
+        self.check_named_insertable(&default)?;
+        if !default.named.is_empty() {
+            return Err("the new default graph has named graphs of its own".to_owned());
+        }
+        self.replace_default_unchecked(default);
+        Ok(())
+    }
+
+    fn refuse_group_replacement(&self) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        if self.tree.grouping() {
+            return Err("commit the group before replacing its default graph".to_owned());
+        }
+        Ok(())
+    }
+
+    fn replace_default_unchecked(&mut self, mut default: Graph) {
+        default.named = std::mem::take(&mut self.named);
+        default.named_index = std::mem::take(&mut self.named_index);
+        #[cfg(feature = "mmap")]
+        if default.lock.is_none() {
+            default.lock = self.lock.take();
+        }
+        *self = default;
     }
 
     /// Streaming loader: parses an RDF document incrementally from a reader (so a
@@ -1762,15 +2115,26 @@ impl Graph {
             numerics,
             temporals,
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU8::new(0),
+            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named: Vec::new(),
+            named_index: named_index::NamedIndex::default(),
             graph_prefix_index: std::sync::Mutex::new(None),
             #[cfg(feature = "mmap")]
-            wal: None,
+            wal: WriteState::Ephemeral,
             // (sq-ycle) In-memory graph: no parent-level redo journal.
             #[cfg(feature = "mmap")]
             txn: None,
+            #[cfg(feature = "mmap")]
+            tree: TreeState::detached(),
+            #[cfg(feature = "mmap")]
+            generation: 0,
+            #[cfg(feature = "mmap")]
+            next_slot: 0,
+            #[cfg(feature = "mmap")]
+            lock: None,
+            #[cfg(feature = "mmap")]
+            detached: None,
         }
     }
 
@@ -1801,9 +2165,10 @@ impl Graph {
             temporals: self.temporals.into_sparse_if_worthwhile(),
             // sq-lr2ii: re-encoding keeps the same values; recompute the guard lazily.
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU8::new(0),
+            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
             float_literal: std::sync::atomic::AtomicU8::new(0),
             named: self.named,
+            named_index: self.named_index,
             graph_prefix_index: std::sync::Mutex::new(None),
             #[cfg(feature = "mmap")]
             wal: self.wal,
@@ -1811,6 +2176,17 @@ impl Graph {
             // journal handle with the WAL, so a compressed graph stays atomically durable.
             #[cfg(feature = "mmap")]
             txn: self.txn,
+            // Re-encoding keeps the tree association: the same poison flag still governs it.
+            #[cfg(feature = "mmap")]
+            tree: self.tree,
+            #[cfg(feature = "mmap")]
+            generation: self.generation,
+            #[cfg(feature = "mmap")]
+            next_slot: self.next_slot,
+            #[cfg(feature = "mmap")]
+            lock: self.lock,
+            #[cfg(feature = "mmap")]
+            detached: self.detached,
         }
     }
 
@@ -1824,10 +2200,50 @@ impl Graph {
     /// manifest so a save→open round-trip is LOSSLESS for the whole dataset (every named
     /// graph's triples + its IRI). A default-graph-only graph writes NO `named/` subtree
     /// and NO `named.bin`, so its on-disk layout is byte-identical to before this change.
+    ///
+    /// The directory is locked ([`dir_lock`]) while it is written: `WouldBlock` when another
+    /// holder has it. Saving into the directory this graph is open from (or a directory of one
+    /// of its named graphs) is refused with `InvalidInput`, whatever the path's spelling: the
+    /// graph still maps and logs into the files a save would truncate. Its directory already
+    /// holds its state (base plus log): to replace that state with another image use
+    /// [`restore_in_place`](Self::restore_in_place), to fold the log into the base
+    /// [`compact`](Self::compact); [`is_backed_by`](Self::is_backed_by) tells the case apart. The
+    /// directory of a named graph inside another graph (`<root>/named/<i>`) is refused too.
     #[cfg(feature = "mmap")]
     pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        let owned = self.lock_to_write(dir)?;
+        self.tree.checkpoint()?;
+        self.save_unlocked(&owned.dir, Role::Root)
+    }
+
+    /// [`save`](Self::save) as a store of `role`, the directory's lock already held (by this
+    /// graph or its root). The store marker is written first.
+    #[cfg(feature = "mmap")]
+    fn save_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Full)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_image(
+        &self,
+        dir: &std::path::Path,
+        role: Role,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        self.store.save(dir)?; // folds any delta-overlay into the persisted permutations
+        if matches!(layout, ImageLayout::Compact | ImageLayout::Migrate)
+            && role == Role::Child
+            && child_base::try_save(self, dir)?
+        {
+            return self.save_named(dir, layout);
+        }
+        write_store_marker(dir, role)?;
+        let full_base = self.wal.log().filter(|wal| role == Role::Root || wal.full_child);
+        match (layout, full_base) {
+            (ImageLayout::Compressed, _) => self.store.save_compressed(dir)?,
+            (ImageLayout::Migrate, Some(wal)) => self.store.copy_base_permutations(&wal.dir, dir)?,
+            _ => self.store.save(dir)?, // folds any delta-overlay into the persisted permutations
+        }
         self.dict.save_mmap(dir)?; // includes appended (delta-overlay) terms
         // (sq-7ph8) STREAM the numeric/temporal caches block-by-block straight from
         // the in-RAM cache instead of materialising a whole-dictionary dense intermediate
@@ -1836,7 +2252,7 @@ impl Graph {
         let n = self.dict.len();
         stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
         stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        self.save_named(dir, false)
+        self.save_named(dir, layout)
     }
 
     /// Like [`save`](Self::save) but persists the permutation indexes BLOCK-COMPRESSED
@@ -1846,19 +2262,56 @@ impl Graph {
     /// after open to trade RAM for exactly-raw query speed instead.
     #[cfg(feature = "mmap")]
     pub fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        self.store.save_compressed(dir)?; // folds any delta-overlay, like `save`
-        self.dict.save_mmap(dir)?;
-        // (sq-7ph8) Stream the caches block-by-block — see `save` for the rationale.
-        let n = self.dict.len();
-        stream_write_numerics(&dir.join(NUMERIC_CACHE_FILE), n, &self.numerics)?;
-        stream_write_temporals(&dir.join(TEMPORAL_CACHE_FILE), n, &self.temporals)?;
-        // (sq-3ui0) Named graphs are persisted block-compressed too.
-        self.save_named(dir, true)
+        let owned = self.lock_to_write(dir)?;
+        self.tree.checkpoint()?;
+        self.save_compressed_unlocked(&owned.dir, Role::Root)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn save_compressed_unlocked(&self, dir: &std::path::Path, role: Role) -> std::io::Result<()> {
+        self.save_image(dir, role, ImageLayout::Compressed)
+    }
+
+    /// The lock to hold while writing into `dir`, taken now. Refused when it is the lock this
+    /// graph holds (by identity, not spelling): a save into the directory this graph, or the
+    /// root it belongs to, is open from would truncate files it still maps and logs into.
+    #[cfg(feature = "mmap")]
+    fn lock_to_write(&self, dir: &std::path::Path) -> std::io::Result<Owned> {
+        claim_store(dir, Claim::Write, |dir, location| {
+            if self.is_backed_by(dir)
+                || self
+                    .lock
+                    .as_ref()
+                    .is_some_and(|held| held.is_at(location) || held.guards(dir))
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{} is the directory this graph is open from (or a fork of it shares): a \
+                         save would rewrite files it still maps; its directory already holds its \
+                         state (`restore_in_place` replaces it, `compact` folds the log into the \
+                         base), or save elsewhere",
+                        dir.display()
+                    ),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Whether `dir` is the directory this graph is open from, by file identity (device and
+    /// inode, or volume and file index), not by the spelling of the path: so a symbolic link,
+    /// a `..` detour or a different drive-letter spelling of it count. `false` for an in-memory
+    /// graph and for a directory that does not exist. A [`save`](Self::save) into it is
+    /// refused; [`compact`](Self::compact) writes the graph's state there instead.
+    #[cfg(feature = "mmap")]
+    pub fn is_backed_by(&self, dir: &std::path::Path) -> bool {
+        self.persist_dir()
+            .is_some_and(|own| dir_lock::same_file(&own, dir))
     }
 
     /// (sq-3ui0, gh-45) Persists every named graph under `dir/named/<i>/` and
-    /// writes the manifest `dir/named.bin` (the ordered list of graph-name terms). Each
+    /// writes the manifest `dir/named.bin` (slot ids and graph-name terms). Each
     /// sub-graph goes through the SAME [`save`](Self::save) / [`save_compressed`] machinery
     /// (so it round-trips losslessly, recursively, and carries its own per-graph WAL on
     /// `open`). No `named/` subtree and no `named.bin` are written when there are no named
@@ -1869,85 +2322,65 @@ impl Graph {
     /// sub-graphs behind; when there are none we remove both the subtree and the manifest
     /// so a graph that lost all its named graphs persists as a clean default-only directory.
     #[cfg(feature = "mmap")]
-    fn save_named(&self, dir: &std::path::Path, compressed: bool) -> std::io::Result<()> {
+    fn save_named(
+        &self,
+        dir: &std::path::Path,
+        layout: ImageLayout,
+    ) -> std::io::Result<()> {
         let named_dir = dir.join(NAMED_SUBDIR);
         let manifest = dir.join(NAMED_MANIFEST);
         if self.named.is_empty() {
             // Default-graph-only: ensure no stale named state lingers, then write nothing.
             std::fs::remove_dir_all(&named_dir).ok();
             std::fs::remove_file(&manifest).ok();
-            return Ok(());
+            // Sync default-only output without publishing a named manifest.
+            return fsync_files_in(dir);
         }
         // Rewrite the subtree from scratch so removed/renamed graphs cannot survive a re-save.
         std::fs::remove_dir_all(&named_dir).ok();
         std::fs::create_dir_all(&named_dir)?;
         for (i, (_, sub)) in self.named.iter().enumerate() {
             let sub_dir = named_dir.join(i.to_string());
-            if compressed {
-                sub.save_compressed(&sub_dir)?;
-            } else {
-                sub.save(&sub_dir)?;
-            }
+            sub.save_image(&sub_dir, Role::Child, layout)?;
         }
-        // Write the manifest LAST (after every sub-graph is durable) so a crash mid-save
-        // never leaves a manifest pointing at a missing/partial sub-graph. The presence of
-        // a complete `named.bin` is the commit point for the named-graph set.
-        let names: Vec<Term> = self.named.iter().map(|(n, _)| n.clone()).collect();
-        write_named_manifest(dir, &names)
+        // Publish the manifest after syncing the complete fresh image. Fresh slot ids use
+        // the saved graph order, with the next id following the last slot.
+        let entries: Vec<(u32, Term)> = self
+            .named
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _))| (i as u32, n.clone()))
+            .collect();
+        let next_slot = u32::try_from(self.named.len()).map_err(|_| {
+            std::io::Error::other("more named graphs than a slot id can hold".to_string())
+        })?;
+        publish_named_manifest(dir, &[&named_dir], &entries, next_slot)
     }
 
-    /// (sq-3ui0, gh-45) Loads the named graphs persisted by
-    /// [`save_named`](Self::save_named) back into [`named`](Self::named), each opened via
-    /// [`open`](Self::open) (so every sub-graph is memory-mapped and carries its OWN
-    /// per-graph WAL). Returns an empty vec — backward compatible — when `dir` carries no
-    /// `named.bin` (a default-graph-only directory, or one saved before this format). A
-    /// present-but-malformed manifest (wrong magic / unknown version) is a hard error
-    /// rather than a silent misread, so an incompatible on-disk format is never opened as
-    /// if it were valid.
+    /// Opens manifest-declared named slots with their per-graph WALs and returns the next
+    /// allocation id. A missing manifest denotes a default-only store. Malformed or
+    /// unsupported manifests are refused.
     #[cfg(feature = "mmap")]
-    fn open_named(dir: &std::path::Path) -> std::io::Result<Vec<(Term, Graph)>> {
-        let manifest = dir.join(NAMED_MANIFEST);
-        let bytes = match std::fs::read(&manifest) {
-            Ok(b) => b,
-            // No manifest: default-graph-only or a pre-named-graph directory.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let bad = |msg: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("named.bin: {msg}"));
-        if bytes.len() < 12 {
-            return Err(bad("manifest too short for header"));
-        }
-        let magic = u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes"));
-        if magic != NAMED_MANIFEST_MAGIC {
-            return Err(bad("bad magic (not a named-graph manifest)"));
-        }
-        let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
-        if version != NAMED_FORMAT_VERSION {
-            return Err(bad(&format!("unsupported format version {version} (this build writes/reads {NAMED_FORMAT_VERSION})")));
-        }
-        let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
-        // (Copilot review #69, finding 3) `count` is attacker-controlled: a corrupt
-        // or hostile manifest can declare a huge count behind a tiny file, and the old
-        // `Vec::with_capacity(count)` would attempt a multi-GB reservation (OOM/abort) BEFORE
-        // any per-entry bounds check ran. Each entry costs >= MIN_MANIFEST_ENTRY_BYTES on disk
-        // (kind byte + u32 length prefix, zero-length value), so the post-header byte count is
-        // a hard upper bound on how many entries can possibly follow — clamp the reservation to
-        // it. The decode loop below still errors cleanly via `decode_graph_name`'s bounds checks
-        // if the file actually ends early, so a count the file can't back is a clean
-        // `InvalidData` (truncated manifest), never an OOM. Same defensive idiom as
-        // `Dict::open_mmap` (dict.rs) and the rest of the corruption-hardened `open` path.
-        let remaining = bytes.len() - 12;
-        let cap = count.min(remaining / MIN_MANIFEST_ENTRY_BYTES);
+    fn open_named(
+        dir: &std::path::Path,
+        lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
+        writable: bool,
+    ) -> std::io::Result<(Vec<(Term, Graph)>, u32)> {
         let named_dir = dir.join(NAMED_SUBDIR);
-        let mut out = Vec::with_capacity(cap);
-        let mut pos = 12usize;
-        for i in 0..count {
-            let (name, next) = decode_graph_name(&bytes, pos).map_err(|m| bad(&m))?;
-            pos = next;
-            let sub = Graph::open(&named_dir.join(i.to_string()))?;
+        check_named_container(&named_dir)?;
+        let manifest = read_named_manifest_inner(&dir.join(NAMED_MANIFEST), writable)?
+            .unwrap_or(NamedManifest { entries: Vec::new(), next_slot: 0 });
+        // open_dir validated the declared tree before recovery. Each child's
+        // open recovers its swap and checks the restored directory.
+        let mut out = Vec::new();
+        out.try_reserve(manifest.entries.len())
+            .map_err(std::io::Error::other)?;
+        for (slot, name) in manifest.entries {
+            let sub_dir = named_dir.join(slot.to_string());
+            let sub = Graph::open_dir_unswept(&sub_dir, lock.clone(), writable, Role::Child)?;
             out.push((name, sub));
         }
-        Ok(out)
+        Ok((out, manifest.next_slot))
     }
 
     /// Decodes any block-compressed permutation indexes into raw RAM (the load-time
@@ -1957,29 +2390,247 @@ impl Graph {
         self.store.decompress_to_ram();
     }
 
-    /// Opens a graph saved by [`save`](Self::save) with its permutation indexes AND
-    /// numeric-value cache MEMORY-MAPPED (paged in on demand) — so a large out-of-core
-    /// dataset opens near-instantly without re-parsing every term, and the cache stays
-    /// off the heap. The dictionary is loaded into RAM; the big indexes stay on disk.
+    /// Opens a graph saved by [`save`](Self::save), owning small dictionary, cache and
+    /// permutation files in memory and mapping larger files (paged in on demand).
+    /// Owned backing contributes to [`heap_bytes`](Self::heap_bytes).
     /// A missing or wrong-sized current cache is recomputed in memory. Legacy
     /// unversioned caches are ignored because they used older validation rules.
     /// Saving to a new directory persists current cache files without changing RDF.
+    ///
+    /// The directory is locked first ([`dir_lock`], with its inside lock and any available
+    /// outside lock), before anything in it is recovered, read or
+    /// replayed, and stays locked while the graph lives: `WouldBlock` when another holder (another
+    /// process, or another open in this one) has it. Every open is a writable one (it replays
+    /// and truncates the logs), so there is no unlocked open. Its named graphs hold the same
+    /// lock. `dir` is resolved once (symbolic links and `.`/`..` resolved; a dangling symbolic
+    /// link is an error) and that one path is used for the lock, the log, crash recovery and
+    /// later swaps. The directory of a named graph inside another graph (`<root>/named/<i>`) is
+    /// refused (`InvalidInput`): open its root.
+    /// Writable open checks that existing logs can be written and that missing logs can be
+    /// created. Missing logs in compact children remain absent until their first append.
     #[cfg(feature = "mmap")]
     pub fn open(dir: &std::path::Path) -> std::io::Result<Graph> {
-        // (review 1593) Finish or roll back any compaction directory swap that a
-        // crash interrupted, so `dir` is always present (never lost in the rename window).
-        recover_compaction(dir)?;
-        // (sq-glw2) Finish or roll back any named-graph DROP sub-tree swap a crash
-        // interrupted, so `named/` is always consistent with the manifest before `open_named`.
-        recover_named_drop(dir)?;
-        let store = TripleStore::open(dir)?;
+        let owned = claim_store(dir, Claim::Open, |_, _| Ok(()))?;
+        Self::open_dir(&owned.dir, Some(owned.lock), true, Role::Root)
+    }
+
+    /// [`open`](Self::open) the store in `dir`, first saving `seed` there when `dir` holds none
+    /// (no dictionary file): the check, the save and the open under one hold of the lock, so
+    /// two processes starting at once cannot both create it. A swap a crash interrupted is
+    /// recovered before the check, so a store mid-swap is opened, never re-seeded.
+    #[cfg(feature = "mmap")]
+    pub fn open_or_create(dir: &std::path::Path, seed: &Graph) -> std::io::Result<Graph> {
+        let owned = claim_store(dir, Claim::OpenOrCreate, |_, _| Ok(()))?;
+        let dir = owned.dir;
+        let lock = owned.lock;
+        // Checked before recovery touches anything; `open_dir` checks again after it.
+        check_store_internals(&dir)?;
+        recover_compaction(&dir)?;
+        recover_named_drop(&dir)?;
+        if !(dir.join("dict-meta.bin").exists() || dir.join("dict.bin").exists()) {
+            refuse_foreign_descendants(&dir)?;
+            seed.save_unlocked(&dir, Role::Root)?;
+        }
+        Self::open_dir(&dir, Some(lock), true, Role::Root)
+    }
+
+    /// Opens a store read-only under shared directory locks.
+    ///
+    /// Readers share the available outside lock and the required inside lock, each created
+    /// when missing and creatable. They exclude writable holders (`WouldBlock`). Pending WAL
+    /// and transaction records are replayed in memory, including named graphs; log files and
+    /// store contents are unchanged. Interrupted directory swaps or named-graph drops require
+    /// recovery through a writable open first.
+    ///
+    /// The graph refuses every write and is not [directory-backed](Self::is_directory_backed).
+    /// It can be saved to another directory.
+    ///
+    /// # Errors
+    /// Returns an error for unavailable locks, unreadable store files or logs, or pending
+    /// directory recovery.
+    #[cfg(feature = "mmap")]
+    pub fn open_read_only(dir: &std::path::Path) -> std::io::Result<Graph> {
+        let owned = claim_store(dir, Claim::ReadOnly, |_, _| Ok(()))?;
+        let resolved = owned.dir;
+        let lock = owned.lock;
+        // Under the shared lock no writer runs, so what is checked now stays true.
+        if let Some(why) = needs_writable_open(&resolved)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} cannot be opened read-only: {why}. Open it writable once to recover \
+                     the directory, then open it read-only; if recovery is unavailable, the \
+                     writable open reports the required access",
+                    dir.display()
+                ),
+            ));
+        }
+        let mut graph = Self::open_dir(&resolved, Some(lock), false, Role::Root)?;
+        graph.replay_logs_in_memory(&resolved)?;
+        Ok(graph)
+    }
+
+    /// Opens the store of `role` in the resolved `dir`, under `lock`, held by the caller (from
+    /// [`claim_store`], or the root's for a named graph). Writable: crash residue is recovered,
+    /// the logs replayed and attached for appends, and a legacy store without a marker gets
+    /// one. Read-only: the base is opened without writing into `dir`, and the graph and its
+    /// named graphs refuse writes. The caller replays logs in memory afterward. Either
+    /// way the store's internals are checked first: no symbolic link among them, and no other
+    /// hard link to a file written in place (its logs; on Unix).
+    #[cfg(feature = "mmap")]
+    fn open_dir(
+        dir: &std::path::Path,
+        lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+        writable: bool,
+        role: Role,
+    ) -> std::io::Result<Graph> {
+        validate_declared_named_layout(dir)?;
+        let graph = Self::open_dir_unswept(dir, lock, writable, role)?;
+        if writable {
+            graph.sweep_undeclared_named(dir)?;
+        }
+        Ok(graph)
+    }
+
+    /// Cleans residue only after every declared descendant has opened successfully.
+    #[cfg(feature = "mmap")]
+    fn sweep_undeclared_named(&self, dir: &std::path::Path) -> std::io::Result<()> {
+        debug_assert!(self.lock.is_some());
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let entries = read_named_manifest(dir)?
+            .map(|m| m.entries)
+            .unwrap_or_default();
+        sweep_named_slots(&named_dir, &entries)?;
+        for ((_, child), (slot, _)) in self.named.iter().zip(entries) {
+            child.sweep_undeclared_named(&named_dir.join(slot.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Opens and replays the complete declared tree before the caller starts its sweep.
+    #[cfg(feature = "mmap")]
+    fn open_dir_unswept(
+        dir: &std::path::Path,
+        lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+        writable: bool,
+        role: Role,
+    ) -> std::io::Result<Graph> {
+        // The internals are checked before recovery touches anything (no link is followed),
+        // and again on what recovery put back.
+        check_store_internals(dir)?;
+        if writable {
+            // (review 1593) Finish or roll back any compaction directory swap that a
+            // crash interrupted, so `dir` is always present (never lost in the rename window).
+            let recovered = recover_compaction(dir)? != Recovered::Nothing;
+            if recovered && role == Role::Child {
+                check_named_slot(dir)?;
+            }
+            // (sq-glw2) Finish or roll back any named-graph DROP sub-tree swap a crash
+            // interrupted, so `named/` is always consistent with the manifest before `open_named`.
+            let recovered = recover_named_drop(dir)? || recovered;
+            if recovered {
+                check_store_internals(dir)?;
+            }
+        }
+        let marker = read_marker(dir)?;
+        if writable && marker.is_none() && holds_store_files(dir) {
+            write_store_marker(dir, role)?;
+        }
+        let base = if role == Role::Child {
+            marker.map_or(ChildBase::Full, |m| m.base)
+        } else {
+            ChildBase::Full
+        };
+        let (dict, store, numerics, temporals) = match base {
+            ChildBase::Wal => (
+                Dict::new(),
+                TripleStore::from_triples(Vec::new()),
+                NumData::Owned(Vec::new()),
+                TempData::Owned(Vec::new()),
+            ),
+            ChildBase::Packed => {
+                let (dict, store) = child_base::open(dir)?;
+                let numerics = NumData::Owned(numerics_of(&dict));
+                let temporals = TempData::Owned(temporals_of(&dict));
+                (dict, store, numerics, temporals)
+            }
+            ChildBase::Full => Self::open_base(dir, &lock)?,
+        };
+        // Each named graph has its own base and WAL. A legacy default-only graph has no manifest.
+        let (named, next_slot) = Self::open_named(dir, &lock, writable)?;
+        let mut g = Graph {
+            dict,
+            store,
+            numerics,
+            temporals,
+            exact_temporals: std::sync::OnceLock::new(),
+            high_precision_decimal: std::sync::atomic::AtomicU64::new(0),
+            float_literal: std::sync::atomic::AtomicU8::new(0),
+            named_index: named_index::NamedIndex::from_named(&named),
+            named,
+            graph_prefix_index: std::sync::Mutex::new(None),
+            wal: WriteState::Ephemeral,
+            txn: None,
+            tree: TreeState::detached(),
+            generation: 0,
+            next_slot,
+            lock,
+            detached: None,
+        };
+        if !writable {
+            g.detached = Some(Detached {
+                why: "it was opened read-only".to_owned(),
+                frozen: false,
+            });
+            return Ok(g);
+        }
+        // Compact children validate log creation once per directory and leave missing
+        // logs absent until their first append.
+        let checked_creation = std::cell::Cell::new(false);
+        let replay = match base {
+            ChildBase::Full => LogReplay::Writable,
+            ChildBase::Wal | ChildBase::Packed => LogReplay::WritableLazy(&checked_creation),
+        };
+        for (insert, t) in Wal::read(dir, replay)? {
+            if insert {
+                g.apply_delta_mem(&[t], &[]);
+            } else {
+                g.apply_delta_mem(&[], &[t]);
+            }
+        }
+        let (txn_ops, retained) = TxnJournal::read(dir, replay)?;
+        let full_child = role == Role::Child && base == ChildBase::Full;
+        g.wal = WriteState::Durable(Wal::new(dir, full_child));
+        g.txn = Some(TxnJournal::new(dir, base != ChildBase::Full));
+        g.share_tree();
+        // WALs may contain prefixes of materialization. Redo the retained journal in order.
+        if retained {
+            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
+            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
+            for op in txn_ops {
+                if let Err(e) = g.redo_txn_op(op) {
+                    g.poison_txn();
+                    return Err(std::io::Error::other(e));
+                }
+            }
+            g.clear_txn().map_err(std::io::Error::other)?;
+        }
+        Ok(g)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn open_base(
+        dir: &std::path::Path,
+        lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
+    ) -> std::io::Result<(Dict, TripleStore, NumData, TempData)> {
+        let store = TripleStore::open(dir, lock.clone())?;
         // (review 1325, sub-finding 2) Prefer the mmap dictionary format
         // (`dict-meta.bin`, written by `save_mmap`); fall back to the LEGACY single-file
         // `dict.bin` (written by the older `Dict::save`) so graph directories saved before
         // the mmap dictionary format still open. The legacy dict loads fully into RAM (no
         // mmap), which is the only difference — every term still round-trips.
         let dict = if dir.join("dict-meta.bin").exists() {
-            Dict::open_mmap(dir)?
+            Dict::open_mmap(dir, lock.clone())?
         } else {
             let legacy = dir.join("dict.bin");
             if legacy.exists() {
@@ -1987,7 +2638,7 @@ impl Graph {
             } else {
                 // Neither format present — surface the original mmap error (NotFound on
                 // dict-meta.bin), matching the previous behaviour for a corrupt directory.
-                Dict::open_mmap(dir)?
+                Dict::open_mmap(dir, lock.clone())?
             }
         };
         let np = dir.join(NUMERIC_CACHE_FILE);
@@ -1999,10 +2650,13 @@ impl Graph {
             Ok(f) if f.metadata()?.len() as usize
                 == NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>() =>
             {
-                // SAFETY: the file is owned by this graph for its lifetime and not mutated.
-                let m = unsafe { memmap2::Mmap::map(&f)? };
+                let m = backing::Backing::open_file(f, (NUMERICS_MAGIC.len() + dict.len() * std::mem::size_of::<f64>()) as u64)?;
                 if m[..NUMERICS_MAGIC.len()] == NUMERICS_MAGIC {
-                    NumData::Mapped(m, rustc_hash::FxHashMap::default())
+                    match m {
+                        backing::Backing::Owned(bytes) => NumData::Owned(bytes[NUMERICS_MAGIC.len()..]
+                            .chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect()),
+                        backing::Backing::Mapped(m) => NumData::Mapped(m, rustc_hash::FxHashMap::default()),
+                    }
                 } else {
                     NumData::Owned(numerics_of(&dict))
                 }
@@ -2012,88 +2666,41 @@ impl Graph {
         let tp = dir.join(TEMPORAL_CACHE_FILE);
         let temporals = match std::fs::File::open(&tp) {
             Ok(f) if f.metadata()?.len() as usize == dict.len() * 9 => {
-                // SAFETY: the file is owned by this graph for its lifetime and not mutated.
-                TempData::Mapped(unsafe { memmap2::Mmap::map(&f)? }, rustc_hash::FxHashMap::default())
+                let m = backing::Backing::open_file(f, (dict.len() * 9) as u64)?;
+                match m {
+                    backing::Backing::Owned(bytes) => {
+                        let n = bytes.len() / 9;
+                        TempData::Owned(bytes[..n * 8].chunks_exact(8).zip(&bytes[n * 8..])
+                            .map(|(b, &flag)| TempCell { instant: f64::from_le_bytes(b.try_into().unwrap()), flag }).collect())
+                    }
+                    backing::Backing::Mapped(m) => TempData::Mapped(m, rustc_hash::FxHashMap::default()),
+                }
             }
             // Absent or stale (a graph saved before this cache existed): recompute —
             // backward compatible, like the numerics cache.
             _ => TempData::Owned(temporals_of(&dict)),
         };
-        // (sq-3ui0, gh-45) Restore the named graphs (each opened memory-mapped
-        // with its own per-graph WAL) so a save→open round-trip is lossless for the whole
-        // dataset. Empty for a default-graph-only / pre-named-graph directory.
-        let named = Self::open_named(dir)?;
-        let mut g = Graph {
-            dict,
-            store,
-            numerics,
-            temporals,
-            exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU8::new(0),
-            float_literal: std::sync::atomic::AtomicU8::new(0),
-            named,
-            graph_prefix_index: std::sync::Mutex::new(None),
-            wal: None,
-            txn: None,
-        };
-        // Replay any write-ahead log into the delta-overlay (recovery after a crash or a
-        // plain not-yet-compacted close), stopping cleanly at the first torn record and
-        // truncating the log there — then keep the log open for further appends.
-        for (insert, t) in Wal::replay(dir)? {
-            if insert {
-                g.apply_delta_mem(&[t], &[]);
-            } else {
-                g.apply_delta_mem(&[], &[t]);
-            }
-        }
-        g.wal = Some(Wal::open(dir)?);
-        // (sq-ycle) AFTER the per-graph WALs are replayed (above + per named graph in
-        // `open_named`), redo any committed parent-level transaction frame, idempotently. A
-        // multi-op UPDATE body's resolved per-slot quad-delta is one atomic `txn.log` frame; if a
-        // crash interrupted materialisation after that single fsync, the per-graph WALs hold only a
-        // PREFIX of the body — replaying the frame heals the desync. Re-applying records the WALs
-        // already materialised is a no-op: `apply_delta` replays with set semantics (re-inserting a
-        // present triple / deleting an absent one changes nothing) and `ensure_named` is
-        // find-or-create.
-        //
-        // (Copilot #135) DURABILITY ORDER (load-bearing): the records MUST be
-        // MATERIALISED INTO THE DURABLE PER-GRAPH WAL (`redo_txn_record` -> `apply_delta`, which
-        // appends + fsyncs) BEFORE the `txn.log` is truncated. The earlier code applied them with
-        // `apply_delta_mem` (IN-MEMORY only) and then truncated the journal, so a record that lived
-        // ONLY in `txn.log` — the precise crash window the journal exists for — was applied to this
-        // process's memory but written nowhere durable, then ERASED by the truncation, so it did NOT
-        // survive the NEXT restart. Re-logging into the WAL first (then truncate) makes the recovered
-        // state durable across any number of restarts; a re-crash between WAL-redo and truncation
-        // simply redoes the (idempotent) frame again on the next open.
-        let txn_records = TxnJournal::replay(dir)?;
-        for (insert, slot, t) in txn_records {
-            g.redo_txn_record(insert, slot, t).map_err(std::io::Error::other)?;
-        }
-        // Every committed record is now durably in a per-graph WAL (fsync'd by `apply_delta`); only
-        // NOW is it safe to truncate the journal that was the sole durable home of those records.
-        let mut journal = TxnJournal::open(dir)?;
-        journal.truncate()?;
-        g.txn = Some(journal);
-        Ok(g)
+        Ok((dict, store, numerics, temporals))
     }
 
-    /// (sq-ycle) Idempotently re-apply one redo-journal record on `open`. A default-slot
-    /// record goes to this graph's default store; a named-slot record is routed to the matching
-    /// named sub-graph (find-or-create via [`ensure_named`](Self::ensure_named), so a frame whose
-    /// child-graph creation crashed before materialisation still rebuilds the graph). Set-semantic:
-    /// re-applying a change the per-graph WAL already materialised is a no-op.
+    /// Replays ordered journal operations through the deferred durable helpers. The
+    /// caller checkpoints all WALs and the named layout before discarding the journal.
     ///
-    /// (Copilot #135) DURABILITY: the redo goes through the WAL-logged + fsync'd
-    /// [`apply_delta`](Self::apply_delta) (NOT the in-memory-only `apply_delta_mem`), so a record
-    /// that lived ONLY in `txn.log` — the exact crash window the journal exists for (crash AFTER
-    /// `commit_txn` fsync, BEFORE per-graph WAL materialisation) — is MATERIALISED into the durable
-    /// per-graph WAL on recovery. The caller truncates `txn.log` only AFTER every record has been
-    /// re-logged this way (see [`open`](Self::open)), so the recovered state survives ANY number of
-    /// subsequent restarts. Re-logging a record the per-graph WAL already holds is harmless: the WAL
-    /// replays with set semantics (re-inserting a present triple / deleting an absent one is a
-    /// no-op), so a re-crash mid-redo simply redoes the (idempotent) frame again.
+    /// Replays [`TxnOp::Create`] and [`TxnOp::Drop`] through the idempotent durable helpers.
     #[cfg(feature = "mmap")]
-    fn redo_txn_record(&mut self, insert: bool, slot: Option<Term>, t: [Term; 3]) -> Result<(), String> {
+    fn redo_txn_op(&mut self, op: TxnOp) -> Result<(), String> {
+        let (insert, slot, t) = match op {
+            TxnOp::Insert { slot, triple } => (true, slot, triple),
+            TxnOp::Delete { slot, triple } => (false, slot, triple),
+            TxnOp::Create(name) => {
+                self.ensure_named(&name)?;
+                return Ok(());
+            }
+            TxnOp::Drop(name) => {
+                self.drop_named_durable(&name)?;
+                return Ok(());
+            }
+        };
         match slot {
             None => {
                 if insert {
@@ -2108,7 +2715,7 @@ impl Graph {
                 let idx = if insert {
                     Some(self.ensure_named(&name)?)
                 } else {
-                    self.named.iter().position(|(n, _)| *n == name)
+                    self.named_graph_index(&name)
                 };
                 if let Some(i) = idx {
                     if insert {
@@ -2131,8 +2738,22 @@ impl Graph {
     /// Open it with [`open`](Self::open).
     ///
     /// `chunk` is the number of triples per in-memory run (e.g. 8_000_000 ≈ 96 MB of ids).
+    ///
+    /// `dir` is locked ([`dir_lock`]) while it is built, as for [`save`](Self::save).
     #[cfg(feature = "mmap")]
     pub fn build_external<R: std::io::Read + Send>(
+        reader: R,
+        format: &str,
+        dir: &std::path::Path,
+        chunk: usize,
+    ) -> Result<(), String> {
+        let owned = lock_to_build(dir)?;
+        let dir = owned.dir.as_path();
+        Self::build_external_in(reader, format, dir, chunk)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn build_external_in<R: std::io::Read + Send>(
         reader: R,
         format: &str,
         dir: &std::path::Path,
@@ -2144,7 +2765,7 @@ impl Graph {
         #[cfg(feature = "dict-spill")]
         if matches!(format, "ntriples" | "n-triples") {
             if let Some(cfg) = dictspill::SpillConfig::from_env() {
-                return Self::build_external_spill(reader, format, dir, chunk, &cfg);
+                return Self::build_external_spill_in(reader, format, dir, chunk, &cfg);
             }
         }
         // The SHARDED-dict N-Triples ingest (parallel dict consolidation) is the DEFAULT
@@ -2162,7 +2783,7 @@ impl Graph {
         };
         #[cfg(not(feature = "parallel"))]
         let sharded = false;
-        Self::build_external_opts(reader, format, dir, chunk, sharded)
+        Self::build_external_opts_in(reader, format, dir, chunk, sharded)
     }
 
     /// [`build_external`](Self::build_external) with the sharded-dict choice EXPLICIT
@@ -2175,10 +2796,25 @@ impl Graph {
         chunk: usize,
         sharded: bool,
     ) -> Result<(), String> {
+        let owned = lock_to_build(dir)?;
+        let dir = owned.dir.as_path();
+        Self::build_external_opts_in(reader, format, dir, chunk, sharded)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn build_external_opts_in<R: std::io::Read + Send>(
+        reader: R,
+        format: &str,
+        dir: &std::path::Path,
+        chunk: usize,
+        sharded: bool,
+    ) -> Result<(), String> {
         use store::{Perm, BUILT};
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join("tmp");
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        // The build's side files go in a private scratch directory made afresh (never through
+        // anything already in `dir`), removed on every exit.
+        let scratch = ScratchDir::create(dir, "build").map_err(|e| e.to_string())?;
+        let tmp = scratch.path().to_path_buf();
 
         let mut dict = Dict::new();
         let mut buf: Vec<[Id; 3]> = Vec::with_capacity(chunk);
@@ -2316,7 +2952,9 @@ impl Graph {
         // RAW until the siblings finish, because they re-sort by mmapping it as `[[Id;3]]`.
         let compressed = build_compressed_perms();
         let sib_sort = |perm: Perm, sub: &std::path::Path, per: usize| -> Result<(), String> {
-            std::fs::create_dir_all(sub).map_err(|e| e.to_string())?;
+            if sub != tmp {
+                std::fs::create_dir(sub).map_err(|e| e.to_string())?;
+            }
             let out = dir.join(format!("perm{}.bin", perm as usize));
             if compressed {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
@@ -2380,14 +3018,16 @@ impl Graph {
         for i in 0..6 {
             let p = dir.join(format!("perm{i}.bin"));
             if !p.exists() {
-                std::fs::File::create(&p).map_err(|e| e.to_string())?;
+                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
             }
         }
         // Compute per-predicate stats once (a one-time POS/PSO scan) and persist them so
         // query-open never re-scans those indexes — keeping out-of-core open fast + small.
-        let store = TripleStore::open(dir).map_err(|e| e.to_string())?;
+        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
         store.save_pred_stats(dir).map_err(|e| e.to_string())?;
         std::fs::remove_dir_all(&tmp).ok();
+        // Sync the completed root, including the final statistics cache.
+        fsync_files_in(dir).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2427,6 +3067,18 @@ impl Graph {
         dir: &std::path::Path,
         chunk: usize,
     ) -> Result<(), String> {
+        let owned = lock_to_build(dir)?;
+        let dir = owned.dir.as_path();
+        Self::build_external_quads_in(reader, format, dir, chunk)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn build_external_quads_in<R: std::io::Read>(
+        reader: R,
+        format: &str,
+        dir: &std::path::Path,
+        chunk: usize,
+    ) -> Result<(), String> {
         use oxrdf::{GraphName, TripleRef};
         use std::io::Write;
 
@@ -2446,30 +3098,11 @@ impl Graph {
 
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
 
-        // Per-graph N-Triples spill directory. A scope guard removes it on EVERY exit path
-        // (parse error, IO error, per-graph build error, or success) so a huge spill is never
-        // leaked when the build aborts mid-way. `disarm()` is called only after the manifest
-        // is committed, at which point the explicit removal below is the normal cleanup.
-        let spill_dir = dir.join("quads-spill");
-        std::fs::remove_dir_all(&spill_dir).ok();
-        std::fs::create_dir_all(&spill_dir).map_err(|e| e.to_string())?;
-        struct SpillGuard {
-            dir: std::path::PathBuf,
-            armed: bool,
-        }
-        impl SpillGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for SpillGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    std::fs::remove_dir_all(&self.dir).ok();
-                }
-            }
-        }
-        let mut spill_guard = SpillGuard { dir: spill_dir.clone(), armed: true };
+        // Per-graph N-Triples spill directory: a private scratch directory made afresh, removed
+        // on EVERY exit path (parse error, IO error, per-graph build error, or success) so a
+        // huge spill is never leaked when the build aborts mid-way.
+        let spill = ScratchDir::create(dir, "quads-spill").map_err(|e| e.to_string())?;
+        let spill_dir = spill.path().to_path_buf();
 
         // Stale-state hygiene mirroring `save_named`: a re-build into the same directory must
         // not inherit a previous build's named subtree/manifest. This is destructive, so it
@@ -2544,8 +3177,8 @@ impl Graph {
                 }
                 let path = self.slot_path(slot);
                 let f = if self.seen.insert(slot) {
-                    // First time we touch this slot: truncate/create.
-                    std::fs::File::create(&path).map_err(|e| e.to_string())?
+                    // First time we touch this slot: a new file (never written through).
+                    create_scratch(&path).map_err(|e| e.to_string())?
                 } else {
                     // Reopen a previously-evicted slot: append so prior lines survive.
                     std::fs::OpenOptions::new()
@@ -2632,10 +3265,10 @@ impl Graph {
         if !have_default {
             // No default-graph quad was seen, so the file was never created — make an empty
             // one so the default store is a valid (empty) store.
-            std::fs::File::create(&default_path).map_err(|e| e.to_string())?;
+            create_scratch(&default_path).map_err(|e| e.to_string())?;
         }
         let default_file = std::fs::File::open(&default_path).map_err(|e| e.to_string())?;
-        Self::build_external(default_file, "ntriples", dir, chunk)?;
+        Self::build_external_in(default_file, "ntriples", dir, chunk)?;
 
         // Build each NAMED graph into `dir/named/<i>/` (first-occurrence order = manifest
         // order), then commit the manifest LAST — the same ordering + commit point as
@@ -2645,14 +3278,24 @@ impl Graph {
             std::fs::create_dir_all(&named_dir).map_err(|e| e.to_string())?;
             for i in 0..names.len() {
                 let f = std::fs::File::open(spill_dir.join(format!("g{i}.nt"))).map_err(|e| e.to_string())?;
-                Self::build_external(f, "ntriples", &named_dir.join(i.to_string()), chunk)?;
+                let sub_dir = named_dir.join(i.to_string());
+                std::fs::create_dir_all(&sub_dir).map_err(|e| e.to_string())?;
+                write_store_marker(&sub_dir, Role::Child).map_err(|e| e.to_string())?;
+                Self::build_external_in(f, "ntriples", &sub_dir, chunk)?;
             }
-            write_named_manifest(dir, &names).map_err(|e| e.to_string())?;
+            // Publish the fresh slot set through the shared durability barrier.
+            let entries: Vec<(u32, Term)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (i as u32, n.clone()))
+                .collect();
+            let next_slot = u32::try_from(names.len())
+                .map_err(|_| "more named graphs than a slot id can hold".to_string())?;
+            publish_named_manifest(dir, &[&named_dir], &entries, next_slot)
+                .map_err(|e| e.to_string())?;
         }
 
-        // Success: disarm the guard and remove the spill dir explicitly.
-        spill_guard.disarm();
-        std::fs::remove_dir_all(&spill_dir).ok();
+        drop(spill);
         Ok(())
     }
 
@@ -2671,13 +3314,28 @@ impl Graph {
         chunk: usize,
         cfg: &dictspill::SpillConfig,
     ) -> Result<(), String> {
+        let owned = lock_to_build(dir)?;
+        let dir = owned.dir.as_path();
+        Self::build_external_spill_in(reader, format, dir, chunk, cfg)
+    }
+
+    #[cfg(feature = "dict-spill")]
+    fn build_external_spill_in<R: std::io::Read + Send>(
+        reader: R,
+        format: &str,
+        dir: &std::path::Path,
+        chunk: usize,
+        cfg: &dictspill::SpillConfig,
+    ) -> Result<(), String> {
         use store::{Perm, BUILT};
         if !matches!(format, "ntriples" | "n-triples") {
             return Err("the dict-spill external build supports N-Triples only".to_string());
         }
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let tmp = dir.join("tmp");
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+        // The build's side files go in a private scratch directory made afresh (never through
+        // anything already in `dir`), removed on every exit.
+        let scratch = ScratchDir::create(dir, "build").map_err(|e| e.to_string())?;
+        let tmp = scratch.path().to_path_buf();
         dictspill::ensure_disk(&tmp, cfg.disk_floor)?;
         let _t_build = std::time::Instant::now();
         build_timing::reset();
@@ -2735,7 +3393,9 @@ impl Graph {
         // siblings write `SPQCPRM1` directly; SPO is re-encoded after they finish.
         let compressed = build_compressed_perms();
         let sib_sort = |perm: Perm, sub: &std::path::Path, per: usize| -> Result<(), String> {
-            std::fs::create_dir_all(sub).map_err(|e| e.to_string())?;
+            if sub != tmp {
+                std::fs::create_dir(sub).map_err(|e| e.to_string())?;
+            }
             let out = dir.join(format!("perm{}.bin", perm as usize));
             if compressed {
                 extsort::external_sort_compressed(spo.iter().copied(), perm.order(), &out, sub, per)
@@ -2764,12 +3424,14 @@ impl Graph {
         for i in 0..6 {
             let p = dir.join(format!("perm{i}.bin"));
             if !p.exists() {
-                std::fs::File::create(&p).map_err(|e| e.to_string())?;
+                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
             }
         }
-        let store = TripleStore::open(dir).map_err(|e| e.to_string())?;
+        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
         store.save_pred_stats(dir).map_err(|e| e.to_string())?;
         std::fs::remove_dir_all(&tmp).ok();
+        // Sync the completed default-only image, including its statistics cache.
+        fsync_files_in(dir).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -2849,35 +3511,57 @@ impl Graph {
         }
     }
 
-    /// (sq-lr2ii) `true` if the graph holds any `xsd:decimal` literal with MORE
-    /// than 15 significant digits — a value the f64 `numerics` cache CANNOT represent exactly,
+    /// `true` if the graph holds a valid integer/decimal literal missing from the
+    /// numeric cache, or a cached `xsd:decimal` with more than 15 significant digits.
+    /// Missing entries include valid values beyond the arithmetic tower: a cache-only
+    /// scan would drop them before the exact evaluator can compare their lexicals.
+    /// A high-precision decimal is a value the f64 `numerics` cache cannot represent exactly,
     /// so the engine's f64-based sargable FILTER fast path could decide `=`/`<`/`>`/`<=`/`>=`
     /// WRONGLY for it (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0` with the
     /// constant `1`, yet is not equal to it). The engine consults this at the sargable-decision
     /// point to DECLINE that fast path and fall back to the exact general evaluator; a graph
-    /// without any such decimal keeps the fast path (a decimal of `<= 15` significant digits
+    /// without any such literal keeps the fast path (a decimal of `<= 15` significant digits
     /// round-trips through f64 unambiguously, and a large-integer collision needs a `> 15`-digit
-    /// CONSTANT, which the engine already declines). Integers/float/double are exempt: an
-    /// integer's exactness is the constant-side guard's job and a float/double's value IS its f64.
+    /// CONSTANT, which the engine already declines). Cached integers are exempt: their
+    /// exactness is the constant-side guard's job. Float/double values are their own f64;
+    /// ill-typed exact literals do not set this flag.
     ///
-    /// Memoised (see `high_precision_decimal`): the first call scans the graph's numeric terms
-    /// once (short-circuiting on the first offender); later calls are an atomic load. A delta
-    /// that appends terms resets the memo so it is recomputed over the grown dictionary. This is
-    /// a CONSERVATIVE, graph-wide gate — one offending decimal declines the numeric fast path for
+    /// Memoised (see `high_precision_decimal`): the first call scans the graph's dictionary
+    /// once (short-circuiting on the first offender); later calls are an atomic load. Forks
+    /// inherit the memo. When a delta appends terms to a graph proved safe, only the new IDs
+    /// are checked, retaining the scanned-prefix watermark. This is
+    /// a conservative, graph-wide gate — one offending literal declines the numeric fast path for
     /// every comparison on the graph — chosen for safety (correctness is never at risk; only the
     /// pushdown optimisation is skipped for affected graphs).
+    #[inline]
     pub fn has_high_precision_decimal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        match self.high_precision_decimal.load(Relaxed) {
+        match self.high_precision_decimal.load(Relaxed) & 3 {
             2 => true,
             1 => false,
-            _ => {
-                let found = (1..=self.dict.len() as Id)
-                    .any(|id| self.numerics.lookup(id).is_some() && is_high_precision_decimal(&self.dict, id));
-                self.high_precision_decimal.store(if found { 2 } else { 1 }, Relaxed);
-                found
-            }
+            _ => self.compute_high_precision_decimal(),
         }
+    }
+
+    // Keep dictionary inspection out of the warmed numeric scan eligibility path.
+    #[cold]
+    fn compute_high_precision_decimal(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let scanned = (self.high_precision_decimal.load(Relaxed) >> 2) as Id;
+        let len = self.dict.len() as Id;
+        let found = (scanned + 1..=len).any(|id| {
+            #[cfg(test)]
+            precision_gate_cost::SCANNED.with(|count| count.set(count.get() + 1));
+            if self.numerics.lookup(id).is_some() {
+                return is_high_precision_decimal(&self.dict, id);
+            }
+            matches!(self.dict.term_parts(id),
+                dict::TermParts::Lit { value, datatype, lang: None }
+                    if exact_numeric_literal_valid(value, datatype))
+        });
+        self.high_precision_decimal
+            .store(if found { 2 } else { (u64::from(len) << 2) | 1 }, Relaxed);
+        found
     }
 
     /// `true` if the graph holds any `xsd:float` literal. The engine's f64 sargable-FILTER
@@ -2885,8 +3569,9 @@ impl Graph {
     /// compares an `xs:float` against an integer/decimal constant in the FLOAT tier (the
     /// constant rounded to `f32`): `"0.1"^^xsd:float = 0.1` is true although the two `f64`
     /// images differ. The engine consults this to decline that fast path for a constant the
-    /// float tier would round (one not exactly an `f32`). Memoised and reset exactly like
-    /// [`has_high_precision_decimal`](Self::has_high_precision_decimal).
+    /// float tier would round (one not exactly an `f32`). Memoised and reset when the
+    /// dictionary grows; unlike [`has_high_precision_decimal`](Self::has_high_precision_decimal),
+    /// this guard recomputes over the whole dictionary.
     pub fn has_float_literal(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
         match self.float_literal.load(Relaxed) {
@@ -2913,9 +3598,10 @@ impl Graph {
     }
 
     /// A rough estimate of the graph's in-memory footprint in bytes (dictionary +
-    /// the six permutation indexes), for benchmarking.
+    /// the six permutation indexes and the exact named-graph index), for benchmarking.
     pub fn heap_bytes(&self) -> usize {
         self.dict.heap_bytes() + self.store.heap_bytes() + self.numerics.heap_bytes() + self.temporals.heap_bytes()
+            + self.named_index.heap_bytes()
             + self.exact_temporals.get().map_or(0, |cells| {
                 cells.capacity() * (std::mem::size_of::<Id>() + std::mem::size_of::<temporal::ExactCacheCell>())
             })
@@ -3034,26 +3720,69 @@ impl Graph {
     /// to the SAME id in every generation. Named graphs are forked recursively. The
     /// fork carries NO write-ahead log (`apply_delta` on it is overlay-only): the
     /// generation pattern is an in-memory serving construct — durability stays with
-    /// whatever owns the base.
+    /// whatever owns the base. A fork of a directory-backed graph shares its memory-mapped
+    /// files, so it holds that directory's lock while it lives, and cannot be saved over it.
     pub fn fork(&self) -> Graph {
+        self.fork_with_named(self.named.iter())
+    }
+
+    /// Fork the default graph and only the named graphs listed in `names`.
+    ///
+    /// Missing names are ignored; duplicates do not duplicate a graph. The selected
+    /// graphs retain their dataset order. Other named graphs are absent from the copy,
+    /// so callers must ensure their evaluation cannot observe or enumerate them.
+    /// Like [`fork`](Self::fork), this is an independently mutable in-memory view
+    /// without a write-ahead log, sharing storage and any mapping locks with the base.
+    /// Do not replace a complete dataset with this partial view.
+    pub fn fork_scoped(&self, names: &[Term]) -> Graph {
+        let mut selected: Vec<usize> = names.iter()
+            .filter_map(|name| self.named_index.positions(&self.named, name))
+            .flat_map(|p| std::iter::once(p.first).chain(p.duplicates.iter().copied()))
+            .collect();
+        selected.sort_unstable();
+        selected.dedup();
+        self.fork_with_named(selected.into_iter().map(|i| &self.named[i]))
+    }
+
+    fn fork_with_named<'a>(&self, named: impl Iterator<Item = &'a (Term, Graph)>) -> Graph {
+        let named: Vec<_> = named.map(|(name, g)| {
+            #[cfg(test)]
+            scoped_fork_cost::NAMED_FORKS.with(|count| count.set(count.get() + 1));
+            (name.clone(), g.fork())
+        }).collect();
         Graph {
             dict: self.dict.fork(),
             store: self.store.fork(),
             numerics: self.numerics.fork(),
             temporals: self.temporals.fork(),
-            // sq-lr2ii: the fork shares the same values; recompute the guard lazily.
+            // The fork shares values and the precision memo; exact temporal keys stay lazy.
             exact_temporals: std::sync::OnceLock::new(),
-            high_precision_decimal: std::sync::atomic::AtomicU8::new(0),
+            high_precision_decimal: std::sync::atomic::AtomicU64::new(
+                self.high_precision_decimal.load(std::sync::atomic::Ordering::Relaxed),
+            ),
             float_literal: std::sync::atomic::AtomicU8::new(0),
-            named: self.named.iter().map(|(name, g)| (name.clone(), g.fork())).collect(),
+            named_index: named_index::NamedIndex::from_named(&named),
+            named,
             // A fork is a fresh logical copy; rebuild the prefix index lazily on first use.
             graph_prefix_index: std::sync::Mutex::new(None),
             #[cfg(feature = "mmap")]
-            wal: None,
-            // (sq-ycle) A fork/snapshot is a logically-independent in-memory copy with
-            // NO directory association — no WAL and no redo journal (like `wal: None`).
+            wal: WriteState::Ephemeral,
+            // Forks and snapshots have independent in-memory write state.
             #[cfg(feature = "mmap")]
             txn: None,
+            #[cfg(feature = "mmap")]
+            tree: TreeState::detached(),
+            #[cfg(feature = "mmap")]
+            generation: 0,
+            #[cfg(feature = "mmap")]
+            next_slot: 0,
+            // The fork shares the base's memory-mapped files, so it holds the directory's lock
+            // (the same `Arc`, shared or exclusive as held) for as long as it lives: the
+            // mappings never outlive the lock, and a save over that directory is refused.
+            #[cfg(feature = "mmap")]
+            lock: self.lock.clone(),
+            #[cfg(feature = "mmap")]
+            detached: None,
         }
     }
 
@@ -3096,16 +3825,43 @@ impl Graph {
     /// work instead of the O(n) full rebuild. New terms are interned APPEND-ONLY (the
     /// dictionary grows; existing ids never change), so readers of existing ids are
     /// unaffected. For a directory-backed graph (opened via `open`) the
-    /// batch is appended to the write-ahead log and fsync'd BEFORE it is applied, so a
-    /// crash replays it on the next open. Fold the overlay back into the immutable base
+    /// batch is appended to the write-ahead log and synced before it is applied. During
+    /// materialization of a committed journal frame, its WAL sync is deferred until
+    /// checkpoint; the journal already covers recovery. Fold the overlay back into the immutable base
     /// periodically with [`compact`](Self::compact).
     pub fn apply_delta(&mut self, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> Result<(), String> {
         if inserts.is_empty() && deletes.is_empty() {
             return Ok(());
         }
+        // Hold the reentrant tree permit through validation, logging and materialization.
+        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
-        if let Some(w) = &mut self.wal {
-            w.append_batch(inserts, deletes).map_err(|e| format!("WAL append failed: {e}"))?;
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        // Validate the shared write state before appending or applying the batch.
+        #[cfg(feature = "mmap")]
+        self.begin_durable_write()?;
+        #[cfg(feature = "mmap")]
+        {
+            let appended = match &mut self.wal {
+                WriteState::Durable(w) => {
+                    if tree.materializing() {
+                        tree.append_wal(w, inserts, deletes)
+                            .map(|()| tree.dirty_wal(w))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        tree.checkpoint().map_err(|e| e.to_string())?;
+                        w.append_batch(inserts, deletes).map_err(|e| e.to_string())
+                    }
+                }
+                // No log because this graph never had one: the write is overlay-only by design.
+                WriteState::Ephemeral => Ok(()),
+                WriteState::Poisoned => {
+                    return self.wal.refuse_if_poisoned("a delta");
+                }
+            };
+            self.freeze_on_err(appended, "a WAL append")?;
         }
         self.apply_delta_mem(inserts, deletes);
         Ok(())
@@ -3120,8 +3876,9 @@ impl Graph {
     /// `INSERT DATA { … }` SPARQL string for what is conceptually one append. The term is interned
     /// APPEND-ONLY and applied through the same delta-overlay path as `apply_delta`, so it inherits
     /// the identical semantics: set-valued (re-inserting an existing triple is a no-op), O(1) work,
-    /// and — for a directory-backed graph (opened via `open`) — WAL-logged + fsync'd
-    /// before it is applied. To add several triples at once, prefer one
+    /// and — for a directory-backed graph (opened via `open`) — WAL-logged before it
+    /// is applied, with the same journal/checkpoint sync rules as `apply_delta`.
+    /// To add several triples at once, prefer one
     /// [`apply_delta`](Self::apply_delta) batch over a loop of single inserts (one WAL append).
     ///
     /// [RDF 1.2]: https://www.w3.org/TR/rdf12-concepts/
@@ -3140,7 +3897,7 @@ impl Graph {
     ///
     /// Removing a triple the graph does not contain is a NO-OP (set semantics, inherited from
     /// `apply_delta`), never an error. As with `insert_triple`, for a directory-backed graph the
-    /// deletion is WAL-logged + fsync'd before it is applied; to retract several triples at once,
+    /// deletion follows `apply_delta`'s logging and sync rules; to retract several triples at once,
     /// prefer one [`apply_delta`](Self::apply_delta) batch.
     pub fn remove_triple(
         &mut self,
@@ -3152,35 +3909,258 @@ impl Graph {
         self.apply_delta(&[], &[triple])
     }
 
-    /// (sq-ycle) Commit a whole multi-operation UPDATE body's resolved per-slot
-    /// quad-delta as ONE atomic, all-or-nothing durable frame — the SINGLE commit point for
-    /// `sparq_engine::apply_effects`. `records` is `(is_insert, slot, triple)` quads computed
-    /// against the CURRENT graph state (so CLEAR/DROP have already been expanded to concrete
-    /// retraction records by the caller). One `write_all` + one `sync_data()` makes the body
-    /// durable as a unit BEFORE it is materialised across the per-graph WALs; if a crash interrupts
-    /// materialisation, `open` redoes this frame idempotently. A NO-OP (returns `Ok`)
-    /// for an IN-MEMORY graph (no journal) and for an empty record set, so the in-memory live
-    /// update path is byte-for-byte unchanged.
-    pub fn commit_txn(&mut self, records: &[(bool, Option<Term>, [Term; 3])]) -> Result<(), String> {
+    /// Commits a resolved triple delta as one durable journal frame.
+    ///
+    /// Records are `(is_insert, slot, triple)` tuples. Materialize the committed records
+    /// through the durable methods, then call [`finish_txn`](Self::finish_txn) (or
+    /// [`clear_txn`](Self::clear_txn) for an immediate checkpoint). Recovery
+    /// replays committed frames idempotently. In-memory graphs and empty batches require
+    /// no frame, but still respect write refusal. Use [`commit_txn_ops`](Self::commit_txn_ops)
+    /// for named-graph creation and removal.
+    pub fn commit_txn(
+        &mut self,
+        records: &[(bool, Option<Term>, [Term; 3])],
+    ) -> Result<(), String> {
+        self.commit_txn_checked(records).map_err(|(_, e)| e)
+    }
+
+    /// [`Graph::commit_txn`], saying on failure whether the journal may hold any of the frame.
+    /// `false` means this frame was refused before appending.
+    pub fn commit_txn_checked(
+        &mut self,
+        records: &[(bool, Option<Term>, [Term; 3])],
+    ) -> Result<(), (bool, String)> {
+        self.refuse_if_detached().map_err(|e| (false, e))?;
         #[cfg(feature = "mmap")]
-        if let Some(j) = &mut self.txn {
-            return j.append(records).map_err(|e| format!("txn journal commit failed: {e}"));
+        {
+            let ops: Vec<TxnOp> = records
+                .iter()
+                .map(|(insert, slot, triple)| {
+                    if *insert {
+                        TxnOp::Insert {
+                            slot: slot.clone(),
+                            triple: triple.clone(),
+                        }
+                    } else {
+                        TxnOp::Delete {
+                            slot: slot.clone(),
+                            triple: triple.clone(),
+                        }
+                    }
+                })
+                .collect();
+            self.commit_txn_ops_checked(&ops)
         }
         #[cfg(not(feature = "mmap"))]
-        let _ = records;
+        {
+            let _ = records;
+            Ok(())
+        }
+    }
+
+    /// Commits ordered triple and named-graph operations in one journal frame.
+    /// Inside a group, success stages the frame; withhold results until `commit_group`.
+    pub fn commit_txn_ops(&mut self, ops: &[TxnOp]) -> Result<(), String> {
+        self.commit_txn_ops_checked(ops).map_err(|(_, e)| e)
+    }
+
+    /// Commits operations, reporting on failure whether any frame bytes may have been written.
+    /// A `false` error flag means the commit was refused before appending.
+    pub fn commit_txn_ops_checked(&mut self, ops: &[TxnOp]) -> Result<(), (bool, String)> {
+        // Hold the reentrant tree permit through validation, logging and materialization.
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        #[cfg(feature = "mmap")]
+        if self.txn.is_some() {
+            // Check the common durable-write gate before handling the batch.
+            if let Err(e) = self.begin_durable_write() {
+                return Err((false, format!("txn journal commit failed: {}", e)));
+            }
+            // An empty batch needs no journal frame.
+            if ops.is_empty() {
+                return Ok(());
+            }
+            if let Some(j) = &self.txn {
+                tree.prepare_journal(j).map_err(|e| (false, e.to_string()))?;
+            }
+            // Append errors freeze the shared tree until recovery.
+            let appended = match &mut self.txn {
+                Some(j) => tree.append_journal(j, ops),
+                None => Ok(()),
+            };
+            if let Err(e) = appended {
+                self.poison_txn();
+                return Err((true, format!("txn journal commit failed: {}", e)));
+            }
+            if let Some(j) = &self.txn {
+                tree.retain_journal(j);
+                tree.materializing.store(true, std::sync::atomic::Ordering::Release);
+                tree.checkpoint_on_drop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "mmap"))]
+        let _ = ops;
         Ok(())
     }
 
-    /// (sq-ycle) Clear the redo journal after its frame has been fully materialised into
-    /// the per-graph state (the second half of `sparq_engine::apply_effects`'s journal-first
-    /// protocol), so the next body starts from an empty journal and a clean reopen is a no-op. A
-    /// NO-OP for an in-memory graph (no journal).
-    pub fn clear_txn(&mut self) -> Result<(), String> {
+    /// Starts a group of journaled updates on this graph. Nested groups are refused.
+    /// Materialize and finish each update as usual, but withhold all results (including
+    /// reads of those updates) until [`commit_group`](Self::commit_group) succeeds.
+    /// Direct writes and checkpoints are refused during a group. In-memory graphs are a no-op.
+    pub fn begin_group(&mut self) -> Result<(), String> {
+        self.check_writable()?;
         #[cfg(feature = "mmap")]
-        if let Some(j) = &mut self.txn {
-            return j.truncate().map_err(|e| format!("txn journal clear failed: {e}"));
+        if let Some(journal) = &self.txn {
+            let tree = std::sync::Arc::clone(&self.tree);
+            let _permit = tree.write_permit();
+            self.begin_durable_write()?;
+            tree.begin_group(journal).map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// Writes the group's journal frames together and syncs once before writing any
+    /// buffered WAL bytes. Only then may callers release their results. A failure freezes
+    /// the tree; discard the handle and reopen to recover. There is no rollback of memory.
+    /// Refuses unfinished materialization. Checkpoints if the retained journal is due.
+    pub fn commit_group(&mut self) -> Result<(), String> {
+        self.check_writable()?;
+        #[cfg(feature = "mmap")]
+        if self.txn.is_some() {
+            let tree = std::sync::Arc::clone(&self.tree);
+            let _permit = tree.write_permit();
+            tree.commit_group().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Finishes materialization, checkpointing only when the retained journal reaches
+    /// the size limit. Inside a group this only ends materialization; the group
+    /// barrier must still succeed before the updates can be acknowledged.
+    pub fn finish_txn(&mut self) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        {
+            let tree = std::sync::Arc::clone(&self.tree);
+            let _permit = tree.write_permit();
+            if self.txn.is_some() {
+                self.begin_durable_write()?;
+            }
+            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
+            if !self.tree.grouping() {
+                self.tree.checkpoint_if_due().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checkpoints now: syncs materialized WALs and named layout before truncating
+    /// the redo journal. A failure freezes the tree and retains recovery records.
+    pub fn clear_txn(&mut self) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        {
+            let tree = std::sync::Arc::clone(&self.tree);
+            let _permit = tree.write_permit();
+            if self.txn.is_some() {
+                self.begin_durable_write()?;
+            }
+            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
+            self.tree.checkpoint().map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Closes this handle, checkpointing a clean durable tree and reporting failures.
+    /// Refuses unfinished materialization. In-memory graphs have nothing to flush.
+    pub fn close(mut self) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return Err("finish transaction materialization before close".to_owned());
+        }
+        self.clear_txn()
+    }
+
+    /// Refuses a rewrite or removal while this tree retains a failed commit for recovery.
+    fn refuse_while_txn_poisoned(&self) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        #[cfg(feature = "mmap")]
+        if self.txn_poisoned() {
+            return Err("the txn journal keeps a failed commit; reopen the graph first".to_owned());
+        }
+        self.named
+            .iter()
+            .try_for_each(|(_, g)| g.refuse_while_txn_poisoned())
+    }
+
+    /// Whether the shared tree or this journal currently refuses durable writes.
+    #[cfg(feature = "mmap")]
+    fn txn_poisoned(&self) -> bool {
+        self.tree.poisoned() || self.txn.as_ref().is_some_and(TxnJournal::poisoned)
+    }
+
+    /// Checks the shared write state and this handle's layout generation.
+    #[cfg(feature = "mmap")]
+    fn begin_durable_write(&self) -> Result<(), String> {
+        self.refuse_if_detached()?;
+        if self.txn_poisoned() {
+            return Err(
+                "durable write refused: the txn journal keeps a failed commit; reopen the graph first"
+                    .to_owned(),
+            );
+        }
+        if let Some(dir) = self.wal.dir() {
+            if let Some((replaced, at)) = self.tree.replaced_since(&dir, self.generation) {
+                return Err(format!(
+                    "durable write refused: this handle's directory {} is stale at layout generation {} (the handle was opened at {}) because {} was replaced or removed; this handle no longer refers to the current layout.",
+                    dir.display(),
+                    at,
+                    self.generation,
+                    replaced.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses further tree writes after a durable operation returns an error.
+    #[cfg(feature = "mmap")]
+    fn freeze_on_err<T>(&self, result: Result<T, String>, what: &str) -> Result<T, String> {
+        match result {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.tree.poison();
+                Err(format!(
+                    "{} failed; the store is frozen until it is reopened: {}",
+                    what, e
+                ))
+            }
+        }
+    }
+
+    /// Shares this tree state with every named graph recursively.
+    #[cfg(feature = "mmap")]
+    fn share_tree(&mut self) {
+        let tree = std::sync::Arc::clone(&self.tree);
+        let generation = tree.generation();
+        self.generation = generation;
+        for (_, sub) in &mut self.named {
+            sub.tree = std::sync::Arc::clone(&tree);
+            sub.generation = generation;
+            sub.share_tree();
+        }
+    }
+
+    /// Retains a committed frame for recovery and refuses subsequent durable writes
+    /// throughout the shared tree. In-memory graphs have no journal.
+    pub fn poison_txn(&mut self) {
+        #[cfg(feature = "mmap")]
+        if let Some(j) = &mut self.txn {
+            j.poisoned = true;
+            // All children share this write-refusal flag.
+            self.tree.poison();
+        }
     }
 
     /// (review 1593) DURABLY empties this graph's default-graph content while
@@ -3188,11 +4168,14 @@ impl Graph {
     /// `*graph = empty_graph()` on a directory-backed graph (where the latter dropped the WAL
     /// and a reopen restored the old on-disk base). For a directory-backed graph the current
     /// triples are retracted through [`apply_delta`](Self::apply_delta), so the deletions are
-    /// WAL-logged + fsync'd and survive a crash/reopen; for an in-memory graph it clears the
-    /// store overlay in place (no WAL to keep). Named graphs are untouched.
+    /// covered by `apply_delta`'s durability contract and survive a crash/reopen; for an in-memory
+    /// graph it clears the store overlay in place (no WAL to keep). Named graphs are untouched.
     pub fn clear_default_durable(&mut self) -> Result<(), String> {
+        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
-        if self.wal.is_some() {
+        self.wal.refuse_if_poisoned("a durable clear")?;
+        #[cfg(feature = "mmap")]
+        if self.wal.is_durable() {
             // Retract every current default-graph triple as a WAL-logged delete batch.
             let triples: Vec<[Term; 3]> = {
                 let scan = self.store.scan(&[None, None, None]);
@@ -3221,7 +4204,7 @@ impl Graph {
     /// (on a directory-backed parent) dropped the sub-graph's WAL/dir so the clear only became
     /// durable at the next compaction. The retraction routes through the sub-graph's own
     /// [`clear_default_durable`](Self::clear_default_durable), so for a directory-backed
-    /// sub-graph the deletions are WAL-logged + fsync'd (durable before this returns) and
+    /// sub-graph the deletions follow `apply_delta`'s durability contract and
     /// survive a crash/reopen; the manifest is untouched (the slot stays). Returns `true` if a
     /// matching named graph existed (and was emptied), `false` if it was absent — the caller
     /// keeps the SPARQL CLEAR no-op-on-absent semantics. An in-memory parent's sub-graph just
@@ -3229,8 +4212,14 @@ impl Graph {
     /// every build — the durability only kicks in for a directory-backed sub-graph (the in-memory
     /// path of [`clear_default_durable`](Self::clear_default_durable) is a plain store clear).
     pub fn clear_named_durable(&mut self, name: &Term) -> Result<bool, String> {
-        match self.named.iter().position(|(n, _)| n == name) {
+        // Hold the reentrant tree permit through validation, logging and materialization.
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        match self.named_graph_index(name) {
             Some(i) => {
+                self.refuse_while_txn_poisoned()?;
                 self.named[i].1.clear_default_durable()?;
                 Ok(true)
             }
@@ -3238,167 +4227,182 @@ impl Graph {
         }
     }
 
-    /// (sq-glw2) DURABLY removes an EXISTING named sub-graph (DROP GRAPH `<g>`): the
-    /// sub-graph ceases to exist — its on-disk directory AND its manifest entry are removed so
-    /// the removal survives a reopen IMMEDIATELY, not just at the next compaction. The old
-    /// `self.named.retain(...)` dropped the entry in memory only, leaving the on-disk
-    /// `named/<i>/` + manifest entry behind, so a reopen RESTORED the dropped graph.
+    /// Durably removes the named graph and its manifest entry.
     ///
-    /// The named sub-tree is positional (`named/<i>/` ↔ `self.named[i]`) and the manifest's
-    /// presence is the commit point, so a drop must RENUMBER the surviving sub-graphs to stay
-    /// contiguous. To make that crash-safe we mirror [`compact`](Self::compact)'s rollback-safe
-    /// directory swap, scoped to the `named/` sub-tree: the renumbered survivors are built in a
-    /// staging `named.drop-new/`, fsync'd, then swapped in (`named` → `named.drop-old`,
-    /// `named.drop-new` → `named`), and only THEN is the shrunk manifest written (the manifest
-    /// rewrite is itself atomic+dir-fsync'd via `write_named_manifest`). An interrupted swap
-    /// is completed/rolled back deterministically by `recover_named_drop` on the next
-    /// `open`. Surviving sub-graphs are re-opened from their new directories so
-    /// each re-acquires a correctly-indexed per-graph WAL.
-    ///
-    /// Returns `true` if a matching named graph existed (and was removed), `false` if absent —
-    /// the caller keeps the SPARQL DROP no-op-on-absent semantics. An in-memory parent (or any
-    /// build without the `mmap` feature) simply drops the entry — there is no directory/manifest
-    /// to update, matching the old `self.named.retain(...)` behaviour.
+    /// Survivors keep their slots. Detached entries remain declared until explicitly dropped.
+    /// Within a committed journal frame, manifest publication waits until checkpoint;
+    /// the synced frame covers recovery in the meantime.
+    /// Writable opens clean undeclared residue after validating the complete declared layout.
+    /// Returns false when no attached graph matches. A stale handle is detached from memory only.
     pub fn drop_named_durable(&mut self, name: &Term) -> Result<bool, String> {
-        let Some(idx) = self.named.iter().position(|(n, _)| n == name) else {
+        let Some(idx) = self.named_graph_index(name) else {
             return Ok(false);
         };
+        // Hold the reentrant tree permit through validation, logging and materialization.
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        // Refused while this graph, or any named graph under it, refuses writes (a frozen named
+        // graph would be re-saved from its view) or keeps a failed journal commit for the reopen.
+        self.refuse_while_txn_poisoned()?;
         // Directory-backed parent: durably remove the sub-dir + manifest entry. For an in-memory
         // parent (or a non-mmap build) fall through to the plain in-memory entry removal below.
         #[cfg(feature = "mmap")]
-        if let Some(dir) = self.wal.as_ref().map(|w| w.dir.clone()) {
+        self.wal.refuse_if_poisoned("a named-graph drop")?;
+        #[cfg(feature = "mmap")]
+        if let Some(dir) = self.wal.dir() {
             return self.drop_named_durable_dir(idx, &dir);
         }
-        self.named.remove(idx);
+        self.remove_named_at(idx);
         Ok(true)
     }
 
-    /// (sq-glw2) The directory-backed half of [`drop_named_durable`](Self::drop_named_durable):
-    /// remove the in-memory entry then durably renumber/persist the surviving named sub-tree
-    /// (see that method's docs for the crash-safe swap protocol). Split out so the public method
-    /// stays free of `mmap`-only fields.
-    #[cfg(feature = "mmap")]
-    fn drop_named_durable_dir(&mut self, idx: usize, dir: &std::path::Path) -> Result<bool, String> {
-        // (Copilot #123, Issue 1) Drop the entry in memory first; `self.named` is now
-        // the SURVIVING set in final order. RELEASE the removed sub-graph's mmap/WAL handles
-        // IMMEDIATELY (it is gone) so no live map points into `named/<idx>/` before the directory
-        // is removed/renamed below — required on Windows (a mapped file blocks dir removal), cheap
-        // and correct everywhere else.
-        let removed = self.named.remove(idx);
-        drop(removed);
-        // Re-persist the renumbered survivor set in ONE staging swap (or tear the whole sub-tree
-        // down when none survive). Shared with the batch drop-all path.
-        self.persist_named_after_drop(dir)?;
-        Ok(true)
-    }
-
-    /// (sq-glw2, Copilot #123) DURABLY removes EVERY named graph in ONE manifest
-    /// rewrite + one staging swap — the batch DROP NAMED / named-part-of DROP ALL. Replaces the
-    /// engine's old loop that called [`drop_named_durable`](Self::drop_named_durable) once per
-    /// graph: each of those rebuilt the ENTIRE surviving named set (renumber + manifest rewrite),
-    /// making DROP ALL O(n²) in the number of named graphs. Clearing the whole set is O(n) — one
-    /// pass to release every sub-graph's handles, one manifest removal, one sub-tree removal — so
-    /// this routes straight through the no-survivors arm of `persist_named_after_drop`.
+    /// Validates and commits a durable named-graph drop.
     ///
-    /// In-memory parent (or a non-`mmap` build): just clears the entries, matching the old
-    /// `self.named.clear()`. Idempotent — a no-op when there are no named graphs.
+    /// A stale child is removed from memory only; the current layout stays intact.
+    #[cfg(feature = "mmap")]
+    fn drop_named_durable_dir(
+        &mut self,
+        idx: usize,
+        dir: &std::path::Path,
+    ) -> Result<bool, String> {
+        self.begin_durable_write()?;
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let child = &self.named[idx].1;
+        if child
+            .wal
+            .dir()
+            .is_some_and(|path| child.tree.replaced_since(&path, child.generation).is_some())
+        {
+            self.remove_named_at(idx);
+            return Ok(true);
+        }
+        if self.tree.materializing() {
+            let child = &self.named[idx].1;
+            let named_dir = dir.join(NAMED_SUBDIR);
+            let slot = child.named_slot_in(&named_dir).ok_or("named graph has no durable slot")?;
+            let live_bytes = self.named_index.manifest_entry_bytes
+                - named_append::entry_bytes(&self.named[idx].0);
+            self.tree.defer_drop(dir, slot, live_bytes).map_err(|e| e.to_string())?;
+            self.remove_named_at(idx);
+            return Ok(true);
+        }
+        self.tree.checkpoint().map_err(|e| e.to_string())?;
+        let slot = match self.named[idx].1.wal.dir() {
+            None => None,
+            Some(_) => Some(self.named[idx].1.named_slot_in(&named_dir).ok_or_else(|| {
+                format!(
+                    "the named graph {} does not live in a slot of its own under {}, so this store cannot drop it",
+                    self.named[idx].0,
+                    named_dir.display()
+                )
+            })?),
+        };
+        let entries = self.named_slot_entries_skipping(&named_dir, Some(idx))?;
+        let (_, removed) = self.remove_named_at(idx);
+        drop(removed);
+        let persisted = self.commit_named_drop(dir, slot, &entries);
+        self.freeze_on_err(persisted, "dropping a named graph")?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn commit_named_drop(
+        &mut self,
+        dir: &std::path::Path,
+        slot: Option<u32>,
+        entries: &[(u32, Term)],
+    ) -> Result<(), String> {
+        let named_dir = dir.join(NAMED_SUBDIR);
+        if let Some(slot) = slot {
+            check_named_container(&named_dir).map_err(|e| e.to_string())?;
+            // Validate everything the drop will remove before committing the manifest.
+            let removed = if entries.is_empty() {
+                named_dir.clone()
+            } else {
+                named_dir.join(slot.to_string())
+            };
+            check_dir_tree_removable(&removed).map_err(|e| e.to_string())?;
+        }
+        self.publish_named_set(dir, &[], entries)
+            .map_err(|e| e.to_string())?;
+        let Some(slot) = slot else {
+            return Ok(());
+        };
+        self.tree
+            .record_replacement(&named_dir.join(slot.to_string()));
+        remove_named_slot(&named_dir, slot).map_err(|e| e.to_string())?;
+        if entries.is_empty() {
+            self.tree.record_replacement(&named_dir);
+            remove_dir_tree_checked(&named_dir).map_err(|e| e.to_string())?;
+            fsync_dir(dir).map_err(|e| e.to_string())?;
+        } else {
+            fsync_dir(&named_dir).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub fn drop_all_named_durable(&mut self) -> Result<(), String> {
         if self.named.is_empty() {
             return Ok(());
         }
-        // Release every sub-graph's mmap/WAL handles before any directory is touched (Issue 1/2:
-        // no live map may point into `named/<i>/` across the removal — correct on every platform,
-        // required on Windows where a mapped file blocks `remove_dir_all`/`rename`).
-        self.named.clear();
         #[cfg(feature = "mmap")]
-        if let Some(dir) = self.wal.as_ref().map(|w| w.dir.clone()) {
-            return self.persist_named_after_drop(&dir);
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        #[cfg(feature = "mmap")]
+        {
+            self.wal.refuse_if_poisoned("a batch named-graph drop")?;
+            self.begin_durable_write()?;
         }
-        Ok(())
-    }
-
-    /// (sq-glw2, Copilot #123) Crash-safe persistence of `self.named` AFTER a drop has
-    /// shrunk it (one entry, or all of them). `self.named` is already the SURVIVING set in final
-    /// order; the dropped sub-graphs' handles must already be released by the caller so no live
-    /// mmap/WAL points into the `named/` sub-tree being removed/renamed (cross-platform-safe;
-    /// required on Windows). Two cases:
-    ///
-    /// - NO survivors: the whole sub-tree + manifest go away (a default-only dir). The manifest is
-    ///   removed FIRST as the commit point, then the sub-tree — a crash after it leaves an orphan
-    ///   `named/` that `open_named` ignores (no manifest ⇒ no named graphs); `recover_named_drop`
-    ///   cleans up any staging siblings on the next open.
-    /// - SOME survivors: the renumbered survivors are written into a staging `named.drop-new/`,
-    ///   fsync'd, then swapped in (`named` → `drop-old`, `drop-new` → `named`) and the shrunk
-    ///   manifest rewritten — the same rollback-safe protocol as [`compact`](Self::compact),
-    ///   recovered by [`recover_named_drop`]. The survivors' OWN handles are released before the
-    ///   rename and re-acquired by re-`open`ing each from its new directory afterwards, so a live
-    ///   map never points into the directory being renamed (Issue 2; Windows-safe).
-    #[cfg(feature = "mmap")]
-    fn persist_named_after_drop(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        let named_dir = dir.join(NAMED_SUBDIR);
-        let new_dir = named_dir.with_extension("drop-new");
-        let old_dir = named_dir.with_extension("drop-old");
-
-        if self.named.is_empty() {
-            remove_named_manifest(dir).map_err(|e| e.to_string())?;
-            std::fs::remove_dir_all(&named_dir).ok();
-            std::fs::remove_dir_all(&new_dir).ok();
-            std::fs::remove_dir_all(&old_dir).ok();
+        self.refuse_while_txn_poisoned()?;
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() && self.wal.is_durable() {
+            let names: Vec<_> = self.named.iter().map(|(n, _)| n.clone()).collect();
+            for name in names { self.drop_named_durable(&name)?; }
             return Ok(());
         }
-
-        // Build the renumbered survivor sub-tree in a fresh staging dir, fsync it, then swap.
-        std::fs::remove_dir_all(&new_dir).ok();
-        std::fs::remove_dir_all(&old_dir).ok();
-        std::fs::create_dir_all(&new_dir).map_err(|e| e.to_string())?;
-        // Close every survivor's WAL before copying its directory so no open append handle is
-        // mid-flight across the swap. Then persist each survivor — folding any overlay — into its
-        // NEW positional slot, capturing its name for the rebuilt manifest.
-        let mut names: Vec<Term> = Vec::with_capacity(self.named.len());
-        for (i, (name, sub)) in self.named.iter_mut().enumerate() {
-            sub.wal = None;
-            sub.save(&new_dir.join(i.to_string())).map_err(|e| e.to_string())?;
-            names.push(name.clone());
-        }
-        fsync_dir(&new_dir).map_err(|e| e.to_string())?;
-        // (Copilot #123, Issue 2) RELEASE every survivor's live mmap/WAL handles
-        // BEFORE the rename: each is now fully persisted under `new_dir`, so drop the in-memory
-        // `Graph`s (mmaps into the OLD `named/<i>/` included) and re-open from the new directories
-        // after the swap. Renaming/removing a directory with mapped files into it fails on
-        // Windows; releasing first makes the swap safe on every platform (mirrors `compact`, which
-        // likewise drops its handles via `*self = Graph::open(..)` after its swap).
+        #[cfg(feature = "mmap")]
+        self.tree.checkpoint().map_err(|e| e.to_string())?;
         self.named.clear();
-        // Rollback-safe swap (mirrors `compact`): old aside, new in, parent fsync each rename.
-        std::fs::rename(&named_dir, &old_dir).map_err(|e| e.to_string())?;
-        fsync_dir(dir).map_err(|e| e.to_string())?;
-        std::fs::rename(&new_dir, &named_dir).map_err(|e| e.to_string())?;
-        fsync_dir(dir).map_err(|e| e.to_string())?;
-        // The sub-tree is now the renumbered survivors. Commit the new set by rewriting the
-        // manifest (atomic temp+rename, fsyncs the parent dir) — the commit point for the set.
-        write_named_manifest(dir, &names).map_err(|e| e.to_string())?;
-        std::fs::remove_dir_all(&old_dir).ok();
-        // Re-open survivors from their NEW directories so each carries a correctly-indexed WAL
-        // (and a fresh, correctly-targeted mmap into the swapped-in `named/`).
-        for (i, name) in names.into_iter().enumerate() {
-            let sub = Graph::open(&named_dir.join(i.to_string())).map_err(|e| e.to_string())?;
-            self.named.push((name, sub));
+        self.named_changed();
+        #[cfg(feature = "mmap")]
+        if let Some(dir) = self.wal.dir() {
+            let persisted = self.commit_drop_all_named(&dir);
+            return self.freeze_on_err(persisted, "dropping every named graph");
         }
         Ok(())
     }
 
-    /// [`apply_delta`](Self::apply_delta) over the whole DATASET, parsing the batch
-    /// from two N-Quads documents (N-Triples is the default-graph subset): `deletes`
-    /// first, then `inserts`, grouped and applied PER GRAPH — default-graph statements
-    /// to this graph, named-graph statements to the matching [`named`](Self::named)
-    /// sub-graph (auto-created on first insert; deleting from an absent graph is a
-    /// no-op). O(batch) through each graph's delta overlay, no index rebuild. Blank
-    /// nodes denote concrete nodes BY LABEL (unlike SPARQL `DELETE DATA`, which cannot
-    /// name a bnode), which is what makes quad-level retraction of bnode triples
-    /// possible. The string-parsing entry point for bindings (wasm/python) callers.
+    #[cfg(feature = "mmap")]
+    fn commit_drop_all_named(&mut self, dir: &std::path::Path) -> Result<(), String> {
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let removed = [
+            named_dir.clone(),
+            staging_sibling(&named_dir, "drop-new"),
+            staging_sibling(&named_dir, "drop-old"),
+        ];
+        for path in &removed {
+            check_dir_tree_removable(path).map_err(|e| e.to_string())?;
+        }
+        publish_named_manifest(dir, &[], &[], self.next_slot).map_err(|e| e.to_string())?;
+        self.tree.record_replacement(&named_dir);
+        for path in &removed {
+            remove_dir_tree_checked(path).map_err(|e| e.to_string())?;
+        }
+        fsync_dir(dir).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn apply_delta_nquads(&mut self, inserts: &str, deletes: &str) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
         use oxrdf::GraphName;
+        self.refuse_if_detached()?;
         type Slot = Option<Term>;
-        // Per-graph delta: `(slot, inserts, deletes)` — one entry per distinct graph.
         type SlotDelta = (Slot, Vec<[Term; 3]>, Vec<[Term; 3]>);
         fn parse(text: &str) -> Result<Vec<(Slot, [Term; 3])>, String> {
             let mut out = Vec::new();
@@ -3413,9 +4417,6 @@ impl Graph {
             }
             Ok(out)
         }
-        // Group per slot preserving first-seen order (datasets hold few graphs, so a
-        // linear scan beats hashing Terms), keeping each slot's deletes and inserts
-        // together so they go through ONE apply_delta call (deletes applied first).
         let mut slots: Vec<SlotDelta> = Vec::new();
         for (is_insert, items) in [(false, parse(deletes)?), (true, parse(inserts)?)] {
             for (slot, t) in items {
@@ -3433,30 +4434,15 @@ impl Graph {
                 }
             }
         }
-        // (sq-3ui0, gh-45) For a DIRECTORY-BACKED parent, a NEW named graph is
-        // created with its own on-disk directory + per-graph WAL under `dir/named/<i>/` so
-        // its very first mutation is WAL-logged + fsync'd (durable before this call
-        // returns) and the manifest is kept in sync — not deferred to the next save. An
-        // in-memory parent keeps the overlay-only path (no directory, no WAL).
-        #[cfg(feature = "mmap")]
-        let parent_dir = self.wal.as_ref().map(|w| w.dir.clone());
         for (slot, ins, del) in slots {
             match slot {
                 None => self.apply_delta(&ins, &del)?,
                 Some(name) => {
-                    if let Some(i) = self.named.iter().position(|(n, _)| *n == name) {
+                    if let Some(i) = self.named_graph_index(&name) {
                         self.named[i].1.apply_delta(&ins, &del)?;
                     } else if !ins.is_empty() {
-                        #[cfg(feature = "mmap")]
-                        if let Some(dir) = &parent_dir {
-                            let mut g = self.create_durable_named(dir, &name)?;
-                            g.apply_delta(&ins, &[])?;
-                            self.named.push((name, g));
-                            continue;
-                        }
-                        let mut g = Graph::from_parts(Dict::new(), Vec::new());
-                        g.apply_delta(&ins, &[])?;
-                        self.named.push((name, g));
+                        let i = self.ensure_named(&name)?;
+                        self.named[i].1.apply_delta(&ins, &[])?;
                     } // deletes against an absent graph: no-op
                 }
             }
@@ -3464,61 +4450,182 @@ impl Graph {
         Ok(())
     }
 
-    /// (sq-3ui0, gh-45) Creates a fresh, EMPTY named sub-graph that is
-    /// directory-backed (its own `dir/named/<i>/` + per-graph WAL) and appends/updates the
-    /// parent's `named.bin` manifest so the new graph is recoverable on the next
-    /// [`open`](Self::open) even before a full [`save`](Self::save)/[`compact`]. The index
-    /// `i` is the parent's current `named.len()` (the slot this graph will occupy). Saving
-    /// an empty graph then re-opening it yields a graph with its own WAL, so the caller can
-    /// immediately [`apply_delta`](Self::apply_delta) durably.
     #[cfg(feature = "mmap")]
-    fn create_durable_named(&self, dir: &std::path::Path, name: &Term) -> Result<Graph, String> {
-        let i = self.named.len();
+    fn create_durable_named(
+        &mut self,
+        dir: &std::path::Path,
+        mut entries: Vec<(u32, Term)>,
+        name: &Term,
+    ) -> Result<Graph, String> {
         let named_dir = dir.join(NAMED_SUBDIR);
-        let sub_dir = named_dir.join(i.to_string());
         std::fs::create_dir_all(&named_dir).map_err(|e| e.to_string())?;
-        // Persist an empty sub-graph, then open it so it carries its own WAL.
+        let slot = self.claim_named_slot(&named_dir)?;
+        let sub_dir = named_dir.join(slot.to_string());
         let empty = Graph::from_parts(Dict::new(), Vec::new());
-        empty.save(&sub_dir).map_err(|e| e.to_string())?;
-        // fsync `dir/named/` so the new sub-graph DIRECTORY's existence is durable before the
-        // manifest names it (otherwise a crash could leave the manifest pointing at a dir whose
-        // creation never reached disk).
-        fsync_dir(&named_dir).map_err(|e| e.to_string())?;
-        // Rewrite the manifest with the new entry appended (index order == named order).
-        // (Copilot review #69, finding 2) `named.bin` lives in the PARENT `dir`, not
-        // in `dir/named/`. The old code only fsync'd `dir/named/`, so a crash could lose the
-        // manifest entry even though the sub-graph was on disk. `write_named_manifest` now does
-        // an atomic temp+rename AND fsyncs the parent `dir` (the dir that holds `named.bin`), so
-        // the manifest entry — the recovery commit point — is itself durable.
-        let mut names: Vec<Term> = self.named.iter().map(|(n, _)| n.clone()).collect();
-        names.push(name.clone());
-        write_named_manifest(dir, &names).map_err(|e| e.to_string())?;
-        Graph::open(&sub_dir).map_err(|e| e.to_string())
+        empty
+            .save_unlocked(&sub_dir, Role::Child)
+            .map_err(|e| e.to_string())?;
+        entries.push((slot, name.clone()));
+        self.publish_named_set(dir, &[&sub_dir], &entries)
+            .map_err(|e| e.to_string())?;
+        Graph::open_dir(&sub_dir, self.lock.clone(), true, Role::Child).map_err(|e| e.to_string())
     }
 
-    /// (sq-7cxr, gh-44) Returns the index of the named sub-graph called `name`,
-    /// CREATING it if absent. The created sub-graph is DURABLE (its own `dir/named/<i>/` +
-    /// per-graph WAL + manifest entry) whenever this parent graph is itself directory-backed
-    /// (opened via `open`); for an in-memory parent it is a plain in-memory
-    /// sub-graph (`wal: None`), byte-identical to the previous `named.push((name, empty()))`
-    /// behaviour. This is the durability seam the SPARQL-Update path needs: a `GRAPH <g> { … }`
-    /// INSERT that first touches a brand-new named graph on a persisted server must give that
-    /// graph its own WAL so its triples survive a restart, exactly as a default-graph or
-    /// already-existing-named-graph mutation does. An in-memory parent is unaffected.
-    ///
-    /// Without the `mmap` feature there is no directory/WAL machinery at all, so this always
-    /// creates an in-memory sub-graph (the parent can never be directory-backed).
+    #[cfg(feature = "mmap")]
+    fn named_slot_entries(&self, named_dir: &std::path::Path) -> Result<Vec<(u32, Term)>, String> {
+        self.named_slot_entries_skipping(named_dir, None)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn named_slot_entries_skipping(
+        &self,
+        named_dir: &std::path::Path,
+        skip: Option<usize>,
+    ) -> Result<Vec<(u32, Term)>, String> {
+        let dir = named_dir.parent().ok_or("named directory has no parent")?;
+        let mut entries = read_named_manifest(dir)
+            .map_err(|e| e.to_string())?
+            .map(|m| m.entries)
+            .unwrap_or_default();
+        let declared: std::collections::HashMap<u32, &Term> =
+            entries.iter().map(|(slot, name)| (*slot, name)).collect();
+        #[cfg(not(test))]
+        let mut seen: std::collections::HashMap<u32, &Term> =
+            std::collections::HashMap::with_capacity(self.named.len());
+        #[cfg(test)]
+        let mut seen: std::collections::HashMap<u32, &Term, _> =
+            std::collections::HashMap::with_capacity_and_hasher(
+                self.named.len(),
+                layout_cost::CountHashes,
+            );
+        let mut removed_slot = None;
+        for (i, (name, sub)) in self.named.iter().enumerate() {
+            let slot = sub.named_slot_in(named_dir).ok_or_else(|| {
+                format!(
+                    "the named graph {name} does not live in a slot of its own under {}",
+                    named_dir.display()
+                )
+            })?;
+            let path = named_dir.join(slot.to_string());
+            if sub.tree.replaced_since(&path, sub.generation).is_some() {
+                return Err(format!(
+                    "the named graph {name} refers to a replaced directory {}",
+                    path.display()
+                ));
+            }
+            if let Some(other) = seen.insert(slot, name) {
+                return Err(format!(
+                    "two named graphs claim slot {slot} of {}: {other} and {name}",
+                    named_dir.display()
+                ));
+            }
+            if declared.get(&slot).copied() != Some(name) {
+                return Err(format!(
+                    "the named graph {name} is not declared at {}",
+                    path.display()
+                ));
+            }
+            if Some(i) == skip {
+                removed_slot = Some(slot);
+            }
+        }
+        if let Some(slot) = removed_slot {
+            entries.retain(|(id, _)| *id != slot);
+        }
+        Ok(entries)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn named_slot_in(&self, named_dir: &std::path::Path) -> Option<u32> {
+        let dir = self.wal.dir()?;
+        if dir.parent() != Some(named_dir) {
+            return None;
+        }
+        parse_slot_name(dir.file_name()?.to_str()?)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn publish_named_set(
+        &self,
+        dir: &std::path::Path,
+        trees: &[&std::path::Path],
+        entries: &[(u32, Term)],
+    ) -> std::io::Result<()> {
+        publish_named_manifest(dir, trees, entries, self.next_slot)
+    }
+
+    #[cfg(feature = "mmap")]
+    fn claim_named_slot(&mut self, named_dir: &std::path::Path) -> Result<u32, String> {
+        loop {
+            let slot = self.next_slot;
+            self.next_slot = slot.checked_add(1).ok_or_else(|| {
+                "no named-graph slot id is left in this store; re-save it with save() to renumber"
+                    .to_string()
+            })?;
+            let path = named_dir.join(slot.to_string());
+            match fault_point("reserve-slot", &path).and_then(|()| std::fs::create_dir(&path)) {
+                Ok(()) => return Ok(slot),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "could not reserve named-graph slot {} under {}: {}",
+                        slot,
+                        named_dir.display(),
+                        e
+                    ))
+                }
+            }
+        }
+    }
+
     pub fn ensure_named(&mut self, name: &Term) -> Result<usize, String> {
-        if let Some(i) = self.named.iter().position(|(n, _)| n == name) {
+        if let Some(i) = self.named_graph_index(name) {
             return Ok(i);
         }
+        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
-        if let Some(dir) = self.wal.as_ref().map(|w| w.dir.clone()) {
-            let g = self.create_durable_named(&dir, name)?;
-            self.named.push((name.clone(), g));
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        #[cfg(feature = "mmap")]
+        self.wal.refuse_if_poisoned("a named-graph create")?;
+        #[cfg(feature = "mmap")]
+        if let Some(dir) = self.wal.dir() {
+            self.begin_durable_write()?;
+            if self.tree.materializing() {
+                let named_dir = dir.join(NAMED_SUBDIR);
+                std::fs::create_dir_all(&named_dir).map_err(|e| e.to_string())?;
+                let slot = self.claim_named_slot(&named_dir)?;
+                let sub_dir = named_dir.join(slot.to_string());
+                let mut g = Graph::new();
+                g.wal = WriteState::Durable(Wal::new(&sub_dir, false));
+                // The WAL-only marker already makes older readers refuse this slot.
+                g.txn = Some(TxnJournal::new(&sub_dir, true));
+                g.tree = std::sync::Arc::clone(&self.tree);
+                g.generation = self.tree.generation();
+                g.lock = self.lock.clone();
+                let live_bytes =
+                    self.named_index.manifest_entry_bytes + named_append::entry_bytes(name);
+                let created = self.tree.defer_create(&dir, slot, name, live_bytes);
+                self.freeze_on_err(created.map_err(|e| e.to_string()), "creating a named graph")?;
+                self.push_named(name.clone(), g);
+                return Ok(self.named.len() - 1);
+            }
+            self.tree.checkpoint().map_err(|e| e.to_string())?;
+            let entries = self.named_slot_entries(&dir.join(NAMED_SUBDIR))?;
+            if entries.iter().any(|(_, declared)| declared == name) {
+                return Err(format!(
+                    "the named graph {name} is already declared but is not attached"
+                ));
+            }
+            let created = self.create_durable_named(&dir, entries, name);
+            let mut g = self.freeze_on_err(created, "creating a named graph")?;
+            g.tree = std::sync::Arc::clone(&self.tree);
+            g.share_tree();
+            self.push_named(name.clone(), g);
             return Ok(self.named.len() - 1);
         }
-        self.named.push((name.clone(), Graph::from_parts(Dict::new(), Vec::new())));
+        self.push_named(name.clone(), Graph::from_parts(Dict::new(), Vec::new()));
         Ok(self.named.len() - 1)
     }
 
@@ -3553,21 +4660,20 @@ impl Graph {
                 }
             }
         }
-        // sq-lr2ii: an inserted term may be an f64-inexact decimal. If the sargable-safety
-        // guard was memoised as "no such decimal" (1), reset it to recompute over the grown
-        // dictionary; a "found" (2) verdict is monotonic (terms are never removed) and stays.
-        // Interning is append-only and extend_for touches only new IDs.
-        // Equal lengths therefore preserve every term/numeric value read by the memo.
-        // Any future path changing existing terms or cached values must invalidate it.
+        // Interning and cache extension leave existing IDs unchanged. A safe precision
+        // memo therefore needs to inspect only the suffix after its watermark. The
+        // exclusive Graph borrow prevents queries from observing a stale safe verdict.
+        // Unknown memos stay lazy; unsafe verdicts stay sticky even after deletion.
         if self.dict.len() != old_len {
-            for memo in [&self.high_precision_decimal, &self.float_literal] {
-                let _ = memo.compare_exchange(
-                    1,
-                    0,
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
+            if self.high_precision_decimal.load(std::sync::atomic::Ordering::Relaxed) & 3 == 1 {
+                self.compute_high_precision_decimal();
             }
+            let _ = self.float_literal.compare_exchange(
+                1,
+                0,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         self.store.apply_delta(&ins_ids, &del_ids);
     }
@@ -3577,17 +4683,82 @@ impl Graph {
     /// terms only referenced by deleted triples linger until a full reload (cheap, and
     /// it keeps compaction O(triples) with no re-interning). For a directory-backed
     /// graph the new base is persisted ATOMICALLY (written to a fresh sibling directory,
-    /// then swapped in via rename) and the write-ahead log truncated; the graph re-opens
-    /// memory-mapped from the new base.
+    /// then swapped in via rename) and the write-ahead log truncated. Small named graphs
+    /// can reopen from a packed base with the same dictionary IDs. Explicit compaction
+    /// also migrates eligible full child bases in a clean image when the outside
+    /// lock is held, preserving the index encoding of bases that remain full.
+    /// Staging refusals retain the overlay and log for retry.
+    /// Refused while the txn journal is poisoned
+    /// ([`Graph::poison_txn`]), as the new base would start a journal without its frame.
     pub fn compact(&mut self) -> Result<(), String> {
+        // Hold the reentrant tree permit through validation, logging and materialization.
         #[cfg(feature = "mmap")]
-        let dir = self.wal.as_ref().map(|w| w.dir.clone());
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        self.refuse_while_txn_poisoned()?;
+        #[cfg(feature = "mmap")]
+        self.wal.refuse_if_poisoned("a compaction")?;
+        #[cfg(feature = "mmap")]
+        self.begin_durable_write()?;
+        // A directory-backed graph compacts its complete tree in one image swap.
+        #[cfg(feature = "mmap")]
+        if self.wal.is_durable() {
+            let can_migrate_layout = self
+                .lock
+                .as_deref()
+                .is_some_and(dir_lock::DirLock::holds_outside);
+            let layout = if self.tree_has_overlay() || self.tree_has_sparse_slots() {
+                Some(ImageLayout::Compact)
+            } else if can_migrate_layout && self.tree_has_packable_full_child()? {
+                Some(ImageLayout::Migrate)
+            } else {
+                None
+            };
+            if layout.is_some() {
+                self.checkpoint_before_base_rewrite()
+                    .map_err(|e| e.to_string())?;
+            } else {
+                self.tree.checkpoint().map_err(|e| e.to_string())?;
+            }
+            self.fold_forked_layers();
+            return self.compact_tree_in_one_swap(layout);
+        }
+        #[cfg(feature = "mmap")]
+        self.tree.checkpoint().map_err(|e| e.to_string())?;
         // Fold the structural-fork layers first (ids unchanged throughout): named
         // graphs recursively, then this graph's dictionary extension into a fresh
         // frozen base (so the NEXT fork is O(1) again) and the forked caches flat.
         // No-ops on a never-forked graph.
-        for (_, g) in &mut self.named {
-            g.compact()?;
+        for i in 0..self.named.len() {
+            #[cfg(feature = "mmap")]
+            let compacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.named[i].1.compact()
+            })) {
+                Ok(compacted) => compacted,
+                Err(panic) => {
+                    if self.named[i].1.is_frozen() {
+                        self.detach("a named graph's directory swap panicked: drop this graph and re-open the directory");
+                    }
+                    std::panic::resume_unwind(panic);
+                }
+            };
+            #[cfg(not(feature = "mmap"))]
+            let compacted = self.named[i].1.compact();
+            // A named graph whose swap froze it has lost its log: the root must not go on
+            // writing (a named-graph drop would re-save the frozen graph's view and lose its
+            // data), so it is frozen too.
+            #[cfg(feature = "mmap")]
+            if let Err(e) = &compacted {
+                if self.named[i].1.is_frozen() {
+                    self.detach(&format!(
+                        "the swap of a named graph ({}) failed: {e}; drop this graph and re-open \
+                         the directory",
+                        self.named[i].0
+                    ));
+                }
+            }
+            compacted?;
         }
         if self.dict.is_forked() {
             self.dict = self.dict.compacted();
@@ -3596,6 +4767,14 @@ impl Graph {
             self.numerics = numerics.fold(n);
             let temporals = std::mem::replace(&mut self.temporals, TempData::Sparse(rustc_hash::FxHashMap::default()));
             self.temporals = temporals.fold(n);
+        }
+        // Directory staging serializes the overlay directly. Keep it until publication
+        // succeeds, so another attempt still has the complete pending state.
+        #[cfg(feature = "mmap")]
+        if self.store.has_overlay() {
+            if let Some(dir) = self.persist_dir() {
+                return self.persist_swap(&dir, ImageLayout::Compact);
+            }
         }
         if self.store.has_overlay() {
             let triples: Vec<[Id; 3]> = {
@@ -3606,16 +4785,90 @@ impl Graph {
         } else {
             // Nothing pending: for a directory-backed graph just discard the (no-op) log.
             #[cfg(feature = "mmap")]
-            if let Some(w) = &mut self.wal {
-                w.truncate().map_err(|e| e.to_string())?;
+            if let Some(w) = self.wal.log_mut() {
+                let result = w.truncate().map_err(|e| e.to_string());
+                self.freeze_on_err(result, "a WAL truncate")?;
             }
             return Ok(());
         }
-        #[cfg(feature = "mmap")]
-        if let Some(dir) = dir {
-            self.persist_swap(&dir)?;
-        }
+        let triples: Vec<[Id; 3]> = {
+            let scan = self.store.scan(&[None, None, None]);
+            scan.rows.iter().map(|r| scan.to_spo(r)).collect()
+        };
+        self.store = TripleStore::from_triples(triples);
         Ok(())
+    }
+
+    /// Compacts a directory-backed graph tree with one base-image swap.
+    #[cfg(feature = "mmap")]
+    fn compact_tree_in_one_swap(&mut self, layout: Option<ImageLayout>) -> Result<(), String> {
+        let Some(layout) = layout else {
+            if let Some(w) = self.wal.log_mut() {
+                let result = w.truncate().map_err(|e| e.to_string());
+                self.freeze_on_err(result, "a WAL truncate")?;
+            }
+            for (_, sub) in &mut self.named {
+                if let Some(w) = sub.wal.log_mut() {
+                    let result = w.truncate().map_err(|e| e.to_string());
+                    if let Err(e) = result {
+                        self.tree.poison();
+                        return Err(format!("a WAL truncate failed; the store is frozen: {e}"));
+                    }
+                }
+            }
+            return Ok(());
+        };
+        self.persist_swap(&self.persist_dir().expect("durable graph"), layout)
+    }
+
+    /// Fold this graph's structural-fork layers — the dictionary extension into a fresh frozen
+    /// base (so the NEXT fork is O(1) again) and the forked caches flat, ids unchanged
+    /// throughout. A no-op on a never-forked graph.
+    #[cfg(feature = "mmap")]
+    fn fold_forked_layers(&mut self) {
+        if self.dict.is_forked() {
+            self.dict = self.dict.compacted();
+            let n = self.dict.len();
+            let numerics = std::mem::replace(
+                &mut self.numerics,
+                NumData::Sparse(rustc_hash::FxHashMap::default()),
+            );
+            self.numerics = numerics.fold(n);
+            let temporals = std::mem::replace(
+                &mut self.temporals,
+                TempData::Sparse(rustc_hash::FxHashMap::default()),
+            );
+            self.temporals = temporals.fold(n);
+        }
+    }
+
+    /// (sq-ycle) Whether THIS graph or any named graph beneath it holds a pending delta
+    /// overlay — i.e. whether a compaction of the tree has anything to fold.
+    #[cfg(feature = "mmap")]
+    fn tree_has_overlay(&self) -> bool {
+        self.store.has_overlay() || self.named.iter().any(|(_, sub)| sub.tree_has_overlay())
+    }
+
+    /// Whether a whole-tree rewrite can reclaim dropped named slots, including trailing ones.
+    #[cfg(feature = "mmap")]
+    fn tree_has_sparse_slots(&self) -> bool {
+        self.next_slot as usize != self.named.len()
+            || self.named.iter().any(|(_, sub)| sub.tree_has_sparse_slots())
+    }
+
+    #[cfg(feature = "mmap")]
+    fn tree_has_packable_full_child(&self) -> Result<bool, String> {
+        if self.wal.log().is_some_and(|w| w.full_child)
+            && child_base::can_pack(self).map_err(|e| e.to_string())?
+        {
+            return Ok(true);
+        }
+        for (_, sub) in &self.named {
+            if sub.tree_has_packable_full_child()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// (sq-x32t) ROLLBACK-SAFE on-disk swap shared by [`compact`](Self::compact) and
@@ -3627,23 +4880,22 @@ impl Graph {
     /// renames); a crash there must NOT lose the dataset. We:
     ///
     ///   1. write the new base to `<dir>.compact-new` and fsync the DIRECTORY (so its existence +
-    ///      contents are durable before it can become canonical);
+    ///      contents are durable before it can become canonical); the staging directory is made
+    ///      under a scratch name and carries a staging record from before it has that name, so
+    ///      recovery only ever acts on a staging directory this store's swap made;
     ///   2. rename `dir` -> `<dir>.compact-old`, fsync the parent (the rename is durable);
     ///   3. rename `<dir>.compact-new` -> `dir`, fsync the parent.
     ///
     /// If a crash interrupts the swap, [`recover_compaction`] (run on every [`open`](Self::open))
     /// deterministically completes or rolls it back from the surviving sibling. The graph is then
-    /// re-opened memory-mapped from the new base with a fresh, empty WAL.
+    /// re-opened from the new base with a fresh, empty WAL.
     #[cfg(feature = "mmap")]
-    fn persist_swap(&mut self, dir: &std::path::Path) -> Result<(), String> {
-        // Close THIS graph's WAL before the directory swap (its `wal.log` is about to be renamed
-        // away with `dir`), then run the shared crash-safe swap, writing `self`'s CURRENT image as
-        // the new base. Adopt the re-opened directory-backed graph in place. (sq-ft7u)
-        self.wal = None;
-        let reopened = swap_dir_to_new_base(dir, |new_dir| self.save(new_dir))
-            .map_err(|e| e.to_string())?;
-        *self = reopened;
-        Ok(())
+    fn persist_swap(&mut self, dir: &std::path::Path, layout: ImageLayout) -> Result<(), String> {
+        // The shared crash-safe swap, writing `self`'s CURRENT image as the new base, then
+        // adopting the re-opened directory-backed graph in place. (sq-ft7u)
+        debug_assert_eq!(self.persist_dir().as_deref(), Some(dir));
+        self.publish_staged_base_or_freeze(|this, new_dir, role| this.save_image(new_dir, role, layout))
+            .map_err(|e| e.to_string())
     }
 
     /// (sq-ft7u) PUBLIC crash-safe RESTORE-INTO-DURABLE seam. Atomically REPLACE the
@@ -3670,43 +4922,380 @@ impl Graph {
     /// PRECONDITION (caller's responsibility): NO other handle may be mutating `dir` (WAL-appending)
     /// concurrently — the caller must quiesce the durable writer that owns `dir` before invoking
     /// this, exactly as the in-process compaction swap runs only on the single writer thread.
+    ///
+    /// `dir` is locked ([`dir_lock`]) for the swap and the returned graph holds the lock: so no
+    /// graph may be open from `dir` meanwhile (`WouldBlock`). To restore the directory of a
+    /// graph that is open, use [`restore_in_place`](Self::restore_in_place).
     #[cfg(feature = "mmap")]
-    pub fn restore_into_durable(
+    pub fn restore_into_durable(dir: &std::path::Path, fresh: Graph) -> std::io::Result<Graph> {
+        fresh
+            .refuse_while_txn_poisoned()
+            .map_err(std::io::Error::other)?;
+        fresh.tree.checkpoint()?;
+        let owned = claim_store(dir, Claim::Write, |_, _| Ok(()))?;
+        swap_dir_to_new_base(&owned.dir, Some(owned.lock), |new_dir, role| {
+            fresh.save_unlocked(new_dir, role)
+        })
+        .map_err(std::io::Error::from)
+    }
+
+    /// [`restore_into_durable`](Self::restore_into_durable) for the directory this graph was
+    /// opened from, under the lock it holds: this graph becomes the restored one.
+    ///
+    /// A failure part-way through the swap is recovered at once, under the lock this graph
+    /// holds: when that completes the swap the restore succeeded (`Ok`, this graph is the
+    /// restored one); when it rolls the swap back the error is returned and this graph keeps
+    /// writing to the old store (re-opened from it, when the swap had got as far as releasing
+    /// its files). The directory is never lost. Only when neither works is this graph frozen
+    /// ([`is_frozen`](Self::is_frozen)): every later write refused (an error, never a silently
+    /// dropped update); drop it and re-open the directory.
+    #[cfg(feature = "mmap")]
+    pub fn restore_in_place(&mut self, fresh: Graph) -> std::io::Result<()> {
+        self.refuse_while_txn_poisoned()
+            .map_err(std::io::Error::other)?;
+        fresh
+            .refuse_while_txn_poisoned()
+            .map_err(std::io::Error::other)?;
+        fresh.tree.checkpoint()?;
+        self.publish_staged_base_or_freeze(|_, new_dir, role| fresh.save_unlocked(new_dir, role))
+    }
+
+    #[cfg(feature = "mmap")]
+    fn checkpoint_before_base_rewrite(&self) -> std::io::Result<()> {
+        let validated: std::io::Result<()> = (|| {
+            if let Some(dir) = self.persist_dir() {
+                if read_store_marker(&dir)?.unwrap_or(Role::Root) == Role::Root {
+                    refuse_swap_without_outside_lock(&dir, self.lock.as_deref())?;
+                }
+                refuse_foreign_descendants(&dir)?;
+                let id = read_marker(&dir)?.and_then(|marker| marker.id);
+                let _staging_locks = (
+                    lock_staging(&staging_path(&dir, "compact-new"))?,
+                    lock_staging(&staging_path(&dir, "compact-old"))?,
+                );
+                for kind in ["compact-new", "compact-old"] {
+                    check_staging_owner(&staging_path(&dir, kind), kind, id.as_deref(), &dir)?;
+                }
+            }
+            Ok(())
+        })();
+        if validated.is_err() {
+            self.tree.checkpoint_on_drop.store(false, std::sync::atomic::Ordering::Release);
+        }
+        validated?;
+        self.tree.checkpoint()
+    }
+
+    /// Publish a staged base, or freeze: replace this directory-backed graph's base with the
+    /// image `write_new_base` writes into the staging directory it is handed (given this graph,
+    /// to write its own image, and the store's role for its marker), through the crash-safe
+    /// swap, keeping this graph's lock. Once the new base is staged, the graph releases every
+    /// file it has in the directory (its maps, its logs, its named graphs), since Windows refuses
+    /// to rename a directory with a file in it open or mapped; any other holder of those files
+    /// (a fork, a snapshot, a named graph taken out of `named`) makes the rename fail there.
+    /// Until the swap ends the graph is an empty placeholder that holds the lock and refuses
+    /// writes (so a panic in between leaves nothing writable behind).
+    ///
+    /// On failure, the interrupted swap is recovered at once, under the lock this graph holds
+    /// ([`recover_compaction`]), and the graph re-opened writable from what that leaves: the
+    /// old store (rolled back; the error is returned) or the new one (the swap completed; `Ok`).
+    /// Only when that fails too is the graph frozen: every later write refused, never applied
+    /// in memory only ([`is_frozen`](Self::is_frozen)), and re-opened read-only from what the
+    /// directory holds, its logs replayed in memory so it reads as a re-open would, or empty if
+    /// nothing opens.
+    #[cfg(feature = "mmap")]
+    fn publish_staged_base_or_freeze<F>(&mut self, write_new_base: F) -> std::io::Result<()>
+    where
+        F: FnOnce(&Graph, &std::path::Path, Role) -> std::io::Result<()>,
+    {
+        self.checkpoint_before_base_rewrite()?;
+        let dir = self.persist_dir().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "the graph is not directory-backed")
+        })?;
+        let lock = self.lock.clone();
+        let staged = {
+            let this: &Graph = self;
+            stage_new_base(&dir, lock.as_deref(), |new_dir, role| write_new_base(this, new_dir, role))
+        };
+        let staged = match staged {
+            Ok(staged) => staged,
+            // Nothing in the directory changed, and this graph still holds all of it.
+            Err(failure) => return Err(failure.error),
+        };
+        let role = staged.role;
+        let tree = std::sync::Arc::clone(&self.tree);
+        tree.record_tree_replacement(&dir);
+        // Release every file this graph has in the directory; the placeholder keeps the lock.
+        *self = Graph::frozen_placeholder(
+            lock.clone(),
+            format!(
+                "a swap of {} did not finish: drop this graph and re-open the directory",
+                dir.display()
+            ),
+        );
+        self.tree = std::sync::Arc::clone(&tree);
+        let published = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            staged.publish(lock.clone())
+        }));
+        let published = match published {
+            Ok(result) => result,
+            Err(panic) => {
+                tree.poison();
+                std::panic::resume_unwind(panic);
+            }
+        };
+        let failure = match published {
+            Ok(mut reopened) => {
+                reopened.tree = std::sync::Arc::clone(&tree);
+                reopened.share_tree();
+                *self = reopened;
+                return Ok(());
+            }
+            Err(failure) => failure,
+        };
+        match Graph::reopen_after_failed_swap(&dir, &lock, role) {
+            Ok((mut reopened, recovered)) => {
+                reopened.tree = std::sync::Arc::clone(&tree);
+                reopened.share_tree();
+                *self = reopened;
+                if recovered == Recovered::Completed {
+                    Ok(())
+                } else {
+                    Err(failure.error)
+                }
+            }
+            Err(reopen) => {
+                let mut frozen = Graph::open_dir(&dir, lock.clone(), false, role)
+                    .and_then(|mut g| g.replay_logs_in_memory(&dir).map(|()| g))
+                    .unwrap_or_else(|_| Graph::frozen_placeholder(lock.clone(), String::new()));
+                frozen.detach(&format!(
+                    "a swap of {} failed ({}), and re-opening it after recovering the swap failed \
+                     too ({reopen}): drop this graph and re-open the directory",
+                    dir.display(),
+                    failure.error
+                ));
+                frozen.tree = tree;
+                frozen.tree.poison();
+                *self = frozen;
+                Err(failure.error)
+            }
+        }
+    }
+
+    /// After a failed swap of `dir`: recover it under `lock` ([`recover_compaction`], which
+    /// completes the swap or rolls it back), make sure the lock holds the inside lock of what is
+    /// now at `dir` (a root store's), and open it writable. Returns what recovery did.
+    #[cfg(feature = "mmap")]
+    fn reopen_after_failed_swap(
         dir: &std::path::Path,
-        fresh: Graph,
-    ) -> std::io::Result<Graph> {
-        swap_dir_to_new_base(dir, |new_dir| fresh.save(new_dir))
+        lock: &Option<std::sync::Arc<dir_lock::DirLock>>,
+        role: Role,
+    ) -> std::io::Result<(Graph, Recovered)> {
+        let recovered = recover_compaction(dir)?;
+        if role == Role::Root {
+            if let Some(lock) = lock {
+                lock.ensure_inside()?;
+            }
+        }
+        let reopened = Graph::open_dir(dir, lock.clone(), true, role)?;
+        Ok((reopened, recovered))
+    }
+
+    /// An empty graph that holds `lock` and refuses every write, saying `why`: what a graph is
+    /// while a swap of its directory runs, and what is left when nothing can be re-opened.
+    #[cfg(feature = "mmap")]
+    fn frozen_placeholder(lock: Option<std::sync::Arc<dir_lock::DirLock>>, why: String) -> Graph {
+        let mut g = Graph::new();
+        g.lock = lock;
+        g.wal = WriteState::Poisoned;
+        g.detached = Some(Detached { why, frozen: true });
+        g
+    }
+
+    /// Applies what the logs of the store in `dir` (opened read-only into this graph, and its
+    /// named graphs, each from `named/<i>`) hold, in memory only, without changing a byte on
+    /// disk. Used by shared readers and frozen views.
+    #[cfg(feature = "mmap")]
+    fn replay_logs_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        self.replay_wal_in_memory(dir)?;
+        if let Some(manifest) = read_named_manifest(dir)? {
+            for ((_, sub), (slot, _)) in self.named.iter_mut().zip(manifest.entries) {
+                sub.replay_logs_in_memory(&dir.join(NAMED_SUBDIR).join(slot.to_string()))?;
+            }
+        }
+        for op in TxnJournal::read(dir, LogReplay::ReadOnly)?.0 {
+            let (insert, slot, triple) = match op {
+                TxnOp::Insert { slot, triple } => (true, slot, Some(triple)),
+                TxnOp::Delete { slot, triple } => (false, slot, Some(triple)),
+                TxnOp::Create(name) => (true, Some(name), None),
+                TxnOp::Drop(name) => {
+                    self.named.retain(|(n, _)| *n != name);
+                    self.named_changed();
+                    continue;
+                }
+            };
+            let target = match slot {
+                None => &mut *self,
+                Some(name) => match self.named_graph_index(&name) {
+                    Some(i) => &mut self.named[i].1,
+                    None if insert => {
+                        let mut sub = Graph::new();
+                        sub.detached = self.detached.clone();
+                        self.push_named(name, sub);
+                        &mut self.named.last_mut().expect("just pushed").1
+                    }
+                    None => continue,
+                },
+            };
+            if let Some(t) = triple {
+                if insert {
+                    target.apply_delta_mem(&[t], &[]);
+                } else {
+                    target.apply_delta_mem(&[], &[t]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The per-graph half of [`replay_logs_in_memory`](Self::replay_logs_in_memory).
+    #[cfg(feature = "mmap")]
+    fn replay_wal_in_memory(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+        for (insert, t) in Wal::read(dir, LogReplay::ReadOnly)? {
+            if insert {
+                self.apply_delta_mem(&[t], &[]);
+            } else {
+                self.apply_delta_mem(&[], &[t]);
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse every later write to this graph and its named graphs, saying `why`: it is frozen
+    /// ([`is_frozen`](Self::is_frozen)).
+    #[cfg(feature = "mmap")]
+    fn detach(&mut self, why: &str) {
+        self.detached = Some(Detached {
+            why: why.to_owned(),
+            frozen: true,
+        });
+        for (_, sub) in &mut self.named {
+            sub.detach(why);
+        }
+    }
+
+    /// Whether a failed or panicking directory swap froze this graph (a compaction, vacuum or restore whose
+    /// swap failed and could not be recovered at once; see
+    /// [`restore_in_place`](Self::restore_in_place)): it refuses every write, and what it reads
+    /// is what the directory held when it froze (its logs applied in memory), or an empty
+    /// placeholder when that could not be opened or a panic interrupted the swap. A caller serving it should report it as failed rather than go
+    /// on serving it: drop it and re-open the directory. `false` for a graph opened read-only
+    /// (which refuses writes too, [`check_writable`](Self::check_writable)), and always `false`
+    /// without the `mmap` feature.
+    pub fn is_frozen(&self) -> bool {
+        #[cfg(feature = "mmap")]
+        {
+            if self.tree.poisoned() || matches!(self.wal, WriteState::Poisoned) {
+                return true;
+            }
+            if let Some(d) = &self.detached {
+                return d.frozen;
+            }
+        }
+        false
+    }
+
+    /// TEST hook: freeze this graph as a failed directory swap that could not be recovered
+    /// does ([`is_frozen`](Self::is_frozen)), saying `why`, so a crate serving graphs can test
+    /// how it reports one (a real freeze needs a filesystem failure part-way through a swap).
+    #[cfg(feature = "mmap")]
+    #[doc(hidden)]
+    pub fn freeze_for_test(&mut self, why: &str) {
+        self.detach(why);
+    }
+
+    /// `Err` when this graph refuses writes: it was opened read-only (`Graph::open_read_only`),
+    /// or a failed directory swap froze it ([`is_frozen`](Self::is_frozen)). A caller that
+    /// replaces a graph with a rebuilt copy (an update or reasoning pass that returns a new
+    /// graph) checks this first, so a read-only graph is never silently swapped for a writable
+    /// in-memory one.
+    pub fn check_writable(&self) -> Result<(), String> {
+        self.refuse_if_detached()
+    }
+
+    fn refuse_if_detached(&self) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        {
+            if let Some(d) = &self.detached {
+                return Err(format!("the graph refuses writes: {}", d.why));
+            }
+            if self.tree.poisoned() {
+                return Err("durable write refused: the txn journal keeps a failed commit or the durable tree is frozen; reopen the graph first".to_owned());
+            }
+        }
+        Ok(())
     }
 
     /// Whether this graph, or any named graph under it, is backed by a directory (opened with
-    /// [`open`](Self::open)), so updates to it are written through to disk. Always `false`
+    /// `Graph::open`), so updates to it are written through to disk. Always `false`
     /// without the `mmap` feature.
     pub fn is_directory_backed(&self) -> bool {
         #[cfg(feature = "mmap")]
-        if self.wal.is_some() || self.txn.is_some() {
+        if self.wal.is_durable() || self.txn.is_some() {
             return true;
         }
         self.named.iter().any(|(_, sub)| sub.is_directory_backed())
     }
 
     /// (sq-ft7u) The directory this graph is durably backed by (its `--persist` dir),
-    /// or `None` for an in-memory graph. The companion to [`restore_into_durable`](Self::restore_into_durable):
-    /// a caller doing an in-place durable restore reads the backing dir, then closes the WAL
-    /// (see [`close_wal`](Self::close_wal)) before swapping the directory over to the new base.
+    /// or `None` for an in-memory graph. To restore that directory while this graph is open
+    /// from it, use [`restore_in_place`](Self::restore_in_place), which swaps it under the lock
+    /// this graph holds and releases the graph's files itself.
     #[cfg(feature = "mmap")]
     pub fn persist_dir(&self) -> Option<std::path::PathBuf> {
-        self.wal.as_ref().map(|w| w.dir.clone())
+        self.wal.dir()
     }
 
-    /// (sq-ft7u) Close (drop) this graph's write-ahead-log handle, if any. Used right
-    /// before a directory swap that renames the backing dir away (the WAL's `wal.log` lives under
-    /// it), exactly as the internal compaction swap does — the swap then re-opens a fresh handle.
-    /// A no-op for an in-memory graph. Safe to call on a graph whose dir is about to be replaced
-    /// by [`restore_into_durable`](Self::restore_into_durable); the graph keeps serving reads from
-    /// its in-memory image, it simply stops appending to the (about-to-be-renamed) log.
+    /// Adopts legacy staging for an absent store directory and recovers its recorded swap.
+    ///
+    /// Call only after confirming that the legacy staging belongs to this store. The staging
+    /// marker is updated and its directory renamed before recovery runs.
+    ///
+    /// # Errors
+    /// Returns an error if the destination exists, legacy staging is absent or unreadable,
+    /// or recording, renaming or recovering the staging fails.
     #[cfg(feature = "mmap")]
-    pub fn close_wal(&mut self) {
-        self.wal = None;
+    pub fn adopt_legacy_staging(dir: &std::path::Path) -> std::io::Result<()> {
+        if dir.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} exists, so there is no interrupted swap to adopt a legacy staging sibling into",
+                    dir.display()
+                ),
+            ));
+        }
+        let Some(legacy) = legacy_staging_sibling(dir) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("no legacy staging sibling of {} is present", dir.display()),
+            ));
+        };
+        // Which kind it is decides which recovery branch it feeds, so keep the suffix.
+        let suffix = STAGING_SUFFIXES
+            .into_iter()
+            .find(|s| dir.with_extension(s) == legacy)
+            .ok_or_else(|| {
+                std::io::Error::other(format!("{} is not a staging sibling", legacy.display()))
+            })?;
+        let marker = read_marker(&legacy)?
+            .ok_or_else(|| std::io::Error::other("legacy staging has no store marker"))?;
+        let id = marker.id.unwrap_or_else(random_id);
+        write_marker(&legacy, marker.role, &id)?;
+        mark_staging(&legacy, suffix, &id)?;
+        std::fs::rename(&legacy, staging_sibling(dir, suffix))?;
+        fsync_dir(dir.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+        recover_compaction(dir).map(|_| ())
     }
 
     /// (sq-x32t, epic sq-toze.33) ERASURE-GRADE VACUUM. Like [`compact`](Self::compact)
@@ -3731,23 +5320,38 @@ impl Graph {
     /// PHYSICAL-ERASURE SCOPE (honest): this scrubs the engine's own on-disk segments + dictionary;
     /// it cannot reach bytes already copied off-box (filesystem snapshots, block-level COW history,
     /// external backups), which the storage/backup tier must handle per the retention-erasure
-    /// runbook.
+    /// runbook. Refused while the txn journal is poisoned, as [`Graph::compact`] is.
     pub fn vacuum(&mut self) -> Result<(), String> {
+        // Hold the reentrant tree permit through validation, logging and materialization.
         #[cfg(feature = "mmap")]
-        let dir = self.wal.as_ref().map(|w| w.dir.clone());
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        self.refuse_while_txn_poisoned()?;
+        #[cfg(feature = "mmap")]
+        self.wal.refuse_if_poisoned("a vacuum")?;
+        #[cfg(feature = "mmap")]
+        self.begin_durable_write()?;
+        #[cfg(feature = "mmap")]
+        self.checkpoint_before_base_rewrite().map_err(|e| e.to_string())?;
         // Re-intern the whole live dataset into a fresh graph with an EMPTY dictionary, so any
         // term orphaned by a prior delete/drop is dropped (it is never re-interned).
         let mut fresh = self.reintern_live()?;
+        // Durable: the SAME publish-or-freeze half the compaction uses, writing `fresh`'s image
+        // as the new base. The staging step runs while this graph still holds its log.
         #[cfg(feature = "mmap")]
-        if let Some(dir) = dir {
-            // Close THIS graph's WAL before the directory swap (its `wal.log` is about to be
-            // renamed away). `persist_swap` writes `fresh`'s image to `dir` and re-opens
-            // `fresh` memory-mapped from the new base with a fresh WAL; adopt that re-opened,
-            // directory-backed graph back into `self` so subsequent updates WAL-append to it.
-            self.wal = None;
-            fresh.persist_swap(&dir)?;
+        if self.wal.is_durable() {
+            // `fresh`'s image becomes the new base through the crash-safe swap: `self` releases
+            // its files in the directory before the renames, keeps its lock (the same `Arc`)
+            // throughout, and adopts the graph re-opened from the new base with a fresh WAL, so
+            // subsequent updates WAL-append to it (`publish_staged_base_or_freeze`).
+            return self
+                .publish_staged_base_or_freeze(|_, new_dir, role| {
+                    fresh.save_unlocked(new_dir, role)
+                })
+                .map_err(|e| e.to_string());
         }
-        // Adopt the freshly re-interned (and, when persisted, re-opened) image in place.
+        // Adopt the freshly re-interned image in place.
         std::mem::swap(self, &mut fresh);
         Ok(())
     }
@@ -3755,7 +5359,7 @@ impl Graph {
     /// (sq-x32t) Builds a fresh in-memory [`Graph`] holding exactly this graph's LIVE
     /// triples (default + named, recursively), re-interned into a brand-new [`Dict`] — so terms
     /// orphaned by a delete/drop are absent from the result. Carries NO directory/WAL association
-    /// (the caller's [`persist_swap`](Self::persist_swap) gives the swapped-in graph its own).
+    /// (the caller's swap gives the swapped-in graph its own).
     fn reintern_live(&self) -> Result<Graph, String> {
         // Dump the live default-graph triples as Terms (overlay already merged by `scan`).
         let live: Vec<[Term; 3]> = {
@@ -3776,7 +5380,7 @@ impl Graph {
         // directory/WAL — the parent's `save` writes the whole `named/` sub-tree afresh).
         for (name, sub) in &self.named {
             let sub_fresh = sub.reintern_live()?;
-            fresh.named.push((name.clone(), sub_fresh));
+            fresh.push_named(name.clone(), sub_fresh);
         }
         Ok(fresh)
     }
@@ -3791,22 +5395,1610 @@ impl Default for Graph {
     }
 }
 
-/// (review 1593) fsync a DIRECTORY so a rename of (or into) it is durable. On
-/// failure (e.g. a platform/filesystem that rejects opening a dir) it is a best-effort no-op,
-/// matching the durability the rest of the persistence path assumes.
+/// A file a save or build writes into a store: the bytes go to a fresh sibling (`<name>.tmp`,
+/// any old one unlinked first, so nothing is ever written through an existing file or link;
+/// on Unix it gets the permissions of the regular file it replaces, if any),
+/// and [`commit`](Self::commit) makes them durable and publishes them at `path` (see
+/// [`publish_rename`] for what that means on each platform). Until then `path` keeps its old
+/// file whole, and a graph that maps the old file keeps reading it; dropped without a commit,
+/// the sibling is removed and `path` is untouched.
+///
+/// Each file is published on its own: a save or build of a whole store is not atomic across
+/// its files (a crash part-way leaves some files new and some old, which the next save or build
+/// replaces; the swaps of [`swap_dir_to_new_base`] are what replace a store as a whole).
 #[cfg(feature = "mmap")]
+#[must_use = "a fresh file replaces its target only when committed"]
+pub(crate) struct FreshFile {
+    file: Option<std::fs::File>,
+    tmp: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "mmap")]
+impl FreshFile {
+    pub(crate) fn create(path: &std::path::Path) -> std::io::Result<FreshFile> {
+        let mut name = path
+            .file_name()
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} names no file", path.display()),
+                )
+            })?
+            .to_os_string();
+        name.push(".tmp");
+        let tmp = path.with_file_name(name);
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        Ok(FreshFile {
+            file: Some(file),
+            tmp,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Makes the written bytes durable and puts them at the target path: sync the file
+    /// (`fsync`, or `FlushFileBuffers` on Windows), [`publish_rename`] it over the target, then
+    /// [`fsync_dir`] the directory. Every publication error is returned; removing the temporary
+    /// file after a failure is best effort.
+    pub(crate) fn commit(self) -> std::io::Result<()> {
+        self.commit_with(publish_rename)
+    }
+
+    fn commit_with(
+        mut self,
+        publish: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let file = self.file.take().expect("a fresh file is committed once");
+        // The file it replaces keeps its permissions (on Unix: a store whose files an operator
+        // made group-readable stays so); a new file gets the default under the umask.
+        #[cfg(unix)]
+        let file = match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.is_file() => match file.set_permissions(meta.permissions()) {
+                Ok(()) => file,
+                Err(e) => {
+                    drop(file);
+                    std::fs::remove_file(&self.tmp).ok();
+                    return Err(e);
+                }
+            },
+            _ => file,
+        };
+        if let Err(e) = file.sync_all() {
+            drop(file);
+            std::fs::remove_file(&self.tmp).ok();
+            return Err(e);
+        }
+        #[cfg(test)]
+        crash::synced(&self.tmp);
+        fault_point("file-synced", &self.path)?;
+        drop(file);
+        if let Err(e) = publish(&self.tmp, &self.path) {
+            std::fs::remove_file(&self.tmp).ok();
+            return Err(e);
+        }
+        fsync_dir(
+            self.path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new(".")),
+        )
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl std::io::Write for FreshFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.file
+            .as_mut()
+            .expect("written before commit")
+            .write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.file
+            .as_mut()
+            .expect("written before commit")
+            .write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.as_mut().expect("written before commit").flush()
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl Drop for FreshFile {
+    fn drop(&mut self) {
+        if self.file.take().is_some() {
+            std::fs::remove_file(&self.tmp).ok();
+        }
+    }
+}
+
+/// A new scratch file at `path` (a build's side file, read back and removed by the build): any
+/// file or link already there is unlinked first, never written through.
+#[cfg(feature = "mmap")]
+pub(crate) fn create_scratch(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+/// Writes `bytes` to `path` as a [`FreshFile`] and commits it.
+#[cfg(feature = "mmap")]
+pub(crate) fn write_fresh(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = FreshFile::create(path)?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    f.commit()
+}
+
+/// Flushes a buffered [`FreshFile`] and commits it.
+#[cfg(feature = "mmap")]
+pub(crate) fn commit_fresh(w: std::io::BufWriter<FreshFile>) -> std::io::Result<()> {
+    w.into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?
+        .commit()
+}
+
+/// Syncs an existing regular file without creating or truncating it.
+#[cfg(feature = "mmap")]
+fn fsync_file(path: &std::path::Path) -> std::io::Result<()> {
+    // FlushFileBuffers requires write access. Keep the standard sharing flags so files
+    // already open as logs or read-only memory maps can still be synced.
+    #[cfg(windows)]
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path)?;
+    file.sync_all()?;
+    #[cfg(test)]
+    crash::synced(path);
+    fault_point("file-synced", path)
+}
+
+/// (review 1593) fsync a DIRECTORY so a rename of (or into) it is durable. An absent
+/// directory is accepted; all other open errors and every sync error are returned,
+/// including `InvalidInput` from a filesystem that cannot sync a directory.
+///
+/// On Windows there is nothing to do: a directory cannot be synced through a plain handle
+/// (opening one needs `FILE_FLAG_BACKUP_SEMANTICS`), and the renames that need it are made
+/// durable by [`publish_rename`]'s `MOVEFILE_WRITE_THROUGH` instead.
+#[cfg(all(feature = "mmap", windows))]
+fn fsync_dir(_dir: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// See the Windows variant above.
+#[cfg(all(feature = "mmap", not(windows)))]
 fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
     match std::fs::File::open(dir) {
-        Ok(f) => match f.sync_all() {
-            Ok(()) => Ok(()),
-            // Some filesystems return EINVAL/unsupported for fsync on a directory handle;
-            // that is not a data-loss condition, so treat it as success.
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidInput) => Ok(()),
-            Err(e) => Err(e),
-        },
+        Ok(f) => {
+            f.sync_all()?;
+            #[cfg(test)]
+            crash::synced(dir);
+            fault_point("dir-synced", dir)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Removes a directory tree and propagates cleanup errors.
+#[cfg(feature = "mmap")]
+fn remove_tree(dir: &std::path::Path) -> std::io::Result<()> {
+    fault_point("remove-tree", dir)?;
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A storage step about to run (`step` on `path`): in a test build, where a fault-injection
+/// plan ([`fault`]) can make it fail; nothing at all otherwise.
+#[cfg(feature = "mmap")]
+#[inline]
+fn fault_point(step: &str, path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    return fault::point(step, path);
+    #[cfg(not(test))]
+    {
+        let _ = (step, path);
+        Ok(())
+    }
+}
+
+/// Renames `from` over `to` (a file, replacing any file there; or a directory, onto a path that
+/// does not exist): the publishing step of every durable write and swap in a store.
+///
+/// The durability contract per platform:
+/// - Unix: `rename(2)`, atomic; the caller syncs the file before and [`fsync_dir`]s the parent
+///   after, which makes the rename itself durable.
+/// - Windows: `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, which
+///   returns only once the move is flushed to disk; the caller has flushed the file
+///   (`FlushFileBuffers`, through `File::sync_all`) before. There is no directory sync.
+///
+/// A failed rename is always returned, never treated as done.
+#[cfg(all(feature = "mmap", not(windows)))]
+fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    fault_point("rename", from)?;
+    std::fs::rename(from, to)
+}
+
+/// See the other variant.
+#[cfg(all(feature = "mmap", windows))]
+#[allow(unsafe_code)]
+fn publish_rename(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    fault_point("rename", from)?;
+    let wide = |p: &std::path::Path| -> std::io::Result<Vec<u16>> {
+        let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        if w.contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} contains a NUL character", p.display()),
+            ));
+        }
+        w.push(0);
+        Ok(w)
+    };
+    let (from_w, to_w) = (wide(from)?, wide(to)?);
+    // A file just written can be held open for a moment by another process (an antivirus or
+    // indexing scan), which fails the move with a sharing violation or access denied: retried
+    // a few times over about two and a half seconds, then returned with both paths named.
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let mut delay = std::time::Duration::from_millis(10);
+    for attempt in 0.. {
+        // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call, which only
+        // reads them.
+        let moved = unsafe {
+            MoveFileExW(
+                from_w.as_ptr(),
+                to_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if moved != 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        let transient = matches!(
+            e.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        );
+        if !transient || attempt == 8 {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("moving {} over {}: {e}", from.display(), to.display()),
+            ));
+        }
+        std::thread::sleep(delay);
+        delay *= 2;
+    }
+    unreachable!("the loop returns")
+}
+
+#[cfg(all(feature = "mmap", windows))]
+fn write_fresh_journal(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = FreshFile::create(path)?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    f.commit_with(|from, to| {
+        fault_point("rename", from)?;
+        let fresh = std::fs::OpenOptions::new().write(true).open(from)?;
+        // Unlike publish_rename, std's Windows rename falls back to FileRenameInfoEx
+        // with REPLACE_IF_EXISTS | POSIX_SEMANTICS, replacing the still-open journal
+        // (Rust opens it with FILE_SHARE_DELETE). Unsupported systems/filesystems
+        // return an error: checkpoint must keep the tree frozen, never skip restoration.
+        std::fs::rename(from, to)?;
+        // This rename has no MOVEFILE_WRITE_THROUGH. Flush its metadata through the
+        // fresh file, never through the failed journal descriptor.
+        fresh.sync_all()
+    })
+}
+
+/// A random 128-bit identifier in 32 lowercase hex digits (a store's identity in its marker, or
+/// a scratch directory's name): unique, not secret. From the standard library's per-process
+/// random hash keys, the time, the process id and a counter. Not a CSPRNG: nothing relies on it
+/// being unguessable, and a collision could only make a check refuse (two stores taken for one
+/// another's staging owner, a scratch name already taken), never let one store's files be
+/// taken for another's without a refusal.
+#[cfg(feature = "mmap")]
+fn random_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut out = String::with_capacity(32);
+    for half in 0..2u8 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u8(half);
+        h.write_u128(t);
+        h.write_u32(std::process::id());
+        h.write_u64(n);
+        out.push_str(&format!("{:016x}", h.finish()));
+    }
+    out
+}
+
+/// A private scratch directory for a build's side files (sort runs, dictionary spills, the
+/// per-graph spill of a quads build), directly under the store directory being built: made
+/// afresh under a random name with `create_dir` (never `create_dir_all`), so anything already at
+/// that name, a symbolic link included, is an error rather than a place to write. Removed when
+/// dropped, whether the build succeeded or not.
+#[cfg(feature = "mmap")]
+pub(crate) struct ScratchDir {
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "mmap")]
+impl ScratchDir {
+    pub(crate) fn create(root: &std::path::Path, tag: &str) -> std::io::Result<ScratchDir> {
+        let path = root.join(format!(".sparq-{tag}-{}", random_id()));
+        std::fs::create_dir(&path)?;
+        Ok(ScratchDir { path })
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.path).ok();
+    }
+}
+
+/// The lock on `dir` to hold while a build writes it ([`dir_lock`]), and its resolved path.
+#[cfg(feature = "mmap")]
+fn lock_to_build(dir: &std::path::Path) -> Result<Owned, String> {
+    claim_store(dir, Claim::Write, |_, _| Ok(())).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// A graph store directory this process owns: its resolved path and the lock that says so.
+/// Made only by [`claim_store`].
+#[cfg(feature = "mmap")]
+struct Owned {
+    dir: std::path::PathBuf,
+    lock: std::sync::Arc<dir_lock::DirLock>,
+}
+
+/// What a [`claim_store`] is for.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// A writable open (recovers, replays, appends) of a store that exists (or that an
+    /// interrupted swap left as staging): the lock exclusively.
+    Open,
+    /// A writable open that creates the store when there is none ([`Graph::open_or_create`]).
+    OpenOrCreate,
+    /// A read-only open of a store that exists: the lock shared.
+    ReadOnly,
+    /// A save, build or restore that writes the whole store: the lock exclusively, nothing of
+    /// anyone else's inside the directory, and the root marker written first.
+    Write,
+}
+
+/// Whether a store directory is a root (opened, saved, built and locked on its own) or a named
+/// graph of one (`<root>/named/<i>`, under its root's lock). Recorded in the store marker.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    Root,
+    Child,
+}
+
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy)]
+enum ImageLayout {
+    Full,
+    Compressed,
+    Compact,
+    /// Pack eligible children in a clean tree and copy the remaining full indexes as-is.
+    Migrate,
+}
+
+/// The file that marks a directory as a graph store, and says its [`Role`] and its identity (a
+/// [`random_id`], kept for the life of the store: `root <id>` or `child <id>`). Written first,
+/// before anything else, when a store is saved, built or created; a legacy store without one
+/// gets it on its next writable open. A marker from before identities (`root` or `child`
+/// alone) is read as a store with no identity, which gets one the next time it is written.
+#[cfg(feature = "mmap")]
+const STORE_MARKER: &str = "sparq-store";
+
+/// What a store marker records.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChildBase {
+    Full,
+    Wal,
+    Packed,
+}
+
+#[cfg(feature = "mmap")]
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Marker {
+    role: Role,
+    id: Option<String>,
+    base: ChildBase,
+}
+
+#[cfg(feature = "mmap")]
+fn is_store_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(feature = "mmap")]
+fn write_marker(dir: &std::path::Path, role: Role, id: &str) -> std::io::Result<()> {
+    let role = match role {
+        Role::Root => "root",
+        Role::Child => "child",
+    };
+    write_fresh(&dir.join(STORE_MARKER), format!("{role} {id}\n").as_bytes())
+}
+
+/// Writes the marker of a store of `role` into `dir`, keeping the identity its marker already
+/// records (or giving it a new one), and returns that identity. A marker that already records
+/// `role` and an identity is left as it is (nothing is written).
+#[cfg(feature = "mmap")]
+fn write_store_marker(dir: &std::path::Path, role: Role) -> std::io::Result<String> {
+    let id = match read_marker(dir)? {
+        Some(Marker {
+            role: r,
+            id: Some(id),
+            base: ChildBase::Full,
+        }) if r == role => return Ok(id),
+        Some(Marker { id: Some(id), .. }) => id,
+        _ => random_id(),
+    };
+    write_marker(dir, role, &id)?;
+    Ok(id)
+}
+
+/// The identity of the store in `dir`, recorded in its marker now if it has none yet (a store
+/// without a marker is marked as `role_if_unmarked`).
+#[cfg(feature = "mmap")]
+fn store_id(dir: &std::path::Path, role_if_unmarked: Role) -> std::io::Result<String> {
+    match read_marker(dir)? {
+        Some(Marker { id: Some(id), .. }) => Ok(id),
+        marker => {
+            let id = random_id();
+            write_marker(dir, marker.map_or(role_if_unmarked, |m| m.role), &id)?;
+            Ok(id)
+        }
+    }
+}
+
+/// What the marker in `dir` records: `None` when there is no marker, an error (never a guess)
+/// when the marker cannot be read or is not one.
+#[cfg(feature = "mmap")]
+fn read_marker(dir: &std::path::Path) -> std::io::Result<Option<Marker>> {
+    let path = dir.join(STORE_MARKER);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "the graph store marker {} cannot be read: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a graph store marker", path.display()),
+        )
+    };
+    let text = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n'))
+        .ok_or_else(invalid)?;
+    let (role, id) = match text.split_once(' ') {
+        Some((role, id)) if is_store_id(id) => (role, Some(id.to_string())),
+        Some(_) => return Err(invalid()),
+        None => (text, None),
+    };
+    let (role, base) = match role {
+        "root" => (Role::Root, ChildBase::Full),
+        "child" => (Role::Child, ChildBase::Full),
+        "child-wal" if id.is_some() => (Role::Child, ChildBase::Wal),
+        "child-packed" if id.is_some() => (Role::Child, ChildBase::Packed),
+        _ => return Err(invalid()),
+    };
+    Ok(Some(Marker { role, id, base }))
+}
+
+/// The [`Role`] the marker in `dir` records ([`read_marker`]).
+#[cfg(feature = "mmap")]
+fn read_store_marker(dir: &std::path::Path) -> std::io::Result<Option<Role>> {
+    Ok(read_marker(dir)?.map(|m| m.role))
+}
+
+/// The file that records a staging directory's provenance: which store it belongs to and what
+/// it is for (`<kind> <store id>`, the kind one of `compact-new`, `compact-old`, `drop-new`,
+/// `drop-old`). A swap writes it into each staging directory, and a live store never carries
+/// one: the new base's record is removed just before it is renamed into place, and the old
+/// base gets its record just after it is renamed aside. Recovery and later swaps remove or
+/// promote a staging directory only on this record naming the store being recovered, and
+/// refuse anything else; no claim (open, save, build) takes a directory that carries one.
+#[cfg(feature = "mmap")]
+const STAGING_MARKER: &str = "sparq-staging";
+
+/// The `kind` staging sibling of `dir`: `kind` appended to the whole name (`g.a` gives
+/// `g.a.compact-new`), so two stores never share a staging path and none is the store itself.
+#[cfg(feature = "mmap")]
+fn staging_path(dir: &std::path::Path, kind: &str) -> std::path::PathBuf {
+    let mut name = dir
+        .file_name()
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_default();
+    name.push(".");
+    name.push(kind);
+    dir.with_file_name(name)
+}
+
+/// The lock beside a staging path (`<staging>.lock`, named for its resolved parent and its own
+/// name, so a symbolic link planted at the staging path is never followed), taken before the
+/// staging directory is made or recovered: no one else claims it meanwhile.
+#[cfg(feature = "mmap")]
+fn lock_staging(staging: &std::path::Path) -> std::io::Result<dir_lock::DirLock> {
+    dir_lock::DirLock::acquire(dir_lock::LockLocation::beside_entry(staging)?)
+}
+
+/// The suffix of the scratch name a staging directory is made under (`<staging>.sparq-part`):
+/// made there, given its staging record, then renamed to its staging name, so a staging
+/// directory never exists without its record.
+#[cfg(feature = "mmap")]
+pub(crate) const STAGING_SCRATCH_SUFFIX: &str = ".sparq-part";
+
+/// The scratch name `staging` is made under ([`STAGING_SCRATCH_SUFFIX`]).
+#[cfg(feature = "mmap")]
+fn staging_scratch(staging: &std::path::Path) -> std::path::PathBuf {
+    let mut name = staging.as_os_str().to_os_string();
+    name.push(STAGING_SCRATCH_SUFFIX);
+    std::path::PathBuf::from(name)
+}
+
+/// Makes the `kind` staging directory `staging` of the store `id`, carrying its record from the
+/// moment it has its name: made under its scratch name, given its record, synced, then renamed.
+/// A scratch directory a crash left there holds nothing but (part of) a record, and is removed
+/// first; anything else there is refused.
+#[cfg(feature = "mmap")]
+fn create_staging(staging: &std::path::Path, kind: &str, id: &str) -> std::io::Result<()> {
+    let scratch = staging_scratch(staging);
+    remove_staging_scratch(staging, kind)?;
+    fault_point("create", staging)?;
+    std::fs::create_dir(&scratch)?;
+    mark_staging(&scratch, kind, id)?;
+    publish_rename(&scratch, staging)?;
+    fsync_dir(staging.parent().unwrap_or_else(|| std::path::Path::new(".")))
+}
+
+/// Removes the scratch directory a crash left while `staging` was being made
+/// ([`create_staging`]): it holds nothing but (part of) a staging record, so no data. Anything
+/// else at the scratch name is refused.
+#[cfg(feature = "mmap")]
+fn remove_staging_scratch(staging: &std::path::Path, kind: &str) -> std::io::Result<()> {
+    let scratch = staging_scratch(staging);
+    if !something_at(&scratch)? {
+        return Ok(());
+    }
+    let partial = format!("{STAGING_MARKER}.tmp");
+    let only_a_record = std::fs::symlink_metadata(&scratch)?.is_dir()
+        && std::fs::read_dir(&scratch)?.all(|e| {
+            e.is_ok_and(|e| {
+                let name = e.file_name();
+                let name = dir_lock::comparable_name(&name.to_string_lossy());
+                e.file_type().is_ok_and(|t| t.is_file())
+                    && (name == STAGING_MARKER || name == partial)
+            })
+        });
+    if !only_a_record {
+        return Err(not_own_staging(&scratch, kind, "holds more than a staging record", None));
+    }
+    std::fs::remove_dir_all(&scratch)
+}
+
+/// Records in `dir` that it is staging of the store whose identity is `id`, for `kind`.
+#[cfg(feature = "mmap")]
+fn mark_staging(dir: &std::path::Path, kind: &str, id: &str) -> std::io::Result<()> {
+    fault_point("mark", dir)?;
+    write_fresh(
+        &dir.join(STAGING_MARKER),
+        format!("{kind} {id}\n").as_bytes(),
+    )
+}
+
+/// Removes the staging record from `dir`, a real directory (never through a link) that the
+/// caller has just checked or made, and syncs that. Its absence is fine.
+#[cfg(feature = "mmap")]
+fn clear_staging_mark(dir: &std::path::Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a directory", dir.display()),
+        ));
+    }
+    fault_point("clear", dir)?;
+    match std::fs::remove_file(dir.join(STAGING_MARKER)) {
+        Ok(()) => fsync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Validates the directory and role of one declared named slot.
+#[cfg(feature = "mmap")]
+fn check_named_slot(path: &std::path::Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    if !meta.is_dir() || read_store_marker(path)? == Some(Role::Root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a named graph directory", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the named container without following symbolic links.
+#[cfg(feature = "mmap")]
+fn check_named_container(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_dir() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a real named-graph directory", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Checks the effective declared layout without recovering or removing any directory.
+#[cfg(feature = "mmap")]
+fn validate_declared_named_layout(dir: &std::path::Path) -> std::io::Result<()> {
+    check_store_internals(dir)?;
+    if let Some(plan) = plan_named_drop(dir)? {
+        return validate_declared_named_slots(&plan.agreeing, &plan.entries);
+    }
+    let entries = read_named_manifest(dir)?
+        .map(|m| m.entries)
+        .unwrap_or_default();
+    validate_declared_named_slots(&dir.join(NAMED_SUBDIR), &entries)
+}
+
+#[cfg(feature = "mmap")]
+fn validate_declared_named_slots(
+    named: &std::path::Path,
+    entries: &[(u32, Term)],
+) -> std::io::Result<()> {
+    check_named_container(named)?;
+    for (slot, _) in entries {
+        let path = named.join(slot.to_string());
+        let source = named_slot_source(&path)?;
+        validate_declared_named_layout(&source)?;
+    }
+    Ok(())
+}
+
+/// The live child, or the recorded image that a missing child's swap would recover.
+#[cfg(feature = "mmap")]
+fn named_slot_source(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let missing = match check_named_slot(path) {
+        Ok(()) => return Ok(path.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
+        Err(e) => return Err(e),
+    };
+    let mut source = None;
+    let mut owner = None;
+    let mut identities = Vec::new();
+    for kind in ["compact-new", "compact-old"] {
+        let staged = staging_path(path, kind);
+        if !something_at(&staged)? {
+            continue;
+        }
+        check_named_slot(&staged)?;
+        let marker = read_marker(&staged)?.and_then(|m| m.id);
+        if let Some(recorded) = staging_mark(&staged, kind, path)? {
+            if owner.as_ref().is_some_and(|id| *id != recorded) {
+                return Err(not_own_staging(
+                    &staged,
+                    kind,
+                    "names another store",
+                    Some(path),
+                ));
+            }
+            owner = Some(recorded);
+        }
+        identities.push(marker);
+        if source.is_none() {
+            source = Some(staged);
+        }
+    }
+    let Some(owner) = owner else {
+        return Err(missing);
+    };
+    if identities.iter().any(|id| id.as_ref() != Some(&owner)) {
+        return Err(not_own_staging(
+            path,
+            "compact",
+            "has inconsistent store identities",
+            Some(path),
+        ));
+    }
+    source.ok_or(missing)
+}
+
+/// Cleans undeclared slots after the complete declared layout has been validated.
+#[cfg(feature = "mmap")]
+fn sweep_named_slots(named: &std::path::Path, entries: &[(u32, Term)]) -> std::io::Result<()> {
+    let declared: std::collections::HashSet<u32> = entries.iter().map(|(s, _)| *s).collect();
+    let listing = match std::fs::read_dir(named) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in listing {
+        let entry = entry?;
+        let Some(slot) = entry.file_name().to_str().and_then(parse_slot_name) else {
+            continue;
+        };
+        if !declared.contains(&slot) {
+            let path = entry.path();
+            if let Err(e) = remove_dir_tree_checked(&path) {
+                eprintln!(
+                    "warning: could not clean undeclared named-graph slot {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mmap"))]
+mod layout_cost {
+    use std::cell::Cell;
+    thread_local! {
+        static DUPLICATES: Cell<usize> = const { Cell::new(0) };
+        static REPLACEMENTS: Cell<usize> = const { Cell::new(0) };
+        static PRUNED: Cell<usize> = const { Cell::new(0) };
+    }
+    #[derive(Default)]
+    pub(super) struct CountHashes;
+    impl std::hash::BuildHasher for CountHashes {
+        type Hasher = CountHash;
+        fn build_hasher(&self) -> Self::Hasher {
+            CountHash::default()
+        }
+    }
+    #[derive(Default)]
+    pub(super) struct CountHash(rustc_hash::FxHasher);
+    impl std::hash::Hasher for CountHash {
+        fn finish(&self) -> u64 {
+            std::hash::Hasher::finish(&self.0)
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            duplicate_probe();
+            std::hash::Hasher::write(&mut self.0, bytes);
+        }
+    }
+    pub(super) fn duplicate_probe() {
+        DUPLICATES.with(|c| c.set(c.get() + 1));
+    }
+    pub(super) fn replacement() {
+        REPLACEMENTS.with(|c| c.set(c.get() + 1));
+    }
+    pub(super) fn prune_visit() {
+        PRUNED.with(|c| c.set(c.get() + 1));
+    }
+    pub(super) fn reset() {
+        DUPLICATES.with(|c| c.set(0));
+        REPLACEMENTS.with(|c| c.set(0));
+        PRUNED.with(|c| c.set(0));
+    }
+    pub(super) fn counts() -> (usize, usize, usize) {
+        (
+            DUPLICATES.with(Cell::get),
+            REPLACEMENTS.with(Cell::get),
+            PRUNED.with(Cell::get),
+        )
+    }
+}
+
+/// Removes one canonical slot beneath a checked named container.
+#[cfg(feature = "mmap")]
+fn remove_named_slot(named_dir: &std::path::Path, slot: u32) -> std::io::Result<()> {
+    remove_dir_tree_checked(&named_dir.join(slot.to_string()))
+}
+
+/// Removes a real directory, treating an absent directory as success.
+///
+/// The final component must be a directory, never a symlink or file. Separate stores,
+/// unmarked store images and held descendant locks are refused. Callers validate the named
+/// container before operating on slots; filesystem changes by outside actors while the
+/// exclusive store lock is held are unsupported.
+#[cfg(feature = "mmap")]
+fn remove_dir_tree_checked(target: &std::path::Path) -> std::io::Result<()> {
+    if check_dir_tree_removable(target)? {
+        remove_tree(target)?;
+    }
+    Ok(())
+}
+
+/// Checks removal safety without changing disk; returns false when the tree is absent.
+#[cfg(feature = "mmap")]
+fn check_dir_tree_removable(target: &std::path::Path) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        // Removal is idempotent when the directory is already absent.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is not a directory ({:?}), so this store will not remove it",
+                target.display(),
+                meta.file_type()
+            ),
+        ));
+    }
+    let role = read_store_marker(target)?;
+    if role == Some(Role::Root) || (role.is_none() && holds_store_files(target)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a root or unmarked store, so it will not be removed",
+                target.display()
+            ),
+        ));
+    }
+    refuse_foreign_below(target, false)?;
+    Ok(true)
+}
+
+/// Syncs the changed trees and root files before publishing the named manifest.
+#[cfg(feature = "mmap")]
+fn publish_named_manifest(
+    dir: &std::path::Path,
+    trees: &[&std::path::Path],
+    entries: &[(u32, Term)],
+    next_slot: u32,
+) -> std::io::Result<()> {
+    durability_barrier(dir, trees)?;
+    write_named_manifest(dir, entries, next_slot)
+}
+
+/// Syncs child trees, the named container, and regular root files in order.
+#[cfg(feature = "mmap")]
+fn durability_barrier(root: &std::path::Path, trees: &[&std::path::Path]) -> std::io::Result<()> {
+    for tree in trees {
+        fsync_tree(tree)?;
+    }
+    let named = root.join(NAMED_SUBDIR);
+    if path_exists(&named)? {
+        fsync_dir(&named)?;
+    }
+    // Complete the barrier with regular files directly inside the root.
+    fsync_files_in(root)
+}
+
+/// Syncs every regular file directly inside the directory, then the directory.
+#[cfg(feature = "mmap")]
+fn fsync_files_in(dir: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        // Test-only, path-scoped file-sync failure.
+        #[cfg(test)]
+        if io_fault::sync_fails(&path) {
+            return Err(std::io::Error::other(format!(
+                "injected fsync fault for {}",
+                path.display()
+            )));
+        }
+        fsync_file(&path)?;
+    }
+    fsync_dir(dir)
+}
+
+/// Removes the staging directory `staging` (checked by the caller) so that it keeps its record
+/// to the end: every other entry first (directories whole, links as links), then the record,
+/// then the directory. Final record removal happens under the scratch name, where recovery
+/// can discard an empty directory. A crash part-way always leaves a recoverable name.
+#[cfg(feature = "mmap")]
+fn remove_staging_dir(staging: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(staging)? {
+        let entry = entry?;
+        if dir_lock::comparable_name(&entry.file_name().to_string_lossy()) == STAGING_MARKER {
+            continue;
+        }
+        let path = entry.path();
+        fault_point("remove-entry", &path)?;
+        if entry.file_type()?.is_dir() {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    // Only the record remains. Move it to the scratch namespace before removing it:
+    // recovery accepts an empty or record-only scratch, but never an unrecorded staging
+    // directory. Thus a stop between the final two removals is recoverable too.
+    let scratch = staging_scratch(staging);
+    remove_staging_scratch(staging, "cleanup")?;
+    fsync_dir(staging)?;
+    publish_rename(staging, &scratch)?;
+    let parent = staging.parent().unwrap_or_else(|| std::path::Path::new("."));
+    fsync_dir(parent)?;
+    fault_point("remove-record", staging)?;
+    match std::fs::remove_file(scratch.join(STAGING_MARKER)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fault_point("remove-dir", staging)?;
+    std::fs::remove_dir(&scratch)?;
+    fsync_dir(parent)
+}
+
+/// Whether anything (a directory, a file, a symbolic link, dangling or not) is at `path`.
+#[cfg(feature = "mmap")]
+fn something_at(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `Err` (`InvalidInput`) naming `staging`, left alone: it is not this store's `kind` staging.
+/// With `live` (the store directory it is a sibling of) missing, the message says so: `staging`
+/// may then hold the only copy of that store, to be renamed back, never removed.
+#[cfg(feature = "mmap")]
+fn not_own_staging(
+    staging: &std::path::Path,
+    kind: &str,
+    why: &str,
+    live: Option<&std::path::Path>,
+) -> std::io::Error {
+    let advice = match live {
+        Some(live) if !live.exists() => format!(
+            "{} is missing, so {} may hold the only copy of its data: do not remove it; check it, \
+             and if it is that store, rename it back to {} (or recover it with the version that \
+             made it), then retry",
+            live.display(),
+            staging.display(),
+            live.display()
+        ),
+        _ => "check it and move it out of the way by hand (it may be another store's data), \
+              then retry"
+            .to_owned(),
+    };
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "{} {why}, so it is not this store's {kind} staging and is left alone: {advice}",
+            staging.display()
+        ),
+    )
+}
+
+/// The staging record of the `kind` staging at `staging`: the owner's identity, or `None` when
+/// it is a real directory without one. An error when it is not a real directory (a link
+/// included), its record is for another kind or unreadable, or it holds another store or a
+/// lock in use ([`refuse_foreign_descendants`]). `live` is the store it is beside (for the
+/// messages, [`not_own_staging`]).
+#[cfg(feature = "mmap")]
+fn staging_mark(
+    staging: &std::path::Path,
+    kind: &str,
+    live: &std::path::Path,
+) -> std::io::Result<Option<String>> {
+    if !std::fs::symlink_metadata(staging)?.is_dir() {
+        return Err(not_own_staging(staging, kind, "is not a directory", Some(live)));
+    }
+    let owner = read_staging_record(staging)?
+        .map(|(k, id)| {
+            if k == kind {
+                Ok(id)
+            } else {
+                Err(not_own_staging(
+                    staging,
+                    kind,
+                    "records some other provenance",
+                    Some(live),
+                ))
+            }
+        })
+        .transpose()?;
+    refuse_foreign_descendants(staging)?;
+    Ok(owner)
+}
+
+/// The staging record in `dir`: `(kind, store id)`, or `None` without one; an error when it
+/// cannot be read or is not a record.
+#[cfg(feature = "mmap")]
+fn read_staging_record(dir: &std::path::Path) -> std::io::Result<Option<(String, String)>> {
+    let path = dir.join(STAGING_MARKER);
+    match std::fs::read(&path) {
+        Ok(text) => std::str::from_utf8(&text)
+            .ok()
+            .and_then(|t| t.strip_suffix('\n'))
+            .and_then(|t| t.split_once(' '))
+            .filter(|(_, id)| is_store_id(id))
+            .map(|(k, id)| Some((k.to_owned(), id.to_owned())))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{} is not a staging record", path.display()),
+                )
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `dir`, a store directory, carries a staging record left over from putting it back:
+/// a swap's or recovery's rollback renames the old half back first and removes its record
+/// after, so a crash in between leaves the store with a `compact-old` (or, for a `named/`
+/// sub-tree, `drop-old`) record naming its own identity. Such a record is removed by the next
+/// writable open. A directory named as that kind of staging (`*.compact-old`, `*.drop-old`) is
+/// never taken for one: it is staging.
+#[cfg(feature = "mmap")]
+fn leftover_record(dir: &std::path::Path, kind: &str, id: Option<&str>) -> std::io::Result<bool> {
+    let Some((k, owner)) = read_staging_record(dir)? else {
+        return Ok(false);
+    };
+    let named_as_staging = dir
+        .file_name()
+        .is_some_and(|n| dir_lock::comparable_name(&n.to_string_lossy()).ends_with(&format!(".{kind}")));
+    Ok(k == kind && id == Some(owner.as_str()) && !named_as_staging)
+}
+
+/// Removes the `kind` staging at `staging` when its record names the store `id`; nothing there
+/// is fine; anything else (no record, another store's) is refused and left in place. `live` is
+/// the store it is beside.
+#[cfg(feature = "mmap")]
+fn remove_staging(
+    staging: &std::path::Path,
+    kind: &str,
+    id: Option<&str>,
+    live: &std::path::Path,
+) -> std::io::Result<()> {
+    if check_staging_owner(staging, kind, id, live)? {
+        remove_staging_dir(staging)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mmap")]
+fn check_staging_owner(
+    staging: &std::path::Path,
+    kind: &str,
+    id: Option<&str>,
+    live: &std::path::Path,
+) -> std::io::Result<bool> {
+    if !something_at(staging)? {
+        return Ok(false);
+    }
+    match staging_mark(staging, kind, live)? {
+        Some(owner) if id == Some(owner.as_str()) => Ok(true),
+        Some(_) => Err(not_own_staging(
+            staging,
+            kind,
+            "is staging recorded by another store",
+            Some(live),
+        )),
+        None => Err(not_own_staging(
+            staging,
+            kind,
+            "records no staging provenance",
+            Some(live),
+        )),
+    }
+}
+
+/// `Err` when staging an earlier release left mid-swap may be `dir`'s, about to be created or
+/// seeded empty: that release named a store's staging with `with_extension` (`g.a` staged at
+/// `g.compact-new` / `g.compact-old`, a name `g.b` shares) and wrote no record, so a directory
+/// there that holds a store and carries no record may be the only copy of `dir`'s data.
+#[cfg(feature = "mmap")]
+fn refuse_legacy_staging(dir: &std::path::Path) -> std::io::Result<()> {
+    for kind in ["compact-new", "compact-old"] {
+        let legacy = dir.with_extension(kind);
+        if legacy == dir || legacy == staging_path(dir, kind) {
+            continue;
+        }
+        if std::fs::symlink_metadata(&legacy).is_ok_and(|m| m.is_dir())
+            && is_store(&legacy)
+            && !something_at(&legacy.join(STAGING_MARKER))?
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} holds a graph store and no staging record: it may be staging an earlier \
+                     release left when a swap of {} (or of another store named like it) was \
+                     interrupted, and the only copy of that data. Recover it with the release \
+                     that made it, or, if it is this store, rename it back to {}; otherwise move \
+                     it out of the way. Then retry",
+                    legacy.display(),
+                    dir.display(),
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dir` holds a store's files without a marker: a legacy store (saved before markers),
+/// taken for a store all the same.
+#[cfg(feature = "mmap")]
+fn holds_store_files(dir: &std::path::Path) -> bool {
+    ["dict-meta.bin", "dict.bin", NAMED_MANIFEST]
+        .iter()
+        .any(|f| dir.join(f).exists())
+}
+
+/// Whether `dir` is a graph store: it has a marker, or a legacy store's files.
+#[cfg(feature = "mmap")]
+pub(crate) fn is_store(dir: &std::path::Path) -> bool {
+    dir.join(STORE_MARKER).exists() || holds_store_files(dir)
+}
+
+/// THE way into a graph store directory: every open, create, save, build and restore goes
+/// through here, and the [`Owned`] it returns is the only thing that names a store as this
+/// process's. In order:
+///
+/// 1. `dir` is resolved once ([`dir_lock`]: symbolic links, `.`/`..`; a dangling symbolic link
+///    is an error), through its nearest existing ancestor, creating nothing.
+/// 2. It is refused (`InvalidInput`) when any ancestor, up to the filesystem root, is a store
+///    ([`is_store`]): a named graph's directory, or anything else inside a store, belongs to
+///    that store. This is marker-based, not name-based. It is refused too when it carries a
+///    staging record ([`STAGING_MARKER`]): half of an interrupted swap, recovered through the
+///    store it belongs to (a record left over from putting the store back, [`leftover_record`],
+///    is not refused: the claim's recovery removes it).
+/// 3. `refuse` (the caller's own check, e.g. "not my own directory") runs on the resolved path
+///    and its lock location, before anything is created or locked.
+/// 4. A claim that does not create a store ([`Claim::Open`], [`Claim::ReadOnly`]) of a path that
+///    holds none, and no staging of an interrupted swap either, fails (`NotFound`) here,
+///    having created nothing. A claim that creates one makes the missing parent directories.
+/// 5. The lock is taken ([`dir_lock::DirLock`]): the outside lock beside the directory when it
+///    exists or can be created, then the inside lock in it; exclusively, or shared for
+///    [`Claim::ReadOnly`]. A missing directory is recovered from staging, or created, under the
+///    outside lock only, before the inside lock is taken: without the outside lock (its parent
+///    is not writable) a missing directory is refused. Then the ancestor check is repeated, and
+///    staging an earlier release may have left is refused for a directory that holds no store
+///    yet ([`refuse_legacy_staging`]).
+/// 6. For [`Claim::Write`]: its internals are checked ([`check_store_internals`]) and it may hold
+///    nothing of anyone else's ([`refuse_foreign_descendants`]); only then is an interrupted
+///    swap of it recovered (so it is never mistaken for an empty one), from staging that records
+///    this store as its owner and nothing else ([`recover_compaction`]), the checks repeated on
+///    what that put back; scratch a killed build left is removed; and the root marker is
+///    written before anything else.
+///
+/// Ownership is per root and decided here, at claim time, by what is on disk: the ancestor and
+/// descendant checks are a best effort against mistakes, not a reservation. Two processes
+/// creating nested stores at the same moment (one inside the other's directory) are not
+/// excluded; that layout is unsupported.
+#[cfg(feature = "mmap")]
+fn claim_store(
+    dir: &std::path::Path,
+    claim: Claim,
+    refuse: impl FnOnce(&std::path::Path, &dir_lock::LockLocation) -> std::io::Result<()>,
+) -> std::io::Result<Owned> {
+    let resolved = dir_lock::resolve_store_dir(dir)?;
+    refuse_inside_store(&resolved)?;
+    refuse_staging(&resolved)?;
+    let location = dir_lock::LockLocation::beside(&resolved)?;
+    refuse(&resolved, &location)?;
+    let creates = matches!(claim, Claim::Write | Claim::OpenOrCreate);
+    let shared = claim == Claim::ReadOnly;
+    let staged = ["compact-new", "compact-old"]
+        .iter()
+        .try_fold(false, |any, kind| {
+            Ok::<_, std::io::Error>(any || something_at(&staging_path(&resolved, kind))?)
+        })?;
+    if !creates && !staged && !is_store(&resolved) {
+        refuse_legacy_staging(&resolved)?;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} holds no graph store", resolved.display()),
+        ));
+    }
+    if creates {
+        if let Some(parent) = resolved.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock = dir_lock::DirLock::acquire_outside(location, &resolved, shared, true)?;
+    refuse_inside_store(&resolved)?;
+    if !something_at(&resolved)? {
+        if !lock.holds_outside() {
+            return Err(needs_outside_lock(&resolved, &lock, "recovered or created"));
+        }
+        if shared {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "{} cannot be opened read-only: it is missing, and an interrupted swap left \
+                     its staging beside it; open it writable once (which recovers the swap), \
+                     then open it read-only",
+                    resolved.display()
+                ),
+            ));
+        }
+        refuse_legacy_staging(&resolved)?;
+        recover_compaction(&resolved)?;
+        if !something_at(&resolved)? {
+            if !creates {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} holds no graph store", resolved.display()),
+                ));
+            }
+            std::fs::create_dir_all(&resolved)?;
+        }
+    } else if !is_store(&resolved) {
+        refuse_legacy_staging(&resolved)?;
+    }
+    lock.lock_inside()?;
+    if claim == Claim::Write {
+        check_store_internals(&resolved)?;
+        refuse_foreign_descendants(&resolved)?;
+        let recovered = recover_compaction(&resolved)? != Recovered::Nothing;
+        let recovered = recover_named_drop(&resolved)? || recovered;
+        if recovered {
+            check_store_internals(&resolved)?;
+            refuse_foreign_descendants(&resolved)?;
+        }
+        if let Some(held) = retained_journal_under(&resolved)? {
+            return Err(std::io::Error::other(format!(
+                "{} keeps an unreplayed journal",
+                held.display()
+            )));
+        }
+        remove_stale_scratch(&resolved)?;
+        write_store_marker(&resolved, Role::Root)?;
+    }
+    Ok(Owned {
+        dir: resolved,
+        lock: std::sync::Arc::new(lock),
+    })
+}
+
+/// The error for a step that needs the outside lock of the store `dir` (renaming it in a swap,
+/// or recovering or creating it when it is missing) when `lock` holds only its inside lock: the
+/// lock file beside it could be neither opened nor created, because its parent directory is not
+/// writable by this process.
+#[cfg(feature = "mmap")]
+fn needs_outside_lock(dir: &std::path::Path, lock: &dir_lock::DirLock, what: &str) -> std::io::Error {
+    if dir_lock::is_filesystem_root(dir) {
+        return std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} cannot be {what}: the filesystem root {} has no parent directory for an \
+                 outside lock. Its inside lock {} permits ordinary opens and updates; keep \
+                 the store in a subdirectory of {} for operations that rename it",
+                dir.display(), dir.display(), lock.location().path().display(), dir.display()
+            ),
+        );
+    }
+    let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        format!(
+            "{} cannot be {what} here: that needs the lock file {} beside it, which cannot be \
+             opened or created because the parent directory {} is not writable by this process \
+             (the store itself opens, writes and reads without it). Move the store into a \
+             subdirectory of a writable directory (for a volume mounted at {}, keep the store \
+             in a directory under it, such as {}), or make {} writable",
+            dir.display(),
+            lock.location().path().display(),
+            parent.display(),
+            dir.display(),
+            dir.join("store").display(),
+            parent.display()
+        ),
+    )
+}
+
+/// `Err` unless the directory-backed graph's `lock` may rename its root directory `dir` (a
+/// compaction, vacuum or restore swap): it must hold the outside lock ([`needs_outside_lock`]).
+#[cfg(feature = "mmap")]
+fn refuse_swap_without_outside_lock(
+    dir: &std::path::Path,
+    lock: Option<&dir_lock::DirLock>,
+) -> std::io::Result<()> {
+    match lock {
+        Some(lock) if !lock.holds_outside() => Err(needs_outside_lock(
+            dir,
+            lock,
+            "swapped (compacted, vacuumed or restored, which renames the directory)",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the scratch directories a killed build left directly in the store `dir`
+/// (`.sparq-build-*`, `.sparq-quads-spill-*`: [`ScratchDir`]), under its exclusive lock, so no
+/// build of it is running. A build removes its own scratch when it ends, unless the process is
+/// killed (or aborts on a panic) first.
+#[cfg(feature = "mmap")]
+fn remove_stale_scratch(dir: &std::path::Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = dir_lock::comparable_name(&name.to_string_lossy());
+        if (name.starts_with(".sparq-build-") || name.starts_with(".sparq-quads-spill-"))
+            && entry.file_type()?.is_dir()
+        {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// `Err` when the resolved `dir` carries a staging record ([`STAGING_MARKER`]): it is half of an
+/// interrupted swap of some store, recovered through that store, never claimed on its own. A
+/// record left over from putting the store back ([`leftover_record`]) is not refused.
+#[cfg(feature = "mmap")]
+fn refuse_staging(dir: &std::path::Path) -> std::io::Result<()> {
+    if something_at(&dir.join(STAGING_MARKER))? {
+        let id = read_marker(dir).ok().flatten().and_then(|m| m.id);
+        if leftover_record(dir, "compact-old", id.as_deref()).unwrap_or(false) {
+            return Ok(());
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is staging of an interrupted swap (it carries {STAGING_MARKER}): open the \
+                 store it belongs to, which recovers it",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `Err` when an ancestor of the resolved `dir` is a graph store.
+#[cfg(feature = "mmap")]
+fn refuse_inside_store(dir: &std::path::Path) -> std::io::Result<()> {
+    match dir.ancestors().skip(1).find(|a| is_store(a)) {
+        Some(store) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{} is inside the graph store at {} (a named graph's directory belongs to its \
+                 root): open or write that store instead",
+                dir.display(),
+                store.display()
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// `Err` when the resolved `dir`, about to be written as a whole store, holds something of
+/// someone else's, or something it cannot tell is its own: another root store anywhere inside
+/// it, a store without a marker (a legacy store, which may be another root), a marker that
+/// cannot be read or parsed, or a lock file inside it that is held (a store under it is in use;
+/// `dir`'s own inside lock excepted). Its own named graphs (child markers) are its to replace.
+/// Symbolic links inside are not followed.
+#[cfg(feature = "mmap")]
+fn refuse_foreign_descendants(dir: &std::path::Path) -> std::io::Result<()> {
+    refuse_foreign_below(dir, true)
+}
+
+#[cfg(feature = "mmap")]
+fn refuse_foreign_below(dir: &std::path::Path, top: bool) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let refused = |what: String| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, what));
+    for entry in entries {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let path = entry.path();
+        if kind.is_dir() {
+            match read_store_marker(&path) {
+                Ok(Some(Role::Root)) => {
+                    return refused(format!(
+                        "{} holds another graph store, {}",
+                        dir.display(),
+                        path.display()
+                    ));
+                }
+                Ok(Some(Role::Child)) => {}
+                Ok(None) if holds_store_files(&path) => {
+                    return refused(format!(
+                        "{} holds a graph store without a marker (saved by an older version), \
+                         {}: open it writable once (which marks it), or move it out",
+                        dir.display(),
+                        path.display()
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return refused(format!("{} holds {}: {e}", dir.display(), path.display()));
+                }
+            }
+            refuse_foreign_below(&path, false)?;
+        } else if kind.is_file()
+            && dir_lock::comparable_name(&entry.file_name().to_string_lossy()).ends_with(".lock")
+            && !(top && dir_lock::same_file(&path, &dir.join(dir_lock::INSIDE_LOCK)))
+            && dir_lock::DirLock::is_held(&path)?
+        {
+            return refused(format!(
+                "{} holds a store in use (its lock {} is held)",
+                dir.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The files of a store that are written in place (appended to, and emptied), not replaced by
+/// a rename: its logs.
+#[cfg(feature = "mmap")]
+const IN_PLACE_FILES: [&str; 2] = ["wal.log", "txn.log"];
+
+/// `Err` when the internals of the store in `dir` (its files, its `named/` directory and the
+/// entries in it) include a symbolic link, or a file written in place ([`IN_PLACE_FILES`]) with
+/// another hard link: either would let this store's lock guard files that another store, under
+/// another lock, also uses. Files a save replaces by a rename may have other hard links (a
+/// `cp -al` or `rsync --link-dest` snapshot): a save never writes through them.
+#[cfg(feature = "mmap")]
+fn check_store_internals(dir: &std::path::Path) -> std::io::Result<()> {
+    let refused = |path: &std::path::Path, why: &str| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} {why} inside a graph store: refused", path.display()),
+        ))
+    };
+    let check = |dir: &std::path::Path| -> std::io::Result<()> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return refused(&path, "is a symbolic link");
+            }
+            if kind.is_file()
+                && IN_PLACE_FILES.contains(&dir_lock::comparable_name(&entry.file_name().to_string_lossy()).as_str())
+                && hard_links(&path, &entry.metadata()?)? > 1
+            {
+                return refused(&path, "is written in place and has another hard link");
+            }
+        }
+        Ok(())
+    };
+    check(dir)?;
+    check(&dir.join(NAMED_SUBDIR))
+}
+
+/// How many directory entries (hard links) name the file at `path`, whose metadata is `meta`.
+#[cfg(all(feature = "mmap", unix))]
+fn hard_links(_path: &std::path::Path, meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    Ok(std::os::unix::fs::MetadataExt::nlink(meta))
+}
+
+/// How many directory entries (hard links) name the file at `path` (`nNumberOfLinks` from
+/// `GetFileInformationByHandle`).
+#[cfg(all(feature = "mmap", windows))]
+fn hard_links(path: &std::path::Path, _meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    let file = std::fs::File::open(path)?;
+    Ok(winapi_util::file::information(&file)?.number_of_links())
+}
+
+/// Elsewhere the link count is not known: taken as one.
+#[cfg(all(feature = "mmap", not(any(unix, windows))))]
+fn hard_links(_path: &std::path::Path, _meta: &std::fs::Metadata) -> std::io::Result<u64> {
+    Ok(1)
+}
+
+/// What in the resolved graph directory `dir` (or a named graph in it) only a writable open
+/// may touch, if anything: the residue of an interrupted directory swap or drop.
+#[cfg(feature = "mmap")]
+fn needs_writable_open(dir: &std::path::Path) -> std::io::Result<Option<String>> {
+    // Links first: past this, nothing in `dir` or its `named/` is a symbolic link, so the walk
+    // below never follows one (and cannot loop).
+    check_store_internals(dir)?;
+    if something_at(&dir.join(STAGING_MARKER))? {
+        return Ok(Some(format!(
+            "an interrupted swap left its staging record {} in it",
+            dir.join(STAGING_MARKER).display()
+        )));
+    }
+    for staging in ["compact-new", "compact-old"] {
+        let sibling = staging_path(dir, staging);
+        if something_at(&sibling)? {
+            return Ok(Some(format!(
+                "an interrupted swap left {}",
+                sibling.display()
+            )));
+        }
+    }
+    let named = dir.join(NAMED_SUBDIR);
+    for staging in ["drop-new", "drop-old"] {
+        let sibling = staging_path(&named, staging);
+        if something_at(&sibling)? || something_at(&staging_scratch(&sibling))? {
+            return Ok(Some(format!(
+                "an interrupted drop left {}",
+                sibling.display()
+            )));
+        }
+    }
+    if named.is_dir() {
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(&named)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = dir_lock::comparable_name(&name.to_string_lossy());
+            if [".compact-new", ".compact-old", STAGING_SCRATCH_SUFFIX]
+                .iter()
+                .any(|suffix| name.ends_with(suffix))
+            {
+                // A named graph's directory is missing, or has leftover staging beside it: an
+                // interrupted swap of that named graph.
+                return Ok(Some(format!(
+                    "an interrupted swap of a named graph left {}",
+                    entry.path().display()
+                )));
+            }
+            if entry.file_type()?.is_dir() {
+                children.push(entry.path());
+            }
+        }
+        // Classify staging before descending into live children, so a sibling found
+        // through case-insensitive lookup gets the same named-swap diagnostic.
+        for child in children {
+            if let Some(why) = needs_writable_open(&child)? {
+                return Ok(Some(why));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// (sq-ft7u) The ONE crash-safe directory-base swap, factored out of
@@ -3817,111 +7009,635 @@ fn fsync_dir(dir: &std::path::Path) -> std::io::Result<()> {
 /// re-opened memory-mapped from it (fresh, empty WAL) is returned.
 ///
 /// The protocol (matching the design recorded on `persist_swap`):
-///   1. clear any stale siblings, then write the new base to `<dir>.compact-new` and fsync that
-///      DIRECTORY (so it is durable before it can become canonical);
-///   2. rename `dir` -> `<dir>.compact-old`, fsync the parent (the rename is durable);
-///   3. rename `<dir>.compact-new` -> `dir`, fsync the parent;
-///   4. re-open from the new base, THEN drop `<dir>.compact-old` (open mmaps keep unlinked files
-///      alive on unix, so the re-open must precede the cleanup).
+///   1. clear this store's stale staging, then make `<dir>.compact-new` (with its staging record
+///      from the start), write the new base there and fsync that DIRECTORY (so it is durable
+///      before it can become canonical);
+///   2. rename `dir` -> `<dir>.compact-old`, fsync the parent (the rename is durable), and give
+///      the old half its record;
+///   3. remove the new half's record and rename `<dir>.compact-new` -> `dir`, fsync the parent;
+///   4. re-open from the new base, THEN remove `<dir>.compact-old`, its record last (open mmaps
+///      keep unlinked files alive on unix, so the re-open must precede the cleanup).
+///
+/// At every step one half carries a staging record naming the store, which is what recovery
+/// goes by. A root store's swap needs the outside lock ([`dir_lock::DirLock`]): it renames the
+/// directory. It takes the new base's inside lock before putting it in place, and keeps the old
+/// base's until that is gone (on Windows it holds neither across the renames, and takes the new
+/// one after them).
 ///
 /// FAIL-CLOSED: if `write_new_base` (or its fsync) fails — i.e. anything BEFORE the first rename —
 /// `dir` is never touched, so the old durable store survives intact. A crash DURING the two
 /// renames is healed by [`recover_compaction`] on the next [`open`](Graph::open), which promotes
 /// `compact-new` or rolls back to `compact-old` — `dir` is never lost.
 #[cfg(feature = "mmap")]
-fn swap_dir_to_new_base<F>(dir: &std::path::Path, write_new_base: F) -> std::io::Result<Graph>
+fn swap_dir_to_new_base<F>(
+    dir: &std::path::Path,
+    lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+    write_new_base: F,
+) -> Result<Graph, SwapFailure>
 where
-    F: FnOnce(&std::path::Path) -> std::io::Result<()>,
+    F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
 {
-    let new_dir = dir.with_extension("compact-new");
-    let old_dir = dir.with_extension("compact-old");
-    std::fs::remove_dir_all(&new_dir).ok();
-    std::fs::remove_dir_all(&old_dir).ok();
+    stage_new_base(dir, lock.as_deref(), write_new_base)?.publish(lock)
+}
+
+/// A new base written and synced beside the directory it is to replace (the first half of
+/// [`swap_dir_to_new_base`]), holding its staging paths' locks (and, for a root store on Unix,
+/// the new base's inside lock). Nothing in the directory has changed yet. Whoever holds files
+/// inside the directory releases them before [`publish`](Self::publish): Windows refuses to
+/// rename a directory with a file in it open or mapped.
+#[cfg(feature = "mmap")]
+struct StagedBase {
+    dir: std::path::PathBuf,
+    new_dir: std::path::PathBuf,
+    old_dir: std::path::PathBuf,
+    id: String,
+    role: Role,
+    new_inside: Option<dir_lock::InsideLock>,
+    _locks: (dir_lock::DirLock, dir_lock::DirLock),
+}
+
+/// Writes the new base for `dir` into its `compact-new` staging ([`StagedBase`]). `lock` is the
+/// lock held on `dir` (a root store's must hold the outside lock to rename it).
+#[cfg(feature = "mmap")]
+fn stage_new_base<F>(
+    dir: &std::path::Path,
+    lock: Option<&dir_lock::DirLock>,
+    write_new_base: F,
+) -> Result<StagedBase, SwapFailure>
+where
+    F: FnOnce(&std::path::Path, Role) -> std::io::Result<()>,
+{
+    let unchanged = |error| SwapFailure { error };
+    // A named graph's directory is swapped as a named graph's: its marker says so. Its identity
+    // goes on the new base and on both staging directories (their recorded provenance).
+    let role = read_store_marker(dir)
+        .map_err(unchanged)?
+        .unwrap_or(Role::Root);
+    if role == Role::Root {
+        refuse_swap_without_outside_lock(dir, lock).map_err(unchanged)?;
+    }
+    // The old base is removed once the new one is in place: nothing in it may be anyone
+    // else's (another store, a store in use), as for a save.
+    refuse_foreign_descendants(dir).map_err(unchanged)?;
+    let id = store_id(dir, role).map_err(unchanged)?;
+    let new_dir = staging_path(dir, "compact-new");
+    let old_dir = staging_path(dir, "compact-old");
+    // The staging paths' own locks first, so no one claims them while the swap uses them.
+    let staging_locks = (
+        lock_staging(&new_dir).map_err(unchanged)?,
+        lock_staging(&old_dir).map_err(unchanged)?,
+    );
+    // Only this store's own leftover staging is cleared; anything else there refuses the swap.
+    remove_staging(&new_dir, "compact-new", Some(&id), dir).map_err(unchanged)?;
+    remove_staging(&old_dir, "compact-old", Some(&id), dir).map_err(unchanged)?;
     // Build + sync the new base FIRST. A failure here leaves `dir` untouched (fail-closed) —
     // the two renames below have not started, so the old durable store is intact.
-    write_new_base(&new_dir)?;
-    fsync_dir(&new_dir)?;
-    let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
-    std::fs::rename(dir, &old_dir)?;
-    fsync_dir(parent)?;
-    std::fs::rename(&new_dir, dir)?;
-    fsync_dir(parent)?;
-    // Re-open memory-mapped from the new base (fresh, empty WAL); only then drop the old files.
-    let reopened = Graph::open(dir)?;
-    std::fs::remove_dir_all(&old_dir).ok();
-    Ok(reopened)
+    create_staging(&new_dir, "compact-new", &id).map_err(unchanged)?;
+    write_marker(&new_dir, role, &id).map_err(unchanged)?;
+    write_new_base(&new_dir, role).map_err(unchanged)?;
+    // A root store's new base gets its inside lock file now; on Unix it is locked now too, so
+    // whoever opens the directory once the new base is in place finds it held.
+    let new_inside = if role == Role::Root && lock.is_some() {
+        new_inside_lock(&new_dir).map_err(unchanged)?
+    } else {
+        None
+    };
+    fsync_dir(&new_dir).map_err(unchanged)?;
+    Ok(StagedBase {
+        dir: dir.to_path_buf(),
+        new_dir,
+        old_dir,
+        id,
+        role,
+        new_inside,
+        _locks: staging_locks,
+    })
+}
+
+/// The inside lock of the new base in `new_dir`: created there, and on Unix locked (held by the
+/// swap until the new base is in place, then by the graph); on Windows only created (a file held
+/// open inside the directory would block its rename), and locked after the renames.
+#[cfg(feature = "mmap")]
+fn new_inside_lock(new_dir: &std::path::Path) -> std::io::Result<Option<dir_lock::InsideLock>> {
+    #[cfg(not(windows))]
+    {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(new_dir.join(dir_lock::INSIDE_LOCK))?;
+        fs4::FileExt::try_lock(&file).map_err(|e| match e {
+            fs4::TryLockError::WouldBlock => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            fs4::TryLockError::Error(e) => e,
+        })?;
+        Ok(Some(dir_lock::InsideLock::new(file)))
+    }
+    #[cfg(windows)]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(new_dir.join(dir_lock::INSIDE_LOCK))?;
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl StagedBase {
+    /// The second half of [`swap_dir_to_new_base`]: the two renames, then the re-open from the
+    /// new base under `lock`.
+    fn publish(
+        self,
+        lock: Option<std::sync::Arc<dir_lock::DirLock>>,
+    ) -> Result<Graph, SwapFailure> {
+        let StagedBase {
+            dir,
+            new_dir,
+            old_dir,
+            id,
+            role,
+            new_inside,
+            _locks: locks,
+        } = self;
+        let dir = dir.as_path();
+        let changed = |error| SwapFailure { error };
+        let unchanged = changed;
+        let root_lock = lock.as_deref().filter(|_| role == Role::Root);
+        let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
+        // On Windows a file held open inside the directory blocks its rename: let go of the
+        // inside lock for the renames (the outside lock still excludes every holder that can
+        // take it; one that cannot is blocked from renaming by the open files it holds, and a
+        // holder that takes the inside lock in between makes this swap refuse writes after).
+        #[cfg(windows)]
+        if let Some(lock) = root_lock {
+            lock.release_inside();
+        }
+        // The live directory never carries a staging record: the old base is marked once it is
+        // aside, and the new one loses its record just before it is renamed into place
+        // (recovery takes an unmarked half whose own marker carries the store's identity, and
+        // the other half carries a record throughout).
+        if let Err(e) = publish_rename(dir, &old_dir) {
+            #[cfg(windows)]
+            if let Some(lock) = root_lock {
+                if let Err(relock) = lock.lock_inside() {
+                    return Err(changed(relock));
+                }
+            }
+            return Err(unchanged(e));
+        }
+        fsync_dir(parent).map_err(changed)?;
+        mark_staging(&old_dir, "compact-old", &id).map_err(changed)?;
+        clear_staging_mark(&new_dir).map_err(changed)?;
+        if let Err(e) = publish_rename(&new_dir, dir) {
+            // Put the old base back: when that works the directory is as it was. The new half
+            // gets its record back first, and the old one loses its record only once it is
+            // back in place, so a half always says whose it is (a crash in between leaves a
+            // record in the store, which the next open removes: `leftover_record`).
+            let rolled_back = mark_staging(&new_dir, "compact-new", &id).is_ok()
+                && publish_rename(&old_dir, dir).is_ok()
+                && fsync_dir(parent).is_ok()
+                && clear_staging_mark(dir).is_ok();
+            #[cfg(windows)]
+            let rolled_back = rolled_back && root_lock.is_none_or(|lock| lock.lock_inside().is_ok());
+            if rolled_back {
+                drop(new_inside);
+                remove_staging_dir(&new_dir).ok();
+            }
+            return Err(SwapFailure { error: e });
+        }
+        fsync_dir(parent).map_err(changed)?;
+        // The new base is in place: its inside lock becomes this store's (on Windows it is
+        // taken now); the old base's is kept until the old base is gone.
+        #[cfg(not(windows))]
+        let old_inside = root_lock.map(|lock| lock.replace_inside(new_inside));
+        #[cfg(windows)]
+        let old_inside: Option<Option<dir_lock::InsideLock>> = {
+            let _ = new_inside;
+            if let Some(lock) = root_lock {
+                lock.lock_inside().map_err(changed)?;
+            }
+            None
+        };
+        drop(locks);
+        // Re-open memory-mapped from the new base (fresh, empty WAL); only then drop the old files.
+        // The lock the caller holds goes with the re-opened graph (and its named graphs).
+        let reopened = Graph::open_dir(dir, lock, true, role).map_err(changed)?;
+        remove_staging_dir(&old_dir).ok();
+        drop(old_inside);
+        Ok(reopened)
+    }
+}
+
+/// A failed [`swap_dir_to_new_base`]: the error. The directory is the old store (the swap failed
+/// before its renames, or was rolled back), the new one, or missing with its staging beside it,
+/// which [`recover_compaction`] heals into old-or-new.
+#[cfg(feature = "mmap")]
+struct SwapFailure {
+    error: std::io::Error,
+}
+
+#[cfg(feature = "mmap")]
+impl From<SwapFailure> for std::io::Error {
+    fn from(failure: SwapFailure) -> Self {
+        failure.error
+    }
+}
+
+/// What [`recover_compaction`] did.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Recovered {
+    /// `dir` was there (leftover staging, or a leftover record in it, removed).
+    Nothing,
+    /// `dir` was missing; the new base was put in place (the swap completed).
+    Completed,
+    /// `dir` was missing; the old base was put back (the swap rolled back).
+    RolledBack,
+}
+
+/// Finds a recorded legacy stem-based staging sibling when the whole-name sibling
+/// is absent. Names without a distinct stem form need no legacy lookup.
+#[cfg(feature = "mmap")]
+fn legacy_staging_sibling(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    STAGING_SUFFIXES.into_iter().find_map(|suffix| {
+        let legacy = dir.with_extension(suffix);
+        (legacy != staging_sibling(dir, suffix) && legacy.exists()).then_some(legacy)
+    })
+}
+
+/// Supported suffixes for store and recorded legacy named-container staging.
+#[cfg(feature = "mmap")]
+const STAGING_SUFFIXES: [&str; 4] = ["compact-new", "compact-old", "drop-new", "drop-old"];
+
+/// (sq-ycle) `dir` plus `.<suffix>` appended to its full file name: the staging sibling
+/// of `data.a` is `data.a.compact-new`, not `data.compact-new`. See [`STAGING_SUFFIXES`].
+#[cfg(feature = "mmap")]
+fn staging_sibling(dir: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let name = dir.file_name().map(|n| n.to_owned()).unwrap_or_default();
+    let mut name = name;
+    name.push(".");
+    name.push(suffix);
+    dir.with_file_name(name)
+}
+
+/// Finds an unreplayed transaction journal in this graph tree.
+#[cfg(feature = "mmap")]
+fn retained_journal_under(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    let journal = TxnJournal::path(dir);
+    match std::fs::metadata(&journal) {
+        Ok(m) if m.len() > 0 => return Ok(Some(journal)),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let named_dir = dir.join(NAMED_SUBDIR);
+    let entries = match std::fs::read_dir(&named_dir) {
+        Ok(it) => it,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            if let Some(found) = retained_journal_under(&entry.path())? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Syncs regular files and directories from leaves to root.
+#[cfg(feature = "mmap")]
+fn fsync_tree(dir: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fsync_tree(&path)?;
+        } else if entry.file_type()?.is_file() {
+            fsync_file(&path)?;
+        }
+    }
+    fsync_dir(dir)
 }
 
 /// (review 1593) Recover an INTERRUPTED [`compact`](Graph::compact) directory swap
 /// so the canonical `dir` always ends up present after any crash. Deterministic from the
-/// surviving siblings (`<dir>.compact-old` / `<dir>.compact-new`):
+/// surviving siblings ([`staging_path`]: `<dir>.compact-old` / `<dir>.compact-new`):
 ///
-/// - `dir` present: the swap completed (or never started) — just remove any stale siblings.
+/// - `dir` present: the swap completed (or never started) — just remove any stale siblings, and
+///   a staging record left over in `dir` from putting it back ([`leftover_record`]).
 /// - `dir` MISSING, `compact-new` present: a crash between the two renames — the new base was
 ///   already fully written + dir-fsynced, so COMPLETE the swap by promoting `compact-new`.
 /// - `dir` MISSING, only `compact-old` present: a crash before the new base was ready — ROLL
-///   BACK by restoring `compact-old`.
+///   BACK by restoring `compact-old` (renamed first, its record removed after).
+///
+/// What is removed or promoted is decided by staging records ([`STAGING_MARKER`]), never by the
+/// path's shape. With `dir` present, a sibling goes only when its record names the identity in
+/// `dir`'s marker. With `dir` missing, at least one sibling must carry a record, every record
+/// must name one store, and a sibling without one (the swap was between renaming it and
+/// marking it) must carry that store's identity in its own marker; the siblings' locks are
+/// taken first. Anything else is refused with an error and left alone (with `dir` missing, the
+/// message says a sibling may be the only copy). A missing `dir` is recovered only under its
+/// outside lock (`claim_store`).
 #[cfg(feature = "mmap")]
-fn recover_compaction(dir: &std::path::Path) -> std::io::Result<()> {
-    let new_dir = dir.with_extension("compact-new");
-    let old_dir = dir.with_extension("compact-old");
+fn recover_compaction(dir: &std::path::Path) -> std::io::Result<Recovered> {
+    let new_dir = staging_path(dir, "compact-new");
+    let old_dir = staging_path(dir, "compact-old");
+    remove_staging_scratch(&new_dir, "compact-new")?;
+    remove_staging_scratch(&old_dir, "compact-old")?;
     let parent = dir.parent().unwrap_or_else(|| std::path::Path::new("."));
     if dir.exists() {
-        // Canonical dir is intact; drop any leftover siblings from a crash after the swap.
-        std::fs::remove_dir_all(&new_dir).ok();
-        std::fs::remove_dir_all(&old_dir).ok();
-        return Ok(());
+        // Canonical dir is intact: drop this store's leftover staging from a crash after (or
+        // before) the swap, and a record left in it by an interrupted rollback.
+        let id = read_marker(dir)?.and_then(|m| m.id);
+        if leftover_record(dir, "compact-old", id.as_deref())? {
+            clear_staging_mark(dir)?;
+        }
+        for kind in ["compact-new", "compact-old"] {
+            remove_staging(&staging_path(dir, kind), kind, id.as_deref(), dir)?;
+        }
+        return Ok(Recovered::Nothing);
     }
-    if new_dir.exists() {
+    let (has_new, has_old) = (something_at(&new_dir)?, something_at(&old_dir)?);
+    if !has_new && !has_old {
+        return Ok(Recovered::Nothing);
+    }
+    let _locks = (lock_staging(&new_dir)?, lock_staging(&old_dir)?);
+    let new_mark = if has_new {
+        staging_mark(&new_dir, "compact-new", dir)?
+    } else {
+        None
+    };
+    let old_mark = if has_old {
+        staging_mark(&old_dir, "compact-old", dir)?
+    } else {
+        None
+    };
+    let owner = match (&new_mark, &old_mark) {
+        (Some(a), Some(b)) if a != b => {
+            return Err(not_own_staging(
+                &old_dir,
+                "compact-old",
+                "is staging of another store",
+                Some(dir),
+            ));
+        }
+        (Some(owner), _) | (None, Some(owner)) => owner.clone(),
+        (None, None) => {
+            let staging = if has_new { &new_dir } else { &old_dir };
+            return Err(not_own_staging(
+                staging,
+                "compact",
+                "records no staging provenance",
+                Some(dir),
+            ));
+        }
+    };
+    for (staging, kind, present, mark) in [
+        (&new_dir, "compact-new", has_new, &new_mark),
+        (&old_dir, "compact-old", has_old, &old_mark),
+    ] {
+        let own = || read_marker(staging).map(|m| m.and_then(|m| m.id));
+        if present && mark.is_none() && own()?.as_deref() != Some(owner.as_str()) {
+            return Err(not_own_staging(
+                staging,
+                kind,
+                "is not this swap's other half",
+                Some(dir),
+            ));
+        }
+    }
+    if has_new {
         // Complete the swap: the new base was fully written + synced before the swap began.
-        std::fs::rename(&new_dir, dir)?;
+        // The old base keeps (or gets) its record and the new one loses its record before the
+        // rename, so the store put in place never carries one.
+        if has_old && old_mark.is_none() {
+            mark_staging(&old_dir, "compact-old", &owner)?;
+        }
+        clear_staging_mark(&new_dir)?;
+        publish_rename(&new_dir, dir)?;
         fsync_dir(parent)?;
-        std::fs::remove_dir_all(&old_dir).ok();
-    } else if old_dir.exists() {
-        // Roll back: restore the previous base (the new one never reached durability).
-        std::fs::rename(&old_dir, dir)?;
+        if has_old {
+            remove_staging_dir(&old_dir)?;
+        }
+        Ok(Recovered::Completed)
+    } else {
+        // Roll back: restore the previous base (the new one never reached durability). It is
+        // renamed back first and loses its record after, so it says whose it is throughout.
+        publish_rename(&old_dir, dir)?;
         fsync_dir(parent)?;
+        clear_staging_mark(dir)?;
+        Ok(Recovered::RolledBack)
     }
-    Ok(())
 }
 
-/// (sq-glw2) Recover an INTERRUPTED [`drop_named_durable`](Graph::drop_named_durable)
-/// named-sub-tree swap so `named/` always ends up consistent with the manifest after any crash.
-/// Mirrors [`recover_compaction`] but scoped to the `named/` sub-tree (`named.drop-old` /
-/// `named.drop-new` siblings):
-///
-/// - `named/` present: the swap completed (or never started) — drop any stale siblings. The
-///   manifest is then reconciled by [`open_named`](Graph::open_named) (it trusts the manifest's
-///   count; extra leftover sub-dirs beyond it are ignored, a missing one surfaces as a clean
-///   error).
-/// - `named/` MISSING, `named.drop-new` present: a crash between the two renames — the new
-///   (renumbered survivor) sub-tree was fully written + fsync'd, so COMPLETE the swap by
-///   promoting it.
-/// - `named/` MISSING, only `named.drop-old` present: a crash before the new sub-tree was
-///   durable — ROLL BACK by restoring the old sub-tree (the manifest still matches it).
-///
-/// Run BEFORE [`open_named`](Graph::open_named) on every open. Best-effort and idempotent.
+/// The candidate selected for a recorded named-container recovery, without changing disk.
 #[cfg(feature = "mmap")]
-fn recover_named_drop(dir: &std::path::Path) -> std::io::Result<()> {
+struct NamedDropPlan {
+    agreeing: std::path::PathBuf,
+    entries: Vec<(u32, Term)>,
+    owner: String,
+    has_pending: bool,
+}
+
+#[cfg(feature = "mmap")]
+fn plan_named_drop(dir: &std::path::Path) -> std::io::Result<Option<NamedDropPlan>> {
     let named_dir = dir.join(NAMED_SUBDIR);
-    let new_dir = named_dir.with_extension("drop-new");
-    let old_dir = named_dir.with_extension("drop-old");
-    if named_dir.exists() {
-        std::fs::remove_dir_all(&new_dir).ok();
-        std::fs::remove_dir_all(&old_dir).ok();
-        return Ok(());
+    check_named_container(&named_dir)?;
+    let new_dir = staging_path(&named_dir, "drop-new");
+    let old_dir = staging_path(&named_dir, "drop-old");
+    let has_new = something_at(&new_dir)?;
+    let has_old = something_at(&old_dir)?;
+    if !has_new && !has_old {
+        return Ok(None);
     }
-    if new_dir.exists() {
-        // The new survivor sub-tree was fully written + fsync'd before the swap began.
-        std::fs::rename(&new_dir, &named_dir)?;
-        fsync_dir(dir)?;
-        std::fs::remove_dir_all(&old_dir).ok();
-    } else if old_dir.exists() {
-        // The new sub-tree never reached durability: restore the previous one.
-        std::fs::rename(&old_dir, &named_dir)?;
-        fsync_dir(dir)?;
+    let id = read_marker(dir)?.and_then(|m| m.id);
+    let new_mark = if has_new {
+        staging_mark(&new_dir, "drop-new", &named_dir)?
+    } else {
+        None
+    };
+    let old_mark = if has_old {
+        staging_mark(&old_dir, "drop-old", &named_dir)?
+    } else {
+        None
+    };
+    for (path, kind, mark) in [
+        (&new_dir, "drop-new", &new_mark),
+        (&old_dir, "drop-old", &old_mark),
+    ] {
+        if mark.is_some() && mark.as_deref() != id.as_deref() {
+            return Err(not_own_staging(
+                path,
+                kind,
+                "is staging of another store",
+                Some(&named_dir),
+            ));
+        }
+        if something_at(&named_dir)? && something_at(path)? && mark.is_none() {
+            return Err(not_own_staging(
+                path,
+                kind,
+                "records no staging provenance",
+                Some(&named_dir),
+            ));
+        }
     }
-    Ok(())
+    if new_mark.is_none() && old_mark.is_none() {
+        return Err(not_own_staging(
+            if has_new { &new_dir } else { &old_dir },
+            "drop",
+            "records no staging provenance",
+            Some(&named_dir),
+        ));
+    }
+    let owner = id.ok_or_else(|| std::io::Error::other("named staging has no store identity"))?;
+    let manifest = read_named_manifest(dir)?;
+    let declared: std::collections::BTreeSet<u32> = manifest
+        .as_ref()
+        .map(|m| m.entries.iter().map(|(slot, _)| *slot).collect())
+        .unwrap_or_default();
+    let mut agreeing = None;
+    let mut has_pending = false;
+    for candidate in [&named_dir, &new_dir] {
+        if !something_at(candidate)? {
+            continue;
+        }
+        if let Some(pending) = read_named_manifest_path(&candidate.join(PENDING_NAMED_MANIFEST))? {
+            let slots = pending.entries.iter().map(|(slot, _)| *slot).collect();
+            if present_named_slots(candidate)? == slots {
+                agreeing = Some(candidate);
+                has_pending = true;
+                break;
+            }
+        }
+    }
+    if agreeing.is_none() {
+        for candidate in [&named_dir, &new_dir, &old_dir] {
+            if present_named_slots(candidate)? == declared
+                && (something_at(candidate)? || candidate == &named_dir)
+            {
+                agreeing = Some(candidate);
+                break;
+            }
+        }
+    }
+    let agreeing = agreeing.ok_or_else(|| std::io::Error::other(format!(
+        "{} cannot be reconciled automatically with {} and its recorded staging; all directories are left in place",
+        dir.join(NAMED_MANIFEST).display(), named_dir.display())))?;
+    let entries = if has_pending {
+        read_named_manifest_path(&agreeing.join(PENDING_NAMED_MANIFEST))?
+            .expect("pending manifest was read")
+            .entries
+    } else {
+        manifest.map(|m| m.entries).unwrap_or_default()
+    };
+    Ok(Some(NamedDropPlan {
+        agreeing: agreeing.clone(),
+        entries,
+        owner,
+        has_pending,
+    }))
+}
+
+/// Recovers recorded named-container staging after validating its declared descendants.
+#[cfg(feature = "mmap")]
+fn recover_named_drop(dir: &std::path::Path) -> std::io::Result<bool> {
+    let plan = plan_named_drop(dir)?;
+    let named_dir = dir.join(NAMED_SUBDIR);
+    let new_dir = staging_path(&named_dir, "drop-new");
+    let old_dir = staging_path(&named_dir, "drop-old");
+    if let Some(plan) = &plan {
+        validate_declared_named_slots(&plan.agreeing, &plan.entries)?;
+    }
+    let id = read_marker(dir)?.and_then(|m| m.id);
+    if something_at(&named_dir)? && leftover_record(&named_dir, "drop-old", id.as_deref())? {
+        clear_staging_mark(&named_dir)?;
+    }
+    let Some(NamedDropPlan {
+        agreeing,
+        entries: _,
+        owner,
+        has_pending,
+    }) = plan
+    else {
+        remove_staging_scratch(&new_dir, "drop-new")?;
+        remove_staging_scratch(&old_dir, "drop-old")?;
+        return Ok(false);
+    };
+    let replaced = agreeing != named_dir;
+    if replaced {
+        remove_dir_tree_checked(&named_dir)?;
+        if agreeing == new_dir {
+            clear_staging_mark(&agreeing)?;
+        }
+        publish_rename(&agreeing, &named_dir)?;
+        fsync_dir(dir)?;
+        if agreeing == old_dir {
+            clear_staging_mark(&named_dir)?;
+        }
+    }
+    if has_pending {
+        complete_named_manifest(dir)?;
+    }
+    for (path, kind) in [(&new_dir, "drop-new"), (&old_dir, "drop-old")] {
+        if something_at(path)? {
+            if read_staging_record(path)?.is_none() {
+                mark_staging(path, kind, &owner)?;
+            }
+            remove_staging(path, kind, Some(&owner), &named_dir)?;
+        }
+    }
+    remove_staging_scratch(&new_dir, "drop-new")?;
+    remove_staging_scratch(&old_dir, "drop-old")?;
+    fsync_dir(dir)?;
+    Ok(replaced)
+}
+
+/// Parses a slot id only in its canonical decimal spelling.
+#[cfg(feature = "mmap")]
+fn parse_slot_name(name: &str) -> Option<u32> {
+    let slot = name.parse::<u32>().ok()?;
+    (slot.to_string() == name).then_some(slot)
+}
+
+/// Checks whether a filesystem name is present without following links.
+/// Propagates inspection errors other than absence.
+#[cfg(feature = "mmap")]
+fn path_exists(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Collects canonical slot ids in a directory. Absence yields an empty set; other
+/// inspection errors are propagated. Unrelated entry names are ignored.
+#[cfg(feature = "mmap")]
+fn present_named_slots(
+    named_dir: &std::path::Path,
+) -> std::io::Result<std::collections::BTreeSet<u32>> {
+    let entries = match std::fs::read_dir(named_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(std::collections::BTreeSet::new())
+        }
+        Err(e) => return Err(e),
+    };
+    let mut slots = std::collections::BTreeSet::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if let Some(slot) = entry.file_name().to_str().and_then(parse_slot_name) {
+            slots.insert(slot);
+        }
+    }
+    Ok(slots)
 }
 
 /// (sq-3ui0, gh-45) The subdirectory holding the persisted named graphs (one
@@ -3930,25 +7646,46 @@ fn recover_named_drop(dir: &std::path::Path) -> std::io::Result<()> {
 const NAMED_SUBDIR: &str = "named";
 #[cfg(feature = "mmap")]
 const NAMED_MANIFEST: &str = "named.bin";
-/// (Copilot review #69, finding 1) Temp filename for the ATOMIC manifest write: the
-/// full image is written here, fsync'd, then renamed over [`NAMED_MANIFEST`] so a crash
-/// mid-write never leaves a partial/corrupt `named.bin`. See [`write_named_manifest`].
+/// Manifest saved beside the staged survivor directories until root publication completes.
 #[cfg(feature = "mmap")]
-const NAMED_MANIFEST_TMP: &str = "named.bin.tmp";
+const PENDING_NAMED_MANIFEST: &str = ".sparq-named-manifest";
 /// Manifest magic ("NMG1" little-endian) — identifies a named-graph manifest and lets a
 /// stray/legacy file be rejected rather than misread.
 #[cfg(feature = "mmap")]
 const NAMED_MANIFEST_MAGIC: u32 = 0x31_47_4D_4E;
-/// On-disk named-graph format version. Bumped if the named-graph LAYOUT changes
-/// incompatibly; `open_named` refuses an unknown version rather than silently misreading.
+/// Current named-graph manifest version. Version 2 stores explicit slot ids and the
+/// next allocation id. Version 1 remains readable using positional slot ids.
 #[cfg(feature = "mmap")]
-const NAMED_FORMAT_VERSION: u32 = 1;
+const NAMED_FORMAT_VERSION: u32 = 2;
+/// The version-1 manifest layout, still READ: a 12-byte header and entries with no slot id.
+#[cfg(feature = "mmap")]
+const NAMED_FORMAT_VERSION_V1: u32 = 1;
 /// (Copilot review #69, finding 3) Smallest possible on-disk size of one manifest
 /// entry: `[kind u8][len u32]` (1 + 4) with a zero-length value. The post-header byte count
 /// divided by this is a hard upper bound on the entry count, so `open_named` clamps its
 /// pre-allocation to it — a hostile `count` field can never drive an unbounded reservation.
 #[cfg(feature = "mmap")]
 const MIN_MANIFEST_ENTRY_BYTES: usize = 5;
+/// Smallest possible on-disk size of one VERSION-2 entry: the `[slot u32]` id ahead of the
+/// version-1 `[kind u8][len u32]`.
+#[cfg(feature = "mmap")]
+const MIN_MANIFEST_ENTRY_BYTES_V2: usize = MIN_MANIFEST_ENTRY_BYTES + 4;
+
+/// Publishes the manifest saved with a renamed survivor tree before discarding the old tree.
+/// Its absence means it was already published, or this tree predates staged manifests.
+#[cfg(feature = "mmap")]
+fn complete_named_manifest(dir: &std::path::Path) -> std::io::Result<()> {
+    let named = dir.join(NAMED_SUBDIR);
+    let pending = named.join(PENDING_NAMED_MANIFEST);
+    let bytes = match std::fs::read(&pending) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    write_fresh(&dir.join(NAMED_MANIFEST), &bytes)?;
+    std::fs::remove_file(pending)?;
+    fsync_dir(&named)
+}
 
 /// (sq-3ui0) Writes the named-graph manifest `dir/named.bin`: the magic +
 /// format version + count, then each graph name in order (see [`encode_graph_name`]). The
@@ -3965,44 +7702,174 @@ const MIN_MANIFEST_ENTRY_BYTES: usize = 5;
 /// the whole named-graph set — survives a crash. This is the same temp-file + fsync + rename +
 /// dir-fsync discipline the compaction directory-swap uses (`Graph::compact`).
 #[cfg(feature = "mmap")]
-fn write_named_manifest(dir: &std::path::Path, names: &[Term]) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut buf = Vec::with_capacity(12 + names.len() * 32);
-    buf.extend_from_slice(&NAMED_MANIFEST_MAGIC.to_le_bytes());
-    buf.extend_from_slice(&NAMED_FORMAT_VERSION.to_le_bytes());
-    buf.extend_from_slice(&(names.len() as u32).to_le_bytes());
-    for name in names {
-        encode_graph_name(&mut buf, name);
-    }
-    let final_path = dir.join(NAMED_MANIFEST);
-    let tmp_path = dir.join(NAMED_MANIFEST_TMP);
-    // Write the full image to a sibling temp file and fsync its CONTENTS before the rename, so
-    // the bytes the rename publishes are already durable (a crash can't surface a
-    // zero-length/partial file under the canonical name).
-    {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(&buf)?;
-        f.sync_all()?;
-    }
-    // Atomically publish: rename can't tear, so `named.bin` is always a COMPLETE manifest.
-    std::fs::rename(&tmp_path, &final_path)?;
-    // fsync the dir holding `named.bin` so the rename (the commit) is itself durable.
-    fsync_dir(dir)
+fn write_named_manifest(
+    dir: &std::path::Path,
+    entries: &[(u32, Term)],
+    next_slot: u32,
+) -> std::io::Result<()> {
+    write_named_manifest_version(dir, entries, next_slot, NAMED_FORMAT_VERSION)
 }
 
-/// (sq-glw2) Durably REMOVES the named-graph manifest `dir/named.bin` (the commit
-/// point when a [`drop_named_durable`](Graph::drop_named_durable) leaves NO named graphs): once
-/// the manifest is gone, [`open_named`](Graph::open_named) reports zero named graphs regardless
-/// of any leftover `named/` sub-tree (a crash after this leaves only an orphan sub-tree, cleaned
-/// up by [`recover_named_drop`]). The parent `dir` is fsync'd so the removal survives a crash.
-/// A no-op (success) when there is no manifest.
 #[cfg(feature = "mmap")]
-fn remove_named_manifest(dir: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::remove_file(dir.join(NAMED_MANIFEST)) {
-        Ok(()) => fsync_dir(dir),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+fn write_named_manifest_version(
+    dir: &std::path::Path,
+    entries: &[(u32, Term)],
+    next_slot: u32,
+    version: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    // Require unique slots in the manifest.
+    let mut seen = std::collections::HashSet::new();
+    for (slot, _) in entries {
+        if !seen.insert(*slot) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "two named graphs claim slot {} in the manifest for {}",
+                    slot,
+                    dir.display()
+                ),
+            ));
+        }
     }
+    let count = u32::try_from(entries.len())
+        .map_err(|_| std::io::Error::other("more named graphs than a slot id can hold"))?;
+    let mut buf = Vec::with_capacity(16 + entries.len() * 36);
+    buf.extend_from_slice(&NAMED_MANIFEST_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes());
+    // Persist the allocation cursor even when the declared set is empty.
+    buf.extend_from_slice(&next_slot.to_le_bytes());
+    for (slot, name) in entries {
+        buf.extend_from_slice(&slot.to_le_bytes());
+        encode_graph_name(&mut buf, name)?;
+    }
+    // Write the full image to the sibling `named.bin.tmp` (afresh, never through an existing
+    // file or link) and fsync its CONTENTS before the rename, so the bytes the rename publishes
+    // are already durable (a crash can't surface a zero-length/partial file under the canonical
+    // name); then fsync `dir`, so the rename (the commit) is itself durable.
+    let mut f = FreshFile::create(&dir.join(NAMED_MANIFEST))?;
+    f.write_all(&buf)?;
+    f.commit()
+}
+
+/// Manifest entries in declared order and the next allocation id.
+#[cfg(feature = "mmap")]
+struct NamedManifest {
+    entries: Vec<(u32, Term)>,
+    next_slot: u32,
+}
+
+/// Reads `dir/named.bin`, returning `None` when no manifest is present.
+#[cfg(feature = "mmap")]
+fn read_named_manifest(dir: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
+    read_named_manifest_inner(&dir.join(NAMED_MANIFEST), false)
+}
+
+#[cfg(feature = "mmap")]
+fn read_named_manifest_path(path: &std::path::Path) -> std::io::Result<Option<NamedManifest>> {
+    read_named_manifest_inner(path, false)
+}
+
+#[cfg(feature = "mmap")]
+fn read_named_manifest_inner(
+    path: &std::path::Path,
+    repair_tail: bool,
+) -> std::io::Result<Option<NamedManifest>> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bad = |msg: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: {}", path.display(), msg),
+        )
+    };
+    if bytes.len() < 12 {
+        return Err(bad("manifest too short for header"));
+    }
+    if u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes")) != NAMED_MANIFEST_MAGIC {
+        return Err(bad("bad magic (not a named-graph manifest)"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+    let stable = if version == named_append::VERSION
+        && path.file_name().is_some_and(|n| n == NAMED_MANIFEST)
+    {
+        named_append::stable_boundary(path, bytes.len(), repair_tail)?
+    } else {
+        None
+    };
+    let prefix = &bytes[..stable.unwrap_or(bytes.len())];
+    let count = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes")) as usize;
+    let (header_len, entry_bytes, versioned) = match version {
+        NAMED_FORMAT_VERSION | named_append::VERSION => (16usize, MIN_MANIFEST_ENTRY_BYTES_V2, true),
+        NAMED_FORMAT_VERSION_V1 => (12usize, MIN_MANIFEST_ENTRY_BYTES, false),
+        other => {
+            return Err(bad(&format!(
+                "unsupported named-graph manifest format version {other}"
+            )))
+        }
+    };
+    if bytes.len() < header_len {
+        return Err(bad("manifest too short for header"));
+    }
+    let remaining = prefix.len() - header_len;
+    let mut entries: Vec<(u32, Term)> = Vec::new();
+    entries
+        .try_reserve(count.min(remaining / entry_bytes))
+        .map_err(|e| bad(&e.to_string()))?;
+    let mut seen_slots = std::collections::HashSet::new();
+    let mut pos = header_len;
+    for i in 0..count {
+        let slot = if versioned {
+            if pos + 4 > prefix.len() {
+                return Err(bad("an entry's slot id runs past the manifest"));
+            }
+            let slot = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes"));
+            pos += 4;
+            slot
+        } else {
+            // Version 1: the slot IS the position, which its contiguous layout guarantees.
+            u32::try_from(i).map_err(|_| bad("more entries than a slot id can hold"))?
+        };
+        let (name, next) = decode_graph_name(prefix, pos).map_err(|m| bad(&m))?;
+        pos = next;
+        // Require unique slots in the decoded manifest.
+        if !seen_slots.insert(slot) {
+            return Err(bad(&format!("two entries claim slot {}", slot)));
+        }
+        entries.push((slot, name));
+    }
+    // The manifest must end at the last declared entry.
+    if version != named_append::VERSION && pos != bytes.len() {
+        return Err(bad(&format!(
+            "{} bytes follow the last of the {} declared entries",
+            bytes.len() - pos,
+            count
+        )));
+    }
+    let next_slot = if versioned {
+        u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes"))
+    } else {
+        // Version 1 handed out positions, so the count is the first id it had not used.
+        u32::try_from(count).map_err(|_| bad("more entries than a slot id can hold"))?
+    };
+    // The allocation cursor must follow every declared slot.
+    let highest_used = entries.iter().map(|(s, _)| *s).max();
+    let next_slot = match highest_used {
+        Some(highest) if next_slot <= highest => highest.saturating_add(1),
+        _ => next_slot,
+    };
+    if version == named_append::VERSION {
+        let manifest = named_append::read_tail(path, &prefix[pos..], entries, next_slot)?;
+        if repair_tail && stable.is_some() {
+            named_append::repair(path, prefix)?;
+        }
+        return Ok(Some(manifest));
+    }
+    Ok(Some(NamedManifest { entries, next_slot }))
 }
 
 /// (sq-3ui0) Serialise a graph-name term into the manifest buffer as
@@ -4012,19 +7879,34 @@ fn remove_named_manifest(dir: &std::path::Path) -> std::io::Result<()> {
 /// are only ever NamedNode or BlankNode (never a literal/triple — see
 /// [`load_dataset`](Graph::load_dataset) / [`apply_delta_nquads`](Graph::apply_delta_nquads)).
 #[cfg(feature = "mmap")]
-fn encode_graph_name(buf: &mut Vec<u8>, name: &Term) {
-    // Graph names are constrained to NamedNode | BlankNode by every public loader; encode
-    // each with its raw value. A literal/triple graph name cannot occur, so map it to its
-    // lexical form as a NamedNode rather than panicking (keeps the encoding total).
-    let (kind, val): (u8, String) = match name {
-        Term::NamedNode(n) => (0, n.as_str().to_string()),
-        Term::BlankNode(b) => (1, b.as_str().to_string()),
-        other => (0, other.to_string()),
+fn encode_graph_name(buf: &mut Vec<u8>, name: &Term) -> std::io::Result<()> {
+    let (kind, val): (u8, &str) = match name {
+        Term::NamedNode(n) => (0, n.as_str()),
+        Term::BlankNode(b) => (1, b.as_str()),
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "graph name refused: {} is neither an IRI nor a blank node, so it cannot name a graph",
+                    other
+                ),
+            ))
+        }
     };
-    buf.push(kind);
     let bytes = val.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(bytes.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "graph name refused: its {} bytes do not fit the on-disk u32 length field",
+                bytes.len()
+            ),
+        )
+    })?;
+    buf.push(kind);
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// (sq-3ui0) Inverse of [`encode_graph_name`]: decode the term starting at
@@ -4038,7 +7920,7 @@ fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> 
     let len_end = lo + 4;
     let len_bytes = bytes.get(lo..len_end).ok_or("truncated manifest (missing length)")?;
     let len = u32::from_le_bytes(len_bytes.try_into().expect("4 bytes")) as usize;
-    let val_end = len_end + len;
+    let val_end = len_end.checked_add(len).ok_or("graph name length overflows")?;
     let val_bytes = bytes.get(len_end..val_end).ok_or("truncated manifest (length exceeds buffer)")?;
     let val = std::str::from_utf8(val_bytes).map_err(|_| "non-UTF-8 graph name in manifest".to_string())?;
     let term = match kind {
@@ -4047,6 +7929,64 @@ fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> 
         k => return Err(format!("unknown graph-name kind byte {k}")),
     };
     Ok((term, val_end))
+}
+
+/// Opens the log file at `path` (a WAL or the transaction journal), creating it if missing, for
+/// appending and emptying: writable but not in append mode, since an append-mode handle on
+/// Windows lacks the right to truncate (`set_len` fails with access denied), with the cursor
+/// at the end. Only the directory's lock holder writes it, so a write at the cursor appends.
+#[cfg(feature = "mmap")]
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::io::Seek;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.seek(std::io::SeekFrom::End(0))?;
+    Ok(file)
+}
+
+/// Makes the entry durable after the first frame's data sync, before acknowledging the append.
+/// The tree's writer permit serializes barriers; descriptor closure preserves this shared state.
+#[cfg(feature = "mmap")]
+fn sync_log_entry(
+    file: &std::fs::File,
+    path: &std::path::Path,
+    needs_entry_sync: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<()> {
+    if needs_entry_sync.load(std::sync::atomic::Ordering::Acquire) {
+        file.sync_all()?;
+        #[cfg(test)]
+        crash::synced(path);
+        fault_point("log-file-synced", path)?;
+        fsync_dir(path.parent().unwrap_or_else(|| std::path::Path::new(".")))?;
+        fault_point("log-opened", path)?;
+        needs_entry_sync.store(false, std::sync::atomic::Ordering::Release);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mmap")]
+fn sync_log_data(file: &std::fs::File, path: &std::path::Path) -> std::io::Result<()> {
+    fault_point("sync-data", path)?;
+    #[cfg(test)]
+    if io_fault::sync_fails(path) {
+        return Err(std::io::Error::other(format!("injected fsync fault for {}", path.display())));
+    }
+    file.sync_data()?;
+    #[cfg(test)]
+    crash::synced(path);
+    Ok(())
+}
+
+/// Empties a log opened by [`open_log`] and puts the cursor back at its start, then syncs.
+#[cfg(feature = "mmap")]
+fn truncate_log(file: &mut std::fs::File) -> std::io::Result<()> {
+    use std::io::Seek;
+    file.set_len(0)?;
+    file.seek(std::io::SeekFrom::Start(0))?;
+    file.sync_data()
 }
 
 /// The append-only write-ahead log of update operations for a directory-backed graph.
@@ -4065,11 +8005,82 @@ fn decode_graph_name(bytes: &[u8], pos: usize) -> Result<(Term, usize), String> 
 /// COMMIT POINT: `replay` only applies a batch whose trailer is present AND whose checksum
 /// matches, and TRUNCATES the log at the start of the first batch that fails either check
 /// (the torn tail of an interrupted append). So replay applies exactly the batches that were
-/// fully durable — never a prefix of one. The whole batch is `write_all`'d then fsync'd once.
+/// fully durable — never a prefix of one. Direct appends sync each batch; journal-covered
+/// appends defer that sync until checkpoint.
 #[cfg(feature = "mmap")]
 struct Wal {
-    file: std::fs::File,
     dir: std::path::PathBuf,
+    needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This is a named graph with a full base, which compaction may be able to pack.
+    full_child: bool,
+}
+
+#[cfg(feature = "mmap")]
+type WalRecord = (bool, [Term; 3]);
+
+/// Test-only thread-local append faults and path-scoped file-sync faults.
+#[cfg(all(test, feature = "mmap"))]
+mod io_fault {
+    use std::cell::Cell;
+    use std::thread::LocalKey;
+
+    /// Nothing is injected.
+    pub(crate) const DISARMED: usize = usize::MAX;
+
+    thread_local! {
+        pub(crate) static WAL_DROP_TAIL: Cell<usize> = const { Cell::new(DISARMED) };
+        pub(crate) static JOURNAL_DROP_TAIL: Cell<usize> = const { Cell::new(DISARMED) };
+    }
+
+    /// The EXACT store file whose `fsync` the durability barrier should report as FAILING.
+    /// A whole path, not a file name, so an arming is confined to the arming test's own store
+    /// and cannot reach a test running beside it.
+    pub(crate) static SYNC_FAILS_FOR: std::sync::Mutex<Option<std::path::PathBuf>> =
+        std::sync::Mutex::new(None);
+
+    /// Arm the file-sync failure for the duration of the returned guard, so a test that panics
+    /// while it is armed cannot leave it armed for the next one.
+    pub(crate) fn fail_sync_for(path: &std::path::Path) -> SyncFault {
+        *SYNC_FAILS_FOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        SyncFault
+    }
+
+    /// Disarms the file-sync failure when dropped.
+    pub(crate) struct SyncFault;
+
+    impl Drop for SyncFault {
+        fn drop(&mut self) {
+            *SYNC_FAILS_FOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Whether `path`'s `fsync` is currently armed to fail.
+    pub(crate) fn sync_fails(path: &std::path::Path) -> bool {
+        SYNC_FAILS_FOR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_deref()
+            == Some(path)
+    }
+
+    /// Serialises the tests that arm an injection point against each other.
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Arm one injection point for exactly ONE append.
+    pub(crate) fn arm(point: &'static LocalKey<Cell<usize>>, drop_tail: usize) {
+        point.with(|p| p.set(drop_tail));
+    }
+
+    /// Disarm and report, so one arming injects one failure and the next append is normal.
+    pub(crate) fn take(point: &'static LocalKey<Cell<usize>>) -> Option<usize> {
+        match point.with(|p| p.replace(DISARMED)) {
+            DISARMED => None,
+            drop_tail => Some(drop_tail.max(1)),
+        }
+    }
 }
 
 #[cfg(feature = "mmap")]
@@ -4085,9 +8096,19 @@ impl Wal {
         dir.join("wal.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<Wal> {
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(Self::path(dir))?;
-        Ok(Wal { file, dir: dir.to_path_buf() })
+        open_log(&Self::path(dir))?;
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, full_child: bool) -> Wal {
+        // Even an existing entry may come from an interrupted open, so the first append syncs it.
+        Wal {
+            dir: dir.to_path_buf(),
+            needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            full_child,
+        }
     }
 
     /// FNV-1a 64-bit checksum (no extra deps; deterministic across runs/platforms).
@@ -4104,136 +8125,588 @@ impl Wal {
     /// `apply_delta` applies them) — framed with a header + checksum + commit marker, and
     /// fsyncs, so the WHOLE batch is durable as a unit BEFORE it is applied in memory. A
     /// crash mid-append leaves an uncommitted tail that `replay` discards entirely.
-    fn append_batch(&mut self, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> std::io::Result<()> {
-        use std::io::Write;
+    fn append_batch(
+        &mut self,
+        inserts: &[[Term; 3]],
+        deletes: &[[Term; 3]],
+    ) -> std::io::Result<()> {
+        let path = Self::path(&self.dir);
+        let mut file = open_log(&path)?;
+        Self::write_frame(&mut file, &path, &Self::frame(inserts, deletes)?)?;
+        sync_log_data(&file, &path)?;
+        sync_log_entry(&file, &path, &self.needs_entry_sync)
+    }
+
+    fn append_batch_deferred(
+        &mut self,
+        inserts: &[[Term; 3]],
+        deletes: &[[Term; 3]],
+    ) -> std::io::Result<()> {
+        let buf = Self::frame(inserts, deletes)?;
+        let path = Self::path(&self.dir);
+        Self::write_frame(&mut open_log(&path)?, &path, &buf)
+    }
+
+    fn frame(inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> std::io::Result<Vec<u8>> {
+        let n_records = u32::try_from(inserts.len() + deletes.len())
+            .map_err(|_| Self::too_big("the record count", inserts.len() + deletes.len()))?;
         let mut body = Vec::new();
-        let mut n_records = 0u32;
         for t in deletes {
-            Self::push_record(&mut body, Self::DELETE, t);
-            n_records += 1;
+            Self::push_record(&mut body, Self::DELETE, t)?;
         }
         for t in inserts {
-            Self::push_record(&mut body, Self::INSERT, t);
-            n_records += 1;
+            Self::push_record(&mut body, Self::INSERT, t)?;
         }
+        let body_len =
+            u32::try_from(body.len()).map_err(|_| Self::too_big("the batch body", body.len()))?;
         let mut buf = Vec::with_capacity(body.len() + 24);
         buf.extend_from_slice(&Self::BATCH_MAGIC.to_le_bytes());
         buf.extend_from_slice(&n_records.to_le_bytes());
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body_len.to_le_bytes());
         buf.extend_from_slice(&body);
         // Checksum covers everything written so far (header + body); the commit marker is
         // appended AFTER the checksum so a torn write can't produce a valid-looking trailer.
         let crc = Self::checksum(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&Self::COMMIT_MARKER.to_le_bytes());
-        self.file.write_all(&buf)?;
-        self.file.sync_data()
+        Ok(buf)
     }
 
-    fn push_record(buf: &mut Vec<u8>, op: u8, t: &[Term; 3]) {
+    fn write_frame(file: &mut std::fs::File, path: &std::path::Path, buf: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        // Test-only partial-frame append failure.
+        #[cfg(test)]
+        if let Some(drop_tail) = io_fault::take(&io_fault::WAL_DROP_TAIL) {
+            let keep = buf.len().saturating_sub(drop_tail);
+            file.write_all(&buf[..keep])?;
+            file.sync_data()?;
+            return Err(std::io::Error::other(
+                "injected WAL append fault: a partial frame is on disk",
+            ));
+        } // Another handle on this log (in this process) may have appended since this one did:
+          // write at the end, never over it.
+        std::io::Seek::seek(file, std::io::SeekFrom::End(0))?;
+        file.write_all(buf)?;
+        fault_point("wal-appended", path)
+    }
+
+    fn push_record(buf: &mut Vec<u8>, op: u8, t: &[Term; 3]) -> std::io::Result<()> {
+        validate_triple_positions(t)?;
         // oxrdf's Display is the canonical N-Triples serialisation of each term.
         let line = format!("{} {} {} .\n", t[0], t[1], t[2]);
+        let len =
+            u32::try_from(line.len()).map_err(|_| Self::too_big("a triple record", line.len()))?;
         buf.push(op);
-        buf.extend_from_slice(&(line.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(line.as_bytes());
+        Ok(())
+    }
+
+    /// The error a frame field too large for its `u32` on-disk slot is refused with, UNWRITTEN.
+    fn too_big(what: &str, n: usize) -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "WAL batch refused: {} is {}, which does not fit the on-disk u32 field",
+                what, n
+            ),
+        )
     }
 
     /// Empties the log (after a compaction persisted the folded base).
     fn truncate(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        self.file.sync_data()
+        fault_point("wal-truncate", &self.dir)?;
+        let path = Self::path(&self.dir);
+        match std::fs::OpenOptions::new().write(true).open(&path) {
+            Ok(mut file) => truncate_log(&mut file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Reads `dir`'s log into `(is_insert, triple)` ops in append order, batch by batch.
     /// Only fully-committed batches (intact header + body + matching checksum + commit
-    /// marker) are applied; the file is TRUNCATED at the start of the first incomplete or
-    /// corrupt batch — the torn tail of an interrupted append — so the partial batch is
-    /// NEVER partially applied and subsequent appends start at a clean batch boundary.
-    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<(bool, [Term; 3])>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut ops = Vec::new();
-        let mut good = 0usize; // end of the last fully-committed batch
-        'batches: while good < bytes.len() {
-            let bstart = good;
-            // Header: magic + n_records + body_len (12 bytes).
-            if bstart + 12 > bytes.len() {
-                break; // torn header
-            }
-            let rd = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-            if rd(bstart) != Self::BATCH_MAGIC {
-                break; // not a batch frame (corruption / torn tail)
-            }
-            let n_records = rd(bstart + 4) as usize;
-            let body_len = rd(bstart + 8) as usize;
-            let body_start = bstart + 12;
-            let Some(body_end) = body_start.checked_add(body_len).filter(|&e| e <= bytes.len()) else {
-                break; // torn body
-            };
-            // Commit trailer: checksum (8) + marker (4).
-            let Some(trailer_end) = body_end.checked_add(12).filter(|&e| e <= bytes.len()) else {
-                break; // trailer not yet written — uncommitted batch
-            };
-            let stored_crc = u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().expect("8 bytes"));
-            let marker = rd(body_end + 8);
-            if marker != Self::COMMIT_MARKER || Self::checksum(&bytes[bstart..body_end]) != stored_crc {
-                break; // uncommitted / corrupt batch — discard the tail
-            }
-            // The batch is committed: parse its records. (A parse failure here would mean a
-            // committed-but-corrupt body — treat it as a torn tail and stop, conservatively.)
-            let mut pos = body_start;
-            let mut batch_ops = Vec::with_capacity(n_records);
-            for _ in 0..n_records {
-                if pos + 5 > body_end {
-                    break 'batches;
+    /// marker) are applied. Writable replay truncates incomplete batches so subsequent
+    /// appends start at a clean batch boundary.
+    #[cfg(test)]
+    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<WalRecord>> {
+        Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))
+    }
+
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<Vec<WalRecord>> {
+        Ok(read_log(&Self::path(dir), replay, Self::scan)?.0)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<WalRecord>, usize)> {
+        // One record: `[op u8][len u32][N-Triples line]` — at least five bytes, which is what
+        // bounds the untrusted header count in the shared scanner.
+        scan_committed_frames(
+            path,
+            bytes,
+            5,
+            |magic| Ok(magic == Self::BATCH_MAGIC),
+            |_, body, pos| {
+                if *pos + 5 > body.len() {
+                    return Err(committed_body_error(
+                        path,
+                        "a record header runs past the body",
+                    ));
                 }
-                let op = bytes[pos];
-                let len = rd(pos + 1) as usize;
-                let start = pos + 5;
-                let Some(end) = start.checked_add(len).filter(|&e| e <= body_end) else {
-                    break 'batches;
+                let op = body[*pos];
+                let len = u32::from_le_bytes(body[*pos + 1..*pos + 5].try_into().expect("4 bytes"))
+                    as usize;
+                let start = *pos + 5;
+                let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
+                    return Err(committed_body_error(path, "a record runs past the body"));
                 };
-                let Some(t) = parse_nt_record(&bytes[start..end]) else {
-                    break 'batches;
+                // Accept only the defined WAL opcodes.
+                let insert = match op {
+                    Self::INSERT => true,
+                    Self::DELETE => false,
+                    other => {
+                        return Err(committed_body_error(
+                            path,
+                            &format!("record opcode {} is not insert or delete", other),
+                        ));
+                    }
                 };
-                batch_ops.push((op == Self::INSERT, t));
-                pos = end;
-            }
-            if batch_ops.len() != n_records {
-                break; // body record count disagreed with the header — corrupt
-            }
-            ops.extend(batch_ops);
-            good = trailer_end;
-        }
-        if good < bytes.len() {
-            let f = std::fs::OpenOptions::new().write(true).open(&path)?;
-            f.set_len(good as u64)?;
-            f.sync_data()?;
-        }
-        Ok(ops)
+                let Some(t) = parse_nt_record(&body[start..end]) else {
+                    return Err(committed_body_error(
+                        path,
+                        "a record is not one readable N-Triples statement",
+                    ));
+                };
+                *pos = end;
+                Ok((insert, t))
+            },
+        )
     }
 }
 
-/// (sq-ycle) One resolved redo-journal record: `(is_insert, slot, triple)` — an
-/// insert/delete flag, the graph slot (`None` = default graph, `Some` = that named graph) and the
-/// term-triple. The unit the parent-level [`TxnJournal`] commits and [`Graph::commit_txn`] takes.
+/// Decodes committed frames shared by both durable log formats.
 #[cfg(feature = "mmap")]
-type TxnRecord = (bool, Option<Term>, [Term; 3]);
+fn scan_committed_frames<T>(
+    path: &std::path::Path,
+    bytes: &[u8],
+    min_record_bytes: usize,
+    accept_magic: impl Fn(u32) -> std::io::Result<bool>,
+    mut decode_record: impl FnMut(u32, &[u8], &mut usize) -> std::io::Result<T>,
+) -> std::io::Result<(Vec<T>, usize)> {
+    let mut out: Vec<T> = Vec::new();
+    let mut good = 0usize; // end of the last fully-committed frame
+    while good < bytes.len() {
+        let bstart = good;
+        if bstart + 12 > bytes.len() {
+            break; // torn header
+        }
+        let rd =
+            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        let magic = rd(bstart);
+        if !accept_magic(magic)? {
+            break; // not a frame of this reader's format (corruption / torn tail)
+        }
+        let n_records = rd(bstart + 4) as usize;
+        let body_len = rd(bstart + 8) as usize;
+        let body_start = bstart + 12;
+        let Some(body_end) = body_start
+            .checked_add(body_len)
+            .filter(|&e| e <= bytes.len())
+        else {
+            break; // torn body
+        };
+        // Commit trailer: checksum (8) + marker (4).
+        let Some(trailer_end) = body_end.checked_add(12).filter(|&e| e <= bytes.len()) else {
+            break; // trailer not yet written — uncommitted frame
+        };
+        let stored_crc =
+            u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().expect("8 bytes"));
+        if rd(body_end + 8) != Wal::COMMIT_MARKER
+            || Wal::checksum(&bytes[bstart..body_end]) != stored_crc
+        {
+            break; // uncommitted / corrupt frame — discard the tail
+        }
+        let body = &bytes[body_start..body_end];
+        let max_records = body.len() / min_record_bytes;
+        if n_records > max_records {
+            return Err(committed_body_error(
+                path,
+                &format!(
+                    "it declares {} records, more than its {}-byte body can hold",
+                    n_records,
+                    body.len()
+                ),
+            ));
+        }
+        let mut frame: Vec<T> = Vec::new();
+        frame
+            .try_reserve(n_records)
+            .map_err(|e| std::io::Error::other(format!("{}: {}", path.display(), e)))?;
+        let mut pos = 0usize;
+        for _ in 0..n_records {
+            frame.push(decode_record(magic, body, &mut pos)?);
+        }
+        if pos != body.len() {
+            return Err(committed_body_error(
+                path,
+                &format!("{} byte(s) follow the last record", body.len() - pos),
+            ));
+        }
+        // Reserve the aggregate output before extending it with this frame.
+        reserve_replay_output(&mut out, frame.len(), path)?;
+        out.extend(frame);
+        good = trailer_end;
+    }
+    Ok((out, good))
+}
+
+#[cfg(feature = "mmap")]
+fn reserve_replay_output<T>(
+    out: &mut Vec<T>,
+    additional: usize,
+    path: &std::path::Path,
+) -> std::io::Result<()> {
+    fault_point("reserve-output", path)?;
+    out.try_reserve(additional)
+        .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))
+}
+
+/// Reports a committed frame that cannot be decoded.
+#[cfg(feature = "mmap")]
+fn committed_body_error(path: &std::path::Path, why: &str) -> std::io::Error {
+    std::io::Error::other(format!(
+        "{}: a committed frame cannot be read back ({}); it was written by a different build and is not replayed",
+        path.display(),
+        why
+    ))
+}
+
+/// How log replay handles an absent file and whether it may truncate a torn tail.
+#[cfg(feature = "mmap")]
+#[derive(Clone, Copy)]
+enum LogReplay<'a> {
+    ReadOnly,
+    Writable,
+    /// The cell records a successful create probe for the containing directory.
+    WritableLazy(&'a std::cell::Cell<bool>),
+}
+
+/// Reads committed records and reports whether any committed bytes remain. Writable replay
+/// checks write access before reading and truncates a torn tail using the same descriptor.
+#[cfg(feature = "mmap")]
+fn read_log<T>(
+    path: &std::path::Path,
+    replay: LogReplay<'_>,
+    scan: impl FnOnce(&std::path::Path, &[u8]) -> std::io::Result<(Vec<T>, usize)>,
+) -> std::io::Result<(Vec<T>, bool)> {
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let writable = !matches!(replay, LogReplay::ReadOnly);
+    let create = matches!(replay, LogReplay::Writable);
+    if writable {
+        fault_point("replay-log-open-write", path)?;
+        options.write(true).create(create).truncate(false);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if !create && e.kind() == std::io::ErrorKind::NotFound => {
+            if let LogReplay::WritableLazy(checked) = replay {
+                if !checked.get() {
+                    fault_point("replay-log-create-probe", path)?;
+                    // An interruption can leave only an empty, valid log.
+                    let probe = options.create_new(true).open(path)?;
+                    drop(probe);
+                    std::fs::remove_file(path)?;
+                    checked.set(true);
+                }
+            }
+            return Ok((Vec::new(), false));
+        }
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let (ops, good) = scan(path, &bytes)?;
+    if writable && good < bytes.len() {
+        file.set_len(good as u64)?;
+        file.sync_data()?;
+    }
+    Ok((ops, good != 0))
+}
+
+/// Durable, refused, or ephemeral write state of a graph.
+#[cfg(feature = "mmap")]
+enum WriteState {
+    /// Directory-backed and writable: every batch is appended and fsynced to this log before it
+    /// is applied in memory.
+    Durable(Wal),
+    /// Previously durable write state, now refused until recovery.
+    Poisoned,
+    /// Independent in-memory state with overlay-only writes.
+    Ephemeral,
+}
+
+#[cfg(feature = "mmap")]
+impl WriteState {
+    /// This graph's log, when it is durable and writable.
+    fn log(&self) -> Option<&Wal> {
+        match self {
+            WriteState::Durable(w) => Some(w),
+            WriteState::Poisoned | WriteState::Ephemeral => None,
+        }
+    }
+
+    /// This graph's log for appending, when it is durable and writable.
+    fn log_mut(&mut self) -> Option<&mut Wal> {
+        match self {
+            WriteState::Durable(w) => Some(w),
+            WriteState::Poisoned | WriteState::Ephemeral => None,
+        }
+    }
+
+    /// The directory this graph is durably backed by, when it is durable and writable.
+    fn dir(&self) -> Option<std::path::PathBuf> {
+        self.log().map(|w| w.dir.clone())
+    }
+
+    /// Whether this graph is durable and writable (it holds a log).
+    fn is_durable(&self) -> bool {
+        matches!(self, WriteState::Durable(_))
+    }
+
+    /// The error a write gets in the `Poisoned` state, or `Ok(())` in the other two.
+    fn refuse_if_poisoned(&self, what: &str) -> Result<(), String> {
+        match self {
+            WriteState::Poisoned => Err(format!(
+                "{} refused: this graph lost its write-ahead log to a failed durable write; the store is frozen until it is reopened",
+                what
+            )),
+            WriteState::Durable(_) | WriteState::Ephemeral => Ok(()),
+        }
+    }
+}
+
+/// Shared durable-write and layout state for this graph tree.
+#[cfg(feature = "mmap")]
+struct TreeState {
+    /// Set by [`Graph::poison_txn`] and durable I/O failures; cleared only by reopening.
+    /// Atomic so a `&Graph` shared across threads can read it.
+    poisoned: std::sync::atomic::AtomicBool,
+    /// Replacement generations indexed by directory path.
+    layout: std::sync::Mutex<LayoutLog>,
+    /// Reentrant exclusion for durable operations throughout a graph tree.
+    writer: WriterPermit,
+    checkpoint: std::sync::Mutex<checkpoint::Pending>,
+    group: std::sync::Mutex<Option<group::Group>>,
+    // Keep ordinary journal/WAL appends off the group mutex.
+    group_active: std::sync::atomic::AtomicBool,
+    materializing: std::sync::atomic::AtomicBool,
+    /// A base rewrite refused during validation preserves its recovery files through drop.
+    checkpoint_on_drop: std::sync::atomic::AtomicBool,
+}
+
+/// Tracks replacement generations by directory.
+///
+/// Recording one directory inserts one hash-map entry. Staleness checks inspect only
+/// a handle path and its ancestors. Whole-subtree swaps prune subsumed entries; ordinary
+/// slot removals do not scan the accumulated log.
+#[cfg(feature = "mmap")]
+#[derive(Default)]
+struct LayoutLog {
+    generation: u64,
+    replaced: std::collections::HashMap<std::path::PathBuf, u64>,
+}
+
+#[cfg(feature = "mmap")]
+impl LayoutLog {
+    fn prune_descendants(&mut self, dir: &std::path::Path) {
+        self.replaced.retain(|path, _| {
+            #[cfg(test)]
+            layout_cost::prune_visit();
+            path == dir || !path.starts_with(dir)
+        });
+    }
+}
+
+#[cfg(feature = "mmap")]
+impl TreeState {
+    /// Fresh tree state, poisoned by nothing. Used for an in-memory graph, for a
+    /// [`fork`](Graph::fork)/[`snapshot`](Graph::snapshot), and for the root of a newly-opened
+    /// durable tree (whose named graphs are then given the same `Arc` by
+    /// `Graph::share_tree`).
+    fn detached() -> std::sync::Arc<TreeState> {
+        std::sync::Arc::new(TreeState {
+            poisoned: std::sync::atomic::AtomicBool::new(false),
+            layout: std::sync::Mutex::new(LayoutLog::default()),
+            writer: WriterPermit::new(),
+            checkpoint: std::sync::Mutex::new(checkpoint::Pending::default()),
+            group: std::sync::Mutex::new(None),
+            group_active: std::sync::atomic::AtomicBool::new(false),
+            materializing: std::sync::atomic::AtomicBool::new(false),
+            checkpoint_on_drop: std::sync::atomic::AtomicBool::new(true),
+        })
+    }
+
+    /// The tree's current layout generation — the stamp a handle opened now carries.
+    fn generation(&self) -> u64 {
+        self.layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    fn record_replacement(&self, dir: &std::path::Path) -> u64 {
+        let mut log = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+        log.generation += 1;
+        let generation = log.generation;
+        #[cfg(test)]
+        layout_cost::replacement();
+        log.replaced.insert(dir.to_path_buf(), generation);
+        generation
+    }
+
+    fn record_tree_replacement(&self, dir: &std::path::Path) -> u64 {
+        let generation = self.record_replacement(dir);
+        let mut log = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+        log.prune_descendants(dir);
+        generation
+    }
+
+    /// Returns the replaced directory at or above `dir` recorded after `since`.
+    /// Ancestor lookups depend on path depth rather than the accumulated log size.
+    fn replaced_since(
+        &self,
+        dir: &std::path::Path,
+        since: u64,
+    ) -> Option<(std::path::PathBuf, u64)> {
+        let log = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+        if log.replaced.is_empty() {
+            return None;
+        }
+        dir.ancestors().find_map(|ancestor| {
+            log.replaced
+                .get(ancestor)
+                .filter(|at| **at > since)
+                .map(|at| (ancestor.to_path_buf(), *at))
+        })
+    }
+
+    /// Take the tree's writer permit, blocking while another THREAD holds it and admitting a
+    /// nested take by the thread that already holds it.
+    fn write_permit(&self) -> WriterGuard<'_> {
+        self.writer.take()
+    }
+
+    fn poisoned(&self) -> bool {
+        self.poisoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn poison(&self) {
+        self.poisoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Allows one writer thread per graph tree, with reentrant access for that thread.
+#[cfg(feature = "mmap")]
+struct WriterPermit {
+    /// The thread holding the permit and how many times it has taken it, or `None` when free.
+    held: std::sync::Mutex<Option<(std::thread::ThreadId, u32)>>,
+    /// Signalled when the permit is released, so a waiting thread can take it.
+    freed: std::sync::Condvar,
+}
+
+#[cfg(feature = "mmap")]
+impl WriterPermit {
+    fn new() -> WriterPermit {
+        WriterPermit {
+            held: std::sync::Mutex::new(None),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    fn take(&self) -> WriterGuard<'_> {
+        let me = std::thread::current().id();
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match *held {
+                None => {
+                    *held = Some((me, 1));
+                    return WriterGuard { permit: self };
+                }
+                Some((owner, depth)) if owner == me => {
+                    *held = Some((owner, depth + 1));
+                    return WriterGuard { permit: self };
+                }
+                Some(_) => {
+                    held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        match *held {
+            Some((owner, depth)) if depth > 1 => *held = Some((owner, depth - 1)),
+            _ => {
+                *held = None;
+                self.freed.notify_one();
+            }
+        }
+    }
+}
+
+/// Holds the tree's writer permit until it is dropped.
+#[cfg(feature = "mmap")]
+struct WriterGuard<'a> {
+    permit: &'a WriterPermit,
+}
+
+#[cfg(feature = "mmap")]
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        self.permit.release();
+    }
+}
+
+/// (sq-ycle) One record of a redo-journal frame — the unit the parent-level redo
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TxnOp {
+    /// Add `triple` to the graph `slot` names.
+    Insert {
+        /// `None` = the default graph; `Some(name)` = that named graph.
+        slot: Option<Term>,
+        /// The triple to add.
+        triple: [Term; 3],
+    },
+    /// Remove `triple` from the graph `slot` names (a no-op if absent — set semantics).
+    Delete {
+        /// `None` = the default graph; `Some(name)` = that named graph.
+        slot: Option<Term>,
+        /// The triple to remove.
+        triple: [Term; 3],
+    },
+    /// The named graph exists after this frame (find-or-create on replay).
+    Create(Term),
+    /// The named graph does not exist after this frame (no-op-on-absent on replay).
+    Drop(Term),
+}
 
 /// (sq-ycle) Serialise a journal SLOT — the graph a record targets — into `buf`.
 /// A named slot reuses the manifest's [`encode_graph_name`] (kind 0 NamedNode / 1 BlankNode);
 /// the DEFAULT graph (`None`) gets a distinct marker byte (kind 2, no payload) so [`decode_slot`]
 /// can tell "default graph" apart from "named graph" unambiguously on replay.
 #[cfg(feature = "mmap")]
-fn encode_slot(buf: &mut Vec<u8>, slot: &Option<Term>) {
+fn encode_slot(buf: &mut Vec<u8>, slot: &Option<Term>) -> std::io::Result<()> {
     match slot {
         Some(name) => encode_graph_name(buf, name),
         // Default-graph marker: kind 2, no length/value (kinds 0/1 are NamedNode/BlankNode).
-        None => buf.push(2),
+        None => {
+            buf.push(2);
+            Ok(())
+        }
     }
 }
 
@@ -4253,186 +8726,379 @@ fn decode_slot(bytes: &[u8], pos: usize) -> Result<(Option<Term>, usize), String
     }
 }
 
-/// (sq-ycle) A parent-level REDO JOURNAL — the single durable COMMIT POINT for a
-/// whole multi-operation SPARQL UPDATE body — at `dir/txn.log`, a sibling of the per-graph [`Wal`].
+/// The parent-level redo journal (`txn.log`) is the commit point for an atomic
+/// multi-operation update. A group concatenates complete frames into one write and
+/// data sync; singleton updates use the same writer. Individual frames remain the
+/// recovery units: a failed group sync may leave a prefix of unacknowledged frames.
+/// Materialization is visible in memory inside a group, but all WAL bytes are buffered
+/// until that sync succeeds.
+/// The first append also completes [`sync_log_entry`]. During
+/// materialization, WAL frames are appended without syncing and named-layout changes
+/// are retained in the shared tree until checkpoint. Direct writes checkpoint first
+/// and retain their own WAL sync, preserving order with earlier journal frames.
 ///
-/// The problem it fixes: a multi-op body like `DROP SILENT GRAPH <r> ; INSERT DATA { GRAPH <r> ... ;
-/// GRAPH <parent> ldp:contains <r> }` materialises through [`apply_effects`] as N independent
-/// `apply_delta` calls across DIFFERENT files (the `<r>` per-graph `wal.log`, the `<parent>`
-/// per-graph `wal.log`, the `named.bin` manifest), each fsync'd on its own. A crash between them
-/// leaves a PARTIAL durable write (parent containment present but child graph missing, or vice
-/// versa). This journal records the WHOLE resolved per-slot quad-delta of one `apply_effects` call
-/// as ONE framed, checksummed, single-`sync_data()` frame. That single fsync is THE commit point;
-/// the per-graph WAL appends still happen but are now materialisation, not the commit point.
+/// [`Graph::finish_txn`] retains frames between updates. A checkpoint syncs dirty WALs,
+/// persists new empty slot bases plus their WALs, and durably publishes named manifests
+/// before truncating and syncing the journal. Checkpoints run at
+/// [`checkpoint::JOURNAL_CHECKPOINT_BYTES`], before base rewrites or saves, on explicit
+/// [`Graph::clear_txn`] / [`Graph::close`], on clean drop, and after recovery. Failed
+/// syncs freeze the shared tree; the failed descriptor is never synced again.
+/// Staging validation refusals preserve logs through drop; a successful write or explicit checkpoint
+/// restores normal close behavior. A failed journal-truncation sync preserves whole frames
+/// by atomic fresh-file publication, without reusing the failed descriptor.
 ///
-/// On [`open`](Graph::open), AFTER the per-graph WALs are replayed, any committed `txn.log` frame
-/// is replayed idempotently and then the journal is truncated. (Copilot #135) The redo
-/// goes through the DURABLE [`apply_delta`](Graph::apply_delta) (WAL-logged + fsync'd), NOT the
-/// in-memory-only `apply_delta_mem`, and the truncation happens only AFTER every record is durably
-/// in a per-graph WAL — so a record that lived ONLY in `txn.log` (the crash-after-commit /
-/// before-materialisation window) is moved into durable storage on recovery and survives the NEXT
-/// restart, instead of being applied in-memory once and then erased by the truncation. Idempotency
-/// holds because [`apply_delta`](Graph::apply_delta) replays with set semantics (re-inserting a
-/// present triple / deleting an absent one is a no-op) and [`ensure_named`](Graph::ensure_named) is
-/// find-or-create — so re-applying records the per-graph WALs already materialised changes nothing.
+/// Recovery replays all retained frames in order over independent WAL prefixes. For
+/// each triple, the last insert/delete in the retained sequence determines membership,
+/// regardless of which earlier writes survived. CREATE preserves an existing graph;
+/// DROP removes its entire incarnation. After a DROP, every triple in a later incarnation
+/// comes from a subsequent journal insert. Thus a replayed DROP may discard a WAL ahead
+/// of that frame without losing state: later frames reconstruct the final incarnation.
+/// Monotonic slot allocation never reuses the removed directory. The same argument
+/// applies when recovery itself is interrupted; the journal remains until checkpoint.
 ///
-/// Frame layout (byte-identical write+fsync discipline to [`Wal::append_batch`]):
+/// Frame layout (the same framing discipline as [`Wal::append_batch`]):
 ///
 /// ```text
 /// [TXN_MAGIC u32][n_records u32][body_len u32]   <- header
-/// <body_len bytes of records>                     <- each: [op u8][slot ...][nt_len u32][N-Triples]
+/// <body_len bytes of records>                     <- data:      [op u8][slot ...][nt_len u32][N-Triples]
+///                                                 <- existence: [op u8][slot ...]
 /// [checksum u64][COMMIT_MARKER u32]               <- commit trailer (written last)
 /// ```
+///
+/// (sq-ycle) A record is a DATA change (`INSERT`/`DELETE`, carrying a triple) or a
+/// GRAPH-EXISTENCE change (`CREATE`/`DROP`, carrying only its named slot) — see [`TxnOp`]. The
+/// existence records are why the frame magic is `WTX2`; a `WTX1` frame written by an older build
+/// is still replayed, with data records only.
 ///
 /// where a record's SLOT is [`encode_slot`]'s `[kind u8]( [len u32][value] )?` and the triple is
 /// the N-Triples line + `u32` length, exactly as [`Wal::push_record`] frames it (so the same
 /// [`parse_nt_record`] decodes it). The FNV-1a [`Wal::checksum`] over header+body plus the trailing
-/// [`Wal::COMMIT_MARKER`] form the commit point: [`replay`](TxnJournal::replay) applies only frames
-/// whose trailer is present AND whose checksum matches, and truncates at the first torn/corrupt
-/// frame — so a torn frame is discarded WHOLE, never partially applied.
+/// [`Wal::COMMIT_MARKER`] form the commit point: [`read`](TxnJournal::read) applies only frames
+/// whose trailer is present AND whose checksum matches. Writable replay truncates at the first
+/// torn frame, so a partial frame is never applied.
 #[cfg(feature = "mmap")]
 struct TxnJournal {
-    file: std::fs::File,
+    needs_entry_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The store directory this journal belongs to — needed to announce the journal's format to
+    /// older binaries (see [`TxnJournal::mark_store_format`]).
+    dir: std::path::PathBuf,
+    /// Set when an append, or the materialisation after one, failed: the journal may then
+    /// hold a frame reported as failed, so it takes no further frame, and keeps what it holds,
+    /// until reopened.
+    poisoned: bool,
+    /// Whether this handle has already confirmed the store's format marker covers `WTX2`
+    /// frames, so the check costs one read per handle rather than one per commit.
+    format_marked: bool,
 }
 
 #[cfg(feature = "mmap")]
 impl TxnJournal {
     const INSERT: u8 = 0;
     const DELETE: u8 = 1;
-    /// Frame magic ("WTX1" little-endian) — distinct from `Wal::BATCH_MAGIC` so a `txn.log` frame
-    /// can never be mistaken for a `wal.log` batch (and vice versa) on a misdirected read.
-    const TXN_MAGIC: u32 = 0x31_58_54_57;
+    /// Named-graph existence opcodes carry a named slot and no triple payload.
+    const CREATE: u8 = 2;
+    const DROP: u8 = 3;
+    /// Current transaction-frame magic (`WTX2`), distinct from per-graph WAL frames.
+    const TXN_MAGIC: u32 = 0x32_58_54_57;
+    /// Previous transaction-frame magic (`WTX1`), retained for reading existing journals.
+    const TXN_MAGIC_V1: u32 = 0x31_58_54_57;
+    /// Shared transaction-frame magic prefix (`WTX`) used to recognize format versions.
+    const TXN_MAGIC_FAMILY: u32 = 0x00_58_54_57;
 
     fn path(dir: &std::path::Path) -> std::path::PathBuf {
         dir.join("txn.log")
     }
 
+    #[cfg(test)]
     fn open(dir: &std::path::Path) -> std::io::Result<TxnJournal> {
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(Self::path(dir))?;
-        Ok(TxnJournal { file })
+        open_log(&Self::path(dir))?;
+        Ok(Self::new(dir, false))
+    }
+
+    fn new(dir: &std::path::Path, format_marked: bool) -> TxnJournal {
+        TxnJournal {
+            needs_entry_sync: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            dir: dir.to_path_buf(),
+            poisoned: false,
+            format_marked,
+        }
+    }
+
+    /// Updates store metadata before this handle writes its first current-format frame.
+    fn mark_store_format(&mut self) -> std::io::Result<()> {
+        if self.format_marked {
+            return Ok(());
+        }
+        let meta = self.dir.join("dict-meta.bin");
+        let mut bytes = match std::fs::read(&meta) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(std::io::Error::other(format!(
+                    "atomic UPDATE refused: {} is on the legacy single-file dict.bin layout, which carries no format version an older build would refuse, so a journal frame written here could be truncated by one; re-save the store with this build to migrate it",
+                    self.dir.display()
+                )));
+            }
+            // Propagate metadata inspection errors.
+            Err(e) => return Err(e),
+        };
+        if bytes.len() < 8
+            || u32::from_le_bytes(bytes[0..4].try_into().expect("4 bytes")) != dict::DICT_META_MAGIC
+        {
+            return Err(std::io::Error::other(format!(
+                "atomic UPDATE refused: {} is not a readable dictionary header, so the store's format version cannot be marked",
+                meta.display()
+            )));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().expect("4 bytes"));
+        if version == dict::DICT_META_VERSION {
+            self.format_marked = true;
+            return Ok(());
+        }
+        bytes[4..8].copy_from_slice(&dict::DICT_META_VERSION.to_le_bytes());
+        write_fresh(&meta, &bytes)?;
+        self.format_marked = true;
+        Ok(())
     }
 
     /// Frames `records` (each `(is_insert, slot, triple)`) into ONE checksummed frame and fsyncs —
-    /// THE single commit point for one `apply_effects` body. A crash mid-append leaves an
-    /// uncommitted tail that [`replay`](Self::replay) discards entirely. An empty record set is a
-    /// no-op (an UPDATE that resolves to no data change carries no atomicity obligation).
-    fn append(&mut self, records: &[TxnRecord]) -> std::io::Result<()> {
-        use std::io::Write;
+    /// the commit point for one `apply_effects` body, including entry sync on the first append.
+    /// A crash mid-append leaves an uncommitted tail that [`read`](Self::read) discards
+    /// entirely. An empty record set is a no-op (an UPDATE that resolves to no data change
+    /// carries no atomicity obligation).
+    fn append(&mut self, records: &[TxnOp]) -> std::io::Result<()> {
+        let buf = self.frame(records)?;
+        let written = Self::write_frames(&Self::path(&self.dir), &self.needs_entry_sync, &buf);
+        if written.is_err() {
+            self.poisoned = true;
+        }
+        written
+    }
+
+    fn frame(&mut self, records: &[TxnOp]) -> std::io::Result<Vec<u8>> {
+        if self.poisoned {
+            return Err(std::io::Error::other("txn journal refused: reopen the graph"));
+        }
         if records.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let too_big = |what: &str, n: usize| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "txn journal frame refused: {} is {}, which does not fit the on-disk u32 field",
+                    what, n
+                ),
+            )
+        };
+        let n_records =
+            u32::try_from(records.len()).map_err(|_| too_big("the record count", records.len()))?;
+        // The store's format marker must say `WTX2` before the first such frame is on disk.
+        self.mark_store_format()?;
         let mut body = Vec::new();
-        for (insert, slot, t) in records {
-            let op = if *insert { Self::INSERT } else { Self::DELETE };
+        for record in records {
+            // A graph-existence record is `[op][slot]` and stops there; a data record adds the
+            // triple as N-Triples + u32 length — byte-identical to `Wal::push_record`'s line form
+            // (minus the op byte, written before the slot), so the same `parse_nt_record` decodes
+            // it on replay.
+            let (op, slot, triple) = match record {
+                TxnOp::Insert { slot, triple } => (Self::INSERT, slot.clone(), Some(triple)),
+                TxnOp::Delete { slot, triple } => (Self::DELETE, slot.clone(), Some(triple)),
+                TxnOp::Create(name) => (Self::CREATE, Some(name.clone()), None),
+                TxnOp::Drop(name) => (Self::DROP, Some(name.clone()), None),
+            };
             body.push(op);
-            encode_slot(&mut body, slot);
-            // The triple as N-Triples + u32 length — byte-identical to `Wal::push_record`'s line
-            // form (minus the op byte, which we wrote before the slot above), so the same
-            // `parse_nt_record` decodes it on replay.
-            let line = format!("{} {} {} .\n", t[0], t[1], t[2]);
-            body.extend_from_slice(&(line.len() as u32).to_le_bytes());
-            body.extend_from_slice(line.as_bytes());
+            encode_slot(&mut body, &slot)?;
+            if let Some(t) = triple {
+                // Validate triple positions before writing the frame.
+                validate_triple_positions(t)?;
+                let line = format!("{} {} {} .\n", t[0], t[1], t[2]);
+                let len = u32::try_from(line.len())
+                    .map_err(|_| too_big("a triple record", line.len()))?;
+                body.extend_from_slice(&len.to_le_bytes());
+                body.extend_from_slice(line.as_bytes());
+            }
         }
+        let body_len =
+            u32::try_from(body.len()).map_err(|_| too_big("the frame body", body.len()))?;
         let mut buf = Vec::with_capacity(body.len() + 24);
         buf.extend_from_slice(&Self::TXN_MAGIC.to_le_bytes());
-        buf.extend_from_slice(&(records.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&n_records.to_le_bytes());
+        buf.extend_from_slice(&body_len.to_le_bytes());
         buf.extend_from_slice(&body);
         // Checksum covers header + body; the commit marker is appended AFTER it so a torn write
         // can't produce a valid-looking trailer (identical discipline to `Wal::append_batch`).
         let crc = Wal::checksum(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
         buf.extend_from_slice(&Wal::COMMIT_MARKER.to_le_bytes());
-        self.file.write_all(&buf)?;
-        self.file.sync_data()
+        Ok(buf)
+    }
+
+    fn write_frames(
+        path: &std::path::Path,
+        needs_entry_sync: &std::sync::atomic::AtomicBool,
+        buf: &[u8],
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut file = open_log(path)?;
+        // Test-only partial-frame append failure.
+        #[cfg(test)]
+        if let Some(drop_tail) = io_fault::take(&io_fault::JOURNAL_DROP_TAIL) {
+            let keep = buf.len().saturating_sub(drop_tail);
+            let partial = file
+                .write_all(&buf[..keep])
+                .and_then(|()| file.sync_data());
+            partial?;
+            return Err(std::io::Error::other(
+                "injected txn journal append fault: a partial frame is on disk",
+            ));
+        }
+        file.write_all(buf)?;
+        sync_log_data(&file, path)?;
+        sync_log_entry(&file, path, needs_entry_sync)
+    }
+
+    /// Whether an append failed, so the journal takes no further frame.
+    fn poisoned(&self) -> bool {
+        self.poisoned
     }
 
     /// Empties the journal (after its frame has been materialised into the per-graph state).
+    /// Refused once an append or a materialisation failed: its frame is kept for the reopen.
+    #[cfg(test)]
     fn truncate(&mut self) -> std::io::Result<()> {
-        self.file.set_len(0)?;
-        self.file.sync_data()
+        if self.poisoned {
+            return Err(std::io::Error::other(
+                "txn journal kept: an earlier commit failed; reopen the graph",
+            ));
+        }
+        truncate_log(&mut open_log(&Self::path(&self.dir))?)?;
+        fault_point("journal-truncated", &self.dir)
     }
 
-    /// Reads `dir`'s journal into `(is_insert, slot, triple)` records in append order, frame by
-    /// frame. Only fully-COMMITTED frames (intact header + body + matching checksum + commit
-    /// marker) are returned; the file is TRUNCATED at the start of the first incomplete/corrupt
-    /// frame — the torn tail of an interrupted append — so a partial frame is NEVER partially
-    /// applied. EXACT clone of [`Wal::replay`]'s torn-tail logic, extended with the per-record slot.
-    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<TxnRecord>> {
-        let path = Self::path(dir);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
-        };
-        let mut ops = Vec::new();
-        let mut good = 0usize; // end of the last fully-committed frame
-        'frames: while good < bytes.len() {
-            let bstart = good;
-            // Header: magic + n_records + body_len (12 bytes).
-            if bstart + 12 > bytes.len() {
-                break; // torn header
-            }
-            let rd = |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
-            if rd(bstart) != Self::TXN_MAGIC {
-                break; // not a txn frame (corruption / torn tail)
-            }
-            let n_records = rd(bstart + 4) as usize;
-            let body_len = rd(bstart + 8) as usize;
-            let body_start = bstart + 12;
-            let Some(body_end) = body_start.checked_add(body_len).filter(|&e| e <= bytes.len()) else {
-                break; // torn body
-            };
-            // Commit trailer: checksum (8) + marker (4).
-            let Some(trailer_end) = body_end.checked_add(12).filter(|&e| e <= bytes.len()) else {
-                break; // trailer not yet written — uncommitted frame
-            };
-            let stored_crc = u64::from_le_bytes(bytes[body_end..body_end + 8].try_into().expect("8 bytes"));
-            let marker = rd(body_end + 8);
-            if marker != Wal::COMMIT_MARKER || Wal::checksum(&bytes[bstart..body_end]) != stored_crc {
-                break; // uncommitted / corrupt frame — discard the tail
-            }
-            // The frame is committed: parse its records. A parse failure here means a
-            // committed-but-corrupt body — treat it as a torn tail and stop, conservatively.
-            let mut pos = body_start;
-            let mut frame_ops = Vec::with_capacity(n_records);
-            for _ in 0..n_records {
-                if pos >= body_end {
-                    break 'frames;
-                }
-                let op = bytes[pos];
-                pos += 1;
-                let Ok((slot, after_slot)) = decode_slot(&bytes[..body_end], pos) else {
-                    break 'frames;
-                };
-                pos = after_slot;
-                if pos + 4 > body_end {
-                    break 'frames;
-                }
-                let len = rd(pos) as usize;
-                let start = pos + 4;
-                let Some(end) = start.checked_add(len).filter(|&e| e <= body_end) else {
-                    break 'frames;
-                };
-                let Some(t) = parse_nt_record(&bytes[start..end]) else {
-                    break 'frames;
-                };
-                frame_ops.push((op == Self::INSERT, slot, t));
-                pos = end;
-            }
-            if frame_ops.len() != n_records {
-                break; // body record count disagreed with the header — corrupt
-            }
-            ops.extend(frame_ops);
-            good = trailer_end;
-        }
-        if good < bytes.len() {
-            let f = std::fs::OpenOptions::new().write(true).open(&path)?;
-            f.set_len(good as u64)?;
-            f.sync_data()?;
-        }
-        Ok(ops)
+    #[cfg(test)]
+    fn replay(dir: &std::path::Path) -> std::io::Result<Vec<TxnOp>> {
+        Ok(Self::read(dir, LogReplay::WritableLazy(&std::cell::Cell::new(false)))?.0)
     }
+
+    /// Reads committed journal operations in append order. Writable replay truncates the
+    /// torn tail of an interrupted append.
+    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<(Vec<TxnOp>, bool)> {
+        read_log(&Self::path(dir), replay, Self::scan)
+    }
+
+    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<TxnOp>, usize)> {
+        scan_committed_frames(
+            path,
+            bytes,
+            2,
+            |magic| {
+                if magic == Self::TXN_MAGIC || magic == Self::TXN_MAGIC_V1 {
+                    return Ok(true);
+                }
+                if magic & 0x00FF_FFFF == Self::TXN_MAGIC_FAMILY {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "{}: redo-journal frame format {:?} was written by a newer build and cannot be replayed; nothing was changed",
+                            path.display(),
+                            String::from_utf8_lossy(&magic.to_le_bytes())
+                        ),
+                    ));
+                }
+                Ok(false)
+            },
+            |magic, body, pos| {
+                let existence_ops_allowed = magic == Self::TXN_MAGIC;
+                if *pos >= body.len() {
+                    return Err(committed_body_error(
+                        path,
+                        "a record header runs past the body",
+                    ));
+                }
+                let op = body[*pos];
+                let (slot, after_slot) =
+                    decode_slot(body, *pos + 1).map_err(|m| committed_body_error(path, &m))?;
+                *pos = after_slot;
+                // Existence records require a named slot and the current frame format.
+                if op == Self::CREATE || op == Self::DROP {
+                    let Some(name) = slot.filter(|_| existence_ops_allowed) else {
+                        return Err(committed_body_error(
+                            path,
+                            "a graph-existence record has no named graph, or appears in a frame format without existence records",
+                        ));
+                    };
+                    return Ok(if op == Self::CREATE {
+                        TxnOp::Create(name)
+                    } else {
+                        TxnOp::Drop(name)
+                    });
+                }
+                let insert = match op {
+                    Self::INSERT => true,
+                    Self::DELETE => false,
+                    other => {
+                        return Err(committed_body_error(
+                            path,
+                            &format!(
+                                "record opcode {} is not insert, delete, create or drop",
+                                other
+                            ),
+                        ));
+                    }
+                };
+                if *pos + 4 > body.len() {
+                    return Err(committed_body_error(
+                        path,
+                        "a record length runs past the body",
+                    ));
+                }
+                let len =
+                    u32::from_le_bytes(body[*pos..*pos + 4].try_into().expect("4 bytes")) as usize;
+                let start = *pos + 4;
+                let Some(end) = start.checked_add(len).filter(|&e| e <= body.len()) else {
+                    return Err(committed_body_error(path, "a record runs past the body"));
+                };
+                let Some(triple) = parse_nt_record(&body[start..end]) else {
+                    return Err(committed_body_error(
+                        path,
+                        "a record is not one readable N-Triples statement",
+                    ));
+                };
+                *pos = end;
+                Ok(if insert {
+                    TxnOp::Insert { slot, triple }
+                } else {
+                    TxnOp::Delete { slot, triple }
+                })
+            },
+        )
+    }
+}
+
+/// Validates RDF triple positions before writing a durable record.
+#[cfg(feature = "mmap")]
+fn validate_triple_positions(t: &[Term; 3]) -> std::io::Result<()> {
+    let refuse = |position: &str, term: &Term, allowed: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "durable write refused: {} is not a valid RDF {} ({} are allowed), so the record could not be read back from the log",
+                term, position, allowed
+            ),
+        )
+    };
+    match &t[0] {
+        Term::NamedNode(_) | Term::BlankNode(_) => {}
+        other => return Err(refuse("subject", other, "IRIs and blank nodes")),
+    }
+    match &t[1] {
+        Term::NamedNode(_) => {}
+        other => return Err(refuse("predicate", other, "IRIs")),
+    }
+    Ok(())
 }
 
 /// Parses one WAL record body (a single N-Triples statement) into its term triple.
@@ -4440,7 +9106,15 @@ impl TxnJournal {
 fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
     let mut it = NTriplesParser::new().for_slice(bytes);
     let t = it.next()?.ok()?;
-    Some([subject_term(&t.subject), Term::NamedNode(t.predicate), t.object])
+    // A triple record must contain exactly one complete statement.
+    if it.next().is_some() {
+        return None;
+    }
+    Some([
+        subject_term(&t.subject),
+        Term::NamedNode(t.predicate),
+        t.object,
+    ])
 }
 
 /// The numeric-value cache for a dictionary: `numerics[id-1]` is the f64 value of term
@@ -4488,10 +9162,10 @@ fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
     use std::io::Write;
     // SAFETY: reinterpret the contiguous f64 cache as bytes for writing.
     let bytes = unsafe { std::slice::from_raw_parts(nums.as_ptr().cast::<u8>(), std::mem::size_of_val(nums)) };
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
     w.write_all(&NUMERICS_MAGIC)?;
     w.write_all(bytes)?;
-    w.flush()
+    commit_fresh(w)
 }
 
 /// (sq-7ph8) STREAM-writes the dense `numerics-v3.bin` (the header, `n` f64, the
@@ -4507,11 +9181,13 @@ fn write_numerics(path: &std::path::Path, nums: &[f64]) -> std::io::Result<()> {
 #[cfg(feature = "mmap")]
 fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std::io::Result<()> {
     use std::io::Write;
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
     w.write_all(&NUMERICS_MAGIC)?;
     const BLOCK: usize = 1 << 16; // ids per flush (512 KiB of f64)
     let mut buf: Vec<f64> = Vec::with_capacity(BLOCK.min(n));
-    let flush = |w: &mut std::io::BufWriter<std::fs::File>, buf: &mut Vec<f64>| -> std::io::Result<()> {
+    let flush = |w: &mut std::io::BufWriter<FreshFile>,
+                 buf: &mut Vec<f64>|
+     -> std::io::Result<()> {
         // SAFETY: reinterpret the contiguous f64 block as bytes for writing. (sq-7ph8)
         // - `buf` is a live `Vec<f64>` of `buf.len()` initialised elements; `size_of_val(&buf[..])`
         //   = `len * 8` covers exactly that contiguous, fully-initialised region (no over-read).
@@ -4538,7 +9214,7 @@ fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std
     if !buf.is_empty() {
         flush(&mut w, &mut buf)?;
     }
-    w.flush()
+    commit_fresh(w)
 }
 
 /// (sq-7ph8) STREAM-writes the dense `temporals-v4.bin` (`n` little-endian f64
@@ -4555,12 +9231,14 @@ fn stream_write_numerics(path: &std::path::Path, n: usize, num: &NumData) -> std
 #[cfg(feature = "mmap")]
 fn stream_write_temporals(path: &std::path::Path, n: usize, temp: &TempData) -> std::io::Result<()> {
     use std::io::Write;
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut w = std::io::BufWriter::new(FreshFile::create(path)?);
     const BLOCK: usize = 1 << 16;
     // Pass 1: the f64 instant column (NaN for non-temporal ids — temp_flag 0 carries the
     // "not temporal" decode, so the instant value of a flag-0 cell is irrelevant on read).
     let mut fbuf: Vec<f64> = Vec::with_capacity(BLOCK.min(n));
-    let flush_f = |w: &mut std::io::BufWriter<std::fs::File>, buf: &mut Vec<f64>| -> std::io::Result<()> {
+    let flush_f = |w: &mut std::io::BufWriter<FreshFile>,
+                   buf: &mut Vec<f64>|
+     -> std::io::Result<()> {
         // SAFETY: reinterpret the contiguous f64 instant block as bytes for writing. (sq-7ph8)
         // Same invariants as `stream_write_numerics::flush`: `size_of_val(&buf[..]) = len*8` views
         // exactly the live, initialised `Vec<f64>` region; `u8` has align 1 so no misalignment;
@@ -4594,7 +9272,7 @@ fn stream_write_temporals(path: &std::path::Path, n: usize, temp: &TempData) -> 
     if !gbuf.is_empty() {
         w.write_all(&gbuf)?;
     }
-    w.flush()
+    commit_fresh(w)
 }
 
 fn subject_term(s: &oxrdf::NamedOrBlankNode) -> Term {
@@ -4962,8 +9640,8 @@ fn compress_perm_file_in_place(path: &std::path::Path) -> Result<(), String> {
     // non-unix stub has no Drop impl, hence the allow).
     #[allow(clippy::drop_non_drop)]
     drop(map);
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+    publish_rename(&tmp, path).map_err(|e| e.to_string())?;
+    fsync_dir(path.parent().unwrap_or_else(|| std::path::Path::new("."))).map_err(|e| e.to_string())
 }
 
 /// Interns a parsed block's partial dicts into the sharded dict and appends the block's
@@ -8258,7 +12936,10 @@ mod tests {
 
         // Every reopened named graph must carry its OWN per-graph WAL (durable updates).
         for (_, sub) in &g2.named {
-            assert!(sub.wal.is_some(), "reopened named graph lacks its own WAL");
+            assert!(
+                sub.wal.is_durable(),
+                "reopened named graph lacks its own WAL"
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -8444,7 +13125,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("sparq_unversioned_numerics_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         g.save(&dir).unwrap();
-        assert!(matches!(Graph::open(&dir).unwrap().numerics, NumData::Mapped(..)), "a current cache is mapped");
+        assert!(matches!(backing::with_threshold(0, || Graph::open(&dir)).unwrap().numerics, NumData::Mapped(..)), "a current cache is mapped when forced");
 
         // Rewrite the numerics cache exactly as the pre-header layout stored it: `n` native f64, the
         // float valued at the nearest f64 of its lexical (`0.1`, not `0.1f32`).
@@ -8461,7 +13142,7 @@ mod tests {
         let dir2 = dir.with_extension("resaved");
         std::fs::remove_dir_all(&dir2).ok();
         g2.save(&dir2).unwrap();
-        let g3 = Graph::open(&dir2).unwrap();
+        let g3 = backing::with_threshold(0, || Graph::open(&dir2)).unwrap();
         assert!(matches!(g3.numerics, NumData::Mapped(..)));
         assert_eq!(g3.numeric_value(fid), Some(f64::from(0.1f32)));
         drop((g2, g3));
@@ -8527,7 +13208,7 @@ mod tests {
         let g = Graph::load_str(&nt, "ntriples").unwrap();
         let dir = std::env::temp_dir().join(format!("sparq_mmap_test_{}", std::process::id()));
         g.save(&dir).unwrap();
-        let g2 = Graph::open(&dir).unwrap();
+        let g2 = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
         assert_eq!(g.len(), g2.len());
         assert_eq!(g.dict.len(), g2.dict.len());
         let dump = |gg: &Graph| {
@@ -8972,7 +13653,10 @@ mod tests {
         // The prior dataset's on-disk artefacts must STILL be present and still open losslessly.
         assert!(ext_dir.join("named.bin").exists(), "manifest was destroyed before format check");
         assert!(ext_dir.join("named").exists(), "named subtree was destroyed before format check");
-        assert!(!ext_dir.join("quads-spill").exists(), "a spill dir leaked from the rejected call");
+        let leaked = std::fs::read_dir(&ext_dir)
+            .unwrap()
+            .any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".sparq-"));
+        assert!(!leaked, "a spill dir leaked from the rejected call");
         let after = dump_quads(&Graph::open(&ext_dir).unwrap());
         assert_eq!(before, after, "existing dataset corrupted by a rejected-format call");
         std::fs::remove_dir_all(&base).ok();
@@ -9000,9 +13684,14 @@ mod tests {
 
         let res = Graph::build_external_quads(nq.as_bytes(), "nquads", &ext_dir, 64);
         assert!(res.is_err(), "a malformed quad stream must produce an Err");
+        let leaked: Vec<_> = std::fs::read_dir(&ext_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n.to_string_lossy().starts_with(".sparq-quads-spill-"))
+            .collect();
         assert!(
-            !ext_dir.join("quads-spill").exists(),
-            "spill dir leaked after a mid-build parse error"
+            leaked.is_empty(),
+            "spill dir leaked after a mid-build parse error: {leaked:?}"
         );
         std::fs::remove_dir_all(&base).ok();
     }
@@ -9164,7 +13853,8 @@ mod tests {
         // RDF 1.2 triple terms now build through the dict-spill path (sq-jvbr) and open.
         let tt = "<http://ex/r1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
                   <<( <http://ex/a> <http://ex/b> <http://ex/c> )>> .\n";
-        let tt_dir = dir.join("tt");
+        // Beside the refused build's directory (a store directory owns what is under it).
+        let tt_dir = dir.with_extension("tt");
         Graph::build_external_spill(tt.as_bytes(), "ntriples", &tt_dir, 64, &cfg)
             .expect("dict-spill build must now accept triple terms (sq-jvbr)");
         let tg = Graph::open(&tt_dir).unwrap();
@@ -9178,12 +13868,15 @@ mod tests {
 
         let nt = "<http://ex/a> <http://ex/p> <http://ex/b> .\n\
                   <http://ex/a> <http://ex/p> \"42\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
-        let ok_dir = dir.join("ok");
+        let ok_dir = dir.with_extension("ok");
         Graph::build_external_spill(nt.as_bytes(), "ntriples", &ok_dir, 64, &cfg).unwrap();
         // `Graph::open` mmaps the `dict-meta.bin` dictionary the spill build streams.
         let g = Graph::open(&ok_dir).unwrap();
         assert_eq!(g.len(), 2);
-        std::fs::remove_dir_all(&dir).ok();
+        drop((tg, g));
+        for d in [&tt_dir, &ok_dir, &dir] {
+            std::fs::remove_dir_all(d).ok();
+        }
     }
 
     /// (sq-jvbr) The DICT-SPILL external builder now interns RDF 1.2 triple terms
@@ -9977,8 +14670,8 @@ mod tests {
     }
 
     /// sq-lr2ii — `has_high_precision_decimal` is the engine's sargable-safety gate:
-    /// TRUE iff the graph holds an `xsd:decimal` with > 15 significant digits (an f64-inexact
-    /// value). Integers past 2^53, floats/doubles, and <=15-digit decimals do NOT set it.
+    /// Cached `xsd:decimal` values with > 15 significant digits set the guard.
+    /// Cached integers past 2^53, floats/doubles, and <=15-digit decimals do not.
     #[test]
     fn has_high_precision_decimal_flags_only_inexact_decimals() {
         let xsd_ = |ty: &str| format!("http://www.w3.org/2001/XMLSchema#{ty}");
@@ -10002,6 +14695,35 @@ mod tests {
         // NOT flagged: an empty / non-numeric graph.
         assert!(!build("\"hello\"").has_high_precision_decimal());
         assert!(!Graph::new().has_high_precision_decimal());
+    }
+
+    #[test]
+    fn has_high_precision_decimal_detects_uncached_exact_values() {
+        let huge = "340282366920938463463374607431768211456001";
+        for (value, datatype, expected) in [
+            (huge.to_owned(), "integer", true),
+            (format!("-{huge}"), "integer", true),
+            (format!("{huge}.5"), "decimal", true),
+            (format!("7.{}", "0".repeat(50)), "decimal", true),
+            (huge.to_owned(), "positiveInteger", true),
+            (huge.to_owned(), "nonNegativeInteger", true),
+            (format!("-{huge}"), "negativeInteger", true),
+            (format!("-{huge}"), "nonPositiveInteger", true),
+            ("0.1234567890123456789012345678901234567890123".to_owned(), "decimal", true),
+            (format!(" {huge}"), "integer", false),
+            (format!("{huge}.5"), "integer", false),
+            (huge.to_owned(), "byte", false),
+            (huge.to_owned(), "negativeInteger", false),
+            (huge.to_owned(), "string", false),
+            ("NaN".to_owned(), "double", false),
+        ] {
+            let data = format!("<http://ex/s> <http://ex/p> \"{value}\"^^<http://www.w3.org/2001/XMLSchema#{datatype}> .");
+            let graph = Graph::load_str(&data, "ntriples").unwrap();
+            let id = graph.iter_ids().next().unwrap()[2];
+            assert!(graph.numeric_value(id).is_none(), "fixture must miss the numeric cache");
+            assert_eq!(graph.has_high_precision_decimal(), expected, "{value}^^{datatype}");
+            assert_eq!(graph.has_high_precision_decimal(), expected, "memoised {value}^^{datatype}");
+        }
     }
 
     /// sq-lr2ii — the memoised flag must NOT go stale: inserting an f64-inexact
@@ -10049,7 +14771,7 @@ mod tests {
             g.apply_delta(&[], std::slice::from_ref(&removed)).unwrap();
             assert_eq!(g.len(), 2);
             assert_eq!(
-                g.high_precision_decimal.load(Relaxed),
+                g.high_precision_decimal.load(Relaxed) & 3,
                 1,
                 "delete, sparse={sparse}"
             );
@@ -10057,27 +14779,27 @@ mod tests {
             assert!(absent.iter().all(|term| g.id_of(term).is_some()));
             g.apply_delta(&[], &[absent]).unwrap();
             assert_eq!(g.len(), 2);
-            assert_eq!(g.high_precision_decimal.load(Relaxed), 1, "absent delete");
+            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "absent delete");
             g.apply_delta(&[removed], &[]).unwrap();
             assert_eq!(g.len(), 3);
             assert_eq!(
-                g.high_precision_decimal.load(Relaxed),
+                g.high_precision_decimal.load(Relaxed) & 3,
                 1,
                 "known reinsertion"
             );
             g.apply_delta(&[], &[]).unwrap();
-            assert_eq!(g.high_precision_decimal.load(Relaxed), 1, "empty delta");
+            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "empty delta");
             let inline = triple("urn:s", 999999);
             g.apply_delta(std::slice::from_ref(&inline), &[]).unwrap();
             assert_eq!(g.id_of(&inline[2]), Some(dict::INLINE_BASE + 999999));
             assert_eq!(g.dict.len(), d);
-            assert_eq!(g.high_precision_decimal.load(Relaxed), 1, "inline integer");
+            assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1, "inline integer");
             assert!(!g.has_high_precision_decimal());
         }
     }
 
     #[test]
-    fn has_high_precision_decimal_memo_invalidates_stored_growth() {
+    fn has_high_precision_decimal_memo_checks_stored_growth() {
         use std::sync::atomic::Ordering::Relaxed;
         for sparse in [false, true] {
             let mut g = Graph::load_str("@prefix : <urn:> . :s :p 7 .", "turtle").unwrap();
@@ -10102,17 +14824,90 @@ mod tests {
                 assert!(g.numeric_value(id).is_some(), "{lexical}");
                 assert_eq!(g.dict.term(id), triple[2]);
                 assert_eq!(
-                    g.high_precision_decimal.load(Relaxed),
-                    0,
+                    g.high_precision_decimal.load(Relaxed) & 3,
+                    if high_precision { 2 } else { 1 },
                     "growth: {lexical}"
                 );
                 assert_eq!(g.has_high_precision_decimal(), high_precision);
                 if high_precision {
                     g.apply_delta(&[], &[triple]).unwrap();
-                    assert_eq!(g.high_precision_decimal.load(Relaxed), 2, "sticky found");
+                    assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 2, "sticky found");
                     assert!(g.has_high_precision_decimal());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn has_high_precision_decimal_memo_scans_only_new_ids() {
+        for storage in ["dense", "sparse", "compressed"] {
+            let mut parent = Graph::load_str("<urn:s> <urn:p> 1.5 .", "turtle").unwrap();
+            match storage {
+                "sparse" => {
+                    parent.numerics = NumData::Sparse(
+                        (1..=parent.dict.len() as Id)
+                            .filter_map(|id| parent.numerics.lookup(id).map(|v| (id, v)))
+                            .collect(),
+                    );
+                }
+                "compressed" => parent = parent.into_compressed(),
+                _ => {}
+            }
+            precision_gate_cost::SCANNED.with(|count| count.set(0));
+            assert!(!parent.has_high_precision_decimal());
+            assert_eq!(
+                precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+                parent.dict.len(),
+                "initial scan: {storage}"
+            );
+            let mut child = parent.fork();
+            assert!(!child.has_high_precision_decimal());
+            assert!(!child.snapshot().has_high_precision_decimal());
+            assert_eq!(
+                precision_gate_cost::SCANNED.with(|count| count.get()),
+                0,
+                "forks must inherit the memo: {storage}"
+            );
+            for i in 0..3 {
+                let old_len = child.dict.len();
+                let triple = [
+                    Term::NamedNode(NamedNode::new(format!("urn:new-subject:{i}")).unwrap()),
+                    Term::NamedNode(NamedNode::new(format!("urn:new-predicate:{i}")).unwrap()),
+                    Term::Literal(Literal::new_simple_literal(format!("new-value:{i}"))),
+                ];
+                child.apply_delta(&[triple], &[]).unwrap();
+                assert!(!child.has_high_precision_decimal());
+                assert_eq!(child.dict.len(), old_len + 3);
+                assert_eq!(
+                    precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+                    3,
+                    "scan only appended IDs: {storage}, batch {i}"
+                );
+                assert!(!child.fork().has_high_precision_decimal());
+                assert!(!parent.has_high_precision_decimal());
+                assert_eq!(precision_gate_cost::SCANNED.with(|count| count.get()), 0);
+            }
+            let huge = [
+                Term::NamedNode(NamedNode::new_unchecked("urn:s")),
+                Term::NamedNode(NamedNode::new_unchecked("urn:p")),
+                Term::Literal(Literal::new_typed_literal(
+                    "340282366920938463463374607431768211456001",
+                    xsd::INTEGER,
+                )),
+            ];
+            child.apply_delta(std::slice::from_ref(&huge), &[]).unwrap();
+            assert!(child.has_high_precision_decimal());
+            assert_eq!(
+                precision_gate_cost::SCANNED.with(|count| count.replace(0)),
+                1
+            );
+            let mut unsafe_fork = child.fork();
+            assert!(unsafe_fork.has_high_precision_decimal());
+            unsafe_fork.apply_delta(&[], &[huge]).unwrap();
+            unsafe_fork.compact().unwrap();
+            assert!(unsafe_fork.has_high_precision_decimal());
+            assert!(!parent.has_high_precision_decimal());
+            assert_eq!(precision_gate_cost::SCANNED.with(|count| count.get()), 0);
         }
     }
 
@@ -10124,7 +14919,7 @@ mod tests {
         assert!(!parent.has_high_precision_decimal());
         let mut child = parent.fork();
         assert!(matches!(&child.numerics, NumData::Forked { .. }));
-        assert_eq!(child.high_precision_decimal.load(Relaxed), 0);
+        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
         assert!(!child.has_high_precision_decimal());
         let d = child.dict.len();
         let removed = [
@@ -10135,15 +14930,15 @@ mod tests {
         child
             .apply_delta(&[], std::slice::from_ref(&removed))
             .unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed), 1);
+        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
         assert_eq!(parent.len(), 2);
         assert_eq!(child.len(), 1);
         child.compact().unwrap();
         assert_eq!(child.dict.len(), d);
-        assert_eq!(child.high_precision_decimal.load(Relaxed), 1);
+        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
         assert!(!child.has_high_precision_decimal());
         child.apply_delta(&[removed], &[]).unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed), 1);
+        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 1);
         let snapshot = child.snapshot();
         assert!(!snapshot.has_high_precision_decimal());
         let inexact = [
@@ -10163,7 +14958,7 @@ mod tests {
         child
             .apply_delta(std::slice::from_ref(&inexact), &[])
             .unwrap();
-        assert_eq!(child.high_precision_decimal.load(Relaxed), 0);
+        assert_eq!(child.high_precision_decimal.load(Relaxed) & 3, 2);
         assert!(child.has_high_precision_decimal());
         assert!(snapshot.id_of(&inexact[2]).is_none());
         assert!(!snapshot.has_high_precision_decimal());
@@ -10178,7 +14973,7 @@ mod tests {
             .unwrap()
             .save(&dir)
             .unwrap();
-        let mut g = Graph::open(&dir).unwrap();
+        let mut g = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
         assert!(matches!(&g.numerics, NumData::Mapped(..)));
         assert!(!g.has_high_precision_decimal());
         let d = g.dict.len();
@@ -10189,7 +14984,7 @@ mod tests {
         ];
         g.apply_delta(&[], &[removed]).unwrap();
         assert_eq!(g.dict.len(), d);
-        assert_eq!(g.high_precision_decimal.load(Relaxed), 1);
+        assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 1);
         let inexact = [
             Term::NamedNode(NamedNode::new("urn:s").unwrap()),
             Term::NamedNode(NamedNode::new("urn:p").unwrap()),
@@ -10199,14 +14994,14 @@ mod tests {
             )),
         ];
         g.apply_delta(std::slice::from_ref(&inexact), &[]).unwrap();
-        assert_eq!(g.high_precision_decimal.load(Relaxed), 0);
+        assert_eq!(g.high_precision_decimal.load(Relaxed) & 3, 2);
         assert!(g.numeric_value(g.id_of(&inexact[2]).unwrap()).is_some());
         drop(g); // Reopen must obtain the new term and numeric cache through WAL replay.
         let mut reopened = Graph::open(&dir).unwrap();
-        assert_eq!(reopened.high_precision_decimal.load(Relaxed), 0);
+        assert_eq!(reopened.high_precision_decimal.load(Relaxed) & 3, 0);
         assert!(reopened.has_high_precision_decimal());
         reopened.apply_delta(&[], &[inexact]).unwrap();
-        assert_eq!(reopened.high_precision_decimal.load(Relaxed), 2);
+        assert_eq!(reopened.high_precision_decimal.load(Relaxed) & 3, 2);
         reopened.compact().unwrap(); // The dictionary retains the now-orphaned decimal.
         assert!(reopened.has_high_precision_decimal());
         drop(reopened);
@@ -10329,8 +15124,8 @@ mod tests {
         assert!(!g2.store.has_overlay());
         assert_eq!(dump_terms(&g2), expected);
         assert_eq!(dir.join("wal.log").metadata().unwrap().len(), 0, "compact must truncate the WAL");
-        assert!(!dir.with_extension("compact-new").exists());
-        assert!(!dir.with_extension("compact-old").exists());
+        assert!(!staging_path(&dir, "compact-new").exists());
+        assert!(!staging_path(&dir, "compact-old").exists());
         drop(g2);
 
         // The compacted base re-opens to the same state, with nothing left to replay.
@@ -10373,6 +15168,7 @@ mod tests {
         assert!(got.iter().any(|(s, _, _)| s.contains("s1")));
         assert!(!got.iter().any(|(s, _, _)| s.contains("s2")));
         assert_eq!(std::fs::read(&wal_path).unwrap().len(), first_batch_len, "torn tail truncated to the batch boundary");
+        drop(g);
 
         // (b) Corrupt the FIRST batch's body (flip a byte inside it): the checksum fails, so
         //     the whole batch is rejected and replay stops at the base — never a partial apply.
@@ -10382,6 +15178,27 @@ mod tests {
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(dump_terms(&g2).len(), 1, "checksum-failing batch must not apply");
         assert_eq!(std::fs::read(&wal_path).unwrap().len(), 0, "corrupt leading batch truncates the whole log");
+        drop(g2);
+        let expected: Vec<_> = (0..=1)
+            .map(|i| {
+                (
+                    term_iri(i, "s").to_string(),
+                    term_iri(i, "p").to_string(),
+                    term_iri(i, "o").to_string(),
+                )
+            })
+            .collect();
+        for header_bytes in 0..12 {
+            std::fs::write(&wal_path, &full[..first_batch_len + header_bytes]).unwrap();
+            let reopened = std::panic::catch_unwind(|| Graph::open(&dir))
+                .expect("a header prefix returns an I/O result")
+                .unwrap();
+            assert_eq!(dump_terms(&reopened), expected);
+            assert_eq!(
+                std::fs::read(&wal_path).unwrap().as_slice(),
+                &full[..first_batch_len]
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10425,7 +15242,22 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static CTR: AtomicU64 = AtomicU64::new(0);
         let n = CTR.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("sparq_txn_{tag}_{}_{n}", std::process::id()))
+        std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("sparq_txn_{tag}_{}_{n}", std::process::id()))
+    }
+
+    /// (sq-ycle) The slot ids a store's manifest declares, in manifest order — what an
+    /// `open` will try to open, and what recovery reconciles a candidate sub-tree against.
+    #[cfg(feature = "mmap")]
+    fn declared_manifest_slots(dir: &std::path::Path) -> Vec<u32> {
+        read_named_manifest(dir)
+            .expect("the manifest reads")
+            .expect("the store has a manifest")
+            .entries
+            .iter()
+            .map(|(slot, _)| *slot)
+            .collect()
     }
 
     /// A graph is directory-backed when it, or any named graph under it, was opened from a
@@ -10442,9 +15274,1004 @@ mod tests {
         let mut g = Graph::load_str("", "ntriples").unwrap();
         assert!(!g.is_directory_backed());
         assert!(Graph::open(&dir).unwrap().is_directory_backed());
-        g.named.push((named("child"), Graph::open(&dir).unwrap()));
+        g.push_named(named("child"), Graph::open(&dir).unwrap());
         assert!(g.is_directory_backed(), "a durable named graph makes the dataset durable");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_interrupted_named_drop_is_resolved_by_the_manifest_not_by_which_sibling_survived() {
+        let dir = txn_tmp_dir("drop-reconcile");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        // Build the post-drop (one-survivor) sub-tree as `named.drop-new` and move `named/`
+        // aside as `named.drop-old`: the exact on-disk state of a crash between the two renames,
+        // with the manifest still naming the PRE-drop set of two.
+        let one = staging_sibling(&named_dir, "drop-new");
+        let scratch = dir.with_file_name("drop-scratch");
+        std::fs::remove_dir_all(&scratch).ok();
+        std::fs::create_dir_all(&one).unwrap();
+        Graph::load_dataset("<http://ex/n1> <http://ex/p> <http://ex/o1> .", "nquads")
+            .unwrap()
+            .save(&scratch)
+            .unwrap();
+        write_store_marker(&scratch, Role::Child).unwrap();
+        std::fs::rename(&scratch, one.join("0")).unwrap();
+        mark_staging(
+            &one,
+            "drop-new",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&named_dir, staging_sibling(&named_dir, "drop-old")).unwrap();
+        mark_staging(
+            &staging_sibling(&named_dir, "drop-old"),
+            "drop-old",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            declared_manifest_slots(&dir),
+            vec![0, 1],
+            "the manifest is the pre-drop one"
+        );
+
+        // The manifest names two graphs, so the two-slot `drop-old` is the sub-tree it describes.
+        let g = Graph::open(&dir).expect("the store opens: the drop is rolled back, not completed");
+        let mut names: Vec<String> = g.named.iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["<http://ex/g0>".to_string(), "<http://ex/g1>".to_string()],
+            "both pre-drop graphs are back"
+        );
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_unreconcilable_named_drop_refuses_the_open_and_keeps_both_siblings() {
+        let dir = txn_tmp_dir("drop-stuck");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let old = staging_sibling(&named_dir, "drop-old");
+        let new = staging_sibling(&named_dir, "drop-new");
+        // The manifest names one graph; `drop-old` has none and `drop-new` has two.
+        std::fs::rename(&named_dir, &old).unwrap();
+        std::fs::remove_dir_all(old.join("0")).unwrap();
+        std::fs::create_dir_all(new.join("0")).unwrap();
+        std::fs::create_dir_all(new.join("1")).unwrap();
+        mark_staging(
+            &old,
+            "drop-old",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        mark_staging(
+            &new,
+            "drop-new",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        match Graph::open(&dir) {
+            Ok(_) => panic!("an unreconcilable interrupted drop must refuse the open"),
+            Err(e) => assert!(
+                e.to_string().contains("cannot be reconciled"),
+                "unexpected error: {}",
+                e
+            ),
+        }
+        assert!(
+            old.exists() && new.exists(),
+            "both candidates are kept for a manual recovery"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&old).ok();
+        std::fs::remove_dir_all(&new).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_journal_frame_is_refused_on_a_store_with_no_format_marker() {
+        let dir = txn_tmp_dir("legacy-dict");
+        std::fs::remove_dir_all(&dir).ok();
+        let seed = Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap();
+        seed.save(&dir).unwrap();
+        // Construct a legacy single-file dictionary fixture.
+        seed.dict.save(&dir.join("dict.bin")).unwrap();
+        std::fs::remove_file(dir.join("dict-meta.bin")).unwrap();
+        let mut g = Graph::open(&dir).expect("such a store still OPENS: reads are unaffected");
+        let err = g
+            .commit_txn_ops(&[TxnOp::Insert {
+                slot: None,
+                triple: [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
+            }])
+            .expect_err("an atomic UPDATE on an unmarkable store is refused");
+        assert!(
+            err.contains("legacy single-file dict.bin"),
+            "unexpected error: {}",
+            err
+        );
+        assert!(
+            std::fs::metadata(TxnJournal::path(&dir))
+                .map(|m| m.len())
+                .unwrap_or(0)
+                == 0,
+            "the refused frame wrote no bytes"
+        );
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_graph_that_lost_its_log_refuses_creates_and_batch_drops() {
+        let dir = txn_tmp_dir("logless");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        // Inject a failed swap rename after the log is released.
+        let blocker = staging_sibling(&dir, "compact-old");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let t = [term_iri(3, "s"), term_iri(3, "p"), term_iri(3, "o")];
+        g.apply_delta(std::slice::from_ref(&t), &[]).unwrap();
+        g.compact()
+            .expect_err("the swap fails after the log is released");
+        assert!(g.wal.is_durable());
+        assert!(!g.is_frozen());
+        g.wal = WriteState::Poisoned;
+
+        let create = g.ensure_named(&named("g-new"));
+        assert!(
+            create.is_err(),
+            "a named-graph create is refused, not served in memory"
+        );
+        assert_eq!(
+            g.named.iter().filter(|(n, _)| *n == named("g-new")).count(),
+            0,
+            "no in-memory child was attached"
+        );
+        assert!(
+            g.drop_all_named_durable().is_err(),
+            "a batch drop is refused rather than clearing the set in memory"
+        );
+        assert_eq!(
+            g.named.len(),
+            1,
+            "the named set is untouched by the refusal"
+        );
+        assert!(
+            g.apply_delta(
+                &[[term_iri(4, "s"), term_iri(4, "p"), term_iri(4, "o")]],
+                &[]
+            )
+            .is_err(),
+            "a plain delta is refused too"
+        );
+        drop(g);
+        std::fs::remove_file(&blocker).ok();
+
+        // Check refused write state independently of shared poison and generations.
+        let mut lone = Graph::open(&dir).unwrap();
+        lone.wal = WriteState::Poisoned;
+        assert!(
+            !lone.txn_poisoned(),
+            "the tree is NOT poisoned: only the write state is"
+        );
+        assert_eq!(
+            lone.generation,
+            lone.tree.generation(),
+            "and the generation still matches"
+        );
+        assert!(
+            lone.ensure_named(&named("g-lone")).is_err(),
+            "a create is refused by the state alone"
+        );
+        assert!(
+            lone.drop_all_named_durable().is_err(),
+            "a batch drop is refused by the state alone"
+        );
+        assert!(
+            lone.clear_default_durable().is_err(),
+            "a durable clear is refused by the state alone"
+        );
+        assert!(
+            lone.apply_delta(
+                &[[term_iri(5, "s"), term_iri(5, "p"), term_iri(5, "o")]],
+                &[]
+            )
+            .is_err(),
+            "a delta is refused by the state alone"
+        );
+        assert!(
+            lone.compact().is_err(),
+            "a compaction is refused by the state alone"
+        );
+        assert!(
+            lone.vacuum().is_err(),
+            "a vacuum is refused by the state alone"
+        );
+        drop(lone);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_compaction_that_fails_to_stage_can_be_retried_without_losing_the_batch() {
+        let dir = txn_tmp_dir("compact-retry");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        let t = [term_iri(5, "s"), term_iri(5, "p"), term_iri(5, "o")];
+        g.apply_delta(std::slice::from_ref(&t), &[]).unwrap();
+        let blocker = staging_sibling(&dir, "compact-new");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        g.compact().expect_err("staging fails");
+        std::fs::remove_file(&blocker).unwrap();
+        // The retry must do the work, not skip it.
+        g.compact().expect("the retry compacts");
+        drop(g);
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened.len(),
+            2,
+            "the acknowledged insert survived the failed compaction and its retry"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_external_build_replaces_an_inactive_checkpointed_store_under_its_lock() {
+        let dir = txn_tmp_dir("ext-dest");
+        Graph::new().save(&dir).unwrap();
+        let held = Graph::open(&dir).unwrap();
+        let data = b"<http://ex/new> <http://ex/p> <http://ex/o> .\n";
+        assert!(Graph::build_external(&data[..], "ntriples", &dir, 64).is_err());
+        drop(held);
+        Graph::build_external(&data[..], "ntriples", &dir, 64).unwrap();
+        assert_eq!(Graph::open(&dir).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_triple_that_could_not_be_replayed_is_refused_before_it_is_logged() {
+        let dir = txn_tmp_dir("bad-position");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        let literal_predicate = [
+            term_iri(6, "s"),
+            Term::Literal(oxrdf::Literal::new_simple_literal("not a predicate")),
+            term_iri(6, "o"),
+        ];
+        let err = g
+            .apply_delta(std::slice::from_ref(&literal_predicate), &[])
+            .expect_err("a literal predicate is refused");
+        assert!(
+            err.contains("not a valid RDF predicate"),
+            "unexpected error: {}",
+            err
+        );
+        assert_eq!(
+            g.len(),
+            1,
+            "the refused triple did not reach the in-memory image either"
+        );
+        assert_eq!(
+            std::fs::metadata(dir.join("wal.log")).unwrap().len(),
+            0,
+            "nothing was written to the log"
+        );
+        drop(g);
+        assert_eq!(
+            Graph::open(&dir).unwrap().len(),
+            1,
+            "and nothing is replayed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_committed_wal_batch_that_cannot_be_read_back_is_an_error_not_a_truncation() {
+        let dir = txn_tmp_dir("wal-hostile");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let record = {
+            let mut body = Vec::new();
+            Wal::push_record(
+                &mut body,
+                Wal::INSERT,
+                &[term_iri(7, "s"), term_iri(7, "p"), term_iri(7, "o")],
+            )
+            .unwrap();
+            body
+        };
+        let frame = |n_records: u32, body: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&Wal::BATCH_MAGIC.to_le_bytes());
+            buf.extend_from_slice(&n_records.to_le_bytes());
+            buf.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(body);
+            let crc = Wal::checksum(&buf);
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&Wal::COMMIT_MARKER.to_le_bytes());
+            buf
+        };
+        let mut unknown_opcode = record.clone();
+        unknown_opcode[0] = 9;
+        let mut trailing = record.clone();
+        trailing.extend_from_slice(b"junk!");
+        for (what, bytes, expect) in [
+            (
+                "an oversized record count",
+                frame(u32::MAX, &record),
+                "more than its",
+            ),
+            ("an unknown opcode", frame(1, &unknown_opcode), "opcode 9"),
+            (
+                "trailing body bytes",
+                frame(1, &trailing),
+                "byte(s) follow the last record",
+            ),
+        ] {
+            std::fs::write(dir.join("wal.log"), &bytes).unwrap();
+            match Graph::open(&dir) {
+                Ok(_) => panic!("{} must not open", what),
+                Err(e) => assert!(
+                    e.to_string().contains(expect),
+                    "{}: unexpected error: {}",
+                    what,
+                    e
+                ),
+            }
+            assert_eq!(
+                std::fs::read(dir.join("wal.log")).unwrap(),
+                bytes,
+                "{}: the committed batch was truncated instead of reported",
+                what
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Staging provenance distinguishes stores even when their names are not UTF-8.
+    #[cfg(all(feature = "mmap", unix))]
+    #[test]
+    fn non_utf8_store_names_use_recorded_staging_provenance() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = txn_tmp_dir("nonutf8");
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.compact-old");
+        let dir = base.join(name);
+        Graph::load_dataset("<http://ex/s> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        assert_eq!(Graph::open(&dir).unwrap().len(), 1);
+        let id = read_marker(&dir).unwrap().unwrap().id.unwrap();
+        mark_staging(&dir, "compact-old", &id).unwrap();
+        let before = std::fs::read(dir.join("dict-meta.bin")).unwrap();
+        let err = Graph::open(&dir)
+            .err()
+            .expect("recorded staging is refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(dir.join(STAGING_MARKER).is_file());
+        assert_eq!(std::fs::read(dir.join("dict-meta.bin")).unwrap(), before);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Legacy stem-based staging requires explicit owner-confirmed adoption.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_legacy_stem_named_staging_sibling_is_never_adopted_without_being_asked() {
+        let base = txn_tmp_dir("legacy-stem");
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let dir = base.join("data.a");
+        let scratch = base.join("scratch");
+        Graph::load_dataset("<http://ex/kept> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&scratch)
+            .unwrap();
+        // Construct a missing root with a recorded legacy staging sibling.
+        let legacy = dir.with_extension("compact-new");
+        std::fs::rename(&scratch, &legacy).unwrap();
+        assert!(!dir.exists());
+        match Graph::open(&dir) {
+            Ok(_) => panic!("a stem-named sibling must not be adopted silently"),
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("data.compact-new"),
+                    "the error names the sibling: {}",
+                    msg
+                );
+                assert!(msg.contains("no staging record"), "{msg}");
+            }
+        }
+        assert!(legacy.exists(), "the sibling is left where it is");
+        Graph::adopt_legacy_staging(&dir).expect("the explicit call finishes the swap");
+        assert_eq!(
+            Graph::open(&dir).unwrap().len(),
+            1,
+            "the store is recovered"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    // Windows refuses to rename a directory while files inside it are open, so this base swap
+    // cannot happen there.
+    #[cfg(unix)]
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_child_detached_from_its_parent_refuses_writes_once_the_parent_swaps_its_base() {
+        let dir = txn_tmp_dir("detached-child");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut parent = Graph::open(&dir).unwrap();
+        let (_, mut child) = parent.pop_named().expect("one named graph");
+        let t = [term_iri(8, "s"), term_iri(8, "p"), term_iri(8, "o")];
+        child
+            .apply_delta(std::slice::from_ref(&t), &[])
+            .expect("the detached child is writable until the parent moves the ground");
+        parent
+            .vacuum()
+            .expect("the parent rewrites its whole directory");
+        let t2 = [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")];
+        let err = child
+            .apply_delta(std::slice::from_ref(&t2), &[])
+            .expect_err("the child's directory is gone: the write is refused, not acknowledged");
+        assert!(
+            err.contains("is stale at layout generation"),
+            "unexpected error: {}",
+            err
+        );
+        drop(child);
+        drop(parent);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_child_detached_from_its_parent_keeps_acknowledged_writes_when_a_base_swap_fails() {
+        let dir = txn_tmp_dir("detached-child-failed-swap");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        // Small files are read into owned memory and closed at open; force the mapped
+        // backing so the open files this scenario depends on stay open on Windows.
+        let mut parent = backing::with_threshold(0, || Graph::open(&dir)).unwrap();
+        let (_, mut child) = parent.pop_named().expect("one named graph");
+        let t = [term_iri(8, "s"), term_iri(8, "p"), term_iri(8, "o")];
+        child
+            .apply_delta(std::slice::from_ref(&t), &[])
+            .expect("the detached child's write is acknowledged");
+        assert!(
+            parent.vacuum().is_err(),
+            "the detached child's open files prevent the directory rename on Windows"
+        );
+        drop(child);
+        drop(parent);
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            dump_terms(&reopened),
+            vec![(
+                "<http://ex/base>".into(),
+                "<http://ex/p>".into(),
+                "<http://ex/o>".into(),
+            )]
+        );
+        assert_eq!(
+            dump_terms(
+                reopened
+                    .named_graph(&named("g0"))
+                    .expect("the named graph survives")
+            ),
+            vec![
+                (
+                    "<http://ex/n0>".into(),
+                    "<http://ex/p>".into(),
+                    "<http://ex/o0>".into(),
+                ),
+                (
+                    "<http://ex/s8>".into(),
+                    "<http://ex/p8>".into(),
+                    "<http://ex/o8>".into(),
+                ),
+            ]
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Restore recovers an interrupted swap before replacing the store.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_restore_after_an_interrupted_swap_recovers_the_store_instead_of_deleting_it() {
+        let dir = txn_tmp_dir("restore-heal");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/kept> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        // The state of a crash between the two renames: `dir` gone, the old base aside.
+        let old = staging_sibling(&dir, "compact-old");
+        std::fs::rename(&dir, &old).unwrap();
+        let id = read_marker(&old).unwrap().unwrap().id.unwrap();
+        mark_staging(&old, "compact-old", &id).unwrap();
+        let fresh =
+            Graph::load_dataset("<http://ex/new> <http://ex/p> <http://ex/o> .", "nquads").unwrap();
+        let restored = Graph::restore_into_durable(&dir, fresh)
+            .expect("the restore heals the interrupted swap and then replaces the store");
+        assert_eq!(
+            restored.len(),
+            1,
+            "the restored image is the one that was asked for"
+        );
+        drop(restored);
+        assert!(
+            !old.exists(),
+            "the recovered sibling is consumed, not left behind"
+        );
+        assert_eq!(
+            Graph::open(&dir).unwrap().len(),
+            1,
+            "and the store at the canonical path is readable"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_directory_inside_a_store_cannot_be_claimed_as_a_store_of_its_own() {
+        let dir = txn_tmp_dir("inside-store");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        assert_eq!(
+            read_store_marker(&dir).unwrap(),
+            Some(Role::Root),
+            "the store is marked as a root"
+        );
+        assert_eq!(
+            read_store_marker(&dir.join(NAMED_SUBDIR).join("0")).unwrap(),
+            Some(Role::Child),
+            "its named graph is marked as a child"
+        );
+        // An existing named slot, a path that does not exist yet, and the `named/` container
+        // itself are all inside the store.
+        for inside in [
+            dir.join(NAMED_SUBDIR).join("0"),
+            dir.join(NAMED_SUBDIR).join("7"),
+            dir.join("scratch"),
+        ] {
+            match Graph::open(&inside) {
+                Ok(_) => panic!("{} must not open as a store of its own", inside.display()),
+                Err(e) => assert!(
+                    e.to_string().contains("is inside the graph store at"),
+                    "{}",
+                    e
+                ),
+            }
+            let err = Graph::load_str("<http://ex/s> <http://ex/p> <http://ex/o> .", "ntriples")
+                .unwrap()
+                .save(&inside)
+                .expect_err("and must not be saved to as a store of its own");
+            assert!(
+                err.to_string().contains("is inside the graph store at"),
+                "{}",
+                err
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_root_marked_store_in_a_named_slot_is_refused_rather_than_adopted() {
+        let dir = txn_tmp_dir("nested-root");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let slot = dir.join(NAMED_SUBDIR).join("0");
+        write_store_marker(&slot, Role::Root).unwrap();
+        match Graph::open(&dir) {
+            Ok(_) => panic!("a root-marked slot must not be adopted as a named graph"),
+            Err(e) => assert!(
+                e.to_string().contains("not a named graph directory"),
+                "unexpected error: {}",
+                e
+            ),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_destination_holding_another_store_says_so() {
+        let base = txn_tmp_dir("foreign-store");
+        std::fs::remove_dir_all(&base).ok();
+        let inner = base.join("inner");
+        Graph::load_dataset("<http://ex/s> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&inner)
+            .unwrap();
+        let err = Graph::load_dataset("<http://ex/a> <http://ex/b> <http://ex/c> .", "nquads")
+            .unwrap()
+            .save(&base)
+            .expect_err("a destination holding another store is refused");
+        assert!(
+            err.to_string().contains("holds another graph store"),
+            "unexpected error: {}",
+            err
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_interrupted_named_drop_removes_no_candidate_until_one_agrees() {
+        let dir = txn_tmp_dir("drop-no-removal");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        assert_eq!(
+            declared_manifest_slots(&dir),
+            vec![0, 1],
+            "the manifest names two slots"
+        );
+        // Neither candidate contains the complete declared slot set.
+        let old_dir = staging_sibling(&named_dir, "drop-old");
+        copy_tree(&named_dir, &old_dir).unwrap();
+        mark_staging(
+            &old_dir,
+            "drop-old",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(old_dir.join("2")).unwrap();
+        std::fs::remove_dir_all(named_dir.join("1")).unwrap();
+
+        let e = match Graph::open(&dir) {
+            Ok(_) => panic!("neither candidate matches the manifest: the open must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            e.to_string().contains("cannot be reconciled automatically"),
+            "unexpected error: {}",
+            e
+        );
+        // EVERY candidate is still on disk: nothing was removed on the way to the refusal.
+        assert!(named_dir.join("0").is_dir(), "named/ must not be removed");
+        assert!(
+            old_dir.join("0").is_dir() && old_dir.join("2").is_dir(),
+            "drop-old must not be removed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&old_dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_manifest_is_not_published_when_what_it_names_cannot_be_made_durable() {
+        let dir = txn_tmp_dir("barrier");
+        std::fs::remove_dir_all(&dir).ok();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let slot = named_dir.join("0");
+        std::fs::create_dir_all(&named_dir).unwrap();
+        let entries = vec![(0u32, named("g0"))];
+        // Publication requires every declared child to be present.
+        let e = publish_named_manifest(&dir, &[&slot], &entries, 1)
+            .expect_err("the barrier fails, so the publish must not happen");
+        assert_eq!(
+            e.kind(),
+            std::io::ErrorKind::NotFound,
+            "unexpected error: {}",
+            e
+        );
+        assert!(
+            !dir.join(NAMED_MANIFEST).exists(),
+            "no manifest may be published once the barrier has failed"
+        );
+        // Publication succeeds after the declared child is available.
+        std::fs::create_dir_all(&slot).unwrap();
+        publish_named_manifest(&dir, &[&slot], &entries, 1).expect("a syncable tree publishes");
+        assert_eq!(declared_manifest_slots(&dir), vec![0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn dropped_named_data_never_returns_under_a_graph_created_afterwards() {
+        let dir = txn_tmp_dir("slot-reuse");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/secret> <http://ex/p> <http://ex/o> <http://ex/gone> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let keep = dir.with_file_name("slot-residue");
+        std::fs::remove_dir_all(&keep).ok();
+        copy_tree(&named_dir.join("0"), &keep).unwrap();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            g.drop_all_named_durable().unwrap();
+        }
+        // The residue a failed/interrupted cleanup leaves: slot 0 back on disk, triples and all.
+        copy_tree(&keep, &named_dir.join("0")).unwrap();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            assert!(
+                g.named.is_empty(),
+                "the manifest names nothing, so the orphan is not opened"
+            );
+            let i = g.ensure_named(&named("fresh")).unwrap();
+            assert_eq!(g.named[i].1.len(), 0, "the new graph starts empty");
+            assert!(
+                g.named[i].1.wal.dir().unwrap() != named_dir.join("0"),
+                "the new graph must not be put in the dropped graph's slot"
+            );
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened.named.len(),
+            1,
+            "one named graph: the one just created"
+        );
+        assert_eq!(reopened.named[0].0, named("fresh"));
+        assert_eq!(
+            reopened.named[0].1.len(),
+            0,
+            "and the dropped graph's triples do not come back under its name"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&keep).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_named_drop_that_cannot_remove_its_directories_is_an_error_not_a_success() {
+        let dir = txn_tmp_dir("drop-cleanup-fails");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        // Construct an in-memory attachment and an invalid named container.
+        g.push_named(named("mem"), Graph::from_parts(Dict::new(), Vec::new()));
+        std::fs::write(dir.join(NAMED_SUBDIR), b"not a directory").unwrap();
+        let e = g
+            .drop_all_named_durable()
+            .expect_err("the sub-tree is still on disk, so the drop must not report success");
+        assert!(
+            e.contains("frozen until it is reopened"),
+            "unexpected error: {}",
+            e
+        );
+        let t = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
+        assert!(
+            g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+            "a write after a drop that failed part-way must be refused"
+        );
+        drop(g);
+        std::fs::remove_file(dir.join(NAMED_SUBDIR)).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_root_with_children_compacts_in_one_swap_and_stays_writable() {
+        for children in 1..=2u32 {
+            let dir = txn_tmp_dir(&format!("compact-tree-{children}"));
+            std::fs::remove_dir_all(&dir).ok();
+            let mut dataset = String::from("<http://ex/base> <http://ex/p> <http://ex/o> .\n");
+            for c in 0..children {
+                dataset.push_str(&format!(
+                    "<http://ex/n{c}> <http://ex/p> <http://ex/o{c}> <http://ex/g{c}> .\n"
+                ));
+            }
+            Graph::load_dataset(&dataset, "nquads")
+                .unwrap()
+                .save(&dir)
+                .unwrap();
+            let mut g = Graph::open(&dir).unwrap();
+            // Pending work in the root AND in every child, so the compaction has something to
+            // fold everywhere.
+            let t = [term_iri(7, "s"), term_iri(7, "p"), term_iri(7, "o")];
+            g.apply_delta(std::slice::from_ref(&t), &[]).unwrap();
+            for c in 0..children {
+                g.apply_delta_nquads(
+                    &format!(
+                        "<http://ex/extra{c}> <http://ex/p> <http://ex/o> <http://ex/g{c}> .\n"
+                    ),
+                    "",
+                )
+                .unwrap();
+            }
+            g.compact().expect("the whole tree compacts in one swap");
+            // And the writer carries on: the root and every child are still writable.
+            let t2 = [term_iri(8, "s"), term_iri(8, "p"), term_iri(8, "o")];
+            g.apply_delta(std::slice::from_ref(&t2), &[])
+                .expect("the root is writable after compacting its own tree");
+            for c in 0..children {
+                g.apply_delta_nquads(
+                    &format!(
+                        "<http://ex/after{c}> <http://ex/p> <http://ex/o> <http://ex/g{c}> .\n"
+                    ),
+                    "",
+                )
+                .unwrap_or_else(|e| panic!("child g{c} is writable after the compaction: {e}"));
+            }
+            assert_eq!(
+                g.len(),
+                3,
+                "the root holds its base triple and both later ones"
+            );
+            for c in 0..children {
+                assert_eq!(
+                    g.named_graph(&named(&format!("g{c}"))).map(|s| s.len()),
+                    Some(3),
+                    "child g{c} holds its base triple and both later ones"
+                );
+            }
+            drop(g);
+            // All of it survives the reopen.
+            let reopened = Graph::open(&dir).unwrap();
+            assert_eq!(reopened.len(), 3);
+            for c in 0..children {
+                assert_eq!(
+                    reopened
+                        .named_graph(&named(&format!("g{c}")))
+                        .map(|s| s.len()),
+                    Some(3)
+                );
+            }
+            drop(reopened);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    // Windows refuses to rename a directory while files inside it are open, so this base swap
+    // cannot happen there.
+    #[cfg(unix)]
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_write_cannot_overtake_a_base_swap_that_holds_the_writer_permit() {
+        let dir = txn_tmp_dir("permit");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut parent = Graph::open(&dir).unwrap();
+        let (_, mut child) = parent.pop_named().expect("one named graph");
+        let tree = std::sync::Arc::clone(&parent.tree);
+        // Hold the permit, then start the writer: it blocks before its first check.
+        let permit = tree.write_permit();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let writer_started = std::sync::Arc::clone(&started);
+        let writer = std::thread::spawn(move || {
+            let t = [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")];
+            writer_started.wait();
+            child.apply_delta(std::slice::from_ref(&t), &[])
+        });
+        started.wait();
+        // The vacuum replaces the whole store directory, including the child's log, while the
+        // writer is held outside the permit. (The permit is reentrant, so the vacuum's own take
+        // succeeds on this thread.)
+        parent
+            .vacuum()
+            .expect("the parent rewrites its whole directory");
+        drop(permit);
+        let refused = writer.join().expect("the writer thread does not panic");
+        let e = refused.expect_err("a write that lands after the swap must be refused");
+        assert!(
+            e.contains("is stale at layout generation"),
+            "unexpected error: {}",
+            e
+        );
+        drop(parent);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Copies a directory tree for recovery fixtures.
+    #[cfg(feature = "mmap")]
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy_tree(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), &target)?;
+            }
+        }
+        Ok(())
     }
 
     /// (sq-ycle) The named-graph term used by the journal tests.
@@ -10456,7 +16283,1160 @@ mod tests {
     /// (sq-ycle) The single named-graph triple the torn-tail test starts with.
     #[cfg(feature = "mmap")]
     fn base_named() -> Vec<(String, String, String)> {
-        vec![("<http://ex/n0>".into(), "<http://ex/p>".into(), "<http://ex/o0>".into())]
+        vec![(
+            "<http://ex/n0>".into(),
+            "<http://ex/p>".into(),
+            "<http://ex/o0>".into(),
+        )]
+    }
+
+    /// (sq-ycle) Build one well-formed journal frame: `magic`, a record count, a body,
+    /// and the checksum + commit marker trailer the reader requires. Used by the format and
+    /// malformed-frame tests, which need bytes a correct reader would otherwise accept.
+    #[cfg(feature = "mmap")]
+    fn txn_frame(magic: u32, n_records: u32, body: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&magic.to_le_bytes());
+        buf.extend_from_slice(&n_records.to_le_bytes());
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(body);
+        let crc = Wal::checksum(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&Wal::COMMIT_MARKER.to_le_bytes());
+        buf
+    }
+
+    /// One journal record body: `[op][slot]` plus, for a data op, the triple as a
+    /// length-prefixed N-Triples line.
+    #[cfg(feature = "mmap")]
+    fn txn_record(op: u8, line: Option<&str>) -> Vec<u8> {
+        let mut body = vec![op, 2u8]; // slot kind 2 = the default graph
+        if let Some(l) = line {
+            body.extend_from_slice(&(l.len() as u32).to_le_bytes());
+            body.extend_from_slice(l.as_bytes());
+        }
+        body
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_future_journal_format_is_an_error_and_is_never_truncated() {
+        let dir = txn_tmp_dir("future-fmt");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        // "WTX9": this journal's own family, a version this build does not know.
+        let future = u32::from_le_bytes(*b"WTX9");
+        let frame = txn_frame(
+            future,
+            1,
+            &txn_record(0, Some("<http://ex/s1> <http://ex/p> <http://ex/o1> .\n")),
+        );
+        let journal = TxnJournal::path(&dir);
+        for bytes in [&frame[..], &frame[..12]] {
+            std::fs::write(&journal, bytes).unwrap();
+            match Graph::open(&dir) {
+                Ok(_) => panic!("a future journal format must not open"),
+                Err(e) => assert!(
+                    e.to_string().contains("newer build"),
+                    "unexpected error: {}",
+                    e
+                ),
+            }
+            assert_eq!(
+                std::fs::read(&journal).unwrap().as_slice(),
+                bytes,
+                "the frame must still be on disk, byte for byte"
+            );
+        }
+        std::fs::write(
+            &journal,
+            txn_frame(
+                0x4A_4E_55_4A,
+                1,
+                &txn_record(0, Some("<http://ex/s2> <http://ex/p> <http://ex/o2> .\n")),
+            ),
+        )
+        .unwrap();
+        let g = Graph::open(&dir).expect("foreign bytes are a torn tail, as before");
+        assert!(!dump_terms(&g).iter().any(|(s, _, _)| s.contains("s2")));
+        assert!(
+            std::fs::read(&journal).unwrap().is_empty(),
+            "and are truncated"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_committed_frame_marks_the_store_format_for_older_builds() {
+        let dir = txn_tmp_dir("fmt-marker");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        // Rewind the marker to the version an older build wrote, so this store looks like one.
+        let meta = dir.join("dict-meta.bin");
+        let mut bytes = std::fs::read(&meta).unwrap();
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&meta, &bytes).unwrap();
+        let version_on_disk = |path: &std::path::Path| {
+            let b = std::fs::read(path).unwrap();
+            u32::from_le_bytes(b[4..8].try_into().unwrap())
+        };
+        assert_eq!(
+            version_on_disk(&meta),
+            1,
+            "the store starts on the older marker"
+        );
+        {
+            let mut g = Graph::open(&dir).expect("a store on the older marker still opens");
+            g.commit_txn_ops(&[TxnOp::Insert {
+                slot: None,
+                triple: [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
+            }])
+            .unwrap();
+        }
+        assert_eq!(
+            version_on_disk(&meta),
+            dict::DICT_META_VERSION,
+            "a committed frame must leave the marker an older build refuses"
+        );
+        // And the store this build wrote is still readable by this build, frame included.
+        let g = Graph::open(&dir).unwrap();
+        assert!(
+            dump_terms(&g).iter().any(|(s, _, _)| s.contains("s1")),
+            "the frame replayed"
+        );
+        drop(g);
+        // Unsupported metadata versions are refused without consuming journal bytes.
+        let mut unknown = std::fs::read(&meta).unwrap();
+        unknown[4..8].copy_from_slice(&7u32.to_le_bytes());
+        std::fs::write(&meta, &unknown).unwrap();
+        match Graph::open(&dir) {
+            Ok(_) => panic!("a store whose format version this build does not know must not open"),
+            Err(e) => assert!(
+                e.to_string().contains("not supported"),
+                "unexpected error: {}",
+                e
+            ),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn malformed_journal_frames_apply_nothing_and_never_over_reserve() {
+        let line = "<http://ex/s1> <http://ex/p> <http://ex/o1> .\n";
+        let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            // A record count exceeding the available body.
+            (
+                "huge record count",
+                "more than its",
+                txn_frame(TxnJournal::TXN_MAGIC, u32::MAX, &txn_record(0, Some(line))),
+            ),
+            // Trailing bytes after the declared records, inside a frame that checksums.
+            ("trailing body bytes", "byte(s) follow the last record", {
+                let mut body = txn_record(0, Some(line));
+                body.extend_from_slice(b"junk");
+                txn_frame(TxnJournal::TXN_MAGIC, 1, &body)
+            }),
+            // A triple record containing two statements.
+            (
+                "two statements in one record",
+                "not one readable N-Triples statement",
+                {
+                    let both = format!(
+                        "{}{}",
+                        line, "<http://ex/s2> <http://ex/p> <http://ex/o2> .\n"
+                    );
+                    txn_frame(TxnJournal::TXN_MAGIC, 1, &txn_record(0, Some(&both)))
+                },
+            ),
+            // An existence record (CREATE) whose slot says "default graph": the default graph
+            // can be cleared but neither created nor dropped.
+            (
+                "CREATE of the default graph",
+                "graph-existence record has no named graph",
+                txn_frame(TxnJournal::TXN_MAGIC, 1, &txn_record(2, None)),
+            ),
+            // A record count the body cannot reach (one record declared, none present).
+            (
+                "count exceeds the body",
+                "more than its",
+                txn_frame(TxnJournal::TXN_MAGIC, 1, &[]),
+            ),
+            // An unsupported operation code.
+            (
+                "unknown record opcode",
+                "is not insert, delete, create or drop",
+                {
+                    let mut body = txn_record(0, Some(line));
+                    body[0] = 9;
+                    txn_frame(TxnJournal::TXN_MAGIC, 1, &body)
+                },
+            ),
+        ];
+        for (what, expect, frame) in cases {
+            let dir = txn_tmp_dir("malformed");
+            std::fs::remove_dir_all(&dir).ok();
+            Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+                .unwrap()
+                .save(&dir)
+                .unwrap();
+            std::fs::write(TxnJournal::path(&dir), &frame).unwrap();
+            match Graph::open(&dir) {
+                Ok(_) => panic!(
+                    "{}: a committed frame this build cannot decode must not open",
+                    what
+                ),
+                Err(e) => assert!(
+                    e.to_string().contains(expect),
+                    "{}: unexpected error: {}",
+                    what,
+                    e
+                ),
+            }
+            assert_eq!(
+                std::fs::read(TxnJournal::path(&dir)).unwrap(),
+                frame,
+                "{}: the committed frame must be left on disk, not truncated",
+                what
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// Dotted store names retain independent whole-name staging siblings.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn two_stores_whose_names_differ_after_a_dot_do_not_share_staging_directories() {
+        let root = txn_tmp_dir("staging-collide");
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::create_dir_all(&root).unwrap();
+        let a = root.join("data.a");
+        let b = root.join("data.b");
+        Graph::load_str("<http://ex/sa> <http://ex/p> <http://ex/oa> .", "ntriples")
+            .unwrap()
+            .save(&a)
+            .unwrap();
+        Graph::load_str("<http://ex/sb> <http://ex/p> <http://ex/ob> .", "ntriples")
+            .unwrap()
+            .save(&b)
+            .unwrap();
+        // Stage the state a crash between `data.a`'s two renames leaves: `data.a` is gone and its
+        // base is held in ITS OWN retained sibling.
+        let a_old = staging_sibling(&a, "compact-old");
+        std::fs::rename(&a, &a_old).unwrap();
+        let id = read_marker(&a_old).unwrap().unwrap().id.unwrap();
+        mark_staging(&a_old, "compact-old", &id).unwrap();
+        assert!(!a.exists(), "data.a is mid-swap");
+
+        // Opening the second store preserves the first store staging.
+        let gb = Graph::open(&b).expect("the other store opens");
+        assert!(dump_terms(&gb).iter().any(|(s, _, _)| s.contains("sb")));
+        assert!(
+            a_old.exists(),
+            "the neighbour's retained staging directory survived"
+        );
+        drop(gb);
+
+        // And `data.a` recovers from its own sibling.
+        let ga = Graph::open(&a).expect("data.a is recovered from its own retained sibling");
+        assert!(
+            dump_terms(&ga).iter().any(|(s, _, _)| s.contains("sa")),
+            "the rolled-back store is data.a's, not data.b's"
+        );
+        assert!(!a_old.exists(), "and the sibling is consumed");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Staging provenance distinguishes ordinary stores from recorded staging directories.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn staging_provenance_distinguishes_stores_from_recorded_staging() {
+        let root = txn_tmp_dir("staging-name");
+        std::fs::create_dir_all(&root).unwrap();
+        for suffix in STAGING_SUFFIXES {
+            let path = root.join(format!("data.{suffix}"));
+            Graph::new().save(&path).unwrap();
+            assert!(Graph::open(&path).is_ok());
+            let id = read_marker(&path).unwrap().unwrap().id.unwrap();
+            mark_staging(&path, suffix, &id).unwrap();
+            assert!(Graph::open(&path).is_err());
+            assert!(path.join("dict-meta.bin").is_file());
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
+    /// Recorded legacy named-container staging is reconciled with the declared set.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_crash_between_the_drop_swap_and_its_manifest_rewrite_rolls_back() {
+        let dir = txn_tmp_dir("drop-window");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let old_dir = named_dir.with_extension("drop-old");
+        // Construct a recorded pre-publication container swap.
+        let survivor = {
+            let root = Graph::open(&dir).unwrap();
+            // Copy slot 1 (the survivor of dropping g0) into a fresh single-slot sub-tree.
+            let staging = named_dir.with_extension("drop-new");
+            std::fs::remove_dir_all(&staging).ok();
+            std::fs::create_dir_all(&staging).unwrap();
+            // A named slot is reached through the root's claim, not by claiming it (it is
+            // inside a store), and written as a CHILD.
+            Graph::open_dir(&named_dir.join("1"), root.lock.clone(), true, Role::Child)
+                .unwrap()
+                .save_unlocked(&staging.join("0"), Role::Child)
+                .unwrap();
+            staging
+        };
+        std::fs::rename(&named_dir, &old_dir).unwrap();
+        std::fs::rename(&survivor, &named_dir).unwrap();
+        mark_staging(
+            &old_dir,
+            "drop-old",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        mark_staging(
+            &named_dir,
+            "drop-new",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            declared_manifest_slots(&dir),
+            vec![0, 1],
+            "the pre-drop manifest is still in place"
+        );
+        assert_eq!(
+            present_named_slots(&named_dir).unwrap().len(),
+            1,
+            "but the sub-tree holds one slot"
+        );
+
+        // The store must OPEN, and must open as the pre-drop dataset: the drop's commit point
+        // (the manifest rewrite) never ran, so the drop did not happen.
+        let g = Graph::open(&dir).expect("the store must open after a crash in the drop window");
+        let mut names: Vec<String> = g.named.iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["<http://ex/g0>".to_string(), "<http://ex/g1>".to_string()],
+            "an uncommitted drop rolls back to the set the manifest names"
+        );
+        assert!(!old_dir.exists(), "and the retained sub-tree is consumed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_committed_drop_is_not_rolled_back_by_a_retained_sub_tree() {
+        let dir = txn_tmp_dir("drop-committed");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let old_dir = named_dir.with_extension("drop-old");
+        {
+            // A real, completed drop: the manifest now names one graph.
+            let mut g = Graph::open(&dir).unwrap();
+            g.drop_named_durable(&named("g0")).unwrap();
+        }
+        assert_eq!(declared_manifest_slots(&dir).len(), 1, "the drop committed");
+        // Re-create the retained sub-tree a crash after the manifest rewrite would leave behind.
+        std::fs::create_dir_all(old_dir.join("0")).unwrap();
+        // A staging sibling lives inside the store, so it is written as the root's own child,
+        // not claimed on its own.
+        Graph::load_str("<http://ex/n0> <http://ex/p> <http://ex/o0> .", "ntriples")
+            .unwrap()
+            .save_unlocked(&old_dir.join("0"), Role::Child)
+            .unwrap();
+
+        mark_staging(
+            &old_dir,
+            "drop-old",
+            &read_marker(&dir).unwrap().unwrap().id.unwrap(),
+        )
+        .unwrap();
+        let g = Graph::open(&dir).expect("the store opens");
+        let names: Vec<String> = g.named.iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(
+            names,
+            vec!["<http://ex/g1>".to_string()],
+            "the committed drop stands"
+        );
+        // The reopened survivor retains its own contents.
+        let survivor = dump_terms(&g.named[0].1);
+        assert!(
+            survivor.iter().any(|(s, _, _)| s.contains("n1")),
+            "the surviving graph keeps its own triples: {:?}",
+            survivor
+        );
+        assert!(
+            !survivor.iter().any(|(s, _, _)| s.contains("n0")),
+            "and not the dropped graph's: {:?}",
+            survivor
+        );
+        assert!(!old_dir.exists(), "and the leftover sub-tree is removed");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Unsupported graph-name kinds are refused before manifest publication.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_graph_name_that_cannot_be_decoded_is_refused_before_it_is_written() {
+        let dir = txn_tmp_dir("bad-name");
+        std::fs::remove_dir_all(&dir).ok();
+        let mut g = Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap();
+        g.push_named(
+            Term::Literal(oxrdf::Literal::new_simple_literal("not a graph name")),
+            Graph::load_str("<http://ex/a> <http://ex/b> <http://ex/c> .", "ntriples").unwrap(),
+        );
+        let e = g
+            .save(&dir)
+            .expect_err("a literal graph name must be refused");
+        assert!(
+            e.to_string().contains("neither an IRI nor a blank node"),
+            "unexpected error: {}",
+            e
+        );
+        assert!(
+            !dir.join(NAMED_MANIFEST).exists(),
+            "and no manifest may be published naming it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Failed durable create and drop operations refuse subsequent tree writes.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_durable_path_that_fails_part_way_freezes_the_tree() {
+        // (a) A create that cannot build its sub-tree.
+        let dir = txn_tmp_dir("freeze-create");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            std::fs::write(dir.join(NAMED_SUBDIR), b"not a directory").unwrap();
+            let e = g
+                .ensure_named(&named("fresh"))
+                .expect_err("the create cannot succeed");
+            assert!(
+                e.contains("frozen until it is reopened"),
+                "unexpected error: {}",
+                e
+            );
+            let t = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
+            assert!(
+                g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+                "a write after a half-done create must be refused"
+            );
+        }
+        std::fs::remove_file(dir.join(NAMED_SUBDIR)).ok();
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Refuse a drop whose manifest cannot be published.
+        let dir = txn_tmp_dir("freeze-drop");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            // A directory at the temporary manifest path refuses publication.
+            std::fs::create_dir_all(dir.join("named.bin.tmp")).unwrap();
+            let e = g
+                .drop_named_durable(&named("g0"))
+                .expect_err("the drop cannot commit its manifest");
+            assert!(
+                e.contains("frozen until it is reopened"),
+                "unexpected error: {}",
+                e
+            );
+            let t = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
+            assert!(
+                g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+                "a write after a half-done drop must be refused"
+            );
+            std::fs::remove_dir_all(dir.join("named.bin.tmp")).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A journal whose frame failed to materialise keeps it for the reopen to redo, and
+    /// refuses later commits unwritten until then.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_poisoned_txn_journal_keeps_its_frame_and_refuses_more() {
+        let dir = txn_tmp_dir("poisoned");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        let first: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, None, [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")])];
+        g.commit_txn_checked(&first).unwrap();
+        g.poison_txn();
+        assert!(g.clear_txn().is_err(), "a poisoned journal is not cleared");
+        assert!(!g.commit_txn_checked(&[]).unwrap_err().0, "nor takes an empty frame");
+        let held = std::fs::read(TxnJournal::path(&dir)).unwrap();
+        assert!(!held.is_empty(), "the frame stays for the reopen");
+        let second: Vec<(bool, Option<Term>, [Term; 3])> =
+            vec![(true, None, [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")])];
+        let refused = g.commit_txn_checked(&second).unwrap_err();
+        assert!(!refused.0, "refused unwritten");
+        assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap(), held);
+        assert!(g.compact().is_err(), "nor is the base rewritten without it");
+        assert!(g.vacuum().is_err());
+        drop(g);
+        let reopened = Graph::open(&dir).unwrap();
+        let nt = format!("{:?}", dump_terms(&reopened));
+        assert!(nt.contains("http://ex/s1"), "the kept frame is redone: {nt}");
+        assert!(!nt.contains("http://ex/s2"), "the refused one is not: {nt}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A poisoned journal of a named graph refuses the parent's compaction and vacuum too.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_poisoned_named_graph_journal_refuses_the_parents_rewrite() {
+        let dir = txn_tmp_dir("poisoned-named");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        g.named[0].1.poison_txn();
+        assert!(g.vacuum().is_err(), "vacuum is refused");
+        assert!(g.compact().is_err(), "compaction is refused");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_committed_graph_creation_is_redone_on_reopen() {
+        let dir = txn_tmp_dir("create-redo");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            assert!(g.named.is_empty(), "no named graph to start with");
+            g.commit_txn_ops(&[TxnOp::Create(named("fresh"))]).unwrap();
+            // Crash right after the commit fsync: no materialisation, no clear_txn.
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened
+                .named
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>(),
+            vec![named("fresh")],
+            "the acknowledged empty graph exists after the crash"
+        );
+        assert!(reopened.named[0]
+            .1
+            .store
+            .scan(&[None, None, None])
+            .rows
+            .is_empty());
+        // The journal was truncated once its frame was materialised by the redo.
+        assert_eq!(std::fs::read(TxnJournal::path(&dir)).unwrap().len(), 0);
+        // And the redo is idempotent: a second reopen neither duplicates nor drops the slot.
+        drop(reopened);
+        assert_eq!(Graph::open(&dir).unwrap().named.len(), 1, "idempotent redo");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Empty-graph existence and ordered create/drop records survive recovery.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_committed_graph_drop_is_redone_on_reopen_in_commit_order() {
+        let dir = txn_tmp_dir("drop-redo");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        // Give the store an EMPTY named graph (no triples at all), durably.
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            g.ensure_named(&named("empty")).unwrap();
+        }
+        assert_eq!(
+            Graph::open(&dir).unwrap().named.len(),
+            1,
+            "the empty graph is on disk"
+        );
+
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            g.commit_txn_ops(&[TxnOp::Drop(named("empty"))]).unwrap();
+            // Crash before materialisation.
+        }
+        assert!(
+            Graph::open(&dir).unwrap().named.is_empty(),
+            "the acknowledged drop of an empty graph survives the crash"
+        );
+
+        // COMMIT ORDER: drop-then-create and create-then-drop of one name differ only in order.
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            g.commit_txn_ops(&[TxnOp::Drop(named("z")), TxnOp::Create(named("z"))])
+                .unwrap();
+        }
+        assert_eq!(
+            Graph::open(&dir).unwrap().named.len(),
+            1,
+            "drop-then-create leaves the graph existing"
+        );
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            g.commit_txn_ops(&[TxnOp::Create(named("z")), TxnOp::Drop(named("z"))])
+                .unwrap();
+        }
+        assert!(
+            Graph::open(&dir).unwrap().named.is_empty(),
+            "create-then-drop leaves it absent — the frame replays in commit order"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// (sq-ycle) A `WTX1` journal written by a build predating the graph-existence
+    /// records is still replayed (its data records apply), rather than discarded as a torn tail.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_previous_version_journal_frame_still_replays() {
+        let dir = txn_tmp_dir("v1-frame");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        {
+            let mut j = TxnJournal::open(&dir).unwrap();
+            j.append(&[TxnOp::Insert {
+                slot: None,
+                triple: [term_iri(7, "s"), term_iri(7, "p"), term_iri(7, "o")],
+            }])
+            .unwrap();
+        }
+        // Rewrite the frame's magic as the PREVIOUS version's and re-checksum it, exactly as an
+        // older build would have written the same data records.
+        let path = TxnJournal::path(&dir);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let body_end = bytes.len() - 12;
+        bytes[0..4].copy_from_slice(&TxnJournal::TXN_MAGIC_V1.to_le_bytes());
+        let crc = Wal::checksum(&bytes[..body_end]);
+        bytes[body_end..body_end + 8].copy_from_slice(&crc.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let reopened = Graph::open(&dir).unwrap();
+        let nt = format!("{:?}", dump_terms(&reopened));
+        assert!(
+            nt.contains("http://ex/s7"),
+            "a WTX1 frame still replays: {}",
+            nt
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Retained committed frames refuse durable mutations throughout the tree.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn every_durable_mutator_in_the_tree_is_refused_while_a_frame_is_retained() {
+        let dir = txn_tmp_dir("gate-tree");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/h> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        assert_eq!(g.named.len(), 2, "two named graphs");
+        let t = [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")];
+        // Before the frame is retained every one of these is accepted.
+        g.apply_delta(std::slice::from_ref(&t), &[])
+            .expect("the root writes");
+        g.named[0]
+            .1
+            .apply_delta(std::slice::from_ref(&t), &[])
+            .expect("a child writes");
+
+        g.commit_txn_ops(&[TxnOp::Insert {
+            slot: None,
+            triple: t.clone(),
+        }])
+        .unwrap();
+        g.poison_txn(); // materialisation failed: the frame is kept for the reopen
+
+        assert!(
+            g.apply_delta(&[], std::slice::from_ref(&t)).is_err(),
+            "the root's delta"
+        );
+        assert!(
+            g.named[0]
+                .1
+                .apply_delta(&[], std::slice::from_ref(&t))
+                .is_err(),
+            "the POISONED journal's own named graph — through the shared flag, not its own journal"
+        );
+        assert!(
+            g.named[1]
+                .1
+                .apply_delta(std::slice::from_ref(&t), &[])
+                .is_err(),
+            "a SIBLING named graph, which has no frame of its own"
+        );
+        assert!(
+            g.clear_txn().is_err(),
+            "the journal clear, which would erase the frame"
+        );
+        // The checked commit says the frame was refused UNWRITTEN, not half-appended.
+        assert!(
+            !g.commit_txn_ops_checked(&[TxnOp::Create(named("nope"))])
+                .unwrap_err()
+                .0,
+            "a commit on a poisoned tree is refused unwritten"
+        );
+        assert!(g.ensure_named(&named("new")).is_err(), "a graph creation");
+        assert!(g.drop_named_durable(&named("h")).is_err(), "a graph drop");
+        assert!(g.compact().is_err(), "a base rewrite");
+        assert!(g.vacuum().is_err());
+        // The kept frame is still on disk, byte-for-byte: nothing truncated it.
+        assert!(
+            !std::fs::read(TxnJournal::path(&dir)).unwrap().is_empty(),
+            "the frame stays for the reopen"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A retained child journal frame also refuses root mutations.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_frame_retained_by_a_child_refuses_the_roots_durable_writes() {
+        let dir = txn_tmp_dir("gate-upward");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        let t = [term_iri(5, "s"), term_iri(5, "p"), term_iri(5, "o")];
+        // The CHILD's journal keeps a frame; the ROOT's journal is untouched and unpoisoned.
+        g.named[0]
+            .1
+            .commit_txn_ops(&[TxnOp::Insert {
+                slot: None,
+                triple: t.clone(),
+            }])
+            .unwrap();
+        g.named[0].1.poison_txn();
+        assert!(
+            g.clear_txn().is_err(),
+            "the ROOT's journal clear is refused while a CHILD keeps a frame"
+        );
+        assert!(
+            g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+            "and the root's delta"
+        );
+        assert!(
+            !std::fs::read(TxnJournal::path(&dir.join(NAMED_SUBDIR).join("0")))
+                .unwrap()
+                .is_empty(),
+            "the child's frame is still on disk for the reopen"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Refused batch drops preserve both the attached and persisted named sets.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn drop_all_named_durable_is_refused_while_a_frame_is_retained() {
+        let dir = txn_tmp_dir("gate-dropall");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        g.commit_txn_ops(&[TxnOp::Insert {
+            slot: None,
+            triple: [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
+        }])
+        .unwrap();
+        g.poison_txn();
+        assert!(
+            g.drop_all_named_durable().is_err(),
+            "the batch drop is refused while a frame is retained"
+        );
+        assert_eq!(
+            g.named.len(),
+            1,
+            "a refused drop leaves the in-memory named set intact"
+        );
+        assert!(
+            dir.join(NAMED_MANIFEST).exists(),
+            "and the manifest on disk"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// N-Quads graph creation respects and shares the tree write state.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_named_graph_created_from_nquads_is_gated_and_joins_the_tree() {
+        let dir = txn_tmp_dir("nquads-create");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        // (a) The creating insert SUCCEEDS on a clean store, and the new child shares the flag:
+        //     poisoning the CHILD refuses the ROOT's durable writes.
+        let mut g = Graph::open(&dir).unwrap();
+        g.apply_delta_nquads(
+            "<http://ex/s1> <http://ex/p> <http://ex/o1> <http://ex/fresh> .",
+            "",
+        )
+        .unwrap();
+        assert_eq!(g.named.len(), 1, "the named graph was created");
+        g.named[0].1.poison_txn();
+        let t = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
+        assert!(
+            g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+            "the child created from N-Quads shares the tree's poison flag"
+        );
+        drop(g);
+        // (b) On an ALREADY-frozen store the creating insert is refused, and no graph appears.
+        let mut g2 = Graph::open(&dir).unwrap();
+        g2.commit_txn_ops(&[TxnOp::Insert {
+            slot: None,
+            triple: t.clone(),
+        }])
+        .unwrap();
+        g2.poison_txn();
+        let before = g2.named.len();
+        assert!(
+            g2.apply_delta_nquads(
+                "<http://ex/s3> <http://ex/p> <http://ex/o3> <http://ex/frozen> .",
+                "",
+            )
+            .is_err(),
+            "creating a named graph on a frozen store is refused"
+        );
+        assert_eq!(g2.named.len(), before, "and no graph is attached");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn drop_survivors_keep_the_trees_shared_poison_flag() {
+        let dir = txn_tmp_dir("drop-survivors");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g0> .\n\
+             <http://ex/n1> <http://ex/p> <http://ex/o1> <http://ex/g1> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        assert_eq!(g.named.len(), 2, "two named graphs to start");
+        g.drop_named_durable(&named("g0")).unwrap();
+        assert_eq!(
+            g.named.len(),
+            1,
+            "one survivor, re-opened from its new slot"
+        );
+        g.named[0].1.poison_txn();
+        let t = [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")];
+        assert!(
+            g.apply_delta(std::slice::from_ref(&t), &[]).is_err(),
+            "a surviving child's retained frame still refuses the root's writes after a drop"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_compaction_keeps_the_tree_sharing_one_poison_flag() {
+        let dir = txn_tmp_dir("compact-tree");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        // Child compaction preserves the shared tree state.
+        let t = [term_iri(7, "s"), term_iri(7, "p"), term_iri(7, "o")];
+        g.named[0]
+            .1
+            .apply_delta(std::slice::from_ref(&t), &[])
+            .unwrap();
+        g.named[0].1.compact().unwrap();
+        assert_eq!(g.named.len(), 1, "the named graph survived the compaction");
+        // The post-compaction tree must still be ONE tree.
+        g.named[0].1.poison_txn();
+        let t2 = [term_iri(8, "s"), term_iri(8, "p"), term_iri(8, "o")];
+        assert!(
+            g.apply_delta(std::slice::from_ref(&t2), &[]).is_err(),
+            "after a compaction a child's retained frame still refuses the root's writes"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_failed_base_swap_refuses_further_writes_and_loses_nothing() {
+        let dir = txn_tmp_dir("swap-fail");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let blocker = dir.with_extension("compact-old");
+        std::fs::remove_dir_all(&blocker).ok();
+        let acked = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            let old = blocker.clone();
+            fault::fail_every(move |step, path| step == "mark" && path == old);
+            g.apply_delta(std::slice::from_ref(&acked), &[]).unwrap();
+            assert!(g.compact().is_err());
+            assert!(fault::disarm() > 0);
+            assert!(g.is_frozen());
+            let after = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
+            assert!(
+                g.apply_delta(std::slice::from_ref(&after), &[]).is_err(),
+                "a write after a failed swap must be refused, not acknowledged into a closed log"
+            );
+        }
+        std::fs::remove_file(&blocker).ok();
+        let reopened = Graph::open(&dir).unwrap();
+        let got = dump_terms(&reopened);
+        assert!(
+            got.iter().any(|(s, _, _)| s.contains("s1")),
+            "the write acknowledged before the failed swap survives the reopen: {:?}",
+            got
+        );
+        assert!(
+            !got.iter().any(|(s, _, _)| s.contains("s2")),
+            "and the refused one is absent: {:?}",
+            got
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_failed_base_staging_keeps_the_store_writable_and_durable() {
+        let dir = txn_tmp_dir("stage-fail");
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::load_dataset("<http://ex/base> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let blocker = dir.with_extension("compact-new");
+        std::fs::remove_dir_all(&blocker).ok();
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            std::fs::write(&blocker, b"not a directory").unwrap();
+            let first = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
+            g.apply_delta(std::slice::from_ref(&first), &[]).unwrap();
+            assert!(
+                g.compact().is_err(),
+                "the new base cannot be staged over a file"
+            );
+            let after = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
+            g.apply_delta(std::slice::from_ref(&after), &[]).expect(
+                "staging failed before anything was given up, so the store is still writable",
+            );
+        }
+        std::fs::remove_file(&blocker).ok();
+        let got = dump_terms(&Graph::open(&dir).unwrap());
+        for tag in ["s1", "s2"] {
+            assert!(
+                got.iter().any(|(s, _, _)| s.contains(tag)),
+                "{} must survive a staging failure: {:?}",
+                tag,
+                got
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_save_destination_that_would_destroy_durable_state_is_refused() {
+        let dir = txn_tmp_dir("save-dest");
+        let other = txn_tmp_dir("save-dest-other");
+        for d in [&dir, &other] {
+            std::fs::remove_dir_all(d).ok();
+        }
+        Graph::load_dataset(
+            "<http://ex/base> <http://ex/p> <http://ex/o> .\n\
+             <http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        // Saving over a live backing directory is refused.
+        let e = g
+            .save(&dir)
+            .expect_err("a save over the live backing directory is refused");
+        assert!(
+            e.to_string()
+                .contains("is the directory this graph is open from"),
+            "unexpected error: {}",
+            e
+        );
+        // (b) A store that keeps a committed frame is not a destination either — for a save
+        //     from another graph, or for a durable restore.
+        g.named[0]
+            .1
+            .commit_txn_ops(&[TxnOp::Insert {
+                slot: None,
+                triple: [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
+            }])
+            .unwrap();
+        drop(g);
+        let fresh =
+            Graph::load_dataset("<http://ex/new> <http://ex/p> <http://ex/o> .", "nquads").unwrap();
+        // The exclusive claim also refuses an unrelated image writer.
+        let e = fresh
+            .save(&dir)
+            .expect_err("a save over a store keeping a frame is refused");
+        assert!(
+            e.to_string().contains("unreplayed journal"),
+            "unexpected error: {}",
+            e
+        );
+        // Restore refuses an unreplayed journal before replacing an inactive store.
+        let e = match Graph::restore_into_durable(&dir, fresh) {
+            Ok(_) => panic!("a restore over a store keeping a frame must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            e.to_string().contains("unreplayed journal"),
+            "unexpected error: {}",
+            e
+        );
+        // The frame is still on disk for the reopen to replay.
+        assert!(
+            !std::fs::read(TxnJournal::path(&dir.join(NAMED_SUBDIR).join("0")))
+                .unwrap()
+                .is_empty(),
+            "the retained frame was not destroyed"
+        );
+        // A fresh destination is unaffected.
+        Graph::load_dataset("<http://ex/new> <http://ex/p> <http://ex/o> .", "nquads")
+            .unwrap()
+            .save(&other)
+            .expect("a fresh destination still saves");
+        for d in [&dir, &other] {
+            std::fs::remove_dir_all(d).ok();
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_acknowledged_write_after_a_poisoned_commit_survives_the_reopen() {
+        let dir = txn_tmp_dir("poisoned-ack");
+        std::fs::remove_dir_all(&dir).ok();
+        // Retain a committed retraction before attempting a direct insertion.
+        Graph::load_dataset(
+            "<http://ex/n0> <http://ex/p> <http://ex/o0> <http://ex/g> .",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let iri = |u: &str| Term::NamedNode(NamedNode::new_unchecked(u));
+        let retracted = [iri("http://ex/n0"), iri("http://ex/p"), iri("http://ex/o0")];
+        let wrote = {
+            let mut g = Graph::open(&dir).unwrap();
+            g.commit_txn_ops(&[TxnOp::Delete {
+                slot: Some(named("g")),
+                triple: retracted.clone(),
+            }])
+            .unwrap();
+            g.poison_txn();
+            // The write the server would acknowledge next: put the triple back.
+            g.named[0]
+                .1
+                .apply_delta(std::slice::from_ref(&retracted), &[])
+                .is_ok()
+        };
+        let reopened = Graph::open(&dir).unwrap();
+        let present = dump_terms(&reopened.named[0].1) == base_named();
+        assert_eq!(
+            present, wrote,
+            "a durable write is either refused (and absent after the reopen) or accepted (and \
+             still present after it) — never acknowledged and then undone by the kept frame's redo"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// (sq-ycle) TORN-TAIL guarantee: a multi-slot redo frame (a default-graph record
@@ -10481,9 +17461,15 @@ mod tests {
         let base = dump_terms(&Graph::open(&dir).unwrap());
 
         // Write ONE valid frame with a default-slot insert AND a named-slot insert.
-        let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![
-            (true, None, [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")]),
-            (true, Some(named("g")), [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")]),
+        let records: Vec<TxnOp> = vec![
+            TxnOp::Insert {
+                slot: None,
+                triple: [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")],
+            },
+            TxnOp::Insert {
+                slot: Some(named("g")),
+                triple: [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")],
+            },
         ];
         {
             let mut j = TxnJournal::open(&dir).unwrap();
@@ -10510,7 +17496,7 @@ mod tests {
     /// `txn.log` frame ALONE — with NO per-graph WAL materialisation at all — reconstructs the
     /// FULL all-or-nothing record set on `open`, across BOTH the default graph and a named graph
     /// (the PSS `INSERT DATA { GRAPH <r> ... ; GRAPH <parent> contains <r> }` shape). This is the
-    /// reliable simulation of "a crash after the single commit fsync but before materialisation":
+    /// reliable simulation of "a crash after the journal commit but before materialisation":
     /// the journal redo heals the desync. The journal is truncated afterwards.
     #[cfg(feature = "mmap")]
     #[test]
@@ -10579,7 +17565,7 @@ mod tests {
         Graph::load_str("<http://ex/base> <http://ex/p> <http://ex/o> .", "ntriples").unwrap().save(&dir).unwrap();
 
         // Two default-graph inserts committed to the journal with NO materialisation, then dropped
-        // — simulating a crash right after the single commit fsync, before any per-graph WAL write.
+        // — simulating a crash right after the journal commit, before any per-graph WAL write.
         let a = [term_iri(1, "s"), term_iri(1, "p"), term_iri(1, "o")];
         let b = [term_iri(2, "s"), term_iri(2, "p"), term_iri(2, "o")];
         let records: Vec<(bool, Option<Term>, [Term; 3])> = vec![(true, None, a.clone()), (true, None, b.clone())];
@@ -10676,7 +17662,7 @@ mod tests {
     }
 
     /// (sq-ycle) An UNCOMMITTED frame (no commit trailer written — the crash landed
-    /// before the single fsync completed the trailer) must apply NOTHING and leave the pre-body
+    /// before the complete trailer was synced) must apply NOTHING and leave the pre-body
     /// state intact; the torn tail is truncated.
     #[cfg(feature = "mmap")]
     #[test]
@@ -10688,8 +17674,10 @@ mod tests {
 
         // A valid frame, then strip JUST the commit trailer (the last 12 bytes) — header + body
         // present, no commit marker → an uncommitted frame.
-        let records: Vec<(bool, Option<Term>, [Term; 3])> =
-            vec![(true, None, [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")])];
+        let records: Vec<TxnOp> = vec![TxnOp::Insert {
+            slot: None,
+            triple: [term_iri(9, "s"), term_iri(9, "p"), term_iri(9, "o")],
+        }];
         {
             let mut j = TxnJournal::open(&dir).unwrap();
             j.append(&records).unwrap();
@@ -10751,6 +17739,82 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The logs append at their end when reopened and start again at the beginning once
+    /// emptied, opened writable rather than in append mode (an append-mode handle cannot be
+    /// truncated on Windows).
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn logs_append_after_reopen_and_restart_after_truncate() {
+        let dir = std::env::temp_dir().join(format!("sparq_log_cursor_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        Graph::new().save(&dir).unwrap();
+        let t = |s: &str| {
+            let iri = |x: &str| {
+                Term::NamedNode(oxrdf::NamedNode::new_unchecked(format!("http://ex/{x}")))
+            };
+            [iri(s), iri("p"), iri("o")]
+        };
+        // WAL: two sessions append; a truncate restarts at the beginning.
+        Wal::open(&dir)
+            .unwrap()
+            .append_batch(&[t("a")], &[])
+            .unwrap();
+        let mut wal = Wal::open(&dir).unwrap();
+        wal.append_batch(&[t("b")], &[]).unwrap();
+        let subjects = |ops: Vec<(bool, [Term; 3])>| {
+            ops.into_iter()
+                .map(|(_, t)| t[0].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            subjects(Wal::replay(&dir).unwrap()),
+            ["<http://ex/a>", "<http://ex/b>"]
+        );
+        wal.truncate().unwrap();
+        wal.append_batch(&[t("c")], &[]).unwrap();
+        assert_eq!(subjects(Wal::replay(&dir).unwrap()), ["<http://ex/c>"]);
+        // Journal: the same.
+        TxnJournal::open(&dir)
+            .unwrap()
+            .append(&[TxnOp::Insert {
+                slot: None,
+                triple: t("a"),
+            }])
+            .unwrap();
+        let mut j = TxnJournal::open(&dir).unwrap();
+        j.append(&[TxnOp::Insert {
+            slot: None,
+            triple: t("b"),
+        }])
+        .unwrap();
+        assert_eq!(TxnJournal::replay(&dir).unwrap().len(), 2);
+        j.truncate().unwrap();
+        j.append(&[TxnOp::Insert {
+            slot: None,
+            triple: t("c"),
+        }])
+        .unwrap();
+        let left = TxnJournal::replay(&dir).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            left[0],
+            TxnOp::Insert {
+                slot: None,
+                triple: t("c")
+            }
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Marks the store saved at `d` as `kind` staging of one store (a fixed identity), as a
+    /// swap does before its renames: recovery promotes or removes only recorded staging.
+    #[cfg(feature = "mmap")]
+    fn stage(d: &std::path::Path, kind: &str) {
+        const ID: &str = "0123456789abcdef0123456789abcdef";
+        write_marker(d, Role::Root, ID).unwrap();
+        mark_staging(d, kind, ID).unwrap();
+    }
+
     /// (review 1593) Compaction directory swap must be crash-recoverable: if `dir`
     /// is missing but the new base survives in `compact-new`, `Graph::open` completes the
     /// swap; if only `compact-old` survives, it rolls back — `dir` is never lost.
@@ -10760,32 +17824,48 @@ mod tests {
         let base = std::env::temp_dir().join(format!("sparq_compact_recover_{}", std::process::id()));
         let dir = base.join("g");
         // Helper: build a graph dir with one triple naming `tag`.
+        // A staging sibling is built by saving to a scratch name and renaming it into place:
+        // `save` refuses a reserved staging name as a STORE destination (sq-ycle), which is
+        // exactly the protection this fixture is working around to stage a crash state.
         let build = |d: &std::path::Path, tag: &str| {
             std::fs::remove_dir_all(d).ok();
-            Graph::load_str(&format!("<http://ex/{tag}> <http://ex/p> <http://ex/o> ."), "ntriples")
-                .unwrap()
-                .save(d)
-                .unwrap();
+            let scratch = d.with_file_name(format!(
+                "{}-scratch",
+                d.file_name().and_then(|n| n.to_str()).unwrap_or("x")
+            ));
+            std::fs::remove_dir_all(&scratch).ok();
+            Graph::load_str(
+                &format!("<http://ex/{tag}> <http://ex/p> <http://ex/o> ."),
+                "ntriples",
+            )
+            .unwrap()
+            .save(&scratch)
+            .unwrap();
+            std::fs::rename(&scratch, d).unwrap();
         };
 
         // (a) Crash BETWEEN the two renames: dir missing, both siblings present. Recovery must
         //     COMPLETE the swap by promoting compact-new (the fully-synced new base).
-        build(&dir.with_extension("compact-old"), "old");
-        build(&dir.with_extension("compact-new"), "new");
+        build(&staging_path(&dir, "compact-old"), "old");
+        stage(&staging_path(&dir, "compact-old"), "compact-old");
+        build(&staging_path(&dir, "compact-new"), "new");
+        stage(&staging_path(&dir, "compact-new"), "compact-new");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
         assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")), "must promote compact-new");
-        assert!(!dir.with_extension("compact-new").exists());
-        assert!(!dir.with_extension("compact-old").exists());
+        assert!(!staging_path(&dir, "compact-new").exists());
+        assert!(!staging_path(&dir, "compact-old").exists());
+        drop(g);
 
         // (b) Crash BEFORE the new base was ready: dir missing, only compact-old present.
         //     Recovery must ROLL BACK by restoring compact-old.
         std::fs::remove_dir_all(&dir).ok();
-        build(&dir.with_extension("compact-old"), "old");
+        build(&staging_path(&dir, "compact-old"), "old");
+        stage(&staging_path(&dir, "compact-old"), "compact-old");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
         assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")), "must roll back to compact-old");
-        assert!(!dir.with_extension("compact-old").exists());
+        assert!(!staging_path(&dir, "compact-old").exists());
 
         std::fs::remove_dir_all(&base).ok();
     }
@@ -10828,8 +17908,8 @@ mod tests {
         assert!(live.iter().any(|(s, _, _)| s.contains("/r1")), "restored content present");
         assert_eq!(restored.len(), 2, "two default-graph triples after restore");
         // No sibling leftovers from the swap.
-        assert!(!dir.with_extension("compact-new").exists());
-        assert!(!dir.with_extension("compact-old").exists());
+        assert!(!staging_path(&dir, "compact-new").exists());
+        assert!(!staging_path(&dir, "compact-old").exists());
 
         // The restored graph is genuinely WAL-backed: a durable update + a fresh reopen sees it.
         let mut g = restored;
@@ -10870,7 +17950,7 @@ mod tests {
             assert_eq!(dump_terms(&g).len(), 20);
             g.clear_default_durable().unwrap();
             assert_eq!(dump_terms(&g).len(), 0, "clear empties the graph in memory");
-            assert!(g.wal.is_some(), "the WAL/dir association is preserved");
+            assert!(g.wal.is_durable(), "the WAL/dir association is preserved");
         }
         // Reopen: the WAL-logged retractions replay, so the graph stays empty.
         let g2 = Graph::open(&dir).unwrap();
@@ -10914,16 +17994,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// (sq-glw2) `drop_named_durable` removes a named sub-graph's directory AND its
-    /// manifest entry durably (so a reopen does NOT resurrect it), renumbers the surviving
-    /// sub-tree to stay positional, and re-opens survivors with correctly-indexed WALs (a
-    /// post-drop mutation of a survivor persists). The pre-fix engine path did
-    /// `graph.named.retain(...)`, leaving `named/<i>/` + the manifest entry so a reopen brought
-    /// the dropped graph back.
+    /// Durable drops preserve survivor slots and acknowledged writes across restart.
     #[cfg(feature = "mmap")]
     #[test]
-    fn drop_named_durable_removes_subdir_and_manifest_and_renumbers() {
-        let dir = std::env::temp_dir().join(format!("sparq_drop_named_durable_{}", std::process::id()));
+    fn drop_named_durable_removes_subdir_and_keeps_survivor_slots() {
+        let dir =
+            std::env::temp_dir().join(format!("sparq_drop_named_durable_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::load_dataset(
             "<http://ex/a1> <http://ex/p> <http://ex/o> <http://ex/g1> .\n\
@@ -10943,34 +18019,837 @@ mod tests {
             assert_eq!(g.named.len(), 3);
             // The on-disk sub-tree has 3 positional sub-dirs before the drop.
             assert!(dir.join("named").join("0").exists() && dir.join("named").join("2").exists());
-            // Drop the MIDDLE graph; g3 must renumber down a slot.
-            assert!(g.drop_named_durable(&nn("http://ex/g2")).unwrap(), "existing graph reports dropped = true");
+            // Drop the MIDDLE graph; g3 keeps slot 2.
+            assert!(
+                g.drop_named_durable(&nn("http://ex/g2")).unwrap(),
+                "existing graph reports dropped = true"
+            );
             assert_eq!(g.named.len(), 2);
             assert_eq!(count(&g, "g2"), None);
-            // The highest old sub-dir is gone (3 -> 2 sub-dirs after renumber).
-            assert!(!dir.join("named").join("2").exists(), "drop renumbered the sub-tree to 2 contiguous slots");
+            // The DROPPED graph's slot is gone and the survivors' slots are untouched.
+            assert!(
+                !dir.join("named").join("1").exists(),
+                "the dropped graph's slot is removed"
+            );
+            assert!(
+                dir.join("named").join("0").exists() && dir.join("named").join("2").exists(),
+                "the survivors keep the slots they were in"
+            );
+            assert_eq!(
+                declared_manifest_slots(&dir),
+                vec![0, 2],
+                "and the manifest names those slots"
+            );
             // A post-drop mutation of a survivor proves its WAL was re-indexed correctly.
             g.apply_delta_nquads("<http://ex/extra> <http://ex/p> <http://ex/o> <http://ex/g3> .", "").unwrap();
             assert_eq!(count(&g, "g3"), Some(2));
             // Dropping an ABSENT graph is a no-op reporting false (DROP no-op-on-absent).
             assert!(!g.drop_named_durable(&nn("http://ex/absent")).unwrap());
         }
-        // Reopen: dropped graph stays gone; survivors keep their (renumbered) contents.
+        // Reopen: dropped graph stays gone; survivors keep their contents.
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.named.len(), 2, "exactly the two survivors after reopen");
-        assert_eq!(count(&g2, "g2"), None, "dropped graph is NOT resurrected on reopen");
+        assert_eq!(
+            count(&g2, "g2"),
+            None,
+            "dropped graph is NOT resurrected on reopen"
+        );
         assert_eq!(count(&g2, "g1"), Some(1));
-        assert_eq!(count(&g2, "g3"), Some(2), "renumbered survivor keeps its original + post-drop triple");
+        assert_eq!(
+            count(&g2, "g3"),
+            Some(2),
+            "the survivor keeps its original + post-drop triple"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// (sq-glw2) Dropping the LAST named graph removes the whole `named/` sub-tree
-    /// and the `named.bin` manifest, so the directory persists as a clean default-graph-only
-    /// store across a reopen.
+    /// (sq-ycle) A three-named-graph store at slots 0, 1 and 2, one triple in each.
+    #[cfg(feature = "mmap")]
+    fn save_named_store(dir: &std::path::Path, graphs: &[&str]) {
+        std::fs::remove_dir_all(dir).ok();
+        let mut doc = String::from("<http://ex/d> <http://ex/p> <http://ex/o> .\n");
+        for g in graphs {
+            doc.push_str(&format!(
+                "<http://ex/s-{g}> <http://ex/p> <http://ex/o> <http://ex/{g}> .\n"
+            ));
+        }
+        Graph::load_dataset(&doc, "nquads")
+            .unwrap()
+            .save(dir)
+            .unwrap();
+    }
+
+    #[cfg(feature = "mmap")]
+    fn one_triple() -> [Term; 3] {
+        [named("probe-s"), named("probe-p"), named("probe-o")]
+    }
+
+    /// (sq-ycle) A FORMAT-1 manifest for `names`, as a build before the slot ids wrote it:
+    /// a 12-byte header and no per-entry slot, so the ids ARE the positions.
+    #[cfg(feature = "mmap")]
+    fn write_v1_manifest(dir: &std::path::Path, names: &[Term]) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&NAMED_MANIFEST_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&NAMED_FORMAT_VERSION_V1.to_le_bytes());
+        buf.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for name in names {
+            encode_graph_name(&mut buf, name).unwrap();
+        }
+        std::fs::write(dir.join(NAMED_MANIFEST), &buf).unwrap();
+    }
+
     #[cfg(feature = "mmap")]
     #[test]
-    fn drop_last_named_graph_clears_manifest_and_subtree() {
-        let dir = std::env::temp_dir().join(format!("sparq_drop_last_named_{}", std::process::id()));
+    fn a_create_never_adopts_an_orphan_slot_directory() {
+        let dir = txn_tmp_dir("orphan-slot-create");
+        save_named_store(&dir, &["g0"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let orphan = named_dir.join("1");
+        assert_eq!(declared_manifest_slots(&dir), vec![0]);
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            copy_tree(&named_dir.join("0"), &orphan).unwrap();
+            assert_eq!(
+                present_named_slots(&named_dir).unwrap(),
+                [0, 1].into_iter().collect(),
+                "the reserved slot is occupied"
+            );
+            let i = g.ensure_named(&named("fresh")).unwrap();
+            assert_eq!(
+                g.named[i].1.named_slot_in(&named_dir),
+                Some(2),
+                "the create moves PAST the occupied id instead of adopting it"
+            );
+            assert_eq!(g.named[i].1.len(), 0, "and the new graph starts empty");
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        let fresh = reopened
+            .named_graph(&named("fresh"))
+            .expect("the created graph is there");
+        assert_eq!(
+            fresh.len(),
+            0,
+            "the orphan's records never replay under the new graph's name"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_create_never_adopts_an_orphan_slot_on_the_format_1_upgrade_path() {
+        let dir = txn_tmp_dir("orphan-slot-v1");
+        save_named_store(&dir, &["g0"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        write_v1_manifest(&dir, &[named("g0")]);
+        let orphan = named_dir.join("1");
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            copy_tree(&named_dir.join("0"), &orphan).unwrap();
+            let i = g.ensure_named(&named("fresh")).unwrap();
+            assert_eq!(
+                g.named[i].1.named_slot_in(&named_dir),
+                Some(2),
+                "a v1 store's next id is its count, and an occupied one is skipped"
+            );
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened.named_graph(&named("fresh")).map(Graph::len),
+            Some(0),
+            "the upgraded store's new graph is empty, not the orphan's contents"
+        );
+        assert_eq!(
+            reopened.named_graph(&named("g0")).map(Graph::len),
+            Some(1),
+            "and the v1 graph keeps its own triple"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_root_file_that_cannot_be_synced_refuses_the_manifest_publish() {
+        let _serialised = io_fault::lock();
+        let dir = txn_tmp_dir("root-sync-refuses");
+        save_named_store(&dir, &["g0"]);
+        {
+            let _fault = io_fault::fail_sync_for(&dir.join(NUMERIC_CACHE_FILE));
+            let mut g = Graph::open(&dir).unwrap();
+            let err = g
+                .ensure_named(&named("fresh"))
+                .expect_err("the publish cannot make the root's numeric cache durable");
+            assert!(
+                err.contains("injected fsync fault"),
+                "the publish is refused with the reason: {}",
+                err
+            );
+            assert_eq!(
+                declared_manifest_slots(&dir),
+                vec![0],
+                "and the manifest never named the new graph"
+            );
+        }
+        let plain = txn_tmp_dir("root-sync-default-only");
+        std::fs::remove_dir_all(&plain).ok();
+        {
+            let _fault = io_fault::fail_sync_for(&plain.join(NUMERIC_CACHE_FILE));
+            let err = Graph::load_dataset("<http://ex/s> <http://ex/p> <http://ex/o> .", "nt")
+                .unwrap()
+                .save(&plain)
+                .expect_err("a default-graph-only save syncs its files too");
+            assert!(err.to_string().contains("injected fsync fault"), "{}", err);
+        }
+        let plain2 = txn_tmp_dir("root-sync-default-only-ok");
+        std::fs::remove_dir_all(&plain2).ok();
+        Graph::load_dataset("<http://ex/s> <http://ex/p> <http://ex/o> .", "nt")
+            .unwrap()
+            .save(&plain2)
+            .unwrap();
+        assert_eq!(Graph::open(&plain2).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&plain).ok();
+        std::fs::remove_dir_all(&plain2).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_torn_wal_append_freezes_the_tree_and_keeps_every_acknowledged_batch() {
+        let _serialised = io_fault::lock();
+        let dir = txn_tmp_dir("torn-wal-append");
+        save_named_store(&dir, &[]);
+        let tr = |s: &str| [named(s), named("p"), named("o")];
+        let mut g = Graph::open(&dir).unwrap();
+        g.apply_delta(&[tr("acked-a")], &[]).unwrap();
+        g.apply_delta(&[tr("acked-b")], &[]).unwrap();
+
+        io_fault::arm(&io_fault::WAL_DROP_TAIL, 1);
+        let failed = g
+            .apply_delta(&[tr("torn-c")], &[])
+            .expect_err("the injected append reports its failure");
+        assert!(
+            failed.contains("a WAL append failed; the store is frozen"),
+            "the failure freezes the tree and says so: {}",
+            failed
+        );
+        let refused = g
+            .apply_delta(&[tr("after-d")], &[])
+            .expect_err("the frozen tree refuses");
+        assert!(
+            refused.contains("durable write refused"),
+            "and later writes are refused rather than acknowledged: {}",
+            refused
+        );
+        drop(g);
+
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened.len(),
+            3,
+            "the seed plus both acknowledged batches survive the reopen"
+        );
+        assert!(reopened.id_of(&named("acked-a")).is_some());
+        assert!(reopened.id_of(&named("acked-b")).is_some());
+        assert!(
+            reopened.id_of(&named("torn-c")).is_none(),
+            "the torn batch was never acknowledged, so it is not there"
+        );
+        assert!(
+            reopened.id_of(&named("after-d")).is_none(),
+            "and the refused batch reached no log"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_torn_journal_append_poisons_the_tree_and_keeps_every_acknowledged_batch() {
+        let _serialised = io_fault::lock();
+        let dir = txn_tmp_dir("torn-journal-append");
+        save_named_store(&dir, &["g0"]);
+        let tr = |s: &str| [named(s), named("p"), named("o")];
+        let mut g = Graph::open(&dir).unwrap();
+        g.apply_delta(&[tr("acked-a")], &[]).unwrap();
+
+        io_fault::arm(&io_fault::JOURNAL_DROP_TAIL, 1);
+        let (applied, failed) = g
+            .commit_txn_ops_checked(&[TxnOp::Insert {
+                slot: None,
+                triple: tr("torn-c"),
+            }])
+            .expect_err("the injected frame append reports its failure");
+        assert!(
+            applied,
+            "part of the frame may be on disk, so the commit is reported as possibly applied"
+        );
+        assert!(
+            failed.contains("txn journal commit failed"),
+            "and it says the journal commit failed: {}",
+            failed
+        );
+        let refused = g
+            .apply_delta(&[tr("after-d")], &[])
+            .expect_err("the poisoned tree refuses this graph's own write");
+        assert!(refused.contains("durable write refused"), "{}", refused);
+        let refused_child = g.named[0]
+            .1
+            .apply_delta(&[tr("after-child")], &[])
+            .expect_err("and a named graph's write in the same tree");
+        assert!(
+            refused_child.contains("durable write refused"),
+            "the whole TREE stops taking durable writes, not just the graph that failed: {}",
+            refused_child
+        );
+        let refused_frame = g
+            .commit_txn_ops_checked(&[TxnOp::Insert {
+                slot: None,
+                triple: tr("after-e"),
+            }])
+            .expect_err("and so is a second frame");
+        assert!(!refused_frame.0, "refused unwritten");
+        drop(g);
+
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(
+            reopened.len(),
+            2,
+            "the seed plus the acknowledged batch survive the reopen"
+        );
+        assert!(reopened.id_of(&named("acked-a")).is_some());
+        assert_eq!(
+            reopened.named.len(),
+            1,
+            "and the named graph is still there"
+        );
+        assert_eq!(
+            reopened.named[0].1.len(),
+            1,
+            "with exactly the triple it was saved with"
+        );
+        for never_acked in ["torn-c", "after-d", "after-e", "after-child"] {
+            assert!(
+                reopened.id_of(&named(never_acked)).is_none(),
+                "{} was never acknowledged",
+                never_acked
+            );
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_detached_named_handle_keeps_its_manifest_entry_after_a_sibling_drop() {
+        let dir = txn_tmp_dir("detached-sibling-drop");
+        save_named_store(&dir, &["g0", "g1", "g2"]);
+        let mut root = Graph::open(&dir).unwrap();
+        let (name, mut detached) = root.pop_named().unwrap();
+        root.drop_named_durable(&named("g0")).unwrap();
+        detached.apply_delta(&[one_triple()], &[]).unwrap();
+        drop(detached);
+        drop(root);
+        let reopened = Graph::open(&dir).unwrap();
+        assert!(reopened
+            .named_graph(&name)
+            .unwrap()
+            .id_of(&named("probe-s"))
+            .is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_detached_named_handle_keeps_the_container_after_the_last_attached_drop() {
+        let dir = txn_tmp_dir("detached-last-drop");
+        save_named_store(&dir, &["g0", "g1"]);
+        let mut root = Graph::open(&dir).unwrap();
+        let (name, mut detached) = root.pop_named().unwrap();
+        root.drop_named_durable(&named("g0")).unwrap();
+        assert_eq!(declared_manifest_slots(&dir), vec![1]);
+        assert!(dir.join(NAMED_SUBDIR).join("1").is_dir());
+        detached.apply_delta(&[one_triple()], &[]).unwrap();
+        drop(detached);
+        drop(root);
+        let reopened = Graph::open(&dir).unwrap();
+        assert!(reopened
+            .named_graph(&name)
+            .unwrap()
+            .id_of(&named("probe-s"))
+            .is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_detached_named_handle_keeps_its_manifest_entry_after_a_create() {
+        let dir = txn_tmp_dir("detached-create");
+        save_named_store(&dir, &["g0", "g1"]);
+        let mut root = Graph::open(&dir).unwrap();
+        let (name, mut detached) = root.pop_named().unwrap();
+        root.ensure_named(&named("fresh")).unwrap();
+        detached.apply_delta(&[one_triple()], &[]).unwrap();
+        drop(detached);
+        drop(root);
+        let reopened = Graph::open(&dir).unwrap();
+        assert!(reopened
+            .named_graph(&name)
+            .unwrap()
+            .id_of(&named("probe-s"))
+            .is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn no_drop_path_removes_a_path_outside_the_stores_named_root() {
+        let dir = txn_tmp_dir("drop-stays-inside");
+        let other = txn_tmp_dir("drop-stays-inside-other");
+        let outside = txn_tmp_dir("drop-stays-inside-outside");
+        save_named_store(&dir, &["g0"]);
+        save_named_store(&other, &["x0"]);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sentinel"), b"keep me").unwrap();
+
+        {
+            let mut root = Graph::open(&dir).unwrap();
+            let mut foreign = Graph::open(&other).unwrap();
+            let (_, foreign_child) = foreign.pop_named().expect("the other store's named graph");
+            root.push_named(named("foreign"), foreign_child);
+            let err = root
+                .drop_named_durable(&named("foreign"))
+                .expect_err("a graph that is not in a slot of this store cannot be dropped by it");
+            assert!(
+                err.contains("does not live in a slot of its own under"),
+                "{}",
+                err
+            );
+            assert_eq!(declared_manifest_slots(&dir), vec![0]);
+            assert!(other.join(NAMED_SUBDIR).join("0").exists());
+
+            root.drop_all_named_durable().unwrap();
+            assert!(!dir.join(NAMED_SUBDIR).exists());
+            assert!(
+                other.join(NAMED_SUBDIR).join("0").exists(),
+                "a batch drop removes this store's container, never a foreign child's directory"
+            );
+        }
+        assert_eq!(
+            Graph::open(&other).unwrap().named.len(),
+            1,
+            "the other store still has its named graph"
+        );
+
+        #[cfg(unix)]
+        {
+            let named_dir = dir.join(NAMED_SUBDIR);
+            std::fs::create_dir_all(&named_dir).unwrap();
+            std::os::unix::fs::symlink(&outside, named_dir.join("7")).unwrap();
+            let err = remove_named_slot(&named_dir, 7).expect_err("a symlink is not a slot");
+            assert!(err.to_string().contains("is not a directory"), "{}", err);
+            assert!(
+                outside.join("sentinel").exists(),
+                "the link target is untouched"
+            );
+            std::fs::remove_file(named_dir.join("7")).unwrap();
+        }
+
+        #[cfg(unix)]
+        {
+            let staged = staging_sibling(&dir.join(NAMED_SUBDIR), "drop-old");
+            std::os::unix::fs::symlink(&outside, &staged).unwrap();
+            let err = recover_named_drop(&dir).expect_err("a symlinked staging sibling");
+            assert!(err.to_string().contains("is not a directory"), "{}", err);
+            assert!(
+                outside.join("sentinel").exists(),
+                "recovery does not follow the link out of the store"
+            );
+            std::fs::remove_file(&staged).unwrap();
+        }
+
+        assert_eq!(parse_slot_name(".."), None);
+        {
+            let escaped = dir
+                .join(NAMED_SUBDIR)
+                .join("..")
+                .join("..")
+                .join(format!("sparq_escaped_{}", std::process::id()));
+            std::fs::remove_dir_all(&escaped).ok();
+            Graph::default().save(&escaped).unwrap();
+            let mut root = Graph::open(&dir).unwrap();
+            let child = Graph::open(&escaped).unwrap();
+            assert_eq!(
+                child.named_slot_in(&dir.join(NAMED_SUBDIR)),
+                None,
+                "a directory reached through `..` is not a slot of this store"
+            );
+            root.push_named(named("escaped"), child);
+            assert!(root
+                .drop_named_durable(&named("escaped"))
+                .expect_err("refused")
+                .contains("does not live in a slot of its own under"));
+            assert!(
+                escaped.join("dict-meta.bin").exists(),
+                "and it is still there"
+            );
+            drop(root);
+            std::fs::remove_dir_all(&escaped).ok();
+        }
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&other).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn an_in_memory_child_of_a_durable_parent_refuses_manifest_changes() {
+        let dir = txn_tmp_dir("drop-in-memory-child");
+        save_named_store(&dir, &["g0"]);
+        let mut root = Graph::open(&dir).unwrap();
+        assert!(root.set_named(named("ram"), Graph::default()).is_err());
+        root.push_named(named("ram"), Graph::default());
+        assert!(root.drop_named_durable(&named("ram")).is_err());
+        assert_eq!(declared_manifest_slots(&dir), vec![0]);
+        assert!(dir.join(NAMED_SUBDIR).join("0").is_dir());
+        drop(root);
+        assert_eq!(Graph::open(&dir).unwrap().named.len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_foreign_named_child_is_never_recorded_in_this_stores_manifest() {
+        let dir = txn_tmp_dir("foreign-slot");
+        let other = txn_tmp_dir("foreign-slot-other");
+        save_named_store(&dir, &["g0", "g1"]);
+        save_named_store(&other, &["x0", "x1"]);
+        {
+            let mut root = Graph::open(&dir).unwrap();
+            let mut foreign = Graph::open(&other).unwrap();
+            let (_, foreign_child) = foreign.pop_named().expect("the other store's slot 1");
+            assert_eq!(
+                foreign_child.named_slot_in(&other.join(NAMED_SUBDIR)),
+                Some(1),
+                "it is slot 1 of the store it belongs to"
+            );
+            assert_eq!(
+                foreign_child.named_slot_in(&dir.join(NAMED_SUBDIR)),
+                None,
+                "and no slot at all of this one"
+            );
+            root.push_named(named("foreign"), foreign_child);
+            let err = root
+                .ensure_named(&named("fresh"))
+                .expect_err("the set cannot be recorded in this store's manifest");
+            assert!(
+                err.contains("does not live in a slot of its own under"),
+                "{}",
+                err
+            );
+            assert_eq!(declared_manifest_slots(&dir), vec![0, 1]);
+            assert_eq!(
+                present_named_slots(&dir.join(NAMED_SUBDIR)).unwrap(),
+                [0, 1].into_iter().collect(),
+                "and no half-created slot was left behind"
+            );
+        }
+        let dup = vec![(0u32, named("a")), (0u32, named("b"))];
+        let err = write_named_manifest(&dir, &dup, 2).expect_err("duplicate slots");
+        assert!(err.to_string().contains("claim slot 0"), "{}", err);
+        let path = dir.join(NAMED_MANIFEST);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let name_len = u32::from_le_bytes(bytes[21..25].try_into().unwrap()) as usize;
+        let second_slot = 16 + 4 + 1 + 4 + name_len;
+        assert_eq!(
+            u32::from_le_bytes(bytes[second_slot..second_slot + 4].try_into().unwrap()),
+            1,
+            "the second entry is slot 1 before it is corrupted"
+        );
+        bytes[second_slot..second_slot + 4].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        match read_named_manifest(&dir) {
+            Err(e) => assert!(e.to_string().contains("two entries claim slot 0"), "{}", e),
+            Ok(_) => panic!("a manifest naming one slot twice must not be read"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&other).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn the_layout_log_collapses_when_an_ancestor_is_replaced() {
+        let tree = TreeState::detached();
+        let root = std::path::Path::new("/store");
+        let slot = |i: u32| root.join(NAMED_SUBDIR).join(i.to_string());
+        for i in 0..64 {
+            tree.record_replacement(&slot(i));
+        }
+        let entries = |t: &TreeState| {
+            t.layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replaced
+                .len()
+        };
+        assert_eq!(
+            entries(&tree),
+            64,
+            "sibling slots do not subsume one another"
+        );
+        assert!(
+            tree.replaced_since(&slot(7), 0).is_some(),
+            "a handle in a replaced slot is stale"
+        );
+        assert!(
+            tree.replaced_since(root, 0).is_none(),
+            "and the root, which was not replaced, is not"
+        );
+        let generation = tree.record_tree_replacement(root);
+        assert_eq!(
+            entries(&tree),
+            1,
+            "the root's replacement subsumes every entry beneath it"
+        );
+        assert_eq!(tree.replaced_since(&slot(7), 0).unwrap().1, generation);
+        assert_eq!(tree.replaced_since(root, 0).unwrap().1, generation);
+        assert!(
+            tree.replaced_since(&slot(7), generation).is_none(),
+            "a handle stamped at the swap is not stale"
+        );
+        assert!(
+            tree.replaced_since(std::path::Path::new("/other/named/7"), 0)
+                .is_none(),
+            "and another tree's directory is not this tree's business"
+        );
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_compaction_collapses_the_layout_entries_left_by_dropped_named_graphs() {
+        let dir = txn_tmp_dir("layout-collapse");
+        save_named_store(&dir, &["g0"]);
+        let mut g = Graph::open(&dir).unwrap();
+        let entries = |g: &Graph| {
+            g.tree
+                .layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replaced
+                .len()
+        };
+        assert_eq!(
+            entries(&g),
+            0,
+            "a freshly opened store has replaced nothing"
+        );
+        for i in 0..8 {
+            let name = named(&format!("cycle-{i}"));
+            g.ensure_named(&name).unwrap();
+            assert!(g.drop_named_durable(&name).unwrap());
+        }
+        assert_eq!(
+            entries(&g),
+            8,
+            "one entry per dropped slot, each a distinct directory"
+        );
+        g.apply_delta(&[one_triple()], &[]).unwrap();
+        g.compact().unwrap();
+        assert_eq!(entries(&g), 1, "the whole-tree swap subsumes them all");
+        drop(g);
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(reopened.named.len(), 1, "g0 survives");
+        assert!(
+            reopened.id_of(&named("probe-s")).is_some(),
+            "and the write made after the compaction is there"
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_drop_records_the_removed_slot_with_detached_handles() {
+        let dir = txn_tmp_dir("drop-records-removed-slot");
+        save_named_store(&dir, &["g0", "g1"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        let mut root = Graph::open(&dir).unwrap();
+        let mut detached =
+            Graph::open_dir(&named_dir.join("1"), root.lock.clone(), true, Role::Child).unwrap();
+        detached.tree = root.tree.clone();
+        detached.generation = root.tree.generation();
+        root.drop_named_durable(&named("g1")).unwrap();
+        assert_eq!(declared_manifest_slots(&dir), vec![0]);
+        assert!(!named_dir.join("1").exists());
+        assert!(detached.apply_delta(&[one_triple()], &[]).is_err());
+        drop(detached);
+        drop(root);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn two_attached_children_on_one_slot_are_refused_before_anything_is_published() {
+        let dir = txn_tmp_dir("duplicate-attached-slot");
+        save_named_store(&dir, &["g0", "g1"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        {
+            let mut root = Graph::open(&dir).unwrap();
+            let mut alias =
+                Graph::open_dir(&named_dir.join("1"), root.lock.clone(), true, Role::Child)
+                    .unwrap();
+            alias.tree = std::sync::Arc::clone(&root.tree);
+            alias.generation = root.tree.generation();
+            root.push_named(named("alias"), alias);
+            let err = root
+                .ensure_named(&named("fresh"))
+                .expect_err("a set that names one slot twice is not published");
+            assert!(err.contains("claim slot 1 of"), "{}", err);
+            assert_eq!(declared_manifest_slots(&dir), vec![0, 1]);
+            assert_eq!(
+                present_named_slots(&named_dir).unwrap(),
+                [0, 1].into_iter().collect(),
+                "and no slot was reserved for the graph that was not created"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn drop_all_named_records_the_container_once_whatever_the_store_holds() {
+        let dir = txn_tmp_dir("drop-all-one-record");
+        save_named_store(&dir, &["g0", "g1", "g2", "g3", "g4", "g5"]);
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            assert_eq!(g.named.len(), 6);
+            let entries = |g: &Graph| {
+                g.tree
+                    .layout
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .replaced
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            assert!(entries(&g).is_empty(), "nothing replaced yet");
+            g.drop_all_named_durable().unwrap();
+            assert_eq!(
+                entries(&g),
+                vec![dir.join(NAMED_SUBDIR)],
+                "one entry, the container, however many graphs were dropped"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_manifest_with_bytes_after_its_last_entry_is_refused() {
+        let dir = txn_tmp_dir("manifest-trailing-bytes");
+        save_named_store(&dir, &["g0", "g1"]);
+        let path = dir.join(NAMED_MANIFEST);
+        let good = std::fs::read(&path).unwrap();
+        assert_eq!(declared_manifest_slots(&dir), vec![0, 1]);
+
+        let mut trailing = good.clone();
+        trailing.extend_from_slice(b"an older, longer manifest's tail");
+        std::fs::write(&path, &trailing).unwrap();
+        match read_named_manifest(&dir) {
+            Err(e) => assert!(
+                e.to_string().contains("bytes follow the last of the"),
+                "{}",
+                e
+            ),
+            Ok(_) => panic!("a manifest with trailing bytes must not be read"),
+        }
+        assert!(Graph::open(&dir).is_err(), "the open is refused too");
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(
+            Graph::open(&dir).unwrap().named.len(),
+            2,
+            "the intact manifest still opens"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_writable_open_cleans_undeclared_slots_and_keeps_declared_children() {
+        let dir = txn_tmp_dir("undeclared-slot-cleanup");
+        save_named_store(&dir, &["g0", "g1"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        copy_tree(&named_dir.join("1"), &named_dir.join("9")).unwrap();
+        let before = tree_image(&named_dir.join("1"));
+        let g = Graph::open(&dir).unwrap();
+        assert_eq!(g.named.len(), 2);
+        assert!(!named_dir.join("9").exists());
+        // A writable open may create empty log files in a declared child.
+        assert!(before
+            .iter()
+            .all(|entry| tree_image(&named_dir.join("1")).contains(entry)));
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    fn tree_image(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(at) = stack.pop() {
+            for entry in std::fs::read_dir(&at).expect("the sub-tree is readable") {
+                let entry = entry.unwrap();
+                let meta = entry.metadata().unwrap();
+                if meta.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    let rel = entry.path().strip_prefix(dir).unwrap().to_path_buf();
+                    out.push((rel, meta.len()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn only_a_canonical_slot_name_is_a_slot_id() {
+        assert_eq!(parse_slot_name("5"), Some(5));
+        assert_eq!(parse_slot_name("0"), Some(0));
+        assert_eq!(parse_slot_name("4294967295"), Some(u32::MAX));
+        for not_a_slot in ["05", "+5", " 5", "5 ", "", "5x", "-1", "4294967296"] {
+            assert_eq!(parse_slot_name(not_a_slot), None, "{}", not_a_slot);
+        }
+        let dir = txn_tmp_dir("non-canonical-slot");
+        save_named_store(&dir, &["g0"]);
+        let named_dir = dir.join(NAMED_SUBDIR);
+        std::fs::create_dir_all(named_dir.join("05")).unwrap();
+        assert_eq!(
+            present_named_slots(&named_dir).unwrap(),
+            [0].into_iter().collect(),
+            "`05` is not slot 5, and not a slot at all"
+        );
+        let g = Graph::open(&dir).unwrap();
+        assert_eq!(g.named.len(), 1, "the store opens with its one named graph");
+        assert!(
+            named_dir.join("05").exists(),
+            "and an open removes nothing it did not open"
+        );
+        drop(g);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn drop_last_named_graph_leaves_an_empty_manifest_and_no_subtree() {
+        let dir =
+            std::env::temp_dir().join(format!("sparq_drop_last_named_{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         Graph::load_dataset(
             "<http://ex/d> <http://ex/p> <http://ex/e> .\n\
@@ -10988,20 +18867,17 @@ mod tests {
                 .unwrap());
             assert_eq!(g.named.len(), 0);
         }
-        assert!(!dir.join("named.bin").exists(), "manifest removed when the last named graph is dropped");
+        assert!(
+            declared_manifest_slots(&dir).is_empty(),
+            "the manifest names no graphs once the last one is dropped"
+        );
+        assert!(!dir.join("named").exists(), "and its sub-tree is gone");
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.named.len(), 0, "no named graphs resurrected; default graph intact");
         assert_eq!(g2.len(), 1, "the default-graph triple survives");
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// (sq-glw2, Copilot #123) The BATCH `drop_all_named_durable` (DROP NAMED / the
-    /// named part of DROP ALL) removes EVERY named sub-graph and the manifest durably in ONE
-    /// pass — no survivor renumbering — and leaves the directory as a clean default-only store
-    /// across a reopen. Exercises the O(n) batch path on a directory-backed dataset with several
-    /// named graphs: all gone after restart, default graph intact. (The old engine loop dropped
-    /// them one at a time, O(n²); this asserts the single-rewrite batch path produces the same
-    /// durable end-state.)
     #[cfg(feature = "mmap")]
     #[test]
     fn drop_all_named_durable_batch_survives_restart() {
@@ -11018,7 +18894,6 @@ mod tests {
         .unwrap()
         .save(&dir)
         .unwrap();
-        // Four positional sub-dirs + manifest before the batch drop.
         assert!(dir.join("named.bin").exists());
         for i in 0..4 {
             assert!(dir.join("named").join(i.to_string()).exists(), "sub-dir {i} present before DROP ALL");
@@ -11026,27 +18901,30 @@ mod tests {
         {
             let mut g = Graph::open(&dir).unwrap();
             assert_eq!(g.named.len(), 4);
-            // ONE batch call drops all four (no per-graph renumber/manifest-rewrite loop).
             g.drop_all_named_durable().unwrap();
-            assert_eq!(g.named.len(), 0, "every named graph gone in memory after the batch drop");
-            // A second batch drop is an idempotent no-op (nothing left to remove).
+            assert_eq!(
+                g.named.len(),
+                0,
+                "every named graph gone in memory after the batch drop"
+            );
             g.drop_all_named_durable().unwrap();
             assert_eq!(g.named.len(), 0);
         }
-        // The whole named sub-tree + manifest are gone on disk (no staging siblings left behind).
-        assert!(!dir.join("named.bin").exists(), "manifest removed by the batch drop");
-        assert!(!dir.join("named").exists(), "named/ sub-tree removed by the batch drop");
+        assert!(
+            declared_manifest_slots(&dir).is_empty(),
+            "the manifest names no graphs after the batch drop"
+        );
+        assert!(
+            !dir.join("named").exists(),
+            "named/ sub-tree removed by the batch drop"
+        );
         assert!(!dir.join("named.drop-new").exists() && !dir.join("named.drop-old").exists());
-        // Restart: all named graphs stay gone; the default graph survives.
         let g2 = Graph::open(&dir).unwrap();
         assert_eq!(g2.named.len(), 0, "no named graph resurrected after restart");
         assert_eq!(g2.len(), 1, "the default-graph triple survives the batch DROP ALL");
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// `load_str_with_base`: relative IRIs (subjects, predicates, objects, @prefix-free
-    /// docs) resolve against the supplied base, in Turtle and TriG; an invalid base is
-    /// a clean error; line-based formats ignore the base.
     #[test]
     fn load_str_with_base_resolves_relative_iris() {
         let g = Graph::load_str_with_base("<a> <p> <../up/o> .", "turtle", "http://ex/dir/").unwrap();
@@ -11148,6 +19026,7 @@ mod tests {
         let vals: Vec<f64> =
             g2.dict.iter().filter_map(|(id, _)| g2.numeric_value(id)).collect();
         assert!(vals.contains(&1.5) && vals.contains(&2.5), "numerics must survive: {vals:?}");
+        drop(g2);
         // And save_compressed takes the same path.
         std::fs::remove_dir_all(&dir).ok();
         g.save_compressed(&dir).unwrap();
@@ -11596,10 +19475,120 @@ mod tests {
         g.vacuum().unwrap();
         let after = dump_quads(&g);
         assert_eq!(before, after, "vacuum must preserve the live dataset exactly (default + named)");
+        // The vacuumed graph keeps the directory's lock: a second open is refused while it lives.
+        let second = Graph::open(&dir).err().expect("a second open while the vacuumed graph lives");
+        assert_eq!(second.kind(), std::io::ErrorKind::WouldBlock, "{second}");
+        drop(g);
 
         let reopened = dump_quads(&Graph::open(&dir).unwrap());
         assert_eq!(before, reopened, "the vacuumed dataset must survive a reopen unchanged");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A swap that fails after the directory changed (here: the new base cannot be opened, nor
+    /// can it after recovery) leaves the graph frozen: every later write is refused, never
+    /// applied in memory only.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn a_swap_whose_new_base_does_not_open_freezes_the_graph() {
+        let base = std::env::temp_dir().join(format!("sparq_swap_detach_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("g");
+        Graph::load_dataset(
+            "<http://ex/a> <http://ex/p> <http://ex/o> .\n<http://ex/b> <http://ex/p> <http://ex/o> <http://ex/g0> .\n",
+            "nquads",
+        )
+        .unwrap()
+        .save(&dir)
+        .unwrap();
+        let mut g = Graph::open(&dir).unwrap();
+        let t = [
+            Term::NamedNode(NamedNode::new_unchecked("http://ex/x")),
+            Term::NamedNode(NamedNode::new_unchecked("http://ex/p")),
+            Term::NamedNode(NamedNode::new_unchecked("http://ex/o")),
+        ];
+        // An empty staging directory: the renames succeed, re-opening the new base does not.
+        let err = g.publish_staged_base_or_freeze(|_, new_dir, _| std::fs::create_dir_all(new_dir));
+        assert!(err.is_err());
+        assert!(g.apply_delta(std::slice::from_ref(&t), &[]).is_err(), "a write was accepted");
+        // The graph released its files for the renames and could not re-open the directory
+        // (its new base is empty here): it is frozen, empty, and holds its lock.
+        assert!(g.is_frozen() && g.named.is_empty());
+        assert!(
+            matches!(Graph::open(&dir), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the frozen graph lost the directory's lock"
+        );
+        assert!(g.apply_delta_nquads("<http://ex/x> <http://ex/p> <http://ex/o> <http://ex/g9> .", "").is_err());
+        assert!(g.ensure_named(&named("g9")).is_err());
+        assert!(g.commit_txn(&[(true, None, t.clone())]).is_err());
+        assert!(g.compact().is_err() && g.vacuum().is_err());
+        assert!(g.restore_in_place(Graph::new()).is_err());
+        drop(g);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// Every mapped part of a graph carries the directory's lock: a fork of its triple indexes
+    /// or a clone of its dictionary keeps the directory locked after the graph is gone.
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn mapped_parts_carry_the_lock() {
+        let base = std::env::temp_dir().join(format!("sparq_mapped_pin_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let dir = base.join("g");
+        Graph::load_str("<http://ex/a> <http://ex/p> <http://ex/o> .", "ntriples")
+            .unwrap()
+            .save(&dir)
+            .unwrap();
+        let blocked =
+            || matches!(Graph::open(&dir), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock);
+        let g = Graph::open(&dir).unwrap();
+        let store = g.store.fork();
+        drop(g);
+        assert!(blocked(), "the forked indexes lost the lock");
+        assert_eq!(store.len(), 1);
+        drop(store);
+        let g = Graph::open(&dir).unwrap();
+        let dict = g.dict.clone();
+        drop(g);
+        assert!(blocked(), "the cloned dictionary lost the lock");
+        assert_eq!(dict.len(), 3);
+        drop(dict);
+        drop(Graph::open(&dir).expect("released with the last mapped part"));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A fresh file replaces its target only when committed: dropped before, the target keeps
+    /// its old bytes and no temporary is left; a stale temporary that links elsewhere is
+    /// replaced, never written through.
+    #[cfg(all(feature = "mmap", unix))]
+    #[test]
+    fn a_fresh_file_replaces_its_target_only_on_commit() {
+        use std::io::Write;
+        let base = std::env::temp_dir().join(format!("sparq_fresh_file_{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("f.bin");
+        let tmp = base.join("f.bin.tmp");
+        std::fs::write(&target, b"old").unwrap();
+        let mut f = FreshFile::create(&target).unwrap();
+        f.write_all(b"new").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        assert!(!tmp.exists(), "an uncommitted temporary was left behind");
+        let outside = base.join("outside");
+        std::fs::write(&outside, b"keep").unwrap();
+        std::fs::hard_link(&outside, &tmp).unwrap();
+        let mut f = FreshFile::create(&target).unwrap();
+        f.write_all(b"new").unwrap();
+        f.commit().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"keep",
+            "written through a stale link"
+        );
+        assert!(!tmp.exists());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     /// (sq-x32t) CRASH-SAFETY of `vacuum`: it uses the SAME rollback-safe directory swap
@@ -11609,26 +19598,43 @@ mod tests {
     #[cfg(feature = "mmap")]
     #[test]
     fn vacuum_swap_crash_recovery() {
-        let base = std::env::temp_dir().join(format!("sparq_vacuum_recover_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("sparq_vacuum_recover_{}", std::process::id()));
         let dir = base.join("g");
+        // A staging sibling is built by saving to a scratch name and renaming it into place:
+        // `save` refuses a reserved staging name as a STORE destination (sq-ycle), which is
+        // exactly the protection this fixture is working around to stage a crash state.
         let build = |d: &std::path::Path, tag: &str| {
             std::fs::remove_dir_all(d).ok();
-            Graph::load_str(&format!("<http://ex/{tag}> <http://ex/p> <http://ex/o> ."), "ntriples")
-                .unwrap()
-                .save(d)
-                .unwrap();
+            let scratch = d.with_file_name(format!(
+                "{}-scratch",
+                d.file_name().and_then(|n| n.to_str()).unwrap_or("x")
+            ));
+            std::fs::remove_dir_all(&scratch).ok();
+            Graph::load_str(
+                &format!("<http://ex/{tag}> <http://ex/p> <http://ex/o> ."),
+                "ntriples",
+            )
+            .unwrap()
+            .save(&scratch)
+            .unwrap();
+            std::fs::rename(&scratch, d).unwrap();
         };
         // (a) Crash BETWEEN the two renames (dir missing, both siblings present): the open must
         //     COMPLETE the swap by promoting the fully-synced new base.
-        build(&dir.with_extension("compact-old"), "old");
-        build(&dir.with_extension("compact-new"), "new");
+        build(&staging_path(&dir, "compact-old"), "old");
+        stage(&staging_path(&dir, "compact-old"), "compact-old");
+        build(&staging_path(&dir, "compact-new"), "new");
+        stage(&staging_path(&dir, "compact-new"), "compact-new");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
         assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/new")), "must promote the new base");
-        assert!(!dir.with_extension("compact-new").exists() && !dir.with_extension("compact-old").exists());
+        assert!(!staging_path(&dir, "compact-new").exists() && !staging_path(&dir, "compact-old").exists());
+        drop(g);
         // (b) Crash BEFORE the new base was ready (dir missing, only old present): roll back.
         std::fs::remove_dir_all(&dir).ok();
-        build(&dir.with_extension("compact-old"), "old");
+        build(&staging_path(&dir, "compact-old"), "old");
+        stage(&staging_path(&dir, "compact-old"), "compact-old");
         assert!(!dir.exists());
         let g = Graph::open(&dir).unwrap();
         assert!(dump_terms(&g).iter().any(|(s, _, _)| s.contains("/old")), "must roll back to the old base");
@@ -11732,6 +19738,291 @@ mod tests {
         a.sort();
         b.sort();
         assert_eq!(a, b, "insert_triple build must match the text-loaded graph");
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn named_manifest_pending_roundtrip() {
+        for promoted in [false, true] {
+            let dir = txn_tmp_dir("pending-named-roundtrip");
+            save_named_store(&dir, &["g0", "g1"]);
+            let (default, survivor) = {
+                let graph = Graph::open(&dir).unwrap();
+                (
+                    dump_terms(&graph),
+                    dump_terms(graph.named_graph(&named("g1")).unwrap()),
+                )
+            };
+            let manifest = dir.join(NAMED_MANIFEST);
+            let original = std::fs::read(&manifest).unwrap();
+            write_named_manifest(&dir, &[(1, named("g1"))], 2).unwrap();
+            let pending_bytes = std::fs::read(&manifest).unwrap();
+            std::fs::write(&manifest, original).unwrap();
+
+            let container = dir.join(NAMED_SUBDIR);
+            let fresh = staging_path(&container, "drop-new");
+            let old = staging_path(&container, "drop-old");
+            copy_tree(&container.join("1"), &fresh.join("1")).unwrap();
+            std::fs::write(fresh.join(PENDING_NAMED_MANIFEST), &pending_bytes).unwrap();
+            let owner = read_marker(&dir).unwrap().unwrap().id.unwrap();
+            mark_staging(&fresh, "drop-new", &owner).unwrap();
+            std::fs::rename(&container, &old).unwrap();
+            mark_staging(&old, "drop-old", &owner).unwrap();
+            if promoted {
+                std::fs::rename(&fresh, &container).unwrap();
+            }
+
+            for _ in 0..2 {
+                let graph = Graph::open(&dir).unwrap();
+                assert_eq!(dump_terms(&graph), default);
+                assert_eq!(graph.named.len(), 1);
+                assert_eq!(graph.named[0].0, named("g1"));
+                assert_eq!(dump_terms(&graph.named[0].1), survivor);
+                assert_eq!(std::fs::read(&manifest).unwrap(), pending_bytes);
+            }
+            assert!(!fresh.exists());
+            assert!(!old.exists());
+            let pending = container.join(PENDING_NAMED_MANIFEST);
+            assert!(!pending.exists());
+            complete_named_manifest(&dir).unwrap();
+            std::fs::create_dir(&pending).unwrap();
+            assert!(complete_named_manifest(&dir).is_err());
+            assert_eq!(std::fs::read(&manifest).unwrap(), pending_bytes);
+            assert!(pending.is_dir());
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn replay_readers_report_io_results() {
+        type Reader = fn(&std::path::Path, LogReplay<'_>) -> std::io::Result<usize>;
+        let readers: [(&str, Reader); 2] = [
+            ("wal.log", |dir, replay| {
+                Wal::read(dir, replay).map(|records| records.len())
+            }),
+            ("txn.log", |dir, replay| {
+                TxnJournal::read(dir, replay).map(|(records, _)| records.len())
+            }),
+        ];
+        for (filename, read) in readers {
+            let dir = txn_tmp_dir("replay-reader-results");
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(filename);
+            let checked = std::cell::Cell::new(false);
+            let modes = [LogReplay::ReadOnly, LogReplay::WritableLazy(&checked)];
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap(), 0);
+                assert!(!path.exists());
+            }
+            std::fs::create_dir(&path).unwrap();
+            let expected = std::fs::read(&path).unwrap_err().kind();
+            assert_ne!(expected, std::io::ErrorKind::NotFound);
+            for replay in modes {
+                assert_eq!(read(&dir, replay).unwrap_err().kind(), expected);
+                assert!(path.is_dir());
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn committed_record_boundaries_report_errors() {
+        let triple = one_triple();
+        let mut wal_record = Vec::new();
+        Wal::push_record(&mut wal_record, Wal::INSERT, &triple).unwrap();
+        let line = format!("{} {} {} .\n", triple[0], triple[1], triple[2]);
+        let cases = [
+            (
+                "wal.log",
+                Wal::BATCH_MAGIC,
+                wal_record,
+                vec![Wal::INSERT, 0, 0, 0, 0],
+            ),
+            (
+                "txn.log",
+                TxnJournal::TXN_MAGIC,
+                txn_record(TxnJournal::INSERT, Some(&line)),
+                vec![TxnJournal::INSERT, 2, 0, 0, 0, 0],
+            ),
+        ];
+        for (filename, magic, first, header) in cases {
+            let dir = txn_tmp_dir("record-boundaries");
+            save_named_store(&dir, &[]);
+            let original = dump_terms(&Graph::open(&dir).unwrap());
+            let path = dir.join(filename);
+            for len in 0..=header.len() {
+                let mut body = first.clone();
+                body.extend_from_slice(&header[..len]);
+                let frame = txn_frame(magic, 2, &body);
+                std::fs::write(&path, &frame).unwrap();
+                let result = std::panic::catch_unwind(|| Graph::open(&dir));
+                assert!(matches!(result, Ok(Err(_))), "{filename}: prefix {len}");
+                assert_eq!(std::fs::read(&path).unwrap(), frame);
+            }
+            std::fs::write(&path, []).unwrap();
+            assert_eq!(dump_terms(&Graph::open(&dir).unwrap()), original);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn read_only_journal_operations_roundtrip() {
+        let dir = txn_tmp_dir("read-only-journal-operations");
+        save_named_store(&dir, &["g0", "g1"]);
+        let default = dump_terms(&Graph::open(&dir).unwrap());
+        let updated = [named("updated"), named("p"), named("o")];
+        let inserted = one_triple();
+        {
+            let mut journal = TxnJournal::open(&dir).unwrap();
+            journal
+                .append(&[
+                    TxnOp::Drop(named("g0")),
+                    TxnOp::Delete {
+                        slot: Some(named("absent")),
+                        triple: one_triple(),
+                    },
+                    TxnOp::Create(named("empty")),
+                    TxnOp::Insert {
+                        slot: Some(named("new")),
+                        triple: inserted.clone(),
+                    },
+                    TxnOp::Delete {
+                        slot: Some(named("g1")),
+                        triple: [named("s-g1"), named("p"), named("o")],
+                    },
+                    TxnOp::Insert {
+                        slot: Some(named("g1")),
+                        triple: updated.clone(),
+                    },
+                ])
+                .unwrap();
+        }
+        let paths = [
+            dir.join(NAMED_MANIFEST),
+            dir.join("wal.log"),
+            TxnJournal::path(&dir),
+            dir.join("named/0/wal.log"),
+            dir.join("named/1/wal.log"),
+        ];
+        let before = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        let tuple = |t: &[Term; 3]| (t[0].to_string(), t[1].to_string(), t[2].to_string());
+        let mut expected = vec![
+            (named("empty").to_string(), vec![]),
+            (named("g1").to_string(), vec![tuple(&updated)]),
+            (named("new").to_string(), vec![tuple(&inserted)]),
+        ];
+        expected.sort();
+        for _ in 0..2 {
+            let graph = Graph::open_read_only(&dir).unwrap();
+            assert_eq!(dump_terms(&graph), default);
+            let mut actual: Vec<_> = graph
+                .named
+                .iter()
+                .map(|(name, sub)| (name.to_string(), dump_terms(sub)))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected);
+            for (path, bytes) in paths.iter().zip(&before) {
+                assert_eq!(&std::fs::read(path).unwrap(), bytes);
+            }
+        }
+        for _ in 0..2 {
+            let graph = Graph::open(&dir).unwrap();
+            assert_eq!(dump_terms(&graph), default);
+            let mut actual: Vec<_> = graph
+                .named
+                .iter()
+                .map(|(name, sub)| (name.to_string(), dump_terms(sub)))
+                .collect();
+            actual.sort();
+            assert_eq!(actual, expected);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(all(feature = "mmap", unix))]
+    #[test]
+    fn journal_inspection_reports_io_results() {
+        let dir = txn_tmp_dir("journal-inspection-results");
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = TxnJournal::path(&dir);
+        assert_eq!(retained_journal_under(&dir).unwrap(), None);
+        std::fs::write(&journal, []).unwrap();
+        assert_eq!(retained_journal_under(&dir).unwrap(), None);
+        std::fs::write(&journal, b"journal fixture").unwrap();
+        assert_eq!(retained_journal_under(&dir).unwrap(), Some(journal.clone()));
+        std::fs::remove_file(&journal).unwrap();
+
+        std::os::unix::fs::symlink("txn.log", &journal).unwrap();
+        let expected = std::fs::metadata(&journal).unwrap_err().kind();
+        assert_ne!(expected, std::io::ErrorKind::NotFound);
+        assert_eq!(retained_journal_under(&dir).unwrap_err().kind(), expected);
+        assert!(
+            std::fs::symlink_metadata(&journal)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        std::fs::remove_file(&journal).unwrap();
+
+        let named = dir.join(NAMED_SUBDIR);
+        std::fs::write(&named, b"directory fixture").unwrap();
+        let expected = std::fs::read_dir(&named).unwrap_err().kind();
+        assert_ne!(expected, std::io::ErrorKind::NotFound);
+        assert_eq!(retained_journal_under(&dir).unwrap_err().kind(), expected);
+        assert_eq!(std::fs::read(&named).unwrap(), b"directory fixture");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn journal_format_metadata_reports_results() {
+        let dir = txn_tmp_dir("journal-format-metadata");
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("dict-meta.bin");
+        let mut current = Vec::new();
+        current.extend_from_slice(&dict::DICT_META_MAGIC.to_le_bytes());
+        current.extend_from_slice(&dict::DICT_META_VERSION.to_le_bytes());
+        let mut invalid: Vec<Vec<u8>> = (0..8).map(|len| current[..len].to_vec()).collect();
+        let mut other_magic = current.clone();
+        other_magic[0] ^= 1;
+        invalid.push(other_magic);
+        for bytes in invalid {
+            std::fs::write(&meta, &bytes).unwrap();
+            let mut journal = TxnJournal::open(&dir).unwrap();
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| journal.mark_store_format()));
+            assert!(
+                matches!(result, Ok(Err(_))),
+                "header length {}",
+                bytes.len()
+            );
+            assert_eq!(std::fs::read(&meta).unwrap(), bytes);
+            assert!(std::fs::read(TxnJournal::path(&dir)).unwrap().is_empty());
+        }
+        for version in [1u32, dict::DICT_META_VERSION] {
+            let mut bytes = current.clone();
+            bytes[4..8].copy_from_slice(&version.to_le_bytes());
+            std::fs::write(&meta, bytes).unwrap();
+            let mut journal = TxnJournal::open(&dir).unwrap();
+            journal.mark_store_format().unwrap();
+            journal.mark_store_format().unwrap();
+            assert_eq!(std::fs::read(&meta).unwrap(), current);
+            assert!(std::fs::read(TxnJournal::path(&dir)).unwrap().is_empty());
+        }
+        std::fs::remove_file(&meta).unwrap();
+        std::fs::create_dir(&meta).unwrap();
+        let expected = std::fs::read(&meta).unwrap_err().kind();
+        assert_ne!(expected, std::io::ErrorKind::NotFound);
+        let mut journal = TxnJournal::open(&dir).unwrap();
+        assert_eq!(journal.mark_store_format().unwrap_err().kind(), expected);
+        assert!(meta.is_dir());
+        assert!(std::fs::read(TxnJournal::path(&dir)).unwrap().is_empty());
+        drop(journal);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
@@ -12004,5 +20295,39 @@ mod exact_temporal_cache_tests {
         assert_eq!(reopened.exact_temporal_value(reopened.id_of(&a).unwrap()).unwrap().compare(reopened.exact_temporal_value(reopened.id_of(&b).unwrap()).unwrap()), Some(Ordering::Less));
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "mmap"))]
+mod layout_tests;
+
+#[cfg(test)]
+mod scoped_fork_cost {
+    use super::*;
+    thread_local! {
+        pub(super) static NAMED_FORKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn scoped_named_fork_count_depends_on_selected_members() {
+        let mut graph = Graph::load_str("", "ntriples").unwrap();
+        for i in 0..1000 {
+            graph
+                .add_named(
+                    oxrdf::NamedNode::new(format!("urn:graph{i}"))
+                        .unwrap()
+                        .into(),
+                    Graph::load_str("", "ntriples").unwrap(),
+                )
+                .unwrap();
+        }
+        let name = graph.named()[999].0.clone();
+        NAMED_FORKS.with(|count| count.set(0));
+        let scoped = graph.fork_scoped(&[name.clone(), name]);
+        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 1);
+        assert_eq!(scoped.named().len(), 1);
+        let full = graph.fork();
+        assert_eq!(NAMED_FORKS.with(|count| count.replace(0)), 1000);
+        assert_eq!(full.named().len(), 1000);
     }
 }

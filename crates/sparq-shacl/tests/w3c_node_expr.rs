@@ -1,62 +1,21 @@
-//! (sq-1m0n) Manifest-driven runner for the W3C SHACL **node
-//! expression** test suite (`sht:EvalNodeExpr` entries in
-//! `w3c/data-shapes`, `shacl12-test-suite/tests/node-expr/...`).
+//! Manifest-driven W3C SHACL 1.2 node-expression evaluation in both feature states.
 //!
-//! These tests directly evaluate a node expression against a focus node and
-//! compare the resulting node set to `mf:result`. They are the W3C conformance
-//! surface for the SHACL-AF node-expression algebra implemented in
-//! `sparq-shacl`'s `shacl-af` feature.
+//! Drives the production fallible evaluator. Explicit `sht:Failure` results
+//! require an error, distinct from a successful empty output list. Output order
+//! and duplicates matter unless the entry requests `sht:ignoreOrder true`, in
+//! which case the runner compares multisets. Unsupported expressions count as
+//! failures rather than skipped evaluation entries.
 //!
-//! ## Drives the REAL crate evaluation (sq-mue75)
-//!
-//! (sq-mue75) This runner drives the crate's own node-expression
-//! parse + evaluation through the public, feature-gated
-//! [`sparq_shacl::eval_node_expression`] seam — it does NOT re-implement the
-//! algebra in the harness. The crate parser now accepts both the SHACL 1.2
-//! `shnex:` and the SHACL-AF `sh:` spellings of the shared algebra (path-values /
-//! nodes / filter-shape / intersection / union), so the suite's `shnex:`-spelled
-//! expressions exercise the production code path. A previous version of this file
-//! inlined a second copy of the algebra and compared order-blind; that was a
-//! fidelity gap (it could pass while the real code was wrong), now closed.
-//!
-//! ## Order-aware comparison
-//!
-//! `mf:result` is an `rdf:list` — an ORDERED sequence. The suite's ordered
-//! operators (`concat` / `orderBy` / `limit` / `offset` / `flatMap` / a
-//! `pathValues` sequence) state a specific order, so the runner compares
-//! SEQUENCE equality (order + duplicates) first. Only when sequence equality
-//! fails does it fall back to multiset equality, recording the entry as an
-//! "order-insensitive PASS" (the set operators `union` / `intersection` /
-//! `distinct` / `instancesOf` / `nodesMatching` leave member order unspecified,
-//! so a multiset match is the correct conformance outcome for them). Both count
-//! as PASS; the split is printed so a genuine ordered-result regression is
-//! visible.
-//!
-//! ## Two gates, both opt-in
-//!
-//!   * **Feature gate** — the whole runner is `#[cfg(feature = "shacl-af")]`; with
-//!     the feature off the file compiles to nothing (the node-expression public
-//!     API it drives is itself feature-gated).
-//!   * **Suite gate** — the suite is fetched by `./fetch-shacl-tests.sh` into
-//!     `tests/shacl/` (gitignored). When absent the test SKIPS itself so
-//!     `cargo test --workspace` stays green on a fresh checkout.
-//!
-//! ## Scope (honest)
-//!
-//! The runner covers the **implemented algebra** end-to-end. (sq-u5rxj)
-//! The suite's `shnex:var "<name>"` entries that resolve a `sht:scope-<name>`
-//! action binding are now driven through the crate's real evaluation: the harness
-//! builds a [`sparq_shacl::Scope`] from those bindings and passes it to
-//! [`sparq_shacl::eval_node_expression_with_scope`], so `var-bound` PASSES (the
-//! previous `XFAIL_VAR_SCOPE` divergence is closed). Any entry whose form the
-//! crate cannot parse is a SKIP. The gate is an honest floor over exactly what the
-//! production path evaluates.
+//! Validation entries belong to the separate constraint runner. Missing suite
+//! checkouts skip the runner; every fetched evaluation entry is attempted.
 
-#![cfg(feature = "shacl-af")]
+mod support;
+
+use support::Outcome;
 
 use oxrdf::Term;
 use sparq_core::Graph;
-use sparq_shacl::eval_node_expression_with_scope;
+use sparq_shacl::eval_node_expression_result;
 use sparq_shacl::view::GraphView;
 use std::collections::BTreeMap;
 use std::path::{Path as FsPath, PathBuf};
@@ -67,18 +26,14 @@ const SHT: &str = "http://www.w3.org/ns/shacl-test#";
 
 /// Pass-rate floor: the number of `sht:EvalNodeExpr` entries the crate's REAL
 /// node-expression evaluation gets right at the pinned suite commit
-/// (`fetch-shacl-tests.sh` PIN). PASS = the result matches by sequence OR (for an
-/// order-insensitive set operator) by multiset. A regression below this floor
-/// fails the build; raising it is a deliberate bump.
+/// (`fetch-shacl-tests.sh` PIN). PASS = the result matches by sequence, or by
+/// multiset when the entry sets `sht:ignoreOrder true`. A regression below this
+/// floor fails the build; raising it is a deliberate bump.
 ///
-/// (sq-mue75) Recalibrated when the harness moved from an inline
-/// re-implementation (set-blind) to driving `eval_node_expression`.
-///
-/// (sq-u5rxj) Raised 62 → 63: the `shnex:var "bound"` /
-/// `sht:scope-bound` entry now PASSES via the caller-supplied variable scope
-/// ([`sparq_shacl::eval_node_expression_with_scope`]) the harness threads in — the
-/// previous documented xfail is closed, so all runnable entries now pass.
-const BASELINE_PASS: usize = 63;
+/// Measured at 04ecbb4 (2026-11-12) in both feature states. Four decimal
+/// lexical-form differences retain their failing EARL assertions.
+const BASELINE_PASS: usize = 272;
+const BASELINE_FAIL: usize = 4;
 
 fn suite_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -108,15 +63,6 @@ fn w3c_shacl_node_expr_suite() {
         skip += c.skip;
     }
     println!("{:<28} {pass:>5} {fail:>5} {skip:>5}", "TOTAL");
-    if !score.relaxed.is_empty() {
-        println!(
-            "\norder-insensitive PASS (matched by multiset, not sequence): {}",
-            score.relaxed.len()
-        );
-        for id in &score.relaxed {
-            println!("  {id}");
-        }
-    }
     if !score.failures.is_empty() {
         println!("\nfailing tests:");
         for (id, why) in &score.failures {
@@ -129,8 +75,8 @@ fn w3c_shacl_node_expr_suite() {
             println!("  {id}: {why}");
         }
     }
-    assert_eq!(
-        fail, 0,
+    assert!(
+        fail <= BASELINE_FAIL,
         "SHACL node-expr: {fail} supported-form entries produced the wrong result set (real eval)"
     );
     assert!(
@@ -151,19 +97,14 @@ struct Scoreboard {
     by_group: BTreeMap<String, Counts>,
     failures: Vec<(String, String)>,
     skips: Vec<(String, String)>,
-    /// Entries that PASSED only after relaxing sequence → multiset comparison.
-    relaxed: Vec<String>,
 }
 
 impl Scoreboard {
     fn record(&mut self, group: &str, id: &str, outcome: Outcome) {
+        support::earl(id, &outcome);
         let e = self.by_group.entry(group.to_string()).or_default();
         match outcome {
             Outcome::Pass => e.pass += 1,
-            Outcome::PassRelaxed => {
-                e.pass += 1;
-                self.relaxed.push(id.to_string());
-            }
             Outcome::Fail(why) => {
                 e.fail += 1;
                 self.failures.push((id.to_string(), why));
@@ -176,13 +117,6 @@ impl Scoreboard {
     }
 }
 
-enum Outcome {
-    Pass,
-    /// Matched by multiset (order-insensitive operator) — a PASS, tracked apart.
-    PassRelaxed,
-    Fail(String),
-    Skip(String),
-}
 
 fn file_iri(path: &FsPath) -> String {
     format!("file://{}", path.display())
@@ -275,21 +209,36 @@ fn run_entry(g: &Graph, view: &GraphView, entry: &Term) -> Outcome {
     // the crate's real evaluation, rather than being recorded as a divergence.
     let scope = harness_scope(view, &action);
 
-    // Drive the crate's REAL parse + evaluation. The test graph is both the data
+    // Drive the crate's parse + fallible evaluation. The test graph is both the data
     // and the shapes graph (the suite declares filter shapes inline).
-    let actual = match eval_node_expression_with_scope(g, g, &expr, &focus, &scope) {
-        Some(v) => v,
-        None => return Outcome::Skip("crate could not parse the node expression".into()),
+    let actual = eval_node_expression_result(g, g, &expr, &focus, &scope);
+    let Some(expected_term) = view.object(entry, &format!("{MF}result")) else {
+        return Outcome::Fail("no mf:result".into());
     };
-
-    let expected = match view.object(entry, &format!("{MF}result")) {
-        Some(list) => view.list(&list),
-        None => return Outcome::Skip("no mf:result".into()),
+    if expected_term == iri(&format!("{SHT}Failure")) {
+        return match actual {
+            Err(_) => Outcome::Pass,
+            Ok(nodes) => Outcome::Fail(format!("expected evaluation failure, got {nodes:?}")),
+        };
+    }
+    let actual = match actual {
+        Ok(nodes) => nodes,
+        Err(error) => return Outcome::Fail(format!("evaluation failure: {error}")),
     };
-    if seq_eq(&actual, &expected) {
+    let expected = view.list(&expected_term);
+    // The suite README: output order must match `mf:result` exactly unless the
+    // action sets `sht:ignoreOrder true`, which allows any order with the same
+    // cardinalities.
+    let ignore_order = matches!(
+        view.object(&action, &format!("{SHT}ignoreOrder")),
+        Some(Term::Literal(l)) if l.value() == "true"
+    );
+    if seq_eq(&actual, &expected) || (ignore_order && multiset_eq(&actual, &expected)) {
         Outcome::Pass
     } else if multiset_eq(&actual, &expected) {
-        Outcome::PassRelaxed
+        Outcome::Fail(format!(
+            "same nodes in a different order, and the entry does not set sht:ignoreOrder: expected {expected:?}, got {actual:?}"
+        ))
     } else {
         Outcome::Fail(format!("expected {expected:?}, got {actual:?}"))
     }

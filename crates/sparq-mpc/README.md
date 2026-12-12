@@ -1,13 +1,13 @@
 <!-- sq-inzv: internal-stub README for a publish=false crate; full posture lives in skills/mpc/SKILL.md + PLAN.md. -->
 # sparq-mpc
 
-Honest-majority Shamir MPC over (federated) SPARQL (research question RQ2): the
-secret-sharing + secure-computation substrate (prime field `F_p`, Shamir sharing,
-authenticated MAC shares, the hidden-value join, robust reconstruction, transports)
-that lets mutually-distrusting holders jointly answer one query while minimising
-disclosure. The detailed per-operator security posture and the public-API surface
-live in [`skills/mpc/SKILL.md`](../../skills/mpc/SKILL.md); the build plan and the
-deferred malicious-security seams live in [`PLAN.md`](./PLAN.md).
+Honest-majority Shamir MPC over federated SPARQL (research question RQ2) provides
+secret sharing, authenticated MAC shares, hidden-value joins, robust reconstruction,
+and transports. The fully oblivious join and hidden-key DISTINCT accept every
+canonical field key (`0 <= key < 2^61 - 1`), including every `encode_term` output.
+For disclosed-key sorts, `Coordinator::sort` sends each party one
+`Message::SwapLayer` frame per comparator layer and reports the network depth in
+rounds.
 
 > **Internal crate — not published** to crates.io (`publish = false`).
 > **No security guarantee — research-grade and externally unaudited (`sq-qhy4`).**

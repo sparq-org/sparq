@@ -18,7 +18,7 @@
 //!   identifier and OpenID Connect subject tokens; the storage accepts the RFC 9068 access tokens
 //!   it issues ([`tokens`]);
 //! - **access grants and access requests** ([`access`]): the LWS Access Profile;
-//! - **webhook notifications** ([`notify`]), signed per RFC 9421;
+//! - **notifications** ([`notify`]): signed webhooks, SSE and WebSocket subscriptions;
 //! - the **type index and type search** services ([`index`]).
 //!
 //! Authorization: the storage owner (`SOLID_SERVER_LWS_OWNER`) may do anything, the agent that
@@ -27,14 +27,25 @@
 
 pub mod access;
 pub mod authz_server;
+mod discovery;
+pub mod native_routing;
 pub mod index;
 mod intents;
 pub use sparq_lws_authn::jose;
 pub mod notify;
 mod records;
 pub mod resources;
+#[cfg(feature = "sparql-endpoint")]
+mod sparql;
+#[cfg(feature = "sparql-endpoint")]
+mod snapshot;
 pub mod tokens;
 pub mod tracked;
+#[cfg(test)]
+mod touchstone_tests;
+
+#[cfg(test)]
+mod concurrent_listing_tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -82,8 +93,12 @@ pub const META_SUFFIX: &str = ".meta";
 /// Boot configuration (see [`LwsConfig::from_env`]).
 #[derive(Debug, Clone)]
 pub struct LwsConfig {
-    /// The public origin, without a trailing slash: `https://storage.example`.
+    #[cfg(feature = "crdt-sync")]
+    pub crdt_limits: sparq_lws_ysync::Limits,
+    /// The public storage base without a trailing slash, for example `https://storage.example/alice`.
     pub base_url: String,
+    /// Browser origin policy shared with the outer overload response layer.
+    pub cors: crate::ldp::cors::CorsPolicy,
     /// The agent (WebID or DID) that owns the storage and may do anything in it.
     pub owner: Option<String>,
     /// Development mode: no authentication, every request may do everything.
@@ -107,8 +122,28 @@ pub struct LwsConfig {
     /// buffered further. The server-wide ceiling (`SOLID_SERVER_MAX_BODY_BYTES`, see
     /// [`crate::body_limit`]), the same one the Solid surface enforces.
     pub max_body: usize,
+    /// Maximum readable resources assembled by one LWS query (default 10000; 507 past it).
+    #[cfg(feature = "sparql-endpoint")]
+    pub sparql_max_resources: usize,
+    /// Maximum authorized RDF bytes parsed by one LWS query (default 64 MiB; 413 past it).
+    #[cfg(feature = "sparql-endpoint")]
+    pub sparql_max_bytes: usize,
+    /// Query assembly and evaluation deadline (default: server request timeout).
+    /// `None` disables it; embedders may supply a shorter duration.
+    #[cfg(feature = "sparql-endpoint")]
+    pub sparql_timeout: Option<std::time::Duration>,
+    /// Maximum query barrier wait and assembly time (default 500 ms).
+    /// Must be positive and shorter than the two-second mutation admission wait.
+    #[cfg(feature = "sparql-endpoint")]
+    pub sparql_barrier_budget: std::time::Duration,
     /// Bounds on outgoing webhook deliveries (see [`notify::DeliveryLimits`]).
     pub delivery: notify::DeliveryLimits,
+    /// Start in the notification service's recovery mode: [`LwsState::new`] removes every stored
+    /// subscription with an expiry and then stores the clock as the notification high water,
+    /// before anything is served; it fails, the high water unchanged, while any of them is still
+    /// stored. For a high water stored while the clock had jumped forward, once the clock is
+    /// corrected; set for one start only (it removes those subscriptions at every start).
+    pub reset_subscription_clock: bool,
     /// The authentication suites the authorization server offers (see
     /// [`LwsConfig::register_suite`]).
     suites: sparq_lws_authn::Suites,
@@ -231,7 +266,10 @@ impl LwsConfig {
     /// suites built in that need no configuration ([`LwsConfig::suites`]).
     pub fn new(base_url: &str) -> Self {
         Self {
+            #[cfg(feature = "crdt-sync")]
+            crdt_limits: crate::crdt::limits_from_env().expect("valid CRDT limits"),
             base_url: base_url.trim_end_matches('/').to_string(),
+            cors: crate::ldp::cors::CorsPolicy::default(),
             owner: None,
             open: false,
             page_size: 100,
@@ -241,7 +279,18 @@ impl LwsConfig {
             token_ttl_secs: 300,
             allow_insecure_fetch: false,
             max_body: crate::body_limit::DEFAULT_MAX_BODY_BYTES,
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_max_resources: 10_000,
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_max_bytes: 64 * 1024 * 1024,
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_timeout: Some(std::time::Duration::from_secs(
+                crate::overload::DEFAULT_REQUEST_TIMEOUT_SECS,
+            )),
+            #[cfg(feature = "sparql-endpoint")]
+            sparql_barrier_budget: std::time::Duration::from_millis(500),
             delivery: notify::DeliveryLimits::default(),
+            reset_subscription_clock: false,
             suites: default_suites(),
         }
     }
@@ -279,6 +328,8 @@ impl LwsConfig {
     /// - `SOLID_SERVER_LWS_TOKEN_TTL_SECS`: access token lifetime (default 300);
     /// - `SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH=1`: allow `http:` and private-address fetches
     ///   (development and conformance only);
+    /// - `SOLID_SERVER_LWS_RESET_SUBSCRIPTION_CLOCK=1`: start in the notification service's
+    ///   recovery mode ([`LwsConfig::reset_subscription_clock`]);
     /// - `SOLID_SERVER_LWS_AUTHN`: the authentication suites to offer, comma-separated, of
     ///   `ssi` (did:key and controlled identifiers, the default `authn-ssi` feature), `openid`
     ///   (OpenID Connect, the default `authn-openid` feature) and `saml` (SAML 2.0, the
@@ -291,9 +342,17 @@ impl LwsConfig {
     ///   ids to their keys, which offers the SAML 2.0 suite (set when that suite is not offered,
     ///   it is an error; `saml` in `SOLID_SERVER_LWS_AUTHN` without it is an error too);
     /// - `SOLID_SERVER_MAX_BODY_BYTES`: the request body ceiling shared with the Solid surface.
+    /// - `SOLID_SERVER_LWS_SPARQL_BARRIER_MS`: query barrier wait and assembly budget
+    ///   with `sparql-endpoint` (default 500 ms; positive and less than 2000 ms).
+    /// - `SOLID_SERVER_CORS_ORIGINS`: an optional comma-separated exact-origin allowlist.
     pub fn from_env(base_url: &str) -> Result<Self, String> {
         let mut cfg = Self::new(base_url);
+        cfg.cors = crate::ldp::cors::CorsPolicy::from_env()?;
         cfg.max_body = crate::body_limit::max_body_bytes_from_env();
+        #[cfg(feature = "sparql-endpoint")]
+        {
+            cfg.sparql_timeout = crate::overload::request_timeout_from_env();
+        }
         let var = |k: &str| {
             std::env::var(k)
                 .ok()
@@ -307,6 +366,7 @@ impl LwsConfig {
         cfg.open = flag("SOLID_SERVER_LWS_OPEN") || flag("SOLID_SERVER_OPEN_MODE");
         // Open mode is for local test harnesses, whose inboxes and documents are on private hosts.
         cfg.allow_insecure_fetch = cfg.open || flag("SOLID_SERVER_LWS_ALLOW_INSECURE_FETCH");
+        cfg.reset_subscription_clock = flag(notify::RESET_SUBSCRIPTION_CLOCK_VAR);
         if let Some(n) = var("SOLID_SERVER_LWS_PAGE_SIZE") {
             cfg.page_size = n
                 .parse()
@@ -324,6 +384,20 @@ impl LwsConfig {
             }
             Ok(())
         };
+        #[cfg(feature = "sparql-endpoint")]
+        {
+            positive(
+                "SOLID_SERVER_LWS_SPARQL_MAX_RESOURCES",
+                &mut cfg.sparql_max_resources,
+            )?;
+            positive(
+                "SOLID_SERVER_LWS_SPARQL_MAX_BYTES",
+                &mut cfg.sparql_max_bytes,
+            )?;
+            if let Some(ms) = var("SOLID_SERVER_LWS_SPARQL_BARRIER_MS") {
+                cfg.sparql_barrier_budget = snapshot::parse_barrier_budget(&ms)?;
+            }
+        }
         positive("SOLID_SERVER_LWS_DELIVERY_QUEUE", &mut cfg.delivery.queue)?;
         positive(
             "SOLID_SERVER_LWS_DELIVERY_WORKERS",
@@ -413,7 +487,7 @@ impl LwsConfig {
         format!("{}/", self.base_url)
     }
 
-    /// The authorization server's issuer identifier: the origin, no trailing slash.
+    /// The authorization server's issuer identifier, equal to the public storage base.
     pub fn issuer(&self) -> &str {
         &self.base_url
     }
@@ -451,7 +525,7 @@ impl LwsConfig {
         }
     }
 
-    /// The absolute URI of a server path.
+    /// Append a storage-relative request path (starting with `/`) to the public storage base.
     pub fn absolute(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -579,6 +653,14 @@ pub struct ResourceMeta {
     pub pending: bool,
 }
 
+/// Whether `iri` names a linkset's stored record rather than a resource: no resource's name ends
+/// in [`META_SUFFIX`], in any case (see `resources::sanitize_slug`), so whatever is stored under
+/// such a name is never served, listed, followed or subscribed to as a resource.
+pub(crate) fn names_record(iri: &str) -> bool {
+    let n = META_SUFFIX.len();
+    iri.len() >= n && iri.as_bytes()[iri.len() - n..].eq_ignore_ascii_case(META_SUFFIX.as_bytes())
+}
+
 /// The store key of a resource's LWS metadata, which is also its linkset's URI (the draft's own
 /// convention): `/a/b` maps to `/a/b.meta` and the container `/a/b/` to `/a/b/.meta`. Clients can
 /// never create a resource whose name ends with `.meta` or starts with a dot, so the keys never
@@ -590,20 +672,30 @@ pub fn meta_key(iri: &str) -> String {
 /// Shared server state; cheap to clone.
 pub struct LwsState<S: Store> {
     inner: Arc<Inner<S>>,
+    /// Held by the handle [`LwsState::new`] returns and every clone of it, never by a task the
+    /// state runs for itself ([`LwsState::detached`]): once the last is dropped, the state's
+    /// maintenance (the expiry sweeper, see `notify::spawn_expiry_sweeper`) stops, whatever
+    /// its tasks still hold.
+    owner: Option<Arc<tokio::sync::watch::Sender<()>>>,
 }
 
 impl<S: Store> Clone for LwsState<S> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            owner: self.owner.clone(),
         }
     }
 }
 
 pub struct Inner<S: Store> {
+    #[cfg(feature = "crdt-sync")]
+    pub(crate) crdt: std::sync::OnceLock<Arc<crate::crdt::CrdtState<S>>>,
     /// Every change to the store moves the listing snapshots it concerns (see [`tracked`]).
     pub store: tracked::Tracked<S>,
     pub cfg: LwsConfig,
+    /// Services mounted by the LWS dispatcher.
+    pub catalog: crate::describe::ServiceCatalog,
     pub access: access::AccessStore,
     pub notify: notify::Notifier,
     /// Fetches identity documents, OpenID provider metadata and JWKS.
@@ -622,6 +714,16 @@ pub struct Inner<S: Store> {
     owed_touches: std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// The record changes being made or settled (see [`records::Settlements`]).
     pub(crate) settlements: records::Settlements,
+    /// Holds whose release failed, each with its holder: tried again by the maintenance
+    /// sweeper (see [`LwsState::unreleased`]).
+    unreleased: std::sync::Mutex<Vec<(String, StoredMeta)>>,
+    /// How many failed releases were not kept for the sweeper, the wait list being full (see
+    /// [`LwsState::release_later`]).
+    dropped_releases: std::sync::atomic::AtomicU64,
+    #[cfg(all(test, feature = "sparql-endpoint"))]
+    sparql_evaluation: std::sync::Mutex<Option<sparql::EvaluationGate>>,
+    #[cfg(all(test, feature = "sparql-endpoint"))]
+    sparql_parsing: std::sync::Mutex<Option<sparql::ParsingGate>>,
 }
 
 /// An [`LwsState`] that does not keep it alive: what a task the state owns holds (see
@@ -633,11 +735,22 @@ pub(crate) struct WeakState<S: Store> {
 impl<S: Store> WeakState<S> {
     /// The state, while anything else still holds it.
     pub(crate) fn upgrade(&self) -> Option<LwsState<S>> {
-        self.inner.upgrade().map(|inner| LwsState { inner })
+        self.inner
+            .upgrade()
+            .map(|inner| LwsState { inner, owner: None })
     }
 }
 
 impl<S: Store> LwsState<S> {
+    /// A handle to the state for a task the state runs for itself: it keeps the state alive,
+    /// but not its maintenance (see [`LwsState`]'s `owner`).
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            owner: None,
+        }
+    }
+
     /// A handle to the state that does not keep it alive.
     pub(crate) fn downgrade(&self) -> WeakState<S> {
         WeakState {
@@ -654,22 +767,50 @@ impl<S: Store> std::ops::Deref for LwsState<S> {
 }
 
 impl<S: Store + 'static> LwsState<S> {
-    /// A [`Journal`] for one mutation, bounded to what any one write could need to put back (a
-    /// body at the limit and its metadata, twice) and never below 64 MiB.
+    /// A [`Journal`] for one mutation, bounded to [`JOURNAL_LIMIT`] (see [`Journal::stage`]).
     pub(crate) fn journal(&self) -> Journal<'_, S> {
-        let limit = (64usize << 20).max(
-            self.cfg
-                .max_body
-                .saturating_add(MAX_META_BYTES)
-                .saturating_mul(2),
-        );
-        Journal::new(self, limit)
+        Journal::new(self, JOURNAL_LIMIT)
     }
 
     /// Build the state: ensure the storage root and the service containers exist, put back any
     /// change a process stop cut short (see the `intents` module), and load the stored access
     /// grants, requests and subscriptions.
+    ///
+    /// Only over a store whose index is this process's alone ([`Store::exclusive`]): what the
+    /// state keeps in memory (grants, subscriptions, what it has set aside or holds) and what a
+    /// start puts back are true only while no other process writes the index. Over any other
+    /// store nothing is read or written, and the start fails.
     pub async fn new(store: S, cfg: LwsConfig) -> Result<Self, String> {
+        Self::with_catalog(store, cfg, crate::describe::ServiceCatalog::default()).await
+    }
+
+    pub(crate) async fn with_catalog(
+        store: S,
+        cfg: LwsConfig,
+        additional: crate::describe::ServiceCatalog,
+    ) -> Result<Self, String> {
+        #[cfg(feature = "sparql-endpoint")]
+        snapshot::validate_barrier_budget(cfg.sparql_barrier_budget)?;
+        store
+            .exclusive()
+            .map_err(|e| format!("the storage cannot be served over this store: {e}"))?;
+        // Refused before anything is read or written: notifications keep a time the store must
+        // raise atomically.
+        notify::refuse_without_atomic_markers(&store)?;
+        // The backend's lease, held for as long as the state lives: a second state over the same
+        // store handle (a clone of this one's store, or a wrapper of it, say) is refused before
+        // it reads or writes anything, so no two registries diverge over one store, and only this
+        // one may lower the notification high water. The tracked store takes the lease its
+        // inner store keeps, so a rewrapped store keeps the running service's.
+        let store = tracked::Tracked::new(store, cfg.storage());
+        let lease = store
+            .lifecycle()
+            .acquire()
+            .ok_or("another LWS service is running over this store")?;
+        store
+            .begin_epoch(&lease)
+            .await
+            .map_err(|e| format!("store epoch: {e}"))?;
         let http = fetch_client(&cfg)?;
         let root = cfg.storage();
         if !store
@@ -686,9 +827,20 @@ impl<S: Store + 'static> LwsState<S> {
         // record's create or removal among them).
         let access = access::AccessStore::empty();
         let notify = notify::Notifier::new(&cfg)?;
+        notify.hold(lease);
+        let (owner, closed) = tokio::sync::watch::channel(());
+        let mut catalog = resources::service_catalog(&cfg);
+        catalog.extend(additional);
+        #[cfg(feature = "crdt-sync")]
+        crate::crdt::register(&mut catalog, &cfg.base_url, false);
+        crate::history_http::catalog(&mut catalog, &cfg.base_url, true, &store.history_config());
         let state = Self {
+            owner: Some(Arc::new(owner)),
             inner: Arc::new(Inner {
-                store: tracked::Tracked::new(store, cfg.storage()),
+                #[cfg(feature = "crdt-sync")]
+                crdt: Default::default(),
+                store,
+                catalog,
                 cfg,
                 access,
                 notify,
@@ -698,13 +850,34 @@ impl<S: Store + 'static> LwsState<S> {
                 untouched: Default::default(),
                 owed_touches: Default::default(),
                 settlements: Default::default(),
+                unreleased: Default::default(),
+                dropped_releases: Default::default(),
+                #[cfg(all(test, feature = "sparql-endpoint"))]
+                sparql_evaluation: Default::default(),
+                #[cfg(all(test, feature = "sparql-endpoint"))]
+                sparql_parsing: Default::default(),
             }),
         };
+        #[cfg(feature = "crdt-sync")]
+        let _ = state.crdt.set(crate::crdt::CrdtState::lws(&state));
         // Changes a process stop cut short are put back before anything is served.
         // Nothing put back in the background starts until every step that can fail has
         // succeeded: a start that fails leaves nothing running to put an old state back over a
         // later start's writes, and grants are loaded while what is hidden stays hidden.
         let hidden = intents::recover(&state).await?;
+        // The notification recovery, when asked for, runs here: before any subscription is
+        // loaded and before the state is handed to anyone, so no request is in flight.
+        if state.cfg.reset_subscription_clock {
+            let lease = state.notify.lease().ok_or("no lease is held")?;
+            let visible = |iri: &str| state.visible(iri);
+            let removed =
+                notify::reset_subscription_clock(&state.store, &state.cfg, visible, lease).await?;
+            eprintln!(
+                "lws: notification high water reset to the clock; {removed} subscriptions with an \
+                 expiry removed (unset {} before the next start)",
+                notify::RESET_SUBSCRIPTION_CLOCK_VAR
+            );
+        }
         let loaded =
             access::AccessStore::load_with(&state.store, &state.cfg, |iri| state.visible(iri))
                 .await?;
@@ -714,6 +887,8 @@ impl<S: Store + 'static> LwsState<S> {
             .await?;
         state.access.replace(loaded);
         state.settle_hidden(hidden);
+        notify::spawn_expiry_sweeper(&state, closed);
+        crate::history_http::spawn_lws_sweep(&state);
         Ok(state)
     }
 
@@ -729,6 +904,56 @@ impl<S: Store + 'static> LwsState<S> {
     /// Record that the intent `record` of a kept change is to be cleared once the container
     /// `uri` is next touched: a stop before then leaves it, and the next start touches the
     /// container (see the `intents` module).
+    /// Keep `holder`'s hold on `meta`'s bytes, whose release failed, for the maintenance
+    /// sweeper to release ([`LwsState::release_unreleased`]). Past [`UNRELEASED_LIMIT`] the hold
+    /// is not kept: it is counted ([`LwsState::dropped_releases`]) and reported, and left to the
+    /// next start's sweep ([`intents::recover`]), which fails the start rather than drop one.
+    pub(crate) fn release_later(&self, holder: &str, meta: &StoredMeta) {
+        let mut unreleased = self.unreleased.lock().unwrap_or_else(|e| e.into_inner());
+        if unreleased.len() < UNRELEASED_LIMIT {
+            unreleased.push((holder.to_string(), meta.clone()));
+            return;
+        }
+        drop(unreleased);
+        let dropped = 1 + self
+            .dropped_releases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        // Reported at the first and at each doubling, so an outage does not flood the log.
+        if dropped.is_power_of_two() {
+            eprintln!(
+                "lws: {dropped} failed releases could not be kept to be tried again; \
+                 their holds wait for the next start"
+            );
+        }
+    }
+
+    /// How many failed releases were not kept to be tried again (see
+    /// [`LwsState::release_later`]).
+    pub(crate) fn dropped_releases(&self) -> u64 {
+        self.dropped_releases
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether a hold waits to be released again.
+    pub(crate) fn has_unreleased(&self) -> bool {
+        !self
+            .unreleased
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Release again every hold whose release failed; one that fails again waits for the next.
+    pub(crate) async fn release_unreleased(&self) {
+        let waiting =
+            std::mem::take(&mut *self.unreleased.lock().unwrap_or_else(|e| e.into_inner()));
+        for (holder, meta) in waiting {
+            if self.store.release(&meta, &holder).await.is_err() {
+                self.release_later(&holder, &meta);
+            }
+        }
+    }
+
     pub(crate) fn owe_touch(&self, uri: &str, record: String) {
         self.owed_touches
             .lock()
@@ -811,7 +1036,15 @@ impl<S: Store + 'static> LwsState<S> {
     /// ([`LwsState::touch_owed`]): those whose kept changes' touches waited at start, and the
     /// one a settled [`Undo::Resolve`] listed.
     pub(crate) fn set_aside<L: Send + 'static>(&self, left: Unsettled, locks: L) {
-        let hidden = self.hide(&left);
+        let hidden = self.hide(&left, true);
+        self.settle_aside(left, hidden, locks);
+    }
+
+    /// Set aside `left` as [`LwsState::set_aside`] does, but hide only its own resources: for a
+    /// change no container lists (a create whose content was never written), so its containers
+    /// stay visible and their locks need not be held.
+    pub(crate) fn set_aside_unlisted<L: Send + 'static>(&self, left: Unsettled, locks: L) {
+        let hidden = self.hide(&left, false);
         self.settle_aside(left, hidden, locks);
     }
 
@@ -827,7 +1060,7 @@ impl<S: Store + 'static> LwsState<S> {
     /// Hide each of `all`, to be put back by [`LwsState::settle_hidden`]: until then nothing of
     /// them is put back, so what is not visible stays so.
     pub(crate) fn hide_all(&self, all: Vec<Unsettled>) -> Hidden {
-        let hidden: Vec<_> = all.iter().map(|left| self.hide(left)).collect();
+        let hidden: Vec<_> = all.iter().map(|left| self.hide(left, true)).collect();
         Hidden(all.into_iter().zip(hidden).collect())
     }
 
@@ -838,16 +1071,18 @@ impl<S: Store + 'static> LwsState<S> {
         }
     }
 
-    /// Hide the resources of `left` and the containers listing them, and count what it holds to
-    /// put back: what [`LwsState::settle_aside`] undoes once it is back.
-    fn hide(&self, left: &Unsettled) -> (Vec<String>, usize) {
+    /// Hide the resources of `left` and, when `listed`, the containers listing them, and count
+    /// what it holds to put back: what [`LwsState::settle_aside`] undoes once it is back.
+    fn hide(&self, left: &Unsettled, listed: bool) -> (Vec<String>, usize) {
         let storage = self.cfg.storage();
         let mut iris = left.iris();
-        let parents: Vec<String> = iris
-            .iter()
-            .filter_map(|i| resources::parent_of(i, &storage))
-            .collect();
-        iris.extend(parents);
+        if listed {
+            let parents: Vec<String> = iris
+                .iter()
+                .filter_map(|i| resources::parent_of(i, &storage))
+                .collect();
+            iris.extend(parents);
+        }
         iris.sort();
         iris.dedup();
         let bytes = left.bytes();
@@ -866,10 +1101,10 @@ impl<S: Store + 'static> LwsState<S> {
         locks: L,
     ) {
         let (iris, bytes) = hidden;
-        let state = self.clone();
+        let state = self.detached();
         tokio::spawn(async move {
             for undo in &left.0 {
-                until_done(|| undo.apply(&state.store)).await;
+                put_back_until_done(undo, &state.store).await;
                 if let Undo::Resolve {
                     record,
                     touch: Some(container),
@@ -881,11 +1116,18 @@ impl<S: Store + 'static> LwsState<S> {
                     state.owe_touch(container, record.clone());
                 }
             }
-            drop(left);
-            state.locks.show(&iris);
+            // Released while its locks are held: nothing can stage what it put back meanwhile.
+            left.2.release(&state).await;
             state
-                .set_aside_bytes
-                .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                .store
+                .publish(async {
+                    drop(left);
+                    state.locks.show(&iris);
+                    state
+                        .set_aside_bytes
+                        .fetch_sub(bytes, std::sync::atomic::Ordering::AcqRel);
+                })
+                .await;
             drop(locks);
             state.touch_owed().await;
         });
@@ -947,8 +1189,8 @@ impl<S: Store + 'static> LwsState<S> {
     }
 
     /// The LWS metadata stored beside `iri`, or the default when there is none. Stored metadata
-    /// that does not parse is an error, never the default: that would quietly drop the creator,
-    /// the types and the links it records.
+    /// that does not parse is [`crate::error::ServerError::InvalidMetadata`], never the default:
+    /// that would quietly drop the creator, the types and the links it records.
     pub async fn resource_meta(
         &self,
         iri: &str,
@@ -974,13 +1216,18 @@ impl<S: Store + 'static> LwsState<S> {
             .map(|_| ())
     }
 
-    /// A 401 with the Bearer challenge naming this authorization server and realm, and the storage
-    /// link (section 9.2).
+    /// A 401 with RFC 9728 metadata, the transitional issuer, realm, and storage link.
+    /// Pass an error only when a presented access token was rejected.
     pub fn challenge(&self, error: Option<&str>) -> Response {
+        let metadata = match discovery::prm_url(&self.cfg.storage()) {
+            Ok(url) => url,
+            Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, None),
+        };
         let mut c = format!(
-            "Bearer as_uri=\"{}\", realm=\"{}\"",
-            self.cfg.issuer(),
-            self.cfg.realm()
+            "Bearer resource_metadata=\"{}\", realm=\"{}\", as_uri=\"{}\"",
+            metadata,
+            self.cfg.realm(),
+            self.cfg.issuer()
         );
         if let Some(e) = error {
             c.push_str(&format!(", error=\"{e}\""));
@@ -1068,6 +1315,8 @@ impl LwsRequest {
 /// Remove the member `iri` of `parent` (if any): its record and its parent's membership edge in
 /// one store step, so no failure can leave a live record its container no longer lists. Every
 /// removal of a member goes through here: resources, service records, expired subscriptions.
+/// (The one exception is an edge left to a linkset record already gone, which
+/// [`Journal::remove_member`] detaches alone.)
 /// A container that is not empty is not removed ([`crate::store::DeleteOutcome::NotEmpty`]).
 pub(crate) async fn remove_member<S: Store>(
     store: &S,
@@ -1077,17 +1326,37 @@ pub(crate) async fn remove_member<S: Store>(
     store.delete_container_if_empty(iri, parent).await
 }
 
+/// What a [`Journal`] may hold to put a change back: what each resource it stages costs it
+/// ([`Journal::stage`]) comes to at most this. 64 MiB.
+pub(crate) const JOURNAL_LIMIT: usize = 64 << 20;
+
+/// What staging one resource costs a [`Journal`], besides its name and, for a metadata record,
+/// its bytes: what the store's hold on its bytes and their metadata take in memory, counted at a
+/// fixed size so that it follows neither.
+const STAGED_ENTRY_BYTES: usize = 512;
+
 /// One mutation's store changes, each recorded with what it replaced, so that a failure part way
 /// puts back everything done before it ([`Journal::rollback`]). Every mutation of more than one
 /// store step goes through one: a write or delete that fails leaves content, metadata and
 /// membership as they were, validators included (records are put back with
-/// [`Store::restore`]). What a journal holds to put things back is bounded (`limit` bytes); a
-/// change that would need more is refused, and one that knows its whole extent up front
-/// ([`Journal::stage`]) is refused before it changes anything.
+/// [`Store::reinstate`], pointing at the bytes the store held for them, see [`Journal::stage`]).
+/// The one exception is the edge a container holds to a linkset record already gone, which
+/// [`Journal::remove_member`] detaches in a step of its own: that edge is not put back when the
+/// change is, since it names nothing and no LWS listing shows it, so a failed change can leave a
+/// container one dangling record edge lighter than it began.
+/// What a journal holds to put things back is bounded (`limit` bytes); a change that would need
+/// more is refused, and one that knows its whole extent up front ([`Journal::stage`]) is refused
+/// before it changes anything.
+///
+/// The holds it takes are released once nothing can need them: when the change is kept or put
+/// back and its intent cleared, or, for a change set aside, once it is settled
+/// ([`Unsettled`] carries them). A journal dropped before its intent was stored releases them
+/// on a task of its own; one dropped after leaves them to the intent, which the next start
+/// settles.
 pub(crate) struct Journal<'a, S: Store + 'static> {
     state: &'a LwsState<S>,
     undo: Vec<Undo>,
-    staged: std::collections::HashMap<String, Option<(Bytes, StoredMeta)>>,
+    staged: std::collections::HashMap<String, Option<Kept>>,
     held: usize,
     limit: usize,
     /// What putting back each resource staged so far takes, in the order staged: the durable
@@ -1100,9 +1369,142 @@ pub(crate) struct Journal<'a, S: Store + 'static> {
     intent: Option<String>,
     /// The resources staged so far, published as in flight from before the first step.
     in_flight: Option<InFlight>,
+    /// The holds staged so far (see [`Kept::Held`]).
+    holds: Holds<S>,
+}
+
+/// The holds a [`Journal`] took, all as one holder: the IRI its intent is (or would be) stored
+/// at, so no other journal's release can end them, and a start can tell whose they are. Released
+/// when it is dropped before its intent was stored (a change that panicked part way): once it is
+/// stored, the intent keeps them, and the next start settles it and releases them
+/// ([`intents::recover`]).
+struct Holds<S: Store + 'static> {
+    state: LwsState<S>,
+    holding: Holding,
+    intended: bool,
+}
+
+/// Holds taken as one holder (see [`Store::hold`]): each held resource, with what was held.
+#[derive(Default)]
+pub(crate) struct Holding {
+    pub(crate) holder: String,
+    pub(crate) held: Vec<(String, StoredMeta)>,
+}
+
+impl Holding {
+    /// Release every hold; one whose release fails is tried again by the maintenance sweeper
+    /// ([`LwsState::unreleased`]).
+    pub(crate) async fn release<S: Store + 'static>(&self, state: &LwsState<S>) {
+        for (_, meta) in &self.held {
+            if state.store.release(meta, &self.holder).await.is_err() {
+                state.release_later(&self.holder, meta);
+            }
+        }
+    }
+}
+
+/// How many failed releases wait to be tried again at most: past it, one is counted and left to
+/// the next start's sweep ([`intents::recover`]), as a hold that outlives its change only keeps
+/// bytes.
+pub(crate) const UNRELEASED_LIMIT: usize = 4096;
+
+impl<S: Store + 'static> Holds<S> {
+    fn take(&mut self) -> Holding {
+        Holding {
+            holder: self.holding.holder.clone(),
+            held: std::mem::take(&mut self.holding.held),
+        }
+    }
+}
+
+impl<S: Store + 'static> Drop for Holds<S> {
+    fn drop(&mut self) {
+        if self.holding.held.is_empty() || self.intended {
+            return;
+        }
+        let (state, holding) = (self.state.clone(), self.take());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { holding.release(&state).await });
+        }
+    }
 }
 
 type StoredMeta = crate::store::ResourceMeta;
+
+/// What a resource held before a change, to put it back to.
+#[derive(Clone)]
+pub(crate) enum Kept {
+    /// Its record's metadata, whose blob key names bytes the store holds for it
+    /// ([`Store::hold`]), and, for a resource's metadata record, those bytes too (`peek`): who
+    /// may act on the resource while the change is in flight is decided on them ([`Prior`]).
+    Held {
+        meta: StoredMeta,
+        peek: Option<Bytes>,
+    },
+    /// Its bytes themselves, with its record's metadata: put back by a copy
+    /// ([`Store::restore`]). Only an intent stored before the store held bytes reads back so.
+    Copied { body: Bytes, meta: StoredMeta },
+}
+
+impl Kept {
+    fn meta(&self) -> &StoredMeta {
+        match self {
+            Kept::Held { meta, .. } | Kept::Copied { meta, .. } => meta,
+        }
+    }
+
+    /// The bytes of a metadata record, when they are known.
+    fn body(&self) -> Option<&Bytes> {
+        match self {
+            Kept::Held { peek, .. } => peek.as_ref(),
+            Kept::Copied { body, .. } => Some(body),
+        }
+    }
+
+    /// About how many bytes it takes in memory.
+    fn bytes(&self) -> usize {
+        STAGED_ENTRY_BYTES.saturating_add(self.body().map_or(0, Bytes::len))
+    }
+
+    /// Put `iri` back as this says: a member of `container` when one is given.
+    async fn put_back<S: Store>(
+        &self,
+        store: &S,
+        iri: &str,
+        container: Option<&str>,
+    ) -> Result<(), crate::error::ServerError> {
+        match self {
+            Kept::Held { meta, .. } => store.reinstate(iri, container, meta).await.map(drop),
+            Kept::Copied { body, meta } => store
+                .restore(iri, container, body.clone(), meta)
+                .await
+                .map(drop),
+        }
+    }
+}
+
+/// The holds `undo` names (see [`Kept::Held`]): each resource's, once.
+pub(crate) fn holds_of(undo: &[Undo]) -> Vec<(String, StoredMeta)> {
+    let mut out = Vec::new();
+    for step in undo {
+        match step {
+            Undo::Restore {
+                key,
+                prior: Some(Kept::Held { meta, .. }),
+            } => out.push((key.clone(), meta.clone())),
+            Undo::Recreate {
+                iri,
+                kept: Kept::Held { meta, .. },
+                ..
+            } => out.push((iri.clone(), meta.clone())),
+            Undo::Resolve { undo, .. } => out.extend(holds_of(undo)),
+            _ => {}
+        }
+    }
+    out.sort_by(|a, b| a.1.blob_key.cmp(&b.1.blob_key));
+    out.dedup_by(|a, b| a.1.blob_key == b.1.blob_key);
+    out
+}
 
 /// Whether a store step with this outcome may have changed something: it succeeded, or failed in
 /// the backend, where the change may have landed before the failure was reported.
@@ -1118,19 +1520,18 @@ pub(crate) fn may_have_happened<T>(outcome: &Result<T, crate::error::ServerError
 /// How to put back one change a [`Journal`] made.
 pub(crate) enum Undo {
     /// `key` as it was: its bytes and record, or absent.
-    Restore {
-        key: String,
-        prior: Option<(Bytes, StoredMeta)>,
-    },
+    Restore { key: String, prior: Option<Kept> },
     /// A removed member, recreated in its container as it was.
     Recreate {
         iri: String,
         parent: Option<String>,
-        body: Bytes,
-        meta: StoredMeta,
+        kept: Kept,
     },
     /// A member that may have been created, removed from its container (see [`records::delete_record`]).
     Remove { iri: String, parent: String },
+    /// A write that failed unsettled, fenced so that it can no longer commit: the steps after it
+    /// put back what it may have written, and must not be outlived by it.
+    Fence { fence: crate::store::Fence },
     /// Nothing to put back: a resource the change holds the lock of without having changed it
     /// (one a recursive delete had not yet removed). It is set aside with the change, so nobody
     /// waits on that lock while the rest is put back.
@@ -1154,48 +1555,70 @@ pub(crate) enum Undo {
     },
 }
 
+/// A fence deadline is distinct from an error returned by the store.
+enum ApplyError {
+    Failed(crate::error::ServerError),
+    FenceTimedOut,
+}
+
+impl From<crate::error::ServerError> for ApplyError {
+    fn from(error: crate::error::ServerError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 impl Undo {
-    /// Put this change back, with the mutation's locks still held.
-    async fn apply<S: Store>(&self, store: &S) -> Result<(), crate::error::ServerError> {
-        match self {
+    /// Put this change back, with the mutation's locks still held. `within` bounds how long a
+    /// step waits for a fence (an [`Undo::Fence`], or an unsettled removal's in
+    /// [`records::delete_record`]): [`records::LOCK_WAIT`] while a request waits on it
+    /// ([`settle`]), so a fence that stalls leaves the step to be set aside rather than holding
+    /// the request and its locks; a capped store call timeout for background put-back;
+    /// `None` for as long as the store's own call takes at start-up.
+    async fn apply<S: Store>(
+        &self,
+        store: &S,
+        within: Option<std::time::Duration>,
+    ) -> Result<(), ApplyError> {
+        let result = match self {
             Undo::Restore {
                 key,
-                prior: Some((body, meta)),
-                ..
-            } => store.restore(key, None, body.clone(), meta).await.map(drop),
+                prior: Some(kept),
+            } => kept.put_back(store, key, None).await,
             Undo::Restore {
                 key, prior: None, ..
             } => match store.delete(key, None).await {
                 Ok(()) | Err(crate::error::ServerError::NotFound) => Ok(()),
                 Err(e) => Err(e),
             },
-            Undo::Recreate {
-                iri,
-                parent,
-                body,
-                meta,
-            } => {
+            Undo::Recreate { iri, parent, kept } => {
                 if store.exists(iri).await? {
                     return Ok(());
                 }
-                store
-                    .restore(iri, parent.as_deref(), body.clone(), meta)
-                    .await
-                    .map(drop)
+                kept.put_back(store, iri, parent.as_deref()).await
             }
-            Undo::Remove { iri, parent } => records::delete_record(store, iri, parent).await,
+            Undo::Remove { iri, parent } => {
+                records::delete_record(store, iri, parent, within).await
+            }
+            Undo::Fence { fence } => match within {
+                Some(within) => match tokio::time::timeout(within, store.fence(fence)).await {
+                    Ok(result) => return result.map_err(ApplyError::Failed),
+                    Err(_) => return Err(ApplyError::FenceTimedOut),
+                },
+                None => store.fence(fence).await,
+            },
             Undo::Locked { .. } => Ok(()),
-            Undo::Forget { record, .. } => intents::clear(store, record).await,
+            Undo::Forget { record, .. } => intents::clear(store, record, within).await,
             Undo::Resolve { record, undo, .. } => {
                 if intents::kept(store, record).await? {
                     return Ok(());
                 }
                 for step in undo {
-                    Box::pin(step.apply(store)).await?;
+                    Box::pin(step.apply(store, within)).await?;
                 }
-                intents::clear(store, record).await
+                intents::clear(store, record, within).await
             }
-        }
+        };
+        result.map_err(ApplyError::Failed)
     }
 
     /// The resources this change is to: a member's container too, when its listing changes.
@@ -1206,6 +1629,7 @@ impl Undo {
                 .chain(parent.as_deref())
                 .collect(),
             Undo::Remove { iri, parent } => vec![iri, parent],
+            Undo::Fence { .. } => Vec::new(),
             Undo::Locked { iri } => vec![iri],
             Undo::Forget { iris, .. } | Undo::Resolve { iris, .. } => {
                 iris.iter().map(String::as_str).collect()
@@ -1215,8 +1639,8 @@ impl Undo {
 }
 
 /// What is left to put back of a change that could not be put back after a few tries, the next
-/// to apply first.
-pub(crate) struct Unsettled(Vec<Undo>, Option<InFlight>);
+/// to apply first, and the holds of its journal (see [`Journal`]), released once it is put back.
+pub(crate) struct Unsettled(Vec<Undo>, Option<InFlight>, Holding);
 
 /// A journaled change's resources published as in flight ([`IriLocks::changing`]), with what
 /// each was before the change began, until this is dropped: from before the change's first
@@ -1242,8 +1666,9 @@ impl Drop for InFlight {
 pub(crate) struct Hidden(Vec<(Unsettled, (Vec<String>, usize))>);
 
 impl Unsettled {
+    /// What is left of a change, holding nothing (its caller hands it the holds it carries).
     pub(crate) fn new(undo: Vec<Undo>) -> Self {
-        Self(undo, None)
+        Self(undo, None, Holding::default())
     }
 
     /// About how many bytes it holds to put back: each body, and each record at its limit.
@@ -1269,11 +1694,10 @@ fn bytes_of(undo: &[Undo]) -> usize {
     undo.iter()
         .map(|u| match u {
             Undo::Restore {
-                prior: Some((body, _)),
-                ..
+                prior: Some(kept), ..
             }
-            | Undo::Recreate { body, .. } => body.len().saturating_add(MAX_META_BYTES),
-            Undo::Locked { .. } | Undo::Forget { .. } => 0,
+            | Undo::Recreate { kept, .. } => kept.bytes().saturating_add(MAX_META_BYTES),
+            Undo::Fence { .. } | Undo::Locked { .. } | Undo::Forget { .. } => 0,
             Undo::Resolve { undo, .. } => bytes_of(undo),
             _ => MAX_META_BYTES,
         })
@@ -1330,10 +1754,13 @@ fn priors_of(undo: &[Undo], out: &mut std::collections::HashMap<String, Prior>) 
             Undo::Restore { key, prior } => match key.strip_suffix(META_SUFFIX) {
                 Some(iri) => {
                     let meta = match prior {
-                        Some((body, _)) => parse_meta(iri, body).unwrap_or(ResourceMeta {
-                            pending: true,
-                            ..ResourceMeta::default()
-                        }),
+                        Some(kept) => kept
+                            .body()
+                            .and_then(|body| parse_meta(iri, body).ok())
+                            .unwrap_or(ResourceMeta {
+                                pending: true,
+                                ..ResourceMeta::default()
+                            }),
                         None => ResourceMeta::default(),
                     };
                     (
@@ -1348,16 +1775,16 @@ fn priors_of(undo: &[Undo], out: &mut std::collections::HashMap<String, Prior>) 
                     key.clone(),
                     Prior {
                         existed: Some(prior.is_some()),
-                        format: Some(prior.as_ref().and_then(|(_, m)| format(key, m))),
+                        format: Some(prior.as_ref().and_then(|k| format(key, k.meta()))),
                         ..Prior::default()
                     },
                 ),
             },
-            Undo::Recreate { iri, meta, .. } => (
+            Undo::Recreate { iri, kept, .. } => (
                 iri.clone(),
                 Prior {
                     existed: Some(true),
-                    format: Some(format(iri, meta)),
+                    format: Some(format(iri, kept.meta())),
                     ..Prior::default()
                 },
             ),
@@ -1372,7 +1799,7 @@ fn priors_of(undo: &[Undo], out: &mut std::collections::HashMap<String, Prior>) 
                 priors_of(undo, out);
                 continue;
             }
-            Undo::Locked { .. } | Undo::Forget { .. } => continue,
+            Undo::Fence { .. } | Undo::Locked { .. } | Undo::Forget { .. } => continue,
         };
         out.entry(iri).or_default().or(prior);
     }
@@ -1394,17 +1821,54 @@ fn iris_of(undo: &[Undo]) -> Vec<String> {
 /// change waits on it, before what is left is set aside ([`LwsState::set_aside`]).
 const UNDO_ATTEMPTS: u32 = 3;
 
-/// Apply `undo` in order, each tried a few times ([`UNDO_ATTEMPTS`], with short waits between):
-/// `None` once all are applied, else what is left, from the step that kept failing on.
+/// Apply `undo` in order while a request waits on it (with its locks held), each tried a few
+/// times ([`UNDO_ATTEMPTS`], with short waits between): `None` once all are applied, else what is
+/// left, from the step that kept failing on. A Fence step whose deadline elapsed is left at
+/// once; a quick error gets the normal retries. Each attempt waits for a fence for
+/// [`records::LOCK_WAIT`] at most ([`Undo::apply`]). A step whose write failed unsettled (its
+/// fence not succeeding in that time) is not tried again: it is left at once with its fence
+/// first, for the set-aside, which holds the locks, to fence before it puts the step back
+/// ([`put_back_until_done`]), so the first write cannot land after a later attempt.
 pub(crate) async fn settle<S: Store>(store: &S, undo: Vec<Undo>) -> Option<Unsettled> {
+    settle_within(store, undo, Some(records::LOCK_WAIT)).await
+}
+
+/// [`settle`] with no request waiting: each fence is waited for as long as the store's own call
+/// takes. For the settling of intents at start-up (see [`intents`]), before anything is served.
+pub(crate) async fn settle_at_start<S: Store>(store: &S, undo: Vec<Undo>) -> Option<Unsettled> {
+    settle_within(store, undo, None).await
+}
+
+/// [`settle`], each fence waited for `within` at most (`None`: as long as the store takes).
+async fn settle_within<S: Store>(
+    store: &S,
+    undo: Vec<Undo>,
+    within: Option<std::time::Duration>,
+) -> Option<Unsettled> {
     let mut steps = undo.into_iter();
     while let Some(step) = steps.next() {
         let mut wait = std::time::Duration::from_millis(50);
         let mut done = false;
         for attempt in 1..=UNDO_ATTEMPTS {
-            if step.apply(store).await.is_ok() {
-                done = true;
-                break;
+            match step.apply(store, within).await {
+                Ok(()) => {
+                    done = true;
+                    break;
+                }
+                // A write of the step that failed unsettled may still land, after anything
+                // tried now: the step is not tried again until its fence has succeeded. It is
+                // left with its fence first, for the set-aside (which holds the locks) to fence
+                // before it puts the step back.
+                Err(ApplyError::FenceTimedOut) => {
+                    return Some(Unsettled::new(std::iter::once(step).chain(steps).collect()));
+                }
+                Err(ApplyError::Failed(crate::error::ServerError::Unsettled { fence, .. }))
+                    if !matches!(step, Undo::Fence { .. }) =>
+                {
+                    let left = [Undo::Fence { fence }, step].into_iter().chain(steps);
+                    return Some(Unsettled::new(left.collect()));
+                }
+                Err(_) => {}
             }
             if attempt < UNDO_ATTEMPTS {
                 tokio::time::sleep(wait).await;
@@ -1416,6 +1880,31 @@ pub(crate) async fn settle<S: Store>(store: &S, undo: Vec<Undo>) -> Option<Unset
         }
     }
     None
+}
+
+/// Put `undo` back in the background until it is done, waiting between attempts (growing to
+/// [`UNDO_MAX_WAIT`]): how a set-aside change is put back while its locks are held. A write of
+/// the step that failed unsettled (whose fence did not succeed) may still land, so its fence is
+/// made to succeed before the step is tried again: no later attempt is outlived by an earlier one.
+pub(crate) async fn put_back_until_done<S: Store>(undo: &Undo, store: &S) {
+    if let Undo::Fence { fence } = undo {
+        records::fence_in_background(store, fence).await;
+        return;
+    }
+    let within = store
+        .call_timeout()
+        .clamp(records::LOCK_WAIT, records::MAX_FENCE_ATTEMPT);
+    until_done(|| async {
+        match undo.apply(store, Some(within)).await {
+            Ok(()) => Ok(()),
+            Err(ApplyError::Failed(crate::error::ServerError::Unsettled { fence, .. })) => {
+                records::fence_in_background(store, &fence).await;
+                Err(())
+            }
+            Err(_) => Err(()),
+        }
+    })
+    .await
 }
 
 /// How many bytes set-aside changes may hold to put back before new changes are refused (see
@@ -1443,6 +1932,12 @@ where
 }
 
 impl<'a, S: Store + 'static> Journal<'a, S> {
+    /// Simulate a stopped process, leaving durable holds without leaking the service lease.
+    #[cfg(test)]
+    pub(crate) fn abandon(mut self) {
+        self.holds.intended = true;
+    }
+
     pub(crate) fn new(state: &'a LwsState<S>, limit: usize) -> Self {
         Self {
             state,
@@ -1455,24 +1950,51 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
             persisted: 0,
             intent: None,
             in_flight: None,
+            holds: Holds {
+                state: state.clone(),
+                holding: Holding {
+                    holder: intents::mint(&state.cfg.storage()),
+                    held: Vec::new(),
+                },
+                intended: false,
+            },
         }
     }
 
-    /// Read what is stored at `key` now, to put back later, and charge it to the journal's
-    /// bound: a change staged whole before its first step is refused, if too large, before it
-    /// changes anything.
+    /// Have the store hold what is stored at `key` now ([`Store::hold`]), to put back later
+    /// without a copy, and charge it to the journal's bound: a change staged whole before its
+    /// first step is refused, if too large, before it changes anything. What a resource costs is
+    /// its name and a fixed size ([`STAGED_ENTRY_BYTES`]), and for a metadata record its bytes,
+    /// read too (who may act on the resource while the change is in flight is decided on them):
+    /// never the size of its content.
     pub(crate) async fn stage(&mut self, key: &str) -> Result<(), crate::error::ServerError> {
         if self.staged.contains_key(key) {
             return Ok(());
         }
-        let prior = match self.state.store.read(key).await {
-            Ok(r) => Some((r.body, r.meta)),
-            Err(crate::error::ServerError::NotFound) => None,
-            Err(e) => return Err(e),
+        let prior = match self
+            .state
+            .store
+            .hold(key, &self.holds.holding.holder)
+            .await?
+        {
+            Some(meta) => {
+                // Held from here on: released with the journal's holds, whatever follows.
+                self.holds
+                    .holding
+                    .held
+                    .push((key.to_string(), meta.clone()));
+                let peek = match key.ends_with(META_SUFFIX) {
+                    true => Some(self.state.store.read_at(key, &meta).await?),
+                    false => None,
+                };
+                Some(Kept::Held { meta, peek })
+            }
+            None => None,
         };
-        self.held = self
-            .held
-            .saturating_add(key.len() + prior.as_ref().map_or(0, |(b, _)| b.len()));
+        self.held = self.held.saturating_add(
+            key.len()
+                .saturating_add(prior.as_ref().map_or(STAGED_ENTRY_BYTES, Kept::bytes)),
+        );
         if self.held > self.limit {
             return Err(crate::error::ServerError::Conflict(
                 "the change is too large to make atomically".into(),
@@ -1503,11 +2025,10 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
                 unreachable!("stage plans a restore")
             };
             self.planned.push(match (prior, parent) {
-                (Some((body, meta)), _) => Undo::Recreate {
+                (Some(kept), _) => Undo::Recreate {
                     iri: key,
                     parent: parent.map(str::to_string),
-                    body,
-                    meta,
+                    kept,
                 },
                 (None, Some(parent)) => Undo::Remove {
                     iri: key,
@@ -1528,7 +2049,7 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
         let existing = self.intent.is_some();
         let record = self
             .intent
-            .get_or_insert_with(|| intents::mint(&self.state.cfg.storage()))
+            .get_or_insert_with(|| self.holds.holding.holder.clone())
             .clone();
         // Published first: a check without the lock from now on is made on what was staged,
         // whatever this change writes or puts back.
@@ -1542,16 +2063,47 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
         });
         in_flight.iris.extend(iris);
         let undo: Vec<&Undo> = self.planned.iter().rev().collect();
-        intents::store(self.state, &record, existing, &undo, &[]).await?;
+        // From here on the intent may be stored (a lost reply), and keeps the holds.
+        self.holds.intended = true;
+        let outcome = intents::store(self.state, &record, existing, &undo, &[]).await;
+        self.keep_fence(&outcome);
+        outcome?;
         self.persisted = self.planned.len();
         Ok(())
     }
 
+    /// Keep settlement after the undo it protects, so reverse rollback fences first.
+    fn keep_fence<T>(&mut self, outcome: &Result<T, crate::error::ServerError>) {
+        if let Err(crate::error::ServerError::Unsettled { fence, .. }) = outcome {
+            self.undo.push(Undo::Fence {
+                fence: fence.clone(),
+            });
+        }
+    }
+
+    /// The pre-removal access state already staged by this journal; no store calls.
+    pub(crate) fn snapshot(&self, iri: &str) -> access::Snapshot {
+        let meta = match self.staged.get(&meta_key(iri)) {
+            Some(Some(kept)) => match kept.body().and_then(|b| parse_meta(iri, b).ok()) {
+                Some(meta) => meta,
+                None => return access::Snapshot::unreadable(),
+            },
+            Some(None) => ResourceMeta::default(),
+            None => return access::Snapshot::unreadable(),
+        };
+        let format = if iri.ends_with('/') {
+            Some(LWS_JSON.to_string())
+        } else {
+            self.staged
+                .get(iri)
+                .and_then(|k| k.as_ref())
+                .map(|k| k.meta().content_type.clone())
+        };
+        access::Snapshot::from_parts(meta, format)
+    }
+
     /// What was stored at `key` before this step (staged now if it was not already).
-    async fn prior(
-        &mut self,
-        key: &str,
-    ) -> Result<Option<(Bytes, StoredMeta)>, crate::error::ServerError> {
+    async fn prior(&mut self, key: &str) -> Result<Option<Kept>, crate::error::ServerError> {
         self.stage(key).await?;
         Ok(self.staged.remove(key).flatten())
     }
@@ -1574,6 +2126,7 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
                 prior,
             });
         }
+        self.keep_fence(&written);
         written
     }
 
@@ -1601,6 +2154,7 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
         if may_have_happened(&deleted) {
             self.undo.push(Undo::Restore { key, prior });
         }
+        self.keep_fence(&deleted);
         match deleted {
             Ok(()) | Err(crate::error::ServerError::NotFound) => Ok(()),
             Err(e) => Err(e),
@@ -1613,7 +2167,21 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<crate::store::DeleteOutcome, crate::error::ServerError> {
-        let Some((body, meta)) = self.prior(iri).await? else {
+        let Some(kept) = self.prior(iri).await? else {
+            // A record a legacy edge lists may be gone already (its subject's removal took it):
+            // the edge, which is all that is left, goes too, so it keeps no container from being
+            // empty. The edge is not put back if the change is (it names nothing, and no LWS
+            // listing shows it), and it goes in a step of its own: with the record absent, no
+            // live member can be left unlisted by it.
+            if let (true, Some(parent)) = (names_record(iri), parent) {
+                self.durable().await?;
+                let outcome = self.state.store.delete(iri, Some(parent)).await;
+                self.keep_fence(&outcome);
+                match outcome {
+                    Ok(()) | Err(crate::error::ServerError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             return Ok(crate::store::DeleteOutcome::NotFound);
         };
         self.durable().await?;
@@ -1628,10 +2196,10 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
             self.undo.push(Undo::Recreate {
                 iri: iri.to_string(),
                 parent: parent.map(str::to_string),
-                body,
-                meta,
+                kept,
             });
         }
+        self.keep_fence(&outcome);
         outcome
     }
 
@@ -1647,41 +2215,90 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
     /// fails with an [`Undo::Resolve`], to set aside with the locks, which settles it the same
     /// way later; meanwhile the container's listing has no date, as after a touch that failed.
     pub(crate) async fn commit(
-        self,
+        mut self,
         touch: Option<&str>,
     ) -> Result<(), (crate::error::ServerError, Option<Unsettled>)> {
+        // An unsettled write must settle before a later rewrite or Forget can run;
+        // otherwise the earlier write could arrive afterwards.
+        while let Some(at) = self
+            .undo
+            .iter()
+            .position(|step| matches!(step, Undo::Fence { .. }))
+        {
+            let Undo::Fence { fence } = &self.undo[at] else {
+                unreachable!()
+            };
+            let deadline = records::deadline_after(records::LOCK_WAIT);
+            if !records::fenced_by(&self.state.store, fence, Some(deadline)).await {
+                return Err((
+                    crate::error::ServerError::Storage(
+                        "the unsettled write could not be settled".into(),
+                    ),
+                    self.rollback().await,
+                ));
+            }
+            self.undo.remove(at);
+        }
         let Some(record) = self.intent.clone() else {
+            self.holds.take().release(self.state).await;
             return Ok(());
         };
+        // The fence of a rewrite or clearing of the intent that failed unsettled: until it has
+        // succeeded, that write may still land, and the intent read now says nothing final.
+        let mut unfenced = None;
         let kept = match touch {
             Some(container) => {
                 let owed = [container.to_string()];
-                let rewritten = intents::store(self.state, &record, true, &[], &owed).await;
-                if rewritten.is_ok() {
-                    self.state.owe_touch(container, record.clone());
+                match intents::store(self.state, &record, true, &[], &owed).await {
+                    Ok(()) => {
+                        self.state.owe_touch(container, record.clone());
+                        true
+                    }
+                    Err(crate::error::ServerError::Unsettled { fence, .. }) => {
+                        unfenced = Some(fence);
+                        false
+                    }
+                    Err(_) => false,
                 }
-                rewritten.is_ok()
             }
             None => {
                 let forget = Undo::Forget {
                     record: record.clone(),
                     iris: Vec::new(),
                 };
-                settle(&self.state.store, vec![forget]).await.is_none()
+                match settle(&self.state.store, vec![forget]).await {
+                    None => true,
+                    Some(left) => {
+                        if let Some(Undo::Fence { fence }) = left.0.first() {
+                            unfenced = Some(fence.clone());
+                        }
+                        false
+                    }
+                }
             }
         };
         if kept {
+            self.holds.take().release(self.state).await;
             return Ok(());
+        }
+        // Fenced first, waiting as long as for a lock: one that does not succeed by then leaves
+        // the intent unread, and the change is set aside to be settled, its fence first.
+        if let Some(fence) = unfenced.take() {
+            let deadline = records::deadline_after(records::LOCK_WAIT);
+            if !records::fenced_by(&self.state.store, &fence, Some(deadline)).await {
+                unfenced = Some(fence);
+            }
         }
         // Whether the store did it anyway is read back from the intent: still holding its plan,
         // the change is put back; cleared or naming only the container, it is kept.
         let mut wait = std::time::Duration::from_millis(50);
-        for attempt in 1..=UNDO_ATTEMPTS {
+        for attempt in (1..=UNDO_ATTEMPTS).filter(|_| unfenced.is_none()) {
             match intents::kept(&self.state.store, &record).await {
                 Ok(true) => {
                     if let Some(container) = touch {
                         self.state.owe_touch(container, record);
                     }
+                    self.holds.take().release(self.state).await;
                     return Ok(());
                 }
                 Ok(false) => {
@@ -1709,9 +2326,14 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
             iris: iris_of(&self.planned),
             undo: self.undo.into_iter().rev().collect(),
         };
+        let left = unfenced
+            .map(|fence| Undo::Fence { fence })
+            .into_iter()
+            .chain([resolve])
+            .collect();
         Err((
             crate::error::ServerError::Storage("the change could not be recorded as kept".into()),
-            Some(Unsettled(vec![resolve], self.in_flight)),
+            Some(Unsettled(left, self.in_flight, self.holds.take())),
         ))
     }
 
@@ -1725,18 +2347,35 @@ impl<'a, S: Store + 'static> Journal<'a, S> {
     ///
     /// Once it is all put back its intent is cleared; until then the intent stays, and goes with
     /// what is left (so its resources stay set aside until it is cleared too).
-    pub(crate) async fn rollback(self) -> Option<Unsettled> {
-        let forget = self.intent.map(|record| Undo::Forget {
+    pub(crate) async fn rollback(mut self) -> Option<Unsettled> {
+        let forget = self.intent.take().map(|record| Undo::Forget {
             record,
             iris: iris_of(&self.planned),
         });
+        let holds = self.holds.take();
         let store = &self.state.store;
-        match settle(store, self.undo.into_iter().rev().collect()).await {
+        let left = match settle(
+            store,
+            std::mem::take(&mut self.undo).into_iter().rev().collect(),
+        )
+        .await
+        {
             None => settle(store, forget.into_iter().collect()).await,
             Some(mut left) => {
                 left.0.extend(forget);
-                left.1 = self.in_flight;
                 Some(left)
+            }
+        };
+        match left {
+            // Every hold the journal took, a superset of those its steps left name.
+            Some(mut left) => {
+                left.1 = self.in_flight.take();
+                left.2 = holds;
+                Some(left)
+            }
+            None => {
+                holds.release(self.state).await;
+                None
             }
         }
     }
@@ -1783,16 +2422,10 @@ pub(crate) enum QuotaFull {
 
 impl QuotaFull {
     pub(crate) fn response(&self, what: &str) -> Response {
-        match self {
-            QuotaFull::Author => problem(
-                StatusCode::TOO_MANY_REQUESTS,
-                Some(&format!("this agent holds as many {what} as it may")),
-            ),
-            QuotaFull::Total => problem(
-                StatusCode::INSUFFICIENT_STORAGE,
-                Some(&format!("the server holds as many {what} as it may")),
-            ),
-        }
+        problem(
+            StatusCode::TOO_MANY_REQUESTS,
+            Some(&format!("this agent may not hold more {what} now")),
+        )
     }
 }
 
@@ -1902,7 +2535,9 @@ pub(crate) fn parse_meta(
     body: &[u8],
 ) -> Result<ResourceMeta, crate::error::ServerError> {
     serde_json::from_slice(body).map_err(|e| {
-        crate::error::ServerError::Storage(format!("the metadata of {iri} is malformed: {e}"))
+        crate::error::ServerError::InvalidMetadata(format!(
+            "the metadata of {iri} is malformed: {e}"
+        ))
     })
 }
 
@@ -1921,19 +2556,41 @@ pub(crate) fn encode_meta(meta: &ResourceMeta) -> Result<Vec<u8>, crate::error::
     Ok(body)
 }
 
-/// Build the LWS router over `store`.
+/// Build the LWS router over `store`. Resource and service paths are relative to the storage root.
 pub async fn router<S: Store + 'static>(store: S, cfg: LwsConfig) -> Result<Router, String> {
-    let state = LwsState::new(store, cfg).await?;
+    router_with_catalog(store, cfg, crate::describe::ServiceCatalog::default()).await
+}
+
+/// Build the LWS router with entries for additional mounted routes.
+///
+/// The caller must mount every endpoint registered in `catalog` on the returned router.
+///
+/// # Errors
+/// Returns an error when storage initialization or recovery fails.
+pub async fn router_with_catalog<S: Store + 'static>(
+    store: S,
+    cfg: LwsConfig,
+    catalog: crate::describe::ServiceCatalog,
+) -> Result<Router, String> {
+    let cors = cfg.cors.clone();
+    let state = LwsState::with_catalog(store, cfg, catalog).await?;
     Ok(Router::new()
         .fallback(dispatch::<S>)
         .with_state(state)
-        .layer(axum::middleware::from_fn(crate::ldp::cors::cors_middleware)))
+        .layer(axum::middleware::from_fn_with_state(
+            cors,
+            crate::ldp::cors::cors_middleware_with_policy,
+        )))
 }
 
 /// The largest body a request to `path` may carry: the service routes that anyone may send to
 /// (access requests, subscriptions, type search) are held to their own limits while the body is
 /// read, so no more than that is ever buffered for them; everything else to `max_body`.
 fn body_limit(path: &str, max_body: usize) -> usize {
+    #[cfg(feature = "crdt-sync")]
+    if crate::crdt::is_ticket(path) {
+        return 8192.min(max_body);
+    }
     let limit = if path.starts_with(REQUESTS_PATH) {
         access::MAX_REQUEST_BYTES
     } else if path.starts_with(SUBSCRIPTIONS_PATH) {
@@ -1949,6 +2606,43 @@ fn body_limit(path: &str, max_body: usize) -> usize {
 }
 
 async fn dispatch<S: Store + 'static>(State(state): State<LwsState<S>>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut response = dispatch_request(&state, req).await;
+    // Resource and service challenges without dot segments acquire the actual target at
+    // the HTTP boundary. Keep the realm, token error and storage Link supplied by the handler.
+    if response.status() == StatusCode::UNAUTHORIZED && !discovery::has_dot_segments(&path) {
+        if let Some(challenge) = response
+            .headers()
+            .get(header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let (Ok(root), Ok(target)) = (
+                discovery::prm_url(&state.cfg.storage()),
+                discovery::prm_url(&state.cfg.absolute(&path)),
+            ) {
+                let challenge = challenge.replacen(
+                    &format!("resource_metadata=\"{root}\""),
+                    &format!("resource_metadata=\"{target}\""),
+                    1,
+                );
+                set(response.headers_mut(), header::WWW_AUTHENTICATE, &challenge);
+            }
+        }
+    }
+    response
+}
+
+async fn dispatch_request<S: Store + 'static>(state: &LwsState<S>, req: Request) -> Response {
+    #[cfg(feature = "crdt-sync")]
+    if crate::crdt::is_socket(req.uri().path()) {
+        return crate::crdt::lws_socket(state, req).await;
+    }
+    if notify::stream_path(req.uri().path()) {
+        if let Err(refused) = check_headers(req.headers()) {
+            return refused;
+        }
+        return notify::connect(state, req).await;
+    }
     let (parts, body) = req.into_parts();
     if let Err(refused) = check_headers(&parts.headers) {
         return refused;
@@ -1970,7 +2664,7 @@ async fn dispatch<S: Store + 'static>(State(state): State<LwsState<S>>, req: Req
         body,
     };
     let is_head = req.is_head();
-    let mut resp = route(&state, req).await;
+    let mut resp = route(state, req).await;
     // A 304 or 204 has no content, and no length to declare: a 304's Content-Length would have
     // to be the 200's (RFC 9110 section 8.6), which an empty body is not. Its body declares no
     // length, so none is derived from it on the way out either.
@@ -2037,12 +2731,26 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
         return authz_server::handle(state, &req).await;
     }
     if path.starts_with("/.well-known/") {
+        if let Some(resource) = discovery::resource(&state.cfg, path) {
+            return discovery::handle(state, &req, &resource);
+        }
         return problem(StatusCode::NOT_FOUND, None);
     }
     let agent = match tokens::authenticate(state, &req) {
         Ok(agent) => agent,
         Err(error) => return state.challenge(Some(error)),
     };
+    #[cfg(feature = "crdt-sync")]
+    if crate::crdt::is_ticket(path) {
+        return crate::crdt::lws_ticket(state, &req, &agent).await;
+    }
+    if crate::history_http::recognizes(path, true, &state.store.history_config()) {
+        return crate::history_http::lws_handler(state, &req, &agent).await;
+    }
+    #[cfg(feature = "sparql-endpoint")]
+    if path == sparql::PATH {
+        return sparql::handle(state, &req, &agent).await;
+    }
     if path.starts_with(SUBSCRIPTIONS_PATH) {
         return notify::handle(state, &req, &agent).await;
     }
@@ -2055,7 +2763,20 @@ async fn route<S: Store + 'static>(state: &LwsState<S>, req: LwsRequest) -> Resp
     if path.starts_with("/.lws/") || path == "/.lws" {
         return problem(StatusCode::NOT_FOUND, None);
     }
-    resources::handle(state, &req, &agent).await
+    let original = state.cfg.absolute(&req.path);
+    let mut resp = resources::handle(state, &req, &agent).await;
+    if resp.status().is_success()
+        && state.store.history_config().versions
+        && crate::store::history::data_resource(&original)
+    {
+        add_link(
+            resp.headers_mut(),
+            &crate::history_http::listing_url(&state.cfg.base_url, true, &original),
+            "version-history",
+            None,
+        );
+    }
+    resp
 }
 
 // ---- response helpers ----
@@ -2497,9 +3218,29 @@ pub(crate) mod test_store {
     pub type GateOf = Arc<std::sync::Mutex<Option<(String, Arc<tokio::sync::Semaphore>)>>>;
 
     #[derive(Clone)]
+    pub struct WriteCycles {
+        pub uris: Vec<String>,
+        pub entered: Arc<tokio::sync::Semaphore>,
+        pub release: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[derive(Clone)]
     pub struct FlakyStore {
-        inner: Arc<CompositeStore<InMemorySparqClient, InMemoryBlobStore>>,
+        inner: Arc<
+            CompositeStore<
+                crate::store::CountingSparqClient<InMemorySparqClient>,
+                crate::store::CountingBlobStore<InMemoryBlobStore>,
+            >,
+        >,
+        pub counters: Arc<crate::store::BackendCounters>,
         pub fail_delete: Arc<AtomicBool>,
+        pub write_cycles: Arc<std::sync::Mutex<Option<WriteCycles>>>,
+        /// Every `release` fails with a backend error, releasing nothing.
+        pub fail_release: Arc<AtomicBool>,
+        /// The index is not this process's alone ([`Store::exclusive`]).
+        pub shared: Arc<AtomicBool>,
+        /// How many more `holds` listings fail with a backend error.
+        pub failing_holds: Arc<std::sync::atomic::AtomicUsize>,
         /// `delete` of this IRI alone fails with a backend error.
         pub fail_delete_of: Arc<std::sync::Mutex<Option<String>>>,
         /// `read` of this IRI alone (or, one ending in `/`, of the members of that container)
@@ -2525,6 +3266,14 @@ pub(crate) mod test_store {
         /// backend. The create is already sent: dropping the call does not stop it, and it
         /// commits once the gate opens.
         pub hold_next_create: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// Hold ordinary create replies, without making their outcome unknown.
+        pub hold_creates: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        pub creates_waiting: Arc<std::sync::atomic::AtomicUsize>,
+        pub creates_started: Arc<std::sync::atomic::AtomicUsize>,
+        /// Refuse a create as a generic storage ceiling or the typed service pool ceiling.
+        pub refuse_creates: Arc<std::sync::Mutex<Option<bool>>>,
+        /// The next create of this IRI commits, then waits before returning its reply.
+        pub hold_next_create_reply_of: GateOf,
         /// As `hold_next_create`, for the next `write` of the IRI named.
         pub hold_next_write_of: GateOf,
         /// The next `read` of the IRI named reads it, then waits on the gate before it answers.
@@ -2545,6 +3294,9 @@ pub(crate) mod test_store {
         pub lose_nth_write_of: Arc<std::sync::Mutex<Option<(String, usize)>>>,
         /// `meta` fails, as in a backend outage.
         pub fail_meta: Arc<AtomicBool>,
+        /// The next `meta` (of any IRI) waits for a permit of this gate before it reads, as a
+        /// call to a slow store.
+        pub hold_next_meta: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
         /// `meta` of this IRI reports no modification time, as a backend that keeps none does.
         pub timeless: Arc<std::sync::Mutex<Option<String>>>,
         /// While [`FlakyStore::fail_exists`] is set, this many existence checks still answer
@@ -2558,9 +3310,15 @@ pub(crate) mod test_store {
         pub fail_list: Arc<AtomicBool>,
         /// `write` of this IRI is refused before anything is written, as by a full store.
         pub refuse_write_of: Arc<std::sync::Mutex<Option<String>>>,
+        /// A removal (`delete`, `delete_container_if_empty`) of this IRI is refused before
+        /// anything is removed, as by a store that has no room for the change.
+        pub refuse_delete_of: Arc<std::sync::Mutex<Option<String>>>,
         /// `delete` of this IRI detaches it from its parent, then fails with the record still
         /// there, as a two-step delete does when its second step fails.
         pub partial_delete_of: Arc<std::sync::Mutex<Option<String>>>,
+        /// When set, every read the store answers (`read`, `meta`, `exists`, a listing, `hold`)
+        /// is recorded here as `"{call} {iri}"`, in order.
+        pub trace: Arc<std::sync::Mutex<Option<Vec<String>>>>,
         /// How many `delete`s named a parent: removals of a member that are not one step.
         pub two_step_deletes: Arc<std::sync::atomic::AtomicUsize>,
         /// Fail every [`Store::restore`] of this resource until cleared.
@@ -2572,16 +3330,39 @@ pub(crate) mod test_store {
         /// the write is still sent, and commits once the gate opens, unless it has been fenced
         /// ([`Store::fence`]) by then.
         pub unsettle_next_create: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// The next intent create answers unsettled, with its write held by this gate.
+        pub unsettle_next_intent: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
+        /// Every metadata read stalls while set.
+        pub hang_meta: Arc<AtomicBool>,
+        /// Delay every conditional delete by this many milliseconds.
+        pub slow_delete_ms: Arc<std::sync::atomic::AtomicU64>,
+        /// Delay an unsettled delete's answer by this many milliseconds.
+        pub slow_delete_answer_ms: Arc<std::sync::atomic::AtomicU64>,
         /// As `unsettle_next_create`, for the next `delete_container_if_empty` of the IRI named.
         pub unsettle_next_delete_of: GateOf,
+        /// As `unsettle_next_create`, for the next plain write of the IRI named.
+        pub unsettle_next_write_of: GateOf,
+        /// As `unsettle_next_create`, for the next plain delete of the IRI named.
+        pub unsettle_next_remove_of: GateOf,
         /// As `unsettle_next_create`, for every create of a resource while set (one gate).
         pub unsettle_creates: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
         /// `fence` fails, as while the remote store cannot be reached.
         pub fail_fence: Arc<AtomicBool>,
+        /// Fail the next fence once, before changing anything.
+        pub fail_next_fence: Arc<AtomicBool>,
+        /// Once a `fence` succeeds, `exists` and `list_children` fail (`fail_exists`,
+        /// `fail_list`), as when the store becomes unreachable just after it.
+        pub fail_reads_after_fence: Arc<AtomicBool>,
         /// How many times `fence` was called.
         pub fences_tried: Arc<std::sync::atomic::AtomicUsize>,
         /// `fence` never answers, as a call to a store that stalls.
         pub hang_fence: Arc<AtomicBool>,
+        /// Every `fence` takes this many milliseconds before answering (0: at once), as a call
+        /// to a slow store.
+        pub slow_fence_ms: Arc<std::sync::atomic::AtomicU64>,
+        /// The store's call timeout in milliseconds (`Store::call_timeout`; 0: the inner
+        /// store's; `u64::MAX`: `Duration::MAX`).
+        pub call_timeout_ms: Arc<std::sync::atomic::AtomicU64>,
         /// What the last write reported unsettled changes (its fence's `touches`).
         pub last_unsettled: Arc<std::sync::Mutex<Vec<String>>>,
         /// Each unsettled write by its fence's nonce: whether it is fenced, locked while it
@@ -2597,24 +3378,49 @@ pub(crate) mod test_store {
         /// Once [`FlakyStore::fail_step`] has failed a step, every later step fails too: the
         /// store is gone from then on, as for a process that stops there.
         pub dead_after: Arc<AtomicBool>,
+        /// `raise_marker` and `reset_marker` fail with a backend error.
+        pub fail_marker_write: Arc<AtomicBool>,
+        /// How many `raise_marker` and `reset_marker` calls were made, failed ones too.
+        pub marker_writes: Arc<std::sync::atomic::AtomicUsize>,
+        /// The store says it cannot raise a marker atomically.
+        pub no_atomic_markers: Arc<AtomicBool>,
         fired: Arc<AtomicBool>,
     }
 
     impl FlakyStore {
+        /// See `CompositeStore::plant_marker`.
+        pub async fn plant_marker(&self, iri: &str, value: &str) {
+            self.inner.plant_marker(iri, value).await
+        }
+
         pub fn new() -> Self {
             Self::with_limits(crate::store::InMemoryStoreLimits::default())
         }
 
         /// Holding at most what `limits` allow.
         pub fn with_limits(limits: crate::store::InMemoryStoreLimits) -> Self {
+            let counters = Arc::new(crate::store::BackendCounters::default());
             Self {
                 inner: Arc::new(CompositeStore::new(
-                    InMemorySparqClient::with_limits(limits),
-                    InMemoryBlobStore::with_limits(limits),
+                    crate::store::CountingSparqClient::new(
+                        InMemorySparqClient::with_limits(limits),
+                        counters.clone(),
+                    ),
+                    crate::store::CountingBlobStore::new(
+                        InMemoryBlobStore::with_limits(limits),
+                        counters.clone(),
+                    ),
                 )),
+                counters,
                 fail_delete: Arc::new(AtomicBool::new(false)),
+                write_cycles: Default::default(),
                 fail_exists: Arc::new(AtomicBool::new(false)),
                 hold_next_create: Default::default(),
+                hold_creates: Default::default(),
+                creates_waiting: Default::default(),
+                creates_started: Default::default(),
+                refuse_creates: Default::default(),
+                hold_next_create_reply_of: Default::default(),
                 hold_next_write_of: Default::default(),
                 hold_next_read_reply_of: Default::default(),
                 hold_next_delete_of: Default::default(),
@@ -2633,26 +3439,69 @@ pub(crate) mod test_store {
                 lose_nth_write_of: Default::default(),
                 fail_list: Default::default(),
                 fail_meta: Default::default(),
+                hold_next_meta: Default::default(),
                 timeless: Default::default(),
                 exists_answers: Default::default(),
                 refuse_write_of: Default::default(),
+                refuse_delete_of: Default::default(),
                 fail_after_create: Default::default(),
                 partial_delete_of: Default::default(),
                 two_step_deletes: Default::default(),
+                trace: Default::default(),
                 fail_restore_of: Default::default(),
                 restores: Default::default(),
                 unsettle_next_create: Default::default(),
+                unsettle_next_intent: Default::default(),
+                hang_meta: Default::default(),
+                slow_delete_ms: Default::default(),
+                slow_delete_answer_ms: Default::default(),
                 unsettle_next_delete_of: Default::default(),
+                unsettle_next_write_of: Default::default(),
+                unsettle_next_remove_of: Default::default(),
                 unsettle_creates: Default::default(),
                 fail_fence: Default::default(),
+                fail_next_fence: Default::default(),
                 fences_tried: Default::default(),
+                fail_reads_after_fence: Default::default(),
                 hang_fence: Default::default(),
+                slow_fence_ms: Default::default(),
+                call_timeout_ms: Default::default(),
+                fail_release: Default::default(),
+                shared: Default::default(),
+                failing_holds: Default::default(),
                 last_unsettled: Default::default(),
                 unsettled: Default::default(),
                 fail_step: Default::default(),
                 fail_then: Default::default(),
                 dead_after: Default::default(),
+                fail_marker_write: Default::default(),
+                marker_writes: Default::default(),
+                no_atomic_markers: Default::default(),
                 fired: Default::default(),
+            }
+        }
+
+        /// Whether a read (or a hold) of `iri` is to fail.
+        fn read_fails(&self, iri: &str) -> bool {
+            self.fail_read_of
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|of| {
+                    of == iri || (of.ends_with('/') && iri.starts_with(of) && iri != of)
+                })
+                || self
+                    .fail_read_of_any
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|of| of == iri)
+        }
+
+        /// Record a read in [`FlakyStore::trace`], when it is kept.
+        fn traced(&self, call: &str, iri: &str) {
+            if let Some(trace) = self.trace.lock().unwrap().as_mut() {
+                trace.push(format!("{call} {iri}"));
             }
         }
 
@@ -2733,22 +3582,22 @@ pub(crate) mod test_store {
 
     #[async_trait]
     impl Store for FlakyStore {
+        async fn append(&self, iri: &str, ntriples: Bytes) -> ServerResult<()> {
+            self.inner.append(iri, ntriples).await
+        }
+
+        async fn begin_epoch(&self, lease: &crate::store::LifecycleGuard) -> ServerResult<u64> {
+            self.traced("begin_epoch", "");
+            self.inner.begin_epoch(lease).await
+        }
+
+        fn lifecycle(&self) -> std::sync::Arc<crate::store::Lifecycle> {
+            self.inner.lifecycle()
+        }
+
         async fn read(&self, iri: &str) -> ServerResult<Resource> {
-            let failing = self
-                .fail_read_of
-                .lock()
-                .unwrap()
-                .as_deref()
-                .is_some_and(|of| {
-                    of == iri || (of.ends_with('/') && iri.starts_with(of) && iri != of)
-                })
-                || self
-                    .fail_read_of_any
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|of| of == iri);
-            if failing {
+            self.traced("read", iri);
+            if self.read_fails(iri) {
                 return Err(ServerError::Storage("disk on fire".into()));
             }
             let read = self.inner.read(iri).await;
@@ -2758,6 +3607,14 @@ pub(crate) mod test_store {
             read
         }
         async fn meta(&self, iri: &str) -> ServerResult<Option<ResourceMeta>> {
+            self.traced("meta", iri);
+            if self.hang_meta.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            let held = self.hold_next_meta.lock().unwrap().take();
+            if let Some(gate) = held {
+                gate.acquire().await.expect("gate").forget();
+            }
             if self.fail_meta.load(Ordering::SeqCst) {
                 return Err(ServerError::Storage("disk on fire".into()));
             }
@@ -2770,6 +3627,7 @@ pub(crate) mod test_store {
             Ok(meta)
         }
         async fn exists(&self, iri: &str) -> ServerResult<bool> {
+            self.traced("exists", iri);
             if self.fail_exists.load(Ordering::SeqCst)
                 && self
                     .exists_answers
@@ -2793,6 +3651,11 @@ pub(crate) mod test_store {
         }
         async fn write(&self, iri: &str, body: Bytes, ct: &str) -> ServerResult<ResourceMeta> {
             self.step()?;
+            let cycles = self.write_cycles.lock().unwrap().clone();
+            if let Some(cycles) = cycles.filter(|cycles| cycles.uris.iter().any(|key| key == iri)) {
+                cycles.entered.add_permits(1);
+                cycles.release.acquire().await.expect("write cycle").forget();
+            }
             if self.fail_write_of.lock().unwrap().as_deref() == Some(iri)
                 || self
                     .fail_write_under
@@ -2811,6 +3674,12 @@ pub(crate) mod test_store {
                     return Err(ServerError::InsufficientStorage);
                 }
                 *left -= 1;
+            }
+            if let Some(gate) = held(&self.unsettle_next_write_of, iri) {
+                let (inner, iri, ct) = (self.inner.clone(), iri.to_string(), ct.to_string());
+                return Err(self.unsettle(gate, vec![iri.clone()], async move {
+                    let _ = inner.write(&iri, body, &ct).await;
+                }));
             }
             if let Some(gate) = held(&self.hold_next_write_of, iri) {
                 let (inner, iri, ct) = (self.inner.clone(), iri.to_string(), ct.to_string());
@@ -2856,27 +3725,43 @@ pub(crate) mod test_store {
             ct: &str,
         ) -> ServerResult<ResourceMeta> {
             self.step()?;
-            if !container.starts_with(super::intents::PREFIX) {
-                let gate = self
-                    .unsettle_next_create
+            self.creates_started.fetch_add(1, Ordering::SeqCst);
+            if let Some(pool) = *self.refuse_creates.lock().unwrap() {
+                return Err(if pool {
+                    ServerError::ServicePoolFull
+                } else {
+                    ServerError::InsufficientStorage
+                });
+            }
+            let ordinary_gate = self.hold_creates.lock().unwrap().clone();
+            if let Some(gate) = ordinary_gate {
+                self.creates_waiting.fetch_add(1, Ordering::SeqCst);
+                gate.acquire().await.expect("gate").forget();
+                self.creates_waiting.fetch_sub(1, Ordering::SeqCst);
+            }
+
+            let gate = if container.starts_with(super::intents::PREFIX) {
+                self.unsettle_next_intent.lock().unwrap().take()
+            } else {
+                self.unsettle_next_create
                     .lock()
                     .unwrap()
                     .take()
-                    .or_else(|| self.unsettle_creates.lock().unwrap().clone());
-                if let Some(gate) = gate {
-                    let (inner, container, child, ct) = (
-                        self.inner.clone(),
-                        container.to_string(),
-                        child.to_string(),
-                        ct.to_string(),
-                    );
-                    let touches = vec![container.clone(), child.clone()];
-                    return Err(self.unsettle(gate, touches, async move {
-                        let _ = inner
-                            .create_in_container(&container, &child, body, &ct)
-                            .await;
-                    }));
-                }
+                    .or_else(|| self.unsettle_creates.lock().unwrap().clone())
+            };
+            if let Some(gate) = gate {
+                let (inner, container, child, ct) = (
+                    self.inner.clone(),
+                    container.to_string(),
+                    child.to_string(),
+                    ct.to_string(),
+                );
+                let touches = vec![container.clone(), child.clone()];
+                return Err(self.unsettle(gate, touches, async move {
+                    let _ = inner
+                        .create_in_container(&container, &child, body, &ct)
+                        .await;
+                }));
             }
             let gate = self.hold_next_create.lock().unwrap().take();
             if let Some(gate) = gate {
@@ -2898,6 +3783,9 @@ pub(crate) mod test_store {
                 .inner
                 .create_in_container(container, child, body, ct)
                 .await;
+            if let Some(gate) = held(&self.hold_next_create_reply_of, child) {
+                gate.acquire().await.expect("create reply").forget();
+            }
             if self.fail_after_create.load(Ordering::SeqCst)
                 && !container.starts_with(super::intents::PREFIX)
             {
@@ -2922,10 +3810,71 @@ pub(crate) mod test_store {
             }
             self.inner.restore(iri, container, body, meta).await
         }
+        async fn hold(&self, iri: &str, holder: &str) -> ServerResult<Option<ResourceMeta>> {
+            self.traced("hold", iri);
+            // What a journal stages is held, not read: the read hooks apply to it alike.
+            if self.read_fails(iri) {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.hold(iri, holder).await
+        }
+        async fn reinstate(
+            &self,
+            iri: &str,
+            container: Option<&str>,
+            held: &ResourceMeta,
+        ) -> ServerResult<ResourceMeta> {
+            // A record put back, as `restore` is: counted as a step, and failed by the same hook.
+            self.restores.fetch_add(1, Ordering::SeqCst);
+            self.step()?;
+            if self.fail_restore_of.lock().unwrap().as_deref() == Some(iri) {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.reinstate(iri, container, held).await
+        }
+        async fn release(&self, held: &ResourceMeta, holder: &str) -> ServerResult<()> {
+            if self.fail_release.load(Ordering::SeqCst) {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.release(held, holder).await
+        }
+        async fn holds(&self) -> ServerResult<Vec<(String, ResourceMeta)>> {
+            if self
+                .failing_holds
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.holds().await
+        }
+        async fn finish_reclaims(&self) -> ServerResult<()> {
+            self.inner.finish_reclaims().await
+        }
+        fn exclusive(&self) -> ServerResult<()> {
+            if self.shared.load(Ordering::SeqCst) {
+                return Err(ServerError::Storage("shared".into()));
+            }
+            self.inner.exclusive()
+        }
         async fn delete(&self, iri: &str, parent: Option<&str>) -> ServerResult<()> {
             self.step()?;
+            if self.refuse_delete_of.lock().unwrap().as_deref() == Some(iri) {
+                return Err(ServerError::InsufficientStorage);
+            }
             if parent.is_some() {
                 self.two_step_deletes.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(gate) = held(&self.unsettle_next_remove_of, iri) {
+                let (inner, iri, parent) = (
+                    self.inner.clone(),
+                    iri.to_string(),
+                    parent.map(str::to_string),
+                );
+                let touches = std::iter::once(iri.clone()).chain(parent.clone()).collect();
+                return Err(self.unsettle(gate, touches, async move {
+                    let _ = inner.delete(&iri, parent.as_deref()).await;
+                }));
             }
             if self.partial_delete_of.lock().unwrap().as_deref() == Some(iri) {
                 let kept = self.inner.read(iri).await?;
@@ -2962,9 +3911,20 @@ pub(crate) mod test_store {
             iri: &str,
             parent: Option<&str>,
         ) -> ServerResult<DeleteOutcome> {
+            let slow = self.slow_delete_ms.load(Ordering::SeqCst);
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
             // The same failures as `delete`: a resource is removed by either.
             self.step()?;
+            if self.refuse_delete_of.lock().unwrap().as_deref() == Some(iri) {
+                return Err(ServerError::InsufficientStorage);
+            }
             if let Some(gate) = held(&self.unsettle_next_delete_of, iri) {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    self.slow_delete_answer_ms.load(Ordering::SeqCst),
+                ))
+                .await;
                 let (inner, iri, parent) = (
                     self.inner.clone(),
                     iri.to_string(),
@@ -3007,7 +3967,13 @@ pub(crate) mod test_store {
             if self.hang_fence.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
-            if self.fail_fence.load(Ordering::SeqCst) {
+            let slow = self.slow_fence_ms.load(Ordering::SeqCst);
+            if slow > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(slow)).await;
+            }
+            if self.fail_fence.load(Ordering::SeqCst)
+                || self.fail_next_fence.swap(false, Ordering::SeqCst)
+            {
                 return Err(ServerError::Storage("the store cannot be reached".into()));
             }
             let write = self.unsettled.lock().unwrap().get(fence.nonce()).cloned();
@@ -3015,9 +3981,48 @@ pub(crate) mod test_store {
                 return Err(ServerError::Storage("no such write".into()));
             };
             *write.lock().await = true;
+            if self.fail_reads_after_fence.load(Ordering::SeqCst) {
+                self.fail_exists.store(true, Ordering::SeqCst);
+                self.fail_list.store(true, Ordering::SeqCst);
+            }
             Ok(())
         }
+        async fn read_marker(&self, iri: &str) -> ServerResult<Option<String>> {
+            self.inner.read_marker(iri).await
+        }
+        fn raises_markers(&self) -> bool {
+            !self.no_atomic_markers.load(Ordering::SeqCst) && self.inner.raises_markers()
+        }
+        fn call_timeout(&self) -> std::time::Duration {
+            match self.call_timeout_ms.load(Ordering::SeqCst) {
+                0 => self.inner.call_timeout(),
+                u64::MAX => std::time::Duration::MAX,
+                ms => std::time::Duration::from_millis(ms),
+            }
+        }
+        async fn raise_marker(&self, iri: &str, value: i64) -> ServerResult<i64> {
+            self.marker_writes.fetch_add(1, Ordering::SeqCst);
+            self.step()?;
+            if self.fail_marker_write.load(Ordering::SeqCst) {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.raise_marker(iri, value).await
+        }
+        async fn reset_marker(
+            &self,
+            iri: &str,
+            value: i64,
+            lease: &crate::store::LifecycleGuard,
+        ) -> ServerResult<()> {
+            self.marker_writes.fetch_add(1, Ordering::SeqCst);
+            self.step()?;
+            if self.fail_marker_write.load(Ordering::SeqCst) {
+                return Err(ServerError::Storage("disk on fire".into()));
+            }
+            self.inner.reset_marker(iri, value, lease).await
+        }
         async fn list_children(&self, container: &str) -> ServerResult<Vec<ValidatedChildIri>> {
+            self.traced("list", container);
             if self.fail_list.load(Ordering::SeqCst)
                 || self.fail_list_of.lock().unwrap().as_deref() == Some(container)
             {
@@ -3030,6 +4035,7 @@ pub(crate) mod test_store {
             container: &str,
             max_bytes: usize,
         ) -> ServerResult<Option<Vec<ValidatedChildIri>>> {
+            self.traced("list", container);
             if self.fail_list.load(Ordering::SeqCst)
                 || self.fail_list_of.lock().unwrap().as_deref() == Some(container)
             {
@@ -3178,6 +4184,47 @@ pub(crate) mod test_store {
         }
     }
 
+    /// Drive the live HTTP dispatch, including token authentication and body handling.
+    pub async fn call<S: Store + 'static>(
+        state: &super::LwsState<S>,
+        method: &str,
+        path: &str,
+        subject: Option<&str>,
+        body: &str,
+    ) -> axum::response::Response {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", super::LWS_JSON);
+        if let Some(subject) = subject {
+            let token = super::tokens::mint(
+                &state.cfg,
+                subject,
+                "https://app.example/",
+                &state.cfg.realm(),
+            );
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        axum::Router::new()
+            .fallback(super::dispatch::<S>)
+            .with_state(state.clone())
+            .oneshot(req.body(axum::body::Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    pub async fn response_bytes(
+        response: axum::response::Response,
+    ) -> (axum::http::StatusCode, axum::http::HeaderMap, Bytes) {
+        let (parts, body) = response.into_parts();
+        (
+            parts.status,
+            parts.headers,
+            axum::body::to_bytes(body, usize::MAX).await.unwrap(),
+        )
+    }
+
     /// An open-mode state over a [`FlakyStore`].
     pub async fn state(page_size: usize) -> (super::LwsState<FlakyStore>, FlakyStore) {
         let store = FlakyStore::new();
@@ -3186,6 +4233,48 @@ pub(crate) mod test_store {
         cfg.allow_insecure_fetch = true;
         cfg.page_size = page_size;
         let state = super::LwsState::new(store.clone(), cfg).await.unwrap();
+        (state, store)
+    }
+
+    /// Wait for detached maintenance tasks to release a stopped service's lease.
+    pub async fn wait_for_stop(store: &FlakyStore, caller: &str) {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            store.lifecycle().wait_for_release(caller),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{caller}: timed out waiting for the stopped service"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_for_stop_waits_for_the_actual_lease_release() {
+        let store = FlakyStore::new();
+        let lease = store.lifecycle().acquire().unwrap();
+        let released = std::sync::atomic::AtomicBool::new(false);
+        let ((), (), ()) = tokio::join!(
+            biased;
+            async {
+                wait_for_stop(&store, "wait_for_stop_waits_for_the_actual_lease_release").await;
+                assert!(
+                    released.load(std::sync::atomic::Ordering::Acquire),
+                    "the stop waiter returned before the lease was released"
+                );
+            },
+            async {
+                // The release timer also ensures the timer driver observes the old deadline.
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                drop(lease);
+                released.store(true, std::sync::atomic::Ordering::Release);
+            },
+            tokio::time::advance(std::time::Duration::from_secs(3)),
+        );
+        assert!(store.lifecycle().acquire().is_some());
+    }
+
+    /// A closed state measuring both backend seams, including reads inside CompositeStore.
+    pub async fn counting_state(page_size: usize) -> (super::LwsState<FlakyStore>, FlakyStore) {
+        let (state, store) = closed_state(page_size).await;
+        state.notify.pause_sweeper();
         (state, store)
     }
 
@@ -3281,7 +4370,15 @@ pub(crate) mod test_store {
     /// Set `iri` aside, as a stuck write of its content is: putting back what it holds now
     /// (removing it, when it holds nothing: a stuck create) keeps failing until [`unstick`].
     pub async fn stick(state: &super::LwsState<FlakyStore>, store: &FlakyStore, iri: &str) {
-        let prior = state.store.read(iri).await.ok().map(|r| (r.body, r.meta));
+        let prior = state
+            .store
+            .read(iri)
+            .await
+            .ok()
+            .map(|r| super::Kept::Copied {
+                body: r.body,
+                meta: r.meta,
+            });
         if prior.is_some() {
             *store.fail_restore_of.lock().unwrap() = Some(iri.to_string());
         } else {
@@ -3336,6 +4433,402 @@ pub(crate) mod test_store {
 mod tests {
     use super::*;
     use test_store::{body_json, links, request};
+
+    #[tokio::test]
+    async fn startup_begins_the_epoch_before_reading_or_writing_the_store() {
+        let store = test_store::FlakyStore::new();
+        *store.trace.lock().unwrap() = Some(Vec::new());
+        let state = LwsState::new(store.clone(), LwsConfig::new("http://localhost:3000"))
+            .await
+            .unwrap();
+        let trace = store.trace.lock().unwrap().clone().unwrap();
+        assert_eq!(trace.first().map(String::as_str), Some("begin_epoch "));
+        drop(state);
+    }
+
+    async fn rollback_fences_before_any_restore(
+        journal: Journal<'_, test_store::FlakyStore>,
+        store: &test_store::FlakyStore,
+    ) {
+        use std::sync::atomic::Ordering;
+        store.slow_fence_ms.store(50, Ordering::SeqCst);
+        let rollback = journal.rollback();
+        tokio::pin!(rollback);
+        tokio::select! {
+            _ = &mut rollback => panic!("rollback completed before the fence probe"),
+            _ = async {
+                while store.fences_tried.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+            } => {},
+        }
+        assert_eq!(
+            store.restores.load(Ordering::SeqCst),
+            0,
+            "restoration must wait for the fence"
+        );
+        assert!(rollback.await.is_none());
+    }
+
+    #[tokio::test]
+    async fn journal_unsettled_write_is_fenced_before_restore() {
+        use std::sync::atomic::Ordering;
+        let (state, store) = test_store::state(100).await;
+        let iri = state.cfg.absolute("/d");
+        store
+            .write(&iri, Bytes::from_static(b"original"), "text/plain")
+            .await
+            .unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.unsettle_next_write_of.lock().unwrap() = Some((iri.clone(), gate.clone()));
+        let mut journal = state.journal();
+        assert!(matches!(
+            journal
+                .write(&iri, Bytes::from_static(b"late"), "text/plain")
+                .await,
+            Err(crate::error::ServerError::Unsettled { .. })
+        ));
+        let later = state.cfg.absolute("/later");
+        *store.fail_write_of.lock().unwrap() = Some(later.clone());
+        assert!(journal
+            .write(&later, Bytes::new(), "text/plain")
+            .await
+            .is_err());
+        rollback_fences_before_any_restore(journal, &store).await;
+        assert!(store.fences_tried.load(Ordering::SeqCst) >= 1);
+        gate.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store.read(&iri).await.unwrap().body, "original");
+    }
+
+    #[tokio::test]
+    async fn journal_unsettled_metadata_delete_is_fenced_before_restore() {
+        use std::sync::atomic::Ordering;
+        let (state, store) = test_store::state(100).await;
+        let iri = state.cfg.absolute("/d");
+        let key = meta_key(&iri);
+        // A valid metadata record is staged by the same path as a real metadata delete.
+        let original = encode_meta(&ResourceMeta::default()).unwrap();
+        store
+            .write(&key, Bytes::from(original.clone()), JSON)
+            .await
+            .unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.unsettle_next_remove_of.lock().unwrap() = Some((key.clone(), gate.clone()));
+        let mut journal = state.journal();
+        assert!(matches!(
+            journal.delete_meta(&iri).await,
+            Err(crate::error::ServerError::Unsettled { .. })
+        ));
+        let later = state.cfg.absolute("/later");
+        *store.fail_write_of.lock().unwrap() = Some(later.clone());
+        assert!(journal
+            .write(&later, Bytes::new(), "text/plain")
+            .await
+            .is_err());
+        rollback_fences_before_any_restore(journal, &store).await;
+        assert!(store.fences_tried.load(Ordering::SeqCst) >= 1);
+        gate.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store.read(&key).await.unwrap().body, original);
+    }
+
+    #[tokio::test]
+    async fn journal_legacy_edge_is_fenced_before_commit_clears_the_intent() {
+        use std::sync::atomic::Ordering;
+        let (state, store) = test_store::state(100).await;
+        // A legacy metadata edge names a record that no longer exists.
+        let iri = meta_key(&state.cfg.absolute("/d"));
+        let parent = state.cfg.storage();
+        store
+            .create_in_container(&parent, &iri, Bytes::new(), JSON)
+            .await
+            .unwrap();
+        store.delete(&iri, None).await.unwrap();
+        assert!(store
+            .list_children(&parent)
+            .await
+            .unwrap()
+            .iter()
+            .any(|child| child.as_str() == iri));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.unsettle_next_remove_of.lock().unwrap() = Some((iri.clone(), gate.clone()));
+        let mut journal = state.journal();
+        assert!(matches!(
+            journal.remove_member(&iri, Some(&parent)).await,
+            Err(crate::error::ServerError::Unsettled { .. })
+        ));
+        let intents = intents::container(&parent);
+        assert!(!store.list_children(&intents).await.unwrap().is_empty());
+        store.slow_fence_ms.store(50, Ordering::SeqCst);
+        let commit = journal.commit(None);
+        tokio::pin!(commit);
+        tokio::select! {
+            _ = &mut commit => panic!("commit completed before the fence probe"),
+            _ = async {
+                while store.fences_tried.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+            } => {},
+        }
+        assert!(!store.list_children(&intents).await.unwrap().is_empty());
+        assert!(commit.await.is_ok());
+        assert!(store.fences_tried.load(Ordering::SeqCst) >= 1);
+        assert!(store.list_children(&intents).await.unwrap().is_empty());
+        store
+            .create_in_container(&parent, &iri, Bytes::from_static(b"later"), JSON)
+            .await
+            .unwrap();
+        gate.add_permits(1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store.read(&iri).await.unwrap().body, "later");
+    }
+
+    #[cfg(feature = "sparql-endpoint")]
+    #[tokio::test]
+    async fn query_views_follow_settlement_visibility() {
+        use std::collections::BTreeSet;
+        use std::time::Duration;
+
+        let (state, _) = test_store::state(100).await;
+        let root = state.cfg.storage();
+        let uri = state.cfg.absolute("/note.ttl");
+        state
+            .store
+            .create_in_container(
+                &root,
+                &uri,
+                Bytes::from_static(b"<urn:s> <urn:p> <urn:o> ."),
+                "text/turtle",
+            )
+            .await
+            .unwrap();
+        let req = request(
+            Method::POST,
+            "/sparql",
+            &[("content-type", "application/sparql-query")],
+            "SELECT ?g WHERE { GRAPH ?g {} }",
+        );
+        let hidden = state.hide_all(vec![Unsettled::new(vec![Undo::Locked {
+            iri: uri.clone(),
+        }])]);
+        let during = sparql::handle(&state, &req, &Agent::anonymous()).await;
+        let during_status = during.status();
+        let during = body_json(during).await;
+        state.settle_hidden(hidden);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !state.visible(&uri) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("settlement completed");
+        let after = sparql::handle(&state, &req, &Agent::anonymous()).await;
+        assert_eq!(during_status, StatusCode::OK);
+        assert_eq!(after.status(), StatusCode::OK);
+        let after = body_json(after).await;
+        let names = |result: &Value| -> BTreeSet<String> {
+            result["results"]["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["g"]["value"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(names(&during), BTreeSet::new());
+        assert_eq!(names(&after), [root, uri].into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn container_views_follow_create_settlement() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use test_store::{agent, closed_state, OWNER};
+
+        let (state, store) = closed_state(100).await;
+        let container_type = format!("<{LWS_NS}Container>; rel=\"type\"");
+        assert_eq!(
+            resources::handle(
+                &state,
+                &request(
+                    Method::POST,
+                    "/",
+                    &[("slug", "notes"), ("link", &container_type)],
+                    ""
+                ),
+                &agent(OWNER),
+            )
+            .await
+            .status(),
+            StatusCode::CREATED
+        );
+        let uri = state.cfg.absolute("/notes/note.txt");
+        store.fail_after_create.store(true, Ordering::SeqCst);
+        *store.fail_delete_of.lock().unwrap() = Some(uri.clone());
+        let response = resources::handle(
+            &state,
+            &request(
+                Method::POST,
+                "/notes/",
+                &[("slug", "note.txt"), ("content-type", "text/plain")],
+                "note",
+            ),
+            &agent(OWNER),
+        )
+        .await;
+        let pending = resources::handle(
+            &state,
+            &request(Method::GET, "/", &[("accept", "application/lws+cid")], ""),
+            &agent(OWNER),
+        )
+        .await
+        .status();
+        store.fail_after_create.store(false, Ordering::SeqCst);
+        *store.fail_delete_of.lock().unwrap() = None;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !state.visible(&uri) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("create settled");
+        assert!(response.status().is_server_error());
+        assert_eq!(pending, StatusCode::SERVICE_UNAVAILABLE);
+        for (path, expected) in [
+            ("/", StatusCode::OK),
+            ("/notes/", StatusCode::OK),
+            ("/notes/note.txt", StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                resources::handle(&state, &request(Method::GET, path, &[], ""), &agent(OWNER),)
+                    .await
+                    .status(),
+                expected
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_reply_errors_preserve_the_initial_store_view() {
+        use std::sync::atomic::Ordering;
+        use test_store::{agent, closed_state, OWNER};
+
+        let (state, store) = closed_state(100).await;
+        let uri = state.cfg.absolute("/note.txt");
+        let metadata = format!("{uri}{META_SUFFIX}");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.fail_after_write_of.lock().unwrap() = Some(metadata.clone());
+        *store.unsettle_next_delete_of.lock().unwrap() = Some((uri.clone(), gate.clone()));
+        store.fail_fence.store(true, Ordering::SeqCst);
+        let response = resources::handle(
+            &state,
+            &request(
+                Method::POST,
+                "/",
+                &[("slug", "note.txt"), ("content-type", "text/plain")],
+                "note",
+            ),
+            &agent(OWNER),
+        )
+        .await;
+        let present = store.exists(&metadata).await.unwrap();
+        store.fail_fence.store(false, Ordering::SeqCst);
+        gate.add_permits(1);
+        assert!(response.status().is_server_error());
+        assert!(!present);
+        assert!(!store.exists(&uri).await.unwrap());
+        assert_eq!(
+            resources::handle(
+                &state,
+                &request(Method::GET, "/note.txt", &[], ""),
+                &agent(OWNER),
+            )
+            .await
+            .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn create_views_follow_store_reply_completion() {
+        use std::time::Duration;
+        use test_store::{agent, closed_state, OWNER};
+
+        let (state, store) = closed_state(100).await;
+        let root = state.cfg.storage();
+        let reader = "https://reader.example/#me";
+        let kind = "https://example.org/Note";
+        let policies = access::policies(
+            &json!([{"type": ["AccessPolicy"], "action": ["read", "modify"],
+                "assignee": reader, "constraint": [{"leftOperand": "type",
+                "operator": "eq", "rightOperand": kind}]}]),
+            &root,
+        )
+        .unwrap();
+        state.access.put_grant_for_test("reader", policies);
+        let uri = state.cfg.absolute("/note.txt");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        *store.hold_next_create_reply_of.lock().unwrap() = Some((uri.clone(), gate.clone()));
+        let creating = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let link = format!("<{kind}>; rel=\"type\"");
+                let req = request(
+                    Method::POST,
+                    "/",
+                    &[
+                        ("slug", "note.txt"),
+                        ("content-type", "text/plain"),
+                        ("link", &link),
+                    ],
+                    "note",
+                );
+                resources::handle(&state, &req, &agent(OWNER))
+                    .await
+                    .status()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !store.exists(&uri).await.unwrap() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("create stored");
+        assert!(!creating.is_finished());
+        let req = request(
+            Method::PATCH,
+            "/note.txt",
+            &[("content-type", "application/json-patch+json")],
+            "[]",
+        );
+        let pending = tokio::time::timeout(
+            Duration::from_secs(3),
+            resources::handle(&state, &req, &agent(reader)),
+        )
+        .await;
+        gate.add_permits(1);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), creating)
+                .await
+                .expect("create completed")
+                .unwrap(),
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            pending.expect("pending view").status(),
+            StatusCode::FORBIDDEN
+        );
+        let response = resources::handle(
+            &state,
+            &request(Method::GET, "/note.txt", &[], ""),
+            &agent(reader),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"note")
+        );
+    }
 
     /// Review finding: the default OpenID Connect suite could not be swapped for one with
     /// trusted providers, as a second suite for ID Tokens is refused. An embedder offers the one
@@ -3644,7 +5137,8 @@ mod tests {
     /// Review finding: a member's record and its parent's membership edge were removed in two
     /// steps on some paths (service records, expired subscriptions), so a failure in between left
     /// a live record its container no longer listed. Every removal goes through
-    /// [`remove_member`]; this drives each one and counts the two-step deletes it makes.
+    /// [`remove_member`]; this drives each one and counts the two-step deletes it makes. (Only
+    /// an edge left to a record already gone is detached alone; no path here makes one.)
     #[tokio::test]
     async fn every_removal_takes_one_step() {
         use std::sync::atomic::Ordering;
@@ -3716,10 +5210,11 @@ mod tests {
             .write(&at, serde_json::to_vec(&stored).unwrap().into(), LWS_JSON)
             .await
             .unwrap();
-        notify::Notifier::load(&state.store, &state.cfg)
-            .await
-            .unwrap();
-        assert!(!state.store.exists(&at).await.unwrap());
+        let cfg = state.cfg.clone();
+        drop(state);
+        test_store::wait_for_stop(&store, "every_removal_takes_one_step").await;
+        notify::Notifier::load(&store, &cfg).await.unwrap();
+        assert!(!store.exists(&at).await.unwrap());
         assert_eq!(store.two_step_deletes.load(Ordering::SeqCst), 0);
     }
 

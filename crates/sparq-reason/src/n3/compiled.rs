@@ -106,6 +106,7 @@ use super::model::Term;
 use super::{refused_term, Derived, Func};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::{is_inline, Dict, Id, TermParts};
+use sparq_core::meter::{Dim, Exceeded, Ledger};
 use sparq_substrate::join::{self as sjoin, JoinKeys};
 use sparq_substrate::rows::{Row, NO_ID};
 
@@ -300,8 +301,10 @@ pub struct BoundRuleSet<'a> {
 ///
 /// Returns `Err` on a parse failure or on any unsupported construct (backward rules,
 /// unsupported builtins, conclusion existentials, unresolvable builtin inputs,
-/// formula-/list-valued facts, unbound conclusion variables, or `@forAll` in a rule
-/// premise or scoped body pattern).
+/// formula-/list-valued facts, unbound conclusion variables, or an `@forAll` in a rule
+/// premise or scoped body pattern that no engine matches soundly). A rule premise's own
+/// `@forAll` that the text engine matches compiles as a rule that never fires: only a
+/// universal of the store proves it, and a compiled store holds ground ids only.
 ///
 /// # Examples
 ///
@@ -474,6 +477,105 @@ pub fn eval_with_limits(
     limits: ClosureLimits,
 ) -> Result<Vec<[Id; 3]>, String> {
     rules.bind(dict).eval_with_limits(dict, facts, limits)
+}
+
+/// What one closure charged against its [`ClosureLimits`], reported by
+/// [`eval_charged`] (and [`BoundRuleSet::eval_charged`]) for a caller that runs several
+/// closures and caps their TOTAL itself.
+///
+/// Each closure gets its [`ClosureLimits`] afresh — its rounds, its per-round join-row
+/// allowance and its `max_total_join_rows` — so a pipeline of n closures may spend n times
+/// each of them. A caller that needs the pipeline bounded has to add the charges up, which
+/// is what this type is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ClosureCharge {
+    /// Binding rows and rule firings the closure charged over ALL its rounds (what
+    /// [`ClosureLimits::max_total_join_rows`] bounds), or `None` when that field was left
+    /// at its unbounded default — nothing is counted then.
+    pub join_rows: Option<usize>,
+    /// Distinct facts the closure's fixpoint held: the input, the rule document's own
+    /// facts and every derivation (what [`ClosureLimits::max_facts`] bounds).
+    pub facts: usize,
+}
+
+// Private diagnostics shared by the charged and metered closure adapters.
+struct ClosureRefusal {
+    message: String,
+    kind: Option<bounded::CutKind>,
+}
+
+/// [`eval_with_limits`], also reporting what the closure charged ([`ClosureCharge`]).
+///
+/// # Errors
+///
+/// As [`BoundRuleSet::eval_with_limits`].
+///
+/// # Examples
+///
+/// ```
+/// use sparq_reason::n3::compiled::{compile, eval_charged, intern_facts};
+/// let mut limits = sparq_reason::ClosureLimits::default();
+/// limits.max_total_join_rows = 1_000;
+/// let rules = compile("@prefix : <http://ex/> . { ?x a :Man } => { ?x a :Mortal } .")?;
+/// let mut dict = sparq_core::dict::Dict::new();
+/// let facts = intern_facts(&mut dict, "@prefix : <http://ex/> . :Socrates a :Man .")?;
+/// let (closure, charge) = eval_charged(&mut dict, &facts, &rules, limits)?;
+/// assert_eq!(closure.len(), 2);
+/// assert_eq!(charge.facts, 2);
+/// assert!(charge.join_rows.is_some_and(|rows| rows > 0));
+/// # Ok::<(), String>(())
+/// ```
+pub fn eval_charged(
+    dict: &mut Dict,
+    facts: &[[Id; 3]],
+    rules: &CompiledRuleSet,
+    limits: ClosureLimits,
+) -> Result<(Vec<[Id; 3]>, ClosureCharge), String> {
+    rules.bind(dict).eval_charged(dict, facts, limits)
+}
+
+/// A ledger cap or an unchanged compiled-closure error.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum MeteredError {
+    /// The running ledger was the binding cap.
+    Ledger(Exceeded),
+    /// A caller's per-closure cap or another closure failure.
+    Closure(String),
+}
+
+impl std::fmt::Display for MeteredError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ledger(e) => e.fmt(f),
+            Self::Closure(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for MeteredError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Ledger(e) => Some(e),
+            Self::Closure(_) => None,
+        }
+    }
+}
+
+/// Evaluates a closure capped by both per-closure limits and a running ledger.
+///
+/// See [`BoundRuleSet::eval_metered`] for accounting and nested-closure semantics.
+/// # Errors
+/// Returns a typed ledger refusal or the exact error from [`eval_charged`].
+pub fn eval_metered(
+    dict: &mut Dict,
+    facts: &[[Id; 3]],
+    rules: &CompiledRuleSet,
+    limits: ClosureLimits,
+    ledger: &mut Ledger,
+) -> Result<(Vec<[Id; 3]>, ClosureCharge), MeteredError> {
+    rules.bind(dict).eval_metered(dict, facts, limits, ledger)
 }
 
 // ---------------------------------------------------------------------------
@@ -996,6 +1098,20 @@ impl Compiler {
             conclusion.push(row);
         }
 
+        // A premise's own universal (GH #6882) is proved only by a store universal, and a
+        // compiled store holds ground ids only (a document fact or conclusion with a
+        // universal is refused above), so the rule never fires: it keeps its place, and
+        // its stratum, as a rule with no premise steps and no conclusion.
+        if super::premise_universals(&rule.premise).is_some() {
+            self.rules.push(CompiledRule {
+                steps: Vec::new(),
+                conclusion: Vec::new(),
+                join_steps: Vec::new(),
+                needs_full: false,
+                n_slots: 0,
+            });
+            return Ok(());
+        }
         self.rules.push(CompiledRule {
             steps,
             conclusion,
@@ -1113,96 +1229,238 @@ impl BoundRuleSet<'_> {
     /// engine's error) when the closure runs past `limits.max_rounds` rounds, holds more
     /// than `limits.max_facts` facts at the start of a round, or a builtin would build a
     /// term past `limits.max_term_bytes`. No truncated closure is returned.
+    ///
+    /// The fact allowance covers the GIVEN facts too: each one is checked against
+    /// `limits.max_facts` as it is inserted, so an input set past the allowance is refused
+    /// while it is being read — before the whole set is held and before the round-0 delta
+    /// is copied from it.
     pub fn eval_with_limits(
         &self,
         dict: &mut Dict,
         facts: &[[Id; 3]],
         limits: ClosureLimits,
     ) -> Result<Vec<[Id; 3]>, String> {
+        self.eval_charged(dict, facts, limits)
+            .map(|(closure, _)| closure)
+    }
+
+    /// [`BoundRuleSet::eval_with_limits`], also reporting what the closure charged against
+    /// its allowance ([`ClosureCharge`]) — the seam a caller that runs SEVERAL closures
+    /// under one aggregate cap of its own needs, since each closure gets its
+    /// [`ClosureLimits`] afresh.
+    ///
+    /// # Errors
+    ///
+    /// As [`BoundRuleSet::eval_with_limits`].
+    pub fn eval_charged(
+        &self,
+        dict: &mut Dict,
+        facts: &[[Id; 3]],
+        limits: ClosureLimits,
+    ) -> Result<(Vec<[Id; 3]>, ClosureCharge), String> {
         let run = Truncation::top_level_with(limits);
-        let strata = &self.compiled.strata;
-        let mut store = FactStore::default();
-        for f in facts {
-            store.insert(*f);
-        }
-        for f in &self.compiled.facts {
-            store.insert([
-                self.syms[f[0] as usize],
-                self.syms[f[1] as usize],
-                self.syms[f[2] as usize],
-            ]);
-        }
-        // Round 0: every fact is "new". Rules with scoped negation re-evaluate fully
-        // each round (needs_full); pure-constant rules fire in round 0 only — the text
-        // engine's exact round discipline.
-        let mut delta: Vec<[Id; 3]> = store.list.clone();
-        // One semi-naive fixpoint per stratum (the text engine's automatic stratification,
-        // GH #6201): a single-stratum set runs exactly one loop; at each later stratum
-        // boundary the whole store is the delta and round-0 handling restarts.
-        let cs = self.compiled;
-        // The closure's round and fact allowance (the text engine's `ClosureRounds`).
-        let mut allowance = bounded::ClosureRounds::forward(&run);
-        // Each round's join rows and firings (the text engine's `JoinWork`).
-        let work = bounded::JoinWork::forward(&run);
-        for stratum in 0..strata.n_strata {
-            if stratum > 0 {
-                delta = store.list.clone();
+        self.eval_closure(dict, facts, &run)
+            .map_err(|error| error.message)
+    }
+
+    // Both entry points use the same schedule; typed diagnostics are read only on failure.
+    fn eval_closure(
+        &self,
+        dict: &mut Dict,
+        facts: &[[Id; 3]],
+        run: &Truncation,
+    ) -> Result<(Vec<[Id; 3]>, ClosureCharge), ClosureRefusal> {
+        let result = (|| {
+            let strata = &self.compiled.strata;
+            // The closure's round and fact allowance (the text engine's `ClosureRounds`).
+            let mut allowance = bounded::ClosureRounds::forward(run);
+            let mut store = FactStore::default();
+            // The fact allowance is charged while the input is READ, not after: a caller can
+            // hand over any number of facts, and the store plus the round-0 delta copied from
+            // it below hold two of each. Checking each newly-held fact stops at the allowance
+            // (plus the one fact whose insertion crossed it) instead of holding the whole set.
+            for f in facts {
+                if store.insert(*f) {
+                    allowance.hold(store.all.len(), run).inspect_err(|e| {
+                        run.classify(bounded::CutKind::Facts, e);
+                    })?;
+                }
             }
-            let mut first_round = true;
-            loop {
-                bounded::ClosureRounds::round(&mut allowance, store.all.len(), &run)?;
-                work.round();
-                let mut produced: Vec<[Id; 3]> = Vec::new();
-                for (ri, rule) in cs.rules.iter().enumerate() {
-                    if strata
-                        .rule_stratum
-                        .as_ref()
-                        .is_some_and(|rs| rs[ri] != stratum)
-                    {
-                        continue;
-                    }
-                    // A stratum's first round is NAIVE, as in the text engine: every rule
-                    // once over the whole store (its delta is the whole store, so seeding
-                    // each join position with it would find the same rows once per position).
-                    if first_round || rule.needs_full || rule.join_steps.is_empty() {
-                        if rule.needs_full || first_round {
-                            self.run_rule(rule, &store, None, dict, (&run, &work), &mut produced);
-                        }
-                    } else {
-                        // Semi-naive: once per join position, with that pattern restricted
-                        // to the delta (dedup happens at store insertion).
-                        for &k in &rule.join_steps {
-                            self.run_rule(
-                                rule,
-                                &store,
-                                Some((&delta, k)),
-                                dict,
-                                (&run, &work),
-                                &mut produced,
-                            );
-                        }
-                    }
+            for f in &self.compiled.facts {
+                if store.insert([
+                    self.syms[f[0] as usize],
+                    self.syms[f[1] as usize],
+                    self.syms[f[2] as usize],
+                ]) {
+                    allowance.hold(store.all.len(), run).inspect_err(|e| {
+                        run.classify(bounded::CutKind::Facts, e);
+                    })?;
                 }
-                // A builtin refused a term past the term-size allowance, or the round
-                // passed its join-work allowance: the round's derivations are incomplete,
-                // so the closure fails (the text engine's run refusal).
-                if let Some(e) = run.refusal() {
-                    return Err(e);
-                }
-                let mut new_delta: Vec<[Id; 3]> = Vec::new();
-                for f in produced {
-                    if store.insert(f) {
-                        new_delta.push(f);
-                    }
-                }
-                first_round = false;
-                if new_delta.is_empty() {
-                    break;
-                }
-                delta = new_delta;
             }
-        }
-        Ok(store.list)
+            // Round 0: every fact is "new". Rules with scoped negation re-evaluate fully
+            // each round (needs_full); pure-constant rules fire in round 0 only — the text
+            // engine's exact round discipline.
+            let mut delta: Vec<[Id; 3]> = store.list.clone();
+            // One semi-naive fixpoint per stratum (the text engine's automatic stratification,
+            // GH #6201): a single-stratum set runs exactly one loop; at each later stratum
+            // boundary the whole store is the delta and round-0 handling restarts.
+            let cs = self.compiled;
+            // Each round's join rows and firings (the text engine's `JoinWork`).
+            let work = bounded::JoinWork::forward(run);
+            let mut rounds = 0usize;
+            for stratum in 0..strata.n_strata {
+                if stratum > 0 {
+                    delta = store.list.clone();
+                }
+                let mut first_round = true;
+                loop {
+                    bounded::ClosureRounds::round(&mut allowance, store.all.len(), run)
+                        .inspect_err(|e| {
+                            run.classify_round(rounds, e);
+                        })?;
+                    rounds = rounds.saturating_add(1);
+                    work.round();
+                    let mut produced: Vec<[Id; 3]> = Vec::new();
+                    for (ri, rule) in cs.rules.iter().enumerate() {
+                        if strata
+                            .rule_stratum
+                            .as_ref()
+                            .is_some_and(|rs| rs[ri] != stratum)
+                        {
+                            continue;
+                        }
+                        // A stratum's first round is NAIVE, as in the text engine: every rule
+                        // once over the whole store (its delta is the whole store, so seeding
+                        // each join position with it would find the same rows once per position).
+                        if first_round || rule.needs_full || rule.join_steps.is_empty() {
+                            if rule.needs_full || first_round {
+                                self.run_rule(
+                                    rule,
+                                    &store,
+                                    None,
+                                    dict,
+                                    (run, &work),
+                                    &mut produced,
+                                );
+                            }
+                        } else {
+                            // Semi-naive: once per join position, with that pattern restricted
+                            // to the delta (dedup happens at store insertion).
+                            for &k in &rule.join_steps {
+                                self.run_rule(
+                                    rule,
+                                    &store,
+                                    Some((&delta, k)),
+                                    dict,
+                                    (run, &work),
+                                    &mut produced,
+                                );
+                            }
+                        }
+                    }
+                    // A builtin refused a term past the term-size allowance, or the round
+                    // passed its join-work allowance: the round's derivations are incomplete,
+                    // so the closure fails (the text engine's run refusal).
+                    if let Some(e) = run.refusal() {
+                        return Err(e);
+                    }
+                    let mut new_delta: Vec<[Id; 3]> = Vec::new();
+                    for f in produced {
+                        if store.insert(f) {
+                            new_delta.push(f);
+                        }
+                    }
+                    first_round = false;
+                    if new_delta.is_empty() {
+                        break;
+                    }
+                    delta = new_delta;
+                }
+            }
+            let charge = ClosureCharge {
+                join_rows: work.charged(),
+                facts: store.all.len(),
+            };
+            Ok((store.list, charge))
+        })();
+        result.map_err(|message| ClosureRefusal {
+            message,
+            kind: run.kind(),
+        })
+    }
+
+    /// Evaluates under the smaller of each closure cap and the ledger's remaining allowance.
+    ///
+    /// Successful calls debit the actual [`ClosureCharge`] to `JoinRows` and
+    /// `ClosureFacts`. Failed calls debit neither. Acceptance matches [`Self::eval_charged`]
+    /// followed by checking that charge against the ledger, but refusal occurs at the cap.
+    /// Equal caps belong to the caller. An unbounded effective join cap is run as
+    /// `usize::MAX - 1` to enable counting: `join_rows` is always `Some`, never a fabricated
+    /// zero. The unreachable sentinel-sized closure is therefore refused at that value.
+    /// Nested closures keep their own fresh per-closure allowances; only the top-level
+    /// charge is debited here. This compiled subset currently has no nested closure builtin.
+    ///
+    /// # Errors
+    /// A strictly narrower ledger cap or an elapsed deadline returns [`MeteredError::Ledger`].
+    /// Other failures return [`MeteredError::Closure`] with the exact existing error string.
+    /// The ledger refusal's `reached` is the first total past the cap (a lower bound
+    /// when a batch of firings crosses it). Dictionary interning is not rolled back.
+    pub fn eval_metered(
+        &self,
+        dict: &mut Dict,
+        facts: &[[Id; 3]],
+        limits: ClosureLimits,
+        ledger: &mut Ledger,
+    ) -> Result<(Vec<[Id; 3]>, ClosureCharge), MeteredError> {
+        let joins = ledger.remaining(Dim::JoinRows);
+        let facts_left = ledger.remaining(Dim::ClosureFacts);
+        let effective = bounded::metered_limits(limits, joins, facts_left);
+        let run = Truncation::top_level_with(effective);
+        let (closure, charge) = self.eval_closure(dict, facts, &run).map_err(
+            |ClosureRefusal { message: e, kind }| {
+                let dim = match kind {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Some(bounded::CutKind::Deadline) => {
+                        return MeteredError::Ledger(Exceeded::new(Dim::Deadline, usize::MAX, 0));
+                    }
+                    Some(bounded::CutKind::TotalJoinRows) if joins < limits.max_total_join_rows => {
+                        Dim::JoinRows
+                    }
+                    Some(bounded::CutKind::Facts) if facts_left < limits.max_facts => {
+                        Dim::ClosureFacts
+                    }
+                    Some(bounded::CutKind::Rounds) => {
+                        return MeteredError::Closure(bounded::rounds_error(limits));
+                    }
+                    _ => return MeteredError::Closure(e),
+                };
+                MeteredError::Ledger(Exceeded::new(
+                    dim,
+                    match dim {
+                        Dim::JoinRows => ledger.limits().join_rows,
+                        _ => ledger.limits().closure_facts,
+                    },
+                    ledger
+                        .spent(dim)
+                        .saturating_add(ledger.remaining(dim))
+                        .saturating_add(1),
+                ))
+            },
+        )?;
+        // Both charges have already been checked by the effective caps. The clone
+        // also keeps compound publication atomic if a future dimension is added.
+        let mut charged = ledger.clone();
+        charged
+            .charge(
+                Dim::JoinRows,
+                charge.join_rows.expect("metered joins are counted"),
+            )
+            .map_err(MeteredError::Ledger)?;
+        charged
+            .charge(Dim::ClosureFacts, charge.facts)
+            .map_err(MeteredError::Ledger)?;
+        *ledger = charged;
+        Ok((closure, charge))
     }
 
     fn resolve(&self, t: CTerm, row: &Row) -> Id {
@@ -1691,7 +1949,23 @@ mod tests {
         let rules = compile(rules_src).unwrap();
         let mut dict = Dict::new();
         let facts = intern_facts(&mut dict, facts_src).unwrap();
-        let ids = eval(&mut dict, &facts, &rules).expect("eval");
+        let (mut ids, _) =
+            eval_charged(&mut dict, &facts, &rules, ClosureLimits::default()).expect("eval");
+        let mut ledger = Ledger::new(sparq_core::meter::Limits::default());
+        let (mut metered, _) = eval_metered(
+            &mut dict,
+            &facts,
+            &rules,
+            ClosureLimits::default(),
+            &mut ledger,
+        )
+        .expect("metered eval");
+        ids.sort_unstable();
+        metered.sort_unstable();
+        assert_eq!(
+            metered, ids,
+            "metered schedule must match every existing fixture"
+        );
         triples_as_strings(&dict, &ids)
     }
 

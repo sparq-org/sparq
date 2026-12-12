@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 
+use super::history::{TrashEntry, TrashFields, VersionEntry, VersionFields};
 use super::InMemoryStoreLimits;
 
 /// The authoritative metadata SPARQ holds for a resource (the index record, not the bytes).
@@ -27,6 +28,10 @@ pub struct ResourceMeta {
     pub blob_key: String,
     /// An opaque entity tag for conditional requests. M2: derived from the SPARQ index state.
     pub etag: String,
+    /// Append sequence for a metadata snapshot. CompositeStore publishes it with
+    /// the insert record; an insert record stores its predecessor, and an internal
+    /// append directory stores the allocation high-water mark.
+    pub append_seq: u64,
     /// The resource's server-recorded modification time (the `pss:modified` `xsd:dateTime` in the
     /// index), or `None` when the index holds no modification time for this resource.
     ///
@@ -37,6 +42,42 @@ pub struct ResourceMeta {
     /// [`super::Store::create_in_container`]) stamps it to the write instant, so a re-write bumps it
     /// and a subsequent `If-Modified-Since` correctly re-serves the changed representation.
     pub last_modified: Option<SystemTime>,
+}
+
+/// Whether N-Triples insert lines can be represented by this stored type.
+pub(crate) fn appendable(content_type: &str) -> bool {
+    matches!(
+        crate::ldp::content::stored_format(content_type),
+        Some(
+            crate::ldp::content::RdfFormat::Turtle
+                | crate::ldp::content::RdfFormat::NTriples
+                | crate::ldp::content::RdfFormat::NQuads
+        )
+    )
+}
+
+/// Prepare an append's index row without inspecting its bytes.
+pub(crate) fn advance_append(meta: &mut ResourceMeta) -> Result<(), SparqError> {
+    if !appendable(&meta.content_type) {
+        return Err(SparqError::Unsupported);
+    }
+    let seq = meta
+        .append_seq
+        .checked_add(1)
+        .ok_or_else(|| SparqError::Backend("append sequence exhausted".into()))?;
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce)
+        .map_err(|e| SparqError::Backend(format!("append ETag entropy: {e}")))?;
+    use std::fmt::Write as _;
+    let mut tag = String::from("\"append-");
+    for byte in nonce {
+        let _ = write!(tag, "{byte:02x}");
+    }
+    tag.push('"');
+    meta.etag = tag;
+    meta.append_seq = seq;
+    meta.last_modified = Some(crate::clock::now());
+    Ok(())
 }
 
 /// The result of ONE combined read-plan lookup ([`SparqClient::read_plan`]) — the whole per-read
@@ -82,11 +123,17 @@ pub enum DeleteOutcome {
 /// A SPARQ-client error (opaque — never leaks backend detail to a client).
 #[derive(Debug, thiserror::Error)]
 pub enum SparqError {
+    /// This backend or stored resource does not support the requested operation.
+    #[error("operation unsupported by this index backend")]
+    Unsupported,
     #[error("resource not indexed")]
     NotFound,
     /// The configured in-memory resource-count ceiling would be exceeded.
     #[error("in-memory index quota exceeded")]
     QuotaExceeded,
+    /// The service pool's own entry ceiling would be exceeded.
+    #[error("service pool is full")]
+    ServicePoolFull,
     #[error("sparq backend error: {0}")]
     Backend(String),
     /// A write failed in a way after which it may still commit (an HTTP update that timed out),
@@ -152,6 +199,10 @@ impl From<super::sparql::BuildError> for SparqError {
 /// retains the WAC/ACP ACL-document graphs the (future) access-evaluation step reads.
 #[async_trait]
 pub trait SparqClient: Send + Sync {
+    /// The lifecycle lease retained by this backend. Clones share the same `Arc` and wrappers
+    /// forward their inner client's lease, including when building a new composite store.
+    fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle>;
+
     /// Fetch the authoritative metadata for a resource IRI, or [`SparqError::NotFound`].
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError>;
 
@@ -162,7 +213,7 @@ pub trait SparqClient: Send + Sync {
     ///
     /// The composite store uses the returned record's `blob_key` to reclaim the superseded bytes
     /// once this commit has succeeded. The DEFAULT implementation is a [`get_meta`](Self::get_meta)
-    /// followed by a [`put_meta`](Self::put_meta) — two round-trips, NOT atomic: a concurrent writer
+    /// followed by a [`put_meta`](Self::put_meta), without atomicity: a concurrent writer
     /// can commit between them, in which case the returned record is that writer's predecessor and
     /// the concurrent writer's own key is left for the reconciler. That is still safe to delete:
     /// blob keys are minted unique per write and an index pointer never moves BACK to a key it has
@@ -173,6 +224,7 @@ pub trait SparqClient: Send + Sync {
         iri: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
         let previous = match self.get_meta(iri).await {
             Ok(m) => Some(m),
             Err(SparqError::NotFound) => None,
@@ -182,12 +234,173 @@ pub trait SparqClient: Send + Sync {
         Ok(previous)
     }
 
+    /// Atomically retain the current pointer and replace live metadata, returning pruned blob keys.
+    /// Never emulated; keys are returned only after the transaction commits.
+    async fn replace_meta_retaining(
+        &self,
+        iri: &str,
+        new_meta: ResourceMeta,
+        version_member: &str,
+        fields: VersionFields,
+    ) -> Result<Vec<String>, SparqError> {
+        let _ = (iri, new_meta, version_member, fields);
+        Err(SparqError::Unsupported)
+    }
+    /// Atomically transfer a live record and detach containment, without reclaiming its bytes.
+    async fn move_to_trash(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        trash_member: &str,
+        fields: TrashFields,
+    ) -> Result<(), SparqError> {
+        let _ = (iri, parent, trash_member, fields);
+        Err(SparqError::Unsupported)
+    }
+    /// Atomically restore to an absent target below an existing parent.
+    async fn restore_from_trash(
+        &self,
+        trash_member: &str,
+        target: &str,
+        parent: &str,
+    ) -> Result<(), SparqError> {
+        let _ = (trash_member, target, parent);
+        Err(SparqError::Unsupported)
+    }
+    /// Typed retained records. The default backend supports none.
+    async fn versions(&self, original: Option<&str>) -> Result<Vec<VersionEntry>, SparqError> {
+        let _ = original;
+        Ok(Vec::new())
+    }
+    async fn trash_entries(&self) -> Result<Vec<TrashEntry>, SparqError> {
+        Ok(Vec::new())
+    }
+
+    /// Look up one private record without enumerating the service.
+    async fn version_entry(&self, member: &str) -> Result<Option<VersionEntry>, SparqError> {
+        Ok(self
+            .versions(None)
+            .await?
+            .into_iter()
+            .find(|v| v.member == member))
+    }
+    async fn trash_entry(&self, member: &str) -> Result<Option<TrashEntry>, SparqError> {
+        Ok(self
+            .trash_entries()
+            .await?
+            .into_iter()
+            .find(|t| t.member == member))
+    }
+
+    /// The permanent-delete operation with every retired history key returned by its transaction.
+    /// Unsupported backends retain their legacy delete only while history is disabled.
+    async fn delete_resource_retiring(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<super::history::RetiredResource, SparqError> {
+        let _ = (iri, parent);
+        Err(SparqError::Unsupported)
+    }
+
+    /// Select no more than `limit` expired records, oldest first.
+    async fn expired_history(
+        &self,
+        versions_before: SystemTime,
+        trash_before: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<super::history::ExpiredEntry>, SparqError> {
+        let _ = (versions_before, trash_before, limit);
+        Err(SparqError::Unsupported)
+    }
+
     /// Whether the resource is indexed (the authoritative existence check — never an S3 HEAD).
     async fn exists(&self, iri: &str) -> Result<bool, SparqError>;
+
+    /// Begin reclamation and report `(claimed, has_append_directory)`. The
+    /// directory observation belongs to the same index step as the claim, so a
+    /// document with no stored inserts needs no extra cleanup lookup. The default
+    /// conservatively asks the store to check the directory after a successful claim.
+    async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
+        let claimed = self.begin_reclaim(blob_key).await?;
+        Ok((claimed, claimed))
+    }
+
+    /// Name the bytes under `blob_key` as being reclaimed, in one atomic step that also finds no
+    /// record naming them as its bytes (a resource's, or a hold's): `Ok(false)`, with nothing
+    /// named, when one does. Keys are minted per write and only a record already naming them
+    /// (a hold's, by its holder) can bring a record back to them, so once named no record ever
+    /// names them again and they may be deleted; then [`end_reclaim`](Self::end_reclaim). A
+    /// reclaim cut short is found again with [`reclaiming`](Self::reclaiming).
+    ///
+    /// The DEFAULT never names any (the bytes are left to the orphan sweep).
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        let _ = blob_key;
+        Ok(false)
+    }
+
+    /// `Ok` when this index is this process's alone while the client lives, so nothing another
+    /// process does changes it: one held in memory, or one opened from a directory this process
+    /// holds locked. A server that keeps state of its own over the index (as the LWS service
+    /// does) starts only over such an index. The DEFAULT says it is not: an index another
+    /// process may also write (a remote endpoint) gives no such assurance.
+    fn exclusive(&self) -> Result<(), SparqError> {
+        Err(SparqError::Backend(
+            "this index may be written by other processes too".into(),
+        ))
+    }
+
+    /// Begin a writer epoch while the service holds its lifecycle lease, before recovery.
+    /// HTTP clients check that the guard belongs to their backend before raising a durable epoch,
+    /// so earlier processes' writes become final before replay.
+    /// In-process backends have no writes that outlive the process and return zero without I/O.
+    async fn begin_epoch(&self, lease: &super::LifecycleGuard) -> Result<u64, SparqError> {
+        let _ = lease;
+        Ok(0)
+    }
+
+    /// Stop naming `blob_key` as being reclaimed ([`begin_reclaim`](Self::begin_reclaim)).
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        let _ = blob_key;
+        Ok(())
+    }
+
+    /// Every blob key named as being reclaimed.
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        Ok(Vec::new())
+    }
 
     /// Remove a resource's metadata record. Idempotent: deleting an absent IRI is `Ok(())` (the
     /// caller's existence check governs the 404, so this is a no-op-on-absent at the index layer).
     async fn delete_meta(&self, iri: &str) -> Result<(), SparqError>;
+
+    /// Delete a resource and its parent edge, returning the removed record's blob key.
+    ///
+    /// Embedded and in-memory clients read the key and remove both index entries atomically.
+    /// The default uses separate read, detach, and delete operations; HTTP overrides it with one
+    /// fenced write.
+    /// `None` means the resource was absent; an existing parent edge is still removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's read or mutation error without reclaiming any bytes.
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent])?;
+        let key = match self.get_meta(iri).await {
+            Ok(meta) => Some(meta.blob_key),
+            Err(SparqError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(parent) = parent {
+            self.remove_child(parent, iri).await?;
+        }
+        self.delete_meta(iri).await?;
+        Ok(key)
+    }
 
     /// ATOMICALLY delete a container's record + its (empty) containment set + its edge in the PARENT's
     /// graph, ONLY if it is empty — all in ONE index operation.
@@ -221,14 +434,29 @@ pub trait SparqClient: Send + Sync {
     /// versa), so no removal-based compensation is needed and a concurrent same-IRI creator cannot
     /// observe — or have removed — a half-built containment. (The live impl is one SPARQL UPDATE with
     /// a `container`-EXISTS guard that inserts both triples.) The blob bytes are written by the caller
-    /// BEFORE this call; if this fails (missing container), those bytes are orphaned and GC'd by the
-    /// reconciler — the same crash-consistency model as [`SparqClient::put_meta`].
+    /// BEFORE this call; the caller reclaims them if the commit fails with a settled outcome.
     async fn create_child(
         &self,
         container: &str,
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError>;
+
+    /// Commit a child record and containment together, reporting the replaced record when supported.
+    ///
+    /// The default calls `create_child` and returns `None` without reading the previous record.
+    /// Clients without an override, such as the remote HTTP client, do not report the replaced
+    /// record; any superseded blob key is left to the reconciler. The in-memory and embedded
+    /// clients return the replaced record in the same index operation.
+    async fn replace_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        self.create_child(container, child, meta).await?;
+        Ok(None)
+    }
 
     /// Remove `child` from `container`'s membership. Idempotent on an absent edge.
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError>;
@@ -244,6 +472,73 @@ pub trait SparqClient: Send + Sync {
         let _ = fence;
         Err(SparqError::Backend(
             "this index has no unsettled writes to fence".into(),
+        ))
+    }
+
+    /// Replace an exactly matching appended snapshot with already-stored merged
+    /// bytes. Retain its validators and type, switch the key and clear the chain
+    /// in one index step. A changed or missing target returns `false`.
+    /// The default refuses without changing anything.
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        let _ = (iri, expected, blob_key);
+        Err(SparqError::Unsupported)
+    }
+
+    /// Publish already-stored insert bytes together with a fresh sequence and
+    /// validators in one index step. `key` must still be the target's blob key;
+    /// otherwise return `NotFound`. The record's sequence is allocated here,
+    /// after all bytes exist, so no older snapshot can gain a late insert.
+    /// The default refuses without changing the index.
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        let _ = (iri, key, blob_key);
+        Err(SparqError::Unsupported)
+    }
+
+    /// Whether [`raise_marker`](SparqClient::raise_marker) is atomic here. The default is
+    /// `false`.
+    fn raises_markers(&self) -> bool {
+        false
+    }
+
+    /// How long one call to this index may take before it is given up (see
+    /// `Store::call_timeout`). The default is [`crate::store::STORE_CALL_TIMEOUT`].
+    fn call_timeout(&self) -> std::time::Duration {
+        crate::store::STORE_CALL_TIMEOUT
+    }
+
+    /// Reset a marker under the running service's lifecycle lease.
+    ///
+    /// # Errors
+    /// Refuses by default; clients supporting resets check that `lease` belongs to their
+    /// backend with [`super::LifecycleGuard::belongs_to`] before writing the marker in one operation.
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &super::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        let _ = (iri, value, lease);
+        Err(SparqError::Backend(
+            "this index cannot reset markers".into(),
+        ))
+    }
+
+    /// Raise the time stored as a marker under `iri` to `value`, unless a later one is stored,
+    /// reading and writing in one step under this index's own write lock, and return the time
+    /// stored once it is done (see `Store::raise_marker`). The marker is an index record with no
+    /// blob, its value in its tag.
+    ///
+    /// The default refuses: a client whose read and write are separate requests (the HTTP one)
+    /// cannot keep a late, lower raise from landing over a later one.
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        let _ = (iri, value);
+        Err(SparqError::Backend(
+            "this index cannot raise a marker atomically".into(),
         ))
     }
 
@@ -288,7 +583,7 @@ pub trait SparqClient: Send + Sync {
     /// The DEFAULT implementation loops [`get_meta`](SparqClient::get_meta) — semantically exact,
     /// one round-trip per IRI — so every existing impl (the embedded engine) works unchanged. The
     /// in-memory double overrides it with one atomic index pass and the HTTP client overrides it
-    /// with the ONE combined `VALUES ?g { … }` SELECT (the RTT win). Fail-closed: any backend error
+    /// with one combined SELECT over balanced branches or VALUES. Fail-closed: any backend error
     /// on any part of the plan fails the WHOLE plan — there is no per-candidate partial-degrade
     /// path (design invariant 4).
     async fn read_plan(
@@ -321,9 +616,11 @@ pub trait SparqClient: Send + Sync {
 ///
 /// Holds the metadata records AND the containment edges (container IRI → ordered child IRIs) behind
 /// a single lock, so a POST/DELETE that touches both stays internally consistent under the test
-/// double's coarse locking.
+/// double's coarse locking. Clones share the index and its lifecycle lease.
+#[derive(Clone)]
 pub struct InMemorySparqClient {
-    inner: Mutex<Index>,
+    inner: std::sync::Arc<Mutex<Index>>,
+    lifecycle: std::sync::Arc<super::Lifecycle>,
     /// Immutable admission ceiling, enforced under the index lock.
     limits: InMemoryStoreLimits,
 }
@@ -334,12 +631,187 @@ impl Default for InMemorySparqClient {
     }
 }
 
+/// The content type of a marker ([`SparqClient::raise_marker`]): an index record with no bytes,
+/// its value in its tag.
+pub(crate) const MARKER_TYPE: &str = "application/x-sparq-marker";
+
+/// The index record of a marker holding `value`.
+pub(crate) fn marker_meta(value: &str) -> ResourceMeta {
+    ResourceMeta {
+        content_type: MARKER_TYPE.to_string(),
+        blob_key: String::new(),
+        etag: value.to_string(),
+        last_modified: None,
+        append_seq: 0,
+    }
+}
+
+/// Whether `meta` is a marker's record.
+pub(crate) fn is_marker(meta: &ResourceMeta) -> bool {
+    meta.content_type == MARKER_TYPE && meta.blob_key.is_empty()
+}
+
+/// The time a marker's record holds, when it is one and holds one.
+pub(crate) fn marker_time(meta: &ResourceMeta) -> Option<i64> {
+    is_marker(meta).then(|| meta.etag.parse().ok()).flatten()
+}
+
+/// The metadata records, with how many of them are in the service pool
+/// ([`super::in_service_pool`]) kept as they change, so admission can hold the pool to its own
+/// ceiling without walking the map.
+#[derive(Default)]
+struct Meta {
+    map: HashMap<String, ResourceMeta>,
+    pooled: usize,
+    /// Records of holds ([`super::is_hold_record`]), admitted apart from every ceiling.
+    holds: usize,
+    /// Zero-byte append directory rows; their content records remain charged.
+    append_directories: usize,
+    /// Reserved wrapped-key records, admitted apart from content.
+    data_keys: usize,
+    /// The one notification marker ([`super::is_service_marker`]) holding the slot kept for it,
+    /// admitted apart from every ceiling and counted in none: the first stored. Any other IRI of
+    /// that shape (another origin's) is an ordinary pool record.
+    marker: Option<String>,
+}
+
+impl Meta {
+    fn get(&self, iri: &str) -> Option<&ResourceMeta> {
+        self.map.get(iri)
+    }
+
+    fn contains_key(&self, iri: &str) -> bool {
+        self.map.contains_key(iri)
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// Records in the service pool.
+    fn pooled(&self) -> usize {
+        self.pooled
+    }
+
+    /// Records of holds.
+    fn holds(&self) -> usize {
+        self.holds
+    }
+
+    /// Records in the marker's slot: none or one.
+    fn markers(&self) -> usize {
+        usize::from(self.marker.is_some())
+    }
+
+    /// Whether `iri` is the marker holding its slot, or would take it as a new record: the slot
+    /// is taken only by a first insert while no marker holds it, so a record admitted to the pool
+    /// stays in the pool, whatever is removed after.
+    fn is_marker_slot(&self, iri: &str) -> bool {
+        match self.marker.as_deref() {
+            Some(m) => m == iri,
+            None => super::is_service_marker(iri) && !self.map.contains_key(iri),
+        }
+    }
+
+    fn values(&self) -> std::collections::hash_map::Values<'_, String, ResourceMeta> {
+        self.map.values()
+    }
+
+    fn insert(&mut self, iri: String, meta: ResourceMeta) -> Option<ResourceMeta> {
+        let marker = self.is_marker_slot(&iri);
+        let pooled = super::in_service_pool(&iri) && !marker;
+        let hold = super::is_hold_record(&iri);
+        let append_directory = is_append_directory(&iri);
+        let data_key = super::limits::is_data_key_record(&iri);
+        if marker && self.marker.is_none() {
+            self.marker = Some(iri.clone());
+        }
+        let replaced = self.map.insert(iri, meta);
+        if replaced.is_none() {
+            self.pooled += usize::from(pooled);
+            self.holds += usize::from(hold);
+            self.append_directories += usize::from(append_directory);
+            self.data_keys += usize::from(data_key);
+        }
+        replaced
+    }
+
+    fn remove(&mut self, iri: &str) -> Option<ResourceMeta> {
+        let gone = self.map.remove(iri)?;
+        if self.marker.as_deref() == Some(iri) {
+            self.marker = None;
+        } else if super::in_service_pool(iri) {
+            self.pooled -= 1;
+        }
+        if super::is_hold_record(iri) {
+            self.holds -= 1;
+        }
+        if is_append_directory(iri) {
+            self.append_directories -= 1;
+        }
+        if super::limits::is_data_key_record(iri) {
+            self.data_keys -= 1;
+        }
+        Some(gone)
+    }
+}
+
+fn is_append_directory(iri: &str) -> bool {
+    iri.strip_prefix("urn:x-sparq-lws:appends/")
+        .and_then(|tail| tail.strip_suffix('/'))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// The in-memory index state: metadata records + containment membership.
 #[derive(Default)]
 struct Index {
-    meta: HashMap<String, ResourceMeta>,
+    meta: Meta,
+    versions: HashMap<String, VersionEntry>,
+    trash: HashMap<String, TrashEntry>,
+    version_order: u64,
+    // Commit order breaks timestamp ties before random member IDs.
+    version_times: std::collections::BTreeSet<(SystemTime, u64, String)>,
+    trash_times: std::collections::BTreeSet<(SystemTime, String)>,
     /// container IRI → its direct children, kept in insertion order (a `Vec`, de-duplicated).
     children: HashMap<String, Vec<String>>,
+    /// The blob keys named as being reclaimed ([`SparqClient::begin_reclaim`]).
+    reclaiming: std::collections::BTreeSet<String>,
+}
+
+impl Index {
+    fn rekey_versions(&mut self, from: &str, to: &str) {
+        let prefix = super::history::version_dir(from);
+        let entries: Vec<_> = self
+            .versions
+            .values()
+            .filter(|v| v.member.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for mut entry in entries {
+            self.remove_history(&entry.member);
+            entry.member = super::history::rekey_member(&entry.member, to);
+            entry.original = to.to_string();
+            if let Some(at) = entry.meta.last_modified {
+                self.version_times
+                    .insert((at, entry.order, entry.member.clone()));
+            }
+            self.meta.insert(entry.member.clone(), entry.meta.clone());
+            self.versions.insert(entry.member.clone(), entry);
+        }
+    }
+    fn remove_history(&mut self, member: &str) {
+        if let Some(v) = self.versions.remove(member) {
+            if let Some(at) = v.meta.last_modified {
+                self.version_times
+                    .remove(&(at, v.order, member.to_string()));
+            }
+        }
+        if let Some(t) = self.trash.remove(member) {
+            self.trash_times
+                .remove(&(t.fields.trashed_at, member.to_string()));
+        }
+        self.meta.remove(member);
+    }
 }
 
 impl InMemorySparqClient {
@@ -351,7 +823,8 @@ impl InMemorySparqClient {
     /// Build with an explicit resource-count limit.
     pub fn with_limits(limits: InMemoryStoreLimits) -> Self {
         Self {
-            inner: Mutex::new(Index::default()),
+            inner: std::sync::Arc::new(Mutex::new(Index::default())),
+            lifecycle: Default::default(),
             limits,
         }
     }
@@ -371,9 +844,41 @@ impl InMemorySparqClient {
     }
 
     /// Reserve a metadata slot for a new IRI, or fail without mutating the index.
+    ///
+    /// A record in the service pool ([`super::in_service_pool`]) is admitted against the pool's
+    /// own ceiling and counts towards nothing else, so no number of them makes a write of
+    /// content fail. The notification marker ([`super::is_service_marker`]) has a slot of its
+    /// own, as holds do: however full the pool, it is admitted. The slot is one: the first marker
+    /// stored holds it, and no other IRI of that shape is admitted in it.
     fn admit_resource(&self, index: &Index, iri: &str) -> Result<(), SparqError> {
-        if !index.meta.contains_key(iri) && index.meta.len() >= self.limits.max_resource_count {
-            return Err(SparqError::QuotaExceeded);
+        if index.meta.contains_key(iri)
+            || super::is_hold_record(iri)
+            || is_append_directory(iri)
+            || super::limits::is_data_key_record(iri)
+            || index.meta.is_marker_slot(iri)
+        {
+            return Ok(());
+        }
+        let pooled = index.meta.pooled();
+        let (held, ceiling) = if super::in_service_pool(iri) {
+            (pooled, self.limits.max_pool_resource_count)
+        } else {
+            (
+                index.meta.len()
+                    - pooled
+                    - index.meta.holds()
+                    - index.meta.markers()
+                    - index.meta.append_directories
+                    - index.meta.data_keys,
+                self.limits.max_resource_count,
+            )
+        };
+        if held >= ceiling {
+            return Err(if super::in_service_pool(iri) {
+                SparqError::ServicePoolFull
+            } else {
+                SparqError::QuotaExceeded
+            });
         }
         Ok(())
     }
@@ -386,8 +891,40 @@ pub(crate) fn max_rows(container: &str, max_bytes: usize) -> usize {
     max_bytes / (container.len() + 1)
 }
 
+impl InMemorySparqClient {
+    async fn delete_meta_unchecked(&self, iri: &str) -> Result<(), SparqError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        guard.remove_history(iri);
+        // Parity with the live SPARQ path (`DROP SILENT GRAPH <iri>`): a resource's named graph
+        // holds BOTH its index record AND — for a container — its `ldp:contains` edges, so dropping
+        // record drops the containment set too. Mirror that here by clearing `iri`'s own children
+        // entry, so a delete-then-recreate of a container at the same IRI cannot inherit a stale
+        // (empty-or-not) membership list. (The empty-container DELETE check has already run in the
+        // handler, so any surviving entry would be a leak, not a live member.)
+        guard.children.remove(iri);
+        Ok(())
+    }
+
+    async fn put_meta_unchecked(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        self.admit_resource(&guard, iri)?;
+        guard.meta.insert(iri.to_string(), meta);
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl SparqClient for InMemorySparqClient {
+    fn lifecycle(&self) -> std::sync::Arc<super::Lifecycle> {
+        self.lifecycle.clone()
+    }
+
     async fn get_meta(&self, iri: &str) -> Result<ResourceMeta, SparqError> {
         let guard = self
             .inner
@@ -397,13 +934,23 @@ impl SparqClient for InMemorySparqClient {
     }
 
     async fn put_meta(&self, iri: &str, meta: ResourceMeta) -> Result<(), SparqError> {
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        self.admit_resource(&guard, iri)?;
-        guard.meta.insert(iri.to_string(), meta);
-        Ok(())
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        self.put_meta_unchecked(iri, meta).await
+    }
+
+    async fn reset_marker(
+        &self,
+        iri: &str,
+        value: i64,
+        lease: &super::LifecycleGuard,
+    ) -> Result<(), SparqError> {
+        if !lease.belongs_to(&self.lifecycle) {
+            return Err(SparqError::Backend(
+                "marker reset requires this backend's lifecycle lease".into(),
+            ));
+        }
+        self.put_meta_unchecked(iri, super::sparq::marker_meta(&value.to_string()))
+            .await
     }
 
     async fn replace_meta(
@@ -411,6 +958,7 @@ impl SparqClient for InMemorySparqClient {
         iri: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
         // One step under the single lock: the returned record is exactly the one this insert replaced.
         let mut guard = self
             .inner
@@ -418,6 +966,316 @@ impl SparqClient for InMemorySparqClient {
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
         self.admit_resource(&guard, iri)?;
         Ok(guard.meta.insert(iri.to_string(), meta))
+    }
+
+    async fn replace_meta_retaining(
+        &self,
+        iri: &str,
+        new_meta: ResourceMeta,
+        member: &str,
+        fields: VersionFields,
+    ) -> Result<Vec<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), Some(member)])?;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        self.admit_resource(&index, iri)?;
+        let previous = index.meta.get(iri).cloned();
+        let mut pruned_keys = Vec::new();
+        if let Some(meta) = previous {
+            let prefix = super::history::version_dir(iri);
+            let mut versions: Vec<_> = index
+                .versions
+                .values()
+                .filter(|v| v.member.starts_with(&prefix))
+                .cloned()
+                .collect();
+            super::history::sort_versions(&mut versions);
+            let mut drop_count = versions
+                .len()
+                .saturating_add(1)
+                .saturating_sub(fields.max_versions);
+            if self.admit_resource(&index, member).is_err() {
+                drop_count = drop_count.max(1);
+            }
+            // No retained slot exists to exchange at a full index: keep only the new live state.
+            if drop_count > versions.len() {
+                index.meta.insert(iri.to_string(), new_meta);
+                return Ok(vec![meta.blob_key]);
+            }
+            for old in versions.into_iter().take(drop_count) {
+                index.remove_history(&old.member);
+                pruned_keys.push(old.meta.blob_key);
+            }
+            index.version_order += 1;
+            let v = VersionEntry {
+                member: member.to_string(),
+                original: fields.original,
+                meta,
+                order: index.version_order,
+            };
+            if let Some(at) = v.meta.last_modified {
+                index
+                    .version_times
+                    .insert((at, v.order, member.to_string()));
+            }
+            index.meta.insert(member.to_string(), v.meta.clone());
+            index.versions.insert(member.to_string(), v);
+        }
+        index.meta.insert(iri.to_string(), new_meta);
+        Ok(pruned_keys)
+    }
+    async fn move_to_trash(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+        member: &str,
+        fields: TrashFields,
+    ) -> Result<(), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent, Some(member)])?;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let meta = index.meta.remove(iri).ok_or(SparqError::NotFound)?;
+        index.rekey_versions(iri, member);
+        index.children.remove(iri);
+        if let Some(children) = parent.and_then(|p| index.children.get_mut(p)) {
+            children.retain(|c| c != iri);
+        }
+        index.meta.insert(member.to_string(), meta.clone());
+        index
+            .trash_times
+            .insert((fields.trashed_at, member.to_string()));
+        index.trash.insert(
+            member.to_string(),
+            TrashEntry {
+                member: member.to_string(),
+                meta,
+                fields,
+            },
+        );
+        Ok(())
+    }
+    async fn restore_from_trash(
+        &self,
+        member: &str,
+        target: &str,
+        parent: &str,
+    ) -> Result<(), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(member), Some(target), Some(parent)])?;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        if index.meta.contains_key(target) || !index.meta.contains_key(parent) {
+            return Err(SparqError::Backend(
+                "Conflict: restore target or parent".into(),
+            ));
+        }
+        let t = index.trash.remove(member).ok_or(SparqError::NotFound)?;
+        index.rekey_versions(member, target);
+        index
+            .trash_times
+            .remove(&(t.fields.trashed_at, member.to_string()));
+        index.meta.remove(member);
+        index.meta.insert(target.to_string(), t.meta);
+        let children = index.children.entry(parent.to_string()).or_default();
+        if !children.iter().any(|c| c == target) {
+            children.push(target.to_string());
+        }
+        Ok(())
+    }
+    async fn versions(&self, original: Option<&str>) -> Result<Vec<VersionEntry>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let prefix = original.map(super::history::version_dir);
+        let mut v: Vec<_> = index
+            .versions
+            .values()
+            .filter(|v| prefix.as_ref().is_none_or(|p| v.member.starts_with(p)))
+            .cloned()
+            .collect();
+        super::history::sort_versions(&mut v);
+        Ok(v)
+    }
+    async fn trash_entries(&self) -> Result<Vec<TrashEntry>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let mut v: Vec<_> = index.trash.values().cloned().collect();
+        v.sort_by_key(|t| t.fields.trashed_at);
+        Ok(v)
+    }
+
+    async fn version_entry(&self, member: &str) -> Result<Option<VersionEntry>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(index.versions.get(member).cloned())
+    }
+    async fn trash_entry(&self, member: &str) -> Result<Option<TrashEntry>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(index.trash.get(member).cloned())
+    }
+    async fn expired_history(
+        &self,
+        versions_before: SystemTime,
+        trash_before: SystemTime,
+        limit: usize,
+    ) -> Result<Vec<super::history::ExpiredEntry>, SparqError> {
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let mut candidates = Vec::new();
+        for (at, _, member) in index
+            .version_times
+            .iter()
+            .take_while(|(at, _, _)| *at <= versions_before)
+            .take(limit)
+        {
+            if let Some(v) = index.versions.get(member) {
+                candidates.push(super::history::ExpiredEntry {
+                    member: member.clone(),
+                    blob_key: v.meta.blob_key.clone(),
+                    at: *at,
+                    trash: false,
+                });
+            }
+        }
+        for (at, member) in index
+            .trash_times
+            .iter()
+            .take_while(|(at, _)| *at <= trash_before)
+            .take(limit)
+        {
+            if let Some(t) = index.trash.get(member) {
+                candidates.push(super::history::ExpiredEntry {
+                    member: member.clone(),
+                    blob_key: t.meta.blob_key.clone(),
+                    at: *at,
+                    trash: true,
+                });
+            }
+        }
+        candidates.sort_by_key(|c| c.at);
+        candidates.truncate(limit);
+        Ok(candidates)
+    }
+
+    fn raises_markers(&self) -> bool {
+        true
+    }
+
+    async fn raise_marker(&self, iri: &str, value: i64) -> Result<i64, SparqError> {
+        // Read and written under the one index lock: no other write lands in between.
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let stored = guard.meta.get(iri).and_then(marker_time);
+        let raised = stored.map_or(value, |t| t.max(value));
+        if stored != Some(raised) {
+            self.admit_resource(&guard, iri)?;
+            guard
+                .meta
+                .insert(iri.to_string(), marker_meta(&raised.to_string()));
+        }
+        Ok(raised)
+    }
+
+    async fn fold_appends(
+        &self,
+        iri: &str,
+        expected: &ResourceMeta,
+        blob_key: &str,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        if index.meta.get(iri) != Some(expected) {
+            return Ok(false);
+        }
+        let mut meta = expected.clone();
+        meta.blob_key = blob_key.to_owned();
+        meta.append_seq = 0;
+        if let Some(version) = index.versions.get_mut(iri) {
+            version.meta = meta.clone();
+        }
+        if let Some(trash) = index.trash.get_mut(iri) {
+            trash.meta = meta.clone();
+        }
+        index.meta.insert(iri.to_owned(), meta);
+        Ok(true)
+    }
+
+    async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let mut meta = index
+            .meta
+            .get(iri)
+            .cloned()
+            .filter(|m| m.blob_key == key)
+            .ok_or(SparqError::NotFound)?;
+        let dir = super::append_dir(key);
+        let predecessor = meta.append_seq;
+        meta.append_seq = meta
+            .append_seq
+            .max(index.meta.get(&dir).map_or(0, |m| m.append_seq));
+        advance_append(&mut meta)?;
+        let record = format!(
+            "{dir}{:020}-{}",
+            meta.append_seq,
+            meta.etag.trim_matches('"')
+        );
+        self.admit_resource(&index, &dir)?;
+        let directory = ResourceMeta {
+            content_type: "application/n-triples".into(),
+            blob_key: String::new(),
+            etag: String::new(),
+            last_modified: None,
+            append_seq: meta.append_seq,
+        };
+        let previous_dir = index.meta.insert(dir.clone(), directory);
+        if let Err(e) = self.admit_resource(&index, &record) {
+            match previous_dir {
+                Some(previous) => {
+                    index.meta.insert(dir, previous);
+                }
+                None => {
+                    index.meta.remove(&dir);
+                }
+            }
+            return Err(e);
+        }
+        index.meta.insert(
+            record.clone(),
+            ResourceMeta {
+                content_type: "application/n-triples".into(),
+                blob_key: blob_key.into(),
+                etag: String::new(),
+                last_modified: meta.last_modified,
+                append_seq: predecessor,
+            },
+        );
+        index.children.entry(dir).or_default().push(record);
+        index.meta.insert(iri.into(), meta);
+        Ok(())
     }
 
     async fn exists(&self, iri: &str) -> Result<bool, SparqError> {
@@ -428,20 +1286,102 @@ impl SparqClient for InMemorySparqClient {
         Ok(guard.meta.contains_key(iri))
     }
 
-    async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
+    /// Held in this process's memory: nobody else's.
+    fn exclusive(&self) -> Result<(), SparqError> {
+        Ok(())
+    }
+
+    async fn begin_reclaim_with_appends(&self, blob_key: &str) -> Result<(bool, bool), SparqError> {
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        guard.meta.remove(iri);
-        // Parity with the live SPARQ path (`DROP SILENT GRAPH <iri>`): a resource's named graph holds
-        // BOTH its index record AND — if it is a container — its `ldp:contains` edges, so dropping the
-        // record drops the containment set too. Mirror that here by clearing `iri`'s own children
-        // entry, so a delete-then-recreate of a container at the same IRI cannot inherit a stale
-        // (empty-or-not) membership list. (The empty-container DELETE check has already run in the
-        // handler, so any surviving entry would be a leak, not a live member.)
-        guard.children.remove(iri);
+        if guard.meta.values().any(|m| m.blob_key == blob_key) {
+            return Ok((false, false));
+        }
+        guard.reclaiming.insert(blob_key.to_string());
+        Ok((true, guard.meta.contains_key(&super::append_dir(blob_key))))
+    }
+
+    async fn begin_reclaim(&self, blob_key: &str) -> Result<bool, SparqError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        if guard.meta.values().any(|m| m.blob_key == blob_key) {
+            return Ok(false);
+        }
+        guard.reclaiming.insert(blob_key.to_string());
+        Ok(true)
+    }
+
+    async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        guard.reclaiming.remove(blob_key);
         Ok(())
+    }
+
+    async fn reclaiming(&self) -> Result<Vec<String>, SparqError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(guard.reclaiming.iter().cloned().collect())
+    }
+
+    async fn delete_meta(&self, iri: &str) -> Result<(), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        self.delete_meta_unchecked(iri).await
+    }
+
+    async fn delete_resource(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<Option<String>, SparqError> {
+        self.delete_resource_retiring(iri, parent)
+            .await
+            .map(|r| r.live_key)
+    }
+
+    async fn delete_resource_retiring(
+        &self,
+        iri: &str,
+        parent: Option<&str>,
+    ) -> Result<super::history::RetiredResource, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent])?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let prefix = super::history::version_dir(iri);
+        let history: Vec<_> = guard
+            .versions
+            .values()
+            .filter(|v| v.member.starts_with(&prefix))
+            .map(|v| (v.member.clone(), v.meta.blob_key.clone()))
+            .collect();
+        let mut version_keys = Vec::new();
+        for (member, key) in history {
+            guard.remove_history(&member);
+            version_keys.push(key);
+        }
+        let key = guard.meta.get(iri).map(|meta| meta.blob_key.clone());
+        guard.remove_history(iri);
+        guard.meta.remove(iri);
+        guard.children.remove(iri);
+        if let Some(parent) = parent {
+            if let Some(children) = guard.children.get_mut(parent) {
+                children.retain(|child| child != iri);
+            }
+        }
+        Ok(super::history::RetiredResource {
+            live_key: key,
+            version_keys,
+        })
     }
 
     async fn delete_meta_if_empty(
@@ -449,6 +1389,7 @@ impl SparqClient for InMemorySparqClient {
         iri: &str,
         parent: Option<&str>,
     ) -> Result<DeleteOutcome, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri), parent])?;
         let mut guard = self
             .inner
             .lock()
@@ -488,6 +1429,16 @@ impl SparqClient for InMemorySparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
+        self.replace_child(container, child, meta).await.map(|_| ())
+    }
+
+    async fn replace_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let mut guard = self
             .inner
             .lock()
@@ -499,15 +1450,16 @@ impl SparqClient for InMemorySparqClient {
             return Err(SparqError::NotFound);
         }
         self.admit_resource(&guard, child)?;
-        guard.meta.insert(child.to_string(), meta);
+        let previous = guard.meta.insert(child.to_string(), meta);
         let entry = guard.children.entry(container.to_string()).or_default();
         if !entry.iter().any(|c| c == child) {
             entry.push(child.to_string());
         }
-        Ok(())
+        Ok(previous)
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
         let mut guard = self
             .inner
             .lock()
@@ -560,7 +1512,12 @@ impl SparqClient for InMemorySparqClient {
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
         // Every metadata record's `blob_key` is a live reference. Mirrors the live path's
         // `SELECT DISTINCT ?bk` over the `pss:blobKey` predicate across all graphs.
-        Ok(guard.meta.values().map(|m| m.blob_key.clone()).collect())
+        Ok(guard
+            .meta
+            .values()
+            .filter(|m| !m.blob_key.is_empty())
+            .map(|m| m.blob_key.clone())
+            .collect())
     }
 
     async fn read_plan(
@@ -586,6 +1543,13 @@ impl SparqClient for InMemorySparqClient {
 }
 
 #[cfg(test)]
+impl InMemorySparqClient {
+    pub(crate) async fn plant_marker(&self, iri: &str, value: &str) -> Result<(), SparqError> {
+        self.put_meta_unchecked(iri, marker_meta(value)).await
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
@@ -596,7 +1560,41 @@ mod tests {
             blob_key: blob_key.into(),
             etag: "\"etag\"".into(),
             last_modified: None,
+            append_seq: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_delete_returns_the_removed_key_and_detaches_even_an_absent_record() {
+        let index = InMemorySparqClient::new();
+        index.put_meta("urn:parent", meta("parent")).await.unwrap();
+        index
+            .create_child("urn:parent", "urn:child", meta("old"))
+            .await
+            .unwrap();
+        index.replace_meta("urn:child", meta("new")).await.unwrap();
+        assert_eq!(
+            index
+                .delete_resource("urn:child", Some("urn:parent"))
+                .await
+                .unwrap(),
+            Some("new".into())
+        );
+        assert!(!index.exists("urn:child").await.unwrap());
+        assert!(index.list_children("urn:parent").await.unwrap().is_empty());
+        index
+            .create_child("urn:parent", "urn:child", meta("again"))
+            .await
+            .unwrap();
+        index.delete_meta("urn:child").await.unwrap();
+        assert_eq!(
+            index
+                .delete_resource("urn:child", Some("urn:parent"))
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(index.list_children("urn:parent").await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -617,6 +1615,95 @@ mod tests {
         index.put_meta("urn:a", meta("a2")).await.unwrap();
         assert_eq!(index.get_meta("urn:a").await.unwrap().blob_key, "a2");
         assert_eq!(index.quota(), limits);
+    }
+
+    /// The marker's slot is kept for one IRI: the first marker stored. Another of the same shape
+    /// (another origin, or with user information) takes room in the pool like any record of it.
+    #[tokio::test]
+    async fn the_marker_slot_holds_one_marker_alone() {
+        let limits = InMemoryStoreLimits::default().with_pool(1, usize::MAX);
+        let index = InMemorySparqClient::with_limits(limits);
+        let pooled = "http://a.example/.lws/subscriptions/";
+        index.put_meta(pooled, meta("")).await.unwrap();
+        let marker = "http://a.example/.lws/subscriptions/#high-water";
+        assert_eq!(index.raise_marker(marker, 5).await.unwrap(), 5);
+        for other in [
+            "http://b.example/.lws/subscriptions/#high-water",
+            "http://u@a.example/.lws/subscriptions/#high-water",
+        ] {
+            assert!(
+                matches!(
+                    index.raise_marker(other, 5).await,
+                    Err(SparqError::ServicePoolFull)
+                ),
+                "{other}"
+            );
+        }
+        assert_eq!(index.raise_marker(marker, 9).await.unwrap(), 9);
+        for not in [
+            "http://:/.lws/subscriptions/#high-water",
+            "http://a b/.lws/subscriptions/#high-water",
+            "http:// /.lws/subscriptions/#high-water",
+            "http://[garbage]/.lws/subscriptions/#high-water",
+            "http://[::1]x/.lws/subscriptions/#high-water",
+            "http://a%zz/.lws/subscriptions/#high-water",
+        ] {
+            assert!(!crate::store::is_service_marker(not), "{not}");
+        }
+        assert!(crate::store::is_service_marker(
+            "https://127.0.0.1:8443/.lws/subscriptions/#high-water"
+        ));
+        assert!(!crate::store::is_service_marker(
+            "http://a.example:x/.lws/subscriptions/#high-water"
+        ));
+        assert!(crate::store::is_service_marker(
+            "http://a.example:3000/.lws/subscriptions/#high-water"
+        ));
+        assert!(crate::store::is_service_marker(
+            "http://[::1]:3000/.lws/subscriptions/#high-water"
+        ));
+        assert!(!crate::store::is_service_marker(
+            "http://u@a.example/.lws/subscriptions/#high-water"
+        ));
+        assert!(crate::store::is_service_marker(
+            "http://a.example/x/.lws/subscriptions/#high-water"
+        ));
+        for ordinary in [
+            "http://a.example/x/.lws/subscriptions/record",
+            "http://a.example/x/.lws/subscriptions/#other",
+            "http://a.example/x?next=/.lws/subscriptions/#high-water",
+            "http://a.example/x#part/.lws/subscriptions/#high-water",
+        ] {
+            assert!(!crate::store::is_service_marker(ordinary), "{ordinary}");
+        }
+    }
+
+    /// A marker admitted to the pool (the slot held by another) stays in it when the slot's
+    /// holder is removed and it is written again: the pool's count is exact throughout, so it
+    /// frees its room when removed and never wraps.
+    #[tokio::test]
+    async fn a_pooled_marker_is_never_moved_into_the_slot() {
+        let limits = InMemoryStoreLimits::default().with_pool(2, usize::MAX);
+        let index = InMemorySparqClient::with_limits(limits);
+        let a = "http://a.example/.lws/subscriptions/#high-water";
+        let b = "http://b.example/.lws/subscriptions/#high-water";
+        let pooled = |index: &InMemorySparqClient| index.inner.lock().unwrap().meta.pooled();
+        index.raise_marker(a, 1).await.unwrap();
+        index.raise_marker(b, 1).await.unwrap();
+        assert_eq!(pooled(&index), 1);
+        // Exercise internal accounting for a legacy marker removal; public mutators refuse it.
+        index.delete_meta_unchecked(a).await.unwrap();
+        index.raise_marker(b, 2).await.unwrap();
+        assert_eq!(pooled(&index), 1, "moved into the slot");
+        index.delete_meta_unchecked(b).await.unwrap();
+        assert_eq!(pooled(&index), 0);
+        // The pool's two places are both free again, and the slot takes a new marker apart.
+        for at in ["x", "y"] {
+            let iri = format!("http://a.example/.lws/subscriptions/{at}");
+            index.put_meta(&iri, meta("")).await.unwrap();
+        }
+        index.raise_marker(a, 3).await.unwrap();
+        assert_eq!(pooled(&index), 2);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

@@ -44,6 +44,7 @@
 
 use crate::literal::{Crs, GeoGeometry};
 use crate::GeoError;
+use geo::dimensions::Dimensions;
 use geo::relate::IntersectionMatrix;
 use geo::{
     Area, BooleanOps, BoundingRect, Buffer, Centroid, Closest, ConvexHull, CoordsIter, Distance,
@@ -430,15 +431,14 @@ pub(crate) fn matrix_matches_any(matrix: &IntersectionMatrix, patterns: &[&str])
     patterns.iter().any(|p| matrix.matches(p).expect("valid built-in DE-9IM pattern"))
 }
 
-/// `true` iff the DE-9IM matrix of `a` vs `b` matches ANY of `patterns`
-/// (the spec defines some relations as a disjunction of matrices).
-fn relate_any(a: &GeoGeometry, b: &GeoGeometry, patterns: &[&str]) -> Result<bool, GeoError> {
-    ensure_compatible(a, b)?;
-    Ok(matrix_matches_any(&a.geometry.relate(&b.geometry), patterns))
+/// GeoSPARQL 1.0 Table 3 restricts RCC8 relations to area–area operands.
+pub(crate) fn rcc8_applies(a: &GeoGeometry, b: &GeoGeometry) -> bool {
+    a.geometry.dimensions() == Dimensions::TwoDimensional
+        && b.geometry.dimensions() == Dimensions::TwoDimensional
 }
 
 macro_rules! de9im_relation {
-    ($(#[$doc:meta])* $name:ident, $patterns:ident, [$($pattern:literal),+]) => {
+    ($(#[$doc:meta])* $name:ident, $patterns:ident, [$($pattern:literal),+] $(, $applies:ident)?) => {
         /// The GeoSPARQL DE-9IM matrix pattern disjunction defining the
         /// relation of the same name. `pub(crate)` so the engine registry's
         /// prepared-relate path (sq-hq8t5) tests the SAME spec matrices —
@@ -447,7 +447,11 @@ macro_rules! de9im_relation {
         pub(crate) const $patterns: &[&str] = &[$($pattern),+];
         $(#[$doc])*
         pub fn $name(a: &GeoGeometry, b: &GeoGeometry) -> Result<bool, GeoError> {
-            relate_any(a, b, $patterns)
+            ensure_compatible(a, b)?;
+            $(if !$applies(a, b) {
+                return Ok(false);
+            })?
+            Ok(matrix_matches_any(&a.geometry.relate(&b.geometry), $patterns))
         }
     };
 }
@@ -488,38 +492,38 @@ de9im_relation!(
 );
 
 // The RCC8 relation family (GeoSPARQL 1.0 Req 26 / 1.1 §9). RCC8 is defined
-// over REGIONS (non-empty interiors); the matrices below are the spec's.
+// over regions (two-dimensional geometries); the matrices below are the spec's.
 de9im_relation!(
     /// `geof:rcc8eq` — equal.
-    rcc8_eq, RCC8_EQ_PATTERNS, ["TFFFTFFFT"]
+    rcc8_eq, RCC8_EQ_PATTERNS, ["TFFFTFFFT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8dc` — disconnected.
-    rcc8_dc, RCC8_DC_PATTERNS, ["FFTFFTTTT"]
+    rcc8_dc, RCC8_DC_PATTERNS, ["FFTFFTTTT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8ec` — externally connected (boundaries touch).
-    rcc8_ec, RCC8_EC_PATTERNS, ["FFTFTTTTT"]
+    rcc8_ec, RCC8_EC_PATTERNS, ["FFTFTTTTT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8po` — partially overlapping.
-    rcc8_po, RCC8_PO_PATTERNS, ["TTTTTTTTT"]
+    rcc8_po, RCC8_PO_PATTERNS, ["TTTTTTTTT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8tppi` — tangential proper part inverse.
-    rcc8_tppi, RCC8_TPPI_PATTERNS, ["TTTFTTFFT"]
+    rcc8_tppi, RCC8_TPPI_PATTERNS, ["TTTFTTFFT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8tpp` — tangential proper part.
-    rcc8_tpp, RCC8_TPP_PATTERNS, ["TFFTTFTTT"]
+    rcc8_tpp, RCC8_TPP_PATTERNS, ["TFFTTFTTT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8ntpp` — non-tangential proper part.
-    rcc8_ntpp, RCC8_NTPP_PATTERNS, ["TFFTFFTTT"]
+    rcc8_ntpp, RCC8_NTPP_PATTERNS, ["TFFTFFTTT"], rcc8_applies
 );
 de9im_relation!(
     /// `geof:rcc8ntppi` — non-tangential proper part inverse.
-    rcc8_ntppi, RCC8_NTPPI_PATTERNS, ["TTTFFTFFT"]
+    rcc8_ntppi, RCC8_NTPPI_PATTERNS, ["TTTFFTFFT"], rcc8_applies
 );
 
 // ---- Envelope and bounding-coordinate functions -----------------------------------

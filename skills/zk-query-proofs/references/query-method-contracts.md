@@ -146,3 +146,440 @@ subset of the draft: issuer sets, status windows, trust-policy roots, disclosure
 of the evaluation context are not modelled. Adapters owe all of these; the README lists each
 obligation. Because `QueryMethod` implementations are trusted local code, trait compliance is
 not evidence of correctness.
+
+## Noir query compiler
+
+The unpublished `sparq-zk-query` compiler is research grade and not externally
+audited. Its canonical plan and opening profile are reconstructed from the
+verifier's stored request. Credential-slot, quad and table limits select compiled
+capacities; overflow refuses independently of final result limits.
+
+Generated core SCAN calls take private `target[D]` and `source[R]` arrays after
+the output table. The witness renderers index the physical credential slots,
+including padding. Canonical-envelope SCAN preserves the reserved issuer slots
+as inactive positions. Named scans use the separate graph relation. The circuit
+checks matching source rows against their indexed output rows and checks each live
+output against its indexed source, including the payload. Output order and
+distinctness remain checked, and `source[target[i]] <= i` retains the first matching
+payload. Zero-capacity library output tables accept only scans without matches.
+Generated programs continue to use positive capacity buckets. The plan encoding
+distinguishes the indexed SCAN from the previous scan layout.
+
+The host compiler modules and presentation values build for WebAssembly; the
+native `method::Compiler` alone owns subprocesses and temporary proof files.
+`Request::plan()` reconstructs the trusted plan and credential limits, while
+`Answer::release` converts its canonical result through the supplied vocabulary.
+`method::Prepared` and `method::Presentation` remain available on both targets.
+
+`statement::EnvelopeInputs` carries the verifier-stored typed envelope policy.
+Admit it with `Request::new_authenticated_with_policy(stored, bounds, key,
+envelope, quad_bounds)` and obtain it through `Request::envelope_inputs()`.
+`Layout::reconstruct_authenticated_with_envelope` and
+`witness::prover_toml_authenticated_with_envelope` consume the same typed group.
+The authenticated methods use the canonical issuer and envelope consumers.
+Enabled holder, status, validity and freshness policies consume private evidence
+through `Compiler::prove_with_envelope`; `prove` supplies empty evidence.
+`Request::new_authenticated_with_envelope(stored, bounds, key, policy,
+quad_bounds)` takes `envelope_policy::PolicyInput`, derives its canonical roots
+and retains it for fresh `envelope_inputs()` derivation during verification.
+Validity and freshness times are exact nonnegative Unix epoch milliseconds within
+the suite's signed timestamp range. A present-empty
+holder issuer list is refused; omit holder binding to require no holder keys.
+
+Expression evaluation uses the shared typed gadgets, with a separate capacity
+channel. The generated-query coverage ratchet requires native and WebAssembly
+ABI, bytecode and independently derived key agreement for every passing operator
+program. Isolated gadget evidence stays distinct from generated-query and proof
+evidence.
+
+In `@sparq-org/zk-query`, the holder and verifier trust the published package to
+map the canonical plan hash to its circuit program and verification key. The
+host bindings pin the catalogue by SHA-256, and each entry pins the program and
+key by SHA-256. CI rebuilds these artifacts with the native toolchain, reusing
+cached outputs where available, and checks them against the pins. The Node
+package accepts only queries that lower to a catalogued plan. The standalone
+native `method::Compiler` compiles the plan and derives the key locally.
+
+The credential suite now authenticates proof metadata. `Credential::metadata`,
+`Credential::signed_message` and `credential::dataset_commitment` return `Result`;
+propagate their errors. Witness generation carries creation and verification
+method as private openings and uses the authenticated opener's returned message.
+`credential::credential_graph(request_digest, index)` shares the suite's
+presentation-local graph-name construction. Credentials using the reserved
+`vcq:verifiedIssuer` predicate or containing named graphs are refused before
+dataset assembly. In the
+canonical envelope the holder chooses the slot order, so which credential
+receives which graph name is the holder's choice. Graph names are
+presentation-local blank-node-like labels: answers are equal up to their
+renaming, and a query that releases a graph name releases only that label.
+
+Constant membership lists use a fixed parameter block and a public active-length
+index, so changing their contents or admitted length preserves plan hash and
+program source. Oversized lists receive the named `IN list` capacity refusal.
+The existing parameter enum and envelope group order are unchanged.
+
+The plan hash commits to per-table buckets and the bound check they require.
+An ordinary plan with one uniform bucket and an exact ceiling retains its
+original plan identity. Uniform buckets using the independent ceiling check
+have a distinct identity and share a program across ceilings that use that check.
+Reissue stored requests whose uniform independent ceiling previously shared
+the exact-bucket identity.
+
+### Property paths
+
+The research-grade, externally unaudited Noir query compiler admits inverse,
+sequence, alternative, `+`, `*`, `?` and nonempty negated property sets.
+Sequences keep each matching route and project away the midpoint before
+aggregation. Alternatives preserve duplicate answers across arms. A negated
+set deduplicates endpoint pairs within each direction.
+Quantifiers return distinct endpoint pairs. Zero-length matches come from
+subjects and objects of the active graph, including literals, or from an explicit
+endpoint term even if it is absent. A named graph scopes both the steps and the
+zero-length domain. Default paths see the merged credential claims.
+`GRAPH vcq:verifiedIssuers` can traverse the method-derived issuer assertions,
+and `GRAPH ?g` evaluates the path separately in each named graph. The separate
+V5 authenticated RDF evaluator refuses `GRAPH` in its host profile.
+[V5 authenticated RDF evaluator profile](vcq-authenticated-rdf-adapter.md).
+
+Both the path's single-step relation and its reachability table fit within the
+request's table limits. A reachability table overflow refuses proving even when
+projection or endpoint filtering would make the final answer fit. The holder's
+local diagnostic is `property path reachability table`. Repetition has no separate
+depth parameter. A shortest derivation visits at most as many distinct pair rows as
+the table can hold, and the circuit checks that the table is closed under extension.
+Value comparisons over path endpoints use the same lexical read checks as other
+bindings. Arithmetic operands retain full reads when they also appear in typed
+comparisons.
+
+Sequences that contain `*` or `?`, and quantifiers over operands that contain
+`*` or `?`, receive the `nullable path composition` refusal. Residual property
+paths in EXISTS and NOT EXISTS receive the `residual property path in EXISTS`
+refusal. The Node package continues to require a catalogued plan.
+
+### Value reads
+
+Value reads carry a datatype profile per column. The compiler derives each
+profile from the hashed plan alone: the plan encoding carries the datatype class
+of every constant an expression reads (non-literal, numeric, date, dateTime,
+boolean, string, other literal) and the generation mode (operator fixture, suite
+fixture, canonical envelope). The encoding also commits to the row-bound check
+used by the program, so equal plan hashes generate identical programs.
+Values and list members stay outside the hash: a public membership list reads
+every supported datatype and compares at run time, so a member's class changes
+neither the mask nor the program.
+
+A variable compared only with constants gets the datatypes comparable with them:
+integer or decimal constants admit `{integer, decimal}`, a date constant admits
+`{date}`, a dateTime constant admits `{dateTime}`, boolean admits `{boolean}`,
+and a plain string admits `{string}`. Any other use admits every supported
+datatype. Identity-mode sites never value-check plain strings. The read site
+recomputes the key only for a value inside the profile. A supported value outside
+it keeps its unchecked key, and that is exact: the column's consumers compare it
+only with constants of another class, and the comparator dispatches such a pair
+from the authenticated datatype and key class to a type error (date against
+dateTime is a type error or a capacity refusal, never an order). So a FILTER
+drops the row, also under `!`, and a BIND leaves its variable unbound, exactly as
+SPARQL. For example, a string in a numeric-compared column is simply not
+selected, and a decimal in an `{integer, decimal}` column is key-checked and
+compared. An unsupported datatype has no proof (the read path's named
+unsupported-datatype refusal). Ordering date against dateTime is likewise a
+named profile limit (`mixed temporal datatypes`), listed with capacity: SPARQL
+gives a type error there, and the method refuses rather than answer.
+
+For the closed-world integration, `credential::assemble_dataset` takes complete
+opened credential cells, envelope-authenticated issuer cells and the request
+digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
+`interp::evaluate_dataset` evaluates the default merge while retaining named
+copies for the graph dispatcher. The default view contains only the claims.
+The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
+IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
+encoding version 6 binds this dataset layout in both signature modes.
+
+`credential::assemble_issuer_dataset` accepts complete signed credentials, typed
+trust members and the request digest. It derives each assertion's issuer from
+the credential's unique root and issuer property, authenticated verification
+method and signing key. Trust roots use `envelope_policy`'s canonical set
+construction. This host helper prepares the issuer dataset; the generated
+consumer remains required to enforce its relation within a proof.
+
+The Noir seam is `ops_core_envelope::open_slot_selected`. Each active slot
+uses `ops_core_suite::authenticate_profile_bounded_mode` for a shared signed opening.
+That helper checks the issuer signature in hidden mode and binds the opened message
+and signer key to the public inputs in revealed mode. The same authenticated suite
+object supplies the envelope checks and `from_authenticated_bounded`. Inactive
+slots use `inactive_bounded`. `Dataset` retains
+triple rows and active flags, with a parallel graph-name array.
+`append_verified_issuer` receives an issuer term already checked by the envelope
+and adds its assertion to the reserved graph.
+
+`Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
+the integer range from zero to the public row bound for plans with COUNT, even if
+they were absent from the source vocabulary. Other result terms use the supplied
+vocabulary or the plan's public constants.
+
+The circuit library's `ops_core_profile` contains raw witness structs and
+normalization only. Subjects and
+predicates enter as `ResourceDigestOpening {kind, framed}`, the framed term
+digest the signed root binds, so no resource bytes are opened; objects keep their
+bytes because their datatype dispatches value reads. The default graph and
+active flags are derived. Scans, joins, GRAPH and DISTINCT compare authenticated
+term identity, retaining blank-node scope. Value consumers call
+`term::open_key_checked` with fixed datatype identifiers. Raw lexical backing is
+bounded for objects and scalars; the resource limit remains a host admission
+bound. Shape encoding includes all these capacities.
+The verifier selects `capacity::OpeningProfile::{Solid, LongObjects, Extended}`. Its
+`limits()` reports the compiled resource, object, scalar, datatype, language,
+creation and verification-method bounds. `Solid` is the default. Choose
+`LongObjects` for holder Multikey lexical forms with compact resource/metadata
+bounds, or `Extended` for longer identifiers;
+the compiler never resizes a profile from private data. Admission through
+`Credential::cells_with_profile` and witness rendering refuse excess bytes.
+Use `Plan::with_opening_profile` for portable generation, or
+`Compiler::prepare_with_opening_profile(query, bounds, quad_bounds, profile)`
+for native preparation. The matching request constructor is
+`Request::new_authenticated_with_opening_profile(stored, bounds, key,
+issuer_root, quad_bounds, profile)`; typed envelope policies use
+`new_authenticated_with_envelope_and_profile(stored, bounds, key, policy,
+quad_bounds, profile)`. Existing constructors select `Solid`.
+`Request::plan()` restores the selected profile and `opening_profile()` exposes
+it. Different profiles produce different plan hashes and keys.
+Optional consumers are selected before compilation with
+`Plan::with_envelope_features(plan::EnvelopeFeatures { holder, status,
+validity, freshness })`. Issuer authorization is always enabled. The default
+selects no optional consumers. Native callers use
+`Compiler::prepare_with_envelope_features(query, bounds, quad_bounds, profile,
+features)`. The request's typed policy must select exactly those consumers;
+request admission derives the selection and checks its method descriptor.
+`Request::plan()` restores it and `envelope_features()` exposes it. Feature
+selection changes the plan hash and cached key. Policy values remain public
+parameters, so changing a time or accepted root preserves the shape.
+
+The public layout stays the same for every selection. Generated circuits bind
+public flags to the compiled selection and require disabled policy values to be
+zero. The holder signature consumer runs once over distinct required keys.
+The status consumer checks `plan::STATUS_SLOTS` entries per credential through
+private row selectors and proves they cover every signed `credentialStatus`
+entry. A credential with more entries has no proof; witness rendering returns
+a capacity error. The slot count is committed with the status feature.
+Fixture entry points retain their explicit contracts.
+
+The additive envelope seam is `authenticate_bounded` followed by its consumer
+and `from_authenticated_bounded`. Existing unbounded fixture entry points remain
+available, with the same suite authentication relation.
+
+String equality keeps type errors distinct from false. Term-identity tokens are
+local to same-datatype string equality; mixed string types and value families
+pass through the shared comparison's type classes. These tokens must never be
+used as lexical input by string functions.
+
+The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
+`smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
+are refused; the workflow dispatch input `full_query_proofs` runs the complete
+acceptance sweep. Each selected proof still checks its engine result and refuses
+an altered answer. Local completion requires the full profile.
+
+The shared Noir bridge exposes `ops_core_expr::temporal_payload(key: Field) ->
+Field` for checked suite keys. It extracts the leading biased time word and
+constrains the remaining payload bytes to zero. Graph and expression dispatchers
+pass the full packed key and retain its checked class separately when constructing
+`TemporalLane`; the lane's key is the scalar word.
+
+The generated authenticated ABI also carries `revealed_count: u32`,
+`revealed_messages: [Field; C]` and `revealed_keys: [Field; C]` after the ordered quad
+bounds and before the statement binding. Hidden mode requires zero words there.
+Revealed mode binds each active credential's message and suite Multikey encoding
+and requires inactive slots to be zero. `statement::RevealedInputs::verify` takes
+ordered `RevealedSignature {key, message, signature}` values and checks each shared
+suite signature before admitting its message and key as public inputs.
+`Layout::reconstruct_revealed` accepts that admitted value and a mode-zero statement.
+`witness::prover_toml_revealed` renders a witness from complete credentials using the
+same verification. Set `Request::with_signature_mode(SignatureMode::Revealed)`
+to use this mode through `Compiler`. The request digest binds the selection and
+the verifier reconstructs the mode from the stored request. Both modes share
+the same plan, key and suite opening per active credential. Hidden mode checks
+Schnorr signatures inside the circuit. In revealed mode the verifier checks the
+signatures externally and uses the proof's membership check against the issuer
+root. The signature, signed digest word and signer public key are disclosed in
+slot order and link reuse of a credential. Openings, presentation salts and
+query traces stay private.
+
+Authenticated query programs open complete credential identities once. Value-consuming
+FILTER inputs validate each consumed literal on every active input row, including
+rejected rows. Cells identical to verifier-reconstructed public parameters reuse
+those canonical keys; other literal cells carry separate lexical openings. Each checked cell must equal the row's
+authenticated encoding and metadata; no private source index selects the binding.
+Select intermediate row bounds for the full scan output, independently of result
+limits. An overflowing intermediate table refuses the proof.
+
+`interp::Cell::enc` is the suite's key-independent RDF identity for private tables
+and public request parameters. The suite's keyed encoding remains for credential
+commitments, revealed verification keys and envelope trust-member derivation.
+Plain-string equality and membership use identity; typed-literal equality and
+membership remain value consumers. The generated read adapter checks every row
+entering those consumers, including later rejected rows.
+
+Released SELECT cells preserve identity, kind, datatype and language but set
+`key_class` and `key` to zero. `Answer::encode`, `Answer::release`, the interpreter
+and SELECT gadget share this conversion; `Layout` refuses released value metadata.
+Result-local blank-node labels retain their existing canonical form. Public request
+parameter cells keep their canonical value keys.
+
+For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
+committed Noir manifests unchanged, runs the operator contracts, portable host
+checks and small live controls, and checks agreement for every passing operator
+plan. `full` runs the complete core, corpus, expressions and proof sweep and is
+selected by explicit workflow dispatch. Both require the real pinned tools.
+`--list` prints commands and `--root` selects a frozen checkout. Separate runtime
+ledger profiles require every declared live entry and completion; a named XPath
+failure records unavailable comparison rather than claiming byte or key identity.
+
+Private scalar read admission applies the selected parser byte bound and supported
+value datatypes at the consumer. An identity-only source term does not inherit a
+scalar parser bound. Unsupported private value datatypes and oversized scalar
+lexicals refuse before native execution. Interpreter capacity failures follow
+the holder refusal contract below. Exact public parameter matches retain their
+verifier-reconstructed key shortcut.
+
+`table::assert_canonicalized(input, out)` verifies a stable canonical permutation
+with exact multiplicity and complete metadata. The occurrence ordinals are
+computed from the rows; there is no private permutation index. Scan checks its
+canonical output directly against every source match and retains the first
+matching metadata payload. Projection and SELECT use the permutation verifier.
+Padding, output order and overflow remain part of each relation.
+
+`ops_core_expr::temporal_payload_for_class(key: Field, class: u8) -> Field`
+extracts the scalar word from a checked packed temporal key and checked class.
+Its bounded reconstruction enforces the header and zero tail. The original
+`temporal_payload(key)` byte-based helper remains available. Both keep the same
+suite representation; the class-aware bridge is also pinned to native keys.
+
+`table::assert_selection(input, selected, out)` verifies a complete stable
+subsequence with computed destination ranks and full payload equality. FILTER
+derives the selected flags from true, non-error predicates; inactive input rows
+remain excluded, and an undersized output refuses.
+
+A leading-column projection preserves the input’s canonical row order. It uses
+`table::assert_ordered` to bind each row and its complete payload directly. Other
+projections retain the stable canonical-permutation relation. Both paths check
+cardinality, padding and capacity.
+
+JOIN matches every compatible source pair to the first unused output occurrence
+of its binding, retaining source-pair order for equal identities. The full payload
+is bound at that occurrence. Complete pair coverage and complete output use
+preserve bag multiplicity; an undersized output refuses. All occurrence choices
+are computed inside the gadget.
+
+Plain-string equality classifies its operands from the authenticated datatype
+before value-key guards; identity-only comparison does not inspect unused keys.
+
+`Credential::trust_member` derives the signed issuer, proof verification method and
+verifying key. `authorization_path(trust_members)` obtains the canonical set and
+its membership path through the policy module’s shared builder. Generated envelope
+wiring is available through `codegen::generate_enveloped`; its private evidence
+contains raw fields, while sealed suite cells remain internal.
+
+`codegen::generate` selects the canonical envelope consumer. `generate_enveloped`
+is its explicit spelling. For suite-opening controls without the canonical dataset,
+use `generate_suite_fixture` with `prover_toml_suite_fixture` or
+`prover_toml_suite_fixture_revealed`; operator fixtures remain separate.
+`prover_toml_authenticated_with_envelope` consumes canonical trust-member paths at
+the stored issuer depth, including singleton paths. It renders empty private evidence.
+`prover_toml_enveloped` instead takes an `EnvelopeInput` containing typed policy,
+`EnvelopeWitness` and optional independently verified revealed inputs. The policy
+module owns canonical path construction. `Credential::canonical_issuer_root(depth)`
+checks the complete signed issuer/method/key member against its path.
+
+`Compiler::prove_with_envelope(request, credentials, vocabulary, salt, evidence, now)`
+accepts `EnvelopeWitness`: ordered `CredentialEvidence` slots, shared `HolderWitness`
+signatures and per-row `StatusWitness` paths. Existing `prove` passes empty evidence.
+The renderer derives lexical status/validity openings from signed properties;
+sealed suite cells never enter the ABI. `StatusWitness.depth` is the actual private
+bit-tree depth and must match the supplied sibling count before bounded padding.
+The shared bounded consumer binds that depth to the snapshot and path; active
+paths constrain unused siblings to zero. The public accepted-snapshot set depth
+is separate. Public policy, roots and signature mode come from the stored request.
+
+### Holder row bucket policy
+
+The public `tableRowBounds` vector gives one bucket per plan node in plan order.
+The plan hash commits to that ordered vector of compiled capacities. The holder
+policy matches the hash together with the request's exact `rows_per_table`
+limit. A request without `tableRowBounds` uses the uniform row limit. Both the
+native compiler and the Node package use the published catalogue by default.
+Native holders can replace it with `Compiler::with_bucket_policy`. Configure the
+policy independently of incoming requests and private inputs. Use
+`BucketPolicy::allow_plan` to register each approved plan with its row limit.
+`Compiler::holder_plan` checks a stored request, and both native proving entry
+points enforce the same check before compilation or witness generation. A miss
+returns `RowBucketsNotAllowed`. Verifier preparation and verification derive
+their plans from the verifier's stored request.
+
+Both native proving methods return `Error::EvaluationCapacity` on interpreter
+capacity failures. WebAssembly preparation and Node `prove` use the same
+`capacity refusal` message for every such failure. The holder can get the
+detailed reason through a local callback configured with
+`Compiler::with_capacity_diagnostics` or Node's `onCapacityDiagnostic` option.
+The Node callback can be async and may finish after `prove` rejects. Callback
+exceptions and promise rejections are discarded in the Node binding. Keep
+callback output local. The holder configures the callback outside the stored
+request.
+
+In a proven evaluation, each table's active rows fit both its bucket and the
+public row limit. This includes intermediate scan and join outputs and the
+tables evaluated for each outer binding of a correlated `EXISTS`. For repeated
+requests over the same private inputs and equivalent query evaluation, the
+smallest successful effective bound for a given table gives its tightest upper
+bound from those successes. When the same bound applies to several evaluations
+of a correlated table, it also bounds the largest cardinality across them.
+A generic capacity refusal covers row counts and other interpreter limits.
+When a refusal is known to come from a plan table's row bound, at least one
+such table exceeded its effective bound. If successes or other knowledge
+establish that every other table fits, the overflow gives a lower bound for
+the remaining table. For a correlated table, the lower bound applies to its maximum
+cardinality over the evaluated outer bindings. A policy refusal gives no row
+count information because the holder makes that decision before evaluation.
+The released answer omits intermediate cardinalities as separate fields.
+Approved requests can still disclose these bounds.
+
+### Closed graph fixtures
+
+`credential_graphs` supplies a separate research fixture adapter.
+`canonical_credentials` returns `Result`; propagate metadata-validation errors
+before assigning fixture ranks. Its graph evaluation requires canonical credential
+order and refuses an unsorted fixture. The canonical native method preserves the
+ordered slots selected by its request.
+
+`credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
+fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell
+relations. Canonical `codegen::generate` refuses that fixture profile and derives
+issuer authority through the envelope consumer. Suite fixture entry points are
+explicitly named; canonical closed-witness augmentation remains an integration
+item and does not establish target proof acceptance.
+
+For per-table fixture limits, lower a skeleton at the outer-row bound and call
+`plan_closed::with_row_bounds(plan, request_bounds, node_row_buckets)`. Supply a
+supported bucket for every node within the public ceiling. The plan hash commits
+each choice and the shared interpreter checks every table. Read
+`nodes()[i].output.capacity` for intermediate tables; the refined
+`capacity().rows_per_table` selects the public result ABI. EXISTS capture slots
+must match the left table's bucket. These choices come from the receiver's stored
+profile, independently of private cardinalities.
+
+Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
+uses `witness_closed::operator_prover_toml`, which includes private inverse maps
+and makes no credential-authentication claim. `evaluate_cells_for_request` keeps
+credential boundaries and request-scoped graph names; use the witness digest.
+`evaluate_for_request` is the complete-credential fixture evaluator. Value-read
+relations check every active candidate, including rejected NOT EXISTS rows and
+non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
+arithmetic keeps its capacity channel and refuses overflow.
+
+The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
+MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
+For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
+refuses a subquery that uses an outer variable without projecting it. `EXISTS
+capture in OPTIONAL right operand` refuses outer variable references in the
+right operand, including a filter the parser lifts into the join condition.
+Lexical openings remain profile-bounded. These operator interfaces are research
+grade and not externally audited; full target execution and proof evidence remain
+required for a whole-method claim.

@@ -15,7 +15,7 @@
 //! fails if a limit or a raw `Regex::new` appears in another N3 evaluator source.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::rc::Rc;
 
@@ -68,6 +68,45 @@ impl<T> Bounded<T> {
 /// Where [`settle`] records a cut.
 pub(crate) trait Sink {
     fn record(&self, why: &'static str);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline(&self) {
+        self.record("forward closure deadline elapsed");
+    }
+}
+
+/// Typed cause recorded beside a closure refusal message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CutKind {
+    #[cfg(not(target_arch = "wasm32"))]
+    Deadline,
+    TotalJoinRows,
+    JoinRows,
+    #[cfg(feature = "compiled-rules")]
+    Facts,
+    #[cfg(feature = "compiled-rules")]
+    Rounds,
+    TermBytes,
+    Other,
+}
+
+/// Compose per-closure caps with the running ledger, enabling real join counting.
+#[cfg(feature = "compiled-rules")]
+pub(crate) fn metered_limits(mut limits: ClosureLimits, joins: usize, facts: usize) -> ClosureLimits {
+    limits.max_total_join_rows = limits.max_total_join_rows.min(joins).min(usize::MAX - 1);
+    limits.max_facts = limits.max_facts.min(facts);
+    limits
+}
+
+/// Render the caller's round refusal, even when the ledger narrowed its fact cap.
+/// The message includes both caller limits, even when only rounds caused the refusal.
+#[cfg(feature = "compiled-rules")]
+pub(crate) fn rounds_error(limits: ClosureLimits) -> String {
+    format!(
+        "n3: {CLOSURE_CUT} ({} rounds, {} facts) before reaching a fixpoint: \
+             the rules keep deriving new facts (raise ClosureLimits to allow more)",
+        limits.max_rounds, limits.max_facts
+    )
 }
 
 /// A run's cut record: the first reason any search of the run was cut short. Every part
@@ -76,7 +115,8 @@ pub(crate) trait Sink {
 /// The record also carries the run's [`ClosureLimits`], so every forward closure of the
 /// run (nested ones included) gets the allowance its entry point was given, the run's
 /// stack allowance ([`RUN_STACK`]), so one allowance is shared by every level, and the
-/// run's refusal: the error of the first term refused for its size ([`derived_term`]),
+/// run's refusal: the error of the first term refused for its size ([`derived_term`])
+/// or resolved depth ([`substitute_resolved`]),
 /// which fails every closure of the run that sees it.
 ///
 /// The fields are private and there is no `Default`: the only ways to make a fresh record
@@ -86,7 +126,7 @@ pub(crate) trait Sink {
 #[derive(Clone)]
 pub(crate) struct Truncation {
     cut: Rc<Cell<Option<&'static str>>>,
-    refusal: Rc<RefCell<Option<String>>>,
+    refusal: Rc<RefCell<Option<(CutKind, String)>>>,
     limits: ClosureLimits,
     /// Units of the run's stack allowance held by steps in progress ([`RUN_STACK`]).
     stack: Rc<Cell<usize>>,
@@ -118,20 +158,64 @@ impl Truncation {
         self.cut.get()
     }
 
-    /// The error of the first term the run refused for its size, if any: every closure of
+    /// The error of the first term the run refused for its size or resolved depth: every closure of
     /// the run that ends after it fails with it.
     pub(crate) fn refusal(&self) -> Option<String> {
-        self.refusal.borrow().clone()
+        self.refusal
+            .borrow()
+            .as_ref()
+            .map(|(_, message)| message.clone())
     }
 
     /// Refuse the run with `error` (the first refusal is kept) and record the cut.
-    fn refuse(&self, error: impl FnOnce() -> String) {
-        self.refusal.borrow_mut().get_or_insert_with(error);
+    fn refuse(&self, kind: CutKind, error: impl FnOnce() -> String) {
+        self.refusal
+            .borrow_mut()
+            .get_or_insert_with(|| (kind, error()));
         self.record(CLOSURE_CUT);
     }
 }
 
+impl Truncation {
+    #[cfg(feature = "compiled-rules")]
+    pub(crate) fn kind(&self) -> Option<CutKind> {
+        self.refusal
+            .borrow()
+            .as_ref()
+            .map(|(kind, _)| *kind)
+            .or_else(|| self.cut.get().map(|_| CutKind::Other))
+    }
+
+    // The compiled adapter classifies ClosureRounds at its typed call sites;
+    // ClosureRounds itself remains shared with the text/counting engines.
+    #[cfg(feature = "compiled-rules")]
+    #[cold]
+    pub(crate) fn classify(&self, kind: CutKind, message: &str) {
+        self.refuse(kind, || message.to_owned());
+    }
+
+    #[cfg(feature = "compiled-rules")]
+    #[cold]
+    pub(crate) fn classify_round(&self, rounds: usize, message: &str) {
+        self.classify(
+            if rounds >= self.limits.max_rounds {
+                CutKind::Rounds
+            } else {
+                CutKind::Facts
+            },
+            message,
+        );
+    }
+}
+
 impl Sink for Truncation {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn deadline(&self) {
+        self.refuse(CutKind::Deadline, || {
+            "n3: forward closure deadline elapsed".into()
+        });
+    }
+
     fn record(&self, why: &'static str) {
         if self.cut.get().is_none() {
             self.cut.set(Some(why));
@@ -368,6 +452,9 @@ const CLOSURE_TERM_BYTES: usize = 16 << 20;
 /// Default [`ClosureLimits::max_join_rows`] (GH #6938): unbounded, so a closure accepted
 /// before the allowance existed is still accepted. A caller opts in by setting a limit.
 const CLOSURE_JOIN_ROWS: usize = usize::MAX;
+/// Default [`ClosureLimits::max_total_join_rows`]: unbounded, for the same reason the
+/// per-round default is. A caller opts in by setting a limit.
+const CLOSURE_TOTAL_JOIN_ROWS: usize = usize::MAX;
 
 /// Why a forward closure was stopped by its [`ClosureLimits`].
 const CLOSURE_CUT: &str = "forward closure limit exceeded";
@@ -405,6 +492,13 @@ const CLOSURE_CUT: &str = "forward closure limit exceeded";
 /// Substitution is sized because the raw substitution functions are private to this
 /// module; the guard test `substitution_goes_through_the_bounded_module` is a lexical
 /// tripwire for a crate-internal copy, not the guarantee.
+///
+/// `max_total_join_rows` bounds the SAME rows and firings over all rounds of one closure,
+/// charged once and never refilled. Because the per-round allowance is refilled each round,
+/// `max_join_rows` alone bounds a closure's work only as `max_join_rows × max_rounds`; a
+/// caller that needs the whole closure's work bounded sets this one as well. The two
+/// compose — whichever is reached first refuses the run, each naming itself — and it is
+/// unbounded by default, so it changes nothing for a caller that does not set it.
 ///
 /// `max_join_rows` (GH #6938) bounds the transient work of one round: the binding rows its
 /// premise joins produce and the times its rules fire. Without it their number grows with
@@ -523,17 +617,36 @@ pub struct ClosureLimits {
     /// conclusion triple a rule instantiates (see the type's docs for exactly what is
     /// charged and when). Default unbounded (`usize::MAX`): set a limit to opt in.
     pub max_join_rows: usize,
+    /// The same rows and firings `max_join_rows` counts, but summed over ALL rounds of one
+    /// forward closure instead of one round: the total transient work the closure may do.
+    ///
+    /// `max_join_rows` alone bounds a closure's work only as the product of itself and
+    /// `max_rounds`, because each round gets its per-round allowance afresh; a closure that
+    /// stays just under the per-round limit for many rounds can therefore do far more work
+    /// than either number suggests. This one is charged once and never refilled, so it is
+    /// the whole closure's budget. The two compose: whichever is reached first refuses the
+    /// run, each naming itself. Default unbounded (`usize::MAX`): set a limit to opt in, and
+    /// a closure accepted before this field existed is still accepted.
+    ///
+    /// A nested closure gets its own total afresh, as it does its rounds and its per-round
+    /// allowance.
+    pub max_total_join_rows: usize,
+    /// Optional absolute deadline, sampled once at the start of each closure round.
+    /// Default `None`; ignored on wasm32. Nested closures inherit this deadline.
+    pub deadline: Option<std::time::Instant>,
 }
 
 impl Default for ClosureLimits {
-    /// 1,000,000 rounds, 50,000,000 facts, 16 MiB per derived term and unbounded join rows
-    /// per round.
+    /// 1,000,000 rounds, 50,000,000 facts, 16 MiB per derived term, and unbounded join rows
+    /// both per round and in total.
     fn default() -> Self {
         ClosureLimits {
             max_rounds: CLOSURE_ROUNDS,
             max_facts: CLOSURE_FACTS,
             max_term_bytes: CLOSURE_TERM_BYTES,
             max_join_rows: CLOSURE_JOIN_ROWS,
+            max_total_join_rows: CLOSURE_TOTAL_JOIN_ROWS,
+            deadline: None,
         }
     }
 }
@@ -553,8 +666,12 @@ impl Default for ClosureLimits {
 pub(crate) struct JoinWork {
     left: Cell<usize>,
     limit: usize,
+    /// What is left of the whole closure's total ([`ClosureLimits::max_total_join_rows`]) —
+    /// charged alongside `left` and NEVER refilled by [`JoinWork::round`].
+    total_left: Cell<usize>,
+    total_limit: usize,
     spent: Cell<bool>,
-    /// The limit is the unbounded sentinel: charges are not counted.
+    /// Both limits are the unbounded sentinel: charges are not counted.
     unbounded: bool,
 }
 
@@ -562,26 +679,48 @@ impl JoinWork {
     /// The allowance of one round of a closure of the run `run`.
     pub(crate) fn forward(run: &Truncation) -> JoinWork {
         let limit = run.limits.max_join_rows;
+        let total_limit = run.limits.max_total_join_rows;
         JoinWork {
             left: Cell::new(limit),
             limit,
+            total_left: Cell::new(total_limit),
+            total_limit,
             spent: Cell::new(false),
-            unbounded: limit == usize::MAX,
+            unbounded: limit == usize::MAX && total_limit == usize::MAX,
         }
     }
 
-    /// A new round: the full allowance again, unless it was spent.
+    /// A new round: the full PER-ROUND allowance again, unless it was spent. The closure's
+    /// total is not refilled — that is what makes it a total.
     pub(crate) fn round(&self) {
         if !self.spent.get() {
             self.left.set(self.limit);
         }
     }
 
-    /// The join kernel's view of the rows the round may still produce.
+    /// The join kernel's view of the rows the round may still produce: whichever of the
+    /// round's allowance and the closure's remaining total is smaller.
     #[cfg(feature = "compiled-rules")]
     pub(crate) fn kernel_view(&self) -> RowsLeft {
         // Unbounded: `rows > usize::MAX` never holds, so the kernel never stops.
-        RowsLeft(if self.unbounded { usize::MAX } else { self.left.get() })
+        RowsLeft(if self.unbounded {
+            usize::MAX
+        } else {
+            self.left.get().min(self.total_left.get())
+        })
+    }
+
+    /// The rows and firings this closure has charged so far, or `None` when
+    /// [`ClosureLimits::max_total_join_rows`] is the unbounded sentinel and nothing is
+    /// counted at all. Read after a closure has run, to report what it spent; it is
+    /// meaningless once the allowance has been [exceeded](JoinWork::exceeded), which
+    /// zeroes what is left.
+    #[cfg(feature = "compiled-rules")]
+    pub(crate) fn charged(&self) -> Option<usize> {
+        if self.total_limit == usize::MAX {
+            return None;
+        }
+        Some(self.total_limit - self.total_left.get())
     }
 
     /// Charge `n` rows or firings about to be stored: `true` when the round's allowance
@@ -592,31 +731,57 @@ impl JoinWork {
         if self.unbounded {
             return true;
         }
-        match self.left.get().checked_sub(n) {
-            Some(left) => {
+        // Both allowances are charged, and neither is debited unless both cover `n`.
+        match (
+            self.left.get().checked_sub(n),
+            self.total_left.get().checked_sub(n),
+        ) {
+            (Some(left), Some(total_left)) => {
                 self.left.set(left);
+                self.total_left.set(total_left);
                 true
             }
-            None => {
-                self.exceeded(run);
+            (round_left, _) => {
+                self.exceeded(run, round_left.is_some());
                 false
             }
         }
     }
 
+    /// Refuse the run: `total` says the CLOSURE's total was what it reached (the round's
+    /// allowance still covered the charge), so the error names the limit that was actually
+    /// spent.
     #[cold]
-    fn exceeded(&self, run: &Truncation) {
+    fn exceeded(&self, run: &Truncation, total: bool) {
         self.left.set(0);
+        self.total_left.set(0);
         self.spent.set(true);
         let limit = self.limit;
-        run.refuse(|| {
-            format!(
-                "n3: {CLOSURE_CUT}: one round's premise joins and rule firings would \
-                 produce more than max_join_rows ({limit}) binding rows: the rules join \
-                 patterns whose matches multiply (raise ClosureLimits::max_join_rows to \
-                 allow more)"
-            )
-        });
+        let total_limit = self.total_limit;
+        run.refuse(
+            if total {
+                CutKind::TotalJoinRows
+            } else {
+                CutKind::JoinRows
+            },
+            move || {
+                if total {
+                    format!(
+                        "n3: {CLOSURE_CUT}: the closure's premise joins and rule firings would \
+                     produce more than max_total_join_rows ({total_limit}) binding rows over \
+                     all its rounds: the rules keep joining patterns whose matches multiply \
+                     (raise ClosureLimits::max_total_join_rows to allow more)"
+                    )
+                } else {
+                    format!(
+                        "n3: {CLOSURE_CUT}: one round's premise joins and rule firings would \
+                     produce more than max_join_rows ({limit}) binding rows: the rules join \
+                     patterns whose matches multiply (raise ClosureLimits::max_join_rows to \
+                     allow more)"
+                    )
+                }
+            },
+        );
     }
 }
 
@@ -627,12 +792,20 @@ pub(crate) const TERM_NODE_BYTES: usize = std::mem::size_of::<Term>();
 /// of its strings plus [`TERM_NODE_BYTES`] per node, through nested lists, formulas and
 /// quoted triples (walked with an explicit stack, so a deep term cannot overflow it).
 pub(crate) fn term_bytes(t: &Term) -> usize {
+    term_bytes_with(t, || {})
+}
+
+/// [`term_bytes`], calling `on_blank` once for each blank-node occurrence it walks.
+pub(crate) fn term_bytes_with(t: &Term, mut on_blank: impl FnMut()) -> usize {
     let flat = |t: &Term| match t {
         Term::Iri(s) | Term::Blank(s) | Term::Var(s) => Some(s.len()),
         Term::Lit(v, dt, lang) => Some(v.len() + dt.len() + lang.as_ref().map_or(0, String::len)),
         Term::Formula(_) | Term::List(_) | Term::Triple(_) => None,
     };
     if let Some(n) = flat(t) {
+        if matches!(t, Term::Blank(_)) {
+            on_blank();
+        }
         return n.saturating_add(TERM_NODE_BYTES);
     }
     let mut total = 0usize;
@@ -643,7 +816,12 @@ pub(crate) fn term_bytes(t: &Term) -> usize {
             Term::Formula(ts) => stack.extend(ts.iter().flatten()),
             Term::List(ms) => stack.extend(ms),
             Term::Triple(b) => stack.extend(b.iter()),
-            leaf => total = total.saturating_add(flat(leaf).unwrap_or(0)),
+            leaf => {
+                if matches!(leaf, Term::Blank(_)) {
+                    on_blank();
+                }
+                total = total.saturating_add(flat(leaf).unwrap_or(0));
+            }
         }
     }
     total
@@ -692,7 +870,7 @@ pub(crate) fn derived_term(
     if size <= limit {
         return Bounded::complete(false);
     }
-    run.refuse(|| {
+    run.refuse(CutKind::TermBytes, || {
         format!(
             "n3: {CLOSURE_CUT}: {what} would be a term of about {size} bytes, over \
              max_term_bytes ({limit}): the rules build ever larger terms (raise \
@@ -702,15 +880,35 @@ pub(crate) fn derived_term(
     Bounded::cut(true, CLOSURE_CUT)
 }
 
+/// What a substitution has to offer the term-building helpers below: the term a variable is
+/// bound to, if it is bound.
+///
+/// Two substitutions implement it, and the helpers size and build the same terms for either.
+/// The text engine's [`super::Binding`] keys itself by an `Rc<str>`, so copying a
+/// substitution — which its backward proof search does per candidate site and per solution —
+/// does not allocate a name per entry (GH #7080). The incremental counting engine carries a
+/// plain `FxHashMap<String, Term>` and is left as it is. Both answer this one question, and
+/// that is all these helpers ask of a substitution.
+pub(crate) trait Subst {
+    /// What `v` is bound to, or `None`.
+    fn bound(&self, v: &str) -> Option<&Term>;
+}
+
+impl<S: BuildHasher> Subst for HashMap<String, Term, S> {
+    fn bound(&self, v: &str) -> Option<&Term> {
+        self.get(v)
+    }
+}
+
 /// The [`term_bytes`] of `t` with `b`'s bindings substituted, as [`substitute`] (or, with
 /// `deep`, [`substitute_deep`], through quoted formulae) would build it, read from the
 /// borrowed terms without building anything.
-pub(crate) fn resolved_bytes<S: BuildHasher>(t: &Term, b: &HashMap<String, Term, S>, deep: bool) -> usize {
+pub(crate) fn resolved_bytes<B: Subst + ?Sized>(t: &Term, b: &B, deep: bool) -> usize {
     let all = |ts: &mut dyn Iterator<Item = &Term>| {
         ts.fold(TERM_NODE_BYTES, |n, m| n.saturating_add(resolved_bytes(m, b, deep)))
     };
     match t {
-        Term::Var(v) => term_bytes(b.get(v).unwrap_or(t)),
+        Term::Var(v) => term_bytes(b.bound(v).unwrap_or(t)),
         Term::List(ms) => all(&mut ms.iter()),
         Term::Triple(tr) => all(&mut tr.iter()),
         Term::Formula(ts) if deep => all(&mut ts.iter().flatten()),
@@ -758,9 +956,9 @@ impl std::fmt::Display for Substituted {
 /// atom is one copy of an existing term and is not sized. `tests/n3_bounded_discipline.rs`
 /// fails if an N3 evaluator substitutes any other way.
 #[inline]
-pub(crate) fn substitute<S: BuildHasher>(
+pub(crate) fn substitute<B: Subst + ?Sized>(
     t: &Term,
-    b: &HashMap<String, Term, S>,
+    b: &B,
     run: &Truncation,
 ) -> Option<Term> {
     match t {
@@ -772,9 +970,16 @@ pub(crate) fn substitute<S: BuildHasher>(
 /// [`substitute`], also substituting inside quoted formulae (a conclusion's
 /// instantiation): a variable left inside a formula after substitution is the formula's
 /// own.
-#[inline]
-pub(crate) fn substitute_deep(t: &Term, b: &super::Binding, run: &Truncation) -> Option<Term> {
+#[inline(always)]
+pub(crate) fn substitute_deep<B: Subst + ?Sized>(
+    t: &Term,
+    b: &B,
+    run: &Truncation,
+) -> Option<Term> {
     match t {
+        // A root variable copies one opaque value. Keep ordinary conclusion slots
+        // out of the recursive generic walk.
+        Term::Var(v) => Some(b.bound(v).cloned().unwrap_or_else(|| t.clone())),
         Term::List(_) | Term::Triple(_) | Term::Formula(_) if compound_refused(t, b, run, true) => {
             None
         }
@@ -782,13 +987,256 @@ pub(crate) fn substitute_deep(t: &Term, b: &super::Binding, run: &Truncation) ->
     }
 }
 
+/// Size the fully resolved unfolding before building it. Shared bound values form a
+/// DAG whose unfolding can grow exponentially, so each (address, alias fuel, depth room)
+/// is memoized. Fuel counts only binding hops; containers spend structural depth room.
+/// Different paths can reach a value with different allowances, and must not reuse a
+/// measurement made with more room. Default SipHash protects these input-derived keys.
+fn resolved_bytes_deep<B: Subst + ?Sized>(
+    t: &Term,
+    b: &B,
+    fuel: usize,
+    room: usize,
+    open: &mut HashSet<*const Term>,
+    memo: &mut HashMap<(*const Term, usize, usize), usize>,
+) -> Option<usize> {
+    let all = |ts: &mut dyn Iterator<Item = &Term>, open: &mut HashSet<*const Term>, memo: &mut _| {
+        let below = room.checked_sub(1)?;
+        let mut n = TERM_NODE_BYTES;
+        for m in ts {
+            n = n.saturating_add(resolved_bytes_deep(m, b, fuel, below, open, memo)?);
+        }
+        Some(n)
+    };
+    match t {
+        Term::Var(v) => match b.bound(v) {
+            Some(val) => {
+                if super::mentions_var(val, &|n| n == v) {
+                    return fits(val, room).then(|| term_bytes(val));
+                }
+                let at: *const Term = val;
+                if open.contains(&at) {
+                    return Some(term_bytes(t));
+                }
+                debug_assert!(fuel > 0, "a binding path cannot exceed the binding length");
+                let fuel = fuel.saturating_sub(1);
+                let key = (at, fuel, room);
+                if let Some(n) = memo.get(&key) {
+                    return Some(*n);
+                }
+                open.insert(at);
+                let n = resolved_bytes_deep(val, b, fuel, room, open, memo);
+                open.remove(&at);
+                let n = n?;
+                memo.insert(key, n);
+                Some(n)
+            }
+            None => Some(term_bytes(t)),
+        },
+        Term::List(ms) => all(&mut ms.iter(), open, memo),
+        Term::Triple(tr) => all(&mut tr.iter(), open, memo),
+        Term::Formula(ts) => all(&mut ts.iter().flatten(), open, memo),
+        _ => Some(term_bytes(t)),
+    }
+}
+
+/// Resolve inside landed values, after checking both the unfolding's size and depth.
+/// `fuel` is the binding length plus one, enough for every acyclic binding path.
+/// Exhausted structural depth refuses the run explicitly, including positive-only rules.
+pub(crate) fn substitute_resolved<B: Subst + ?Sized>(
+    t: &Term,
+    b: &B,
+    fuel: usize,
+    run: &Truncation,
+) -> Option<Term> {
+    let Some(bytes) = resolved_bytes_deep(
+        t,
+        b,
+        fuel,
+        run.term_depth.get(),
+        &mut HashSet::new(),
+        &mut HashMap::new(),
+    ) else {
+        run.refuse(CutKind::Other, || format!(
+            "n3: backward projection exceeded the term-depth limit (allowance: {} nested containers)",
+            run.term_depth.get(),
+        ));
+        return None;
+    };
+    if substituted_refused(run, bytes) {
+        return None;
+    }
+    Some(apply_resolved(t, b, fuel, &mut HashSet::new()))
+}
+
+/// Backward goal `g` with every variable resolved to the END of its binding chain in `b`
+/// ([`super::walk`]), through list members, quoted triples AND quoted formulas. A
+/// formula's OWN variables are not bound in `b`, so they are left as they are; what this
+/// resolves inside one is a variable the CALLER bound, which the proof can read (a
+/// `log:includes` premise walks into a quoted formula through the caller's binding, which
+/// `backward_prove` hands the proof whole), so two goals that differ only there derive
+/// different values and must not share a name.
+///
+/// This, and not [`substitute`], is what a goal's IDENTITY is built from. Substitution
+/// follows ONE binding, while the unification that resolves a goal
+/// ([`super::unify_walked`]) follows the whole chain, so two goals unification tells
+/// apart can substitute alike: a repeated goal variable (`{ (?t ?t) :outer ?f }`) aliases
+/// one renamed variable to another, and the two goals then differ only past that one
+/// binding. Naming both with one identity merges their answers and loses a row
+/// (GH #6844).
+///
+/// A variable whose expansion this is already INSIDE is left as it is: a formula bound to
+/// `?x` may itself name `?x` (`:s :p { ?x :q ?x }`, where the query binds `?x` to that
+/// formula), and that occurrence is the formula's OWN name, not the caller's binding of
+/// it. Resolving it would walk back into the same formula at every occurrence, round and
+/// round until the depth room ran out, which refused the goal and dropped the answer
+/// (GH #6844 review round 5). An occurs check on the walk stack stops that at the first
+/// re-entry, and it terminates for every binding: there are finitely many names, so an
+/// endless walk would have to expand one of them twice.
+///
+/// `None`, with the cut recorded, past the run's term allowance: its depth limit bounds
+/// the levels this recurses (as [`generated`] bounds what evaluation keeps) and each TERM
+/// it builds is charged against its size limit ([`substituted_refused`]), which is a
+/// per-term limit, so the three terms of an atom are counted apart as [`substitute`]
+/// counts them. A goal that has no identity cannot be named, so `backward_prove` fails
+/// the run on it rather than return an empty proof, which would read as "not provable".
+///
+/// The OWNING form, which is what this module's tests pin the walk through; the evaluation
+/// itself goes through [`walked_atom_cow`], of which this is a clone of each term.
+#[cfg(test)]
+pub(crate) fn walked_atom(
+    g: &[Term; 3],
+    b: &super::Binding,
+    run: &Truncation,
+) -> Option<[Term; 3]> {
+    walked_atom_cow(g, b, run).map(|ts| ts.map(std::borrow::Cow::into_owned))
+}
+
+/// [`walked_atom`] without copying the terms it did not have to build: each term comes back
+/// BORROWED when the walk left it as it found it (a leaf, resolved or not — which is every
+/// term of an ordinary goal) and OWNED only where a compound was rebuilt member by member.
+///
+/// [`walked_atom`] is this plus a clone of each, and is what a caller that needs the atom
+/// itself uses. A caller that only READS the walked goal — building its canonical key, which
+/// is all `backward_prove` wants it for — takes this instead, because cloning three terms
+/// per goal of the proof search was a per-goal allocation GH #7095 added for nothing
+/// (GH #6844 follow-up). One walk, one set of refusals: there is no second implementation of
+/// the walk to drift from this one.
+pub(crate) fn walked_atom_cow<'a>(
+    g: &'a [Term; 3],
+    b: &'a super::Binding,
+    run: &Truncation,
+) -> Option<[std::borrow::Cow<'a, Term>; 3]> {
+    let room = run.term_depth.get();
+    // One byte counter PER TERM: `max_term_bytes` bounds one term, so three terms that are
+    // each admissible on their own must not refuse the atom by their sum. The occurs-check
+    // stack is per term too: it holds the variables THIS term's walk is inside.
+    let walk_term = |t: &'a Term| walked(t, b, run, room, &mut 0usize, &mut Vec::new());
+    Some([walk_term(&g[0])?, walk_term(&g[1])?, walk_term(&g[2])?])
+}
+
+/// One term of [`walked_atom`], `room` levels of nesting and `spent` bytes of the atom's
+/// allowance in, with `open` naming the variables whose expansion this walk is inside.
+/// Private: callers go through [`walked_atom`].
+fn walked<'a>(
+    t: &'a Term,
+    b: &'a super::Binding,
+    run: &Truncation,
+    room: usize,
+    spent: &mut usize,
+    open: &mut Vec<&'a str>,
+) -> Option<std::borrow::Cow<'a, Term>> {
+    // The occurs check: a variable this walk is already inside the expansion of is the
+    // formula's own name and stays as it is.
+    let own = matches!(t, Term::Var(v) if open.iter().any(|o| *o == v));
+    // BORROWED ([`super::walk_ref`]): the resolved term is only read here, and a compound is
+    // rebuilt member by member below, so cloning it first deep-copied a formula or a list
+    // that was then thrown away (GH #6844 follow-up).
+    let resolved: &Term = if own { t } else { super::walk_ref(t, b) };
+    let compound = matches!(resolved, Term::List(_) | Term::Triple(_) | Term::Formula(_));
+    // A compound is charged for its own node here and for its members as they resolve; a
+    // leaf is charged for all of itself at once.
+    let node = if compound { TERM_NODE_BYTES } else { term_bytes(resolved) };
+    *spent = spent.saturating_add(node);
+    if substituted_refused(run, *spent) {
+        return None;
+    }
+    // Only a compound descends, so only a compound needs room to descend INTO, and only a
+    // compound may take a level off `room`: a leaf resolved at the boundary (`room` 0) is
+    // returned, not refused and not counted (which would underflow).
+    if !compound {
+        return Some(std::borrow::Cow::Borrowed(resolved));
+    }
+    if room == 0 {
+        return settle(run, Bounded::cut(None, TERM_DEPTH_CUT));
+    }
+    // Descending into the value of a variable: that variable is OPEN for the walk below,
+    // so an occurrence of it inside its own value is left alone by the check above. Popped
+    // after, and a refusal below abandons the whole atom, so the stack is never read again.
+    // `&str`, not an owned `String`: the name lives in `t`, which outlives this walk, so
+    // the occurs-check stack no longer copies a variable name per descent.
+    let expanded = match t {
+        Term::Var(v) if !own => {
+            open.push(v.as_str());
+            true
+        }
+        _ => false,
+    };
+    let out = walked_members(resolved, b, run, room - 1, spent, open).map(std::borrow::Cow::Owned);
+    if expanded {
+        open.pop();
+    }
+    out
+}
+
+/// The members of compound `resolved`, each walked with `inner` levels of room left: the
+/// descending half of [`walked`], split out so its caller can pop the occurs-check stack
+/// on every path out of it.
+fn walked_members<'a>(
+    resolved: &'a Term,
+    b: &'a super::Binding,
+    run: &Truncation,
+    inner: usize,
+    spent: &mut usize,
+    open: &mut Vec<&'a str>,
+) -> Option<Term> {
+    Some(match resolved {
+        Term::List(ms) => {
+            let mut out = Vec::with_capacity(ms.len());
+            for m in ms {
+                out.push(walked(m, b, run, inner, spent, open)?.into_owned());
+            }
+            Term::List(out)
+        }
+        Term::Triple(tr) => Term::Triple(Box::new([
+            walked(&tr[0], b, run, inner, spent, open)?.into_owned(),
+            walked(&tr[1], b, run, inner, spent, open)?.into_owned(),
+            walked(&tr[2], b, run, inner, spent, open)?.into_owned(),
+        ])),
+        Term::Formula(ts) => {
+            let mut out = Vec::with_capacity(ts.len());
+            for r in ts {
+                out.push([
+                    walked(&r[0], b, run, inner, spent, open)?.into_owned(),
+                    walked(&r[1], b, run, inner, spent, open)?.into_owned(),
+                    walked(&r[2], b, run, inner, spent, open)?.into_owned(),
+                ]);
+            }
+            Term::Formula(out)
+        }
+        // Not reachable: only a compound descends here. Cloned rather than moved now that
+        // the compound is borrowed, which costs nothing on a path nothing takes.
+        other => other.clone(),
+    })
+}
+
 /// Whether compound `t`, substituted under `b`, is past the run's term-size limit
 /// (sized from the borrowed terms; the cut and the run's refusal are recorded). Kept out
 /// of line: a variable or atom, the common case, never reaches it.
 #[inline(never)]
-fn compound_refused<S: BuildHasher>(
+fn compound_refused<B: Subst + ?Sized>(
     t: &Term,
-    b: &HashMap<String, Term, S>,
+    b: &B,
     run: &Truncation,
     deep: bool,
 ) -> bool {
@@ -845,9 +1293,9 @@ pub(crate) fn dict_term_bytes(dict: &sparq_core::dict::Dict, id: sparq_core::dic
 /// Substitute bound variables in `t` (recursing into list members and quoted triples);
 /// returns the term (possibly still containing free vars). Private: callers go through
 /// [`substitute`].
-fn apply<S: BuildHasher>(t: &Term, b: &HashMap<String, Term, S>) -> Term {
+fn apply<B: Subst + ?Sized>(t: &Term, b: &B) -> Term {
     match t {
-        Term::Var(v) => b.get(v).cloned().unwrap_or_else(|| t.clone()),
+        Term::Var(v) => b.bound(v).cloned().unwrap_or_else(|| t.clone()),
         Term::List(ms) => Term::List(ms.iter().map(|m| apply(m, b)).collect()),
         Term::Triple(tr) => {
             Term::Triple(Box::new([apply(&tr[0], b), apply(&tr[1], b), apply(&tr[2], b)]))
@@ -858,9 +1306,10 @@ fn apply<S: BuildHasher>(t: &Term, b: &HashMap<String, Term, S>) -> Term {
 
 /// [`apply`] through quoted formulae too. Private: callers go through
 /// [`substitute_deep`].
-fn apply_deep(t: &Term, b: &super::Binding) -> Term {
+#[inline]
+fn apply_deep<B: Subst + ?Sized>(t: &Term, b: &B) -> Term {
     match t {
-        Term::Var(v) => match b.get(v) {
+        Term::Var(v) => match b.bound(v) {
             Some(val) => val.clone(),
             None => t.clone(),
         },
@@ -874,6 +1323,77 @@ fn apply_deep(t: &Term, b: &super::Binding) -> Term {
             apply_deep(&tr[0], b),
             apply_deep(&tr[1], b),
             apply_deep(&tr[2], b),
+        ])),
+        _ => t.clone(),
+    }
+}
+
+/// [`apply_deep`], and then INTO whatever each variable landed on.
+///
+/// A term a substitution binds a variable to can itself hold variables the same substitution
+/// binds. [`apply_deep`] clones such a value and stops, which left them behind:
+/// `{ ?s :pat { ?l :p :b } } <= { ( { ?y :q :r } ) list:member ?l . ?s :val ?y }` returned
+/// `{ { ?__bw<n>.y :q :r } :p :b }` with `?y` bound to its value all along (GH #6943).
+///
+/// This is NOT what ordinary substitution should do — a quoted formula is a value, and a
+/// formula a caller passes in has to come back as the caller wrote it, which is why
+/// [`apply_deep`] stops where it does. The projection of a backward proof uses the
+/// resolving form to instantiate what the proof itself produced, through
+/// [`substitute_resolved`]. Arriving patterns use ordinary deep substitution and stop
+/// at the value their chain reaches.
+///
+/// `fuel` bounds binding hops only. Structural depth was checked by the sizing walk
+/// before building. `open` holds the bound values currently being expanded: re-entering
+/// one leaves the variable unresolved, and a direct self-reference clones its value once,
+/// as ordinary deep substitution does.
+fn apply_resolved<B: Subst + ?Sized>(
+    t: &Term,
+    b: &B,
+    fuel: usize,
+    open: &mut HashSet<*const Term>,
+) -> Term {
+    match t {
+        Term::Var(v) => match b.bound(v) {
+            Some(val) => {
+                // Occurs check: a value that mentions the very variable it is bound to is an
+                // infinite term, and expanding it once more only renders one more level of
+                // it. Take it as it stands, which is the term [`apply_deep`] produces.
+                if super::mentions_var(val, &|n| n == v) {
+                    return val.clone();
+                }
+                let at: *const Term = val;
+                if open.contains(&at) {
+                    // Already being resolved further up: this is a cycle through the
+                    // substitution. Leave the VARIABLE as it stands rather than expanding
+                    // the value once more, which is what [`apply_deep`] does and so keeps a
+                    // cyclic binding rendering exactly as it did before.
+                    return t.clone();
+                }
+                open.insert(at);
+                let out = apply_resolved(val, b, fuel.saturating_sub(1), open);
+                open.remove(&at);
+                out
+            }
+            None => t.clone(),
+        },
+        Term::List(ms) => {
+            Term::List(ms.iter().map(|m| apply_resolved(m, b, fuel, open)).collect())
+        }
+        Term::Formula(ts) => Term::Formula(
+            ts.iter()
+                .map(|r| {
+                    [
+                        apply_resolved(&r[0], b, fuel, open),
+                        apply_resolved(&r[1], b, fuel, open),
+                        apply_resolved(&r[2], b, fuel, open),
+                    ]
+                })
+                .collect(),
+        ),
+        Term::Triple(tr) => Term::Triple(Box::new([
+            apply_resolved(&tr[0], b, fuel, open),
+            apply_resolved(&tr[1], b, fuel, open),
+            apply_resolved(&tr[2], b, fuel, open),
         ])),
         _ => t.clone(),
     }
@@ -912,6 +1432,15 @@ impl ClosureRounds {
     /// negation gate refuses to read it) and the closure fails with an error, so no
     /// caller takes the truncated fact set for a fixpoint.
     pub(crate) fn round(&mut self, facts: usize, cuts: &impl Sink) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .limits
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            cuts.deadline();
+            return Err("n3: forward closure deadline elapsed".into());
+        }
         match self.left.checked_sub(1) {
             Some(left) if facts <= self.limits.max_facts => {
                 self.left = left;
@@ -961,6 +1490,52 @@ pub(crate) fn runtime_docs() -> usize {
         return n;
     }
     RUNTIME_DOCS
+}
+
+/// Why a run was stopped by [`proof_nodes`].
+const PROOF_NODES_CUT: &str = "backward proof-node limit exceeded";
+
+/// Distinct backward proof-tree nodes, and distinct string identities their keys are built
+/// from, that one top-level run may register (`run_shared::RunShared::node` /
+/// `intern`). The run keeps a constant-size entry per node, and a goal's or a nested
+/// formula's canonical key per identity, so this bounds those tables; the one that would be
+/// too many fails the run ([`proof_nodes_exceeded`]).
+///
+/// It is **[`ClosureLimits::max_join_rows`] × [`ClosureLimits::max_rounds`]**, with the
+/// units stated honestly: `max_join_rows` bounds ONE ROUND's rows and firings, while these
+/// tables accumulate over every round of the run, so the run-wide figure comparable to them
+/// is the per-round allowance times the rounds the run may take. Charging the per-round
+/// number alone conflated the two and refused a program a default-limits run answers (a
+/// document with many `<=` sites and a few hundred subjects reaches a few thousand
+/// registrations). No new field on `ClosureLimits`, which is public and built with struct
+/// literals.
+///
+/// `usize::MAX` — the DEFAULT `max_join_rows` — saturates the product, so a default-limits
+/// run is never refused for this, exactly as [`JoinWork`] is unbounded by default. Only a
+/// run that set `max_join_rows` can be refused here, and the CHANGELOG and
+/// `skills/inference/SKILL.md` say so.
+///
+/// It is not a charge against the [`JoinWork`] counter itself, because that one is
+/// refreshed at the start of every round ([`JoinWork::round`]) and so cannot bound tables
+/// that accumulate across all of them. A document with no `<=` rule registers nothing at
+/// all, so this is never reached on the forward-only path. Alongside the allowance, a
+/// `(rule, conclusion)` site is registered only once its conclusion UNIFIES with the goal
+/// (`backward_prove`), so a site rejected at unification costs nothing — which is a smaller
+/// saving than it sounds: a site whose conclusion carries a constant where the goal has a
+/// free variable DOES unify, and it is the premise that then fails, so a document with many
+/// such sites still registers one node per site per goal.
+pub(crate) fn proof_nodes(run: &Truncation) -> usize {
+    run.limits.max_join_rows.saturating_mul(run.limits.max_rounds.max(1))
+}
+
+/// The error of a run that has registered as many proof-tree nodes and identities as it
+/// may, the cut recorded on `cuts`.
+pub(crate) fn proof_nodes_exceeded(cuts: &impl Sink) -> String {
+    cuts.record(PROOF_NODES_CUT);
+    "n3: ".to_string()
+        + PROOF_NODES_CUT
+        + ": a run standardizes apart at most max_join_rows distinct backward proof-tree \
+           nodes and goal identities (raise ClosureLimits::max_join_rows to allow more)"
 }
 
 /// The error of a run whose runtime-document table is full, the cut recorded on `cuts`.
@@ -1238,6 +1813,23 @@ pub(crate) fn parse_n3_with_extra(
     settle(cuts, parsed)
 }
 
+/// As [`parse_n3_with_extra`], with `facts` in place of the document's own facts
+/// ([`super::parser::parse_rules_with_facts_checked`]).
+pub(crate) fn parse_n3_rules_with_facts(
+    src: &str,
+    base: &str,
+    facts: impl IntoIterator<Item = [super::Term; 3]>,
+    cuts: &impl Sink,
+) -> Result<super::parser::Parsed, String> {
+    use super::parser::{parse_rules_with_facts_checked, ParseFailure};
+    let parsed = match parse_rules_with_facts_checked(src, base, facts) {
+        Ok(p) => Bounded::complete(Ok(p)),
+        Err(ParseFailure::Syntax(m)) => Bounded::complete(Err(m)),
+        Err(ParseFailure::Resource(e)) => Bounded::cut(Err(e.message), e.why),
+    };
+    settle(cuts, parsed)
+}
+
 /// Why a builtin's parse was stopped by [`ClosureLimits::max_term_bytes`].
 const PARSE_TERM_CUT: &str = "forward closure limit exceeded (a parsed formula)";
 
@@ -1275,7 +1867,7 @@ pub(crate) fn parse_n3_term(
         Err(ParseFailure::Resource(e)) => {
             cuts.record(e.why);
             if e.why == PARSE_TERM_CUT {
-                run.refuse(|| e.message);
+                run.refuse(CutKind::TermBytes, || e.message);
             }
             None
         }
@@ -1406,6 +1998,33 @@ pub(crate) fn int_of_f64(n: f64) -> Bounded<Option<i64>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolved_size_memo_respects_alias_fuel_and_depth_room() {
+        use super::*;
+        use crate::n3::Binding;
+        let var = |v: &str| Term::Var(v.into());
+        let mut b = Binding::default();
+        b.insert("x", var("y"));
+        b.insert("y", Term::List(vec![Term::Iri("http://ex/c".into())]));
+        let t = var("x");
+        let mut open = HashSet::new();
+        let mut memo = HashMap::new();
+        assert!(resolved_bytes_deep(&t, &b, 3, 2, &mut open, &mut memo).is_some());
+        #[cfg(debug_assertions)]
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                resolved_bytes_deep(&t, &b, 1, 2, &mut HashSet::new(), &mut HashMap::new())
+            }))
+            .is_err(),
+            "an impossible hop bound must trip the debug invariant"
+        );
+        assert_eq!(
+            resolved_bytes_deep(&t, &b, 3, 0, &mut open, &mut memo),
+            None
+        );
+        assert!(resolved_bytes_deep(&t, &b, 2, 1, &mut open, &mut memo).is_some());
+    }
+
     use super::*;
 
     /// #6953: a formula match's free allowance covers only that match: what it leaves
@@ -1460,11 +2079,44 @@ mod tests {
         (v, sink.get())
     }
 
-    /// The GH #6757 programs: a backward rule concludes a formula holding a variable (or
-    /// an `@forAll` universal), and a forward rule copies it out. Every backward proof
-    /// renames the variable apart, so each round derives a new, syntactically distinct
-    /// fact and the closure never saturates.
+    /// The GH #6757 shape, still diverging: a backward rule concludes a formula holding a
+    /// variable (or an `@forAll` universal), a forward rule nests that value one level
+    /// deeper, and a second forward rule feeds the deeper value back to the backward rule's
+    /// own predicate. Each round's value is one `{ :s :t … }` deeper than the last, so the
+    /// closure never saturates.
+    ///
+    /// The feedback is what diverges. The RENAMING no longer does: a `__bw…` name is the
+    /// fingerprint of the proof-tree node and the GOAL, so re-proving the same goal at the
+    /// same node in a later round mints the same name (GH #6844) — the four programs that
+    /// diverged on the counter alone now saturate, which
+    /// `the_gh_6757_renaming_programs_saturate` pins.
     const DIVERGING: [&str; 4] = [
+        "@prefix : <http://example.org/#>.\n\
+         { :a :p { ?x :q :z } } <= true .\n\
+         { :a :p ?f } => { :a :r { :s :t ?f } } .\n\
+         { :a :r ?f } => { :a :p ?f } .\n",
+        "@prefix : <http://example.org/#>.\n\
+         @forAll :x .\n\
+         { :a :p { :x :q :z } } <= true .\n\
+         { :a :p ?f } => { :a :r { :s :t ?f } } .\n\
+         { :a :r ?f } => { :a :p ?f } .\n",
+        "@prefix : <http://example.org/#>.\n\
+         @forAll :x .\n\
+         { :a :p { :x :q :z } } <= true .\n\
+         { :a :p ?f } => { :b :r { :s :t ?f } } .\n\
+         { :b :r ?f } => { :a :p ?f } .\n",
+        "@prefix : <http://example.org/#>.\n\
+         @forAll :x .\n\
+         { :a :p { :x :q :z } } <= true .\n\
+         { :a :p ?f } => { :a :r { :s :t { :s :u ?f } } } .\n\
+         { :a :r ?f } => { :a :p ?f } .\n",
+    ];
+
+    /// The four GH #6757 programs AS THEY WERE WRITTEN THERE: a backward rule concludes a
+    /// formula holding a variable (or an `@forAll` universal) and a forward rule copies it
+    /// out, with nothing feeding the copy back. Each round re-proves the same goal, so the
+    /// only thing that could differ between rounds was the freshened variable's name.
+    const GH_6757_RENAMING_ONLY: [&str; 4] = [
         "@prefix : <http://example.org/#>.\n\
          { :a :p { ?x :q :z } } <= true .\n\
          { :a :p ?f } => { :a :r ?f } .\n",
@@ -1549,6 +2201,25 @@ mod tests {
         }
     }
 
+    /// GH #6844 item 2: the backward chainer's freshened names no longer count
+    /// applications, so re-proving one goal in a later round derives the SAME fact and the
+    /// closure saturates. These four programs were refused at the closure limit before.
+    #[test]
+    fn the_gh_6757_renaming_programs_saturate() {
+        use crate::n3;
+        for doc in GH_6757_RENAMING_ONLY {
+            // Far below the old allowance: the closure is one fact, reached in a few rounds.
+            let closure = with_allowance(16, 8, || n3::reason_n3_terms(doc, None))
+                .unwrap_or_else(|e| panic!("still diverges: {e}\n{doc}"));
+            let derived: Vec<&[Term; 3]> = closure
+                .facts
+                .iter()
+                .filter(|[_, p, _]| matches!(p, Term::Iri(i) if i.ends_with("#r")))
+                .collect();
+            assert_eq!(derived.len(), 1, "{doc}: {derived:?}");
+        }
+    }
+
     #[test]
     fn a_diverging_closure_with_negation_is_refused() {
         for doc in DIVERGING {
@@ -1589,6 +2260,8 @@ mod tests {
                 max_facts: 50_000_000,
                 max_term_bytes: 16 << 20,
                 max_join_rows: usize::MAX,
+                max_total_join_rows: usize::MAX,
+                deadline: None,
             }
         );
         let sink = Cell::new(false);
@@ -1943,5 +2616,194 @@ mod tests {
         }
         assert_eq!(depth(&Term::List(vec![Term::List(Vec::new())])), 2);
         assert_eq!(depth(&Term::Formula(Vec::new())), 1);
+    }
+
+    /// WHICH terms the walk borrows: a term it left as it found it is `Borrowed`, and only
+    /// a compound it rebuilt member by member is `Owned`. That is the whole content of
+    /// `walked_atom_cow`, and an ordinary goal's three terms are leaves, so an ordinary
+    /// goal copies nothing.
+    ///
+    /// This test deliberately does NOT claim to check the two walks against each other on
+    /// the terms or the refusals: `walked_atom` IS `walked_atom_cow(..).map(into_owned)`,
+    /// so comparing them would pass whatever the one implementation did. What pins the
+    /// walk's terms and refusals is the three `walked_atom` tests below, which run through
+    /// that same single implementation.
+    #[test]
+    fn walked_atom_cow_borrows_every_term_it_did_not_rebuild() {
+        use std::borrow::Cow;
+        let iri = |s: &str| Term::Iri(s.to_string());
+        let var = |s: &str| Term::Var(s.to_string());
+        let run = Truncation::top_level();
+        let mut b = super::super::Binding::default();
+        b.insert("bound", iri("http://ex/v"));
+        b.insert("chain", var("bound"));
+        b.insert("list", Term::List(vec![var("chain"), iri("http://ex/w")]));
+        b.insert("cyc", Term::Formula(vec![[var("cyc"), iri("http://ex/q"), var("bound")]]));
+        let goals = vec![
+            // Every term a leaf: nothing is copied.
+            [iri("http://ex/a"), iri("http://ex/p"), var("free")],
+            [var("bound"), iri("http://ex/p"), var("chain")],
+            // A compound is rebuilt, so it is owned; its siblings are still borrowed.
+            [var("list"), iri("http://ex/p"), var("bound")],
+            [Term::List(vec![var("chain"), var("chain")]), iri("http://ex/p"), var("free")],
+            // The cyclic formula the occurs check stops.
+            [var("cyc"), iri("http://ex/p"), var("free")],
+            [
+                Term::Triple(Box::new([var("bound"), iri("http://ex/p"), var("free")])),
+                iri("http://ex/p"),
+                iri("http://ex/o"),
+            ],
+        ];
+        // Every goal here is admissible under the default limits; a refused one would
+        // carry no terms to classify, and what the walk refuses is pinned by the
+        // `walked_atom` tests below.
+        for g in &goals {
+            let walked = walked_atom_cow(g, &b, &run).expect("admissible under the defaults");
+            for (i, ct) in walked.iter().enumerate() {
+                // A term the walk did not rebuild is BORROWED; a compound it built member
+                // by member is OWNED. The resolved term's own shape decides which, so this
+                // reads the shape off the walked term rather than off the input.
+                let compound =
+                    matches!(ct.as_ref(), Term::List(_) | Term::Triple(_) | Term::Formula(_));
+                assert_eq!(
+                    matches!(ct, Cow::Owned(_)),
+                    compound,
+                    "term {i} of {g:?} is owned exactly when it was rebuilt"
+                );
+            }
+        }
+    }
+
+    /// #6844: `walked_atom` resolves every variable of a goal to the END of its chain,
+    /// inside lists and quoted triples, keeps a quoted formula as the value it is, and
+    /// stops a chain that walks back into itself instead of following it forever.
+    #[test]
+    fn walked_atom_resolves_chains_and_stops_a_cyclic_one() {
+        use super::super::{Binding, Term};
+        let iri = |s: &str| Term::Iri(format!("http://ex/{}", s));
+        let var = |s: &str| Term::Var(s.to_string());
+        let mut b = Binding::default();
+        b.insert("x", var("mid"));
+        b.insert("mid", var("end"));
+        b.insert("end", iri("v"));
+        b.insert("inner", iri("leaked"));
+        let quoted = Term::Formula(vec![
+            [iri("s"), iri("p"), var("inner")],
+            [iri("s"), iri("q"), var("own")],
+        ]);
+        let goal = [
+            Term::List(vec![var("x"), Term::Triple(Box::new([iri("s"), iri("p"), var("x")]))]),
+            iri("has"),
+            quoted.clone(),
+        ];
+        let run = Truncation::top_level();
+        let walked = walked_atom(&goal, &b, &run).expect("within the run's allowance");
+        assert_eq!(
+            walked[0],
+            Term::List(vec![iri("v"), Term::Triple(Box::new([iri("s"), iri("p"), iri("v")]))]),
+            "the chain is followed to its end in a list member and in a quoted triple"
+        );
+        // A quoted formula is walked too (GH #6844 round 4): the variable the CALLER bound
+        // resolves, because the proof reads the formula through that binding, while the
+        // formula's OWN variable — not bound in `b` — is left as it is.
+        assert_eq!(
+            walked[2],
+            Term::Formula(vec![[iri("s"), iri("p"), iri("leaked")], [iri("s"), iri("q"), var("own")]]),
+            "the caller's binding inside the formula resolves; the formula's own does not"
+        );
+        assert_ne!(walked[2], quoted, "which is not the opaque value");
+        // Substitution follows ONE binding, which is what made two goals look alike.
+        assert_eq!(substitute(&goal[0], &b, &run), Some(apply(&goal[0], &b)));
+        assert_ne!(apply(&goal[0], &b), walked[0], "one binding is not the whole chain");
+
+        // A chain that walks back into itself stops at the re-entry (GH #6844 round 5): the
+        // occurs check leaves the second `?x` as the variable it is, so the walk is finite
+        // and the goal still HAS an identity instead of being refused for its depth.
+        let mut cyclic = Binding::default();
+        cyclic.insert("x", Term::List(vec![var("x")]));
+        let cyclic_run = Truncation::top_level();
+        assert_eq!(
+            walked_atom(&[var("x"), iri("has"), iri("v")], &cyclic, &cyclic_run),
+            Some([Term::List(vec![var("x")]), iri("has"), iri("v")]),
+            "a cycle is stopped at its re-entry, not followed and not refused"
+        );
+        assert_eq!(cyclic_run.get(), None, "and the run is not cut short by it");
+    }
+
+    /// #6844 round 4: only a compound takes a level off the walker's room, so a goal
+    /// admitted AT the depth boundary — its innermost members are leaves reached with no
+    /// room left — is walked, not refused, and does not underflow the counter.
+    #[test]
+    fn walked_atom_walks_a_goal_at_the_depth_boundary() {
+        use super::super::{Binding, Term};
+        let run = Truncation::top_level();
+        let room = run.term_depth.get();
+        let mut t = Term::Iri("http://ex/deep".into());
+        for _ in 0..room {
+            t = Term::List(vec![t]);
+        }
+        assert_eq!(depth(&t), room, "nested to exactly the run's allowance");
+        assert!(fits(&t, room), "and admitted by the allowance");
+        let goal = [t.clone(), Term::Iri("http://ex/p".into()), Term::Iri("http://ex/o".into())];
+        let walked =
+            walked_atom(&goal, &Binding::default(), &run).expect("a goal at the boundary walks");
+        assert_eq!(walked[0], t, "nothing was bound, so nothing changed");
+        // One level deeper is past the allowance, and that is a refusal rather than a panic.
+        let deeper = [Term::List(vec![t]), goal[1].clone(), goal[2].clone()];
+        assert_eq!(walked_atom(&deeper, &Binding::default(), &run), None, "one level too deep");
+    }
+
+    /// #6844 round 4: `max_term_bytes` bounds ONE term, so the walker counts each term of a
+    /// goal on its own. Three terms that are each admissible and together are not must still
+    /// walk.
+    #[test]
+    fn walked_atom_counts_each_term_of_a_goal_on_its_own() {
+        use super::super::{Binding, Term};
+        let lit = |n: usize| {
+            Term::Lit("x".repeat(n), "http://www.w3.org/2001/XMLSchema#string".into(), None)
+        };
+        let limits = ClosureLimits { max_term_bytes: 2_000, ..ClosureLimits::default() };
+        let run = Truncation::top_level_with(limits);
+        let goal = [lit(900), Term::Iri("http://ex/p".into()), lit(900)];
+        assert!(
+            goal.iter().all(|t| term_bytes(t) <= 2_000),
+            "each term is admissible on its own"
+        );
+        assert!(
+            goal.iter().map(term_bytes).sum::<usize>() > 2_000,
+            "and their sum is not"
+        );
+        assert_eq!(
+            walked_atom(&goal, &Binding::default(), &run),
+            Some(goal.clone()),
+            "a per-term limit is not a per-atom one"
+        );
+        // A SINGLE term past the limit is still refused.
+        let big = [lit(3_000), goal[1].clone(), goal[2].clone()];
+        assert_eq!(walked_atom(&big, &Binding::default(), &run), None, "one term too large");
+    }
+}
+
+#[cfg(all(test, feature = "compiled-rules", not(target_arch = "wasm32")))]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn expiry_refuses_the_first_round_after_the_deadline() {
+        let mut limits = ClosureLimits::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        limits.deadline = Some(deadline);
+        let run = Truncation::top_level_with(limits);
+        let mut rounds = ClosureRounds::forward(&run);
+        for _ in 0..8 {
+            rounds.round(1, &run).unwrap();
+        }
+        let left = rounds.left;
+        std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+        for _ in 0..3 {
+            assert!(rounds.round(1, &run).is_err());
+            assert_eq!(rounds.left, left, "no round may start after expiry");
+            assert_eq!(run.kind(), Some(CutKind::Deadline));
+        }
     }
 }

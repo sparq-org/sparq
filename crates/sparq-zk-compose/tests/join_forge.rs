@@ -59,6 +59,20 @@ const STATUS_INDEX: u64 = 3;
 const STATUS_VERSION: u64 = 1;
 const CHALLENGE_HEX: &str = "0x2a";
 
+/// The STRING-CANONICAL commitment method's `zk:scheme` digest — the method the
+/// fixtures below commit under, and the one their issuer now ATTESTS.
+///
+/// The fixtures sign the METHOD-BOUND presentation message (`ZKSIG_M5`) rather
+/// than the method-unbound `ZKSIG_C3`, because `MethodPolicy::current` now
+/// refuses an unbound attestation. A test whose SUBJECT is legacy unbound
+/// material keeps an unbound fixture and states `MethodPolicy::admit_unbound`
+/// explicitly instead.
+fn string_canonical_scheme() -> Fr {
+    sparq_zk::sig::scheme_iri_to_field(
+        sparq_zk::commit::CommitmentMethod::StringCanonicalV1.scheme_iri(),
+    )
+}
+
 fn iri(s: &str) -> NamedNode {
     NamedNode::new(s).unwrap()
 }
@@ -95,7 +109,12 @@ fn attest_full(commitment: Fr, salt: Fr, sk: &SecretKey) -> CommitmentAttestatio
     CommitmentAttestation {
         commitment: FieldHex::from_field(&commitment),
         issuer_public_key: public_key_to_hex(&sk.public_key()),
-        signature: sk.sign_commitment_with_status(&commitment, &salt, &status_ref),
+        signature: sk.sign_presentation_with_status_and_scheme(
+            &commitment,
+            &salt,
+            &status_ref,
+            &string_canonical_scheme(),
+        ),
         cryptosuite: SignatureScheme::Poseidon2SchnorrV1.cryptosuite_iri().to_string(),
         salt: Some(FieldHex::from_field(&salt)),
         status: Some(AttestedStatusRef {
@@ -357,16 +376,7 @@ fn structural_privacy_join_value_absent_from_public_inputs() {
 // `full_bb_join_accept_real_proof` (which is the manifest-level ACCEPT control).
 // ============================================================================
 
-fn toolchain_available() -> bool {
-    fn on_path(tool: &str) -> bool {
-        std::process::Command::new(tool)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    }
-    on_path("nargo") && on_path("bb")
-}
+mod support;
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("sparq_zk_join_forge_{name}_{}", std::process::id()));
@@ -404,10 +414,10 @@ fn honest_join_toml(built: &BuiltJoin) -> (CircuitId, String) {
 #[test]
 #[ignore = "nightly: full bb prove of a join_eq member (nargo + bb)"]
 fn bb_forge_tampered_join_proof_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping tampered-proof reject");
+    let Some(live) = support::gate("bb_forge_tampered_join_proof_rejected", &["nargo", "bb"])
+    else {
         return;
-    }
+    };
     let built = honest_built_join();
     let (id, toml) = honest_join_toml(&built);
     assert_eq!(id, JOIN_ID);
@@ -422,6 +432,7 @@ fn bb_forge_tampered_join_proof_rejected() {
         .verify_with(&bad, &art.public_inputs, &vk, &out.join("verify_bad"))
         .expect("verify runs");
     assert!(!rejected, "a tampered join proof must be rejected by bb");
+    support::complete(live);
 }
 
 /// FORGE — UNEQUAL HIDDEN VALUES: claim a join between two graphs whose join-slot
@@ -436,10 +447,12 @@ fn bb_forge_tampered_join_proof_rejected() {
 #[test]
 #[ignore = "nightly: nargo execute of a join_eq member"]
 fn bb_forge_unequal_values_witness_unsatisfiable() {
-    if !toolchain_available() {
-        eprintln!("nargo absent; skipping unequal-values unsat");
+    let Some(live) = support::gate(
+        "bb_forge_unequal_values_witness_unsatisfiable",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     // build_join on two graphs that share NO value returns None — there is no honest
     // witness. Confirm that first (the host refuses to forge), then drive the circuit
     // with a hand-spliced unequal-value Prover.toml and assert it is unsatisfiable.
@@ -501,6 +514,7 @@ fn bb_forge_unequal_values_witness_unsatisfiable() {
         res.is_err(),
         "a join over genuinely-unequal hidden values must be UNSATISFIABLE (no witness)",
     );
+    support::complete(live);
 }
 
 /// FORGE — FORGED JOIN COMMITMENT: the public `join_commitment` does NOT bind the
@@ -510,10 +524,12 @@ fn bb_forge_unequal_values_witness_unsatisfiable() {
 #[test]
 #[ignore = "nightly: nargo execute of a join_eq member"]
 fn bb_forge_join_commitment_not_binding_value_unsatisfiable() {
-    if !toolchain_available() {
-        eprintln!("nargo absent; skipping forged-commitment unsat");
+    let Some(live) = support::gate(
+        "bb_forge_join_commitment_not_binding_value_unsatisfiable",
+        &["nargo", "bb"],
+    ) else {
         return;
-    }
+    };
     let honest = honest_built_join();
     // Replace the public join_commitment with a hiding commitment to a DIFFERENT
     // value (<ex/OTHER>) under the same blinder. The witness still proves the join
@@ -550,6 +566,7 @@ fn bb_forge_join_commitment_not_binding_value_unsatisfiable() {
         res.is_err(),
         "a join_commitment that does not bind the proven value must be UNSATISFIABLE",
     );
+    support::complete(live);
 }
 
 /// FORGE — ATTACKER VK: verify a valid join proof against a NON-canonical
@@ -558,10 +575,9 @@ fn bb_forge_join_commitment_not_binding_value_unsatisfiable() {
 #[test]
 #[ignore = "nightly: full bb prove of a join_eq member (nargo + bb)"]
 fn bb_forge_wrong_vk_rejected() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping wrong-vk reject");
+    let Some(live) = support::gate("bb_forge_wrong_vk_rejected", &["nargo", "bb"]) else {
         return;
-    }
+    };
     let built = honest_built_join();
     let (id, toml) = honest_join_toml(&built);
     let prover = CircuitProver::from_crate_root();
@@ -577,6 +593,7 @@ fn bb_forge_wrong_vk_rejected() {
         .verify_with(&art.proof, &art.public_inputs, &wrong_vk, &out.join("verify_wrongvk"))
         .expect("verify runs");
     assert!(!rejected, "a join proof verified against a non-canonical (attacker) vk must be rejected");
+    support::complete(live);
 }
 
 /// The smallest compiled scan member id (for the wrong-vk attacker case).
@@ -593,10 +610,10 @@ fn derive_smallest_scan_id() -> CircuitId {
 #[test]
 #[ignore = "nightly: full bb prove of a join_eq member (nargo + bb)"]
 fn bb_join_value_absent_from_public_inputs() {
-    if !toolchain_available() {
-        eprintln!("nargo/bb absent; skipping real-proof privacy pin");
+    let Some(live) = support::gate("bb_join_value_absent_from_public_inputs", &["nargo", "bb"])
+    else {
         return;
-    }
+    };
     let built = honest_built_join();
     let (id, toml) = honest_join_toml(&built);
     let prover = CircuitProver::from_crate_root();
@@ -616,4 +633,138 @@ fn bb_join_value_absent_from_public_inputs() {
         !present,
         "PRIVACY REGRESSION: the join value's 32-byte field word appears in the bb public inputs",
     );
+    support::complete(live);
+}
+
+// ============================================================================
+// TIER 2 — the UNCOVERED join_eq construction (real bb, end-to-end)
+// ============================================================================
+
+/// An UNCOVERED `join_eq` sub-proof — one that no `JoinEdge` names — must be
+/// REFUSED, with real proofs, all the way through `verify_manifest`.
+///
+/// This is the hardening the stage 2g′ endpoint gate adds. `bind_joins` only
+/// ever walked the DECLARED edges, so a join proof outside that set carried two
+/// prover-chosen `commit_a`/`commit_b` that no gate read: not the endpoint
+/// commitment match (there is no edge to match against), and not the member
+/// resolution (which reads the VALIDATED endpoints of the covering edges). Two
+/// genuinely proved but UNATTESTED graphs are enough to build one, so this drives
+/// exactly that manifest — two real, attested, proved scans plus a real join
+/// proof over two unattested graphs — and asserts the refusal.
+///
+/// Both halves are asserted so neither is vacuous: the manifest with the edge
+/// DECLARED over the same two unattested commitments is refused differently (the
+/// endpoint match, `JoinCommitmentMismatch`), which is what makes the uncovered
+/// case a distinct hole rather than a restatement of an existing gate.
+#[test]
+#[ignore = "nightly: full bb prove of two scans + a join_eq member (nargo + bb)"]
+fn bb_uncovered_join_proof_over_unattested_graphs_rejected() {
+    use sparq_zk_compose::verifier::{
+        encode_artifacts, verify_manifest, EntailmentPolicy, HolderBindingPolicy, HolderRegistry,
+        InMemorySeenNonces, VerifierNonce,
+    };
+    let Some(live) = support::gate(
+        "bb_uncovered_join_proof_over_unattested_graphs_rejected",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let prover = CircuitProver::from_crate_root();
+    let sk = test_issuer_sk(1);
+    // DEFAULT policy — no downgrade is written down for this manifest.
+    let key_set = trusted_k(&sk);
+    assert!(!key_set.method_policy().accepts_unbound());
+
+    // The two ATTESTED credentials, proved for real.
+    let (ga, gb) = (graph_a(), graph_b());
+    let prove_scan = |g: &GraphCommitment, pattern: Pattern, tag: &str| {
+        let built = scan_artifact(g, pattern);
+        let (id, toml) = prover_toml_for(
+            &built.inputs,
+            &challenge(),
+            &built.witness.counts,
+            &built.witness.enc,
+            &[],
+            None,
+            None,
+        )
+        .expect("scan toml");
+        let art = prover.prove_in(&id, &toml, &scratch(tag), tag).expect("the scan proves");
+        SubProof { inputs: built.inputs, proof_hex: encode_artifacts(&art) }
+    };
+    let scan_a = prove_scan(&ga, pattern_a(), "stray_scan_a");
+    let scan_b = prove_scan(&gb, pattern_b(), "stray_scan_b");
+
+    // Two UNATTESTED graphs sharing `<ex/q>`, so the join relation is genuinely
+    // satisfiable. Their CONTENT differs from the attested pair (a commitment is
+    // content-addressed, so a fresh salt alone would not change it).
+    let stray_a = commit_triples(
+        &[Triple::new(
+            NamedOrBlankNode::NamedNode(iri("http://ex/x")),
+            iri("http://ex/knows"),
+            Term::NamedNode(iri("http://ex/q")),
+        )],
+        salt_from_bytes(&[41u8; 32]),
+    )
+    .unwrap();
+    let stray_b = commit_triples(
+        &[Triple::new(
+            NamedOrBlankNode::NamedNode(iri("http://ex/q")),
+            iri("http://ex/age"),
+            int_lit(99),
+        )],
+        salt_from_bytes(&[42u8; 32]),
+    )
+    .unwrap();
+    for g in [&stray_a, &stray_b] {
+        assert!(g.commitment != ga.commitment && g.commitment != gb.commitment);
+    }
+    let built_join =
+        build_join(&stray_a, SLOT_A, &stray_b, SLOT_B, blinding()).expect("the stray join builds");
+    let (join_id, join_toml) = prover_toml_for(
+        &built_join.inputs,
+        &challenge(),
+        &[],
+        &[],
+        &[],
+        Some(&built_join.witness),
+        None,
+    )
+    .expect("join toml");
+    let join_art = prover
+        .prove_in(&join_id, &join_toml, &scratch("stray_join"), "stray_join")
+        .expect("the stray join proves");
+    let join = SubProof { inputs: built_join.inputs, proof_hex: encode_artifacts(&join_art) };
+
+    let mut manifest = join_manifest();
+    manifest.sub_proofs = vec![scan_a, scan_b, join];
+    manifest.join_edges.clear();
+
+    let verify = |m: &ProofManifest, tag: &str| {
+        verify_manifest(
+            m,
+            &prover,
+            &scratch(tag),
+            &key_set,
+            &fresh_policy(),
+            &HolderRegistry::empty(),
+            &HolderBindingPolicy::allow_bearer(),
+            &EntailmentPolicy::simple_only(),
+            &VerifierNonce::from_hex(CHALLENGE_HEX).unwrap(),
+            &InMemorySeenNonces::new(),
+        )
+    };
+    match verify(&manifest, "stray_verify") {
+        Err(CheckError::JoinProofNotBoundToAnEdge { proof: 2 }) => {}
+        other => panic!("an uncovered join proof must be refused, got {other:?}"),
+    }
+    // CONTROL: declare the edge, and the SAME join proof is refused by the
+    // endpoint match instead — the two refusals cover different manifests.
+    manifest.join_edges =
+        vec![JoinEdge { scan_a: 0, graph_a: 0, scan_b: 1, graph_b: 0, join_proof: 2 }];
+    match verify(&manifest, "stray_verify_edge") {
+        Err(CheckError::JoinCommitmentMismatch { edge: 0 }) => {}
+        other => panic!("a declared edge over other commitments must be refused, got {other:?}"),
+    }
+    support::complete(live);
 }

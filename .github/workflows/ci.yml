@@ -11,17 +11,27 @@ name: CI
 #   gh workflow run ci.yml --ref <branch>
 # The per-commit coverage tier (coverage floors + per-crate measurement) runs on dispatch;
 # the nightly schedule runs the heavier coverage-nightly tier instead.
-# The cargo-mutants sweep runs only on the Saturday tick (and on dispatch).
+# The cargo-mutants sweep runs only on the Saturday tick, or on a dispatch that sets
+# `mutation_sweep`; a plain dispatch skips it.
 #
 # Heavy benchmarks live in bench.yml / bench-ec2.yml, NOT here.
 on:
-  workflow_dispatch: # also forces the nightly coverage + mutation tier past the freshness gate
+  workflow_dispatch: # also forces the nightly coverage tier past the freshness gate
+    inputs:
+      mutation_sweep:
+        # A full sweep is the largest single runner claim in the repository, so a dispatch
+        # that only wants the full suite on a branch must not start one as a side effect.
+        description: Also run the cargo-mutants sweep (many runner-hours)
+        type: boolean
+        default: false
   # Nightly; also drives the heavy coverage tier (coverage-nightly runs the sparq-vectors 50k
   # recall/diskann accuracy tests under llvm-cov instrumentation).
   schedule:
     # Sunday to Friday: the nightly tier. Saturday: the same tier plus the mutation sweep
     # (mutants-nightly-advisory keys on this exact cron string). Keep the two disjoint: a
     # same-day second tick would cancel the first through the concurrency group below.
+    # The Saturday tick has a concurrency group of its own, so Sunday's tick does not
+    # cancel a sweep that is still running.
     - cron: "17 3 * * 0-5"
     - cron: "17 3 * * 6"
 
@@ -29,7 +39,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # One group per cron string (and one for dispatch): a newer nightly tick cancels the
+  # previous nightly, but neither the nightly nor a dispatch cancels the weekly sweep.
+  group: ci-${{ github.ref }}-${{ github.event.schedule || github.event_name }}
   cancel-in-progress: true
 
 env:
@@ -93,6 +105,14 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+  # No job in this workflow installs the pinned Noir toolchain (nargo/bb) — the LIVE
+  # ZK suites belong to zk-toolchain.yml, which installs it. The live tests in
+  # crates/sparq-zk-compose/tests/ now FAIL rather than return early when a tool is
+  # missing (so a toolchain lane whose install silently broke can no longer report
+  # PASS for bodies that never ran), so this workflow DECLARES itself toolchain-free
+  # here and gets a printed, named skip per live test instead. Never set this in a
+  # lane that is supposed to have the toolchain — that would re-open the false green.
+  SPARQ_ZK_ALLOW_MISSING_TOOLCHAIN: "1"
 
 jobs:
   # BUILD-ONCE for the sharded test suite (sq-vyxy folded in). The old
@@ -154,7 +174,7 @@ jobs:
       # item 2) lets a residual transient binary race self-heal. SHA-pinned install
       # action (a pin already vetted elsewhere in this workflow).
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: nextest
       # Build + ARCHIVE the whole workspace test set once. `--all-targets`
@@ -182,7 +202,7 @@ jobs:
       # Upload the archive immediately after the build, BEFORE doctests, so
       # the shards' input artifact is produced even if the doctest step later fails.
       - name: Upload nextest archive
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
           path: nextest.tar.zst
@@ -329,11 +349,11 @@ jobs:
           rustup default stable
           rustup show active-toolchain
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: nextest
       - name: Download nextest archive
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: nextest-archive
       # No build step: each shard RUNS the pre-built archive
@@ -592,6 +612,12 @@ jobs:
         run: cargo clippy -p sparq-shacl-wasm --target wasm32-unknown-unknown --all-targets --features stateful -- -D warnings
       - name: clippy (wasm32 target, sparq-shacl-wasm, all features, deny warnings)
         run: cargo clippy -p sparq-shacl-wasm --target wasm32-unknown-unknown --all-targets --all-features -- -D warnings
+      # #7031: the OWL 2 DL reasoner bundle (sparq-reason-dl's owl2dl module behind the
+      # npm package's lazily-loaded `checkOwlDl`). One feature state, so one build + clippy.
+      - name: Build sparq-dl-wasm for the browser target
+        run: cargo build -p sparq-dl-wasm --target wasm32-unknown-unknown
+      - name: clippy (wasm32 target, sparq-dl-wasm, deny warnings)
+        run: cargo clippy -p sparq-dl-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: Guard the wasm dependency graph (no native-only deps)
         # sq-9qz6: enforce the "flate2/zstd/rayon/sparq-parse must never
         # enter the wasm graph" invariant (was comment-only) — fails if a native-only
@@ -607,13 +633,14 @@ jobs:
         # pure-Rust + wasm-portable; the guard catches any native-only dep leaking in).
         # sq-lfmf: and sparq-shacl-wasm (regex is allowed there — pure-Rust +
         # wasm-portable, the sh:pattern constraint; the guard catches native-only leaks).
+        # #7031: and sparq-dl-wasm (the OWL 2 DL reasoner bundle).
         run: ./scripts/wasm-deps-guard.sh
       # Headless wasm tests of the REAL #[wasm_bindgen] exports
       # (crates/sparq-wasm/tests/web.rs). `cargo build --target wasm32` above never
       # RUNS the exported API (JsError/serialisation across the JS boundary), so the
       # web.rs #[wasm_bindgen_test]s run via wasm-pack in the Node executor — closing
       # exactly that gap. Verified locally: 20 passed.
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
       # #5771: this pin must stay EQUAL to the one the `js` lane
@@ -702,6 +729,11 @@ jobs:
       - name: Headless wasm tests (sparq-shacl-wasm, wasm-pack test --node, all features)
         working-directory: crates/sparq-shacl-wasm
         run: wasm-pack test --node --all-features
+      # #7031: drive the REAL #[wasm_bindgen] checkOwlDl export (crates/sparq-dl-wasm/tests/web.rs)
+      # in a genuine wasm runtime, including the JsError arm the native tests cannot reach.
+      - name: Headless wasm tests (sparq-dl-wasm, wasm-pack test --node)
+        working-directory: crates/sparq-dl-wasm
+        run: wasm-pack test --node
       # sq-aq5: sparq-introspect wasm-safety. The crate is pure sorted scans over
       # sparq-core's public read API (no threads, no syscalls, no wall clock) so it is a
       # tier-b browser surface for in-tab schema cards. It is NOT a #[wasm_bindgen] BUNDLE
@@ -1009,7 +1041,12 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Fetch W3C test suites (pinned)
-        run: ./scripts/fetch-conformance.sh
+        run: |
+          ./scripts/fetch-conformance.sh
+          RDF_TESTS_PIN=7b5afb91857a9c282c03d2e45d3f76485797c901 \
+            crates/sparq-conformance/earl-report.sh rdf12 "$RUNNER_TEMP/rdf12-earl" --fetch-only
+          N3_TESTS_PIN=1d29dea774d3e5a97883ebbc8ab033a176ac11b5 \
+            crates/sparq-conformance/earl-report.sh n3 "$RUNNER_TEMP/n3-earl" --fetch-only
       - name: Run conformance suites
         # --bin is REQUIRED: the crate now ships three binaries
         # (sparq-conformance + sparq-inference-conformance + the consolidated
@@ -1057,6 +1094,18 @@ jobs:
         run: |
           cargo test --profile release-fast -p sparq-conformance \
             --test rdf_line_syntax_ratchet --test parser_differential -- --nocapture
+      - name: RDF 1.2 syntax, eval and canonical-form ratchets
+        run: |
+          python3 scripts/tests/test_earl_report_runner.py
+          SPARQ_RDF12_ROOT="$RUNNER_TEMP/rdf12-earl/suites/rdf-tests/rdf/rdf12" \
+            cargo test --profile release-fast -p sparq-conformance --test rdf12_syntax -- --nocapture
+      - name: RDF/XML, Semantics, RDF 1.1 and N3 report ratchets
+        env:
+          SPARQ_RDF_TESTS_ROOT: ${{ runner.temp }}/rdf12-earl/suites/rdf-tests
+          SPARQ_N3_ROOT: ${{ runner.temp }}/n3-earl/suites/N3
+        run: |
+          cargo test --profile release-fast -p sparq-conformance --test earl_suites -- --nocapture
+          cargo test --profile release-fast -p sparq-conformance --features rdfxml --test earl_suites -- --nocapture
       - name: Consolidated conformance scoreboard (all suites + floors)
         # sq-ncvq.16: surface the ONE central index of every conformance
         # ratchet across crates (SPARQL + inference + SHACL + GeoSPARQL) at the top
@@ -1090,7 +1139,7 @@ jobs:
           echo "pass: ${PASS:-unknown} + documented divergences: ${DIV:-0} = $TOTAL (ratchet: $RATCHET)"
           [ -n "$PASS" ] && [ "$TOTAL" -ge "$RATCHET" ] || { echo "::error::conformance regressed below the ratchet ($TOTAL < $RATCHET)"; exit 1; }
       - name: Upload report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: conformance-report
@@ -1114,8 +1163,8 @@ jobs:
     # slice. The full core manifest tree (w3c_core_full_shacl12 — complex / misc /
     # node / path / property / targets / validation-reports), the 1.2 SPARQL suite
     # (w3c_sparql_shacl12, including the 7 `mf:result sht:Failure` rejection
-    # entries), and the node-expr suites (w3c_node_expr{,_constraints}) each carry
-    # their own ratchet floor and run in BOTH feature states (default + shacl-af).
+    # entries), the node-expr suites (w3c_node_expr{,_constraints}) and inference
+    # rules carry their own ratchets and run in both feature states.
     # See research/shacl12-conformance-gap.md for the per-category gap map.
     name: W3C SHACL conformance (ratchet — core >= 98, sparql >= 5; full 1.2 ratchets in-runner)
     runs-on: ubuntu-latest
@@ -1176,21 +1225,21 @@ jobs:
             echo "::warning::SHACL conformance attempt $attempt failed (exit $rc) — retrying once (sq-shacl-flake transient self-heal: most often a transient crates.io download hiccup before any test ran)."
             attempt=$((attempt + 1))
           done
-      - name: Run FULL W3C SHACL 1.2 suites (core / sparql / node-expr, both feature states)
+      - name: Run W3C SHACL 1.2 validation, node expressions and rules
         # sq-6glcr: gate the FULL vendored SHACL 1.2 tree. Each runner
         # carries its own pinned ratchet floor (pass must not drop, gap must not
         # grow) and self-SKIPs when the fixtures are absent, so this step is the
         # primary gate for the 1.2 surface; the scoreboards are captured for the
         # artifact. Run in BOTH feature states — default (SHACL Core + SHACL-SPARQL)
         # and shacl-af (sh:rule / sh:expression / sh:nodeByExpression) — so the
-        # feature-gated entries (e.g. nodeByExpression-001, the node-expr suites)
+        # feature-gated entries (e.g. nodeByExpression-001 and expression constraints)
         # are gated too. A genuine regression trips a runner's own
-        # `assert!(pass >= floor)` / `assert!(gap <= ceiling)`. The w3c_node_expr*
-        # runners are themselves `#[cfg(feature = "shacl-af")]`, so they only
-        # produce a scoreboard in the shacl-af pass (compiled out by default).
+        # `assert!(pass >= floor)` / `assert!(gap <= ceiling)`. Node-expression
+        # evaluation produces a scoreboard in both passes; its separate constraint
+        # runner remains gated by `shacl-af`.
         run: |
           set -uo pipefail
-          SHACL12_TESTS="--test w3c_core_full_shacl12 --test w3c_sparql_shacl12 --test w3c_node_expr --test w3c_node_expr_constraints"
+          SHACL12_TESTS="--test w3c_core_full_shacl12 --test w3c_sparql_shacl12 --test w3c_node_expr --test w3c_node_expr_constraints --test w3c_inference_rules_shacl12"
           echo "::group::SHACL 1.2 — default features"
           cargo test -p sparq-shacl $SHACL12_TESTS -- --nocapture \
             | tee -a shacl-conformance.out
@@ -1205,6 +1254,14 @@ jobs:
             echo "::error::FULL SHACL 1.2 suite regressed (default rc=$rc_default, shacl-af rc=$rc_af) — a runner's pinned ratchet floor/ceiling tripped. Inspect the per-category scoreboard above; see research/shacl12-conformance-gap.md. The floors are never weakened — closing a gap moves a FAIL to PASS and bumps the floor in the same commit."
             exit 1
           fi
+      - name: Run SPARQL-RL processor ratchet
+        # Feature-matrix legs exercise self-contained parser/evaluator tests. This
+        # job has the pinned fixtures and enforces every language-stage census.
+        run: |
+          set -euo pipefail
+          test -f crates/sparq-shacl/tests/shacl/data-shapes-sparql-rl/shacl12-test-suite/tests/sparql-rl/syntax/manifest.ttl
+          cargo test -p sparq-shacl --features sparql-rl --test w3c_sparql_rl_shacl12 -- --nocapture \
+            | tee -a shacl-conformance.out
       - name: Enforce ratchet (pass counts must not regress)
         run: |
           CORE_FLOOR=98
@@ -1228,7 +1285,7 @@ jobs:
           [ -n "$CORE_PASS" ] && [ "$CORE_PASS" -ge "$CORE_FLOOR" ] || { echo "::error::SHACL core regressed below the ratchet (${CORE_PASS:-?} < $CORE_FLOOR)"; exit 1; }
           [ -n "$SPARQL_PASS" ] && [ "$SPARQL_PASS" -ge "$SPARQL_FLOOR" ] || { echo "::error::SHACL-SPARQL regressed below the ratchet (${SPARQL_PASS:-?} < $SPARQL_FLOOR)"; exit 1; }
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: shacl-conformance
@@ -1364,6 +1421,13 @@ jobs:
           GEO_QR_PASS=$(grep -oE 'pass [0-9]+ / fail' geo-query-rewrite.out | grep -oE '[0-9]+' | head -1)
           echo "OGC GeoSPARQL query-rewrite pass: ${GEO_QR_PASS:-unknown} (floor $GEO_QR_FLOOR)"
           [ -n "$GEO_QR_PASS" ] && [ "$GEO_QR_PASS" -ge "$GEO_QR_FLOOR" ] || { echo "::error::OGC GeoSPARQL query-rewrite regressed below the ratchet (${GEO_QR_PASS:-?} < $GEO_QR_FLOOR)"; exit 1; }
+      - name: Run external GeoSPARQL Compliance Benchmark
+        run: |
+          set -euo pipefail
+          bash crates/sparq-geo/fetch-geosparql-benchmark.sh
+          SPARQ_EARL_OUT=geo-benchmark-outcomes.tsv cargo test -p sparq-geo \
+            --features geosparql_rewrite,geof_accessors --test geosparql_benchmark \
+            -- --nocapture | tee geo-benchmark.out
       - name: Emit consolidated conformance scoreboard
         # sq-ncvq.16: render the ONE central scoreboard index (all suites
         # + floors across crates) into this job's step summary, so the GeoSPARQL job
@@ -1372,13 +1436,15 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: geo-conformance
           path: |
             geo-conformance.out
             geo-query-rewrite.out
+            geo-benchmark.out
+            geo-benchmark-outcomes.tsv
             conformance-scoreboard.md
 
   solid-conformance:
@@ -1471,7 +1537,7 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: solid-conformance
@@ -1571,7 +1637,7 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: odrl-conformance
@@ -1668,7 +1734,7 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: text-oracle
@@ -1769,7 +1835,7 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: rsp-oracle
@@ -1778,31 +1844,14 @@ jobs:
             conformance-scoreboard.md
 
   jsonld-conformance:
-    # sq-oy1f.2 / sq-3uos5 / sq-oy1f.19 — W3C JSON-LD 1.1 conformance
-    # RATCHET (toRdf + fromRdf + compact + frame), a DEDICATED gating job alongside
-    # SPARQL / inference / SHACL / GeoSPARQL / Solid. The runner is crate-local
-    # (crates/sparq-conformance/tests/jsonld_suite.rs) but behind the OPT-IN
-    # `jsonld-suite` feature (forwards to sparq-core/jsonld +
-    # sparq-engine/serialize-rdf), so it runs ONLY here — the generic
-    # `cargo test --workspace` shards build it feature-OFF (a single self-SKIP test,
-    # zero oxjsonld/writer code linked: the lean-core posture). This job fetches the
-    # pinned w3c/json-ld-api suite (toRdf/fromRdf/compact) AND the SEPARATE pinned
-    # w3c/json-ld-framing suite (frame), runs the runner with the feature ON +
-    # --nocapture, and re-checks the printed `TOTAL toRdf|fromRdf|compact|frame
-    # <pass> …` lines as the same belt-and-braces `>= floor` gate. The runner's own
-    # `assert!(pass >= FLOOR)` is the primary gate. Honest baseline: NOT 100%
-    # conformant (remote-context / option / negative divergences are documented gaps;
-    # compact is the NATIVE document-level Compaction Algorithm (sparq-jsonld) gated
-    # on document equivalence with the W3C EXPECTED output (sq-oy1f.27 —
-    # the oracle correction from the old writer self-reparse round-trip); frame is
-    # RDF→framed-JSON-LD via the native Framing Algorithm gated on RDF-equivalence
-    # to the normative expected output, each with its own honest below-floor
-    # divergence + skip buckets. Never lower the ratchet (raise the `FLOOR` const in
-    # crates/sparq-conformance/src/floors/<lane>.rs as the native pipeline improves —
-    # sq-oy1f.40: the lib-side single source the runner + scoreboard + the
-    # grep gate below all read; the floors in this job's display name are informative,
-    # the greps below read the real consts).
-    name: W3C JSON-LD 1.1 conformance (ratchet — toRdf >= 413, fromRdf >= 52, compact >= 228, frame >= 92)
+    # Native sparq-jsonld API operations and a separate non-EARL Graph/oxjsonld
+    # ingest ratchet share the pinned toRdf manifest. HTML and remote documents
+    # use native API operations with local manifest responses; framing uses the
+    # separate pinned w3c/json-ld-framing suite. The opt-in jsonld-suite feature
+    # enables this runner; the generic workspace build compiles its self-SKIP test.
+    # Every floor is sourced from src/floors/<lane>.rs by the runner, central
+    # scoreboard and grep gate below. Ingest also enforces its failure ceiling.
+    name: W3C JSON-LD 1.1 conformance (ratcheted API and framing suites)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -1860,7 +1909,7 @@ jobs:
           done
       - name: Enforce ratchet (pass counts must not regress)
         run: |
-          # sq-oy1f.40 — the six floors are SOURCED from the LIB-SIDE
+          # The eight JSON-LD floors are SOURCED from the LIB-SIDE
           # single source `crates/sparq-conformance/src/floors/<lane>.rs`
           # (`pub const FLOOR: usize = N;`) instead of hard-coded here. That kills
           # the #1463 floor-DRIFT class structurally: the runner's `assert!`, the
@@ -1881,11 +1930,15 @@ jobs:
             echo "$n"
           }
           TORDF_FLOOR=$(floor_of to_rdf)
+          TORDF_INGEST_FLOOR=$(floor_of to_rdf_ingest)
+          TORDF_INGEST_CEILING=$(sed -nE 's/^pub const FAIL_CEILING: usize = ([0-9]+);/\1/p' crates/sparq-conformance/src/floors/to_rdf_ingest.rs)
           FROMRDF_FLOOR=$(floor_of from_rdf)
           COMPACT_FLOOR=$(floor_of compact)
           FRAME_FLOOR=$(floor_of frame)
           EXPAND_FLOOR=$(floor_of expand)
           FLATTEN_FLOOR=$(floor_of flatten)
+          HTML_FLOOR=$(floor_of html)
+          REMOTE_DOC_FLOOR=$(floor_of remote_doc)
           # sq-shacl-flake (generalized from #1236): distinguish "scoreboard
           # never produced" (an infra/compile flake left the .out with no TOTAL line)
           # from a GENUINE regression, so an empty scoreboard is never mis-reported as
@@ -1896,6 +1949,11 @@ jobs:
           fi
           # runner prints: "TOTAL toRdf <pass> <fail> <skip> (floor F)"
           TORDF_PASS=$(grep -E '^TOTAL toRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
+          TORDF_INGEST_PASS=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $3}' | head -1)
+          TORDF_INGEST_FAIL=$(grep -E '^TOTAL toRdf-ingest ' jsonld-conformance.out | awk '{print $4}' | head -1)
+          echo "JSON-LD Graph/oxjsonld ingest pass: ${TORDF_INGEST_PASS:-unknown} (floor $TORDF_INGEST_FLOOR); fail: ${TORDF_INGEST_FAIL:-unknown} (ceiling $TORDF_INGEST_CEILING); excluded from EARL"
+          [ -n "$TORDF_INGEST_PASS" ] && [ "$TORDF_INGEST_PASS" -ge "$TORDF_INGEST_FLOOR" ] || { echo "::error::JSON-LD toRdf-ingest regressed below the ratchet"; exit 1; }
+          [ -n "$TORDF_INGEST_FAIL" ] && [ -n "$TORDF_INGEST_CEILING" ] && [ "$TORDF_INGEST_FAIL" -le "$TORDF_INGEST_CEILING" ] || { echo "::error::JSON-LD toRdf-ingest failure ceiling exceeded"; exit 1; }
           FROMRDF_PASS=$(grep -E '^TOTAL fromRdf ' jsonld-conformance.out | awk '{print $3}' | head -1)
           COMPACT_PASS=$(grep -E '^TOTAL compact ' jsonld-conformance.out | awk '{print $3}' | head -1)
           FRAME_PASS=$(grep -E '^TOTAL frame ' jsonld-conformance.out | awk '{print $3}' | head -1)
@@ -1908,6 +1966,10 @@ jobs:
           [ -n "$FRAME_PASS" ] && [ "$FRAME_PASS" -ge "$FRAME_FLOOR" ] || { echo "::error::JSON-LD frame regressed below the ratchet (${FRAME_PASS:-?} < $FRAME_FLOOR)"; exit 1; }
           [ -n "$EXPAND_PASS" ] && [ "$EXPAND_PASS" -ge "$EXPAND_FLOOR" ] || { echo "::error::JSON-LD expand regressed below the ratchet (${EXPAND_PASS:-?} < $EXPAND_FLOOR)"; exit 1; }
           [ -n "$FLATTEN_PASS" ] && [ "$FLATTEN_PASS" -ge "$FLATTEN_FLOOR" ] || { echo "::error::JSON-LD flatten regressed below the ratchet (${FLATTEN_PASS:-?} < $FLATTEN_FLOOR)"; exit 1; }
+          HTML_PASS=$(grep -E '^TOTAL html ' jsonld-conformance.out | awk '{print $3}' | head -1)
+          REMOTE_DOC_PASS=$(grep -E '^TOTAL remote-doc ' jsonld-conformance.out | awk '{print $3}' | head -1)
+          [ -n "$HTML_PASS" ] && [ "$HTML_PASS" -ge "$HTML_FLOOR" ] || { echo "::error::JSON-LD HTML regressed below the ratchet"; exit 1; }
+          [ -n "$REMOTE_DOC_PASS" ] && [ "$REMOTE_DOC_PASS" -ge "$REMOTE_DOC_FLOOR" ] || { echo "::error::JSON-LD remote documents regressed below the ratchet"; exit 1; }
       - name: Emit consolidated conformance scoreboard
         # Render the ONE central scoreboard index (all suites + floors across crates)
         # into this job's step summary, so the JSON-LD job surfaces where it sits in
@@ -1916,7 +1978,7 @@ jobs:
           cargo run --profile release-fast -p sparq-conformance --bin sparq-conformance-scoreboard
           cat conformance-scoreboard.md >> "$GITHUB_STEP_SUMMARY"
       - name: Upload scoreboard
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: jsonld-conformance
@@ -2071,7 +2133,7 @@ jobs:
             grep -E 'pass /' served-conformance.log || true
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload served-surface conformance report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: served-conformance-report
           path: served-conformance.json
@@ -2404,7 +2466,7 @@ jobs:
           [ -n "$PROFILE_PASS" ] && [ "$PROFILE_PASS" -ge "$PROFILE_FLOOR" ] || { echo "::error::OWL 2 DL profile-identification regressed below the pinned floor ($PROFILE_PASS < $PROFILE_FLOOR)"; exit 1; }
           [ -n "$DIRECT_PASS" ] && [ "$DIRECT_PASS" -ge "$DIRECT_FLOOR" ] || { echo "::error::OWL 2 DL direct lane regressed below the pinned floor ($DIRECT_PASS < $DIRECT_FLOOR)"; exit 1; }
       - name: Upload report
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: inference-conformance-report
@@ -2590,7 +2652,7 @@ jobs:
         # sq-tool-pin: taiki-e/install-action picks the tool from its @<tool> ref;
         # SHA-pinning (our code-scanning=0 policy) drops that ref, so an explicit `with: tool:`
         # is MANDATORY — without it install-action installs NOTHING and `cargo llvm-cov` ENOENTs.
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # cargo-llvm-cov
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Measure + enforce per-crate coverage (shard ${{ matrix.shard }}, max-remeasure gate)
@@ -2619,7 +2681,7 @@ jobs:
           ./scripts/coverage.sh
           python3 scripts/coverage-gate.py --check-robust target/coverage/coverage-summary.json
       - name: Upload coverage summary (shard ${{ matrix.shard }})
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: coverage-summary-shard-${{ matrix.shard }}
@@ -2711,7 +2773,7 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action (the @<tool> ref is dropped by the pin). Both tools are needed:
         # llvm-cov for instrumentation, nextest for the partitioning.
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # cargo-llvm-cov
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Fetch W3C fixtures (engine tests need them)
@@ -2723,7 +2785,7 @@ jobs:
       - name: Compile + run partition ${{ matrix.part }}/3 (--no-report, emit .profraw)
         run: ./scripts/coverage-engine-shard.sh run ${{ matrix.part }} 3
       - name: Upload partition ${{ matrix.part }} .profraw
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-engine-profraw-${{ matrix.part }}
           # sq-piapk: the native llvm-cov path emits .profraw under
@@ -2774,7 +2836,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov + nextest
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # cargo-llvm-cov
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov,nextest
       - name: Build instrumented engine objects (for `report`, no test run)
@@ -2785,7 +2847,7 @@ jobs:
         # archive extraction.
         run: ./scripts/coverage-engine-shard.sh build-objects
       - name: Download all partition .profraw
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: coverage-engine-profraw-*   # every partition's profraw artifact
           path: engine-profraw
@@ -2852,7 +2914,7 @@ jobs:
         # exit), so the merged number cannot be a silent transient undercount here.
         run: python3 scripts/coverage-gate.py --check target/coverage/coverage-summary.json
       - name: Upload merged engine coverage summary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: coverage-summary-engine
@@ -2967,7 +3029,7 @@ jobs:
         # sq-tool-pin: explicit `with: tool:` is MANDATORY when SHA-pinning
         # install-action — the @<tool> ref is dropped by the SHA pin, so without this the
         # tool is silently NOT installed and `cargo llvm-cov` ENOENTs (see per-commit job).
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # cargo-llvm-cov
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-llvm-cov
         with:
           tool: cargo-llvm-cov
       - name: Test-presence gate
@@ -2987,7 +3049,7 @@ jobs:
           ./scripts/coverage.sh
           python3 scripts/coverage-gate.py --check-robust target/coverage/coverage-summary.json
       - name: Upload coverage summary
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: coverage-summary-nightly
@@ -3043,12 +3105,13 @@ jobs:
     needs: nightly-gate
     # WEEKLY, not nightly: a full sweep is ~140 runner-hours (the 2026-10-12 run held ~7
     # runners for ~20h), which starved PR checks of runners every day. It runs on the
-    # Saturday cron (and manual dispatch) only, inside one day's wall clock before Sunday's
-    # tick. A skipped weekday sweep is not completion evidence for nightly-gate, so the
-    # Saturday run is always admitted at a head no Saturday run has measured.
+    # Saturday cron, or on a dispatch that sets `mutation_sweep`. A skipped weekday sweep is
+    # not completion evidence for nightly-gate, so the Saturday run is always admitted at a
+    # head no Saturday run has measured.
     if: >-
       needs.nightly-gate.outputs.fresh == 'true'
-      && (github.event_name == 'workflow_dispatch' || github.event.schedule == '17 3 * * 6')
+      && ((github.event_name == 'workflow_dispatch' && inputs.mutation_sweep)
+      || github.event.schedule == '17 3 * * 6')
     runs-on: ubuntu-latest
     # sq-qcnn.11: ONE crate PER MATRIX SHARD so the FULL eligible crate set is
     # measured every nightly. The old single serial job walked all crates on ONE runner and
@@ -3069,10 +3132,12 @@ jobs:
     strategy:
       # fail-fast MUST be false: one crate's failure/timeout must NOT cancel the sibling
       # shards (that would re-create the "only the first few crates measured" bug). max-parallel
-      # bounds concurrent runners so the nightly does not inflate CI cost unboundedly — 51 jobs
-      # (24 whole-crate + 3 sparq-reason shards + 24 sparq-engine shards) once a day, at most 8
-      # runners at a time; wall-clock is non-critical for a nightly and the staggered waves warm
-      # the shared rust-cache for later waves.
+      # bounds concurrent runners so the sweep does not crowd out PR checks — 51 jobs
+      # (24 whole-crate + 3 sparq-reason shards + 24 sparq-engine shards) once a week, at most 3
+      # runners at a time. At 8 the 2026-10-17 sweep held 8 of the 20 standard runners all day
+      # and PR-head ci-fast queued for over an hour. At 3 the sweep spans the weekend, which is
+      # why the Saturday tick has its own concurrency group; wall-clock is non-critical for a
+      # weekly sweep and the staggered waves warm the shared rust-cache for later waves.
       # sq-has2g COST NOTE, stated plainly: sub-sharding sparq-engine 1->24 is a
       # real increase in nightly runner cost — a whole-crate engine sweep is many runner-hours of
       # SERIAL work, and that work has to happen SOMEWHERE to measure the crate at all. Today's
@@ -3086,7 +3151,7 @@ jobs:
       # If that cost is judged too high, the honest response is to make the sweep cheaper or to
       # run it less often than nightly — not to keep a job that cannot finish.
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 3
       matrix:
         crate:
           - sparq-canon
@@ -3384,7 +3449,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # cargo-mutants
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # cargo-mutants
         with:
           tool: cargo-mutants@25.3.1
       - name: Run cargo-mutants for this crate + ratchet against the baseline
@@ -3459,7 +3524,7 @@ jobs:
         if: ${{ !cancelled() && steps.run_mutants.outputs.measurement_completed == 'true' }}
         run: echo "Mutation measurement completed; advisory ratchet verdict remains separate."
       - name: Upload mutation outcomes
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           # sq-qcnn.11: per-crate artifact name — upload-artifact v4+ REJECTS two
@@ -3490,6 +3555,8 @@ jobs:
     # sites per crate (a hermetic, build-free source scan that strips comments/strings)
     # and FAILS if any crate rose above its committed snapshot in bench/unsafe-snapshot.json
     # without a corresponding compliance/memsafety/unsafe-register.md update + re-seed.
+    # The site check also rejects stale locations, missing rows and duplicates,
+    # including source moves that leave per-crate counts unchanged.
     # Unlike `geiger` this is a hard gate (no continue-on-error). No cargo
     # build / cargo-geiger needed: geiger cannot run the virtual workspace manifest and
     # is too heavy/flaky for a gating lane (hence its `|| true`); the deterministic
@@ -3498,6 +3565,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - name: Self-test the unsafe register verifier
+        run: python3 scripts/unsafe-gate.py --self-test
+      - name: Match every register row to a live unsafe site
+        run: python3 scripts/unsafe-gate.py --verify-register
       - name: Ratchet first-party unsafe count against the snapshot
         # Fails CI if a crate's live `unsafe` count exceeds bench/unsafe-snapshot.json.
         # The fix is always: add a row to compliance/memsafety/unsafe-register.md + a
@@ -3542,7 +3613,7 @@ jobs:
           # Save on main only (canonical note on the `build-archive` cache step).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-geiger
-        uses: taiki-e/install-action@183e4297cca2404691e9380e1307288dced5c82a # v2.87.25
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # v2.90.17
         with:
           tool: cargo-geiger
         continue-on-error: true
