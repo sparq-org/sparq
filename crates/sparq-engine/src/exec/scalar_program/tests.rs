@@ -1,18 +1,28 @@
 use super::*;
-use crate::{EbvSemantics, QueryBudget};
+use crate::{EbvSemantics, FunctionRegistry, QueryBudget};
 use proptest::prelude::*;
 use std::cell::Cell;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
 
 thread_local! {
     pub(super) static DISABLED: Cell<bool> = const { Cell::new(false) };
     pub(super) static COMPILES: Cell<usize> = const { Cell::new(0) };
     pub(super) static RUNS: Cell<usize> = const { Cell::new(0) };
+    static DICTIONARY_PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn record_dictionary_probe() {
+    DICTIONARY_PROBES.set(DICTIONARY_PROBES.get() + 1);
 }
 
 // Compare the actual operator paths, including column order, duplicates,
 // unbound cells and RDF lexical forms. Pin engagement as well as equivalence.
 fn differential(graph: &Graph, query: &str, expected_runs: usize) -> QueryResult {
     RUNS.set(0);
+    DICTIONARY_PROBES.set(0);
     DISABLED.set(true);
     let tree = crate::query(graph, query);
     DISABLED.set(false);
@@ -46,6 +56,8 @@ fn filter_string_probes_and_iri_membership_keep_term_identity() {
             &format!("SELECT ?s ?x WHERE {{ ?s <urn:p> ?x FILTER({test}) }}"),
             5,
         );
+        // Only the three plain strings can bypass the generic call.
+        assert_eq!(DICTIONARY_PROBES.get(), 3, "{test}");
         assert_eq!(result.rows.len(), 3);
     }
     let result = differential(
@@ -53,6 +65,7 @@ fn filter_string_probes_and_iri_membership_keep_term_identity() {
         "SELECT ?s WHERE { ?s <urn:p> ?x FILTER(?s IN (<urn:a>, <urn:absent>, <urn:a>)) }",
         5,
     );
+    assert_eq!(DICTIONARY_PROBES.get(), 5, "IRI membership by graph id");
     assert_eq!(result.rows.len(), 3);
     differential(
         &g,
@@ -114,7 +127,12 @@ fn lazy_jumps_skip_hard_errors_and_propagate_required_errors() {
         "IF(BOUND(?missing), <urn:no>, <urn:yes>)",
         "FLOOR((+?x + 1) / 2) * (-?x)",
         "STRLANGDIR('a', 'en', 'rtl')",
+        "hasLANG(STRLANG(STR(?x), 'en'))",
+        "isNumeric(OBJECT(TRIPLE(<urn:s>, <urn:p>, ?x)))",
+        "YEAR('2024-01-01T00:00:00Z'^^<http://www.w3.org/2001/XMLSchema#dateTime>)",
         "sameTerm(NOW(), NOW())",
+        #[cfg(feature = "digest")]
+        "SHA256(STR(?x))",
         #[cfg(feature = "regex")]
         "REPLACE(STR(?x), '1', 'abc')",
     ] {
@@ -172,19 +190,34 @@ fn exists_captures_blank_nodes_and_respects_column_scopes() {
     );
 }
 
-#[test]
-fn volatile_in_needle_runs_once_and_skipped_items_never_run() {
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
+fn tick_registry() -> (FunctionRegistry, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
-    let mut registry = crate::FunctionRegistry::new();
+    let mut registry = FunctionRegistry::new();
     registry.register("urn:tick", move |args| {
         seen.fetch_add(1, Ordering::Relaxed);
         Ok(args[0].clone())
     });
+    (registry, calls)
+}
+
+#[test]
+fn unsupported_function_declines_without_evaluating_arguments() {
+    let g = Graph::new();
+    let (registry, calls) = tick_registry();
+    for arg in ["<urn:tick>(?x)", "<urn:missing>(?x)", "?x"] {
+        let query = format!("SELECT (ADJUST({arg}, 0) AS ?v) WHERE {{ VALUES ?x {{ 1 2 }} }}");
+        RUNS.set(0);
+        let err = crate::query_with_functions(&g, &query, &registry).unwrap_err();
+        assert_eq!(err, "unsupported SPARQL function: Adjust", "{query}");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "{query}");
+        assert_eq!(RUNS.get(), 0, "{query}");
+    }
+}
+
+#[test]
+fn volatile_in_needle_runs_once_and_skipped_items_never_run() {
+    let (registry, calls) = tick_registry();
     let result = crate::with_functions(&registry, || {
         differential(
             &Graph::new(),

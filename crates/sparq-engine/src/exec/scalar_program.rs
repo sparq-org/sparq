@@ -269,28 +269,28 @@ impl<'a> Program<'a> {
 // are always requested. Only leaf loads can be moved ahead of a lazy call,
 // and only because compilation already declined capacity checks.
 fn eager_args_safe(f: &Function, args: &[C]) -> bool {
+    use Function as F;
     use C::*;
     let strict = match f {
-        Function::Concat | Function::SubStr | Function::Triple => 1,
-        Function::Regex if cfg!(feature = "regex") => 2,
-        Function::Replace if cfg!(feature = "regex") => 3,
-        Function::Regex | Function::Replace => 0,
-        #[cfg(not(feature = "digest"))]
-        Function::Md5 | Function::Sha1 | Function::Sha256 | Function::Sha384 | Function::Sha512 => {
-            0
-        }
-        Function::Custom(_) => args.len(),
-        Function::Now | Function::Rand | Function::Uuid | Function::StrUuid => 0,
-        Function::Contains
-        | Function::StrStarts
-        | Function::StrEnds
-        | Function::StrBefore
-        | Function::StrAfter
-        | Function::StrDt
-        | Function::StrLang
-        | Function::LangMatches => 2,
-        Function::StrLangDir => 3,
-        _ => 1,
+        F::Custom(_) => args.len(),
+        #[cfg(not(any(target_arch = "wasm32", target_os = "zkvm")))]
+        F::Now | F::Rand | F::Uuid | F::StrUuid => 0,
+        F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 if cfg!(feature = "digest") => 1,
+        F::Str | F::Lang | F::Datatype | F::Iri | F::BNode => 1,
+        F::Abs | F::Ceil | F::Floor | F::Round => 1,
+        F::Concat | F::SubStr | F::StrLen | F::UCase | F::LCase | F::EncodeForUri => 1,
+        F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds | F::Timezone | F::Tz => 1,
+        F::IsIri | F::IsBlank | F::IsLiteral | F::IsNumeric => 1,
+        F::Triple | F::Subject | F::Predicate | F::Object | F::IsTriple => 1,
+        F::LangDir | F::HasLang | F::HasLangDir => 1,
+        F::Regex if cfg!(feature = "regex") => 2,
+        F::Contains | F::StrStarts | F::StrEnds | F::StrBefore | F::StrAfter => 2,
+        F::StrDt | F::StrLang | F::LangMatches => 2,
+        F::Replace if cfg!(feature = "regex") => 3,
+        F::StrLangDir => 3,
+        // Parser features can add variants (e.g. ADJUST) that the tree
+        // evaluator rejects before requesting even the first argument.
+        _ => return false,
     };
     args.iter().skip(strict).all(|arg| {
         matches!(
@@ -411,6 +411,8 @@ pub(super) fn eval_scalar(
                         matches!(local.term(id), Term::NamedNode(n) if iris.iter().any(|(_, iri)| *iri == n)),
                     )
                 } else {
+                    #[cfg(test)]
+                    tests::record_dictionary_probe();
                     Value::Bool(iris.iter().any(|(key, _)| *key == id))
                 }
             }
@@ -427,6 +429,8 @@ pub(super) fn eval_scalar(
                 let Some(text) = graph.dict().plain_string_value(id) else {
                     continue;
                 };
+                #[cfg(test)]
+                tests::record_dictionary_probe();
                 pc = end;
                 match function {
                     Function::Contains => Value::Bool(text.contains(pattern)),

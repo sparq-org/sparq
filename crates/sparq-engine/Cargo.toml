@@ -499,7 +499,8 @@ rayon.workspace = true
 # `algebra-rewrite` pass. `spargebra` is already a normal dependency (above), so this adds
 # ZERO new crate to the lock/graph; it only makes the type visible to the integration-test
 # crate. Normal library code never uses this entry.
-spargebra.workspace = true
+# Exercise a parser-only function (ADJUST) in scalar program fallback tests.
+spargebra = { workspace = true, features = ["sep-0002"] }
 # The cs-planner q-error gate builds its characteristic-set tables through the
 # dict-id accessor (dev-only; the library never depends on introspection).
 sparq-introspect = { path = "../sparq-introspect", version = "0.1.8" }
