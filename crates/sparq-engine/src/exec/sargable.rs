@@ -113,8 +113,14 @@ impl ScanCmp<'_> {
     /// numeric cache or exact borrowed temporal key; no term is materialised.
     #[inline]
     pub(super) fn test_id(&self, graph: &Graph, id: Id) -> bool {
+        self.test_cached(graph, id, &mut RangeMemo::default())
+    }
+
+    // Keep the numeric probe in the row loop, including the JSON worker.
+    #[inline(always)]
+    pub(super) fn test_cached(&self, graph: &Graph, id: Id, memo: &mut RangeMemo) -> bool {
         match *self {
-            ScanCmp::Range(r) => r.test_id(graph, id),
+            ScanCmp::Range(r) => r.test_id(graph, id, memo),
             ScanCmp::Num(c) => graph.numeric_value(id).is_some_and(|x| c.test(x)),
             ScanCmp::Temp(op, t, approx) => temporal_cmp_of_id(graph, id, t, approx).is_some_and(|o| op.eval(o)),
         }
@@ -272,9 +278,53 @@ pub(crate) struct NumericRange<'a> {
     lexical: &'a str,
 }
 
+/// Private to one scan or worker. Only identical dictionary IDs can share
+/// a verdict, even when two different decimals have the same cached double.
+#[derive(Clone, Copy, Default)]
+pub(super) struct RangeMemo {
+    last: Id,
+    passed: bool,
+    skip_misses: bool,
+}
+
+impl RangeMemo {
+    pub(super) fn for_scan(
+        graph: &Graph,
+        scan: &sparq_core::store::Scan<'_>,
+        filter: Option<(usize, ScanCmp<'_>)>,
+    ) -> Self {
+        let rows = scan.rows.as_ref();
+        let Some((pos, ScanCmp::Range(_))) = filter else {
+            return Self::default();
+        };
+        // Never pay for a dictionary sweep on a selective scan.
+        if rows.len() < 256 || rows.len() < graph.dict().len() / 4 {
+            return Self::default();
+        }
+        let col = scan.perm.order().iter().position(|&c| c == pos).unwrap();
+        if dict::is_inline(rows[0][col]) {
+            return Self::default();
+        }
+        // Sample adjacent IDs across a broad scan. Long runs benefit from
+        // the last verdict, but many different misses favour the graph's
+        // memoized precision check. A sample alone never rules out a match.
+        let misses = rows
+            .chunks(rows.len().div_ceil(8))
+            .flat_map(|part| part.windows(2).take(4))
+            .filter(|pair| {
+                pair[0][col] != pair[1][col] && graph.numeric_value(pair[0][col]).is_none()
+            })
+            .count();
+        Self {
+            skip_misses: misses >= 8 && !graph.has_high_precision_decimal(),
+            ..Self::default()
+        }
+    }
+}
+
 impl NumericRange<'_> {
     #[inline(always)]
-    pub(super) fn test_id(self, graph: &Graph, id: Id) -> bool {
+    pub(super) fn test_id(self, graph: &Graph, id: Id, memo: &mut RangeMemo) -> bool {
         let cached = graph.numeric_value(id);
         if let Some(x) = cached {
             // Rounding preserves order away from ties. Inline integers are
@@ -282,12 +332,20 @@ impl NumericRange<'_> {
             if (x != self.threshold && x != self.float_threshold) || dict::is_inline(id) {
                 return self.op.numeric(self.threshold).test(x);
             }
+        } else if memo.skip_misses {
+            return false;
         }
-        self.recheck(graph, id, cached)
+        if id != memo.last {
+            memo.last = id;
+            memo.passed = self.recheck(graph, id, cached);
+        }
+        memo.passed
     }
 
     #[inline(never)]
     fn recheck(self, graph: &Graph, id: Id, cached: Option<f64>) -> bool {
+        #[cfg(test)]
+        RANGE_RECHECKS.set(RANGE_RECHECKS.get() + 1);
         let dict::TermParts::Lit {
             value,
             datatype,
@@ -314,6 +372,7 @@ impl NumericRange<'_> {
 thread_local! {
     static GENERAL_FILTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RANGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RANGE_RECHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn comparison(e: &Expression) -> Option<(&Expression, &Expression, CmpOp, CmpOp)> {
@@ -482,6 +541,93 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
 mod tests {
     use super::*;
     use crate::{count_with_budget, query_json_with_budget, query_with_budget, QueryBudget};
+
+    fn check_range_rechecks(g: &Graph, bound: u32, expected: &[&str], checks: usize) {
+        let q = crate::PreparedQuery::parse(&format!(
+            "SELECT ?missing ?s {{ ?s <urn:p> ?v FILTER(?v > {bound}) }}"
+        ))
+        .unwrap();
+        RANGE_RECHECKS.set(0);
+        let result = crate::query_prepared(g, &q).unwrap();
+        assert_eq!(result.vars[0].as_str(), "missing");
+        assert_eq!(result.vars[1].as_str(), "s");
+        let mut subjects: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| match row.as_slice() {
+                [None, Some(Term::NamedNode(s))] => s.as_str(),
+                other => panic!("unexpected subject {other:?}"),
+            })
+            .collect();
+        subjects.sort_unstable();
+        assert_eq!(subjects, expected);
+        let select_checks = RANGE_RECHECKS.replace(0);
+
+        assert_eq!(crate::count_prepared(g, &q).unwrap(), expected.len());
+        let count_checks = RANGE_RECHECKS.replace(0);
+        let json = crate::query_json_prepared(g, &q).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(doc["head"]["vars"], serde_json::json!(["missing", "s"]));
+        let mut subjects: Vec<_> = doc["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                assert!(row.get("missing").is_none());
+                row["s"]["value"].as_str().unwrap()
+            })
+            .collect();
+        subjects.sort_unstable();
+        assert_eq!(subjects, expected);
+        assert_eq!(
+            [select_checks, count_checks, RANGE_RECHECKS.replace(0)],
+            [checks; 3]
+        );
+    }
+
+    #[test]
+    fn range_rechecks_repeated_boundary_once_per_object_id() {
+        // Both decimal IDs have the same cached double. Only the neighbor passes.
+        let mut ttl = String::from(
+            "@prefix : <urn:> . :a :p 1.000000000000000001 . :b :p 1.000000000000000001 .",
+        );
+        for i in 0..128 {
+            ttl.push_str(&format!(" :s{i} :p 1.00, 'unknown' ."));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        for graph in [&g, &g.fork().into_compressed()] {
+            check_range_rechecks(graph, 1, &["urn:a", "urn:b"], 3);
+        }
+    }
+
+    #[test]
+    fn range_rechecks_distinct_misses_only_when_needed() {
+        // Even when misses are safe to skip, this cached decimal ties zero
+        // through underflow and needs an exact check.
+        let mut ttl = format!(
+            "@prefix : <urn:> . :price :p 2.25 . :tiny :p 0.{}1 .",
+            "0".repeat(330)
+        );
+        for i in 0..512 {
+            ttl.push_str(&format!(" :s{i} :p 'pending-{i}' ."));
+        }
+        let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+        check_range_rechecks(&g, 0, &["urn:price", "urn:tiny"], 1);
+        // A later uncached exact number must survive even after a safe scan.
+        crate::update_in_place(
+            &mut g,
+            "INSERT DATA { <urn:large> <urn:p> 999999999999999999999999999999999999999999 . }",
+        )
+        .unwrap();
+        check_range_rechecks(&g, 0, &["urn:large", "urn:price", "urn:tiny"], 514);
+
+        // The same predicate covers only a small part of this dictionary.
+        for i in 0..1024 {
+            ttl.push_str(&format!(" :item{i} :other {i}.25 ."));
+        }
+        let narrow = Graph::load_str(&ttl, "turtle").unwrap();
+        check_range_rechecks(&narrow, 0, &["urn:price", "urn:tiny"], 513);
+    }
 
     fn check_plan(g: &Graph, query: &str, budget: &QueryBudget, expected: usize) {
         let q = format!("PREFIX : <urn:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> {query}");

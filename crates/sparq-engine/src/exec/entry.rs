@@ -9,7 +9,9 @@ pub(crate) fn eval_select_query(
     if let Some(plan) = projected_range(pattern) {
         if let Some(b) = try_single_scan(graph, plan.pattern, Some(plan.filter()), None, None)? {
             let local = LocalVocab::for_dataset(graph);
-            return materialise_select(graph, &local, project_bindings(b, plan.variables));
+            // Materialisation already maps output variables to scan columns.
+            // Avoid copying every matching row into a projected buffer first.
+            return materialise_select(graph, &local, &b, plan.variables);
         }
     }
     eval_select(graph, pattern)
@@ -18,7 +20,7 @@ pub(crate) fn eval_select_query(
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
     let bindings = eval_modified(graph, &mut local, pattern)?;
-    materialise_select(graph, &local, bindings)
+    materialise_select(graph, &local, &bindings, &bindings.vars)
 }
 
 pub(crate) fn eval_select_with_pattern_source(
@@ -42,13 +44,14 @@ pub(crate) fn eval_select_with_pattern_source(
         }
     }
     budget::check_with_width(bindings.rows.len(), bindings.vars.len())?;
-    materialise_select(graph, &local, bindings)
+    materialise_select(graph, &local, &bindings, &bindings.vars)
 }
 
 fn materialise_select(
     graph: &Graph,
     local: &LocalVocab,
-    bindings: Bindings,
+    bindings: &Bindings,
+    variables: &[Variable],
 ) -> Result<QueryResult, String> {
     // Final budget gate: converts a row-capped/timed-out evaluation (including the
     // uninstrumented rayon branches) into the error before the expensive term
@@ -58,8 +61,7 @@ fn materialise_select(
     materialise_budget_tests::BEFORE_MATERIALISE.with(|hook| hook.take().map(|f| f()));
 
     // SELECT * exposes only real variables, never synthetic blank-node variables.
-    let out_vars: Vec<Variable> = bindings
-        .vars
+    let out_vars: Vec<Variable> = variables
         .iter()
         .filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX))
         .cloned()
@@ -283,9 +285,10 @@ pub(super) fn single_pattern_scan_json_emit(
             return ControlFlow::Break(());
         }
         let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
-        let matching = |row: &[Id; 3]| {
+        let mut memo = RangeMemo::for_scan(graph, &scan, filt);
+        let matching = |memo: &mut RangeMemo, row: &[Id; 3]| {
             let spo = scan.to_spo(row);
-            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
+            filt.is_none_or(|(pos, cmp)| cmp.test_cached(graph, spo[pos], memo))
                 .then_some(spo)
         };
 
@@ -304,7 +307,8 @@ pub(super) fn single_pattern_scan_json_emit(
                         let mut n = 0;
                         let mut fragment = String::new();
                         if !limits.hit(0) {
-                            for spo in part.iter().filter_map(matching) {
+                            let mut local = memo;
+                            for spo in part.iter().filter_map(|row| matching(&mut local, row)) {
                                 if n != 0 {
                                     fragment.push(',');
                                 }
@@ -336,7 +340,7 @@ pub(super) fn single_pattern_scan_json_emit(
             if i != 0 && i & 1023 == 0 && budget::exhausted(written) {
                 return ControlFlow::Break(());
             }
-            let Some(spo) = matching(row) else { continue };
+            let Some(spo) = matching(&mut memo, row) else { continue };
             if written != 0 {
                 s.push(',');
             }
@@ -648,7 +652,11 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         if sort == Some(2) && rows.first().is_some_and(|row| dict::is_inline(row[col])) {
             return Ok(rows.len());
         }
-        return Ok(rows.iter().filter(|row| plan.range.test_id(graph, row[col])).count());
+        let mut memo = RangeMemo::for_scan(graph, &scan, Some(plan.filter()));
+        return Ok(rows
+            .iter()
+            .filter(|row| plan.range.test_id(graph, row[col], &mut memo))
+            .count());
     }
     if let Some(n) = try_count(graph, pattern) {
         budget::check(0)?;

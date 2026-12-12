@@ -817,7 +817,10 @@ SPARQL Update `USING` identity behavior.
   The pattern needs a fixed predicate, a subject IRI or distinct subject variable,
   and one range comparison (`<`, `<=`, `>`, `>=`) between the object variable and
   an eligible integer or decimal literal, in either order. The scan checks possible
-  rounding ties and cache misses against the stored datatype and lexical form.
+  rounding ties against the stored datatype and lexical form. It reuses the
+  result for repeated object IDs within a batch. Cache misses get the same
+  check unless a broad scan encounters many distinct misses and the graph's
+  precision check confirms that every valid integer and decimal is cached.
   For example, `"1.000000000000000001"^^xsd:decimal` passes `?v > 1` even though
   the cached double equals one.
   Equality, floating-point bounds, extra operators, LIMIT, ASK, aggregates,

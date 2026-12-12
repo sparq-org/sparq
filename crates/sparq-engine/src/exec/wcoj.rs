@@ -408,11 +408,12 @@ pub(super) fn scan_to_bindings_from(
     };
     let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
+    let mut memo = RangeMemo::for_scan(graph, &scan, filter);
 
     // Per-row builder: apply the semi-join prefilter (if any) and the pushed-down
     // filter, then project (with the repeated-variable consistency check); `None`
     // drops the row.
-    let build_row = |row: &[Id; 3]| -> Option<Row> {
+    let build_row = |memo: &mut RangeMemo, row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
         if !accepts(spo) {
             return None;
@@ -428,7 +429,7 @@ pub(super) fn scan_to_bindings_from(
             }
         }
         if let Some((fpos, cmp)) = filter {
-            if !cmp.test_id(graph, spo[fpos]) {
+            if !cmp.test_cached(graph, spo[fpos], memo) {
                 return None;
             }
         }
@@ -451,7 +452,7 @@ pub(super) fn scan_to_bindings_from(
     if crate::zk::enabled() {
         let kept: Vec<[Id; 3]> = scan_rows
             .iter()
-            .filter(|r| build_row(r).is_some())
+            .filter(|r| build_row(&mut memo, r).is_some())
             .map(|r| scan.to_spo(r))
             .collect();
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &kept, false);
@@ -461,7 +462,11 @@ pub(super) fn scan_to_bindings_from(
     #[cfg(feature = "parallel")]
     if limit.is_none() && scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
-        let rows: Vec<Row> = scan_rows.par_iter().filter_map(build_row).collect();
+        let rows: Vec<Row> = scan_rows
+            .par_iter()
+            .map_with(memo, build_row)
+            .filter_map(std::convert::identity)
+            .collect();
         return Bindings { vars, rows, sorted_by };
     }
 
@@ -474,7 +479,7 @@ pub(super) fn scan_to_bindings_from(
         if i & 4095 == 0 && budget::exhausted(rows.len()) {
             break;
         }
-        if let Some(out) = build_row(row) {
+        if let Some(out) = build_row(&mut memo, row) {
             rows.push(out);
             // LIMIT early-termination: stop scanning once we have enough rows.
             if let Some(n) = limit {
