@@ -2008,20 +2008,30 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn released_checks_complete_the_native_proof() {
-    use sparq_zk_compose::driver::ProgramProver;
-    use sparq_zk_query::{codegen, credential, interp, witness};
     let Some(gate) = support::gate(
         "released_checks_complete_the_native_proof",
         &["nargo", "bb"],
     ) else {
         return;
     };
+    for query in [
+        "SELECT DISTINCT ?k (?k = 'a'@en AS ?same)
+         WHERE { ?s <urn:p> 1 VALUES ?k { 'a'@en 'b'@en } } ORDER BY DESC(?k)",
+        "SELECT DISTINCT ?age (?age >= 2 AS ?adult) (?age AS ?copy) (2 > 1 AS ?yes)
+         WHERE { ?s <urn:p> ?age FILTER(1 < 2) } ORDER BY DESC(?age)",
+    ] {
+        check_native_release(query);
+    }
+    support::complete(gate);
+}
+
+fn check_native_release(query: &str) {
+    use sparq_zk_compose::driver::ProgramProver;
+    use sparq_zk_query::{codegen, credential, interp, witness};
     let tmp = tempfile::tempdir().unwrap();
     let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
     let crs = std::env::temp_dir().join("sparq_noir_query_crs");
     let compiler = Compiler::new(tmp.path(), &zk).unwrap().with_crs_path(&crs);
-    let query = "SELECT DISTINCT ?age (?age >= 2 AS ?adult) (?age AS ?copy) (2 > 1 AS ?yes)
-        WHERE { ?s <urn:p> ?age FILTER(1 < 2) } ORDER BY DESC(?age)";
     let prepared = compiler.prepare(query, B).unwrap();
     let plan = &prepared.plan;
     let mut buckets = BucketPolicy::default();
@@ -2034,22 +2044,16 @@ fn released_checks_complete_the_native_proof() {
     )
     .unwrap();
     let data = fixture();
+    let terms = &[integer(1), integer(2)];
     let presentation = compiler
-        .prove(
-            &request,
-            &data,
-            &[integer(1), integer(2)],
-            &FixtureEncoder,
-            [3; 32],
-            || NOW,
-        )
+        .prove(&request, &data, terms, &FixtureEncoder, [3; 32], || NOW)
         .unwrap();
     let store = Store::default();
     let audience = id("urn:verifier");
     let check = |p: &sparq_zk_query::method::Presentation| {
         compiler.verify(&request, p, &FixtureEncoder, &audience, &store, || NOW)
     };
-    for col in 0..4 {
+    for col in 0..plan.released_variables().len() {
         let mut changed = presentation.clone();
         let Answer::Select { rows, .. } = &mut changed.result else {
             unreachable!()
@@ -2126,13 +2130,7 @@ fn released_checks_complete_the_native_proof() {
         unreachable!()
     };
     rows.insert(0, rows[0].clone());
-    let repeated_answer = Answer::release(
-        &changed.result,
-        plan,
-        &[integer(1), integer(2)],
-        &FixtureEncoder,
-    )
-    .unwrap();
+    let repeated_answer = Answer::release(&changed.result, plan, terms, &FixtureEncoder).unwrap();
     let proof = prover
         .prove(&render(&changed, digest), tmp.path(), "duplicate")
         .unwrap();
@@ -2153,5 +2151,4 @@ fn released_checks_complete_the_native_proof() {
     );
     assert!(store.0.lock().unwrap().is_empty());
     assert_eq!(check(&presentation).unwrap(), presentation.result);
-    support::complete(gate);
 }

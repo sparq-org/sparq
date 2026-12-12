@@ -429,8 +429,11 @@ parameter cells keep their canonical value keys.
 Rebuild requests for changed plans. Size per-table bounds from the lowered
 nodes. `Plan::released_variables()` lists the SELECT variables and
 `result_schema()` lists the physical columns after removing eligible
-extensions. `Answer::release` applies unsliced outer ordering using RDF
-lexicals. `Answer::encode_for_plan` checks this sequence, projected terms
+extensions. Lowering folds checked constant arithmetic in filters, including
+public subexpressions beside private operands. `Answer::release` applies the
+engine's term order to unsliced outer keys with a canonical row tie-break.
+Projected equality on language-tagged literals compares both lexical form
+and tag. `Answer::encode_for_plan` checks this sequence, projected terms
 and boolean expressions and, for `Plan::released_set()`, uniqueness.
 It returns the canonical circuit table. Raw `Answer::encode` only encodes
 terms. Verify through the method so that both release checks and proof

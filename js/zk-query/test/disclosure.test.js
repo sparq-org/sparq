@@ -103,3 +103,16 @@ async function repeatedBindings(stored, credential) {
   presentation.proof = Buffer.from(raw.proof).toString('hex');
   return presentation;
 }
+
+test('operator release checks language-tagged order and bound false', () => {
+  const host = createRequire(import.meta.url)('../wasm/sparq_zk_query_wasm.cjs');
+  const query = "SELECT ?k (?k = 'a'@en AS ?same) WHERE { VALUES ?k { 'a'@en 'b'@en } } ORDER BY DESC(?k)";
+  const check = rows => JSON.parse(host.hostCall('testOperatorFixture', JSON.stringify({
+    query, released: { variables: ['k', 'same'], rows },
+  })));
+  const bool = value => `"${value}"^^<http://www.w3.org/2001/XMLSchema#boolean>`;
+  const a = ['"a"@en', bool(true)], b = ['"b"@en', bool(false)];
+  assert.ok(check([b, a]).publicInputs.length);
+  assert.throws(() => check([a, b]), /result order/);
+  assert.throws(() => check([[b[0], null], a]), /released expression/);
+});

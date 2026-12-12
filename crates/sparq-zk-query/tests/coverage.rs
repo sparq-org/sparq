@@ -625,6 +625,7 @@ fn host_fixture(
         let mut released = trace.clone();
         released.result = answer.encode(&FixtureEncoder).unwrap();
         assert_expected(&released, fixture);
+        fixture_support::assert_engine_sequence(query, &rdf, &answer);
     } else {
         assert_expected(&trace, fixture);
     }

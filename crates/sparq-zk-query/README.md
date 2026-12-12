@@ -17,7 +17,7 @@ Rows are ordered lexicographically by term encoding in schema order. Core SCAN u
 source payload. Default scans mask the reserved issuer slots. Closed graph scans match
 graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
 complete stable subsequence by destination rank. Leading projections preserve row order.
-Use `Answer::encode_for_plan` to check terminal uniqueness, order and computed columns.
+`Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md).
 
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.

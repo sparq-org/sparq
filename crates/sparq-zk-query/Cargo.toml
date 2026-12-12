@@ -12,6 +12,7 @@ default = []
 ordered-json = ["serde_json/preserve_order"]
 
 [dependencies]
+sparq-substrate = { path = "../sparq-substrate", features = ["compare"] }
 sparq-merkle-suite = { path = "../sparq-merkle-suite" }
 oxttl = { workspace = true }
 sparq-zk = { path = "../sparq-zk" }

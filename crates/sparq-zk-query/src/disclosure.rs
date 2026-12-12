@@ -4,7 +4,7 @@ use crate::{
     interp::{self, row_key, Cell, ResultValue, Row},
     interp_closed_order::OrderKey,
     plan::{Expr, Operator, Parameter, Plan, ResultForm, Slot, Var},
-    plan_closed::ClosedOperator as C,
+    plan_closed::{ClosedOperator as C, Predicate},
     Error,
 };
 use spargebra::algebra::{Expression, GraphPattern as G, OrderExpression};
@@ -171,7 +171,7 @@ impl Plan {
                     ..
                 } => (
                     *variable,
-                    interp::closed::boolean(predicate, 0, &vars, &row, params, &[], self)?,
+                    interp::closed::boolean::<true>(predicate, 0, &vars, &row, params, &[], self)?,
                 ),
                 _ => unreachable!("projection binding"),
             };
@@ -249,10 +249,7 @@ pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
     expr.visit_variables(&mut |_| constant = false);
     if constant && plan.parameters.len() < crate::lower::MAX_PARAMETERS {
         if let Ok((value, false)) = interp::constant_ebv(expr, &plan.parameters) {
-            *expr = Expr::Term(Slot::Parameter(plan.parameters.len() as u32));
-            plan.parameters
-                .push(Parameter::Term(oxrdf::Literal::from(value).into()));
-            plan.disclosure.folded = true;
+            *expr = folded_boolean(plan, value);
         }
     } else {
         match expr {
@@ -263,5 +260,50 @@ pub(crate) fn fold(expr: &mut Expr, plan: &mut Plan) {
             Expr::Not(a) => fold(a, plan),
             _ => (),
         }
+    }
+}
+
+fn folded_boolean(plan: &mut Plan, value: bool) -> Expr {
+    let id = plan.parameters.len() as u32;
+    plan.parameters
+        .push(Parameter::Term(oxrdf::Literal::from(value).into()));
+    plan.disclosure.folded = true;
+    Expr::Term(Slot::Parameter(id))
+}
+
+/// An EXISTS or semijoin can depend on a table even without free variables.
+/// Only evaluate a whole predicate when neither input channel is used.
+pub(crate) fn fold_closed(p: &mut Predicate, plan: &mut Plan) {
+    if let Predicate::Expression(expr) = p {
+        return fold(expr, plan);
+    }
+    let mut tables = Vec::new();
+    p.inputs(&mut tables);
+    let mut constant = tables.is_empty();
+    p.visit_variables(&mut |_| constant = false);
+    if constant && plan.parameters.len() < crate::lower::MAX_PARAMETERS {
+        if let Ok(params) =
+            interp::parameter_cells(&plan.parameters, &crate::credential::SuiteEncoder)
+        {
+            if let Ok((value, false)) =
+                interp::closed::predicate_value::<false>(p, 0, &[], &[], &params, &[], plan)
+            {
+                *p = Predicate::Expression(folded_boolean(plan, value));
+            }
+        }
+        return;
+    }
+    match p {
+        Predicate::Arithmetic(cmp) => {
+            for side in [&mut cmp.left, &mut cmp.right] {
+                side.fold(plan);
+            }
+        }
+        Predicate::And(a, b) | Predicate::Or(a, b) => {
+            fold_closed(a, plan);
+            fold_closed(b, plan);
+        }
+        Predicate::Not(a) => fold_closed(a, plan),
+        _ => (),
     }
 }

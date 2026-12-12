@@ -98,7 +98,15 @@ impl Builder {
         self.plan.parameters.push(parameter);
         id
     }
-    fn push(&mut self, operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+    fn push(&mut self, mut operator: Operator, variables: Vec<Var>) -> Result<NodeId, Error> {
+        // All FILTER paths, including optimized GRAPH scans, arrive here.
+        match &mut operator {
+            Operator::Filter(_, expr) => crate::disclosure::fold(expr, &mut self.plan),
+            Operator::Closed(crate::plan_closed::ClosedOperator::Filter { predicate, .. }) => {
+                crate::disclosure::fold_closed(predicate, &mut self.plan);
+            }
+            _ => (),
+        }
         if self.plan.nodes.len() >= 256
             || variables.len() > 16
             || self.plan.parameters.len() > MAX_PARAMETERS
@@ -170,8 +178,7 @@ impl Builder {
             }
             G::Filter { expr, inner } => {
                 let input = self.pattern(inner, false)?;
-                let mut expression = self.expression(expr)?;
-                crate::disclosure::fold(&mut expression, &mut self.plan);
+                let expression = self.expression(expr)?;
                 self.push(Operator::Filter(input, expression), self.schema(input))
             }
             G::Project { inner, variables } => {

@@ -242,7 +242,7 @@ pub fn evaluate_dataset(
                 let mut rows = vec![];
                 for row in input(*a) {
                     let (value, error) =
-                        eval(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
+                        eval::<false>(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
                     if value && !error {
                         rows.push(row.clone());
                     }
@@ -346,7 +346,7 @@ pub(crate) fn parameter_cells(
 
 pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(bool, bool), Error> {
     let cells = parameter_cells(parameters, &crate::credential::SuiteEncoder)?;
-    eval(expr, &[], &[], &cells, parameters)?.ebv()
+    eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
 }
 
 fn scan_rows<'a>(
@@ -540,7 +540,7 @@ fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
+fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     let (mut a, mut b) = match (a, b) {
         (Value::Term(a), Value::Term(b)) => (a, b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
@@ -596,9 +596,11 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
             return Err(Error::Unsupported("mixed temporal datatypes".into()));
         }
         if op != Compare::Equal
-            && string_cell(a)
-            && string_cell(b)
-            && ((!plain_string(a)) || (!plain_string(b)))
+            && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
+                || (RELEASED
+                    && a.dt == *LANGUAGE_STRING_DATATYPE
+                    && a.dt == b.dt
+                    && a.lang == b.lang))
         {
             return Err(Error::Unsupported("language-tagged string ordering".into()));
         }
@@ -614,7 +616,19 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
         if op == Compare::Equal
             && (a.dt == *LANGUAGE_STRING_DATATYPE || b.dt == *LANGUAGE_STRING_DATATYPE)
         {
-            return Ok(Value::Boolean(a.same_term(b), !a.same_term(b)));
+            // The engine decides equality of a language-tagged literal by
+            // RDF identity. Keep the circuit mirror's error lane separate.
+            if RELEASED
+                && [a, b]
+                    .iter()
+                    .any(|c| c.key_class == 0 && c.dt != *LANGUAGE_STRING_DATATYPE)
+            {
+                return Err(Error::Unsupported(
+                    "literal equality without a supported value key".into(),
+                ));
+            }
+            let same = a.same_term(b);
+            return Ok(Value::Boolean(same, !RELEASED && !same));
         }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
             return Ok(Value::Boolean(false, true));
@@ -655,30 +669,28 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     Ok(Value::Boolean(false, true))
 }
 
-fn eval(
+fn eval<const RELEASED: bool>(
     e: &Expr,
     schema: &[Var],
     row: &[Cell],
     params: &[Option<Cell>],
     public: &[Parameter],
 ) -> Result<Value, Error> {
+    let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
+    let compare = compare::<RELEASED>;
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
             Slot::Variable(v) => lookup(schema, row, *v),
             Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
         }),
-        Expr::Compare(op, a, b) => compare(
-            *op,
-            eval(a, schema, row, params, public)?,
-            eval(b, schema, row, params, public)?,
-        )?,
+        Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
-            let (v, e) = eval(a, schema, row, params, public)?.ebv()?;
+            let (v, e) = operand(a)?.ebv()?;
             Value::Boolean(!v, e)
         }
         Expr::And(a, b) | Expr::Or(a, b) => {
-            let (a, ae) = eval(a, schema, row, params, public)?.ebv()?;
-            let (b, be) = eval(b, schema, row, params, public)?.ebv()?;
+            let (a, ae) = operand(a)?.ebv()?;
+            let (b, be) = operand(b)?.ebv()?;
             if matches!(e, Expr::And(..)) {
                 Value::Boolean(a && b, (ae || be) && !(!a && !ae || !b && !be))
             } else {
@@ -696,7 +708,7 @@ fn eval(
             if count as usize > crate::plan::IN_CAPACITY {
                 return Err(Error::Capacity("IN list".into()));
             }
-            let a = eval(value, schema, row, params, public)?;
+            let a = operand(value)?;
             let mut matched = false;
             let mut error = false;
             for i in 0..count {
@@ -709,12 +721,11 @@ fn eval(
             Value::Boolean(matched, error && !matched)
         }
         Expr::In(a, bs) => {
-            let a = eval(a, schema, row, params, public)?;
+            let a = operand(a)?;
             let mut matched = false;
             let mut error = false;
             for b in bs {
-                let (v, e) =
-                    compare(Compare::Equal, a, eval(b, schema, row, params, public)?)?.ebv()?;
+                let (v, e) = compare(Compare::Equal, a, operand(b)?)?.ebv()?;
                 matched |= v && !e;
                 error |= e;
             }

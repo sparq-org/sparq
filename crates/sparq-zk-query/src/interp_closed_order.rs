@@ -136,19 +136,6 @@ pub fn order_by(
     keys: &[OrderKey],
     capacity: usize,
 ) -> Result<Table, Error> {
-    let order = order_indices(input, width, keys, capacity)?;
-    Ok(Table {
-        rows: order.into_iter().map(|i| input.rows[i].clone()).collect(),
-    })
-}
-
-/// Return positions so the release path can permute the original RDF terms.
-pub(crate) fn order_indices(
-    input: &Table,
-    width: usize,
-    keys: &[OrderKey],
-    capacity: usize,
-) -> Result<Vec<usize>, Error> {
     table_shape(input, width)?;
     for key in keys {
         if key.column >= width {
@@ -197,7 +184,9 @@ pub(crate) fn order_indices(
             *count -= usize::from(edge);
         }
     }
-    Ok(order)
+    Ok(Table {
+        rows: order.into_iter().map(|i| input.rows[i].clone()).collect(),
+    })
 }
 
 #[cfg(test)]

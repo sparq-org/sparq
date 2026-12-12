@@ -444,7 +444,7 @@ impl Predicate {
         }
     }
 
-    fn inputs(&self, ids: &mut Vec<NodeId>) {
+    pub(crate) fn inputs(&self, ids: &mut Vec<NodeId>) {
         match self {
             Self::Expression(_) | Self::Arithmetic(_) | Self::Membership { .. } => (),
             Self::Exists(rights) => ids.extend(rights),

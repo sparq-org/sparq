@@ -36,8 +36,11 @@ released extensions. The verifier recomputes them in dependency order from
 proved cells and public parameters. It compares each supplied cell, including
 its bound flag, with the independently derived value. The interpreter and
 verifier use the same expression, arithmetic, error and effective boolean
-value operations. A SPARQL error in a binding leaves that column unbound.
-An unsupported operation or out-of-range value remains a named refusal.
+value operations. Equality on released language-tagged strings compares RDF
+identity, including the normalized language tag. Unequal strings produce a
+bound false. A SPARQL error such as an unbound operand leaves that column
+unbound. A comparison requiring unavailable keys or exceeding the supported
+range returns a named refusal.
 
 For each proved row these computations define a unique full row. Projection
 back to the proved columns is a left inverse, so no two different base rows
@@ -53,15 +56,19 @@ The pass never publishes a new operand to make a computation movable.
 ## Sequence and multiset
 
 For an unsliced outer ORDER BY on released variables the circuit binds the
-canonical multiset including multiplicity. The verifier derives comparison
-keys from the disclosed terms. Dense ranks over complete IRI and string
-lexicals preserve their order even for long shared prefixes. The existing
-ordering routine respects defined comparisons and chooses the smallest
-canonical row without a remaining predecessor. It starts from canonical term
-identities, independently of the supplied sequence. This resolves ties and
-undefined comparisons deterministically. Reordering equal occurrences has
-no observable effect. Unsupported key types and comparison limits produce
+canonical multiset including multiplicity. The verifier re-encodes the RDF
+terms and uses the engine's shared `compare_terms` order. Literal families
+have a fixed rank. Numeric ties in the floating-point view are compared
+again with exact keys. Strings, language-tagged literals and IRIs use the
+full lexical value, including any suffix beyond a shared prefix. Unsupported
+literal types, mixed local and zoned datetimes and out-of-range keys produce
 named refusals.
+
+The verifier starts from canonical encoded row identities and stably sorts
+from the last ORDER BY key to the first. DESC reverses the comparison of
+that key alone. Only rows equal under every requested comparison retain the
+canonical tie-break. The supplied sequence cannot influence this ordering.
+Repeated identical rows are indistinguishable.
 
 The verifier checks the entire sequence against that order and submits the
 canonical bag to the proof verifier. Any different multiset changes the proved
@@ -107,11 +114,17 @@ the same rule. The existing expression logic retains error propagation,
 including false dominating error in conjunction and true dominating error
 in disjunction.
 
-At effective boolean value positions the compiler evaluates variable-free
-filter expressions using the interpreter. A successful evaluation becomes
-a public boolean parameter. The source parameters remain bound. Errors and
-refusals are never replaced by false. Folding descends only through boolean
-connectives, preserving term comparisons and evaluation of private siblings.
+At effective boolean value positions the compiler evaluates predicates
+with no variable or table inputs. A successful evaluation becomes a public
+boolean parameter. An EXISTS test can read a table even without free
+variables, so it stays in the circuit. The compiler also evaluates constant
+subtrees inside mixed arithmetic comparisons using the same checked, scaled
+arithmetic as the interpreter. Each constant occurrence has its own slot.
+The folded number reuses one slot in its subtree, preserving every unrelated
+operand and its index. The stored query binds the original constants and
+determines the replacement. The plan commits to the remaining expression
+tree. Errors and capacity refusals retain their evaluation path, including
+private operands of boolean connectives.
 
 Only surviving operators request circuit value reads. A removed boolean
 extension needs no lexical key witness. Replay re-encodes disclosed RDF

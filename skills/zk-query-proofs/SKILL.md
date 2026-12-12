@@ -83,7 +83,9 @@ For SELECT, use `Plan::released_variables()` for answer columns and
 `Plan::released_set()` marks
 terminal set equality. Use `Compiler::verify` for acceptance. Its shared
 `Answer::encode_for_plan` checks released bindings, order and uniqueness
-before reconstructing the proof statement. See the [disclosure rules](../../research/zk-minimal-disclosure.md).
+before reconstructing the proof statement. Unsliced released keys use the
+engine's term order with canonical row ties. Rebuild requests when folding
+public arithmetic changes the plan. See the [disclosure rules](../../research/zk-minimal-disclosure.md).
 
 The Noir query compiler admits bounded property paths. Sequences and alternatives
 preserve multiplicity. Sequence midpoints stay local to each sequence join, and
