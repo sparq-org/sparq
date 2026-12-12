@@ -29,7 +29,7 @@ pub(crate) fn prepare_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<V
     prepare_bgp_seeded(graph, patterns, &[])
 }
 
-pub(super) fn prepare_bgp_seeded(
+pub(crate) fn prepare_bgp_seeded(
     graph: &Graph,
     patterns: &[TriplePattern],
     seeds: &[(&Variable, Id)],
@@ -53,39 +53,84 @@ pub(super) fn prepare_bgp_seeded(
 }
 
 /// The planner's estimated FINAL output cardinality of a conjunctive (BGP) subtree —
-/// the same number the EXPLAIN dry-run prints as the last `est N rows`, computed by
+/// the sum of the final estimates for the plans in text EXPLAIN, computed by
 /// REPLAYING the GOO loop (`goo_seed` → `goo_pick`) without executing anything. Used
 /// only by the structured EXPLAIN (`explain-json`) to attach the BGP node's estimate
 /// next to its ANALYZE actual-row count so the q-error is the engine's own estimate
 /// vs reality (not a re-derived number). Returns `0.0` for an empty/unsatisfiable BGP.
 /// sq-u4lgr
 #[cfg(feature = "explain-json")]
-pub(crate) fn bgp_estimate(graph: &Graph, p: &GraphPattern) -> Result<f64, String> {
-    bgp_estimate_seeded(graph, p, &[])
-}
-
-#[cfg(feature = "explain-json")]
-pub(super) fn bgp_estimate_seeded(
+pub(crate) fn bgp_estimate(
     graph: &Graph,
     p: &GraphPattern,
     seeds: &[(&Variable, Id)],
+    _capped: bool,
+    _dry_label: Option<&mut String>,
 ) -> Result<f64, String> {
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(p, &mut patterns, &mut filters);
-    let _ = &filters; // selectivity of post-join filters is not modelled (matches the dry run).
+    #[cfg(feature = "value-join")]
+    if !_capped && seeds.is_empty() {
+        if let Some(plan) = component_join_plan(&patterns, &filters) {
+            // As in GOO, disconnected inputs multiply before residual filters.
+            // Only the filters of each component can seed its scans.
+            let mut label = _dry_label;
+            let mut total = 1.0;
+            for component in plan.components {
+                total *= estimate_flat(
+                    graph,
+                    &component.patterns,
+                    &component.filters,
+                    &[],
+                    false,
+                    label.as_deref_mut(),
+                )?;
+            }
+            return Ok(total);
+        }
+    }
+    estimate_flat(graph, &patterns, &filters, seeds, _capped, _dry_label)
+}
+
+#[cfg(feature = "explain-json")]
+fn estimate_flat(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    _filters: &[Expression],
+    seeds: &[(&Variable, Id)],
+    _capped: bool,
+    _dry_label: Option<&mut String>,
+) -> Result<f64, String> {
     if patterns.is_empty() {
         return Ok(0.0);
     }
-    let prepared = prepare_bgp_seeded(graph, &patterns, seeds)?;
+    let prepared = prepare_bgp_seeded(graph, patterns, seeds)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(0.0);
     }
-    if !bgp_uses_binary(&patterns) {
+    if !bgp_uses_binary(patterns) {
         // WCOJ (cyclic) path: the dry run does not print a single final estimate, so
         // approximate with the smallest single-pattern estimate (a conservative lower
         // bound the q-error treats like any other estimate).
         return Ok(prepared.iter().map(|p| p.est).min().unwrap_or(0) as f64);
+    }
+    #[cfg(feature = "value-join")]
+    if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters);
+        if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
+            if let Some(label) = _dry_label {
+                plan.describe(graph, label);
+            }
+            if let Some(ids) = plan.direct_ids() {
+                let mut total = 0.0;
+                for &id in ids {
+                    let bound = prepare_bgp_seeded(graph, patterns, &[(plan.var, id)])?;
+                    total += visit_goo_order(graph, &bound, |_, _| {});
+                }
+                return Ok(total);
+            }
+        }
     }
     Ok(visit_goo_order(graph, &prepared, |_, _| {}))
 }

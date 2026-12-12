@@ -443,13 +443,33 @@ fn check_selective_seed(
     assert!(expected.rows.contains(&limited.rows[0]));
 }
 
+fn working_set_caps() -> [(QueryBudget, &'static str); 2] {
+    [(Some(16), None, "max-rows"), (None, Some(256), "max-bytes")].map(
+        |(max_rows, max_bytes, cause)| {
+            (
+                QueryBudget {
+                    max_rows,
+                    max_bytes,
+                    ..QueryBudget::unlimited()
+                },
+                cause,
+            )
+        },
+    )
+}
+
 #[test]
 fn selective_course_seed_survives_a_final_many_to_many_join() {
-    let ttl: String = (0..100)
+    let mut ttl: String = (0..100)
         .map(|i| {
-            format!("ex:s{i} ex:enrolled ex:c{i} . ex:c{i} ex:teacher ex:t1, ex:t2 ; ex:label \"en\", \"fr\" .\n")
+            format!("ex:s{i} ex:enrolled ex:c{i} . ex:c{i} ex:teacher ex:t1, ex:t2 ; ex:label \"en\", \"fr\" ; ex:topic ex:math, ex:logic .\n")
         })
         .collect();
+    // The ordinary plan now starts at a course property. The leading
+    // student still identifies just one course.
+    for i in 100..300 {
+        ttl.push_str(&format!("ex:s{i} ex:enrolled ex:c99 .\n"));
+    }
     let g = load(&ttl);
     let budget = QueryBudget {
         max_rows: Some(8),
@@ -466,6 +486,98 @@ fn selective_course_seed_survives_a_final_many_to_many_join() {
         ),
     ] {
         check_selective_seed(&g, &body, &budget, rows, 4, keys);
+    }
+    for driver in ["VALUES ?s { ex:s1 }", "BIND(ex:s1 AS ?s)"] {
+        let body = format!("{{ {driver} {bgp} ?c ex:topic ?topic . }}");
+        for (budget, _) in working_set_caps() {
+            check_selective_seed(&g, &body, &budget, 8, 8, 1);
+        }
+    }
+    // A capped leading table can stop before building the other combinations.
+    let body = format!("{{ VALUES ?s {{ ex:s1 }} {bgp} ?c ex:topic ?topic . }}");
+    let ask = format!("{PFX}ASK {body}");
+    assert_eq!(ask_with_budget(&g, &ask, &one_row_budget()), Ok(true));
+    let limit = format!("{PFX}SELECT ?c WHERE {body} LIMIT 1");
+    let result = query_with_budget(&g, &limit, &one_row_budget()).unwrap();
+    assert_eq!(
+        sorted_rows(&result),
+        vec![vec![Some("<http://example.org/c1>".into())]]
+    );
+}
+
+#[test]
+fn trailing_seed_preserves_selective_type_check_under_working_set_caps() {
+    let mut ttl = String::from("ex:a1 a ex:Eligible . ex:b a ex:Eligible .\n");
+    for i in 0..100 {
+        ttl.push_str(&format!(
+            "ex:s{i} ex:enrolled ex:c{i} . ex:c1 ex:student ex:a{i} .\n"
+        ));
+    }
+    let g = load(&ttl);
+    let q = format!(
+        "{PFX}SELECT ?s ?c ?st WHERE {{
+        ?s ex:enrolled ?c . ?c ex:student ?st . ?st a ex:Eligible . VALUES ?s {{ ex:s1 }}
+    }}"
+    );
+    for (budget, _) in working_set_caps() {
+        let result = query_with_budget(&g, &q, &budget).unwrap();
+        assert_eq!(
+            sorted_rows(&result),
+            vec![["s1", "c1", "a1"].map(|v| Some(format!("<http://example.org/{v}>")))]
+        );
+    }
+}
+
+#[test]
+fn seeded_scans_are_charged_before_a_selective_join() {
+    let mut ttl =
+        String::from("ex:a1 a ex:Active . ex:one ex:member ex:a1 . ex:a1 ex:member ex:a1 .\n");
+    for i in 0..100 {
+        ttl.push_str(&format!(
+            "ex:s ex:member ex:a{i} . ex:t ex:member ex:b{i} . ex:b{i} a ex:Active ; ex:member ex:a1 .\n"
+        ));
+    }
+    let g = load(&ttl);
+    for (body, fits) in [
+        // The initial member scan exceeds the budget.
+        (
+            "{ ?s ex:member ?m . ?m a ex:Active . VALUES ?s { ex:s } }",
+            true,
+        ),
+        // Two shared columns require a right scan. Even a bitmap on ?p
+        // keeps all the member rows until the join also checks ?m.
+        ("{ ?s ?p ?m . ?m ?p ex:a1 . VALUES ?s { ex:one } }", false),
+    ] {
+        let select = format!("{PFX}SELECT ?m WHERE {body}");
+        let expected = query(&g, &select).unwrap();
+        assert_eq!(
+            sorted_rows(&expected),
+            vec![vec![Some("<http://example.org/a1>".into())]]
+        );
+        for (budget, cause) in working_set_caps() {
+            assert_eq!(
+                query_with_budget(&g, &select, &budget).unwrap_err(),
+                format!("query budget exceeded ({cause})")
+            );
+            // The capped evaluator can stop after a single compatible row.
+            assert_eq!(
+                ask_with_budget(&g, &format!("{PFX}ASK {body}"), &budget),
+                Ok(true)
+            );
+            let limited = query_with_budget(&g, &format!("{select} LIMIT 1"), &budget).unwrap();
+            assert_eq!(limited.rows, expected.rows);
+        }
+        // Enough bytes for either scan at one column, but not two.
+        let budget = QueryBudget {
+            max_bytes: Some(512),
+            ..QueryBudget::unlimited()
+        };
+        let result = query_with_budget(&g, &select, &budget);
+        if fits {
+            assert_eq!(result.unwrap().rows, expected.rows);
+        } else {
+            assert_eq!(result.unwrap_err(), "query budget exceeded (max-bytes)");
+        }
     }
 }
 

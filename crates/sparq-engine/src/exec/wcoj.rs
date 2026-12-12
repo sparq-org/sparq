@@ -284,6 +284,8 @@ pub(super) fn scan_to_bindings(
     // signature and per-row path are byte-identical.
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
+    #[cfg(all(test, feature = "value-join"))]
+    eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
         Some(c) => graph.store().scan_sorted(id_pat, c),
         None => graph.store().scan(id_pat),

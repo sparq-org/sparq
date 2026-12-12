@@ -67,6 +67,34 @@ fn selective_rank_declines_without_replaying_the_ordinary_order() {
     assert!(GOO_PICKS.take() <= baseline + 3);
 }
 
+#[test]
+fn capped_partial_keys_check_rank_before_crossing_tags() {
+    for n in [8, 32, 128] {
+        let mut ttl = String::from("PREFIX : <urn:> :q0 :rank 2 . :z :rank 1 .\n");
+        for i in 0..n {
+            ttl.push_str(&format!(
+                ":p{i} :key :K ; :tag :g . :q{i} :key :L ; :tag :g . :z{i} :rank 1 .\n"
+            ));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let body = "{ ?p :key ?k ; :tag ?tag . ?q :tag ?tag ; :rank ?rank .
+                      VALUES (?rank ?k) { (1 :K) (2 UNDEF) } }";
+        // Only the wildcard row can match. Checking the common column alone
+        // lets the first group probe :rank for every pair of tagged subjects.
+        take_observed();
+        assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {body}")).unwrap());
+        let ask_probes = take_observed().1;
+        let q = format!("PREFIX : <urn:> SELECT ?p ?q WHERE {body} LIMIT 1");
+        let rows = crate::query(&g, &q).unwrap().rows;
+        let limit_probes = take_observed().1;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1].as_ref().unwrap().to_string(), "<urn:q0>");
+        for probes in [ask_probes, limit_probes] {
+            assert!(probes <= 4 * n, "{probes} child scans for {n} pairs");
+        }
+    }
+}
+
 pub(super) fn observe_sort() {
     OBSERVED.with_borrow_mut(|state| state.0 += 1);
 }

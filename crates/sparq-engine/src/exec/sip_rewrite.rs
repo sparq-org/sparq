@@ -518,11 +518,9 @@ pub(super) fn eval_seeded_bgp<'a>(
     })
 }
 
-/// After binding the keys, two scans that can expand a join key can
-/// produce a many-to-many intermediate before a selective pattern runs.
-/// With just two patterns the only join is already the final BGP result.
-/// Stop at the third expansion. At that point the order must preserve
-/// the ordinary plan's prefixes to justify seeding.
+/// Identify scans that could expand an intermediate before a selective
+/// pattern runs. With just two patterns the only join is the final BGP
+/// result. Three expansions suffice to rule out the final-join shortcut.
 fn expanding_scans(
     graph: &Graph,
     patterns: &[TriplePattern],
@@ -572,6 +570,32 @@ fn expanding_scans(
     Some(expanding)
 }
 
+/// A leading lookup that fixes one subject can extend it with independent
+/// properties even if the unbound plan would start at a different leaf.
+/// A repeated object or a constant object could instead filter a prefix.
+fn single_subject_star(prepared: &[Prepared], first: usize) -> bool {
+    let [None, None, Some(subject)] = &prepared[first].pos_vars else {
+        return false;
+    };
+    if prepared[first].est != 1 {
+        return false;
+    }
+    let mut objects = FxHashSet::default();
+    prepared.iter().enumerate().all(|(i, p)| {
+        i == first
+            || matches!(
+                &p.pos_vars,
+                [Some(s), None, Some(o)] if s == subject && o != subject && objects.insert(o)
+            )
+    })
+}
+
+enum SeedUse {
+    Materialized,
+    Trailing,
+    Capped { leading: bool },
+}
+
 /// Decide whether to commute a trailing table before interning any VALUES
 /// terms. Even an unused local id consumes the query's byte budget.
 pub(super) fn try_values_bgp(
@@ -598,6 +622,11 @@ pub(super) fn try_values_bgp(
         patterns,
         variables,
         bindings,
+        if cap.is_some() {
+            SeedUse::Capped { leading }
+        } else {
+            SeedUse::Trailing
+        },
         |row, col| row.get(col).is_some_and(Option::is_some),
         |row, col| {
             row[col]
@@ -635,26 +664,48 @@ fn seed_columns<R>(
     patterns: &[TriplePattern],
     vars: &[Variable],
     rows: &[R],
+    usage: SeedUse,
     bound: impl Fn(&R, usize) -> bool,
     id: impl Fn(&R, usize) -> Id,
 ) -> Option<SmallVec<[Option<usize>; 2]>> {
     let mut cols = SmallVec::new();
+    let mut partial = SmallVec::<[usize; 2]>::new();
     let mut push = SmallVec::<[_; 2]>::new();
     for (col, v) in vars.iter().enumerate() {
-        if patterns.iter().any(|tp| pattern_var_pos(tp, v).is_some()) && rows.iter().all(|r| bound(r, col)) {
+        if !patterns.iter().any(|tp| pattern_var_pos(tp, v).is_some()) {
+            continue;
+        }
+        if rows.iter().all(|r| bound(r, col)) {
             cols.push(Some(col));
             push.push(v);
+        } else if matches!(usage, SeedUse::Capped { .. }) && patterns.len() > 1 {
+            partial.push(col);
         }
     }
     if push.is_empty() {
         return None;
     }
     let expanding = expanding_scans(graph, patterns, &push)?;
-    if expanding.len() >= 2 {
+    // Commuting a trailing table can move even a single expansion ahead
+    // of a selective scan. Only the uncapped executor buffers that prefix.
+    let protect_prefix = matches!(usage, SeedUse::Trailing) && budget::working_set_limited();
+    if expanding.len() >= 2 || (protect_prefix && !expanding.is_empty()) {
+        let leading = matches!(
+            usage,
+            SeedUse::Materialized | SeedUse::Capped { leading: true }
+        );
         let mut ordinary = Vec::new();
         // Different keys can lead to different greedy orders.
         for row in rows {
-            let seeds: SmallVec<[_; 2]> = cols.iter().flatten().map(|&c| (&vars[c], id(row, c))).collect();
+            // Mirror capped_values_join's refinement before interning VALUES.
+            // Extra bindings can only remove possible expansions, so the
+            // common key's expansion set is a conservative upper bound.
+            let seeds: SmallVec<[_; 2]> = cols
+                .iter()
+                .flatten()
+                .chain(partial.iter().filter(|&&c| bound(row, c)))
+                .map(|&c| (&vars[c], id(row, c)))
+                .collect();
             let prepared = prepare_bgp_seeded(graph, patterns, &seeds).ok()?;
             if prepared.iter().any(|p| p.unsatisfiable) {
                 continue;
@@ -665,17 +716,21 @@ fn seed_columns<R>(
                 connected &= order.is_empty() || joins;
                 order.push(i);
             });
-            // No later scan could reduce a product formed at the last step.
-            if expanding.len() == 2 && expanding.contains(order.last()?) {
+            // A product at the last step cannot be reduced later. Under
+            // working-set caps keep both expansions after selective checks.
+            let tail = if protect_prefix { expanding.len() } else { 1 };
+            let final_join = expanding.len() <= 2
+                && order.iter().rev().take(tail).all(|i| expanding.contains(i));
+            if final_join || (leading && single_subject_star(&prepared, order[0])) {
                 continue;
             }
             // Fixing the entire key in the first scan partitions every
             // prefix of an unchanged, connected plan. No selective check
             // moves behind a product, even on a long expanding chain.
             if !connected
-                || !push
+                || !seeds
                     .iter()
-                    .all(|v| pattern_var_pos(&patterns[order[0]], v).is_some())
+                    .all(|(v, _)| pattern_var_pos(&patterns[order[0]], v).is_some())
             {
                 return None;
             }
@@ -766,6 +821,7 @@ pub(super) fn try_sip_join(
             patterns,
             &left.vars,
             &left.rows,
+            SeedUse::Materialized,
             |row, col| row[col] != NO_ID,
             |row, col| store_id(graph, local, row[col]),
         ) else {
