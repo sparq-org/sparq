@@ -122,6 +122,16 @@ pub(super) fn try_theta_antijoin(
         return Ok(None);
     }
 
+    // Moving a second constraint on the same inner variable to the residual
+    // can group nonadjacent left rows together. A callback can observe that
+    // change in order. Decline before evaluating either side of the OPTIONAL.
+    if condition.has_extension {
+        let mut seen = FxHashSet::default();
+        if seedable_inner_vars(cond, left, &b_certain).any(|v| !seen.insert(v)) {
+            return Ok(None);
+        }
+    }
+
     // (sq-7d3dj.30.20) Static early-decline: this path exists ONLY to SEED the
     // right scan sideways from a var-to-var correlation in the OPTIONAL condition. If no
     // conjunct of `cond` can be such a seedable correlation — decided PURELY STATICALLY from
@@ -136,7 +146,7 @@ pub(super) fn try_theta_antijoin(
     // depend on any left ROW), and a decline always yields the identical cold-plan result, so it
     // is BAG-RESULT-EQUIVALENT to the feature-off build. OPT-IN; when off, byte-identical.
     #[cfg(feature = "antijoin-static-decline")]
-    if !cond_has_seedable_correlation(cond, left, &b_certain) {
+    if seedable_inner_vars(cond, left, &b_certain).next().is_none() {
         theta_antijoin::record_early_decline();
         return Ok(None);
     }
@@ -516,6 +526,13 @@ fn try_seed_right(
     let GraphPattern::Bgp { patterns } = right else {
         return Ok(None);
     };
+    // Re-estimating a join after binding a key can put a many-to-many
+    // join before a selective scan, even within a connected component.
+    // Keep the original plan under a working-set cap. A single scan can
+    // only shrink, and the existing IRI substitution above is unaffected.
+    if patterns.len() > 1 && budget::working_set_limited() {
+        return Ok(None);
+    }
     if patterns.iter().any(has_quoted_triple_term) || !bgp_uses_binary(patterns) {
         return Ok(None);
     }
@@ -720,43 +737,23 @@ pub(super) fn as_not_bound_var(e: &Expression) -> Option<Variable> {
     }
 }
 
-/// (sq-7d3dj.30.20) STATIC over-approximation of "does the OPTIONAL condition
-/// `cond` contain at least one conjunct the theta anti-join could seed sideways?", decided
-/// from the left-side variable SET and the certain-in-`B` set — WITHOUT evaluating either
-/// side (no graph access). Used by [`try_theta_antijoin`]'s early-decline gate (opt-in
-/// `antijoin-static-decline`) so it never pays to evaluate the mandatory left side only to
-/// discard it on the `correlations.is_empty()` decline.
-///
-/// A conjunct is a SEEDABLE correlation exactly when the runtime partition (in
-/// `try_theta_antijoin`) would place it in `correlations` rather than `residual`: it is a
-/// var-to-var pair (`?a = ?b` / `sameTerm(?a, ?b)` / `?a IN (?b)`) with ONE side certain in
-/// `B` and the OTHER a LEFT variable, and the certain-in-`B` side (the `?inner`) NOT also a
-/// left variable. This mirrors that logic with `left_vars` standing in for the runtime
-/// `left_b.col(v).is_some()` test — SOUND because for the conjunctive/BGP left sides this path
-/// runs over, `left_b.vars` equals `left`'s in-scope variables. The over-approximation
-/// direction is SAFE regardless: if this returns `true` when no correlation actually seeds, the
-/// gate simply does NOT decline early and the unchanged runtime partition declines instead
-/// (same result, one extra left evaluation — i.e. exactly the pre-feature behaviour). It only
-/// ever declines early when the runtime would ALSO have found `correlations.is_empty()`.
-#[cfg(feature = "antijoin-static-decline")]
-pub(super) fn cond_has_seedable_correlation(
-    cond: &Expression,
+/// Find potential correlation slots before evaluating the left side. Mirror the
+/// runtime orientation using in-scope variables in place of binding columns.
+/// Keep repetitions so the callback guard can detect a change in grouping.
+fn seedable_inner_vars<'a>(
+    cond: &'a Expression,
     left: &GraphPattern,
-    b_certain: &FxHashSet<Variable>,
-) -> bool {
+    b_certain: &'a FxHashSet<Variable>,
+) -> impl Iterator<Item = Variable> + 'a {
     let left_vars: FxHashSet<Variable> = in_scope_vars(left).into_iter().collect();
-    split_and(cond).into_iter().any(|c| {
-        let Some((va, vb, _)) = as_correlation_pair(c) else { return false };
-        // Same orientation choice as the runtime partition: pick the certain-in-B side as
-        // `inner` and the left side as `outer`; a seedable correlation additionally requires
-        // the chosen `inner` NOT to be a left variable.
-        if b_certain.contains(&vb) && left_vars.contains(&va) {
-            !left_vars.contains(&vb)
-        } else if b_certain.contains(&va) && left_vars.contains(&vb) {
-            !left_vars.contains(&va)
-        } else {
-            false
-        }
+    split_and(cond).into_iter().filter_map(move |c| {
+        let (a, b, _) = as_correlation_pair(c)?;
+        let inner = match (left_vars.contains(&a), left_vars.contains(&b)) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => return None,
+        };
+        b_certain.contains(&inner).then_some(inner)
     })
 }
 
