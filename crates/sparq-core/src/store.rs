@@ -11,6 +11,8 @@
 use crate::dict::Id;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::ops::ControlFlow;
 
 /// The six permutations. Each names the order of (subject, predicate, object)
 /// columns as stored.
@@ -58,8 +60,6 @@ impl Perm {
 /// A triple pattern over ids: `None` is a variable (wildcard), `Some(id)` is
 /// bound.
 pub type Pattern = [Option<Id>; 3];
-
-use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Per-predicate statistics for cardinality estimation (a characteristic-set-lite
 /// summary): how many triples use the predicate, and how many *distinct* subjects
@@ -123,6 +123,18 @@ impl PermData {
                 let e = upper_bound(rows, &hi);
                 std::borrow::Cow::Borrowed(&rows[s..e])
             }
+        }
+    }
+
+    fn visit_range(
+        &self,
+        lo: [Id; 3],
+        hi: [Id; 3],
+        mut visit: impl FnMut(&[[Id; 3]]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        match self {
+            PermData::Compressed(c) => c.visit_range(lo, hi, visit),
+            _ => visit(&self.rows_in(lo, hi)),
         }
     }
 
@@ -225,6 +237,19 @@ impl Overlay {
         }
     }
 
+    /// Count in-range deletions directly unless sorted projections are enabled.
+    #[cfg(not(feature = "overlay-deleted-projections"))]
+    fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
+        let order = perm.order();
+        self.deleted
+            .iter()
+            .filter(|t| {
+                let r = [t[order[0]], t[order[1]], t[order[2]]];
+                r >= lo && r <= hi
+            })
+            .count()
+    }
+
     /// Counts deletions using a lazily sorted projection (#4246).
     /// The first request costs O(d log d) and one additional vector; later requests
     /// use two binary searches. Clone copies initialized vectors by value, and
@@ -266,12 +291,32 @@ impl Overlay {
     /// guarantees downstream merge joins rely on. `added` is disjoint from the base, so
     /// no duplicate handling is needed.
     fn merge(&self, base: &[[Id; 3]], perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> Vec<[Id; 3]> {
-        let add = self.added_rows(perm, lo, hi);
-        let order = perm.order();
+        let mut add = self.added_rows(perm, lo, hi);
         let mut out = Vec::with_capacity(base.len() + add.len());
-        let mut ai = 0;
+        let _ = self.merge_base(base, perm, &mut add, |row| {
+            out.push(row);
+            ControlFlow::Continue(())
+        });
+        out.extend_from_slice(add);
+        out
+    }
+
+    /// Every base key, even a deleted one, bounds the insertions we can emit.
+    /// Carry the remaining sorted suffix across block boundaries.
+    fn merge_base(
+        &self,
+        base: &[[Id; 3]],
+        perm: Perm,
+        add: &mut &[[Id; 3]],
+        mut push: impl FnMut([Id; 3]) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let order = perm.order();
         let check_deleted = !self.deleted.is_empty();
         for &row in base {
+            while !add.is_empty() && add[0] < row {
+                push(add[0])?;
+                *add = &add[1..];
+            }
             if check_deleted {
                 let mut spo = [0; 3];
                 spo[order[0]] = row[0];
@@ -281,37 +326,12 @@ impl Overlay {
                     continue;
                 }
             }
-            while ai < add.len() && add[ai] < row {
-                out.push(add[ai]);
-                ai += 1;
-            }
-            out.push(row);
+            push(row)?;
         }
-        out.extend_from_slice(&add[ai..]);
-        out
+        ControlFlow::Continue(())
     }
 
-    /// How many overlay triples fall in the `[lo, hi]` range of `perm` — the exact
-    /// correction to a base range count. The `added` side rides the cached perm-sorted
-    /// projection. Deleted triples use the original linear filter by
-    /// default; the experimental feature opts into lazy sorted projections.
-    #[cfg(not(feature = "overlay-deleted-projections"))]
-    fn count_correction(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> (usize, usize) {
-        let order = perm.order();
-        let add = self.added_rows(perm, lo, hi).len();
-        let del = self
-            .deleted
-            .iter()
-            .filter(|t| {
-                let r = [t[order[0]], t[order[1]], t[order[2]]];
-                r >= lo && r <= hi
-            })
-            .count();
-        (add, del)
-    }
-
-    /// Experimental range correction using cached deletion projections.
-    #[cfg(feature = "overlay-deleted-projections")]
+    /// Exact correction to the base count for the inclusive range in `perm` order.
     fn count_correction(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> (usize, usize) {
         let add = self.added_rows(perm, lo, hi).len();
         let del = self.deleted_count(perm, lo, hi);
@@ -1159,6 +1179,88 @@ impl TripleStore {
         self.scan_with(pattern, perm, lead)
     }
 
+    /// Visit nonempty borrowed batches in the order of [`Self::scan`] or, with a
+    /// preferred sort column, [`Self::scan_sorted`]. A miss never calls `visit`.
+    /// Batch sizes are unspecified. Raw ranges can be borrowed whole. Compressed
+    /// blocks and overlay merges use bounded scratch space, reusing the store's
+    /// sorted insertion projection.
+    /// Returning [`ControlFlow::Break`] stops before decoding the next block.
+    pub fn scan_batches(
+        &self,
+        pattern: &Pattern,
+        sort_col: Option<usize>,
+        mut visit: impl FnMut(Scan<'_>) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        use crate::compress::BLOCK;
+
+        let (perm, lead) = match sort_col {
+            Some(c) => Self::choose_sorted(pattern, c),
+            None => Self::choose(pattern),
+        };
+        let (lo, hi) = Self::bounds(pattern, perm, lead);
+        let base = &self.perms[perm as usize];
+        let mut emit = |rows: &[[Id; 3]]| {
+            if rows.is_empty() {
+                return ControlFlow::Continue(());
+            }
+            visit(Scan {
+                rows: std::borrow::Cow::Borrowed(rows),
+                perm,
+            })
+        };
+        let Some(overlay) = &self.overlay else {
+            return base.visit_range(lo, hi, emit);
+        };
+
+        let mut add = overlay.added_rows(perm, lo, hi);
+        // Tombstones are distinct base triples. If they cover the entire base,
+        // the sorted insertions are the complete result in every permutation.
+        if overlay.deleted.len() == base.len() {
+            return emit(add);
+        }
+        // An unbound scan intersects every nonempty overlay. Skip the deletion
+        // count there and whenever we already know we must merge insertions.
+        if lead > 0 && add.is_empty() && overlay.deleted_count(perm, lo, hi) == 0 {
+            return base.visit_range(lo, hi, emit);
+        }
+        // Every permutation visits each live triple at most once. Once all
+        // have been delivered, even a full drain can skip a deleted tail.
+        let mut remaining = self.len();
+        let mut flush = |batch: &mut Vec<[Id; 3]>| {
+            // Only count accepted batches so a visitor break on the last
+            // batch remains distinguishable from normal completion.
+            emit(batch)?;
+            remaining -= batch.len();
+            batch.clear();
+            if remaining == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut merged = Vec::with_capacity(BLOCK);
+        let flow = base.visit_range(lo, hi, |rows| {
+            // Raw ranges arrive whole. Give them the same stopping points as
+            // decoded blocks so deleted runs cannot delay a partial batch.
+            for block in rows.chunks(BLOCK) {
+                overlay.merge_base(block, perm, &mut add, |row| {
+                    merged.push(row);
+                    if merged.len() == BLOCK {
+                        flush(&mut merged)?;
+                    }
+                    ControlFlow::Continue(())
+                })?;
+                flush(&mut merged)?;
+            }
+            ControlFlow::Continue(())
+        });
+        if remaining == 0 {
+            return ControlFlow::Continue(());
+        }
+        flow?;
+        emit(add)
+    }
+
     /// (sq-7d3dj.30.4) Scans a SPECIFIC permutation `perm`, for callers that
     /// need a particular SECONDARY column order rather than just a primary sort column
     /// (e.g. the DISTINCT loose skip-scan wants the layout `[..bound.., P, J, ..]` so each
@@ -1244,8 +1346,10 @@ impl TripleStore {
     }
 }
 
-/// A range of rows in a permutation's column order. Borrowed from the raw index, or
-/// owned when decoded from a compressed permutation — uniformly a `&[[Id;3]]` to callers.
+/// Rows in a permutation's column order. [`TripleStore::scan`] borrows a raw
+/// range or owns the decoded or merged rows. [`TripleStore::scan_batches`]
+/// lends rows only for the duration of each callback, reusing scratch storage
+/// for compressed blocks and overlay merges.
 pub struct Scan<'a> {
     pub rows: std::borrow::Cow<'a, [[Id; 3]]>,
     pub perm: Perm,
@@ -1604,6 +1708,194 @@ mod tests {
                 b,
                 a.as_secs_f64() / b.as_secs_f64()
             );
+        }
+    }
+
+    fn assert_full_scan_batches(store: &TripleStore, expected: &[[Id; 3]]) {
+        let mut rows = Vec::new();
+        let flow = store.scan_batches(&[None; 3], None, |batch| {
+            assert!(!batch.rows.is_empty());
+            rows.extend_from_slice(&batch.rows);
+            ControlFlow::Continue(())
+        });
+        assert!(flow.is_continue());
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn scan_batches_stop_decoding_on_break_even_with_a_deleted_prefix() {
+        use crate::compress::{BLOCK, DECODED_BLOCKS};
+
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
+        let mut store = TripleStore::from_triples_compressed(base.clone());
+        let check = |store: &TripleStore, expected: &[[Id; 3]]| {
+            // Building the store and applying a delta can also decode blocks.
+            DECODED_BLOCKS.set(0);
+            let flow = store.scan_batches(&[None; 3], None, |batch| {
+                assert_eq!(*batch.rows, expected[..BLOCK]);
+                ControlFlow::Break(())
+            });
+            assert!(flow.is_break());
+            assert_eq!(DECODED_BLOCKS.get(), 1);
+
+            DECODED_BLOCKS.set(0);
+            assert_full_scan_batches(store, expected);
+            assert_eq!(DECODED_BLOCKS.get(), base.len().div_ceil(BLOCK));
+        };
+        check(&store, &base);
+
+        // The second subject establishes that every new object for the first
+        // subject can be emitted, even though both base rows are deleted.
+        let mut replacements: Vec<_> = (1..=500).map(|o| [1, 1, o]).collect();
+        store.apply_delta(&replacements, &base[..900]);
+        replacements.extend_from_slice(&base[900..]);
+        check(&store, &replacements);
+    }
+
+    #[test]
+    fn scan_batches_offer_partial_blocks_before_deleted_ranges() {
+        use crate::compress::DECODED_BLOCKS;
+
+        let base: Vec<_> = (1..=1024).map(|s| [s, 1, 0]).collect();
+        for end in [base.len(), 896] {
+            for (mut store, expected_decodes) in [
+                (TripleStore::from_triples_compressed(base.clone()), 4),
+                (TripleStore::from_triples(base.clone()), 0),
+            ] {
+                // A sink can fill its first chunk partway through the fourth
+                // block, even when deletions leave that block partially full.
+                store.apply_delta(&[], &base[480..end]);
+                DECODED_BLOCKS.set(0);
+                let mut prefix = Vec::new();
+                let flow = store.scan_batches(&[None; 3], None, |batch| {
+                    prefix.extend_from_slice(&batch.rows);
+                    if prefix.len() >= 431 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                assert!(flow.is_break());
+                assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
+                assert_eq!(prefix, base[..480]);
+
+                DECODED_BLOCKS.set(0);
+                assert_full_scan_batches(&store, &[&base[..480], &base[end..]].concat());
+                if end == base.len() {
+                    assert_eq!(DECODED_BLOCKS.get(), expected_decodes);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_batches_skip_empty_ranges() {
+        for store in [
+            TripleStore::from_triples(vec![[1, 1, 1]]),
+            TripleStore::from_triples_compressed(vec![[1, 1, 1]]),
+        ] {
+            let flow = store.scan_batches(&[None, Some(2), None], None, |_| {
+                panic!("a missing predicate has no batch")
+            });
+            assert!(flow.is_continue());
+        }
+    }
+
+    #[test]
+    fn scan_batches_skip_a_fully_deleted_base() {
+        use crate::compress::DECODED_BLOCKS;
+
+        let base: Vec<_> = (1..=1000).map(|s| [s, 1, 0]).collect();
+        let mut store = TripleStore::from_triples_compressed(base.clone());
+        let added: Vec<_> = (1..=500).map(|o| [1, 2, o]).collect();
+        store.apply_delta(&added, &base);
+
+        DECODED_BLOCKS.set(0);
+        assert_full_scan_batches(&store, &added);
+        let flow = store.scan_batches(&[None, Some(2), None], Some(2), |batch| {
+            assert_eq!(batch.to_spo(&batch.rows[0]), added[0]);
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+        let flow = store.scan_batches(&[None, Some(1), None], Some(2), |_| {
+            panic!("the deleted predicate has no rows")
+        });
+        assert!(flow.is_continue());
+        assert_eq!(DECODED_BLOCKS.get(), 0);
+    }
+
+    #[test]
+    fn scan_batches_borrow_the_raw_range_after_an_unrelated_deletion() {
+        let mut triples: Vec<_> = (0..1000).map(|s| [s, 1, 1000 - s]).collect();
+        triples.push([1, 2, 3]);
+        let mut store = TripleStore::from_triples(triples);
+        store.apply_delta(&[], &[[1, 2, 3]]);
+
+        let pattern = [None, Some(1), None];
+        let reference = store.scan_sorted(&pattern, 2);
+        assert_eq!(reference.rows.len(), 1000);
+        let flow = store.scan_batches(&pattern, Some(2), |batch| {
+            assert_eq!(batch.perm, reference.perm);
+            assert!(std::ptr::eq(batch.rows.as_ref(), reference.rows.as_ref()));
+            ControlFlow::Break(())
+        });
+        assert!(flow.is_break());
+    }
+
+    #[test]
+    fn scan_batches_match_rebuilt_ranges_and_honor_break() {
+        use crate::compress::BLOCK;
+
+        let base: Vec<_> = (0..1200).map(|i| [i * 2, i % 5, i % 17]).collect();
+        let deleted: Vec<_> = base.iter().step_by(7).copied().collect();
+        let added: Vec<_> = (0..1500).map(|i| [i * 2 + 1, i % 6, i % 19]).collect();
+        let mut live: Vec<_> = base
+            .iter()
+            .copied()
+            .filter(|t| !deleted.contains(t))
+            .collect();
+        live.extend_from_slice(&added);
+        let rebuilt = TripleStore::from_triples(live);
+
+        let mut compressed = TripleStore::from_triples_compressed(base.clone());
+        let mut raw = TripleStore::from_triples(base);
+        for store in [&mut raw, &mut compressed] {
+            store.apply_delta(&added, &deleted);
+            for pattern in [
+                [None; 3],
+                [None, Some(2), None],
+                [None, Some(5), None], // overlay only
+                [None, None, Some(0)],
+                [Some(7), None, Some(3)],
+                [Some(100), Some(0), None],
+                [None, Some(1), Some(2)],
+                [Some(0), Some(0), Some(0)], // deleted
+                [Some(1), Some(0), Some(0)], // inserted
+            ] {
+                for sort in [None, Some(0), Some(1), Some(2)] {
+                    let reference = match sort {
+                        None => rebuilt.scan(&pattern),
+                        Some(c) => rebuilt.scan_sorted(&pattern, c),
+                    };
+                    let mut rows = Vec::new();
+                    let flow = store.scan_batches(&pattern, sort, |batch| {
+                        assert_eq!(batch.perm, reference.perm);
+                        rows.extend_from_slice(&batch.rows);
+                        ControlFlow::Continue(())
+                    });
+                    assert!(flow.is_continue());
+                    assert_eq!(rows, *reference.rows, "{pattern:?} sorted by {sort:?}");
+                }
+            }
+            let mut calls = 0;
+            let flow = store.scan_batches(&[None; 3], Some(2), |batch| {
+                calls += 1;
+                let expected = rebuilt.scan_sorted(&[None; 3], 2);
+                assert_eq!(*batch.rows, expected.rows[..BLOCK]);
+                ControlFlow::Break(())
+            });
+            assert!(flow.is_break());
+            assert_eq!(calls, 1);
         }
     }
 
