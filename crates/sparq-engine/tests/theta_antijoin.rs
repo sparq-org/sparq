@@ -799,19 +799,26 @@ fn theta_preserves_numeric_capacity_errors_on_mixed_terms() {
     }
 }
 
-#[test]
-fn theta_preserves_hard_errors_in_nested_conditions() {
-    let g = load(
+fn candidate_order_graph() -> Graph {
+    load(
         r#"ex:a ex:key "K" . ex:b ex:key "K" .
            ex:b ex:p ex:x . ex:a ex:p ex:y .
            ex:x ex:q 1 . ex:y ex:q 2 .
            ex:c ex:key "L"; ex:p ex:z ."#,
-    );
+    )
+}
+
+#[test]
+fn theta_preserves_hard_errors_in_nested_conditions() {
+    let g = candidate_order_graph();
     // Swap which candidate succeeds. With ?w = ?w both candidates succeed
     // and the OR must short-circuit without raising the error at all.
     for success in ["ex:b", "ex:a", "?w"] {
         for (expr, diagnostic) in [
             ("ex:missing(?rank)", "unsupported SPARQL function"),
+            ("xsd:integer()", "unsupported SPARQL function"),
+            ("xsd:integer(?rank, 0)", "unsupported SPARQL function"),
+            ("xsd:unknown(?rank)", "unsupported SPARQL function"),
             (
                 "isLiteral(ex:missing(?rank))",
                 "unsupported SPARQL function",
@@ -849,6 +856,177 @@ fn theta_preserves_hard_errors_in_nested_conditions() {
 }
 
 #[test]
+fn sameterm_seed_preserves_extension_candidate_order() {
+    use std::sync::{Arc, Mutex};
+
+    let g = candidate_order_graph();
+    let q = format!(
+        r#"{PFX}SELECT ?k {{
+            VALUES ?k {{ "K" }}
+            OPTIONAL {{
+                ?w ex:key ?k2; ex:p ?v . ?v ex:q ?rank
+                FILTER(sameTerm(?k, ?k2) && ex:resolve(?rank) && ?rank = 1)
+            }}
+            FILTER(!bound(?w))
+        }}"#
+    );
+    let (off, on) = theta_variants(|| {
+        // A fresh lookup per execution fails only for the first candidate.
+        let ranks = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&ranks);
+        let mut registry = sparq_engine::FunctionRegistry::new();
+        registry.register("http://example.org/resolve", move |args| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(args[0].clone());
+            if seen.len() == 1 {
+                return Err("transient lookup failure".into());
+            }
+            Ok(oxrdf::Literal::from(true).into())
+        });
+        let rows = sparq_engine::query_with_functions(&g, &q, &registry)
+            .unwrap()
+            .rows;
+        let calls = ranks.lock().unwrap().clone();
+        (rows, calls)
+    });
+    assert_eq!(off.1.len(), 2);
+    assert!(off.0.is_empty());
+    assert_eq!(on, off);
+}
+
+fn small_row_budget() -> sparq_engine::QueryBudget {
+    sparq_engine::QueryBudget {
+        max_rows: Some(30),
+        ..sparq_engine::QueryBudget::unlimited()
+    }
+}
+
+fn cast_graph(n: usize) -> Graph {
+    let mut ttl = String::new();
+    for i in 0..n {
+        ttl.push_str(&format!("ex:p{i} ex:key ex:k{i}; ex:rank \"{i}\" .\n"));
+    }
+    load(&ttl)
+}
+
+#[test]
+fn theta_unary_cast_keeps_iri_seed_under_row_budget() {
+    let g = cast_graph(40);
+    let q = format!(
+        "{PFX}SELECT ?k {{
+            VALUES ?k {{ ex:k1 }}
+            OPTIONAL {{
+                ?p ex:key ?k2; ex:rank ?rank
+                FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 2)
+            }}
+            FILTER(!bound(?p))
+        }}"
+    );
+    let budget = small_row_budget();
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+    assert!(off.unwrap_err().contains("max-rows"));
+    assert!(on.unwrap().is_empty());
+    assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+}
+
+#[test]
+fn theta_unary_cast_keeps_hash_probes() {
+    let g = cast_graph(65);
+    let q = "SELECT ?k {
+        ?d ex:key ?k
+        OPTIONAL {
+            ?p ex:key ?k2; ex:rank ?rank
+            FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 64)
+        }
+        FILTER(!bound(?p))
+    }";
+    theta_antijoin_testing::reset_stats();
+    let (off, on) = on_off(&g, q);
+    assert_eq!(on, off);
+    assert_eq!(on, vec![vec![Some("<http://example.org/k64>".to_owned())]]);
+    assert_eq!(theta_antijoin_testing::stats(), (true, 65, 65));
+}
+
+#[test]
+fn theta_cast_error_stays_local_even_with_a_registered_namesake() {
+    let g = load(
+        r#"ex:w ex:key "K"; ex:rank "invalid" .
+           ex:other ex:key "L"; ex:rank "1" ."#,
+    );
+    let q = r#"SELECT ?k {
+        VALUES ?k { "K" }
+        OPTIONAL {
+            ?p ex:key ?k2; ex:rank ?rank
+            FILTER(sameTerm(?k, ?k2) && xsd:integer(?rank) < 2)
+        }
+        FILTER(!bound(?p))
+    }"#;
+    let mut registry = sparq_engine::FunctionRegistry::new();
+    for registered in [false, true] {
+        if registered {
+            registry.register(oxrdf::vocab::xsd::INTEGER.as_str(), |_| {
+                panic!("the unary constructor takes precedence")
+            });
+        }
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = sparq_engine::with_functions(&registry, || on_off(&g, q));
+        assert_eq!(on, off);
+        assert_eq!(on, vec![vec![Some("\"K\"".to_owned())]]);
+        assert_eq!(theta_antijoin_testing::stats(), (true, 1, 1));
+    }
+}
+
+#[test]
+fn sameterm_seed_finishes_disconnected_components_under_row_budget() {
+    let budget = small_row_budget();
+    for key in [r#""K""#, "_:k"] {
+        let mut ttl = format!(
+            "ex:anchor ex:value {key} . ex:q0 ex:has ex:selected . ex:miss ex:unused \"L\" .\n"
+        );
+        for i in 0..10 {
+            ttl.push_str(&format!(
+                r#"ex:p{i} ex:key {key}, "L" .
+                   ex:q{i} ex:other {key}, "M" .
+                   ex:z{i} ex:has ex:selected .
+                "#
+            ));
+        }
+        let g = load(&ttl);
+        // Binding ?k2 disconnects ?p from ?q. Only one ?q passes the last join.
+        for (patterns, matches) in [
+            (
+                "?p ex:key ?k2 . ?q ex:other ?k2 . ?q ex:has ex:selected",
+                10,
+            ),
+            (
+                "?q ex:other ?k2 . ?p ex:key ?k2 . ?q ex:has ex:selected",
+                10,
+            ),
+            // An empty first component must prevent any product of the other two.
+            ("?p ex:key ?k2 . ?q ex:other ?k2 . ?r ex:unused ?k2", 0),
+        ] {
+            let q = format!(
+                "{PFX}SELECT ?k {{
+                    ex:anchor ex:value ?k
+                    OPTIONAL {{
+                        {patterns}
+                        FILTER(sameTerm(?k, ?k2))
+                    }}
+                    FILTER(!bound(?p))
+                }}"
+            );
+            theta_antijoin_testing::reset_stats();
+            let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+            let expected = off.unwrap().rows;
+            assert_eq!(expected.is_empty(), matches > 0);
+            assert_eq!(on.unwrap().rows, expected, "{key} / {patterns}");
+            assert_eq!(theta_antijoin_testing::stats(), (true, matches, 1));
+        }
+    }
+}
+
+#[test]
 fn sameterm_seed_preserves_cyclic_plan_under_row_budget() {
     let mut ttl = String::from(r#"ex:hub ex:key "K" . ex:y0 ex:key "K" ."#);
     for i in 0..6 {
@@ -871,10 +1049,7 @@ fn sameterm_seed_preserves_cyclic_plan_under_row_budget() {
         }}"#
     );
     // The hub's fan-in times fan-out exceeds the budget before the closing edge.
-    let budget = sparq_engine::QueryBudget {
-        max_rows: Some(30),
-        ..sparq_engine::QueryBudget::unlimited()
-    };
+    let budget = small_row_budget();
     let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
     assert!(off.unwrap().rows.is_empty());
     assert!(on.unwrap().rows.is_empty());

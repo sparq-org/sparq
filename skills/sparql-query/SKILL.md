@@ -1042,11 +1042,15 @@ SPARQL Update `USING` identity behavior.
   `sq-lr2ii` value-equality class) routes through a **value-correct** scan that re-checks with SPARQL `=`.
   For **`sameTerm`**, small sets of blank node or literal keys seed flat, acyclic basic graph patterns
   directly by term ID. For example, `"1"^^xsd:integer` and `"01"^^xsd:integer` seed separate scans.
-  This keeps stored blank nodes distinct from blank node labels in the query. For these keys,
-  cyclic patterns keep Leapfrog Triejoin, and triple-term patterns and subqueries with `LIMIT`
-  retain ordinary evaluation. The optimizer preserves the original `OPTIONAL` for captured bindings,
+  This keeps stored blank nodes distinct from blank node labels in the query. If binding the
+  key disconnects the pattern, each component finishes its joins before the Cartesian product.
+  Cyclic patterns keep Leapfrog Triejoin. Triple-term patterns, subqueries with `LIMIT` and
+  conditions that call registered extensions keep the unseeded scan for these keys. This
+  preserves the candidate order seen by stateful callbacks. Supported unary XSD constructors
+  run before extension lookup and allow both strategies.
+  The optimizer preserves the original `OPTIONAL` for captured bindings,
   active `strict_numeric_capacity` or `temporal_year_range` limits, and conditions containing
-  `EXISTS`, volatile builtins or unregistered function IRIs (including casts). The same applies
+  `EXISTS`, volatile builtins, unknown functions or unsupported cast arities. The same applies
   when a builtin is unavailable in the current build or the `zk` recorder is active.
   Each surviving row is emitted **once**
   (multiplicity preserved), and any shape/scope miss (e.g. `?nb` also bound on the left, or no seedable

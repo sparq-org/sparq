@@ -293,6 +293,9 @@ pub(super) fn eval_bgp_binary_seeded(
         #[cfg(feature = "semijoin-bitmap")]
         None,
     );
+    if !seeds.is_empty() && result.rows.is_empty() {
+        return Ok(result);
+    }
     let mut done = vec![false; prepared.len()];
     done[seed] = true;
     cs_ctx.note_done(seed);
@@ -303,6 +306,10 @@ pub(super) fn eval_bgp_binary_seeded(
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     record_pattern_ndv(graph, &prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
 
+    // Binding a shared key can split a connected BGP. GOO exhausts each
+    // component before starting the next. Keep its logical cardinality model,
+    // but defer products until all the selective joins have run.
+    let mut completed = Vec::new();
     for _ in 1..prepared.len() {
         // Pick the connected candidate with the smallest estimated output.
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
@@ -376,6 +383,9 @@ pub(super) fn eval_bgp_binary_seeded(
             result = merge_join(result, rhs, &jv);
         } else if connected {
             result = hash_join(result, rhs);
+        } else if !seeds.is_empty() {
+            completed.push(result);
+            result = rhs;
         } else {
             result = cross_product(result, rhs);
         }
@@ -384,6 +394,9 @@ pub(super) fn eval_bgp_binary_seeded(
         if result.rows.is_empty() {
             break;
         }
+    }
+    for left in completed.into_iter().rev() {
+        result = cross_product(left, result);
     }
     Ok(result)
 }

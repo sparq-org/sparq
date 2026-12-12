@@ -40,18 +40,27 @@ pub(super) struct Correlation {
 /// OPTIONAL evaluates the condition for every compatible pair. Probing can
 /// reorder pairs and stop on the first match, hiding a later query error.
 /// Check the entire condition, including short-circuit arms and arguments.
-struct ReorderableCondition;
+#[derive(Default)]
+struct ProbeCondition {
+    has_extension: bool,
+}
 
-impl crate::algebra_walk::Visitor for ReorderableCondition {
+impl crate::algebra_walk::Visitor for ProbeCondition {
     fn expression(&mut self, e: &Expression) -> bool {
         use spargebra::algebra::Function as F;
-        let Expression::FunctionCall(f, _) = e else {
+        let Expression::FunctionCall(f, args) = e else {
             return !matches!(e, Expression::Exists(_));
         };
         match f {
-            // Registered extensions report ordinary per-row expression errors.
-            // An unknown IRI can abort the query. Leave casts to ordinary evaluation.
-            F::Custom(iri) => functions::lookup(iri.as_str()).is_some(),
+            // Unary XSD constructors run before registry lookup. With capacity
+            // checks disabled an invalid lexical is a row-level error.
+            F::Custom(iri) if XsdCast::from_iri(iri.as_ref()).is_some() => args.len() == 1,
+            F::Custom(iri) => {
+                // Unknown functions can abort the query. Registered callbacks
+                // can observe candidate order even when they return a row error.
+                self.has_extension = true;
+                functions::lookup(iri.as_str()).is_some()
+            }
             F::Regex | F::Replace => cfg!(feature = "regex"),
             F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
             F::Now => cfg!(not(any(target_arch = "wasm32", target_os = "zkvm"))),
@@ -96,9 +105,10 @@ pub(super) fn try_theta_antijoin(
     }
     // Captured operands override row columns. Capacity checks can fail even
     // for comparisons that an ID probe would skip as definite non-matches.
+    let mut condition = ProbeCondition::default();
     if !local.correlation.is_empty()
         || budget::evaluation_capacity_active()
-        || !crate::algebra_walk::all_expr(cond, &mut ReorderableCondition)
+        || !crate::algebra_walk::all_expr(cond, &mut condition)
     {
         return Ok(None);
     }
@@ -411,7 +421,9 @@ pub(super) fn try_theta_antijoin(
     let mut fired = false;
     'groups: for key in &order {
         let members = &groups[key];
-        let (b_prime, seeded) = match try_seed_right(graph, local, right, &correlations, key)? {
+        let (b_prime, seeded) = match try_seed_right(
+            graph, local, right, &correlations, key, &condition,
+        )? {
             Some(b) => (b, true),
             None => (eval_graph_pattern(graph, local, right)?, false),
         };
@@ -472,6 +484,7 @@ fn try_seed_right(
     right: &GraphPattern,
     correlations: &[Correlation],
     key: &[Id],
+    condition: &ProbeCondition,
 ) -> Result<Option<Bindings>, String> {
     let mut iris = FxHashMap::default();
     for (c, &id) in correlations.iter().zip(key) {
@@ -489,6 +502,11 @@ fn try_seed_right(
             return Ok(None);
         };
         return eval_graph_pattern(graph, local, &subst).map(Some);
+    }
+    // A different scan order can change the answer for a stateful extension.
+    // Keep the original unseeded candidates for non-IRI tuples in that case.
+    if condition.has_extension {
+        return Ok(None);
     }
 
     // A stored blank node cannot be represented by TermPattern::BlankNode,
