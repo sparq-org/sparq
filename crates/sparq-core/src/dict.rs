@@ -172,9 +172,59 @@ pub struct Dict {
 #[derive(Clone)]
 enum Stored {
     Iri { prefix: u32, suffix: Box<str> },
-    Lit { value: Box<str>, datatype: u32, lang: Option<Box<str>> },
+    Lit { value: Box<str>, datatype: u32 },
+    // Store the language slot (including any direction) and value together. Its
+    // byte length fits alongside the discriminant, so no slot pays for a second box.
+    Tagged { text: Box<str>, datatype: u32, lang_len: u16 },
+    // The component API accepts arbitrary strings. Keep oversized tags losslessly.
+    LongTagged { parts: Box<(Box<str>, Box<str>)>, datatype: u32 },
     Blank(Box<str>),
     Triple([Id; 3]),
+}
+
+impl Stored {
+    #[inline]
+    fn literal(value: &str, datatype: u32, lang: Option<&str>) -> Self {
+        let Some(lang) = lang else {
+            return Self::Lit { value: value.into(), datatype };
+        };
+        let Ok(lang_len) = u16::try_from(lang.len()) else {
+            return Self::LongTagged { parts: Box::new((value.into(), lang.into())), datatype };
+        };
+        let mut text = String::with_capacity(lang.len() + value.len());
+        text.push_str(lang);
+        text.push_str(value);
+        Self::Tagged { text: text.into_boxed_str(), datatype, lang_len }
+    }
+
+    // Both shard consolidation and filtered rebuilds move the owned strings
+    // unchanged. Translate only the dictionary-local ids.
+    #[inline]
+    fn remap(&mut self, prefixes: &[u32], datatypes: &[u32], component: impl Fn(Id) -> Id) {
+        match self {
+            Self::Iri { prefix, .. } => *prefix = prefixes[*prefix as usize],
+            Self::Lit { datatype, .. } | Self::Tagged { datatype, .. } | Self::LongTagged { datatype, .. } => {
+                *datatype = datatypes[*datatype as usize];
+            }
+            Self::Blank(_) => {}
+            Self::Triple(ids) => {
+                for id in ids {
+                    *id = component(*id);
+                }
+            }
+        }
+    }
+}
+
+impl From<StoredRef<'_>> for Stored {
+    fn from(record: StoredRef<'_>) -> Self {
+        match record {
+            StoredRef::Iri { prefix, suffix } => Self::Iri { prefix, suffix: suffix.into() },
+            StoredRef::Lit { value, datatype, lang } => Self::literal(value, datatype, lang),
+            StoredRef::Blank(label) => Self::Blank(label.into()),
+            StoredRef::Triple(ids) => Self::Triple(ids),
+        }
+    }
 }
 
 /// A borrowed view of a dictionary term's string components (no allocation), for
@@ -359,12 +409,7 @@ pub(crate) fn hash_termparts(tp: &TermParts) -> u64 {
 
 #[inline]
 fn hash_stored(s: &Stored, prefixes: &[Box<str>], datatypes: &[NamedNode]) -> u64 {
-    match s {
-        Stored::Iri { prefix, suffix } => hash_iri_parts(&prefixes[*prefix as usize], suffix),
-        Stored::Lit { value, datatype, lang } => hash_lit(value, datatypes[*datatype as usize].as_str(), lang.as_deref()),
-        Stored::Blank(b) => hash_blank(b),
-        Stored::Triple(ids) => hash_triple_ids(*ids),
-    }
+    hash_stored_ref(&stored_as_ref(s), prefixes, datatypes)
 }
 
 /// Splits an IRI into (namespace prefix, local suffix) at the last `#` or `/`, the
@@ -398,12 +443,7 @@ fn stored_is_iri_parts(s: &Stored, prefix: &str, suffix: &str, prefixes: &[Box<s
 
 #[inline]
 fn stored_is_lit(s: &Stored, value: &str, datatype: &str, lang: Option<&str>, datatypes: &[NamedNode]) -> bool {
-    match s {
-        Stored::Lit { value: v, datatype: dt, lang: lg } => {
-            **v == *value && lg.as_deref() == lang && datatypes[*dt as usize].as_str() == datatype
-        }
-        _ => false,
-    }
+    stored_ref_is_lit(&stored_as_ref(s), value, datatype, lang, datatypes)
 }
 
 /// NOTE: `Term::Triple` always misses here — triple terms are matched by their component
@@ -671,8 +711,13 @@ fn stored_ref_eq_term(s: &StoredRef, q: &Term, prefixes: &[Box<str>], datatypes:
 fn stored_as_ref(s: &Stored) -> StoredRef<'_> {
     match s {
         Stored::Iri { prefix, suffix } => StoredRef::Iri { prefix: *prefix, suffix },
-        Stored::Lit { value, datatype, lang } => {
-            StoredRef::Lit { value, datatype: *datatype, lang: lang.as_deref() }
+        Stored::Lit { value, datatype } => StoredRef::Lit { value, datatype: *datatype, lang: None },
+        Stored::Tagged { text, datatype, lang_len } => {
+            let (lang, value) = text.split_at(usize::from(*lang_len));
+            StoredRef::Lit { value, datatype: *datatype, lang: Some(lang) }
+        }
+        Stored::LongTagged { parts, datatype } => {
+            StoredRef::Lit { value: &parts.0, datatype: *datatype, lang: Some(&parts.1) }
         }
         Stored::Blank(b) => StoredRef::Blank(b),
         Stored::Triple(ids) => StoredRef::Triple(*ids),
@@ -1519,7 +1564,9 @@ impl Dict {
 
     /// Interns a literal from its components, returning its id. Canonical small
     /// `xsd:integer`s are encoded inline and never stored.
-    #[inline]
+    // Share the literal construction path across parsers in the size-sensitive wasm build.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg_attr(not(target_arch = "wasm32"), inline)]
     pub fn intern_lit(&mut self, value: &str, datatype: &str, lang: Option<&str>) -> Id {
         if let Some(id) = try_inline_lit(value, datatype) {
             return id;
@@ -1529,7 +1576,7 @@ impl Dict {
             return id;
         }
         let datatype = self.intern_datatype(datatype);
-        self.push(hash, Stored::Lit { value: value.into(), datatype, lang: lang.map(Into::into) })
+        self.push(hash, Stored::literal(value, datatype, lang))
     }
 
     /// Interns a blank node from its label, returning its id.
@@ -1790,13 +1837,13 @@ impl Dict {
         }
         let mut remap: Vec<Id> = Vec::with_capacity(other.terms.len());
         for s in &other.terms {
-            let id = match s {
-                Stored::Iri { prefix, suffix } => self.intern_iri_parts(&other.prefixes[*prefix as usize], suffix),
-                Stored::Lit { value, datatype, lang } => self.intern_lit(value, other.datatypes[*datatype as usize].as_str(), lang.as_deref()),
-                Stored::Blank(b) => self.intern_blank(b),
+            let id = match stored_as_ref(s) {
+                StoredRef::Iri { prefix, suffix } => self.intern_iri_parts(&other.prefixes[prefix as usize], suffix),
+                StoredRef::Lit { value, datatype, lang } => self.intern_lit(value, other.datatypes[datatype as usize].as_str(), lang),
+                StoredRef::Blank(b) => self.intern_blank(b),
                 // A triple term's components always precede it in `other` (interning
                 // pushes children first), so their remapped ids are already known.
-                Stored::Triple(ids) => {
+                StoredRef::Triple(ids) => {
                     let m = |id: Id| if is_inline(id) { id } else { remap[(id - 1) as usize] };
                     self.intern_triple_ids([m(ids[0]), m(ids[1]), m(ids[2])])
                 }
@@ -1902,23 +1949,7 @@ impl Dict {
                 if !keep {
                     continue;
                 }
-                terms.push(match self.record(slot as Id + 1) {
-                    StoredRef::Iri { prefix, suffix } => Stored::Iri {
-                        prefix,
-                        suffix: suffix.into(),
-                    },
-                    StoredRef::Lit {
-                        value,
-                        datatype,
-                        lang,
-                    } => Stored::Lit {
-                        value: value.into(),
-                        datatype,
-                        lang: lang.map(Into::into),
-                    },
-                    StoredRef::Blank(label) => Stored::Blank(label.into()),
-                    StoredRef::Triple(ids) => Stored::Triple(ids),
-                });
+                terms.push(self.record(slot as Id + 1).into());
             }
         }
 
@@ -1959,18 +1990,7 @@ impl Dict {
             }
         };
         for stored in &mut terms {
-            match stored {
-                Stored::Iri { prefix, .. } => *prefix = prefix_remap[*prefix as usize],
-                Stored::Lit { datatype, .. } => {
-                    *datatype = datatype_remap[*datatype as usize];
-                }
-                Stored::Blank(_) => {}
-                Stored::Triple(ids) => {
-                    for id in ids {
-                        *id = map_component(*id);
-                    }
-                }
-            }
+            stored.remap(&prefix_remap, &datatype_remap, map_component);
         }
 
         let mut rebuilt = Dict {
@@ -2097,18 +2117,22 @@ impl Dict {
                 1 => {
                     let value = read_str_bounded_io(r, file_len)?;
                     let datatype = read_u32(r)?;
-                    let lang = if read_u8(r)? == 1 { Some(read_str_bounded_io(r, file_len)?) } else { None };
-                    Stored::Lit { value, datatype, lang }
+                    if read_u8(r)? == 1 {
+                        let lang = read_str_bounded_io(r, file_len)?;
+                        Stored::literal(&value, datatype, Some(&lang))
+                    } else {
+                        Stored::Lit { value, datatype }
+                    }
                 }
                 2 => Stored::Blank(read_str_bounded_io(r, file_len)?),
                 3 => Stored::Triple([read_u32(r)?, read_u32(r)?, read_u32(r)?]),
                 other => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("bad term tag {other}"))),
             };
-            let valid = match &term {
-                Stored::Iri { prefix, .. } => (*prefix as usize) < prefixes.len(),
-                Stored::Lit { datatype, .. } => (*datatype as usize) < datatypes.len(),
-                Stored::Blank(_) => true,
-                Stored::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
+            let valid = match stored_as_ref(&term) {
+                StoredRef::Iri { prefix, .. } => (prefix as usize) < prefixes.len(),
+                StoredRef::Lit { datatype, .. } => (datatype as usize) < datatypes.len(),
+                StoredRef::Blank(_) => true,
+                StoredRef::Triple(ids) => ids.iter().all(|&id| is_inline(id) || (id > 0 && id as usize <= i)),
             };
             if !valid {
                 return Err(std::io::Error::new(
@@ -2358,14 +2382,7 @@ impl Dict {
         let n = self.len();
         let mut terms: Vec<Stored> = Vec::with_capacity(n);
         for id in 1..=n as Id {
-            terms.push(match self.record(id) {
-                StoredRef::Iri { prefix, suffix } => Stored::Iri { prefix, suffix: suffix.into() },
-                StoredRef::Lit { value, datatype, lang } => {
-                    Stored::Lit { value: value.into(), datatype, lang: lang.map(Into::into) }
-                }
-                StoredRef::Blank(b) => Stored::Blank(b.into()),
-                StoredRef::Triple(ids) => Stored::Triple(ids),
-            });
+            terms.push(self.record(id).into());
         }
         // The fork's prefix/datatype tables are supersets of the frozen base's with
         // identical indices (fork-time clone + append-only growth), so every record
@@ -2479,13 +2496,11 @@ impl Dict {
             let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
             return frozen_base + appended + blob.capacity() + offs.capacity() * 4 + table + prefix_bytes + dt_bytes;
         }
-        let term_slots = self.terms.capacity() * std::mem::size_of::<Stored>();
-        let owned: usize = self.terms.iter().map(stored_owned_bytes).sum();
         let prefix_bytes: usize =
             self.prefixes.iter().map(|p| p.len() + std::mem::size_of::<Box<str>>()).sum::<usize>() * 2; // Vec + map key
         let dt_bytes: usize = self.datatypes.iter().map(|d| d.as_str().len() + 32).sum();
         let table = self.table.capacity() * (std::mem::size_of::<Id>() + 1);
-        frozen_base + term_slots + owned + prefix_bytes + dt_bytes + table
+        frozen_base + appended + prefix_bytes + dt_bytes + table
     }
 }
 
@@ -2642,13 +2657,14 @@ fn read_str_bounded(r: &mut impl std::io::Read, max: usize) -> std::io::Result<B
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid utf-8 in dictionary"))
 }
 
-/// The owned heap bytes of a compact stored term's string content (suffix / value /
-/// language / blank label) — the part outside the fixed `Stored` slot. The IRI prefix
-/// and datatype live once in the shared tables, not here.
+/// Heap bytes outside the fixed `Stored` slot, including the extra indirection
+/// for oversized language tags. Prefixes and datatypes live in shared tables.
 fn stored_owned_bytes(s: &Stored) -> usize {
     match s {
         Stored::Iri { suffix, .. } => suffix.len(),
-        Stored::Lit { value, lang, .. } => value.len() + lang.as_ref().map_or(0, |l| l.len()),
+        Stored::Lit { value, .. } => value.len(),
+        Stored::Tagged { text, .. } => text.len(),
+        Stored::LongTagged { parts, .. } => std::mem::size_of_val(&**parts) + parts.0.len() + parts.1.len(),
         Stored::Blank(b) => b.len(),
         Stored::Triple(_) => 0, // the three ids live inline in the slot
     }
@@ -3012,25 +3028,11 @@ impl ShardedDict {
         let total: usize = self.shards.iter().map(|s| s.terms.len()).sum();
         let mut terms: Vec<Stored> = Vec::with_capacity(total);
         {
-            let remap_one = |stored: Stored, pr: &[u32], dr: &[u32]| -> Stored {
-                match stored {
-                    Stored::Iri { prefix, suffix } => Stored::Iri { prefix: pr[prefix as usize], suffix },
-                    Stored::Lit { value, datatype, lang } => Stored::Lit { value, datatype: dr[datatype as usize], lang },
-                    Stored::Blank(b) => Stored::Blank(b),
-                    // (sq-t3rt) A triple term lives only in the triple shard
-                    // (`shards[n_leaf]`); its component ids are TEMP ids (leaf or earlier
-                    // nested-triple temps) — resolve each to its FINAL dense id with the same
-                    // order-preserving `remap_sharded` the perm files use. Children sort
-                    // before parents (lower base / earlier triple-shard local), so every
-                    // component's final id is already well-defined.
-                    Stored::Triple(ids) => {
-                        Stored::Triple([
-                            remap_sharded(ids[0], &base, stride),
-                            remap_sharded(ids[1], &base, stride),
-                            remap_sharded(ids[2], &base, stride),
-                        ])
-                    }
-                }
+            let remap_one = |mut stored: Stored, pr: &[u32], dr: &[u32]| -> Stored {
+                // Only the triple shard contains triple terms. Translate their temporary
+                // component ids with the same order-preserving mapping as the permutations.
+                stored.remap(pr, dr, |id| remap_sharded(id, &base, stride));
+                stored
             };
             #[cfg(feature = "parallel")]
             {
@@ -3248,6 +3250,100 @@ mod tests {
                 });
                 assert_eq!(mat_dir, want_dir, "materialised direction != split for {slot:?}");
                 assert_eq!(l.language(), Some(want_tag), "materialised lang != split tag for {slot:?}");
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 32,
+            rng_seed: proptest::test_runner::RngSeed::Fixed(2820),
+            ..Default::default()
+        })]
+        #[test]
+        fn packed_literals_match_owned_terms(
+            inputs in proptest::collection::vec((".{0,20}", 0..6usize), 12..64)
+        ) {
+            // A linear list of owned terms is independent of slot encoding and hashing.
+            let mut terms = Vec::new();
+            let mut dict = Dict::new();
+            for (value, kind) in inputs {
+                let t = Term::Literal(match kind {
+                    0 => Literal::new_simple_literal(value),
+                    1 => Literal::new_typed_literal(value, xsd::DECIMAL),
+                    _ => Literal::new_language_tagged_literal(value, ["de", "fr", "en-us", "zh"][kind - 2]).unwrap(),
+                });
+                let id = match terms.iter().position(|other| other == &t) {
+                    Some(i) => i + 1,
+                    None => {
+                        terms.push(t.clone());
+                        terms.len()
+                    }
+                } as Id;
+                assert_eq!(dict.intern(&t), id);
+                assert_eq!(dict.lookup(&t), id);
+            }
+
+            let mut shards = ShardedDict::new(4);
+            let temp = shards.intern_partials(&[(dict, Vec::new())]).unwrap();
+            let (mut merged, base, stride) = shards.into_merged();
+            merged.build_table();
+            assert_eq!(merged.len(), terms.len());
+            let blob = merged.clone().into_blob();
+            for (i, term) in terms.iter().enumerate() {
+                let id = remap_sharded(temp[0][i + 1], &base, stride);
+                for d in [&merged, &blob] {
+                    assert_eq!(d.term(id), *term);
+                    assert_eq!(d.lookup(term), id);
+                }
+                if let TermParts::Lit { value, lang: Some(tag), .. } = merged.term_parts(id) {
+                    assert_eq!(tag.as_ptr().wrapping_add(tag.len()), value.as_ptr());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_literals_decline_oversized_tags_without_losing_components() {
+        // Even a dictionary that accepts unbounded tags needs only one string per slot.
+        assert!(size_of::<Stored>() <= size_of::<(Box<str>, u32, u16, u16)>());
+        let limit = usize::from(u16::MAX);
+        let mut dict = Dict::with_capacity(8);
+        let dropped = dict.intern_lit("drop", "urn:unused", None);
+        let tags = [None, Some(""), Some("en--rtl"), Some(&"x".repeat(limit)), Some(&"x".repeat(limit + 1))];
+        let value = "水\0é";
+        let dt = "urn:retained";
+        // Pre-reserve the slots, lookup table and datatype so only string storage grows.
+        dict.intern_datatype(dt);
+        for lang in tags {
+            let before = dict.heap_bytes();
+            dict.intern_lit(value, dt, lang);
+            let owned = dict.heap_bytes() - before;
+            let extra = if lang.is_some_and(|l| l.len() > limit) {
+                size_of::<(Box<str>, Box<str>)>()
+            } else {
+                0
+            };
+            assert_eq!(owned, value.len() + lang.map_or(0, str::len) + extra);
+        }
+        dict.intern_blank("b");
+        let (arena, _) = dict.into_blob().rebuild_filtered(|id| id != dropped);
+        let mut bytes = Vec::new();
+        arena.write_compact(&mut bytes).unwrap();
+        let reopened = Dict::read_compact(&mut bytes.as_slice(), bytes.len()).unwrap();
+        let mut merged = Dict::new();
+        merged.merge_remap(&reopened);
+        let folded = merged.fork().compacted();
+        for d in [&arena, &reopened, &merged, &folded] {
+            assert_eq!(d.len(), tags.len() + 1);
+            assert!(matches!(d.term_parts(d.len() as Id), TermParts::Blank("b")));
+            for (i, tag) in tags.iter().enumerate() {
+                let id = i as Id + 1;
+                assert_eq!(d.lookup_lit(value, dt, *tag), id);
+                let TermParts::Lit { value: v, datatype, lang } = d.term_parts(id) else {
+                    panic!("expected literal at {id}");
+                };
+                assert_eq!((v, datatype, lang), (value, dt, *tag));
             }
         }
     }
