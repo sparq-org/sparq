@@ -761,7 +761,9 @@ pub(super) fn try_literal_seed(
     for &id in &plan.ids {
         // Every candidate is a resolved ID. An absent pattern constant rules
         // out the whole group before any probe, including the other aliases.
-        let Some(mut part) = eval_flat_binary(graph, patterns, pat_filters, &[(var, id)])? else {
+        let Some(mut part) =
+            eval_flat_binary::<false>(graph, patterns, pat_filters, &[(var, id)], None, None)?
+        else {
             return Ok(Some(empty()));
         };
         if part.rows.is_empty() {
