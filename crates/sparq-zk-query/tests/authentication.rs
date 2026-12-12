@@ -958,6 +958,49 @@ fn optional_graph_and_binding_witnesses() {
     support::complete(gate);
 }
 
+const SCOPED_POSITIVE_OBJECT: &str = "ASK {
+    GRAPH ?g {
+        SELECT DISTINCT ?x WHERE {
+            VALUES ?x { <urn:a> <urn:b> }
+            OPTIONAL {
+                VALUES ?y { <urn:ok> }
+                FILTER EXISTS { ?x <urn:p> ?o }
+            }
+            ?x <urn:p> +1
+            FILTER (?y = <urn:ok>)
+        }
+    }
+}";
+
+fn positive_object_claims() -> [(String, bool); 2] {
+    [("1", false), ("+1", true)].map(|(lexical, expected)| {
+        let source =
+            format!(r#"<urn:a> <urn:p> "{lexical}"^^<http://www.w3.org/2001/XMLSchema#integer> ."#);
+        (source, expected)
+    })
+}
+
+#[test]
+fn scoped_positive_object_matches_the_signed_claim_only() {
+    for (source, expected) in positive_object_claims() {
+        issuer_ask_witness(SCOPED_POSITIVE_OBJECT, &source, 16, expected).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn scoped_positive_object_witnesses() {
+    let Some(gate) = support::gate("scoped_positive_object_witnesses", &["nargo", "bb"]) else {
+        return;
+    };
+    for (source, expected) in positive_object_claims() {
+        let (plan, input) =
+            issuer_ask_witness(SCOPED_POSITIVE_OBJECT, &source, 16, expected).unwrap();
+        execute_issuer_ask(&plan, &input, expected);
+    }
+    support::complete(gate);
+}
+
 const PRIVATE_INT: &str = r#"<urn:s> <urn:p> "1"^^<http://www.w3.org/2001/XMLSchema#int> ."#;
 const ADD_ONE: &str = "ASK { <urn:s> <urn:p> ?n FILTER (?n + 1 = 2) }";
 const ADD_PUBLIC_INT: &str = r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>

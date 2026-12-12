@@ -416,3 +416,18 @@ decimal or double before trying a unary operator. This preserves the lexical
 sign in `STR(+1)`. Whitespace and comments can follow a unary or binary
 operator but cannot split a numeric token. The additive loop still consumes
 infix signs under [SPARQL grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#grammar).
+
+## 16. Positive numeric objects after property paths
+
+The parser leaves `+` for the object when it immediately precedes a digit or
+a decimal point followed by a digit. Thus `<urn:p> +1`, `<urn:p> +1.00`,
+`<urn:p> +.5` and `<urn:p> +1e0` all keep the sign in the RDF literal.
+The same rule applies to each predicate in a property list and to the last
+element of a sequence or alternative. After a comma the parser already
+expects an object.
+
+Under [SPARQL 1.1 grammar notes 3 and 6](https://www.w3.org/TR/sparql11-query/#grammar),
+`<urn:p>+ 1`, `<urn:p>+ ?o` and `<urn:p>+ <urn:o>` are one-or-more paths.
+A comment and newline between the plus and the number also leave a path
+modifier. Neither `?` nor `*` starts a number. The existing variable check
+recognizes `?1` as a variable, while `? 1` and `*1` use path modifiers.

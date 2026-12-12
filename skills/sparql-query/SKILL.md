@@ -420,6 +420,10 @@ sparq_engine::query(&g,
     "PREFIX ex: <http://ex/> SELECT ?x WHERE { ex:alice ex:knows+ ?x }").unwrap();   // transitive
 ```
 
+For a positive numeric object, `?s ex:p +1` matches the literal
+`"+1"^^xsd:integer`. To follow one or more edges to `1`, write `?s ex:p+ 1`.
+The space after `+` separates the path modifier from the number.
+
 <!-- Shared expression correlation and path bag semantics. -->
 Alternatives preserve duplicate solutions: `ex:p|ex:p` contributes each matching
 edge twice. Sequences multiply compatible occurrences; `DISTINCT` removes duplicates

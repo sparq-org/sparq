@@ -34,7 +34,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
-  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
+  reachability retains endpoint sets. In `?s ex:p +1` the sign belongs to the literal. Write `?s ex:p+ 1` for one or more steps to `1`. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
   Nullable paths preserve constant seeds and variable node domains. Path substitution admits positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Correlated anti-joins** with a small set of `sameTerm` keys can use blank node and literal IDs to restrict indexed scans of flat, acyclic basic graph patterns. Row or byte caps preserve the original join plan for these keys. Supported unary XSD casts allow seeding. Conditions with extension callbacks keep these scans unseeded and retain the original `OPTIONAL` when correlations repeat an inner variable. Literal `=` still compares values.
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite

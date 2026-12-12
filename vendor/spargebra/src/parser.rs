@@ -1128,6 +1128,62 @@ mod path_sequence_tests {
         pattern
     }
 
+    #[test]
+    fn positive_numeric_objects_are_not_path_modifiers() {
+        let parse = |pattern: &str| {
+            SparqlParser::new()
+                .with_preserved_path_sequences()
+                .parse_query(&format!("ASK {{ <urn:a> {pattern} }}"))
+                .unwrap()
+        };
+        for (number, datatype) in [
+            ("+1", "integer"),
+            ("+1.00", "decimal"),
+            ("+.5", "decimal"),
+            ("+1e0", "double"),
+            ("+.5e1", "double"),
+        ] {
+            let typed = format!(r#""{number}"^^<http://www.w3.org/2001/XMLSchema#{datatype}>"#);
+            for verb in [
+                "<urn:p> ",
+                "<urn:p>",
+                "<urn:q> ?o ; <urn:p> ",
+                "<urn:p> ?o, ",
+                "<urn:q>/<urn:p> ",
+                "<urn:q>|<urn:p> ",
+                "(<urn:q>|<urn:p>) ",
+                "<urn:p>+ ",
+            ] {
+                let pattern = format!("{verb}{number}");
+                assert_eq!(
+                    parse(&pattern),
+                    parse(&format!("{verb}{typed}")),
+                    "{pattern}"
+                );
+            }
+        }
+
+        for suffix in ["+ 1", "+ ?o", "+ <urn:o>", " + # comment\n1"] {
+            let query = parse(&format!("<urn:p>{suffix}"));
+            let Query::Ask { pattern, .. } = &query else {
+                unreachable!()
+            };
+            assert!(
+                matches!(
+                    without_projection(pattern),
+                    GraphPattern::Path {
+                        path: PropertyPathExpression::OneOrMore(_),
+                        ..
+                    }
+                ),
+                "{suffix}"
+            );
+        }
+        assert_eq!(parse("<urn:p>?1"), parse("<urn:p> $1"));
+        assert_eq!(parse("<urn:p>?.5"), parse("<urn:p>? .5"));
+        assert_eq!(parse("<urn:p>*1"), parse("<urn:p>* 1"));
+    }
+
     fn construct_body(query: &Query) -> &GraphPattern {
         let Query::Construct { pattern, .. } = query else {
             panic!("expected a CONSTRUCT query: {query:?}");
@@ -2291,7 +2347,8 @@ parser! {
         }
         rule PathElt_op() -> char =
             "*" { '*' } /
-            "+" { '+' } /
+            // Longest match: a digit or .digit starts a positive numeric object.
+            "+" !("."? ['0'..='9']) { '+' } /
             "?" !(['0'..='9'] / PN_CHARS_U()) { '?' } // We mandate that this is not a variable
 
         rule PathEltOrInverse() -> PropertyPathExpression =
