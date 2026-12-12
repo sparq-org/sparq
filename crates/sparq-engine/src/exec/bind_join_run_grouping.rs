@@ -680,3 +680,228 @@ fn randomized_sparse_runs_match_full_scan_for_every_key_and_prefix() {
         }
     }
 }
+
+/// Each arm has a selective subject and a low-cardinality object. DP should
+/// bind both arms independently. A left-deep plan expands the middle first.
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
+    let mut state = 0x9876_abcd_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (state >> 16) % 5
+    };
+    for seed in 0..32 {
+        let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+        let mut edges = Vec::new();
+        for i in 0..96 {
+            let (l, r) = (next(), next());
+            edges.push((l, r));
+            ttl.push_str(&format!("ex:n{i} ex:left ex:k{l} ; ex:right ex:k{r} .\n"));
+        }
+        // Project away the two tag columns, retaining duplicate solutions.
+        ttl.push_str("ex:n0 ex:a 1, 2 . ex:n1 ex:a 3 . ex:n2 ex:b 4 . ex:n3 ex:b 5 .");
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if seed % 2 == 0 {
+            g
+        } else {
+            g.into_compressed()
+        };
+        let mut expected = Vec::new();
+        for a in [0, 0, 1] {
+            for b in [2, 3] {
+                let key = edges[a].0;
+                if key == edges[b].1 {
+                    expected.push(format!(
+                        "<http://ex/n{a}> <http://ex/k{key}> <http://ex/n{b}>"
+                    ));
+                }
+            }
+        }
+        expected.sort();
+        for arm in ["?a ex:left ?k . ?a ex:a ?x", "?a ex:a ?x . ?a ex:left ?k"] {
+            let q = format!(
+                "PREFIX ex: <http://ex/> SELECT ?a ?k ?b WHERE {{
+                {arm} . ?b ex:b ?y . ?b ex:right ?k }}"
+            );
+            take_observed();
+            let result = crate::query(&g, &q).unwrap();
+            assert_eq!(
+                take_observed().1,
+                4,
+                "both arms must probe two keys, seed {seed}"
+            );
+            if seed == 0 {
+                DP_JOINS.take();
+                assert_eq!(crate::count(&g, &q).unwrap(), expected.len());
+                assert_eq!(DP_JOINS.take(), (3, 0));
+                let json = crate::query_json(&g, &q).unwrap();
+                let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+                assert_eq!(
+                    doc["results"]["bindings"].as_array().unwrap().len(),
+                    expected.len()
+                );
+                assert_eq!(DP_JOINS.take(), (3, 0));
+            }
+            let mut got: Vec<_> = result
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|t| t.as_ref().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect();
+            got.sort();
+            assert_eq!(got, expected, "seed {seed}");
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+thread_local! {
+    static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(feature = "dp-planner")]
+pub(super) fn observe_dp_join(indexed: bool) {
+    let (fast, generic) = DP_JOINS.get();
+    DP_JOINS.set(if indexed {
+        (fast + 1, generic)
+    } else {
+        (fast, generic + 1)
+    });
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_plain_select_only_reaches_indexed_joins_at_the_root() {
+    use crate::QueryBudget;
+    let g = query_graph();
+    let plain = "?k ex:seed ?rank . ?k ex:payload ?x . ?k ex:payload ?y";
+    let run = |body: &str, b: &QueryBudget, rows, expected| {
+        let q = format!("PREFIX ex: <http://ex/> SELECT {body}");
+        DP_JOINS.take();
+        let result = crate::query_with_budget(&g, &q, b).unwrap();
+        assert_eq!(result.len(), rows, "{body}");
+        assert_eq!(DP_JOINS.take(), expected, "{body} {b:?}");
+    };
+    let all = format!("?k WHERE {{ {plain} }}");
+    let unlimited = QueryBudget::unlimited();
+    // Count actual indexed and generic DP joins. A slice or a seed can
+    // bypass DP entirely through the existing capped or SIP executor.
+    run(&all, &unlimited, 128, (2, 0));
+    crate::with_dp_planner_budget(1, || run(&all, &unlimited, 128, (0, 0)));
+    for b in [
+        QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        },
+        QueryBudget {
+            temporal_year_range: Some((1900, 2100)),
+            ..Default::default()
+        },
+        QueryBudget {
+            max_rows: Some(4096),
+            ..Default::default()
+        },
+        QueryBudget {
+            max_bytes: Some(65536),
+            ..Default::default()
+        },
+    ] {
+        run(&all, &b, 128, (0, 2));
+        run(
+            &format!("(STR(?x) AS ?id) WHERE {{ {plain} }}"),
+            &b,
+            128,
+            (0, 2),
+        );
+    }
+    run(&format!("{all} LIMIT 3"), &unlimited, 3, (0, 0));
+    run(&format!("{all} OFFSET 1"), &unlimited, 127, (0, 2));
+    run(
+        &format!("?k WHERE {{ {{ SELECT {all} LIMIT 3 }} }}"),
+        &unlimited,
+        3,
+        (0, 0),
+    );
+    run(
+        &format!("?k WHERE {{ {plain} FILTER(?x >= 0) }}"),
+        &unlimited,
+        128,
+        (0, 2),
+    );
+    run(
+        &format!("?k WHERE {{ {{ {plain} FILTER(?x >= 0) }} FILTER(?rank >= 0) }}"),
+        &unlimited,
+        128,
+        (0, 2),
+    );
+    run(
+        "?k WHERE { { ?k ex:payload ?x FILTER(isIRI(?k)) } ?k ex:seed ?rank . ?k ex:payload ?y }",
+        &unlimited,
+        128,
+        (0, 2),
+    );
+    run(
+        "?k WHERE { ?k ex:seed ?rank . ?k ex:payload ?x . ?k ex:payload ?x }",
+        &unlimited,
+        64,
+        (0, 2),
+    );
+    run(
+        "?k WHERE { ?k ex:seed ?rank . ?k ex:payload ?x . ?k ex:payload ?k }",
+        &unlimited,
+        0,
+        (0, 2),
+    );
+    run(
+        &format!("?k WHERE {{ VALUES ?k {{ ex:k1 }} {{ {plain} }} }}"),
+        &unlimited,
+        4,
+        (0, 0),
+    );
+    // Two ?y matches for each ?x in 0..64 and each smaller rank in 0..32.
+    run(
+        &format!("?k WHERE {{ {plain} . ?z ex:seed ?v FILTER(?x > ?v) }}"),
+        &unlimited,
+        3040,
+        (0, 0),
+    );
+}
+
+#[cfg(all(feature = "dp-planner", feature = "semijoin-bitmap"))]
+#[test]
+fn dp_prefilters_repeated_keys_and_skips_balanced_ordered_merges() {
+    for extra in [false, true] {
+        let mut ttl = String::from(
+            "@prefix ex: <http://ex/> .
+            ex:a ex:p 1 ; ex:q 2 ; ex:r 3 . ex:b ex:p 4 ; ex:q 5 ; ex:r 6 .",
+        );
+        if extra {
+            ttl.push_str(" ex:a ex:p 7 ; ex:q 8 ; ex:r 9 .");
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let q = "PREFIX ex: <http://ex/> SELECT ?s WHERE { ?s ex:p ?x . ?s ex:q ?y . ?s ex:r ?z }";
+        crate::semijoin::BUILDS.set(0);
+        DP_JOINS.take();
+        let mut got: Vec<_> = crate::query(&g, q)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].as_ref().unwrap().to_string())
+            .collect();
+        got.sort();
+        let mut expected = vec!["<http://ex/a>"; if extra { 8 } else { 1 }];
+        expected.push("<http://ex/b>");
+        assert_eq!(got, expected);
+        assert_eq!(DP_JOINS.take(), (2, 0));
+        let ordered = BUILT.contains(&Perm::Pso);
+        assert_eq!(
+            crate::semijoin::BUILDS.take(),
+            if ordered && !extra { 0 } else { 2 }
+        );
+    }
+}

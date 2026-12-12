@@ -250,6 +250,18 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
     alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<Bindings>,
 ) -> Result<Option<Bindings>, String> {
+    eval_flat_binary_inner::<MIXED>(graph, patterns, pat_filters, seeds, alternate, input, false)
+}
+
+pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+    seeds: &[(&Variable, Id)],
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
+    input: Option<Bindings>,
+    _plain_select: bool,
+) -> Result<Option<Bindings>, String> {
     let (alternate, mut input) = if MIXED {
         (alternate, input)
     } else {
@@ -282,6 +294,11 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
         return Ok(None);
     }
 
+    #[cfg(all(feature = "dp-planner", feature = "yannakakis"))]
+    if !MIXED && _plain_select && prepared.iter().any(|p| p.est >= YANNAKAKIS_MIN_REL) {
+        return eval_bgp_yannakakis(graph, patterns, pat_filters).map(Some);
+    }
+
     // (sq-iywur) Optional DP join-order planner path. When the `dp-planner`
     // feature is compiled AND a planner is installed on this thread (`with_dp_planner`*),
     // enumerate connected-subgraph-complement pairs (DPccp) for a Cout-optimal BUSHY join
@@ -293,8 +310,8 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
     if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
-        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg) {
-            return Ok(Some(bindings));
+        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select) {
+            return bindings.map(Some);
         }
     }
 
@@ -405,7 +422,7 @@ pub(super) fn eval_flat_binary<const MIXED: bool>(
         if bound_input
             && connecting.len() == 1
             && distinct_pattern_vars(&prepared[i].pos_vars)
-            && result.rows.len().saturating_mul(8) < prepared[i].est
+            && prepared[i].prefer_bind(result.rows.len())
         {
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
