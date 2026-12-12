@@ -1,11 +1,14 @@
 //! HTTP corpus and offline inspection for native durability tests.
 
+#[path = "containment.rs"]
+mod containment;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
-use serde_json::json;
+use serde_json::{json, Value};
 use sparq_lws_core::lws::{jose::EcKey, tokens, LwsConfig};
 use sparq_lws_core::store::{
     reconcile_orphans, BlobStore, CompositeStore, EmbeddedSparqClient, ReconcileOptions,
@@ -322,17 +325,40 @@ impl Snapshot {
 
     pub fn assert_resource(&self, path: &str, mode: Mode) {
         assert_eq!(self.status, 200, "{path}: {self:?}");
-        assert!(self.etag.is_some(), "ETag missing: {path}");
-        assert!(self.content_type.is_some(), "Content-Type missing: {path}");
-        // Solid listings deliberately omit Last-Modified: their body is generated from members.
-        // Plain resources still require it, so metadata equality cannot pass on two missing dates.
-        if mode == Mode::Lws || !path.ends_with('/') {
+        let require_header = |name: &str, value: Option<&str>| {
             assert!(
-                self.last_modified.is_some(),
-                "Last-Modified missing: {path}"
+                value.is_some_and(|s| !s.trim().is_empty()),
+                "missing or empty {name}: {path}"
             );
+        };
+        require_header("ETag", self.etag.as_deref());
+        require_header("Content-Type", self.content_type.as_deref());
+        // Solid listings deliberately omit Last-Modified: their body is generated from members.
+        if mode == Mode::Lws || !path.ends_with('/') {
+            require_header("Last-Modified", self.last_modified.as_deref());
         }
     }
+}
+
+pub fn listing_members(mode: Mode, parent: &str, snapshot: &Snapshot) -> BTreeSet<String> {
+    assert_eq!(snapshot.status, 200);
+    if mode == Mode::Solid {
+        return containment::solid_members(parent, &snapshot.body);
+    }
+    let doc: Value = serde_json::from_slice(&snapshot.body).unwrap();
+    assert_eq!(doc["id"].as_str(), Some(parent), "container identity");
+    let items = doc["items"].as_array().expect("LWS listing items");
+    assert_eq!(
+        doc["totalItems"].as_u64(),
+        Some(items.len() as u64),
+        "test must inspect the entire listing"
+    );
+    let members: BTreeSet<_> = items
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(members.len(), items.len(), "duplicate member in {parent}");
+    members
 }
 
 pub fn payload(id: usize, length: usize) -> Vec<u8> {
@@ -455,7 +481,60 @@ impl Corpus {
         Self { snapshots, grant }
     }
 
+    // Specify the surviving tree independently of the writes and snapshot collection.
+    fn assert_shape(&self, f: &Fixture) {
+        let listings: &[(&str, &[&str])] = &[
+            (
+                "/corpus/",
+                &[
+                    "/corpus/nested/",
+                    "/corpus/empty.bin",
+                    "/corpus/large.bin",
+                    "/corpus/overwrite.bin",
+                ],
+            ),
+            ("/corpus/nested/", &["/corpus/nested/deep/"]),
+            ("/corpus/nested/deep/", &["/corpus/nested/deep/data.ttl"]),
+        ];
+        let mut paths = BTreeSet::new();
+        for &(parent, members) in listings {
+            paths.insert(parent);
+            paths.extend(members.iter().copied());
+        }
+        if f.mode == Mode::Solid {
+            // The ACL must be readable directly but is not a listed member.
+            paths.insert("/corpus/.acl");
+        }
+        assert_eq!(
+            self.snapshots
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            paths,
+            "incomplete or unexpected corpus paths"
+        );
+        assert_eq!(self.grant.is_some(), f.mode == Mode::Lws, "corpus grant");
+        for (path, snapshot) in &self.snapshots {
+            snapshot.assert_resource(path, f.mode);
+            assert_eq!(
+                snapshot.body.is_empty(),
+                path == "/corpus/empty.bin",
+                "unexpected corpus body size: {path}"
+            );
+        }
+        for &(path, members) in listings {
+            let parent = format!("{}{path}", f.base);
+            let expected = members.iter().map(|p| format!("{}{p}", f.base)).collect();
+            assert_eq!(
+                listing_members(f.mode, &parent, &self.snapshots[path]),
+                expected,
+                "corpus listing membership: {path}"
+            );
+        }
+    }
+
     pub async fn verify(&self, f: &Fixture) {
+        self.assert_shape(f);
         for (path, expected) in &self.snapshots {
             assert_eq!(&f.snapshot(path).await, expected, "restart changed {path}");
         }

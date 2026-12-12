@@ -3,15 +3,11 @@
 
 mod common;
 use common::process::{Directory, Process};
+use std::io::{Error, ErrorKind};
 
-fn refuses(values: &[(&str, &str)], expected: &str) {
-    let output = Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), values).finish();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !output.status.success(),
-        "boot unexpectedly succeeded: {stderr}"
-    );
-    assert!(stderr.contains(expected), "missing {expected:?}: {stderr}");
+fn refuses(values: &[(&str, &str)], expected: &str) -> String {
+    Process::start(env!("CARGO_BIN_EXE_sparq-lws-core"), values)
+        .assert_boot_refusal(Error::new(ErrorKind::InvalidInput, expected.to_owned()))
 }
 
 #[cfg(all(target_os = "linux", feature = "embedded-sparq", feature = "blob-fs"))]
@@ -40,7 +36,7 @@ fn native_boot_refuses_conflicting_paths_and_backend_selection() {
             ("SOLID_SERVER_DATA_DIR", path),
             ("SOLID_SERVER_SPARQ_DIR", "old"),
         ],
-        "cannot be set together",
+        "SOLID_SERVER_DATA_DIR and SOLID_SERVER_SPARQ_DIR cannot be set together",
     );
     for backend in ["memory", "http", "unknown", ""] {
         refuses(
@@ -48,7 +44,8 @@ fn native_boot_refuses_conflicting_paths_and_backend_selection() {
                 ("SOLID_SERVER_DATA_DIR", path),
                 ("PSS_SPARQ_BACKEND", backend),
             ],
-            "requires PSS_SPARQ_BACKEND=embedded",
+            "SOLID_SERVER_DATA_DIR requires PSS_SPARQ_BACKEND=embedded; \
+             unset PSS_SPARQ_BACKEND or set it to embedded",
         );
     }
     assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
@@ -65,7 +62,8 @@ fn native_boot_keeps_the_durable_index_ephemeral_blob_guard() {
                     ("SOLID_SERVER_SPARQ_DIR", dir.0.to_str().unwrap()),
                     ("SOLID_SERVER_ALLOW_INCONSISTENT_DURABILITY", allow),
                 ],
-                "requires a durable blob store",
+                "a durable/shared SPARQ index requires a durable blob store; \
+                 the in-memory blob store is ephemeral",
             );
         }
     }
@@ -77,7 +75,7 @@ fn native_boot_refuses_invalid_lock_wait_values() {
     for value in ["-1", "bad", "0.5"] {
         refuses(
             &[("SOLID_SERVER_WAIT_FOR_LOCK_SECS", value)],
-            "must be a non-negative integer",
+            "SOLID_SERVER_WAIT_FOR_LOCK_SECS must be a non-negative integer in seconds",
         );
     }
 }
@@ -86,18 +84,13 @@ fn native_boot_refuses_invalid_lock_wait_values() {
 #[test]
 fn native_boot_refuses_object_url_without_feature_before_creating_data() {
     let dir = Directory::new();
-    let output = Process::start(
-        env!("CARGO_BIN_EXE_sparq-lws-core"),
+    let stderr = refuses(
         &[
             ("SOLID_SERVER_DATA_DIR", dir.0.to_str().unwrap()),
             ("SOLID_SERVER_BLOB_URL", "file:///private-object-location/"),
         ],
-    )
-    .finish();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "boot unexpectedly succeeded");
-    assert!(stderr.contains("SOLID_SERVER_BLOB_URL"), "{stderr}");
-    assert!(stderr.contains("requires the opt-in `blob-object`"), "{stderr}");
+        "SOLID_SERVER_BLOB_URL requires the opt-in `blob-object` build feature",
+    );
     assert!(!stderr.contains("private-object-location"), "{stderr}");
     assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
 }
@@ -106,10 +99,18 @@ fn native_boot_refuses_object_url_without_feature_before_creating_data() {
 #[test]
 fn data_directory_boot_refuses_the_missing_filesystem_adapter() {
     let dir = Directory::new();
-    refuses(
+    Process::start(
+        env!("CARGO_BIN_EXE_sparq-lws-core"),
         &[("SOLID_SERVER_DATA_DIR", dir.0.to_str().unwrap())],
-        "filesystem blob store is not built in",
-    );
+    )
+    .assert_boot_refusal(Error::new(
+        ErrorKind::Unsupported,
+        format!(
+            "SOLID_SERVER_DATA_DIR cannot boot: the filesystem blob store is not built in; \
+             enable the `blob-fs` feature (requested {})",
+            dir.0.join("blobs").display()
+        ),
+    ));
     assert!(dir.0.join("format.json").is_file());
     assert!(!dir.0.join("blobs").exists());
     // The failed blob constructor must drop and join the index actor.
@@ -120,9 +121,14 @@ fn data_directory_boot_refuses_the_missing_filesystem_adapter() {
 #[test]
 fn data_directory_boot_requires_the_embedded_feature() {
     let dir = Directory::new();
-    refuses(
+    Process::start(
+        env!("CARGO_BIN_EXE_sparq-lws-core"),
         &[("SOLID_SERVER_DATA_DIR", dir.0.to_str().unwrap())],
-        "requires the `embedded-sparq` build feature",
+    )
+    .assert_boot_refusal(
+        "PSS_SPARQ_BACKEND=embedded requires the `embedded-sparq` build feature (ON by \
+         default; this binary was built with --no-default-features) — rebuild with the \
+         default feature set, or use PSS_SPARQ_BACKEND=memory.",
     );
     assert!(std::fs::read_dir(&dir.0).unwrap().next().is_none());
 }
