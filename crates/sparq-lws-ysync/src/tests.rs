@@ -23,6 +23,7 @@ struct Memory {
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     fail: Arc<AtomicBool>,
     fail_list: Arc<AtomicBool>,
+    listing: Arc<Mutex<Option<Vec<String>>>>,
     omit_once: Arc<Mutex<Option<String>>>,
     fail_read: Arc<AtomicBool>,
     reads: Arc<AtomicUsize>,
@@ -45,6 +46,13 @@ struct Memory {
 }
 
 impl Memory {
+    fn insert_log(&self, name: &str, file: &LogFile) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(name.into(), file.encode());
+    }
+
     fn omit_update_once(&self) -> String {
         let files = self.files.lock().unwrap();
         let (name, _) = files
@@ -73,6 +81,9 @@ impl RoomStore for Memory {
         self.lists.fetch_add(1, Ordering::SeqCst);
         if self.fail_list.load(Ordering::SeqCst) {
             return Err(Fault::Store);
+        }
+        if let Some(names) = self.listing.lock().unwrap().clone() {
+            return Ok(names);
         }
         let omit = self.omit_once.lock().unwrap().take();
         let files = self
@@ -219,6 +230,21 @@ async fn synced_text(relay: &Relay<Memory>, peer: &mut Session) -> String {
     panic!("expected the relay to reply with its document");
 }
 
+async fn observe_update(peer: &mut Session, expected: &[u8]) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let frame = peer.incoming.recv().await.unwrap().unwrap();
+            if matches!(Message::decode_v1(&frame).unwrap(),
+                Message::Sync(SyncMessage::Update(bytes)) if bytes == expected)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 fn update_frame(doc: &Doc) -> Vec<u8> {
     let update = doc
         .transact()
@@ -313,22 +339,146 @@ async fn committed_failed_batch_reconciles_before_compaction() {
 
 #[tokio::test(start_paused = true)]
 async fn failed_retry_still_recognizes_the_first_commit() {
+    use std::time::Duration;
     let (store, _relay, _session, _doc) = seeded_failed_create(true).await;
     store.fail_after_create.store(false, Ordering::SeqCst);
-    store.omit_update_once();
+    let first = store.omit_update_once();
     store.fail.store(true, Ordering::SeqCst);
-    // Envelope timestamps use the wall clock, independent of paused Tokio time.
-    std::thread::sleep(std::time::Duration::from_millis(2));
     flush_tick().await;
     assert_eq!(store.calls.load(Ordering::SeqCst), 2, "the retry must fit");
     assert_eq!(store.files.lock().unwrap().len(), 2);
-
-    store.fail.store(false, Ordering::SeqCst);
     flush_tick().await;
     assert_eq!(store.lists.load(Ordering::SeqCst), 2, "retry must back off");
-    flush_tick().await;
+
+    // Force more distinct retry timestamps than the history holds, including
+    // repeated attempts at the same timestamp. The first commit stays hidden.
+    let original = LogFile::decode(&store.files.lock().unwrap()[&first]).unwrap();
+    let mut calls = 2;
+    for millis in u64::MAX - 17..=u64::MAX {
+        let name = format!("external-{millis}");
+        let external = LogFile {
+            kind: LogKind::Update,
+            millis,
+            nonce: original.nonce ^ 1,
+            update: vec![0, 0],
+        };
+        store.insert_log(&name, &external);
+        for _ in 0..2 {
+            *store.omit_once.lock().unwrap() = Some(first.clone());
+            tokio::time::advance(Duration::from_secs(31)).await;
+            tokio::task::yield_now().await;
+            calls += 1;
+            assert_eq!(store.calls.load(Ordering::SeqCst), calls);
+        }
+        store.files.lock().unwrap().remove(&name);
+    }
+    store.fail.store(false, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::task::yield_now().await;
     assert_snapshot(&store, &"x".repeat(100));
+    assert_eq!(store.calls.load(Ordering::SeqCst), calls + 1);
+}
+
+async fn failed_local_create(store: &Memory, limits: Limits) -> (Relay<Memory>, Session, Doc) {
+    store.fail.store(true, Ordering::SeqCst);
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    let writer = join_writer(&relay, 1, "writer").await;
+    let local = Doc::with_client_id(1);
+    local
+        .get_or_insert_text("text")
+        .push(&mut local.transact_mut(), "local");
+    relay.handle(&writer, &update_frame(&local)).await.unwrap();
+    flush_tick().await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+    assert!(store.files.lock().unwrap().is_empty());
+    store.fail.store(false, Ordering::SeqCst);
+    (relay, writer, local)
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_survives_snapshot_missing_from_paused_listing() {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    let store = Memory::default();
+    let (relay, mut writer, _) = failed_local_create(&store, Limits::default()).await;
+    store.pause_list.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), store.list_entered.notified())
+        .await
+        .unwrap();
+    // The listing has captured its names. Advance the wall clock independently
+    // of the paused scheduler and defer notification until the retry commits.
+    std::thread::sleep(Duration::from_millis(2));
+    let external = Doc::with_client_id(2);
+    external
+        .get_or_insert_text("text")
+        .push(&mut external.transact_mut(), "external");
+    let snapshot = LogFile {
+        kind: LogKind::Snapshot,
+        millis: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64,
+        nonce: 1,
+        update: external
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default()),
+    };
+    store.insert_log("external", &snapshot);
+    store.list_released.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), store.committed.notified())
+        .await
+        .unwrap();
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    store.changes.created("room", "external");
+    observe_update(&mut writer, &snapshot.update).await;
+    assert_eq!(synced_text(&relay, &mut writer).await, "localexternal");
+
+    let restart = Relay::new(store.clone(), Limits::default(), store.changes.clone());
+    let mut reader = join_writer(&restart, 2, "reader").await;
+    assert_eq!(synced_text(&restart, &mut reader).await, "localexternal");
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_attempt_cannot_release_space_reserved_for_a_quiet_retry() {
+    let store = Memory::default();
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    store.quiet_create.store(true, Ordering::SeqCst);
+    let limits = Limits {
+        max_log_files: 4,
+        ..Default::default()
+    };
+    let (relay, writer, doc) = failed_local_create(&store, limits).await;
+    // The retry must respect a newer update header even without a snapshot.
+    let header = LogFile {
+        kind: LogKind::Update,
+        millis: u64::MAX - 1,
+        nonce: 1,
+        update: vec![0, 0],
+    };
+    store.insert_log("external", &header);
+    flush_tick().await;
+    {
+        let mut files = store.files.lock().unwrap();
+        let (_, body) = files.iter().find(|(name, _)| *name != "external").unwrap();
+        assert_eq!(LogFile::decode(body).unwrap().millis, header.millis);
+        let snapshot = LogFile {
+            kind: LogKind::Snapshot,
+            millis: u64::MAX,
+            ..header
+        };
+        files.insert("snapshot".into(), snapshot.encode());
+    }
+    // The previous attempt is now too old. The next one fills the last slot
+    // but has not yet appeared in a listing or notification.
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
     assert_eq!(store.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(store.files.lock().unwrap().len(), 4);
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), "more");
+    assert_eq!(
+        relay.handle(&writer, &update_frame(&doc)).await,
+        Err(Fault::Capacity)
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -696,6 +846,84 @@ async fn failed_snapshot_confirmation_preserves_folded_files() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn tied_snapshots_after_failed_compaction_follow_listing_order() {
+    let store = Memory::default();
+    store.quiet_create.store(true, Ordering::SeqCst);
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    let doc = Doc::with_client_id(1);
+    let text = doc.get_or_insert_text("text");
+    text.push(&mut doc.transact_mut(), "A");
+    let seed = LogFile {
+        kind: LogKind::Snapshot,
+        millis: 100,
+        nonce: 1,
+        update: vec![0, 0],
+    };
+    let update = LogFile {
+        kind: LogKind::Update,
+        millis: 101,
+        nonce: 0,
+        update: doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default()),
+    };
+    store.insert_log("seed", &seed);
+    store.insert_log("initial", &update);
+    let limits = Limits {
+        compact_after: 1,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits.clone(), store.changes.clone());
+    let writer = join_writer(&relay, 1, "writer").await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        store.committed.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    // The unconfirmed snapshot is invisible to the second compaction. Both
+    // snapshots advance the same seed key and only the second includes B.
+    *store.omit_once.lock().unwrap() = Some("100-2-0".into());
+    store.fail_after_create.store(false, Ordering::SeqCst);
+    text.push(&mut doc.transact_mut(), "B");
+    relay.handle(&writer, &update_frame(&doc)).await.unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+
+    let mut names = store.list("room").await.unwrap();
+    assert_eq!(names.len(), 2);
+    names.sort(); // The fixture appends the create call number to identical keys.
+    for text in ["AB", "A"] {
+        *store.listing.lock().unwrap() = Some(names.clone());
+        let mut ordered = Vec::new();
+        for name in store.list("room").await.unwrap() {
+            let file = LogFile::decode(&store.read(&name).await.unwrap()).unwrap();
+            assert_eq!(
+                (file.kind, file.millis, file.nonce),
+                (LogKind::Snapshot, 100, 2)
+            );
+            ordered.push(file);
+        }
+        let expected = restored_text(&load(ordered, limits.document_bytes).unwrap());
+        assert_eq!(expected, text);
+        // Reopen with independent hash seeds, with and without a duplicate.
+        let mut repeated = names.clone();
+        repeated.push(names[0].clone());
+        for i in 0..16 {
+            let listing = if i % 2 == 0 { &names } else { &repeated };
+            *store.listing.lock().unwrap() = Some(listing.clone());
+            let before = store.reads.load(Ordering::SeqCst);
+            let restart = Relay::new(store.clone(), limits.clone(), store.changes.clone());
+            let mut reader = join_writer(&restart, 2, "reader").await;
+            assert_eq!(synced_text(&restart, &mut reader).await, expected);
+            assert_eq!(store.reads.load(Ordering::SeqCst) - before, 2);
+        }
+        names.reverse();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_authors_retry_does_not_delay_other_authors() {
     let store = Memory::default();
     let relay = Relay::new(store.clone(), Limits::default(), store.changes.clone());
@@ -789,25 +1017,10 @@ async fn repersist_after_snapshot(failed: bool) {
             .transact()
             .encode_state_as_update_v1(&StateVector::default()),
     };
-    store
-        .files
-        .lock()
-        .unwrap()
-        .insert("external-snapshot".into(), snapshot.encode());
+    store.insert_log("external-snapshot", &snapshot);
     store.changes.created("room", "external-snapshot");
     // Observe the snapshot through the live relay before releasing the in-flight create.
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let frame = session.incoming.recv().await.unwrap().unwrap();
-            if let Message::Sync(SyncMessage::Update(bytes)) = Message::decode_v1(&frame).unwrap() {
-                if bytes == snapshot.update {
-                    break;
-                }
-            }
-        }
-    })
-    .await
-    .unwrap();
+    observe_update(&mut session, &snapshot.update).await;
     store.pause_create.store(false, Ordering::SeqCst);
     store.released.notify_one();
     store.committed.notified().await;
@@ -1072,12 +1285,7 @@ async fn concurrent_reload_reservation(by_bytes: bool) {
     );
     store.changes.created("room", "concurrent");
     // The live update confirms ingest has recorded the committed append during reload.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let frame = owner.incoming.recv().await.unwrap().unwrap();
-            if matches!(Message::decode_v1(&frame).unwrap(), Message::Sync(SyncMessage::Update(bytes)) if bytes == outside) { break; }
-        }
-    }).await.unwrap();
+    observe_update(&mut owner, &outside).await;
     store.pause_create.store(true, Ordering::SeqCst);
     store.list_released.notify_one();
     // The next flush proves reload has finished; hold it while testing the reservation.

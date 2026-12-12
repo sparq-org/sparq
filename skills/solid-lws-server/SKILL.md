@@ -814,9 +814,9 @@ replay-byte reservations, snapshot cutoffs, bounded awareness clock tombstones,
 and socket upgrade Origin checks follow the collaboration contract. Compaction
 backs off without progress; reload preserves concurrent appends while peers continue
 editing. After an update write reports an error, the relay checks the log
-and rereads known files missing from the listing. Retries keep the same
-envelope key while that revision remains replayable, so a later refresh can
-confirm it and allow compaction even when another copy would exceed the flush limit.
+and rereads known files missing from the listing. Each retry refreshes the
+timestamp. A bounded history of envelope keys lets a later listing confirm a
+replayable write for that revision even when another copy would exceed the flush limit.
 Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,

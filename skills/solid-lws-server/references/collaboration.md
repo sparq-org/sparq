@@ -80,18 +80,24 @@ before the replay and file capacity checks, so a confirmed batch needs no extra
 copy. Newer queued edits remain pending.
 A persistence retry must still pass the ordinary access check. Internal create notifications
 bring log-mode appends into live rooms; no periodic container scan is used.
-The first flush of a revision uses a timestamp at least as late as the newest
-observed log header. The relay keeps that envelope key across capacity delays
-and failed retries so it can still recognize the original write. If a snapshot
-advances the cutoff past the update's timestamp, the batch remains queued and
-is persisted again at or after the new cutoff, even if the create succeeded.
+Each update write, including a retry, uses the latest of the current clock,
+the queued timestamp and the newest observed log header. A snapshot stamped
+with the current time during the listing therefore leaves the retry replayable
+even if its notification arrives later. The relay keeps each revision's suffix and
+remembers the first replayable attempt's timestamp and up to fifteen distinct
+recent retry timestamps. A listing can confirm any of those keys at or after the
+snapshot cutoff. If the relay observes a newer cutoff before a create returns,
+an update below it remains queued even when the create succeeded.
 
 Every log resource has a 16-byte envelope before its Yjs v1 payload. The first
 four bytes identify an update (`JYU1`) or snapshot (`JYS1`); the next eight hold
 an unsigned epoch-millisecond timestamp in big-endian order; the final four hold
 an unsigned ordering suffix in big-endian order. Relay updates use random
-suffixes; replacement snapshots advance the folded snapshot key. Loaders order these headers,
-regardless of filenames. Resource URIs follow each mode’s ordinary creation path.
+suffixes; replacement snapshots advance the folded snapshot key. Loaders order
+these headers regardless of filenames. The relay reads each name once in
+listing order, then checks omitted known names in lexical order. For identical
+snapshot keys the last snapshot in this order wins.
+Resource URIs follow each mode’s ordinary creation path.
 Apply the newest snapshot first, then update resources
 whose timestamp is at least the snapshot's. Orphaned older updates are harmless.
 Ingest follows the same rules: it skips updates older than the selected snapshot's

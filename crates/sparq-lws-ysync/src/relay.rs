@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -129,7 +129,7 @@ struct Pending {
     file: LogFile,
     retry: Instant,
     delay: Duration,
-    failed: Option<FailedCreate>,
+    failed: Option<CreateAttempts>,
 }
 
 impl Pending {
@@ -139,22 +139,46 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Copy)]
-struct FailedCreate {
+struct CreateAttempts {
     revision: u64,
-    key: (u64, u32),
+    nonce: u32,
+    timestamps: Vec<u64>,
     bytes: usize,
 }
 
-impl FailedCreate {
-    fn covers(self, revision: u64, cutoff: Option<(u64, u32)>) -> bool {
-        self.revision == revision && cutoff.is_none_or(|cutoff| self.key.0 >= cutoff.0)
+impl CreateAttempts {
+    fn record(&mut self, millis: u64, cutoff: Option<(u64, u32)>) {
+        // A file below the cutoff cannot account for a new attempt's reservation.
+        if let Some((since, _)) = cutoff {
+            self.timestamps.retain(|&ms| ms >= since);
+        }
+        // Keep the first eligible attempt and recent retries through a long outage.
+        const MAX_TIMESTAMPS: usize = 16;
+        if self.timestamps.last() == Some(&millis) {
+            return;
+        }
+        if self.timestamps.len() == MAX_TIMESTAMPS {
+            self.timestamps.remove(1);
+        }
+        self.timestamps.push(millis);
     }
 
-    fn in_log(self, files: &HashMap<String, Retained>) -> bool {
-        files
-            .values()
-            .any(|file| file.kind == LogKind::Update && file.key == self.key)
+    fn in_log(&self, files: &HashMap<String, Retained>, cutoff: Option<(u64, u32)>) -> bool {
+        files.values().any(|file| {
+            file.kind == LogKind::Update
+                && file.key.1 == self.nonce
+                && cutoff.is_none_or(|cutoff| file.key.0 >= cutoff.0)
+                && self.timestamps.contains(&file.key.0)
+        })
+    }
+
+    fn confirms(
+        &self,
+        revision: u64,
+        files: &HashMap<String, Retained>,
+        cutoff: Option<(u64, u32)>,
+    ) -> bool {
+        self.revision == revision && self.in_log(files, cutoff)
     }
 }
 
@@ -214,13 +238,14 @@ impl Room {
             bytes = *size;
         }
         for (author, batch) in &self.pending {
-            if let Some(failed) = batch.failed {
-                if failed.in_log(&self.files) {
-                    // A notification may have accounted for this revision already.
-                    if failed.covers(batch.revision, self.cutoff) {
-                        continue;
-                    }
-                } else if author == editing || batch.revision != failed.revision {
+            if let Some(failed) = &batch.failed {
+                // A notification may have accounted for this revision already.
+                if failed.confirms(batch.revision, &self.files, self.cutoff) {
+                    continue;
+                }
+                if (author == editing || batch.revision != failed.revision)
+                    && !failed.in_log(&self.files, None)
+                {
                     // The attempted write and a newer revision can both persist.
                     files += 1;
                     bytes = bytes.saturating_add(failed.bytes);
@@ -450,7 +475,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
     async fn open_room(&self, name: &str) -> Result<Arc<Mutex<Room>>, Fault> {
         // Subscribe before listing so an overlapping committed append cannot be missed.
         let changes = self.0.changes.subscribe(name);
-        let loaded = self.read_room(name, &HashSet::new()).await?;
+        let loaded = self.read_room(name, &BTreeSet::new()).await?;
         let room = Arc::new(Mutex::new(Room {
             doc: Document::new(loaded.state)?,
             peers: HashMap::new(),
@@ -475,24 +500,29 @@ impl<B: RoomStore + Authorizer> Relay<B> {
         Ok(room)
     }
 
-    async fn read_room(&self, room: &str, known: &HashSet<String>) -> Result<Loaded, Fault> {
+    async fn read_room(&self, room: &str, known: &BTreeSet<String>) -> Result<Loaded, Fault> {
         let files = self.0.backend.list(room).await?;
         if files.len() > self.0.limits.max_log_files {
             return Err(Fault::Capacity);
         }
-        let listed: HashSet<_> = files.into_iter().collect();
+        let mut seen = HashSet::new();
         let mut decoded = Vec::new();
         let mut logs = HashMap::new();
         let mut cutoff = None;
         let mut bytes = 0usize;
         let mut newest = 0;
         let mut update_files = 0;
-        // A notification can precede listing visibility. Recheck omitted names
-        // before releasing their reservations or retrying an observed create.
-        for name in listed.union(known) {
+        // Replay breaks snapshot ties in listing order. Recheck omitted names in
+        // lexical order afterwards, since notifications can precede visibility.
+        let listed = files.iter().map(|name| (name, true));
+        let known = known.iter().map(|name| (name, false));
+        for (name, listed) in listed.chain(known) {
+            if !seen.insert(name) {
+                continue;
+            }
             let body = match self.0.backend.read(name).await {
                 Ok(body) => body,
-                Err(Fault::NotFound) if !listed.contains(name) => continue,
+                Err(Fault::NotFound) if !listed => continue,
                 Err(error) => return Err(error),
             };
             if !body.starts_with(b"JYU1") && !body.starts_with(b"JYS1") {
@@ -581,11 +611,12 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                         return Err(Fault::Capacity);
                     }
                     {
-                        let (retry, delay) = existing
-                            .map(|p| (p.retry, p.delay))
-                            .unwrap_or((Instant::now(), Duration::from_millis(500)));
-                        let failed = existing.and_then(|p| p.failed);
                         let random = nonce()?;
+                        let (retry, delay, failed) = room
+                            .pending
+                            .remove(&session.agent)
+                            .map(|p| (p.retry, p.delay, p.failed))
+                            .unwrap_or((Instant::now(), Duration::from_millis(500), None));
                         room.doc.replace(state, doc);
                         room.sequence += 1;
                         let revision = room.sequence;
@@ -972,15 +1003,14 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 }
                 continue;
             }
-            let (revision, file, bytes) = {
+            let (file, mut attempts) = {
                 let guard = &mut *room.lock().await;
                 let Some(batch) = guard.pending.get_mut(&agent) else {
                     continue;
                 };
-                let retry = batch
-                    .failed
-                    .filter(|failed| failed.covers(batch.revision, guard.cutoff));
-                if retry.is_some_and(|failed| failed.in_log(&guard.files)) {
+                if batch.failed.as_ref().is_some_and(|failed| {
+                    failed.confirms(batch.revision, &guard.files, guard.cutoff)
+                }) {
                     guard.pending.remove(&agent);
                     continue;
                 }
@@ -988,20 +1018,26 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 if guard.files.len() >= self.0.limits.max_log_files
                     || guard.retained_bytes.saturating_add(bytes) > self.0.limits.replay_limit(true)
                 {
-                    // A listing may lag the create. Keep its key until we can retry.
+                    // A listing may lag the create. Keep its keys until we can retry.
                     if reconcile {
                         batch.back_off();
                     }
                     continue;
                 }
-                // Stamp the queued file once. A second failure must still match
-                // the first attempt unless a newer snapshot rules out replay.
-                if retry.is_none() {
-                    batch.file.millis = millis().max(batch.file.millis).max(guard.newest_ms);
-                }
-                batch.failed = None;
+                // A snapshot can commit after the listing but before this create.
+                batch.file.millis = millis().max(batch.file.millis).max(guard.newest_ms);
+                let attempts = batch
+                    .failed
+                    .take()
+                    .filter(|failed| failed.revision == batch.revision)
+                    .unwrap_or_else(|| CreateAttempts {
+                        revision: batch.revision,
+                        nonce: batch.file.nonce,
+                        timestamps: Vec::new(),
+                        bytes,
+                    });
                 guard.flushing = Some((agent.clone(), batch.revision, bytes));
-                (batch.revision, batch.file.clone(), bytes)
+                (batch.file.clone(), attempts)
             };
             let created = self.0.backend.create(name, &agent, &file).await;
             let mut guard = room.lock().await;
@@ -1009,12 +1045,9 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             let path = match created {
                 Ok(path) => path,
                 Err(_) => {
+                    attempts.record(file.millis, guard.cutoff);
                     if let Some(held) = guard.pending.get_mut(&agent) {
-                        held.failed = Some(FailedCreate {
-                            revision,
-                            key: (file.millis, file.nonce),
-                            bytes,
-                        });
+                        held.failed = Some(attempts);
                         held.back_off();
                     }
                     continue;
@@ -1031,7 +1064,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             if guard
                 .pending
                 .get(&agent)
-                .is_some_and(|p| p.revision == revision)
+                .is_some_and(|p| p.revision == attempts.revision)
             {
                 guard.pending.remove(&agent);
             }
@@ -1086,7 +1119,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
     }
 
     async fn reload(&self, name: &str, room: &Arc<Mutex<Room>>) -> Result<(), Fault> {
-        let started: HashSet<_> = room.lock().await.files.keys().cloned().collect();
+        let started: BTreeSet<_> = room.lock().await.files.keys().cloned().collect();
         let mut loaded = self.read_room(name, &started).await?;
         let mut guard = room.lock().await;
         // Retain files committed and recorded after this read's starting inventory.
