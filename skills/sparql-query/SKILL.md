@@ -1349,7 +1349,8 @@ SPARQL Update `USING` identity behavior.
   keyed on the equality, instead of materialising the cross product and evaluating `=` per row.
   For eligible `ASK` and unordered `LIMIT` queries with two components, EXPLAIN shows the
   probe component first. It reuses the smallest estimated scan. Only the build component
-  can use a literal seed, and the engine builds its index when a probe block survives.
+  can use a literal seed. A single surviving probe scans the build rows directly until
+  a block with multiple surviving probes creates an index that later blocks reuse.
   Each match must pass every residual filter before it counts toward the limit and offset.
   A mandatory residual equality such as `FILTER(?name = "Alice")` or `FILTER(true = ?flag)`
   can also seed index scans for an object variable in a group of one or two patterns.

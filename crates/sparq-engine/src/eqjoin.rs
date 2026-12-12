@@ -84,11 +84,11 @@
 //! and runs verbatim after the joins.
 //!
 //! For ASK and unordered slices over two binary-plan components, the smaller
-//! seed drives the existing capped block chain. The first nonempty filtered
-//! block builds the index for all blocks. Every probe pair must pass the
-//! original residual expressions before it can satisfy the cap, including
-//! pairs with unkeyable terms. Exhausting the disjoint seed blocks therefore
-//! gives the complete bag on a short return.
+//! seed drives the existing capped block chain. A lone surviving probe scans
+//! the build rows until a multi-row block creates a reusable index.
+//! Every pair, including those with unkeyable terms, must pass the original
+//! residual expressions before it can satisfy the cap. Exhausting the
+//! disjoint seed blocks therefore gives the complete bag on a short return.
 
 use super::*;
 use std::cell::Cell;
@@ -305,17 +305,13 @@ pub(super) fn try_capped_component_join(
     FIRED.with(|f| f.set(f.get() + 1));
 
     let probe = comp_of_pattern[seed];
-    let build = std::mem::take(&mut components[1 - probe]);
+    let mut build = std::mem::take(&mut components[1 - probe]);
     let (a, b) = &edges[0];
     let (lv, rv) = if var_comp[a] == probe { (a, b) } else { (b, a) };
     // Component-local joins and filters may still empty every block.
     // Materialize the rows on first use and let the index borrow them.
-    let right = std::cell::LazyCell::new(|| {
-        #[cfg(test)]
-        CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
-        eval_flat_conjunctive(graph, local, &build.patterns, build.filters)
-    });
-    let mut index = None;
+    let right = std::cell::OnceCell::new();
+    let mut capped_build = None;
     let component = &components[probe];
     let mut chain = CappedChain::new(graph, &component.patterns, &component.filters)?;
     // A group can combine a probe-only condition and the equality in
@@ -331,14 +327,36 @@ pub(super) fn try_capped_component_join(
             .cloned(),
     );
     let result = eval_capped_blocks(graph, local, chain, rows, cap, |block, remaining| {
+        let right = right.get_or_init(|| {
+            #[cfg(test)]
+            CAPPED_BUILDS.set(CAPPED_BUILDS.get() + 1);
+            // Only restrict a shared scan when no later block can need a
+            // different key. Keep component filters on their usual plan.
+            if rows.rows.len() <= CAPPED_SEED_BLOCK && build.filters.is_empty() {
+                if let ([row], [pattern]) = (&block.rows[..], &build.patterns[..]) {
+                    let key = key_of(graph, row[block.col(lv).expect("probe key")]);
+                    return scan_for_probe(graph, pattern, rv, &key);
+                }
+            }
+            eval_flat_conjunctive(
+                graph,
+                local,
+                &build.patterns,
+                std::mem::take(&mut build.filters),
+            )
+        });
         let right = right.as_ref().map_err(Clone::clone)?;
+        #[cfg(test)]
+        observe_intermediate(right.rows.len());
         if right.rows.is_empty() {
             return Ok(ControlFlow::Break(()));
         }
-        let index = index.get_or_insert_with(|| {
-            CappedValueIndex::new(graph, right, right.col(rv).expect("build key"))
+        let build = capped_build.get_or_insert_with(|| CappedBuild {
+            right,
+            col: right.col(rv).expect("build key"),
+            index: None,
         });
-        index
+        build
             .probe_capped(graph, local, block, lv, &residual, remaining)
             .map(ControlFlow::Continue)
     })?;
@@ -814,11 +832,51 @@ pub(super) fn try_literal_seed(
     Ok(Some(result.unwrap_or_else(empty)))
 }
 
-/// Reused across capped probe blocks. The index owns its keys and borrows
-/// build rows directly, so a block can stop partway through a bucket.
+fn candidate_key(graph: &Graph, probe: &JKey, id: Id) -> bool {
+    if *probe == JKey::Hard {
+        return true;
+    }
+    let key = key_of(graph, id);
+    key == JKey::Hard || key == *probe
+}
+
+/// Discard unrelated rows before the single-pattern scan materializes them.
+/// The cap still belongs after the exact residual checks.
+fn scan_for_probe(
+    graph: &Graph,
+    pattern: &TriplePattern,
+    rv: &Variable,
+    key: &JKey,
+) -> Result<Bindings, String> {
+    let (pat, vars, unsat) = prepare_pattern(graph, pattern)?;
+    debug_assert!(!unsat, "the capped driver already prepared every pattern");
+    let col = vars
+        .iter()
+        .position(|v| v.as_ref() == Some(rv))
+        .expect("build key");
+    let accepts = |spo: [Id; 3]| candidate_key(graph, key, spo[col]);
+    Ok(scan_to_bindings_from(
+        (graph, graph.store(), accepts),
+        &pat,
+        &vars,
+        None,
+        None,
+        None,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    ))
+}
+
+/// Materialize the build rows once, but only index them for repeated lookups.
+struct CappedBuild<'a> {
+    right: &'a Bindings,
+    col: usize,
+    index: Option<CappedValueIndex<'a>>,
+}
+
+/// The capped index owns its keys and borrows rows across probe blocks.
 /// Full joins keep their borrowed keys and compact row offsets in `value_join`.
 struct CappedValueIndex<'a> {
-    right: &'a Bindings,
     // Keep short posting lists inline without limiting repeated keys.
     keyed: FxHashMap<JKey, SmallVec<[&'a Row; 2]>>,
     hard: Vec<&'a Row>,
@@ -829,7 +887,6 @@ impl<'a> CappedValueIndex<'a> {
         #[cfg(test)]
         INDEX_BUILDS.set(INDEX_BUILDS.get() + 1);
         let mut index = Self {
-            right,
             keyed: FxHashMap::default(),
             hard: Vec::new(),
         };
@@ -841,21 +898,31 @@ impl<'a> CappedValueIndex<'a> {
         }
         index
     }
+}
 
-    // A hard probe visits every build row. A keyed probe visits its bucket
-    // and the hard rows. These sets are disjoint even for hard/hard pairs.
-    fn candidates(&self, key: &JKey) -> impl Iterator<Item = &'a Row> + '_ {
-        let (hard, all) = if *key == JKey::Hard {
-            (&[][..], self.right.rows.as_slice())
-        } else {
-            (self.hard.as_slice(), &[][..])
+impl<'a> CappedBuild<'a> {
+    // A direct scan applies the same coarse key test as a bucket lookup.
+    // A hard key on either side always reaches the exact residual checks.
+    fn candidates<'b>(&'b self, graph: &'b Graph, key: JKey) -> impl Iterator<Item = &'a Row> + 'b {
+        let (matches, hard, scan) = match &self.index {
+            Some(index) if key != JKey::Hard => {
+                (index.keyed.get(&key), index.hard.as_slice(), &[][..])
+            }
+            _ => (None, &[][..], self.right.rows.as_slice()),
         };
-        let matches = self.keyed.get(key).into_iter().flatten();
-        matches.chain(hard).copied().chain(all)
+        let direct = scan
+            .iter()
+            .filter(move |row| candidate_key(graph, &key, row[self.col]));
+        matches
+            .into_iter()
+            .flatten()
+            .chain(hard)
+            .copied()
+            .chain(direct)
     }
 
     fn probe_capped(
-        &self,
+        &mut self,
         graph: &Graph,
         local: &LocalVocab,
         left: Bindings,
@@ -865,6 +932,9 @@ impl<'a> CappedValueIndex<'a> {
     ) -> Result<Bindings, String> {
         #[cfg(test)]
         PROBE_ROWS.set(PROBE_ROWS.get() + left.rows.len());
+        if left.rows.len() > 1 && self.index.is_none() {
+            self.index = Some(CappedValueIndex::new(graph, self.right, self.col));
+        }
         let lc = left.col(lv).expect("probe key");
         let mut vars = left.vars;
         vars.extend_from_slice(&self.right.vars);
@@ -876,7 +946,7 @@ impl<'a> CappedValueIndex<'a> {
             .map(|f| compile_expr(f, &out, local))
             .collect();
         for l in left.rows {
-            'pair: for r in self.candidates(&key_of(graph, l[lc])) {
+            'pair: for r in self.candidates(graph, key_of(graph, l[lc])) {
                 #[cfg(test)]
                 CAPPED_PAIRS.set(CAPPED_PAIRS.get() + 1);
                 let mut row = l.clone();
@@ -1788,6 +1858,57 @@ mod tests {
         let result = crate::query_with_functions(&g, &q, &functions).unwrap();
         assert_eq!(calls.load(Relaxed), 1);
         assert_eq!(result.rows, [vec![Some(Term::from(Literal::from(2)))]]);
+    }
+
+    #[test]
+    fn capped_lone_probe_scans_a_skewed_catalog_without_indexing() {
+        let mut ttl = String::from("PREFIX : <urn:> :incoming :externalId 4095 .\n");
+        for i in 0..4096 {
+            ttl.push_str(&format!(":i{i} :id {i} .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let body = ":incoming :externalId ?x . ?item :id ?y . FILTER(?x = ?y)";
+        INDEX_BUILDS.set(0);
+        PROBE_ROWS.set(0);
+        PEAK_ROWS.set(0);
+        assert!(crate::ask(&g, &format!("PREFIX : <urn:> ASK {{ {body} }}")).unwrap());
+        assert_eq!(PROBE_ROWS.get(), 1);
+        assert_eq!(INDEX_BUILDS.get(), 0);
+        assert_eq!(PEAK_ROWS.get(), 1, "only materialize candidate rows");
+
+        let q = format!("PREFIX : <urn:> SELECT ?item WHERE {{ {body} }} LIMIT 1");
+        assert_eq!(assert_on_off_equal(&g, &q), [vec!["?item=<urn:i4095>"]]);
+        assert_eq!(INDEX_BUILDS.get(), 0);
+    }
+
+    #[test]
+    fn capped_single_survivor_defers_index_until_a_later_block() {
+        let mut ttl = String::from("PREFIX : <http://ex/> :duplicate :q 0 .\n");
+        for i in 0..CAPPED_SEED_BLOCK + 2 {
+            ttl.push_str(&format!(":l :p {i} . :r :q {i} .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        // The first block has one surviving probe and two matching items.
+        let body = format!(
+            "ex:l ex:p ?x . ?item ex:q ?y .
+             FILTER(?x = ?y && (?x = 0 || ?x >= {CAPPED_SEED_BLOCK}))"
+        );
+        INDEX_BUILDS.set(0);
+        CAPPED_PAIRS.set(0);
+        assert!(crate::ask(&g, &format!("{PFX} ASK {{ {body} }}")).unwrap());
+        assert_eq!(CAPPED_PAIRS.get(), 1, "stop inside the direct scan");
+        assert_eq!(INDEX_BUILDS.get(), 0);
+
+        CAPPED_BUILDS.set(0);
+        CAPPED_PAIRS.set(0);
+        let q = format!("{PFX} SELECT ?x WHERE {{ {body} }} LIMIT 3");
+        let rows = query(&g, &q).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], rows[1]);
+        assert_ne!(rows[1], rows[2]);
+        assert_eq!(CAPPED_BUILDS.get(), 1, "reuse the scanned rows");
+        assert_eq!(INDEX_BUILDS.get(), 1, "index for the second block");
+        assert_eq!(CAPPED_PAIRS.get(), 3, "honor the remaining cap");
     }
 
     #[test]
