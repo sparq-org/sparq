@@ -111,19 +111,21 @@ pub(super) fn parse(
     base: Option<&str>,
     dict: &mut Dict,
 ) -> Result<Vec<[Id; 3]>, String> {
-    parse_chunk(bytes, base, dict, &BlankNodes::new(bytes))
+    parse_chunk(bytes, parse_base(base)?, dict, &BlankNodes::new(bytes))
+}
+
+pub(super) fn parse_base(base: Option<&str>) -> Result<Option<Iri<String>>, String> {
+    base.map(|b| Iri::parse(b.to_owned()))
+        .transpose()
+        .map_err(|e| format!("Turtle: invalid base IRI: {e}"))
 }
 
 pub(super) fn parse_chunk(
     bytes: &[u8],
-    base: Option<&str>,
+    base: Option<Iri<String>>,
     dict: &mut Dict,
     blanks: &BlankNodes<'_>,
 ) -> Result<Vec<[Id; 3]>, String> {
-    let base = match base {
-        Some(b) => Some(Iri::parse(b.to_string()).map_err(|e| format!("Turtle: invalid base IRI: {}", e))?),
-        None => None,
-    };
     let mut p = Parser {
         b: bytes,
         i: 0,

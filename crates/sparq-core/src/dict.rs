@@ -2409,6 +2409,11 @@ impl Dict {
         self.len() == 0
     }
 
+    #[cfg(feature = "parallel")]
+    pub(super) fn prefix_count(&self) -> usize {
+        self.prefixes.len()
+    }
+
     /// (sq-hxgb) Whether this dict stores any RDF 1.2 triple term
     /// (`Stored::Triple`).
     //

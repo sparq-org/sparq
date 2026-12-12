@@ -209,8 +209,9 @@ inserts in the store's cached permutation order.
 ```rust
 // In-memory, whole document in a &str. Parallel-chunked for N-Triples & Turtle
 // when the `parallel` feature is on (default native). The dictionaries merge
-// serially on one thread or when their combined sizes could exhaust a shard's
-// temporary IDs. Otherwise the merge runs in parallel across shards.
+// serially on one thread, when their combined sizes could exhaust a shard's
+// temporary IDs, or when the chunks contain many distinct IRI namespaces.
+// Otherwise the merge runs in parallel across shards.
 pub fn load_str(text: &str, format: &str) -> Result<Graph, String>
 // For Turtle with a document base, enable both `native-ttl` and `parallel` for
 // chunked parsing of large inputs. Each worker starts with the supplied base
@@ -220,9 +221,10 @@ pub fn load_str_with_base(text: &str, format: &str, base: &str) -> Result<Graph,
 
 // Dataset load (N-Quads / TriG) preserving NAMED GRAPHS as separate sub-graphs
 // (so `GRAPH ?g {…}` works). Other formats defer to load_str. In-memory only.
-// N-Quads is parallel-chunked (per-graph routing + sharded-dict merge) when the
-// `parallel` feature is on (default native); TriG uses the serial path. Named
-// graphs come out in first-occurrence document order (deterministic).
+// With `parallel`, N-Quads and TriG can parse in chunks and merge per graph.
+// Turtle and TriG fall back to serial parsing if the directives and graph
+// labels to replay across chunks would exceed the document size.
+// Named graphs come out in first-occurrence document order (deterministic).
 pub fn load_dataset(text: &str, format: &str) -> Result<Graph, String>
 
 // sq-tonhr.2 — load_dataset with a base IRI for the document's relative
