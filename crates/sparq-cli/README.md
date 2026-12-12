@@ -34,11 +34,11 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
   json (`--format`), CONSTRUCT/DESCRIBE as N-Triples.
 - **`build` / `query-mmap`** — build an on-disk index once, then query it memory-mapped
   without loading the dataset into RAM.
-- **`bench` / `bench-mmap`** — run a directory of `*.rq` queries N times each, one TSV timing
-  line per query. Pass `--json <path>` to ALSO write the per-query results (`name` / `rows` /
-  `min_micros`, min-of-iters) to `<path>` as a machine-readable JSON document (the
-  structured-benchmark-catalog shape); the STDOUT TSV is unchanged. Measured numbers are
-  whatever the running host reports and are non-canonical — never commit them.
+- **`memstat <file> <format> [compressed]`** reports graph heap and Linux post-load and peak RSS.
+  Load time includes the default CLI's request for mimalloc to release idle pages after the build.
+- **`bench` / `bench-mmap`** run each `*.rq` in a directory N times, printing one TSV row per query.
+  Add `--json <path>` for the same results in the benchmark catalog format (`name`, `rows`,
+  `min_micros` across runs). Timings depend on the host. Keep them out of commits.
 - **`dump <file> <in-fmt> <out-fmt>`** — re-serialize to stdout: `turtle[-pretty]` / `trig[-pretty]` /
   `nquads` / `ntriples` / `jsonld[-expanded|-flattened|-compacted]` / `jsonld-pretty…`; `jsonld-compact[-pretty]`
   runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>`. The matrix is the `serialize-rdf`
