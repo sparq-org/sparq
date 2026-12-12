@@ -10,6 +10,7 @@ description = "Research proof methods for request-bound SPARQL answers"
 sparq-merkle-suite = { path = "../../crates/sparq-merkle-suite" }
 sparq-query-protocol = { path = "../../crates/sparq-query-protocol" }
 sparq-zk-query = { path = "../../crates/sparq-zk-query" }
+sparq-zkrdf = { path = "../../crates/sparq-zkrdf" }
 sparq-zk = { path = "../../crates/sparq-zk", features = ["vc-bridge"] }
 sparq-vc = { path = "../../crates/sparq-vc" }
 sparq-canon = { path = "../../crates/sparq-canon" }

@@ -1,8 +1,7 @@
 //! Whole-input value-read sites for closed operators, shared by codegen and witness.
 use crate::{
-    closed_arith::Integer,
     codegen::{READ_ALL, READ_STRING},
-    plan::{NodeId, Operator, Plan, Slot, Var},
+    plan::{NodeId, Operator, Plan, Var},
     plan_closed::{ClosedOperator as C, Predicate},
 };
 use std::collections::BTreeMap;
@@ -22,25 +21,16 @@ impl ReadSite {
         self.profiles.iter().any(|&p| p != READ_ALL)
     }
 }
-fn arithmetic(e: &Integer, profiles: &mut BTreeMap<Var, u32>) {
-    match e {
-        Integer::Term(Slot::Variable(v)) => {
-            profiles.insert(*v, READ_ALL);
-        }
-        Integer::Term(_) => (),
-        Integer::Add(a, b) | Integer::Subtract(a, b) | Integer::Multiply(a, b) => {
-            arithmetic(a, profiles);
-            arithmetic(b, profiles);
-        }
-    }
-}
 fn profiles(p: &Predicate, plan: &Plan, out: &mut BTreeMap<Var, u32>) {
     match p {
         Predicate::Expression(e) => crate::codegen::read_profiles(e, plan.parameters(), out),
         Predicate::Arithmetic(e) => {
             // Arithmetic consumes the numeric key regardless of sibling comparisons.
-            arithmetic(&e.left, out);
-            arithmetic(&e.right, out);
+            let mut mark = |v| {
+                out.insert(v, READ_ALL);
+            };
+            e.left.visit_variables(&mut mark);
+            e.right.visit_variables(&mut mark);
         }
         Predicate::Not(a) => profiles(a, plan, out),
         Predicate::And(a, b) | Predicate::Or(a, b) => {

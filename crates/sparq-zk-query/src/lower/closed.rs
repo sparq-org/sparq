@@ -322,7 +322,10 @@ impl Builder {
                         vars,
                     );
                 }
-                let predicate = self.closed_predicate(expression, input, context, graph)?;
+                let mut predicate = self.closed_predicate(expression, input, context, graph)?;
+                if super::closed_arith::has_arithmetic(expression) {
+                    crate::disclosure::fold_closed(&mut predicate, &mut self.plan);
+                }
                 self.closed_push(
                     C::BindBoolean {
                         input,

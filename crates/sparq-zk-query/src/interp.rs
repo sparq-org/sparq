@@ -4,7 +4,7 @@
 //! evaluator runs; the generated program checks them independently.
 
 #[path = "interp_closed.rs"]
-mod closed;
+pub(crate) mod closed;
 
 #[path = "interp_path.rs"]
 mod path;
@@ -97,6 +97,14 @@ pub struct Trace {
     pub result: ResultValue,
 }
 
+impl Trace {
+    /// Derive the public table for witness generation. For verification,
+    /// use the released RDF answer and `Answer::encode_for_plan` instead.
+    pub fn witness_result(&self, plan: &Plan) -> Result<ResultValue, Error> {
+        plan.circuit_result(&self.result)
+    }
+}
+
 /// A complete credential's cells, supplied in full to the opening contract.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CredentialCells {
@@ -182,20 +190,7 @@ pub fn evaluate_dataset(
     encoder: &impl EncodeTerm,
 ) -> Result<Trace, Error> {
     plan.check_credential_counts(&input_dataset.counts)?;
-    let params: Vec<Option<Cell>> = plan
-        .parameters
-        .iter()
-        .map(|p| match p {
-            Parameter::Term(t) => encoder.encode(t).and_then(|c| {
-                c.validate()?;
-                if !c.bound || c.scope != 0 {
-                    return Err(Error::Invalid("public constant".into()));
-                }
-                Ok(Some(c))
-            }),
-            Parameter::Index(_) => Ok(None),
-        })
-        .collect::<Result<_, _>>()?;
+    let params = parameter_cells(&plan.parameters, encoder)?;
     let mut dataset = vec![];
     for quad in &input_dataset.quads {
         for cell in quad {
@@ -247,7 +242,7 @@ pub fn evaluate_dataset(
                 let mut rows = vec![];
                 for row in input(*a) {
                     let (value, error) =
-                        eval(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
+                        eval::<false>(e, schema(*a), row, &params, &plan.parameters)?.ebv()?;
                     if value && !error {
                         rows.push(row.clone());
                     }
@@ -313,15 +308,45 @@ pub fn evaluate_dataset(
         ResultForm::Ask => ResultValue::Ask(!output.is_empty()),
         ResultForm::Select => ResultValue::Select {
             variables: plan
-                .result_schema()
-                .variables
+                .released_variables()
                 .iter()
                 .map(|&v| plan.variable_names[v as usize].clone())
                 .collect(),
-            rows: release_rows(output),
+            rows: release_rows(output, plan, &params)?,
         },
     };
+    if plan.released_set() {
+        // The terminal set witness is already in result-local blank-node
+        // scope and carries no private value keys.
+        if let ResultValue::Select { rows, .. } = plan.circuit_result(&result)? {
+            tables[plan.result as usize].rows = rows;
+        }
+    }
     Ok(Trace { tables, result })
+}
+
+pub(crate) fn parameter_cells(
+    parameters: &[Parameter],
+    encoder: &impl EncodeTerm,
+) -> Result<Vec<Option<Cell>>, Error> {
+    parameters
+        .iter()
+        .map(|p| match p {
+            Parameter::Term(t) => encoder.encode(t).and_then(|c| {
+                c.validate()?;
+                if !c.bound || c.scope != 0 {
+                    return Err(Error::Invalid("public constant".into()));
+                }
+                Ok(Some(c))
+            }),
+            Parameter::Index(_) => Ok(None),
+        })
+        .collect()
+}
+
+pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(bool, bool), Error> {
+    let cells = parameter_cells(parameters, &crate::credential::SuiteEncoder)?;
+    eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
 }
 
 fn scan_rows<'a>(
@@ -370,10 +395,10 @@ fn scan_rows<'a>(
 
 // Result blank nodes have presentation-local identities, independent of the
 // credential-local identities used by joins in private operator tables.
-fn release_rows(mut rows: Vec<Row>) -> Vec<Row> {
+fn release_rows(mut rows: Vec<Row>, plan: &Plan, params: &[Option<Cell>]) -> Result<Vec<Row>, Error> {
     let mut labels = std::collections::BTreeMap::new();
     for row in &mut rows {
-        for c in row {
+        for c in row.iter_mut() {
             if c.bound && c.kind == 2 {
                 let next = labels.len() as u32 + 1;
                 let label = *labels.entry((c.enc, c.scope)).or_insert(next);
@@ -385,13 +410,17 @@ fn release_rows(mut rows: Vec<Row>) -> Vec<Row> {
                     enc,
                     ..Cell::default()
                 };
-            } else {
-                *c = released_cell(*c);
             }
+        }
+        if !plan.disclosure.bindings.is_empty() {
+            *row = plan.expand_row(row, params)?;
+        }
+        for c in row {
+            *c = released_cell(*c);
         }
     }
     rows.sort_by_key(|r| row_key(r));
-    rows
+    Ok(rows)
 }
 
 // A released RDF term carries identity and RDF metadata, with no value-key claim.
@@ -404,7 +433,7 @@ pub(crate) fn released_cell(mut cell: Cell) -> Cell {
 pub(crate) fn row_key(row: &[Cell]) -> Vec<(bool, Word, u8, u32)> {
     row.iter().map(|c| c.identity()).collect()
 }
-fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
+pub(crate) fn lookup(schema: &[Var], row: &[Cell], v: Var) -> Cell {
     schema
         .iter()
         .position(|&a| a == v)
@@ -511,7 +540,7 @@ fn string_cell(cell: Cell) -> bool {
     cell.kind == 3 && matches!(cell.key_class, 6 | 7)
 }
 
-fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
+fn compare<const RELEASED: bool>(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     let (mut a, mut b) = match (a, b) {
         (Value::Term(a), Value::Term(b)) => (a, b),
         (Value::Boolean(a, ae), Value::Boolean(b, be)) => {
@@ -567,9 +596,11 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
             return Err(Error::Unsupported("mixed temporal datatypes".into()));
         }
         if op != Compare::Equal
-            && string_cell(a)
-            && string_cell(b)
-            && ((!plain_string(a)) || (!plain_string(b)))
+            && ((string_cell(a) && string_cell(b) && (!plain_string(a) || !plain_string(b)))
+                || (RELEASED
+                    && a.dt == *LANGUAGE_STRING_DATATYPE
+                    && a.dt == b.dt
+                    && a.lang == b.lang))
         {
             return Err(Error::Unsupported("language-tagged string ordering".into()));
         }
@@ -585,7 +616,19 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
         if op == Compare::Equal
             && (a.dt == *LANGUAGE_STRING_DATATYPE || b.dt == *LANGUAGE_STRING_DATATYPE)
         {
-            return Ok(Value::Boolean(a.same_term(b), !a.same_term(b)));
+            // The engine decides equality of a language-tagged literal by
+            // RDF identity. Keep the circuit mirror's error lane separate.
+            if RELEASED
+                && [a, b]
+                    .iter()
+                    .any(|c| c.key_class == 0 && c.dt != *LANGUAGE_STRING_DATATYPE)
+            {
+                return Err(Error::Unsupported(
+                    "literal equality without a supported value key".into(),
+                ));
+            }
+            let same = a.same_term(b);
+            return Ok(Value::Boolean(same, !RELEASED && !same));
         }
         if op == Compare::Equal && (string_cell(a) || string_cell(b)) {
             return Ok(Value::Boolean(false, true));
@@ -626,30 +669,28 @@ fn compare(op: Compare, a: Value, b: Value) -> Result<Value, Error> {
     Ok(Value::Boolean(false, true))
 }
 
-fn eval(
+fn eval<const RELEASED: bool>(
     e: &Expr,
     schema: &[Var],
     row: &[Cell],
     params: &[Option<Cell>],
     public: &[Parameter],
 ) -> Result<Value, Error> {
+    let operand = |e| eval::<RELEASED>(e, schema, row, params, public);
+    let compare = compare::<RELEASED>;
     Ok(match e {
         Expr::Term(slot) => Value::Term(match slot {
             Slot::Variable(v) => lookup(schema, row, *v),
             Slot::Parameter(p) => params[*p as usize].expect("term parameter"),
         }),
-        Expr::Compare(op, a, b) => compare(
-            *op,
-            eval(a, schema, row, params, public)?,
-            eval(b, schema, row, params, public)?,
-        )?,
+        Expr::Compare(op, a, b) => compare(*op, operand(a)?, operand(b)?)?,
         Expr::Not(a) => {
-            let (v, e) = eval(a, schema, row, params, public)?.ebv()?;
+            let (v, e) = operand(a)?.ebv()?;
             Value::Boolean(!v, e)
         }
         Expr::And(a, b) | Expr::Or(a, b) => {
-            let (a, ae) = eval(a, schema, row, params, public)?.ebv()?;
-            let (b, be) = eval(b, schema, row, params, public)?.ebv()?;
+            let (a, ae) = operand(a)?.ebv()?;
+            let (b, be) = operand(b)?.ebv()?;
             if matches!(e, Expr::And(..)) {
                 Value::Boolean(a && b, (ae || be) && !(!a && !ae || !b && !be))
             } else {
@@ -667,7 +708,7 @@ fn eval(
             if count as usize > crate::plan::IN_CAPACITY {
                 return Err(Error::Capacity("IN list".into()));
             }
-            let a = eval(value, schema, row, params, public)?;
+            let a = operand(value)?;
             let mut matched = false;
             let mut error = false;
             for i in 0..count {
@@ -680,12 +721,11 @@ fn eval(
             Value::Boolean(matched, error && !matched)
         }
         Expr::In(a, bs) => {
-            let a = eval(a, schema, row, params, public)?;
+            let a = operand(a)?;
             let mut matched = false;
             let mut error = false;
             for b in bs {
-                let (v, e) =
-                    compare(Compare::Equal, a, eval(b, schema, row, params, public)?)?.ebv()?;
+                let (v, e) = compare(Compare::Equal, a, operand(b)?)?.ebv()?;
                 matched |= v && !e;
                 error |= e;
             }

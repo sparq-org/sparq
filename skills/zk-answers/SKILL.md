@@ -1,6 +1,6 @@
 ---
 name: zk-answers
-description: Compare request-bound SPARQL answers in Rust with circuit, zkVM, full credential and selective disclosure methods.
+description: Compare request-bound SPARQL answers in Rust with circuit, zkVM, full disclosure, ECDSA selective disclosure and zkRDF methods.
 ---
 
 # SPARQL answer methods
@@ -61,10 +61,23 @@ evidence hooks on the trait alone do not implement the protocol checks.
   direct bridge use, pass `&sd::EcdsaSd2023` to
   `sparq_zk::vc_bridge_sd::verify_disclosed_proof` with decoded derived CBOR
   bytes, expanded RDF and the independently resolved issuer key.
+- `ZkRdf` reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
+  for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
+  offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same
+  `exchange` function with `&ZkRdf`. The adapter passes the request digest as
+  the inner challenge. The commitment covers only the selected view, including
+  hidden-term placeholders. Leave `Options::salt` unset.
 
 Use positive basic graph patterns and numeric comparisons for comparisons across
-methods. Selective disclosure releases mandatory issuer information and statements
+methods. `SelectiveDisclosure` releases mandatory issuer information and statements
 matching any triple pattern before joins and filters. Results describe only the
 disclosed claims. Hidden claims may add solutions. Expect
 `Rejection::RequiresCompleteDataset` for a false ASK, empty SELECT or a query
 requiring evidence of absence. Never interpret a refusal as a negative answer.
+
+`ZkRdf` accepts a single basic graph pattern with optional integer or date
+bounds. The verifier sees the masked statements and tested bounds. The lender
+demo's positive ASK hides the amount. Q1 yields
+`Rejection::ZkRdf(sparq_zkrdf::Error::FalseAsk)`. Empty SELECT yields
+`ZkRdf(NoSolutions)`. Both are open-world refusals. The common verifier also
+rejects absence-sensitive algebra with `RequiresCompleteDataset`.

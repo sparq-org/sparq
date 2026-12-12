@@ -14,6 +14,7 @@ pub enum Key {
     Ed25519(Digest),
     P256([u8; 33]),
     Schnorr(sparq_zk::sig::PublicKey),
+    Bbs(sparq_zkrdf::bbs::PublicKey),
 }
 
 impl Key {
@@ -22,6 +23,7 @@ impl Key {
             Self::Ed25519(_) => sparq_vc::CRYPTOSUITE,
             Self::P256(_) => sd::SUITE,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
+            Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
         }
     }
 
@@ -29,6 +31,7 @@ impl Key {
         let (prefix, bytes): ([u8; 2], &[u8]) = match self {
             Self::Ed25519(pk) => ([0xed, 1], pk),
             Self::P256(pk) => ([0x80, 0x24], pk),
+            Self::Bbs(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }
