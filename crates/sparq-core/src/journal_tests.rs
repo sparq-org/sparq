@@ -425,6 +425,34 @@ fn checkpoints_append_layout_changes_and_reopen_wal_only_slots() {
 }
 
 #[test]
+fn decimal_guard_survives_named_wal_replay_and_packing() {
+    let tmp = TempDir::new();
+    let mut graph = Graph::open_or_create(&tmp.0, &Graph::new()).unwrap();
+    let tiny = oxrdf::Literal::new_typed_literal(format!("0.{}1", "0".repeat(324)), xsd::DECIMAL);
+    let insert = TxnOp::Insert {
+        slot: slot(1),
+        triple: [name(10), name(100), tiny.into()],
+    };
+    commit(&mut graph, &[insert]);
+    graph.close().unwrap();
+
+    let child_dir = tmp.0.join(NAMED_SUBDIR).join("0");
+    for base in [ChildBase::Wal, ChildBase::Packed] {
+        assert_eq!(read_marker(&child_dir).unwrap().unwrap().base, base);
+        let reader = Graph::open_read_only(&tmp.0).unwrap();
+        assert!(!reader.has_decimal_needing_exact_comparison());
+        let child = reader.named_graph(&name(1)).unwrap();
+        assert!(child.has_decimal_needing_exact_comparison(), "{base:?}");
+        let id = child.iter_ids().next().unwrap()[2];
+        assert_eq!(child.numeric_value(id), None, "{base:?}");
+        drop(reader);
+        if base == ChildBase::Wal {
+            Graph::open(&tmp.0).unwrap().compact().unwrap();
+        }
+    }
+}
+
+#[test]
 fn replay_recovers_before_during_and_after_manifest_append() {
     for publication in ["old", "torn", "complete", "published"] {
         let tmp = TempDir::new();
