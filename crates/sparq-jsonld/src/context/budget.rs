@@ -63,6 +63,18 @@ thread_local! {
     static NESTING: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Snapshot inside `with_budget` for replaying a successful context fold.
+#[cfg(feature = "context-cache")]
+pub(super) fn remaining() -> usize {
+    LEFT.get()
+        .expect("context processing runs inside with_budget")
+}
+
+#[cfg(feature = "context-cache")]
+pub(super) fn depth() -> usize {
+    NESTING.get()
+}
+
 /// One level of a recursive document walk; dropping it leaves the level.
 pub(crate) struct Nested(());
 
