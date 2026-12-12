@@ -118,7 +118,10 @@ Loading and compaction do not hold the service-wide room admission lock during
 storage operations. Reload also reads storage outside the room lock, so connected
 peers can edit, exchange awareness and sync while a listing is pending. Its refreshed
 inventory preserves files recorded during the read and recomputes retained bytes
-and update counts. A room being unloaded refuses new joins until retirement ends.
+and update counts. If a member read returns `Fault::NotFound`, the room loader
+requests a fresh listing once so it can see any replacement snapshot. This
+applies to compaction and failed-create reconciliation. A room being unloaded
+refuses new joins until retirement ends.
 
 Limits can be set before router assembly. Library embedders may set
 `LdpState::crdt_limits` or `LwsConfig::crdt_limits` using

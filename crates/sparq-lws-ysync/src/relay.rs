@@ -37,6 +37,7 @@ pub trait Authorizer: Send + Sync + 'static {
 #[async_trait]
 pub trait RoomStore: Send + Sync + 'static {
     async fn list(&self, room: &str) -> Result<Vec<String>, Fault>;
+    /// Return `Fault::NotFound` when the member is absent.
     async fn read(&self, file: &str) -> Result<Vec<u8>, Fault>;
     /// Ordinary member creation attributed to `agent`; return only after confirmed creation.
     async fn create(&self, room: &str, agent: &Agent, file: &LogFile) -> Result<String, Fault>;
@@ -425,6 +426,17 @@ impl<B: RoomStore + Authorizer> Relay<B> {
 
     async fn read_room(&self, room: &str) -> Result<Loaded, Fault> {
         let files = self.0.backend.list(room).await?;
+        match self.read_listed_room(files).await {
+            // A replacement snapshot may have appeared since the listing.
+            Err(Fault::NotFound) => {
+                let files = self.0.backend.list(room).await?;
+                self.read_listed_room(files).await
+            }
+            result => result,
+        }
+    }
+
+    async fn read_listed_room(&self, files: Vec<String>) -> Result<Loaded, Fault> {
         if files.len() > self.0.limits.max_log_files {
             return Err(Fault::Capacity);
         }
@@ -792,6 +804,10 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             let guard = room.lock().await;
             if !guard.pending.is_empty() || guard.needs_reload {
                 return Ok(false);
+            }
+            if guard.update_files == 0 && guard.files.len() == 1 {
+                // A peer already consolidated the log, so reset compaction backoff.
+                return Ok(true);
             }
             let key = match guard.cutoff {
                 Some((ms, suffix)) => match suffix.checked_add(1) {
