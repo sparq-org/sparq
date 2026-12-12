@@ -45,8 +45,8 @@
 
 use crate::exec::CmpOp;
 use sparq_core::dict::{is_inline, Id, INLINE_BASE, NO_ID};
-use sparq_core::Graph;
-use sparq_substrate::numeric::cmp_plain_decimal;
+use sparq_core::{decimal_needs_exact_comparison, Graph};
+use sparq_substrate::numeric::{cmp_plain_decimal, f64_exact_decimal};
 use std::cmp::Ordering;
 
 /// A comparison operator and threshold for the vectorized FILTER kernels.
@@ -103,6 +103,22 @@ fn numeric_image(graph: &Graph, id: Id) -> f64 {
             graph.exact_numeric_lexical(id)?.parse().ok()
         })
         .unwrap_or(f64::NAN)
+}
+
+// Called once on the first finite tie. A shortest spelling can change the
+// low digits of both large integers and exactly representable fractions.
+fn decimal_threshold(t: f64) -> String {
+    if t.fract() == 0.0 {
+        return format!("{t:.0}");
+    }
+    let shortest = t.to_string();
+    if !decimal_needs_exact_comparison(&shortest) {
+        return shortest;
+    }
+    let mut exact = f64_exact_decimal(t).expect("finite threshold");
+    // Avoid validating the expansion's zero padding again for every tied row.
+    exact.truncate(exact.trim_end_matches('0').len());
+    exact
 }
 
 /// A *selection vector*: the positions (row indices into a [`DataChunk`]) that
@@ -256,11 +272,12 @@ impl DataChunk {
     /// Invalid, non-numeric and unbound cells never pass. An out-of-range
     /// column returns an empty [`SelVec`].
     ///
-    /// For integer and decimal cells, an integral threshold denotes its exact
-    /// integer value. A fractional threshold denotes its shortest round-tripping
-    /// decimal spelling (e.g. `0.1`). Ties are rechecked using the original id,
-    /// including nonzero values that underflow to zero. For comparisons of rounded
-    /// images alone use [`Self::select_decoded`].
+    /// For integer and decimal cells, integral thresholds are exact. Fractional
+    /// thresholds use their shortest decimal spelling (e.g. `0.1`) unless
+    /// [`decimal_needs_exact_comparison`] flags it. In that case the comparison
+    /// uses the exact decimal expansion of the `f64`. Ties are rechecked using
+    /// the original id, including nonzero values that underflow to zero.
+    /// For comparisons of rounded images alone use [`Self::select_decoded`].
     #[must_use]
     pub fn select_numeric(&self, graph: &Graph, c: usize, cmp: VecCmp) -> SelVec {
         let Some(col) = self.columns.get(c) else {
@@ -280,14 +297,8 @@ impl DataChunk {
                     order = if threshold.is_infinite() {
                         0.0_f64.total_cmp(&threshold)
                     } else {
-                        let rhs = threshold_lexical.get_or_insert_with(|| {
-                            // The shortest spelling can change a large integer's low digits.
-                            if threshold.fract() == 0.0 {
-                                format!("{threshold:.0}")
-                            } else {
-                                threshold.to_string()
-                            }
-                        });
+                        let rhs =
+                            threshold_lexical.get_or_insert_with(|| decimal_threshold(threshold));
                         cmp_plain_decimal(&lexical, rhs).unwrap_or(order)
                     };
                 }

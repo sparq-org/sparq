@@ -990,8 +990,12 @@ SPARQL Update `USING` identity behavior.
   to resolve ties against the original IDs. For integer and decimal cells,
   `select_numeric` uses the exact integer value of an integral `f64` threshold,
   even when its shortest spelling changes the last digits. Fractional thresholds
-  use their shortest round-tripping decimal spelling, so `VecCmp::Eq(0.1)`
-  matches the decimal `0.1`.
+  normally use the shortest decimal spelling, so `VecCmp::Eq(0.1)` matches the
+  decimal `0.1`. If `sparq_core::decimal_needs_exact_comparison` flags the
+  spelling for excess precision or a subnormal value, the kernel uses the
+  exact `f64` value.
+  For example, `VecCmp::Eq(1_700_000_000.0 + 1.0 / 256.0)` matches the
+  decimal `1700000000.00390625`.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).

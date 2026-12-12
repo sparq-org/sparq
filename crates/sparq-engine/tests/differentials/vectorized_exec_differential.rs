@@ -179,6 +179,31 @@ fn uncached_decimal_kernels_match_scalar_filters() {
     }
 }
 
+fn tied_chunk(ttl: &str, t: f64, len: usize) -> (Graph, DataChunk) {
+    let graph = Graph::load_str(ttl, "turtle").unwrap();
+    let ids = object_ids(&graph, "SELECT ?o WHERE { ?s <urn:v> ?o } ORDER BY ?s");
+    let chunk = DataChunk::from_columns(vec![ids], len).unwrap();
+    assert_eq!(chunk.decode_numeric_column(&graph, 0), vec![t; len]);
+    (graph, chunk)
+}
+
+fn assert_threshold_splits_ties(t: f64, ttl: &str) {
+    let (graph, chunk) = tied_chunk(ttl, t, 3);
+    for (cmp, expected) in [
+        (VecCmp::Eq(t), &[1][..]),
+        (VecCmp::Lt(t), &[0]),
+        (VecCmp::Le(t), &[0, 1]),
+        (VecCmp::Gt(t), &[2]),
+        (VecCmp::Ge(t), &[1, 2]),
+    ] {
+        assert_eq!(
+            chunk.select_numeric(&graph, 0, cmp),
+            expected,
+            "{cmp:?} on {ttl}"
+        );
+    }
+}
+
 #[test]
 fn integral_threshold_distinguishes_exact_value_from_rounded_neighbors() {
     // All three values round to the same float. Its shortest spelling can
@@ -195,26 +220,39 @@ fn integral_threshold_distinguishes_exact_value_from_rounded_neighbors() {
                 n - 1,
                 n + 1,
             );
-            let graph = Graph::load_str(&ttl, "turtle").unwrap();
-            let ids = object_ids(&graph, "SELECT ?o WHERE { ?s <urn:v> ?o } ORDER BY ?s");
-            let chunk = DataChunk::from_columns(vec![ids], 3).unwrap();
-            assert_eq!(chunk.decode_numeric_column(&graph, 0), [t; 3]);
-
-            for (cmp, expected) in [
-                (VecCmp::Eq(t), &[1][..]),
-                (VecCmp::Lt(t), &[0]),
-                (VecCmp::Le(t), &[0, 1]),
-                (VecCmp::Gt(t), &[2]),
-                (VecCmp::Ge(t), &[1, 2]),
-            ] {
-                assert_eq!(
-                    chunk.select_numeric(&graph, 0, cmp),
-                    expected,
-                    "{cmp:?} on {ttl}"
-                );
-            }
+            assert_threshold_splits_ties(t, &ttl);
         }
     }
+}
+
+#[test]
+fn fractional_threshold_distinguishes_exact_value_from_rounded_neighbors() {
+    // The exact sample time ends in 625, but its shortest spelling ends in 63.
+    let t = 1_700_000_000.0_f64 + 1.0 / 256.0;
+    assert_threshold_splits_ties(
+        t,
+        "<urn:a> <urn:v> 1700000000.00390624 .
+         <urn:b> <urn:v> 1700000000.00390625 .
+         <urn:c> <urn:v> 1700000000.00390626 .",
+    );
+    assert_threshold_splits_ties(
+        -t,
+        "<urn:a> <urn:v> -1700000000.00390626 .
+         <urn:b> <urn:v> -1700000000.00390625 .
+         <urn:c> <urn:v> -1700000000.00390624 .",
+    );
+}
+
+#[test]
+fn subnormal_threshold_is_smaller_than_its_shortest_spelling() {
+    // The smallest positive f64 is between 4.9 and 5 times 10^-324.
+    let zeros = "0".repeat(323);
+    let ttl = format!("<urn:a> <urn:v> 0.{zeros}49 . <urn:b> <urn:v> 0.{zeros}5 .");
+    let t = f64::from_bits(1);
+    let (graph, chunk) = tied_chunk(&ttl, t, 2);
+    assert_eq!(chunk.select_numeric(&graph, 0, VecCmp::Lt(t)), [0]);
+    assert_eq!(chunk.select_numeric(&graph, 0, VecCmp::Gt(t)), [1]);
+    assert!(chunk.select_numeric(&graph, 0, VecCmp::Eq(t)).is_empty());
 }
 
 #[test]
