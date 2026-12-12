@@ -15,6 +15,13 @@ const TYPES: [&str; 6] = [
 pub(crate) fn word(b: [u8; 32]) -> Fr {
     Fr::from_be_bytes_mod_order(&b)
 }
+pub(crate) fn checked_word(b: [u8; 32], reason: &str) -> Result<Fr, Error> {
+    let value = word(b);
+    if suite::field_bytes(value) != b {
+        return Err(Error::Invalid(reason.into()));
+    }
+    Ok(value)
+}
 pub(crate) fn fields(x: Cell) -> [Fr; 8] {
     [
         x.bound.into(),
@@ -392,6 +399,18 @@ pub(crate) fn object(c: &Circuit, t: Option<&Term>, cap: usize) -> Result<Openin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn canonical_words_stop_at_the_field_modulus() {
+        use ark_ff::BigInteger;
+        let last = suite::field_bytes(-ONE);
+        assert_eq!(checked_word(last, "field word"), Ok(-ONE));
+        let modulus = Fr::MODULUS.to_bytes_be().try_into().unwrap();
+        assert_eq!(
+            checked_word(modulus, "field word"),
+            Err(Error::Invalid("field word".into()))
+        );
+    }
+
     #[test]
     fn end_markers_and_inactive_bytes_are_checked() {
         for (bytes, markers, valid) in [

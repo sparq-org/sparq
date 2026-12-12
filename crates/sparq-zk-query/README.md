@@ -93,8 +93,8 @@ are Unix epoch milliseconds. Present-empty holder issuer lists are refused.
 The existing `new_authenticated_with_policy` accepts verifier-stored policy words.
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
-Both reconstruct public policy from the stored request. Each credential opens once;
-its named graph and the subject of its verified-issuer assertion share one fixed slot index.
+Both reconstruct public policy from the request. `EnvelopeWitness::check_slots` limits credential evidence to the presented count and holders to plan capacity.
+Each credential opens once. Its graph and verified-issuer assertion share a fixed slot index.
 
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.

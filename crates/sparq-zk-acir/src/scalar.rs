@@ -268,18 +268,22 @@ impl Reads {
     }
 }
 
-pub fn magnitude(c: &Circuit, x: W) -> (W, W) {
-    let negative = c.bit(c.val(x) > pow2(112));
+pub fn magnitude(c: &Circuit, x: W) -> Result<(W, W), Error> {
+    let value = c.val(x);
+    if value.min(-value) >= pow2(112) {
+        return Err(Error::Capacity("ACIR numeric magnitude".into()));
+    }
+    let negative = c.bit(value > -value);
     let mag = c.select(negative, c.linear(&[(-ONE, x)], ZERO), x);
     c.range(mag, 112);
-    (mag, negative)
+    Ok((mag, negative))
 }
 
 // A derived numeric literal must have exactly the canonical spelling.
 // Reparse the constrained frame, ruling out plus, leading zeros, negative
 // zero and redundant fractional zeros. Decimals always include a fraction.
 pub fn numeric(c: &Circuit, reads: &Reads, n: W, decimal: W) -> Result<TermWire, Error> {
-    let (absolute, minus) = magnitude(c, n);
+    let (absolute, minus) = magnitude(c, n)?;
     let mag = c.word(absolute);
     const SCALE: u128 = 1_000_000_000_000_000_000;
     let mut lex = (mag / SCALE).to_string();
@@ -338,6 +342,22 @@ pub fn numeric(c: &Circuit, reads: &Reads, n: W, decimal: W) -> Result<TermWire,
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn signed_magnitude_is_strictly_below_the_scaled_limit() {
+        let limit = pow2(112);
+        for sign in [ONE, -ONE] {
+            let c = Circuit::default();
+            let (mag, negative) = magnitude(&c, c.input(sign * (limit - ONE))).unwrap();
+            c.check().unwrap();
+            assert_eq!(c.val(mag), limit - ONE);
+            assert_eq!(c.val(negative) == ONE, sign == -ONE);
+            assert_eq!(
+                magnitude(&c, c.input(sign * limit)),
+                Err(Error::Capacity("ACIR numeric magnitude".into()))
+            );
+        }
+    }
+
     #[test]
     fn a_read_rejects_a_different_key_for_the_signed_spelling() {
         for (text, ty) in [

@@ -601,6 +601,10 @@ reconstructed public bytes. Its verifier receives the local key and the verifier
 reconstruction. Each implementation configures its own CRS. The Noir constructor
 continues to use `with_crs_path`. The standalone `emit` function produces low-level
 artifacts for experiments and does no request or challenge handling.
+Standalone emission applies the same `EnvelopeWitness::check_slots` limits as the driver.
+Direct holder binding requires one common key across all issuers. Status requires
+a signed credentialStatus row and canonical field words for the root and both paths.
+Issuer-scoped binding, optional status and released graph labels return `Unsupported`.
 Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
 for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.

@@ -32,10 +32,9 @@ fn run(
         fs::write(dir.join("direct.json"), acir.artifact.to_string())?;
         fs::write(dir.join("direct.gz"), acir.witness.unwrap())?;
         fs::write(dir.join("expected"), &f.public)?;
-        if controls {
-            f.controls();
-        }
+        let outputs = if controls { f.controls() } else { Vec::new() };
         return Ok(json!({
+            "operator_controls": outputs,
             "plan": format!("query_{}", &statement::hex(p.hash())[2..]),
             "acir_generate_s": prepare, "acir_witness_s": witness,
             "opcodes": acir.opcodes, "sections": acir.sections
@@ -56,7 +55,20 @@ fn run(
     let toml = f.noir_toml()?;
     let render = start.elapsed().as_secs_f64();
     fs::write(dir.join(&package.name).join("Prover.toml"), toml)?;
-    Ok(json!({"plan": package.name, "noir_generate_s": generate, "noir_render_s": render}))
+    let mut outputs = Vec::new();
+    if controls {
+        for (label, trace) in f.altered_outputs() {
+            let path = dir
+                .join(&package.name)
+                .join(format!("Output{}.toml", outputs.len()));
+            fs::write(path, f.noir_trace(&trace)?)?;
+            outputs.push(label);
+        }
+    }
+    Ok(
+        json!({"plan": package.name, "noir_generate_s": generate, "noir_render_s": render,
+        "operator_controls": outputs}),
+    )
 }
 
 fn main() {

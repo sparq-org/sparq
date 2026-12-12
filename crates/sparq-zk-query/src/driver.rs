@@ -311,6 +311,7 @@ impl Compiler {
         let plan = self.holder_plan(request)?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
+        evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {

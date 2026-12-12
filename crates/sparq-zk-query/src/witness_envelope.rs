@@ -46,6 +46,18 @@ pub struct EnvelopeWitness {
     pub credentials: Vec<CredentialEvidence>,
 }
 
+impl EnvelopeWitness {
+    /// Check the shared slot limits before rendering or dispatching a witness.
+    pub fn check_slots(&self, plan: &Plan, credentials: &[Credential]) -> Result<(), Error> {
+        if self.holders.len() > plan.capacity().credentials as usize
+            || self.credentials.len() > credentials.len()
+        {
+            return Err(Error::Capacity("envelope evidence slots".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Canonical policy and private evidence for one rendering operation.
 pub struct EnvelopeInput<'a> {
     pub policy: &'a PolicyInput,
@@ -300,9 +312,7 @@ pub(crate) fn render_authorized(
     } = input;
     plan.envelope_features().check(envelope)?;
     let cap = plan.capacity().credentials as usize;
-    if evidence.holders.len() > cap || evidence.credentials.len() > credentials.len() {
-        return Err(Error::Capacity("envelope evidence slots".into()));
-    }
+    evidence.check_slots(plan, credentials)?;
     let mut out = prover_toml_authenticated_mode(
         plan,
         credentials,
@@ -382,6 +392,28 @@ mod tests {
             ..Default::default()
         };
         (data, policy)
+    }
+
+    #[test]
+    fn credential_evidence_requires_a_presented_credential_even_in_a_reserved_slot() {
+        let (data, _) = canonical_fixture();
+        let plan = lower(
+            "ASK {}",
+            Bounds {
+                credentials: 1,
+                quads_per_credential: 4,
+                rows_per_table: 1,
+            },
+        )
+        .unwrap();
+        let mut evidence = EnvelopeWitness::default();
+        evidence.check_slots(&plan, &[]).unwrap();
+        evidence.credentials.push(CredentialEvidence::default());
+        evidence.check_slots(&plan, &data).unwrap();
+        assert_eq!(
+            evidence.check_slots(&plan, &[]),
+            Err(Error::Capacity("envelope evidence slots".into()))
+        );
     }
 
     #[test]

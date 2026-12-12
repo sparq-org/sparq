@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile": "authenticated bounded direct ACIR, research grade and externally unaudited",
-  "evidence": "Synthetic hidden signatures. Admitted means native witness equality with the generated statement and four rejected controls. Live proof evidence is recorded separately. Corpus cases add signed credential metadata.",
+  "evidence": "Synthetic hidden signatures. Admitted means native witness equality with the generated statement and rejection of the four common controls. Named operator controls additionally change a well-formed output table. Live proof evidence is recorded separately. Corpus cases add signed credential metadata.",
   "cases": [
     {
       "id": "authenticated-smoke",
@@ -514,6 +514,14 @@
       "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
     },
     {
+      "id": "sample-distinct-candidates",
+      "status": "admitted",
+      "plan": "4b20aeade87282f428bf1dffbcacb05de2a7dcdc95323497d67bfe3dc2f88494",
+      "operator_controls": [
+        "sample"
+      ]
+    },
+    {
       "id": "corpus-bgp-projection-bag",
       "status": "admitted",
       "plan": "c6421c8df6db0074065cf942364611098270de5dd8a251c8aaa40d035406634e"
@@ -656,12 +664,18 @@
     {
       "id": "corpus-aggregate-average-value",
       "status": "admitted",
-      "plan": "885dc6bc6ffe9c094610d9f031d64e8738f4049fb69012141125078687f78716"
+      "plan": "885dc6bc6ffe9c094610d9f031d64e8738f4049fb69012141125078687f78716",
+      "operator_controls": [
+        "avg"
+      ]
     },
     {
       "id": "corpus-aggregate-sample-unambiguous",
       "status": "admitted",
-      "plan": "1598def00b2c3aece15e210ea912f89c1efb0718f6dffb1cd0dddae8e063bbee"
+      "plan": "1598def00b2c3aece15e210ea912f89c1efb0718f6dffb1cd0dddae8e063bbee",
+      "operator_controls": [
+        "sample"
+      ]
     },
     {
       "id": "corpus-aggregate-group-concat-unambiguous",
@@ -731,7 +745,10 @@
     {
       "id": "corpus-path-negated-set",
       "status": "admitted",
-      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726"
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726",
+      "operator_controls": [
+        "negated"
+      ]
     },
     {
       "id": "corpus-term-types",
@@ -1081,17 +1098,27 @@
     {
       "id": "corpus-path-negated-duplicate-forward",
       "status": "admitted",
-      "plan": "f4c6e5ef1e5469bcb5f0adadb1947e3573b6a26e1e4aa8af4ab42a642b0b99c5"
+      "plan": "f4c6e5ef1e5469bcb5f0adadb1947e3573b6a26e1e4aa8af4ab42a642b0b99c5",
+      "operator_controls": [
+        "negated"
+      ]
     },
     {
       "id": "corpus-path-negated-duplicate-reverse",
       "status": "admitted",
-      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726"
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726",
+      "operator_controls": [
+        "negated"
+      ]
     },
     {
       "id": "corpus-path-negated-both-orientations",
       "status": "admitted",
-      "plan": "6944c33239ed73a90b888833466bffc4550a2d658f7866702c9e7f95fd14bc75"
+      "plan": "6944c33239ed73a90b888833466bffc4550a2d658f7866702c9e7f95fd14bc75",
+      "operator_controls": [
+        "negated",
+        "negated"
+      ]
     },
     {
       "id": "corpus-exists-mixed-arithmetic-boolean",

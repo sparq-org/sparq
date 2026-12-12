@@ -206,10 +206,13 @@ impl Fixture {
         Ok(())
     }
     pub fn noir_toml(&self) -> Result<String, Error> {
+        self.noir_trace(&self.trace)
+    }
+    pub fn noir_trace(&self, trace: &Trace) -> Result<String, Error> {
         witness::prover_toml_enveloped(
             &self.plan,
             &self.credentials,
-            &self.trace,
+            trace,
             DIGEST,
             SALT,
             witness::EnvelopeInput {
@@ -230,7 +233,81 @@ impl Fixture {
     }
 }
 impl Fixture {
-    pub fn controls(&self) {
+    // Change only the measured output. Keep table order, canonical cells,
+    // padding, downstream tables and the public answer intact.
+    pub fn altered_outputs(&self) -> Vec<(&'static str, Trace)> {
+        use sparq_zk_query::{
+            interp_closed_group::AggregateKind, plan::Operator, plan_closed::ClosedOperator,
+        };
+
+        let mut controls = Vec::new();
+        for (i, node) in self.plan.nodes().iter().enumerate() {
+            let Operator::Closed(op) = &node.operator else {
+                continue;
+            };
+            match op {
+                ClosedOperator::Group {
+                    input,
+                    keys,
+                    aggregates,
+                } if keys.is_empty() => {
+                    // The global aggregate controls have one output row and column.
+                    let [agg] = aggregates.as_slice() else {
+                        continue;
+                    };
+                    let actual = self.trace.tables[i].rows[0][0];
+                    let (label, other) = match agg.kind {
+                        AggregateKind::Avg => {
+                            let decimal = |s| {
+                                let lit = oxrdf::Literal::new_typed_literal(
+                                    s,
+                                    oxrdf::vocab::xsd::DECIMAL,
+                                );
+                                SuiteEncoder.encode(&lit.into()).unwrap()
+                            };
+                            let alternative = decimal("3.5");
+                            (
+                                "avg",
+                                if actual == alternative {
+                                    decimal("2.5")
+                                } else {
+                                    alternative
+                                },
+                            )
+                        }
+                        AggregateKind::Sample => {
+                            let source = *input as usize;
+                            let schema = &self.plan.nodes()[source].output.variables;
+                            let operand =
+                                schema.iter().position(|v| Some(*v) == agg.operand).unwrap();
+                            let candidate = self.trace.tables[source]
+                                .rows
+                                .iter()
+                                .map(|r| r[operand])
+                                .find(|cell| cell.bound && !cell.same_term(actual));
+                            // The unambiguous corpus case repeats one term.
+                            ("sample", candidate.unwrap_or_default())
+                        }
+                        _ => continue,
+                    };
+                    if actual != other {
+                        let mut trace = self.trace.clone();
+                        trace.tables[i].rows[0][0] = other;
+                        controls.push((label, trace));
+                    }
+                }
+                ClosedOperator::PathNegated { .. } if !self.trace.tables[i].rows.is_empty() => {
+                    let mut trace = self.trace.clone();
+                    trace.tables[i].rows.pop();
+                    controls.push(("negated", trace));
+                }
+                _ => {}
+            }
+        }
+        controls
+    }
+
+    pub fn controls(&self) -> Vec<&'static str> {
         use sparq_zk_acir::emit;
         let mut trace = self.trace.clone();
         if trace.tables[0].rows.is_empty() {
@@ -271,6 +348,25 @@ impl Fixture {
             public: &result,
             ..self.input()
         });
+        let mut checked = Vec::new();
+        for (label, trace) in self.altered_outputs() {
+            let input = BackendWitness {
+                trace: &trace,
+                ..self.input()
+            };
+            let section = if label == "negated" {
+                "negated path output"
+            } else {
+                "group output"
+            };
+            assert_eq!(
+                emit(&self.plan, Some(input)).err(),
+                Some(Error::Invalid(format!("ACIR constraint in {section}"))),
+                "{label}"
+            );
+            checked.push(label);
+        }
+        checked
     }
     pub fn rebind(result: &mut [u8]) {
         let last = result.len() - 32;

@@ -289,6 +289,13 @@ def cases():
             x.update(sources=sample["sources"], issuers=sample["issuers"], created=DATE)
         yield name, x if "sources" in x or "envelope" in x else name
     yield from paper()
+    # The corpus SAMPLE case repeats one term. Also exercise the ordering rule.
+    yield "sample-distinct-candidates", case(
+        "SELECT (SAMPLE(?x) AS ?v) { VALUES ?x { 7 8 } }",
+        ["<urn:s> <urn:p> <urn:o> ."],
+        2,
+        4,
+    )
     base = ROOT / "zk/sparql-evaluator/fixtures/conformance"
     corpus = json.loads((base / "cases.json").read_text())
     local = json.loads((ROOT / "zk/noir-query/fixtures/conformance.json").read_text())

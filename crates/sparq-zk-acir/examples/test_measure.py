@@ -4,10 +4,12 @@ import json
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import patch
 
 import measure
+from cases import case
 
 
 class Campaign(unittest.TestCase):
@@ -41,6 +43,71 @@ class Campaign(unittest.TestCase):
         self.assertEqual((noir["path"], noir["status"]), ("noir", "admitted"))
         self.assertEqual(noir["plan"], baseline["plan"])
 
+    def test_profile_limits_are_refusals_in_the_inventory(self):
+        args = Namespace(admission=True, gates_only=False, controls=False)
+        for query, reason in [
+            (
+                "SELECT (MIN(?n) AS ?v) { VALUES ?n { 9999999999999999 } }",
+                "ACIR numeric magnitude",
+            ),
+            (
+                "SELECT (MAX(?n) AS ?v) { VALUES ?n { -9999999999999999 } }",
+                "ACIR numeric magnitude",
+            ),
+            ("SELECT ?g { GRAPH ?g { ?s <urn:p> ?x } }", "ACIR released graph label"),
+            (
+                'ASK { ?s <urn:p> ?x FILTER(?x = "2025-06-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }',
+                "ACIR comparison literal class",
+            ),
+        ]:
+            with self.subTest(query=query), tempfile.TemporaryDirectory() as tmp:
+                fixture = case(query, ["<urn:a> <urn:p> <urn:b> ."], 2, 4)
+                row = measure.attempt(Path(tmp), fixture, "acir", 1, args, {}, None)
+                self.assertEqual(row["status"], "refused")
+                result = measure.evidence([dict(row, case="query")], ["query"])
+                self.assertIn(reason, result["query"]["acir"]["refusal"])
+
+    def test_feature_controls_require_the_operator_rejection(self):
+        for diagnostic in [
+            "Assertion failed: table order at ops_closed_group.nr:1",
+            "Assertion failed: operator rows at ops_closed_extend.nr:1",
+        ]:
+            command = [sys.executable, "-c", f"import sys; sys.exit({diagnostic!r})"]
+            with self.assertRaisesRegex(RuntimeError, "wrong operator rejection"):
+                measure.invoke(
+                    self.out,
+                    command,
+                    reject=True,
+                    expected=(
+                        "Assertion failed: operator rows",
+                        "ops_closed_group.nr:",
+                    ),
+                )
+
+    def test_feature_controls_run_on_both_backends(self):
+        expected = {
+            "corpus-aggregate-average-value": ["avg"],
+            "sample-distinct-candidates": ["sample"],
+            "corpus-path-negated-both-orientations": ["negated", "negated"],
+        }
+        with patch.object(measure, "invoke", wraps=measure.invoke) as run:
+            self.run_cases("(?:" + "|".join(expected) + ")", "--controls")
+        checks = [
+            call.kwargs["expected"]
+            for call in run.call_args_list
+            if call.kwargs.get("expected")
+        ]
+        self.assertCountEqual(
+            checks,
+            [("Assertion failed: operator rows", "ops_closed_group.nr:")] * 2
+            + [("Assertion failed: operator length", "ops_path.nr:")] * 2,
+        )
+        rows = self.rows("controls.jsonl")
+        self.assertEqual(len(rows), 6)
+        for row in rows:
+            self.assertEqual(row["operator_controls"], expected[row["case"]])
+            self.assertEqual(row["controls"], measure.CONTROLS)
+
     def test_completion_requires_matching_repetitions_controls_and_attribution(self):
         rows = [
             dict(
@@ -62,6 +129,8 @@ class Campaign(unittest.TestCase):
         for row in (rows[0], rows[5]):
             row["controls"] = ["table", "result", "request_digest", "credential"]
         self.assertTrue(entry()["paired"])
+        with self.assertRaisesRegex(ValueError, "unexpected output controls"):
+            measure.evidence(rows, ["a"], {"a": {"operator_controls": ["avg"]}})
         self.assertFalse(entry()["complete"])
         for row in (rows[0], rows[5]):
             row.update(circuit_size=1, gadget_gates={"table": 1})

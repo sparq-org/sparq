@@ -104,6 +104,9 @@ purpose encodings, length, depth and root determine the accepted snapshot leaf.
 Validity requires both signed endpoints. Inclusive containment implies their order.
 Freshness requires a checked creation time. Omitted consumers require their disabled
 public words. The profile admits no issuer exceptions or missing-status exception.
+Witness preparation returns `Unsupported` for issuer-scoped holder binding and
+status `allowMissing`. Status evidence selects the signed credentialStatus
+row and uses canonical field encodings for its root and both sibling paths.
 
 ## Exact evaluation
 
@@ -164,7 +167,10 @@ when parsing values. Numeric reads accept up to 32 lexical bytes and up to
 seconds and a final `Z`. Ordering needs a complete string key, while equality
 can use RDF identity even for a prefix key. Effective boolean value requires a
 boolean operand. The profile supports COUNT and SAMPLE. SUM, AVG, MIN and MAX
-require numeric bound operands. AVG refuses quotients outside the exact decimal
+require numeric bound operands. A selected operand or partial sum whose absolute
+scaled value reaches the 112-bit limit returns `Capacity`. Live graph labels in
+SELECT output and unsupported literal classes in enabled comparisons return
+`Unsupported`. AVG refuses quotients outside the exact decimal
 profile. Default graph negated property sets are supported in either direction.
 
 These checks report `Unsupported` for excluded forms and `Capacity` for exceeded
@@ -187,7 +193,11 @@ The default Python campaign measures both implementations. The example uses publ
 synthetic requests and test keys. A separate live test exercises stored request
 reconstruction and challenge consumption. Each proof job checks the verifier-derived
 key and public bytes and verifies before appending a record. The first repetition
-also runs four negative controls per implementation. The campaign checks named
+also runs four common negative controls per implementation. For the cases
+marked in the inventory, the driver additionally changes the operator output
+and checks which assertion rejects it. It substitutes another decimal for AVG,
+tests SAMPLE with distinct candidates and removes a required endpoint from
+each nonempty negated path direction. The campaign checks named
 admissions against the manifest and catalogue plan hashes against the Node assets.
 An interrupted run resumes from the last published JSONL checkpoint with
 the same executable, fixtures, environment and revision. A refusal stops that

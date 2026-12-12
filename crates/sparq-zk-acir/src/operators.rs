@@ -639,6 +639,11 @@ pub(crate) fn evaluate(
         )?;
         c.section.set("operator");
         let candidates = ctx.rows(&node.operator, schema, data)?;
+        match node.operator {
+            Operator::Closed(Closed::Group { .. }) => c.section.set("group output"),
+            Operator::Closed(Closed::PathNegated { .. }) => c.section.set("negated path output"),
+            _ => {}
+        }
         route(c, candidates, &out, set);
         ctx.tables.push(out);
     }
@@ -654,7 +659,11 @@ pub(crate) fn evaluate(
                     .and_then(|row| row.cells.get(i % width))
                     .copied()
                     .unwrap_or([c.zero(); 8]);
-                c.fix(c.is(cell[1], 2), 0);
+                let graph = c.is(cell[1], 2);
+                if c.val(graph) == ONE {
+                    return Err(Error::Unsupported("ACIR released graph label".into()));
+                }
+                c.fix(graph, 0);
                 cell[3] = c.zero();
                 cell[4] = c.zero();
                 for (&x, y) in chunk.iter().zip(cell) {
@@ -723,11 +732,14 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
     for t in [a, b] {
         let num = c.mul(enabled, c.is(t[3], 1));
         let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
-        scalar::magnitude(c, x);
+        scalar::magnitude(c, x)?;
         // Comparisons use only the supported scalar profile. In
         // particular a mixed temporal pair must refuse even under OR.
         let literal = c.mul(enabled, c.is(t[1], 3));
         let admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        if c.val(literal) == ONE && c.val(admitted) != ONE {
+            return Err(Error::Unsupported("ACIR comparison literal class".into()));
+        }
         c.implies(literal, admitted, c.one());
         if op != Compare::Equal {
             c.implies(
@@ -1054,7 +1066,7 @@ impl Context<'_> {
                 "ACIR nonnumeric aggregate operand",
             )?;
             let x = c.mul(take, c.linear(&[(ONE, t[4])], -scalar::bias()));
-            scalar::magnitude(c, x);
+            scalar::magnitude(c, x)?;
             match a.kind {
                 Kind::Sum | Kind::Avg => {
                     if a.kind == Kind::Avg {
@@ -1066,7 +1078,7 @@ impl Context<'_> {
                         );
                     }
                     total = c.add(total, x);
-                    scalar::magnitude(c, total);
+                    scalar::magnitude(c, total)?;
                 }
                 Kind::Min | Kind::Max => {
                     let lt = if a.kind == Kind::Min {

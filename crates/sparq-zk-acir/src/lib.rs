@@ -12,7 +12,6 @@ mod term;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use circuit::{Circuit, W};
 use serde_json::{json, Value};
-use sparq_merkle_suite::poseidon::field_bytes;
 use sparq_zk_compose::driver::{CircuitProver, ProofArtifacts};
 use sparq_zk_query::{
     driver::{BackendWitness, Compiler, NativeBackend},
@@ -54,10 +53,8 @@ impl Public {
                 return Err(Error::Invalid("ACIR statement length".into()));
             }
             for b in w.public.chunks_exact(32) {
-                let f = term::word(b.try_into().unwrap());
-                if field_bytes(f) != b {
-                    return Err(Error::Invalid("ACIR noncanonical public field".into()));
-                }
+                let f =
+                    term::checked_word(b.try_into().unwrap(), "ACIR noncanonical public field")?;
                 words.push(c.public(f));
             }
         } else {
@@ -70,7 +67,7 @@ impl Public {
         for &w in &words[65..68] {
             c.range(w, 32);
         }
-        envelope::policy(c, plan, &words[policy..limits]);
+        envelope::policy(c, plan, &words[policy..limits])?;
         c.range(words[policy + 1], 3);
         c.range(c.sub(c.constant(4), words[policy + 1]), 3);
         for &w in &words[limits..revealed] {
@@ -104,6 +101,9 @@ pub struct Program {
 /// Emit a plan alone for key derivation, or solve it using authorized inputs.
 /// This low-level interface performs no request authentication.
 pub fn emit(plan: &Plan, input: Option<BackendWitness<'_>>) -> Result<Program, Error> {
+    if let Some(w) = &input {
+        w.evidence.check_slots(plan, w.credentials)?;
+    }
     let c = Circuit::default();
     let public = Public::new(&c, plan, input.as_ref())?;
 

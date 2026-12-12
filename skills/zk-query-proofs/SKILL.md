@@ -68,6 +68,8 @@ and registers no method. See [query-method contracts](references/query-method-co
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
+Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
+Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
 For the research-grade, externally unaudited Rust alternative, see
 [direct ACIR](references/query-method-contracts.md#direct-acir). Check its literal
 and operand limits before proving. Its profile includes exact numeric AVG,

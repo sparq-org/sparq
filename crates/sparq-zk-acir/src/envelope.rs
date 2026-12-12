@@ -1,7 +1,7 @@
 //! Narrow envelope profile for the Solid plans. Each selected consumer
 //! operates on the same signed rows as the query.
 use crate::{
-    circuit::{pow2, Circuit, W, ZERO},
+    circuit::{pow2, Circuit, ONE, W, ZERO},
     crypto,
     scalar::Reads,
     suite::{property, same, Quad},
@@ -16,13 +16,23 @@ const STATUS: &str = "https://www.w3.org/ns/credentials/status#";
 const SECURITY: &str = "https://w3id.org/security#";
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) {
+pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) -> Result<(), Error> {
     let f = plan.envelope_features();
     if f.mask() == 0 {
         for &w in &p[2..] {
             c.fix(w, 0);
         }
-        return;
+        return Ok(());
+    }
+    // These flags come from the reconstructed public policy. Refuse the
+    // whole policy even if this credential would satisfy the narrower rule.
+    if f.status && c.val(p[10]) == ONE {
+        return Err(Error::Unsupported("ACIR status allowMissing".into()));
+    }
+    if f.holder && c.val(p[3]) == ONE {
+        return Err(Error::Unsupported(
+            "ACIR issuer-scoped holder binding".into(),
+        ));
     }
     // One common holder, all issuers. Every credential must carry a
     // status entry under a status policy. Other policy shapes are refused.
@@ -52,6 +62,7 @@ pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) {
             c.fix(p[i], 0);
         }
     }
+    Ok(())
 }
 
 pub fn holder(
@@ -61,11 +72,14 @@ pub fn holder(
     digest: [W; 2],
     count: W,
 ) -> Result<Option<W>, Error> {
+    let holders = input.map_or(&[][..], |w| w.evidence.holders.as_slice());
     if !plan.envelope_features().holder {
+        if !holders.is_empty() {
+            return Err(Error::Invalid("disabled holder evidence".into()));
+        }
         return Ok(None);
     }
     c.section.set("holder signature");
-    let holders = input.map_or(&[][..], |w| w.evidence.holders.as_slice());
     if holders.len() > 1 {
         return Err(Error::Capacity("ACIR shared holder key".into()));
     }
@@ -175,7 +189,17 @@ impl Slot<'_> {
             return Err(Error::Capacity("ACIR status entries".into()));
         }
         let status = statuses.first();
-        if let Some(s) = status {
+        let predicate = format!("{VC}credentialStatus");
+        let (root_word, siblings, path) = if let Some(s) = status {
+            // The circuit independently selects the unique signed property.
+            // Require the caller's selector to name that same live row.
+            if !self.rows.get(s.quad_index).is_some_and(|q| {
+                c.val(q.active) == ONE
+                    && c.val(q.cells[0][2]) == c.val(self.subject[2])
+                    && c.val(q.cells[1][2]) == term::iri(&predicate).identity
+            }) {
+                return Err(Error::Invalid("status evidence row".into()));
+            }
             if s.depth != 32 || s.path.len() != 32 || s.bit_len != 1 || s.path_index != 0 {
                 return Err(Error::Unsupported("ACIR singleton status list".into()));
             }
@@ -185,8 +209,23 @@ impl Slot<'_> {
             if s.accepted_siblings.len() > 4 {
                 return Err(Error::Capacity("ACIR snapshot depth".into()));
             }
-        }
-        let entry = self.get(self.subject, &format!("{VC}credentialStatus")).0;
+            let decode = |w| term::checked_word(w, "noncanonical field word");
+            let decode_path = |words: &[[u8; 32]]| {
+                words
+                    .iter()
+                    .copied()
+                    .map(decode)
+                    .collect::<Result<Vec<_>, _>>()
+            };
+            (
+                decode(s.root)?,
+                decode_path(&s.path)?,
+                decode_path(&s.accepted_siblings)?,
+            )
+        } else {
+            (ZERO, vec![ZERO; 32], vec![])
+        };
+        let entry = self.get(self.subject, &predicate).0;
         self.typed(entry, &format!("{STATUS}BitstringStatusListEntry"));
         let (list, enc) = self.get(entry, &format!("{STATUS}statusListCredential"));
         c.constrain(list[1], self.active);
@@ -220,11 +259,10 @@ impl Slot<'_> {
         // The profile fixes the clear bit, list length, index and actual
         // depth. No independent root or direction hints enter the proof.
         let mut root = c.constant(sparq_zk_query::envelope_policy::status_leaf(false));
-        for level in 0..32 {
-            let sibling = c.input(status.map_or(ZERO, |s| term::word(s.path[level])));
-            root = c.hash(&[root, sibling]);
+        for sibling in siblings {
+            root = c.hash(&[root, c.input(sibling)]);
         }
-        let supplied = c.input(status.map_or(ZERO, |s| term::word(s.root)));
+        let supplied = c.input(root_word);
         c.implies(self.active, root, supplied);
         let snapshot = c.hash(&[
             c.constant(0x5643515f45534e50u64),
@@ -234,10 +272,6 @@ impl Slot<'_> {
             c.constant(32),
             root,
         ]);
-        let path: Vec<_> = status
-            .into_iter()
-            .flat_map(|s| s.accepted_siblings.iter().copied().map(term::word))
-            .collect();
         let accepted = crypto::set_root(
             c,
             snapshot,

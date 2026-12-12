@@ -46,7 +46,7 @@ def facts():
     }
 
 
-def invoke(directory, args, reject=False):
+def invoke(directory, args, reject=False, expected=()):
     start = time.monotonic()
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         with subprocess.Popen(args, cwd=directory, stdout=out, stderr=err) as process:
@@ -61,6 +61,10 @@ def invoke(directory, args, reject=False):
             ):
                 raise RuntimeError(
                     f"missing assertion rejection {args}: {diagnostic[-800:]}"
+                )
+            if not all(fragment in diagnostic for fragment in expected):
+                raise RuntimeError(
+                    f"wrong operator rejection, expected {expected}: {diagnostic[-800:]}"
                 )
         elif process.returncode:
             raise RuntimeError(
@@ -92,10 +96,21 @@ def count_opcodes(unpacker):
     return counts
 
 
-def controls(directory, pkg):
+def controls(directory, pkg, outputs):
     if not (directory / "target/noir.gz").is_file():
         raise RuntimeError("honest Noir execution produced no witness")
     source = (directory / pkg / "Prover.toml").read_text()
+
+    def reject(name, prover, expected=()):
+        invoke(
+            directory,
+            ["nargo", "execute", "bad", "--package", pkg, "--prover-name", prover],
+            reject=True,
+            expected=expected,
+        )
+        if (directory / "target/bad.gz").exists():
+            raise RuntimeError(f"Noir produced a witness after altering {name}")
+
     for name in ["result", "t0", "request_digest", "credential_proof_0"]:
         match = re.search(rf"^{name} = (.*)$", source, re.MULTILINE)
         if match is None:
@@ -118,13 +133,15 @@ def controls(directory, pkg):
             raise ValueError(f"alteration did not change {name}")
         altered = source[: match.start(1)] + new + source[match.end(1) :]
         (directory / pkg / "Bad.toml").write_text(altered)
-        invoke(
-            directory,
-            ["nargo", "execute", "bad", "--package", pkg, "--prover-name", "Bad"],
-            True,
+        reject(name, "Bad")
+
+    for i, label in enumerate(outputs):
+        expected = (
+            ("Assertion failed: operator length", "ops_path.nr:")
+            if label == "negated"
+            else ("Assertion failed: operator rows", "ops_closed_group.nr:")
         )
-        if (directory / "target/bad.gz").exists():
-            raise RuntimeError(f"Noir produced a witness after altering {name}")
+        reject(label, f"Output{i}", expected)
 
 
 def attribution(artifact, gates, sections):
@@ -199,9 +216,10 @@ def measure(d, info, path, rss, check, attribute, gates_only):
             step("witness", "nargo", "execute", "noir", "--package", pkg)
             sample["witness_s"] += info["noir_render_s"]
             if check:
-                controls(d, pkg)
+                controls(d, pkg, info["operator_controls"])
     if check and not gates_only:
         sample["controls"] = CONTROLS
+        sample["operator_controls"] = info["operator_controls"]
     sample["statement_sha256"] = hashlib.sha256(
         (d / "expected").read_bytes()
     ).hexdigest()
@@ -265,7 +283,7 @@ def measure(d, info, path, rss, check, attribute, gates_only):
     )
 
 
-def evidence(records, names):
+def evidence(records, names, manifest=None):
     """Keep fixture admission, runtime failures, and measured pairs distinct."""
     result = {name: {"acir": {}, "noir": {}} for name in names}
     keys = {}
@@ -287,7 +305,14 @@ def evidence(records, names):
                 raise ValueError(f"verification key changed for {index}")
         side["admitted"] = True
         if row.get("controls") == CONTROLS:
+            required = (
+                (manifest or {}).get(row["case"], {}).get("operator_controls", [])
+            )
+            if row.get("operator_controls", []) != required:
+                raise ValueError(f"unexpected output controls for {row['case']}")
             side["controls"] = True
+            if row.get("operator_controls"):
+                side["operator_controls"] = row["operator_controls"]
         if "circuit_size" in row:
             if (
                 side.setdefault("circuit_size", row["circuit_size"])
@@ -389,7 +414,7 @@ def summary(records, out, inventory):
         (
             "Research grade and externally unaudited. Development runs on a shared four-vCPU cloud container. "
             "See inventory.json for admission, refusals, failed attempts, controls and attribution by path. "
-            "Only pairs with at least five verified repetitions and four rejections per path meet the timing criterion. "
+            "Only pairs with at least five verified repetitions and all required rejections per path meet the timing criterion. "
             "See raw.jsonl for machine and version information and summary.json for medians and inclusive IQRs. "
             "RSS is the maximum child process high-water mark including the common input generator. "
             "Witness timing includes serialization. Noir compilation is forced. "
@@ -424,7 +449,8 @@ def attempt(d, case, path, rep, args, expected, pinned):
     (d / "zk").symlink_to(ROOT / "zk", target_is_directory=True)
     (d / "case.json").write_text(json.dumps(case))
     cmd = [BIN, d / "case.json", d, path]
-    if path == "acir" and rep == 1 and not (args.admission or args.gates_only):
+    check = rep == 1 and not (args.admission or args.gates_only)
+    if check:
         cmd.append("controls")
     output, _, peak = invoke(d, cmd)
     info = json.loads(output)
@@ -436,6 +462,8 @@ def attempt(d, case, path, rep, args, expected, pinned):
     if "error" in info:
         return dict(info, path=path)
 
+    if check and info["operator_controls"] != expected.get("operator_controls", []):
+        raise ValueError(f"unexpected output controls: {info['operator_controls']}")
     plan = info["plan"][6:]
     if pinned and plan != pinned:
         raise ValueError("catalogue plan mismatch")
@@ -446,7 +474,7 @@ def attempt(d, case, path, rep, args, expected, pinned):
     if args.controls:
         if path == "noir":
             invoke(d, ["nargo", "execute", "noir", "--package", info["plan"]])
-            controls(d, info["plan"])
+            controls(d, info["plan"], info["operator_controls"])
         info["controls"] = CONTROLS
     info.pop("sections", None)
     return dict(
@@ -475,8 +503,10 @@ def read_run(out, meta):
     return records
 
 
-def report(out, names, records):
-    inventory = evidence((row for rows in records.values() for row in rows), names)
+def report(out, names, records, manifest):
+    inventory = evidence(
+        (row for rows in records.values() for row in rows), names, manifest
+    )
     (out / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
     if records["raw"]:
         summary(records["raw"], out, inventory)
@@ -553,7 +583,7 @@ def main():
     if expected and fixtures.keys() != expected.keys():
         raise ValueError("coverage inventory and benchmark fixtures differ")
     if args.report:
-        report(out, fixtures, records)
+        report(out, fixtures, records, expected)
         return
     selected = [name for name in fixtures if re.search(args.cases, name)]
     if not selected or args.reps < 1:
@@ -592,7 +622,7 @@ def main():
                     for record in rows:
                         print(json.dumps(record), file=f)
                 pending.replace(raw)
-        report(out, fixtures, records)
+        report(out, fixtures, records, expected)
     if failed:
         raise SystemExit("one or more attempts failed, see " + str(raw))
 
