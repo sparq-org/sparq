@@ -574,12 +574,19 @@ relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
 arithmetic keeps its capacity channel and refuses overflow.
 
-The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
-MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
+The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
+BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact
+integer/decimal SUM subqueries and grouped HAVING. Inside OPTIONAL, combine
+existence tests with `&&`, `||`, `!` or separate FILTER clauses. The condition
+runs on each compatible merge. A false or erroneous condition rejects that
+merge. Each left occurrence with no passing merge survives once, with any
+right-only variables unbound. Each candidate table, body and combined output
+must fit. Keep the unrolled left input's row bucket fixed when using
+`with_row_bounds`. An EXISTS used as a value operand remains unsupported.
 For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
 refuses a subquery that uses an outer variable without projecting it. `EXISTS
-capture in OPTIONAL right operand` refuses outer variable references in the
-right operand, including a filter the parser lifts into the join condition.
+capture in OPTIONAL right operand` refuses references to an enclosing EXISTS
+mapping in an OPTIONAL right operand or its lifted condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

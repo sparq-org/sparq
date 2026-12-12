@@ -122,6 +122,46 @@ theorem lowering (choose : Choose n T) (d : Dataset T) (body : Body n T) :
 
 end Body
 
+/-- Every passing merge already extends its originating left row. Joining
+    back to just that occurrence preserves every copy, including duplicates. -/
+private theorem rejoin_extensions (p : Predicate n T) (x : Row n T) (b : Bag n T) :
+    join [x] (restrict p (join [x] b)) = restrict p (join [x] b) := by
+  have again (y : Row n T) : merge x (merge x y) = merge x y := by
+    funext i
+    cases h : x i <;> simp [merge, h]
+  have self : compatible x x := by simp [compatible]
+  induction b with
+  | nil => rfl
+  | cons y ys ih =>
+    have law := compatible_merge x x y
+    cases h : compatible x y <;> cases g : accepts p (merge x y) <;>
+      simp [join, pairs, restrict, h, g, law, self, again] at ih ⊢ <;> exact ih
+
+/-- The compiler filters the compatible merges for each left occurrence,
+    applies an unconditional OPTIONAL for fallback and unions the branches.
+    The predicate may include errors and correlated existence tests. -/
+theorem optional_filter (p : Predicate n T) (a b : Bag n T) :
+    (a.flatMap fun x =>
+      leftJoin (fun _ => some true) [x] (restrict p (join [x] b))) = leftJoin p a b := by
+  have allRows (xs : Bag n T) : restrict (fun _ => some true) xs = xs := by
+    simp [restrict, accepts]
+  simp only [leftJoin, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+    allRows, rejoin_extensions]
+
+/-- For a local body the selection can use one compatible-row test, with
+    either polarity, on each merged mapping. -/
+theorem optional_exists (d : Dataset T) (body : Body n T) (neg : Bool) (a b : Bag n T) :
+    (a.flatMap fun x =>
+      leftJoin (fun _ => some true) [x] (semi neg (join [x] b) (body.eval d))) =
+    leftJoin (fun r => some (ask (body.under d r) != neg)) a b := by
+  rw [← optional_filter]
+  have hit (r : Row n T) : ask (body.under d r) = (body.eval d).any (compatible r) := by
+    apply Bool.eq_iff_iff.mpr
+    simp [Body.independent, ask, List.filter_eq_nil_iff, List.any_eq_true]
+  have truth (v : Bool) : (some v == some true) = v := by cases v <;> rfl
+  unfold semi restrict accepts
+  simp only [hit, truth]
+
 namespace Query
 def eval (d : Dataset T) : Query n T → Bag n T
   | .body b => b.eval d

@@ -37,6 +37,35 @@ for other library consumers.
 Blank nodes from separate credentials remain distinct.
 Join implements compatibility on bound shared variables, including VALUES UNDEF.
 
+## OPTIONAL with an existence condition
+
+The parser lifts a top-level FILTER in the optional group into the LeftJoin
+condition. When that condition contains EXISTS or NOT EXISTS, the compiler
+lowers both operands once. For each public left slot it wires the following
+operations, with a single branch for a statically singleton or empty left input.
+
+1. Capture the left occurrence and join it with the complete right table.
+   The candidate table can be no larger than the right input.
+2. Apply the closed FILTER to those merged rows. A compatible-row semi-join
+   handles eligible bodies. Otherwise each candidate slot supplies the
+   substitution for its own body evaluation in the active graph. Boolean
+   connectives combine the existence flags and other predicates. Only true
+   survives, and value comparisons use the usual lexical read sites.
+3. Left-join the same left occurrence to its passing extensions without a
+   condition. Each extension already contains every bound left cell, so the
+   second merge preserves it. An empty selection yields the original left
+   occurrence once. A padded slot contributes no rows.
+4. Combine the branches with bag UNION in slot order. Keeping occurrences
+   separate prevents a passing extension for one row from suppressing fallback
+   for another compatible row, including one with unbound variables.
+
+The existing plan encoding commits to the captures, predicates and branch
+wiring. Each intermediate and the final bag must fit their bounds. Changing
+the left input bucket of an unrolled OPTIONAL requires lowering again.
+Ordinary LeftJoin conditions keep their direct expression wiring.
+
+## Expressions and value reads
+
 The expression bridge delegates typed comparison, boolean connectives and
 membership to the shared expression library. It derives scalar values from
 checked suite keys and keeps capacity separate from SPARQL errors. FILTER retains only a true,

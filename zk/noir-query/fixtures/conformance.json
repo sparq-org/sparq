@@ -1,5 +1,62 @@
 [
   {
+    "id": "optional-exists-empty",
+    "features": ["optional", "exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",
+    "dataset": "",
+    "query": "ASK { OPTIONAL { FILTER EXISTS {} } }",
+    "expected": { "kind": "result", "result": { "Ask": true } }
+  },
+  {
+    "id": "optional-not-exists-empty",
+    "features": ["optional", "not_exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",
+    "dataset": "",
+    "query": "ASK { OPTIONAL { FILTER NOT EXISTS {} } }",
+    "expected": { "kind": "result", "result": { "Ask": true } }
+  },
+  {
+    "id": "optional-exists-merged-conjunct",
+    "features": ["optional", "optional_correlation", "exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",
+    "dataset": "<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:allows> <urn:one> .\n<urn:b> <urn:allows> <urn:two> .",
+    "query": "SELECT ?x ?y WHERE { ?x <urn:p> ?n OPTIONAL { VALUES ?y { <urn:one> <urn:one> <urn:two> } FILTER EXISTS { ?x <urn:allows> ?y } FILTER (?n > 0) } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["x", "y"],
+        "order": "Bag",
+        "rows": [["<urn:a>", "<urn:one>"], ["<urn:a>", "<urn:one>"], ["<urn:b>", null]]
+      } }
+    }
+  },
+  {
+    "id": "optional-not-exists-unbound",
+    "features": ["optional", "optional_correlation", "not_exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",
+    "dataset": "<urn:a> <urn:blocked> <urn:yes> .",
+    "query": "SELECT ?x ?y WHERE { VALUES ?x { <urn:a> <urn:a> UNDEF } OPTIONAL { VALUES (?x ?y) { (<urn:b> <urn:ok>) (UNDEF <urn:other>) } FILTER NOT EXISTS { ?x <urn:blocked> ?z } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["x", "y"],
+        "order": "Bag",
+        "rows": [["<urn:a>", null], ["<urn:a>", null], ["<urn:b>", "<urn:ok>"]]
+      } }
+    }
+  },
+  {
+    "id": "optional-exists-empty-right",
+    "features": ["optional", "exists"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",
+    "dataset": "",
+    "query": "SELECT ?y WHERE { OPTIONAL { ?s <urn:missing> ?y FILTER EXISTS {} } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": { "variables": ["y"], "order": "Bag", "rows": [[null]] } }
+    }
+  },
+  {
     "id": "exists-mixed-arithmetic-boolean",
     "features": ["exists"],
     "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",

@@ -9,7 +9,7 @@ use serde_json::Value;
 use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
-    interp::{evaluate, Cell, ResultValue, Trace},
+    interp::{evaluate, Cell, CredentialCells, ResultValue, Trace},
     lower::lower,
     witness::prover_toml,
 };
@@ -468,12 +468,7 @@ fn execute_corpus_cases(in_scope: impl Fn(&Value) -> bool) {
             Err(_) if entry["status"] != "passing" => continue,
             Err(e) => panic!("{}: {e}", fixture["id"]),
         };
-        let (credentials, trace) = host_fixture(fixture, &plan);
-        let data = credentials
-            .iter()
-            .enumerate()
-            .map(|(i, c)| c.cells(i as u32).unwrap())
-            .collect::<Vec<_>>();
+        let (data, trace) = host_fixture(fixture, &plan);
         let package = sparq_zk_query::codegen::generate_operator_fixture(&plan).unwrap();
         let workspace = workspaces
             .entry(plan.hash())
@@ -599,7 +594,7 @@ fn compiler_agreement_for_every_passing_plan() {
 fn host_fixture(
     fixture: &Value,
     plan: &sparq_zk_query::plan::Plan,
-) -> (Vec<sparq_zk_query::credential::Credential>, Trace) {
+) -> (Vec<CredentialCells>, Trace) {
     let query = fixture["query"].as_str().unwrap();
     let rdf = fixture
         .get("dataset")
@@ -609,14 +604,23 @@ fn host_fixture(
             std::fs::read_to_string(root().join("zk/sparql-evaluator/fixtures/conformance/core.nt"))
                 .unwrap()
         });
-    let data = vec![authenticated::sign(&rdf, 0)];
-    assert_eq!(data[0].issuer_root().unwrap(), authenticated::issuer_root());
-    let cells = vec![data[0].cells(0).unwrap()];
+    // The operator fixture permits an empty slot. The credential suite
+    // requires a nonempty document, so there is nothing to sign in this case.
+    let cells = if rdf.is_empty() {
+        dataset(&rdf).0
+    } else {
+        let credential = authenticated::sign(&rdf, 0);
+        assert_eq!(
+            credential.issuer_root().unwrap(),
+            authenticated::issuer_root()
+        );
+        vec![credential.cells(0).unwrap()]
+    };
     let trace = evaluate(plan, &cells, &FixtureEncoder)
         .unwrap_or_else(|e| panic!("{}: {e}", fixture["id"]));
     assert_expected(&trace, fixture);
     fixture_support::assert_engine(query, &rdf, &trace.result);
-    (data, trace)
+    (cells, trace)
 }
 
 #[test]

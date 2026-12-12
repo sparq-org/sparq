@@ -20,10 +20,10 @@ graph terms. Joins consume one output occurrence per compatible pair. FILTER che
 complete stable subsequence by destination rank. Leading projections preserve row order.
 Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
 
-The expression gadgets distinguish values, SPARQL errors and capacity refusals.
-Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
-dateTime, boolean and string datatypes. Identity operations use the RDF term encoding.
-The interpreter rejects unsupported value datatypes, excess bytes and value ranges.
+OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
+keeps all passing merges or falls back once. Expressions distinguish values, SPARQL errors and capacity refusals.
+Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals.
+Identity uses RDF term encoding. Unsupported value datatypes, excess bytes and out-of-range values refuse.
 
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph
