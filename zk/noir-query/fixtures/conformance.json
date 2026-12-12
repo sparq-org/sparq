@@ -96,5 +96,20 @@
         "rows": [["\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]]
       } }
     }
+  },
+  {
+    "id": "issuer-claim-join",
+    "features": ["joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
+    "dataset": "<urn:c1> <https://www.w3.org/2018/credentials#issuer> <urn:bank> .\n<urn:c2> <https://www.w3.org/2018/credentials#issuer> <urn:school> .\n<urn:c1> <urn:claim> <urn:paid> .",
+    "query": "SELECT ?issuer WHERE { ?c <https://www.w3.org/2018/credentials#issuer> ?issuer . ?c <urn:claim> <urn:paid> }",
+    "expected": {
+      "kind": "result",
+      "result": { "Select": {
+        "variables": ["issuer"],
+        "order": "Bag",
+        "rows": [["<urn:bank>"]]
+      } }
+    }
   }
 ]

@@ -8,8 +8,10 @@ use sparq_query_protocol::{
     MethodDescriptor, QueryForm, ResultContract, SourceEvidence, StatusPolicy, StoredRequest,
 };
 
+pub use crate::issuer_policy::IssuerPolicy;
 use crate::{
     capacity::{Bounds, OpeningProfile},
+    envelope_policy::{self, PolicyInput},
     lower::lower,
     plan::{EnvelopeFeatures, Plan, ResultForm},
     Error,
@@ -38,7 +40,8 @@ impl SignatureMode {
     }
 }
 
-/// Immutable verifier request. No field is obtained from the presentation.
+/// Verifier-owned request. Validating detached issuer evidence leaves its
+/// canonical parameters and request digest unchanged.
 ///
 /// The ambiguous unauthenticated constructor is unavailable:
 ///
@@ -60,6 +63,8 @@ pub struct Request {
     opening_profile: OpeningProfile,
     envelope_features: EnvelopeFeatures,
     signature_mode: SignatureMode,
+    issuer_policy: IssuerPolicy,
+    issuer_evidence_len: Option<usize>,
 }
 
 /// The one trusted plan reconstruction shared by request construction and `Request::plan`.
@@ -169,10 +174,74 @@ impl Request {
         policy: crate::envelope_policy::PolicyInput,
         quad_bounds: Option<&[u32]>,
     ) -> Result<Self, Error> {
-        let envelope = crate::envelope_policy::derive(&policy)?.into();
-        let mut request = Self::new_inner(stored, bounds, key, Some(envelope), quad_bounds)?;
+        Self::new_authenticated_with_issuer_policy(
+            stored,
+            bounds,
+            key,
+            policy,
+            IssuerPolicy::Listed,
+            quad_bounds,
+        )
+    }
+    /// Select listed, digest-pinned or open issuers. Non-listed policies require
+    /// empty `trust_members`. Attach detached evidence with [`Self::with_issuer_evidence`]
+    /// independently on the holder and verifier before proving or verifying.
+    pub fn new_authenticated_with_issuer_policy(
+        stored: StoredRequest,
+        bounds: Bounds,
+        key: Vec<u8>,
+        policy: PolicyInput,
+        issuers: IssuerPolicy,
+        quad_bounds: Option<&[u32]>,
+    ) -> Result<Self, Error> {
+        issuers.validate()?;
+        let envelope = if issuers == IssuerPolicy::Listed {
+            envelope_policy::derive(&policy)?
+        } else {
+            if !policy.trust_members.is_empty() {
+                return Err(Error::Invalid("mixed issuer policies".into()));
+            }
+            // No issuer root is available when the verifier issues the request.
+            // These two reserved words never enter a proof.
+            envelope_policy::derive_with_root(&policy, [0; 32], 0)?
+        };
+        let mut request = Self::new_inner(stored, bounds, key, Some(envelope.into()), quad_bounds)?;
         request.envelope_policy = Some(policy);
+        if issuers != IssuerPolicy::Listed {
+            if issuers == IssuerPolicy::Open {
+                request.signature_mode = SignatureMode::Revealed;
+            }
+            request.issuer_policy = issuers;
+            request.bind_canonical_request(&request.plan()?)?;
+        }
         Ok(request)
+    }
+    pub fn issuer_policy(&self) -> &IssuerPolicy {
+        &self.issuer_policy
+    }
+    /// Validate detached issuer evidence against this request, leaving its digest
+    /// unchanged. The verifier must start with its own request. The content bytes
+    /// count towards the presentation limit.
+    pub fn with_issuer_evidence(mut self, content: &[u8]) -> Result<Self, Error> {
+        if content.len() > self.stored.requirements().resources().presentation_bytes() as usize {
+            return Err(Error::Capacity("presentation bytes".into()));
+        }
+        let members = self.issuer_policy.members(content)?;
+        if self.issuer_policy == IssuerPolicy::Open {
+            self.check_revealed_count(members.len())?;
+        }
+        let policy = self
+            .envelope_policy
+            .as_mut()
+            .ok_or_else(|| Error::Invalid("issuer policy".into()))?;
+        policy.trust_members = members;
+        self.issuer_evidence_len = Some(content.len());
+        self.envelope_inputs()?;
+        Ok(self)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn issuer_evidence_len(&self) -> usize {
+        self.issuer_evidence_len.unwrap_or_default()
     }
     /// Store the same opening profile used to prepare the verification key.
     pub fn new_authenticated_with_opening_profile(
@@ -353,6 +422,8 @@ impl Request {
             opening_profile,
             envelope_features,
             signature_mode: SignatureMode::Hidden,
+            issuer_policy: IssuerPolicy::Listed,
+            issuer_evidence_len: None,
         };
         request.bind_canonical_request(&plan)?;
         Ok(request)
@@ -361,7 +432,14 @@ impl Request {
     /// The plan and key are shared by both modes.
     pub fn with_signature_mode(mut self, mode: SignatureMode) -> Result<Self, Error> {
         if self.signature_mode != mode {
-            self.envelope_inputs()?;
+            if self.issuer_policy == IssuerPolicy::Open {
+                return Err(Error::Invalid(
+                    "open issuers require revealed signatures".into(),
+                ));
+            }
+            if self.issuer_policy == IssuerPolicy::Listed {
+                self.envelope_inputs()?;
+            }
             self.signature_mode = mode;
             self.bind_canonical_request(&self.plan()?)?;
         }
@@ -395,20 +473,29 @@ impl Request {
         &self,
         presentation: &crate::presentation::Presentation,
     ) -> Result<Option<crate::statement::RevealedInputs>, Error> {
+        self.require_issuer_evidence()?;
         let signatures = &presentation.revealed_signatures;
         self.check_signature_disclosure(presentation.signature_mode, signatures.len())?;
         if self.signature_mode == SignatureMode::Hidden {
             return Ok(None);
         }
         if let Some(policy) = &self.envelope_policy {
-            for signature in signatures {
+            if self.issuer_policy == IssuerPolicy::Open {
                 if !policy
                     .trust_members
                     .iter()
-                    .any(|member| member.key == signature.key)
+                    .map(|m| m.key)
+                    .eq(signatures.iter().map(|s| s.key))
                 {
-                    return Err(Error::Invalid("revealed issuer key is untrusted".into()));
+                    return Err(Error::Invalid("open issuer disclosure".into()));
                 }
+            } else if signatures.iter().any(|signature| {
+                !policy
+                    .trust_members
+                    .iter()
+                    .any(|member| member.key == signature.key)
+            }) {
+                return Err(Error::Invalid("revealed issuer key is untrusted".into()));
             }
         }
         crate::statement::RevealedInputs::verify(signatures).map(Some)
@@ -444,10 +531,22 @@ impl Request {
     pub fn issuer_root(&self) -> Result<[u8; 32], Error> {
         Ok(self.envelope_inputs()?.issuer_root)
     }
+    fn require_issuer_evidence(&self) -> Result<(), Error> {
+        if self.issuer_policy != IssuerPolicy::Listed && self.issuer_evidence_len.is_none() {
+            return Err(Error::Invalid("missing issuer evidence".into()));
+        }
+        Ok(())
+    }
     /// Single trusted seam for envelope public-input derivation.
     pub fn envelope_inputs(&self) -> Result<crate::statement::EnvelopeInputs, Error> {
+        self.require_issuer_evidence()?;
         let policy = if let Some(input) = &self.envelope_policy {
-            crate::envelope_policy::derive(input)?.into()
+            if self.issuer_policy == IssuerPolicy::Open && input.trust_members.is_empty() {
+                // No active slot can use this root: revealed_count is bound to zero.
+                envelope_policy::derive_with_root(input, crate::statement::number(1), 0)?.into()
+            } else {
+                envelope_policy::derive(input)?.into()
+            }
         } else {
             self.envelope
                 .clone()
@@ -541,6 +640,15 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
         "storedRequestEncoding":sparq_query_protocol::LOCAL_ENCODING_PROFILE,
         "storedRequest":URL_SAFE_NO_PAD.encode(sparq_query_protocol::encode_stored_request(stored)),
     });
+    match &request.issuer_policy {
+        IssuerPolicy::Listed => {}
+        IssuerPolicy::TrustList { url, sha256 } => {
+            parameters["issuerPolicy"] = serde_json::json!("trustList");
+            parameters["trustListUrl"] = serde_json::json!(url.as_str());
+            parameters["trustListDigest"] = serde_json::json!(URL_SAFE_NO_PAD.encode(sha256));
+        }
+        IssuerPolicy::Open => parameters["issuerPolicy"] = serde_json::json!("open"),
+    }
     // Omission is the canonical encoding of the original hidden mode.
     if request.signature_mode == SignatureMode::Revealed {
         parameters["signatureMode"] = serde_json::json!("revealed");

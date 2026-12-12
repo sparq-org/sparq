@@ -9,7 +9,7 @@ use crate::{
     interp::{self, EncodeTerm},
     lower::lower,
     plan::{EnvelopeFeatures, Plan},
-    request::{self, Request},
+    request::{self, IssuerPolicy, Request},
     statement::{public_input_bytes, Layout, Statement},
     witness, Error,
 };
@@ -346,6 +346,31 @@ impl Compiler {
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
     ) -> Result<Answer, Error> {
+        if request.issuer_policy() == &IssuerPolicy::Open {
+            return Err(Error::Invalid("open issuer decision required".into()));
+        }
+        self.verify_with_issuer_decision(
+            request,
+            presentation,
+            expected_audience,
+            store,
+            now,
+            |_| true,
+        )
+    }
+
+    /// Verify the statement, then apply the verifier's decision to every open
+    /// credential's signing key in slot order, including repeated keys. Listed
+    /// and digest-pinned requests enforce membership without calling `accept`.
+    pub fn verify_with_issuer_decision(
+        &self,
+        request: &Request,
+        presentation: &Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+        accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
+    ) -> Result<Answer, Error> {
         let envelope = request.envelope_inputs()?;
         if request.stored().audience() != expected_audience {
             return Err(Error::Invalid("request audience".into()));
@@ -385,6 +410,16 @@ impl Compiler {
             .map_err(infrastructure)?
         {
             return Err(Error::Invalid("query proof".into()));
+        }
+        if request.issuer_policy() == &IssuerPolicy::Open {
+            let keys: Vec<_> = presentation
+                .revealed_signatures
+                .iter()
+                .map(|s| s.key)
+                .collect();
+            if !accept(&keys) {
+                return Err(Error::Invalid("open issuer decision rejected".into()));
+            }
         }
         freshness(request, now())?;
         let answer = presentation.result.clone();
@@ -434,7 +469,12 @@ fn resource_bounds(request: &Request, presentation: &Presentation) -> Result<(),
             return Err(Error::Capacity("released result".into()));
         }
     }
-    if presentation.encoded()?.len() > bounds.presentation_bytes() as usize {
+    if presentation
+        .encoded()?
+        .len()
+        .saturating_add(request.issuer_evidence_len())
+        > bounds.presentation_bytes() as usize
+    {
         return Err(Error::Capacity("presentation bytes".into()));
     }
     Ok(())

@@ -20,6 +20,7 @@
     "exists-mixed-arithmetic-boolean",
     "filter-error-removes-only-error-row",
     "in-match-survives-error",
+    "issuer-claim-join",
     "join-shared-variable",
     "limit-zero",
     "minus-disjoint-domains-keeps-left",
