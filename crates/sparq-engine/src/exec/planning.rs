@@ -81,7 +81,7 @@ pub(super) fn bgp_estimate_seeded(
     if prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(0.0);
     }
-    if seeds.is_empty() && !bgp_uses_binary(&patterns) {
+    if !bgp_uses_binary(&patterns) {
         // WCOJ (cyclic) path: the dry run does not print a single final estimate, so
         // approximate with the smallest single-pattern estimate (a conservative lower
         // bound the q-error treats like any other estimate).

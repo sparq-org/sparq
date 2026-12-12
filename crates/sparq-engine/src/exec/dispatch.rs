@@ -2409,10 +2409,10 @@ pub(super) fn eval_operator(
 fn eval_graph_pattern_traced(
     _graph: &Graph,
     p: &GraphPattern,
-    seeds: &[(&Variable, Id)],
+    _seeds: &[(&Variable, Id)],
     eval: impl FnOnce() -> Result<Bindings, String>,
 ) -> Result<Bindings, String> {
-    let idx = trace::enter(trace_label(p, !seeds.is_empty()));
+    let idx = trace::enter(trace_label(p));
     // Structured EXPLAIN (`explain-json`): attach the planner's estimated output
     // cardinality to conjunctive (BGP) nodes so the q-error compares the engine's own
     // estimate against the ANALYZE actual. Only BGP nodes carry a cardinality model;
@@ -2420,7 +2420,7 @@ fn eval_graph_pattern_traced(
     // sq-u4lgr
     #[cfg(feature = "explain-json")]
     if is_conjunctive(p) {
-        if let Ok(est) = bgp_estimate_seeded(_graph, p, seeds) {
+        if let Ok(est) = bgp_estimate_seeded(_graph, p, _seeds) {
             trace::set_est(idx, est);
         }
     }
@@ -2441,20 +2441,16 @@ fn eval_graph_pattern_traced(
 /// the text ANALYZE trace prints. sq-u4lgr
 #[cfg(feature = "explain-json")]
 pub(crate) fn trace_label_pub(p: &GraphPattern) -> String {
-    trace_label(p, false)
+    trace_label(p)
 }
 
 /// The operator label an EXPLAIN ANALYZE trace node carries (only built while tracing).
-fn trace_label(p: &GraphPattern, seeded: bool) -> String {
+pub(super) fn trace_label(p: &GraphPattern) -> String {
     if is_conjunctive(p) {
         let mut patterns = Vec::new();
         let mut filters = Vec::new();
         flatten_conjunction(p, &mut patterns, &mut filters);
-        let plan = if seeded || bgp_uses_binary(&patterns) {
-            "binary GOO"
-        } else {
-            "worst-case-optimal (LFTJ)"
-        };
+        let plan = if bgp_uses_binary(&patterns) { "binary GOO" } else { "worst-case-optimal (LFTJ)" };
         return format!("BGP [{plan}] ({} patterns, {} filters)", patterns.len(), filters.len());
     }
     match p {

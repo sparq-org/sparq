@@ -59,10 +59,14 @@ fn multiset(g: &Graph, q: &str) -> Table {
 
 /// Runs `q` with the theta anti-join forced OFF then ON, returning both multisets.
 fn on_off(g: &Graph, q: &str) -> (Table, Table) {
+    theta_variants(|| multiset(g, q))
+}
+
+fn theta_variants<T>(run: impl Fn() -> T) -> (T, T) {
     let prev = theta_antijoin_testing::set_enabled(false);
-    let off = multiset(g, q);
+    let off = run();
     theta_antijoin_testing::set_enabled(true);
-    let on = multiset(g, q);
+    let on = run();
     theta_antijoin_testing::set_enabled(prev);
     (off, on)
 }
@@ -172,7 +176,8 @@ fn literal_correlation_value_correct() {
     // it. Correlate on a shared integer KEY that appears in two lexical forms.
     let g = load(
         "ex:d0 ex:key \"1\"^^xsd:integer .   ex:d0 ex:rank \"5\"^^xsd:integer .
-         ex:d1 ex:key \"01\"^^xsd:integer .  ex:d1 ex:rank \"3\"^^xsd:integer .",
+         ex:d1 ex:key \"01\"^^xsd:integer .  ex:d1 ex:rank \"3\"^^xsd:integer .
+         ex:d2 ex:key 2 . ex:d2 ex:rank 1 .",
     );
     // Anti-join: a document with NO other document of the SAME key value and a lower
     // rank. d0 (key=1, rank=5) and d1 (key=01≡1, rank=3): d1's rank 3 < d0's rank 5,
@@ -188,9 +193,9 @@ fn literal_correlation_value_correct() {
     }";
     let (off, on) = on_off(&g, q);
     assert_eq!(off, on, "literal value-equality correlation differs on vs off");
-    // Only d1 survives (its rank is the minimum for key value 1).
-    assert_eq!(on.len(), 1, "exactly one document (d1) survives the value-correct anti-join");
-    assert_eq!(on[0][0].as_deref(), Some("<http://example.org/d1>"));
+    // Skipping the key recheck would let the lower-ranked d2 eliminate d1.
+    let docs: Vec<_> = on.iter().map(|row| row[0].as_deref().unwrap()).collect();
+    assert_eq!(docs, ["<http://example.org/d1>", "<http://example.org/d2>"]);
 }
 
 #[test]
@@ -499,6 +504,44 @@ fn sameterm_literal_hash_path_equivalence() {
     assert!(fired && bindings > 64, "expected hash path on literal sameTerm keys: {}", bindings);
 }
 
+#[test]
+fn hash_value_comparisons_include_rows_outside_identity_buckets() {
+    // All right keys are value-equal to left keys, but have distinct IDs.
+    let mut ttl = String::new();
+    let mut all = Table::new();
+    for i in 1..=65 {
+        ttl.push_str(&format!(
+            "ex:d{i} ex:left {i} . ex:w{i} ex:right \"0{i}\"^^xsd:integer .\n"
+        ));
+        all.push(vec![Some(format!("<http://example.org/d{i}>"))]);
+    }
+    all.sort();
+    let g = load(&ttl);
+    let none = Table::new();
+    for (relation, expected) in [
+        ("sameTerm(?a, ?b)", &all),
+        ("?a = ?b", &none),
+        ("?a IN (?b)", &none),
+    ] {
+        let q = format!(
+            "SELECT ?d {{
+                ?d ex:left ?a
+                OPTIONAL {{ ?w ex:right ?b FILTER({relation}) }}
+                FILTER(!bound(?w))
+            }}"
+        );
+        theta_antijoin_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(
+            theta_antijoin_testing::stats(),
+            (true, 65, 65),
+            "{relation}"
+        );
+        assert_eq!(on, off, "{relation}");
+        assert_eq!(&on, expected, "{relation}");
+    }
+}
+
 fn assert_small_term_seed(first: &str, second: &str, identical: bool) {
     let mut ttl = format!(
         "ex:d0 ex:selected true; ex:key {first}; ex:rank 5 .
@@ -635,15 +678,15 @@ fn sameterm_small_seed_respects_scope_and_triple_terms() {
         r#"ex:d0 ex:key "hello"; ex:rank 5 .
            ex:d1 ex:key "hello"; ex:rank 3 .
            ex:other ex:key "other"; ex:rank 1 .
-           ex:d1 ex:fact <<( ex:x ex:rank 3 )>> .
+           ex:d1 ex:fact <<( ex:x ex:rank 7 )>> .
            ex:other ex:fact <<( ex:y ex:rank 1 )>> ."#,
     );
     // The global winner has a different key. Seeding below LIMIT would
     // incorrectly pick d1 and eliminate d0, just as the flat BGP does.
     for (right, survives, rows) in [
         ("?d2 ex:key ?k2; ex:rank ?r2", false, 2),
-        // The triple term binds ?r2 through structural decomposition.
-        ("?d2 ex:key ?k2; ex:fact <<( ?x ex:rank ?r2 )>>", false, 2),
+        // Only the unrelated key has a lower rank inside its triple term.
+        ("?d2 ex:key ?k2; ex:fact <<( ?x ex:rank ?r2 )>>", true, 2),
         (
             "{ SELECT ?k2 ?r2 WHERE { ?d2 ex:key ?k2; ex:rank ?r2 } ORDER BY ?r2 LIMIT 1 }",
             true,
@@ -660,7 +703,11 @@ fn sameterm_small_seed_respects_scope_and_triple_terms() {
         theta_antijoin_testing::reset_stats();
         let (off, on) = on_off(&g, &q);
         assert_eq!(off, on);
-        assert_eq!(on.len(), usize::from(survives));
+        if survives {
+            assert_eq!(on, vec![vec![Some("<http://example.org/d0>".to_owned())]]);
+        } else {
+            assert!(on.is_empty());
+        }
         assert_eq!(theta_antijoin_testing::stats(), (true, rows, 1));
     }
 }
@@ -706,15 +753,193 @@ fn sameterm_seed_keeps_temporal_capacity_checks() {
             }
         }
         let g = load(&ttl);
-        let prev = theta_antijoin_testing::set_enabled(false);
-        let off = sparq_engine::query_with_budget(&g, &q, &budget);
-        theta_antijoin_testing::set_enabled(true);
-        let on = sparq_engine::query_with_budget(&g, &q, &budget);
-        theta_antijoin_testing::set_enabled(prev);
+        let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
         let error = off.unwrap_err();
         assert!(error.contains("temporal-year"));
         assert_eq!(on.unwrap_err(), error);
     }
+}
+
+#[test]
+fn theta_preserves_numeric_capacity_errors_on_mixed_terms() {
+    use sparq_engine::{EvaluationCapacity, PreparedQuery, QueryBudget, QueryFailure};
+
+    let budget = QueryBudget {
+        strict_numeric_capacity: true,
+        ..QueryBudget::unlimited()
+    };
+    let mut ttl = String::from(
+        r#"ex:d ex:key "s"; ex:owner _:a .
+           ex:w ex:key2 "s"; ex:owner2 "9223372036854775808"^^xsd:integer ."#,
+    );
+    // A blank node probe could skip the checked numeric operand on either strategy.
+    for large in [false, true] {
+        if large {
+            for i in 0..64 {
+                ttl.push_str(&format!("\nex:d{i} ex:key \"s\"; ex:owner _:b{i} ."));
+            }
+        }
+        let g = load(&ttl);
+        for cond in ["sameTerm(?k, ?k2) && ?b = ?b2", "?b = ?b2", "?b IN (?b2)"] {
+            let q = PreparedQuery::parse(&format!(
+                "{PFX}SELECT ?d {{
+                    ?d ex:key ?k; ex:owner ?b
+                    OPTIONAL {{ ?w ex:key2 ?k2; ex:owner2 ?b2 FILTER({cond}) }}
+                    FILTER(!bound(?w))
+                }}"
+            ))
+            .unwrap();
+            let (off, on) = theta_variants(|| {
+                sparq_engine::query_prepared_with_budget_detailed(&g, &q, &budget)
+            });
+            let expected = QueryFailure::Capacity(EvaluationCapacity::NumericRepresentation);
+            assert_eq!(off.unwrap_err(), expected, "{cond}");
+            assert_eq!(on.unwrap_err(), expected, "{cond}");
+        }
+    }
+}
+
+#[test]
+fn theta_preserves_hard_errors_in_nested_conditions() {
+    let g = load(
+        r#"ex:a ex:key "K" . ex:b ex:key "K" .
+           ex:b ex:p ex:x . ex:a ex:p ex:y .
+           ex:x ex:q 1 . ex:y ex:q 2 .
+           ex:c ex:key "L"; ex:p ex:z ."#,
+    );
+    // Swap which candidate succeeds. With ?w = ?w both candidates succeed
+    // and the OR must short-circuit without raising the error at all.
+    for success in ["ex:b", "ex:a", "?w"] {
+        for (expr, diagnostic) in [
+            ("ex:missing(?rank)", "unsupported SPARQL function"),
+            (
+                "isLiteral(ex:missing(?rank))",
+                "unsupported SPARQL function",
+            ),
+            (
+                "EXISTS { ?o ex:q+ <<( ?j ex:p ex:v )>> }",
+                "variable where a term was expected",
+            ),
+            #[cfg(not(feature = "regex"))]
+            ("REGEX(STR(?rank), '1')", "unsupported SPARQL function"),
+            #[cfg(not(feature = "digest"))]
+            ("SHA256(STR(?rank)) = ''", "unsupported SPARQL function"),
+        ] {
+            let q = format!(
+                r#"{PFX}SELECT ?k {{
+                    VALUES ?k {{ "K" }}
+                    OPTIONAL {{
+                        ?w ex:key ?k2; ex:p ?v . ?v ex:q ?rank
+                        FILTER(sameTerm(?k, ?k2) && (?w = {success} || {expr}))
+                    }}
+                    FILTER(!bound(?w))
+                }}"#
+            );
+            let (off, on) = theta_variants(|| query(&g, &q));
+            if success == "?w" {
+                assert!(off.unwrap().rows.is_empty());
+                assert!(on.unwrap().rows.is_empty());
+                continue;
+            }
+            let error = off.unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+            assert_eq!(on.unwrap_err(), error, "{success} / {expr}");
+        }
+    }
+}
+
+#[test]
+fn sameterm_seed_preserves_cyclic_plan_under_row_budget() {
+    let mut ttl = String::from(r#"ex:hub ex:key "K" . ex:y0 ex:key "K" ."#);
+    for i in 0..6 {
+        ttl.push_str(&format!(
+            "\nex:x{i} ex:p ex:hub . ex:hub ex:q ex:z{i} .
+             ex:u{i} ex:p ex:y{i} . ex:y{i} ex:q ex:v{i} .
+             ex:w{i} ex:r ex:x0, ex:x1, ex:x2, ex:x3 ."
+        ));
+    }
+    ttl.push_str("\nex:z3 ex:r ex:x4 .");
+    let g = load(&ttl);
+    let q = format!(
+        r#"{PFX}SELECT ?a {{
+            VALUES ?a {{ "K" }}
+            OPTIONAL {{
+                ?x ex:p ?y . ?y ex:q ?z . ?z ex:r ?x . ?y ex:key ?inner
+                FILTER(sameTerm(?a, ?inner))
+            }}
+            FILTER(!bound(?x))
+        }}"#
+    );
+    // The hub's fan-in times fan-out exceeds the budget before the closing edge.
+    let budget = sparq_engine::QueryBudget {
+        max_rows: Some(30),
+        ..sparq_engine::QueryBudget::unlimited()
+    };
+    let (off, on) = theta_variants(|| sparq_engine::query_with_budget(&g, &q, &budget));
+    assert!(off.unwrap().rows.is_empty());
+    assert!(on.unwrap().rows.is_empty());
+    let trace = sparq_engine::explain_analyze_with_budget(&g, &q, &budget).unwrap();
+    assert!(
+        trace
+            .lines()
+            .any(|l| l.contains("LFTJ") && l.contains("rows=1 ")),
+        "{trace}"
+    );
+    #[cfg(feature = "explain-json")]
+    {
+        fn bgp(plan: &sparq_engine::PlanNode) -> Option<&sparq_engine::PlanNode> {
+            if plan.operator.contains("LFTJ") {
+                Some(plan)
+            } else {
+                plan.children.iter().find_map(bgp)
+            }
+        }
+        let plan = sparq_engine::explain_plan_analyze_with_budget(&g, &q, &budget).unwrap();
+        let right = bgp(&plan).expect("cyclic right BGP");
+        // LFTJ estimates the smallest relation (two key triples).
+        assert_eq!((right.estimated, right.actual), (Some(2.0), Some(1)));
+    }
+}
+
+#[cfg(feature = "zk")]
+#[test]
+fn theta_records_the_original_optional_scan_for_a_local_miss() {
+    use oxrdf::{Literal, NamedNode, Term};
+    use sparq_engine::zk::{self, Op, SlotPattern, Step};
+
+    let g = load(r#"ex:d ex:key "b" ."#);
+    let q = format!(
+        r#"{PFX}SELECT ?a {{
+            VALUES ?a {{ "missing" }}
+            OPTIONAL {{ ?w ex:key ?k FILTER(sameTerm(?a, ?k)) }}
+            FILTER(!bound(?w))
+        }}"#
+    );
+    let (off, on) = theta_variants(|| {
+        let _guard = zk::install();
+        let result = query(&g, &q).unwrap();
+        (result.rows, zk::take())
+    });
+    assert_eq!(on, off);
+    let (rows, trace) = on;
+    assert_eq!(rows, vec![vec![Some(Term::from(Literal::from("missing")))]]);
+    let key = Term::from(NamedNode::new("http://example.org/key").unwrap());
+    let d = Term::from(NamedNode::new("http://example.org/d").unwrap());
+    assert_eq!(trace.patterns.len(), 1);
+    assert_eq!(
+        trace.patterns[0].pattern.slots,
+        [
+            SlotPattern::Var("w".into()),
+            SlotPattern::Term(key.clone()),
+            SlotPattern::Var("k".into())
+        ]
+    );
+    assert_eq!(
+        trace.patterns[0].triples,
+        vec![[d, key, Literal::from("b").into()]]
+    );
+    assert!(trace.steps.contains(&Step::Scan { pattern: 0 }));
+    assert!(trace.steps.contains(&Step::Enter(Op::Optional)));
 }
 
 #[test]
