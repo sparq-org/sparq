@@ -12,46 +12,41 @@ fn decimal_graph(lexical: &str) -> Graph {
     .unwrap()
 }
 
-fn decimal_filter_bind_result(graph: &Graph, expression: &str) -> Option<bool> {
+fn assert_decimal_filter_bind(graph: &Graph, expression: &str, expected: bool) {
     let bound = crate::query(
         graph,
         &format!("SELECT ?b WHERE {{ ?s <urn:v> ?v BIND({expression} AS ?b) }}"),
     )
     .unwrap();
-    assert_eq!(bound.rows.len(), 1);
-    let result = match &bound.rows[0][0] {
-        Some(term) if term == &Term::Literal(Literal::from(true)) => Some(true),
-        Some(term) if term == &Term::Literal(Literal::from(false)) => Some(false),
-        None => None,
-        other => panic!("unexpected comparison result {other:?}"),
-    };
+    assert_eq!(
+        bound.rows,
+        vec![vec![Some(Term::Literal(Literal::from(expected)))]],
+        "BIND {expression}"
+    );
     let query = format!("SELECT ?s WHERE {{ ?s <urn:v> ?v FILTER({expression}) }}");
-    let expected = usize::from(result == Some(true));
+    let rows = usize::from(expected);
     assert_eq!(
         crate::query(graph, &query).unwrap().rows.len(),
-        expected,
+        rows,
         "FILTER {expression}"
     );
     assert_eq!(
         crate::count(graph, &query).unwrap(),
-        expected,
+        rows,
         "count FILTER {expression}"
-    );
-    result
-}
-
-fn assert_decimal_filter_bind(graph: &Graph, expression: &str, expected: bool) {
-    assert_eq!(
-        decimal_filter_bind_result(graph, expression),
-        Some(expected),
-        "BIND {expression}"
     );
 }
 
 #[test]
 fn decimal_underflow_filter_agrees_with_bind() {
     let tiny = format!("0.{}1", "0".repeat(324));
-    assert_decimal_filter_bind(&decimal_graph(&tiny), "?v > 0", true);
+    let graph = decimal_graph(&tiny);
+    assert_decimal_filter_bind(&graph, "?v > 0", true);
+    assert_decimal_filter_bind(&graph, "?v = 0", false);
+    // Computed terms have their own cache, independent of the graph dictionary.
+    let mut local = LocalVocab::default();
+    let id = local.intern(decimal_term(&tiny));
+    assert_eq!(local.numeric(id), None);
     assert_decimal_filter_bind(&decimal_graph(&format!("-{tiny}")), "?v < 0", true);
 }
 
@@ -77,7 +72,8 @@ fn decimal_gate_remains_correct_after_fork_and_update() {
     let updated = crate::update(
         &fork,
         &format!("INSERT DATA {{ <urn:tiny> <urn:v> \"{tiny}\"^^<http://www.w3.org/2001/XMLSchema#decimal> }}"),
-    ).unwrap();
+    )
+    .unwrap();
     assert!(updated.has_decimal_needing_exact_comparison());
     assert!(!parent.has_decimal_needing_exact_comparison());
     assert!(!fork.has_decimal_needing_exact_comparison());
@@ -109,11 +105,12 @@ fn distinct_underflow_decimals_compare_and_sort_exactly() {
     assert_decimal_filter_bind(&graph, &format!("?v = {constant}"), false);
     assert_decimal_filter_bind(&graph, &format!("?v < {constant}"), true);
     assert_decimal_filter_bind(&graph, &format!("?v > {constant}"), false);
-    // Both variable operands also exercise the f64-tie recheck in the evaluator.
+    // Both variable operands must survive a cache miss.
     let graph = Graph::load_str(
         &format!("<urn:b> <urn:v> {constant} .\n<urn:a> <urn:v> \"{low}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
         "ntriples",
-    ).unwrap();
+    )
+    .unwrap();
     let pair = crate::query(
         &graph,
         "SELECT ?x ?y WHERE { ?s <urn:v> ?x . ?t <urn:v> ?y FILTER(?x < ?y) }",
@@ -179,10 +176,14 @@ proptest::proptest! {
         let lexical = scaled_decimal(coefficient, exponent, negative);
         let neighbor = scaled_decimal(coefficient + 1, exponent, negative);
         let graph = decimal_graph(&lexical);
-        // Covers all binary64 exponents, gradual underflow, zero underflow and
-        // overflow. BIND checks the exact evaluator independently of pushdown.
-        for rhs in ["0", lexical.as_str(), neighbor.as_str()] {
-            let order = cmp_decimal_str(&lexical, rhs).unwrap();
+        // Scaling by a positive power of ten preserves the coefficient order.
+        // Negating both operands reverses it, even outside arithmetic capacity.
+        for (rhs, order) in [
+            ("0", Ordering::Greater),
+            (lexical.as_str(), Ordering::Equal),
+            (neighbor.as_str(), Ordering::Less),
+        ] {
+            let order = if negative { order.reverse() } else { order };
             let constant = format!("\"{rhs}\"^^<http://www.w3.org/2001/XMLSchema#decimal>");
             for (op, expected) in [
                 ("=", order == Ordering::Equal),
@@ -191,15 +192,7 @@ proptest::proptest! {
                 ("<=", order != Ordering::Greater),
                 (">=", order != Ordering::Less),
             ] {
-                let result = decimal_filter_bind_result(&graph, &format!("?v {op} {constant}"));
-                // Beyond arithmetic capacity, the property still checks FILTER/BIND
-                // agreement, including unbound/error results. Within capacity it also
-                // checks the arbitrary-scale lexical comparison oracle.
-                if Num::of_parts(&lexical, xsd::DECIMAL.as_str()).is_some()
-                    && Num::of_parts(rhs, xsd::DECIMAL.as_str()).is_some()
-                {
-                    proptest::prop_assert_eq!(result, Some(expected));
-                }
+                assert_decimal_filter_bind(&graph, &format!("?v {op} {constant}"), expected);
             }
         }
     }
@@ -250,6 +243,7 @@ fn cmp_decimal_str_is_exact() {
     assert_eq!(cmp_decimal_str("1.2.3", "1"), None);
     assert_eq!(cmp_decimal_str("1e5", "1"), None);
 }
+
 #[test]
 fn interpreted_comparisons_keep_exact_values_beyond_the_tower() {
     let graph = Graph::load_str("", "n-triples").unwrap();

@@ -28,33 +28,27 @@ loaders live in `sparq-core`; the binary HDT archive format (including content-s
 
 ## Literal validity and cache eligibility
 
-RDF ingestion preserves ill-typed literals. To check numeric datatype
-membership, call `sparq_core::numeric_literal_valid(value, datatype_iri)`: this
-checks raw lexical grammar and integer subtype facets, rejecting all boundary
-whitespace. This includes the
-range of `xsd:byte` and unsigned integer types. It does not impose the evaluator's
-finite mantissa capacity. `numeric_cache_value` can return `None` for a valid large
-number; a missing cache value is not a datatype-validity result.
-`Graph::has_decimal_needing_exact_comparison()` also flags uncached valid integer/decimal
-literals, so numeric FILTER pushdown defers to exact evaluation rather than
-excluding them. Cached high-precision decimals still set this graph-wide guard;
-ill-typed literals and floating NaN do not. Forks inherit the gate's memo and its
-scanned dictionary watermark. Appending terms to a graph proved safe checks only
-the new IDs; an unsafe verdict remains sticky because dictionary terms linger
-after deletion and compaction.
+RDF ingestion preserves ill-typed literals. Choose the check that fits your use.
 
-`sparq_core::decimal_needs_exact_comparison(lexical)` conservatively flags plain
-decimals with more than `f64::DIGITS` significant digits or a nonzero value whose
-cached image is zero/subnormal (below `f64::MIN_POSITIVE`). Zero remains safe.
-`Graph::has_decimal_needing_exact_comparison()` memoizes that decision over cached
-decimal terms using their existing numeric images. Its packed memo also covers
-uncached valid exact numerics; forks inherit the scanned prefix and safe graphs
-eagerly classify only appended IDs.
-`has_high_precision_decimal()` remains as a deprecated forwarding alias.
-The engine uses the same predicate for FILTER
-constants and declines numeric pushdown when either side needs exact comparison.
-Numeric cache values and the `numerics-v3.bin` format are unchanged; reopening an
-existing store computes the new guard in memory.
+- `sparq_core::numeric_literal_valid(value, datatype_iri)` checks raw lexical grammar
+  and integer subtype facets, including unsigned ranges. It rejects boundary
+  whitespace and imposes no arithmetic capacity limit.
+- `sparq_core::numeric_literal_f64(value, datatype_iri)` returns the floating-point
+  image within arithmetic capacity, including NaN. Approximate summaries can use
+  this conversion even when a decimal rounds to zero.
+- `sparq_core::numeric_cache_value(value, datatype_iri)` and `Graph::numeric_value(id)`
+  also exclude NaN and decimals that need exact comparison. A cache miss can
+  represent a valid number. The original RDF term remains in the dictionary.
+
+`sparq_core::decimal_needs_exact_comparison(lexical)` flags invalid decimal spellings,
+more than `f64::DIGITS` significant digits, and nonzero decimals whose floating
+image is zero or subnormal. Literal zero remains eligible at any scale.
+`Graph::has_decimal_needing_exact_comparison()` flags every valid integer or
+decimal missing from the cache. A cache-only filter would drop these terms.
+Forks inherit the verdict and the scanned dictionary prefix. When all entries
+are safe, writes check only the new IDs. Once set, the flag persists because
+dictionary entries survive deletion and compaction.
+`has_high_precision_decimal()` remains a deprecated alias.
 
 `temporal::Timeline::parse_datetime`, `parse_date`, `parse_civil_date` and
 `parse_tz` reject raw boundary whitespace, malformed calendar/timezone values and timestamps outside their
@@ -70,8 +64,10 @@ Raw RDF temporal literals undergo no XML preprocessing; string casts are separat
 `Graph::open` ignores legacy `numerics.bin`/`temporals.bin` and both v2 caches,
 which could contain padded raw literals, and recomputes values from the dictionary.
 It does not rewrite old caches or drop ill-typed RDF terms. Current writers use
-`numerics-v3.bin` and `temporals-v4.bin` across ordinary, compressed and external
-builds; absent or wrong-sized current caches are rebuilt in memory. To persist a
+`numerics-v3.bin` with header `SPQNUM03` and `temporals-v4.bin` across ordinary,
+compressed and external builds. Older numeric headers can contain underflowed
+zeros. Opening those archives rebuilds the numeric cache in memory, as for
+missing or wrong-sized cache files. To persist a
 migrated archive, call `Graph::open(old)?.save(new)?` with a separate destination.
 Until saved, legacy opens repeat the dictionary scan and cache allocation.
 Cache versions signal semantic compatibility; they do not authenticate archive

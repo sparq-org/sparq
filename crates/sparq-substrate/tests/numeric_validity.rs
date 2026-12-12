@@ -6,35 +6,27 @@ use sparq_core::{
     decimal_needs_exact_comparison, exact_numeric_literal_valid, numeric_cache_value,
     numeric_literal_valid,
 };
-use sparq_substrate::numeric::{cmp_decimal_parts, split_decimal, Num};
+use sparq_substrate::numeric::{cmp_plain_decimal, Num};
 
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(256))]
     #[test]
     fn admitted_decimal_comparisons_preserve_decimal_round_trip(
-        coefficient in 1_u64..1_000_000_000_000_000,
-        exponent in -1100_i32..=310,
-        negative in proptest::bool::ANY,
+        coefficient in "[1-9][0-9]{0,17}",
+        zeros in 0_usize..=350,
+        sign in proptest::sample::select(vec!["", "-", "+"]),
     ) {
-        let digits = coefficient.to_string();
-        let magnitude = if exponent >= 0 {
-            format!("{digits}{}", "0".repeat(exponent as usize))
-        } else {
-            let scale = (-exponent) as usize;
-            if scale < digits.len() {
-                format!("{}.{}", &digits[..digits.len() - scale], &digits[digits.len() - scale..])
-            } else {
-                format!("0.{}{digits}", "0".repeat(scale - digits.len()))
-            }
-        };
-        let lexical = format!("{}{magnitude}", if negative { "-" } else { "" });
-        if !decimal_needs_exact_comparison(&lexical) {
-            // This oracle uses arbitrary-scale lexical comparison, independently
-            // of the numeric tower's bounded mantissa and the guard's digit count.
-            let round_trip = lexical.parse::<f64>().unwrap().to_string();
+        let lexical = format!("{sign}0.{}{coefficient}", "0".repeat(zeros));
+        let dt = oxrdf::vocab::xsd::DECIMAL.as_str();
+        // Every generated coefficient fits the arithmetic tower, even when
+        // the floating image is zero or has lost significant digits.
+        proptest::prop_assert!(Num::of_parts(&lexical, dt).is_some());
+        let cached = numeric_cache_value(&lexical, dt);
+        proptest::prop_assert_eq!(cached.is_none(), decimal_needs_exact_comparison(&lexical));
+        if let Some(image) = cached {
             proptest::prop_assert_eq!(
-                cmp_decimal_parts(split_decimal(&lexical).unwrap(), split_decimal(&round_trip).unwrap()),
-                std::cmp::Ordering::Equal,
+                cmp_plain_decimal(&lexical, &image.to_string()),
+                Some(std::cmp::Ordering::Equal),
             );
         }
     }

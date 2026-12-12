@@ -10,7 +10,7 @@
 //!   `rows_delegated > 0` — proving both halves of the hybrid executed.
 //! - **T2 (tie-exactness witness):** the decimal `"0.99999999999999995"` (= 1 − 5×10⁻¹⁷,
 //!   which rounds UP to f64 `1.0`) vs constant `1`: exact comparison gives `true` but a
-//!   naive pure-f64 path would confident-fail (`1.0 < 1.0 = false`); the tri-mask delegates.
+//!   comparison of the rounded images gives `false`. The graph guard declines vectorization.
 //!   The 2^53 integer pair is tested by the unit test `tie_exactness_2_to_53_classified_as_tie`
 //!   in `chunk_select.rs`.
 //! - **T3 (operator sweep):** all five operators × boundary constants over the T1 column,
@@ -136,45 +136,12 @@ fn t1_mixed_column_both_populations_probe() {
 
 // ==== T2: tie-exactness witness ===================================================
 
-/// T2 (sq-y5ew5): end-to-end decimal tie-exactness witness + the `sq-lr2ii` guard
-/// interaction (reconciled after merging main).
-///
-/// The witness is the decimal `"0.99999999999999995"^^xsd:decimal` (= 1 − 5×10⁻¹⁷):
-///
-/// - `f64("0.99999999999999995") = 1.0` (rounds UP: 1 − 5×10⁻¹⁷ lies ABOVE the midpoint
-///   1 − 2⁻⁵⁴ ≈ 1 − 5.55×10⁻¹⁷ between pred(1.0) and 1.0, so nearest-even rounds up)
-/// - Exact comparison: `0.99999999999999995 < 1` → `true`
-///
-/// It is a genuine **tie** with the constant `1`: the f64 values are equal (1.0 == 1.0),
-/// yet the exact values differ, so a naive pure-f64 path would confident-FAIL (1.0 < 1.0 =
-/// false) and drop the row, while the exact comparison keeps it.
-///
-/// **Why the vectorized seam does NOT engage here (and why that is correct).** The
-/// decimal witness carries > 15 significant digits. Two
-/// result-equivalent guards steer unsafe decimal precision or magnitude
-/// away from the f64 fast path *before* the vectorized `columnar_filter` seam is reached:
-/// the constant-side `decimal_needs_exact_comparison` guard (`lit_num` in `extract_sargable`)
-/// and the graph-side `Graph::has_decimal_needing_exact_comparison` guard, which declines
-/// the sargable path whenever the graph holds a decimal requiring exact comparison.
-/// This graph does hold one (the witness), so `extract_sargable` returns `None`, the seam
-/// records a decline (`chunks_built == 0`), and the exact **scalar** path evaluates the
-/// FILTER. The tie is therefore delivered to the tri-mask ONLY at the kernel unit level
-/// (`tie_exactness_2_to_53_classified_as_tie` in `chunk_select.rs`, which pins the
-/// `x == c` tie classification directly); no end-to-end query can both engage the seam and
-/// carry this precision collision, because the decimal guard declines it.
-///
-/// Asserts: (1) the witness f64 equals 1.0 (tie precondition — if this regresses the
-/// witness becomes a confident lane and the test logic is invalid); (2) the witness row
-/// survives FILTER(?fval < 1) and the result is **byte-identical** to the scalar reference
-/// (result-equivalence across the guard); (3) `chunks_built == 0` — the precision/magnitude
-/// guard declines the sargable/vectorized path for this graph, so the exact scalar path handles it.
+/// T2 (sq-y5ew5). The decimal witness rounds to 1.0 but is strictly smaller.
+/// It misses the numeric cache, so the graph guard must decline vectorization
+/// before building chunks. The exact scalar comparison keeps the row.
 #[test]
 fn t2_tie_exactness_decimal_witness() {
     let mut nt = String::new();
-    // The tie witness: 0.99999999999999995 is strictly less than 1 exactly (= 1 − 5×10⁻¹⁷),
-    // but its f64 is 1.0 (rounds UP past the midpoint 1 − 2⁻⁵⁴). The tri-mask sees x == c
-    // (1.0 == 1.0) and delegates; the scalar exact-lexical recheck returns true for
-    // FILTER(?fval < 1). A naive pure-f64 path would confident-fail (1.0 < 1.0 = false).
     nt.push_str(&format!(
         "<http://ex/witness> <http://ex/v> \"0.99999999999999995\"^^<{XSD_DEC}> .\n"
     ));
@@ -195,10 +162,6 @@ fn t2_tie_exactness_decimal_witness() {
         PFX
     );
 
-    // Tie precondition: the stored lexical must decode to f64 1.0 (same as the constant).
-    // If this ever regresses the witness becomes a confident lane (f64 < 1.0), and
-    // rows_delegated > 0 below would no longer prove the delegate path fired.
-    // Verified once statically (verify_t2 snippet) and here at runtime.
     let witness_f64: f64 = "0.99999999999999995"
         .parse()
         .expect("T2 TIE-PRECONDITION: witness decimal must parse to f64");
@@ -230,23 +193,10 @@ fn t2_tie_exactness_decimal_witness() {
         "T2: columnar and scalar results must be byte-identical"
     );
 
-    // The witness must survive: 0.99999999999999995 < 1 exactly (= 1 − 5×10⁻¹⁷).
-    // Its f64 rounds to 1.0 so a naive pure-f64 path would drop it (1.0 < 1.0 = false);
-    // survival here proves the tri-mask delegated it and the scalar recheck returned true.
     assert!(
         json_col.contains("0.99999999999999995"),
-        "T2: the tie-witness decimal 0.99999999999999995 must survive FILTER(?fval < 1) \
-         (exact < 1, but f64 rounds to 1.0 — tri-mask must delegate, not confident-fail)"
+        "the decimal witness must survive FILTER(?fval < 1)"
     );
-
-    // Guard interaction. This precision witness has > 15 significant digits.
-    // A graph holding that decimal
-    // trips the graph-side `Graph::has_decimal_needing_exact_comparison` guard. The
-    // constant-side guard uses `decimal_needs_exact_comparison`, so
-    // `extract_sargable` returns `None` and the vectorized seam DECLINES before it runs. The
-    // exact scalar path handles the FILTER instead; the byte-identity + witness-survival
-    // assertions above prove that is result-correct. The tie CLASSIFICATION kernel is pinned
-    // directly by `tie_exactness_2_to_53_classified_as_tie` in `chunk_select.rs`.
     assert_eq!(
         snap.chunks_built, 0,
         "T2: the decimal precision/magnitude guard must DECLINE the \

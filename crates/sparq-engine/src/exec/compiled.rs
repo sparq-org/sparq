@@ -1354,9 +1354,9 @@ pub(super) fn as_num(v: &Value) -> Option<f64> {
     match v {
         Value::Num(n) => Some(n.f64()),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        // Keep scalar comparisons and caches on the same raw
-        // lexical/facet acceptance path; string constructors preprocess separately.
-        Value::Term(Term::Literal(l)) => numeric_cache_f64(l),
+        // Total ordering still needs an image for uncached decimals and NaN.
+        // CompareTerm::exact_cmp orders exact values that share an image.
+        Value::Term(Term::Literal(l)) => sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str()),
         _ => None,
     }
 }
@@ -1369,15 +1369,10 @@ pub(super) fn is_numeric_dt(l: &Literal) -> bool {
         || dt == xsd::FLOAT.as_str()
 }
 
-/// Returns the raw literal's numeric image within the shared cache lane.
-/// Invalid lexical forms, subtype facets and unsupported representations return None.
+/// Constants and locally interned terms use the same admission rule as stored terms.
 #[inline]
 pub(super) fn numeric_cache_f64(l: &Literal) -> Option<f64> {
-    if is_numeric_dt(l) && Num::of_literal(l).is_some() {
-        sparq_core::numeric_lexical_f64(l.value(), l.datatype().as_str())
-    } else {
-        None
-    }
+    sparq_core::numeric_cache_value(l.value(), l.datatype().as_str())
 }
 
 // sq-vezew (epic sq-qonbz, Phase 4): the engine implements the substrate's

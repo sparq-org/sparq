@@ -120,8 +120,8 @@ pub struct Graph {
     /// Indexes using the dictionary's IDs ([`store`](Self::store) reads them). Private, like
     /// the dictionary.
     store: TripleStore,
-    /// Parallel to the dictionary: the f64 value of each numeric literal (NaN for
-    /// non-numeric terms). Lets the engine evaluate numeric filters / comparisons
+    /// Parallel to the dictionary: cached numeric images (NaN for cache misses).
+    /// Lets the engine evaluate numeric filters / comparisons
     /// / ORDER BY without materialising the term and parsing its string each time
     /// — a lightweight, u32-id-preserving stand-in for QLever's inline ValueIds.
     numerics: NumData,
@@ -781,49 +781,18 @@ pub fn parse_xsd_f64(v: &str) -> Option<f64> {
     }
 }
 
-/// Checks raw numeric membership and the cache's finite representation capacity.
-///
-/// This mirrors `Num::of_literal`: signed integer digits with subtype
-/// facets, decimal notation without exponents, and XSD floating-point spellings.
-/// Integer/decimal mantissas must also fit the current i128 representation.
-/// The substrate differential test checks agreement across the two layers.
-fn numeric_datatype_wellformed(v: &str, datatype: &str) -> bool {
-    if !numeric_literal_valid(v, datatype) {
-        return false;
+/// `true` iff `value` is a valid exact-numeric (integer-family or `xsd:decimal`)
+/// lexical for `datatype`. Checks the two common datatypes before the subtype list.
+#[inline]
+pub fn exact_numeric_literal_valid(value: &str, datatype: &str) -> bool {
+    if datatype == xsd::INTEGER.as_str() {
+        let body = match value.as_bytes().first() {
+            Some(b'+' | b'-') => &value[1..],
+            _ => value,
+        };
+        return !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
     }
-    // Parse `[+-]?digits(.digits)?` (no exponent) into its i128-fit mantissa + written scale
-    // — the shared decimal-lexical scan `Num::of_literal`'s integer/decimal paths ride on
-    // (`Dec::parse` / `Dec::parse_lexical` in sparq-substrate). `None` = ill-formed (bad char,
-    // empty, or mantissa beyond i128). The scale is the NUMBER OF TRAILING FRACTION DIGITS
-    // as WRITTEN, normalized by removing trailing fraction zeros as `Dec::parse` does.
-    // Integer lexicals have already passed the stricter digits-only guard above.
-    fn scan_decimal(v: &str) -> Option<u32> {
-        let body = v.strip_prefix(['+', '-']).unwrap_or(v);
-        let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-        if (int.is_empty() && frac.is_empty())
-            || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit())
-        {
-            return None;
-        }
-        // i128-fit of the concatenated mantissa (leading `+`/`-` already stripped).
-        let mut mag: i128 = 0;
-        for &ch in int.as_bytes().iter().chain(frac.as_bytes()) {
-            mag = mag.checked_mul(10).and_then(|m| m.checked_add((ch - b'0') as i128))?;
-        }
-        // Normalised scale: trailing fraction zeros are insignificant (`Dec::parse` drops
-        // them), so `"5.00"` is scale-0, matching `of_literal`'s decimal normalization.
-        Some(frac.trim_end_matches('0').len() as u32)
-    }
-    if is_integer_datatype(datatype) {
-        // The shared lexical/facet guard already excludes decimal notation.
-        return matches!(scan_decimal(v), Some(0));
-    }
-    if datatype == xsd::DECIMAL.as_str() {
-        // any scale (no exponent), i128-fit mantissa — mirrors `Dec::parse_lexical`.
-        return scan_decimal(v).is_some();
-    }
-    // float / double: the datatype-agnostic XSD doubleRep space is already `of_literal`'s.
-    (datatype == xsd::FLOAT.as_str() || datatype == xsd::DOUBLE.as_str()) && parse_xsd_f64(v).is_some()
+    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype)) && numeric_literal_valid(value, datatype)
 }
 
 /// Validates numeric lexical forms and integer subtype facets.
@@ -844,20 +813,6 @@ fn numeric_datatype_wellformed(v: &str, datatype: &str) -> bool {
 /// assert!(!numeric_literal_valid("5.0", "http://www.w3.org/2001/XMLSchema#integer"));
 /// ```
 // Numeric facets retain XSD 1.1 unsigned lexical signs; temporal version rules are separate.
-/// `true` iff `value` is a valid exact-numeric (integer-family or `xsd:decimal`)
-/// lexical for `datatype`. Checks the two common datatypes before the subtype list.
-#[inline]
-pub fn exact_numeric_literal_valid(value: &str, datatype: &str) -> bool {
-    if datatype == xsd::INTEGER.as_str() {
-        let body = match value.as_bytes().first() {
-            Some(b'+' | b'-') => &value[1..],
-            _ => value,
-        };
-        return !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit());
-    }
-    (datatype == xsd::DECIMAL.as_str() || is_integer_datatype(datatype)) && numeric_literal_valid(value, datatype)
-}
-
 pub fn numeric_literal_valid(value: &str, datatype: &str) -> bool {
     let body = match value.as_bytes().first() {
         Some(b'+' | b'-') => &value[1..],
@@ -900,18 +855,30 @@ pub fn numeric_literal_valid(value: &str, datatype: &str) -> bool {
         && parse_xsd_f64(value).is_some()
 }
 
-/// Returns a raw numeric literal's cached value, or the NaN miss sentinel.
-///
-/// Lexical/facet validation and finite cache capacity match
-/// `Num::of_literal`. Raw typed whitespace is not normalized.
-#[inline]
-pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
-    let v = value;
-    if numeric_datatype_wellformed(v, datatype) {
-        numeric_lexical_f64(v, datatype).unwrap_or(f64::NAN)
-    } else {
-        f64::NAN
+/// Converts a raw numeric literal within the arithmetic tower's capacity to
+/// its floating-point image, including NaN. Checks lexical forms and facets.
+/// Decimal conversion may round or underflow. Use this for approximate numeric
+/// summaries and type promotion, and [`numeric_cache_value`] for cache admission.
+pub fn numeric_literal_f64(value: &str, datatype: &str) -> Option<f64> {
+    if datatype == xsd::FLOAT.as_str() || datatype == xsd::DOUBLE.as_str() {
+        return numeric_lexical_f64(value, datatype);
     }
+    if !exact_numeric_literal_valid(value, datatype) {
+        return None;
+    }
+    // Match Dec::parse_lexical, including the written scale and i128::MIN.
+    // The grammar check above already validated the sign, point and digits.
+    let body = value.strip_prefix(['+', '-']).unwrap_or(value);
+    let mut mantissa = 0_i128;
+    for digit in body.bytes().filter(|&b| b != b'.') {
+        mantissa = mantissa
+            .checked_mul(10)?
+            .checked_sub(i128::from(digit - b'0'))?;
+    }
+    if !value.starts_with('-') {
+        mantissa.checked_neg()?;
+    }
+    value.parse().ok()
 }
 
 /// The `f64` image of a numeric lexical's VALUE (`v` already trimmed and accepted): the
@@ -929,28 +896,26 @@ pub fn numeric_lexical_f64(v: &str, datatype: &str) -> Option<f64> {
     Some(wide)
 }
 
-/// The numeric-value CACHE's acceptance of a literal `(value, datatype)`: `Some(f64)` iff the
-/// lexical is well-formed FOR its datatype (equivalently `Num::of_literal` accepts it), else
-/// `None`. This is exactly what `Graph::numeric_value` returns for the term (modulo the
-/// genuine-`NaN`-double sentinel, which reads back as `None` in both). Public so the
-/// substrate's cross-seam differential test can assert the cache seam against the
-/// datatype-AWARE `Num::of_literal` WITHOUT re-implementing the cache's acceptance (which
-/// would make the test circular). (sq-74oy4 / sq-6b1lj)
-#[inline]
+/// Returns the same cached image as [`Graph::numeric_value`]. NaN, invalid
+/// literals, values beyond capacity and decimals that require exact comparison
+/// have no cache entry. Use [`numeric_literal_valid`] to check datatype membership.
 pub fn numeric_cache_value(value: &str, datatype: &str) -> Option<f64> {
-    let v = cached_numeric_f64(value, datatype);
-    if v.is_nan() {
-        None
-    } else {
-        Some(v)
+    let image = numeric_literal_f64(value, datatype)?;
+    if image.is_nan()
+        || (datatype == xsd::DECIMAL.as_str()
+            && decimal_needs_exact_comparison_with_image(value, || image))
+    {
+        return None;
     }
+    Some(image)
 }
 
-/// The f64 value of a term if it is a well-formed numeric XSD literal FOR its datatype, else
-/// NaN. Routes through [`cached_numeric_f64`], the DATATYPE-AWARE acceptance that mirrors
-/// `Num::of_literal` (see [`numeric_datatype_wellformed`]): a lexical ill-formed for its
-/// datatype (`"1.5"^^xsd:integer`) folds to the NaN cache-miss sentinel exactly as the
-/// evaluator type-errors it. (sq-9781x / sq-74oy4 / sq-6b1lj)
+/// Dense caches use NaN to encode a missing entry.
+#[inline]
+pub(crate) fn cached_numeric_f64(value: &str, datatype: &str) -> f64 {
+    numeric_cache_value(value, datatype).unwrap_or(f64::NAN)
+}
+
 fn numeric_of(term: &Term) -> f64 {
     match term {
         Term::Literal(l) if is_numeric_dt(l) => cached_numeric_f64(l.value(), l.datatype().as_str()),
@@ -958,41 +923,30 @@ fn numeric_of(term: &Term) -> f64 {
     }
 }
 
-/// Whether a cached decimal term needs the exact comparison path.
-fn is_decimal_needing_exact_comparison(dict: &Dict, id: Id, image: f64) -> bool {
-    matches!(dict.term_parts(id),
-        dict::TermParts::Lit { value, datatype, lang: None }
-            if datatype == xsd::DECIMAL.as_str()
-                && decimal_needs_exact_comparison_with_image(value, || image))
-}
-
 /// Whether a plain decimal lexical must bypass comparison through its cached `f64`.
 ///
 /// Conservatively rejects more than [`f64::DIGITS`] significant decimal digits and
 /// nonzero values whose `f64` image is zero or subnormal. Normal binary64 values
-/// retain at least 15 decimal digits; subnormals lose that guarantee below
-/// [`f64::MIN_POSITIVE`] = 2^(MIN_EXP - 1) = 2^-1022. Zero is safe at any scale.
-/// This is decimal round-trip safety, not exact binary representation (`0.1` is safe).
-/// The large end needs no extra bound: an overflowing plain decimal already has
-/// more than 15 integer digits, including its trailing integer zeros.
+/// retain at least 15 decimal digits. Subnormals lose that guarantee below
+/// [`f64::MIN_POSITIVE`]. Zero is safe at any scale, and `0.1` round-trips
+/// despite its inexact binary representation. Overflowing plain decimals
+/// already exceed the digit limit, which counts trailing integer zeros.
 ///
-/// Invalid plain decimal lexicals also return `true`. This does not validate a
-/// datatype or change numeric-cache acceptance; callers validate those separately.
+/// Invalid plain decimal lexicals also return `true`. This predicate does not
+/// check arithmetic capacity or datatype facets.
 pub fn decimal_needs_exact_comparison(value: &str) -> bool {
-    decimal_needs_exact_comparison_with_image(value, || value.parse::<f64>().unwrap_or(f64::NAN))
+    !numeric_literal_valid(value, xsd::DECIMAL.as_str())
+        || decimal_needs_exact_comparison_with_image(value, || {
+            value.parse::<f64>().unwrap_or(f64::NAN)
+        })
 }
 
 // One lexical decision for cached terms and constants. The image is lazy so
 // unsafe precision, invalid lexicals and lexical zero never need a float parse.
-// Cached terms supply their existing image without parsing the lexical again.
+// Cache construction supplies its already parsed image.
 fn decimal_needs_exact_comparison_with_image(value: &str, image: impl FnOnce() -> f64) -> bool {
     let body = value.strip_prefix(['+', '-']).unwrap_or(value);
     let (int, frac) = body.split_once('.').unwrap_or((body, ""));
-    if (int.is_empty() && frac.is_empty())
-        || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit())
-    {
-        return true;
-    }
     let int = int.trim_start_matches('0');
     let frac = frac.trim_end_matches('0');
     let digits = if int.is_empty() {
@@ -1000,7 +954,7 @@ fn decimal_needs_exact_comparison_with_image(value: &str, image: impl FnOnce() -
     } else {
         int.len() + frac.len()
     };
-    // Test lexical nonzero: a nonzero decimal can have a zero cached image.
+    // Test the lexical for zero because conversion can underflow.
     digits > f64::DIGITS as usize || (digits != 0 && !image().is_normal())
 }
 
@@ -2406,8 +2360,8 @@ impl Graph {
     /// Opens a graph saved by [`save`](Self::save), owning small dictionary, cache and
     /// permutation files in memory and mapping larger files (paged in on demand).
     /// Owned backing contributes to [`heap_bytes`](Self::heap_bytes).
-    /// A missing or wrong-sized current cache is recomputed in memory. Legacy
-    /// unversioned caches are ignored because they used older validation rules.
+    /// Missing, wrong-sized and legacy caches are recomputed in memory. The numeric
+    /// header also invalidates caches written before decimal round-trip checks.
     /// Saving to a new directory persists current cache files without changing RDF.
     ///
     /// The directory is locked first ([`dir_lock`], with its inside lock and any available
@@ -3448,7 +3402,7 @@ impl Graph {
         Ok(())
     }
 
-    /// The numeric value of a term id, or `None` if it is not a numeric literal.
+    /// The cached image of a term id, or `None` on a [`numeric_cache_value`] miss.
     /// O(1), no allocation — the engine's fast path for numeric filters. An inline
     /// integer id carries its value directly (no lookup); other ids use the cache.
     #[inline]
@@ -3524,19 +3478,17 @@ impl Graph {
         }
     }
 
-    /// Whether numeric pushdown needs exact evaluation: a cached decimal has
-    /// unsafe precision or magnitude, or a valid integer/decimal is uncached.
-    /// Cached decimals share the decision of [`decimal_needs_exact_comparison`]
-    /// with FILTER constants, using their existing images without reparsing.
-    /// Cache misses require fallback even for values that round-trip, so valid
-    /// terms beyond arithmetic capacity are compared by their exact lexicals.
+    /// Whether a valid integer or decimal is missing from the numeric cache.
+    /// This includes decimals rejected by [`decimal_needs_exact_comparison`]
+    /// and exact values beyond arithmetic capacity. A cache-only scan would
+    /// exclude these terms before the exact evaluator can compare them.
     /// Ill-typed literals and float/double values do not set the guard.
     ///
     /// The packed atomic holds both the verdict and the scanned dictionary prefix.
     /// Forks inherit one consistent snapshot. A safe graph eagerly checks only new
-    /// dictionary IDs after a write; unknown memos stay lazy and unsafe verdicts
-    /// stay sticky. Warm reads load one atomic without inspecting the dictionary.
-    /// One unsafe term disables numeric pushdown across the graph.
+    /// dictionary IDs after a write. Unknown verdicts stay lazy. A single
+    /// uncached exact term disables numeric pushdown for the whole graph.
+    /// Warm reads load one atomic without inspecting the dictionary.
     #[inline]
     pub fn has_decimal_needing_exact_comparison(&self) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3562,8 +3514,8 @@ impl Graph {
         let found = (scanned + 1..=len).any(|id| {
             #[cfg(test)]
             precision_gate_cost::SCANNED.with(|count| count.set(count.get() + 1));
-            if let Some(image) = self.numerics.lookup(id) {
-                return is_decimal_needing_exact_comparison(&self.dict, id, image);
+            if self.numerics.lookup(id).is_some() {
+                return false;
             }
             matches!(self.dict.term_parts(id),
                 dict::TermParts::Lit { value, datatype, lang: None }
@@ -9132,8 +9084,8 @@ fn parse_nt_record(bytes: &[u8]) -> Option<[Term; 3]> {
     ])
 }
 
-/// The numeric-value cache for a dictionary: `numerics[id-1]` is the f64 value of term
-/// `id` (NaN for non-numeric). Parallel when the `parallel` feature is on.
+/// The numeric-value cache for a dictionary. Each cell holds the cached image
+/// or NaN for a miss. Parallel when the `parallel` feature is on.
 ///
 /// (sq-7d3dj.6) Rebuilt from borrowed `TermParts` — no per-id owned `Term`
 /// allocation. Uses the `is_numeric_datatype_str` borrowed-component path already proven
@@ -9164,11 +9116,12 @@ fn numerics_of(dict: &Dict) -> Vec<f64> {
 
 /// The 8-byte header of `numerics-v3.bin`, naming the cache's VALUE semantics. Bump it whenever
 /// the f64 a lexical caches to changes, so [`Graph::open`] recomputes an older cache instead
-/// of mapping stale values. `SPQNUM02`: an `xsd:float` lexical caches its `f32` value (#3825);
+/// of mapping stale values. `SPQNUM03` excludes lossy decimals (#7322).
+/// `SPQNUM02` introduced `f32` rounding for `xsd:float` (#3825), while
 /// the unversioned layout before it (raw f64, no header) cached the nearest `f64`. An 8-byte
 /// header keeps the f64 body 8-byte aligned in the page-aligned mapping.
 #[cfg_attr(not(feature = "mmap"), allow(dead_code))]
-pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM02";
+pub(crate) const NUMERICS_MAGIC: [u8; 8] = *b"SPQNUM03";
 
 /// Writes the numeric-value cache to disk (the [`NUMERICS_MAGIC`] header, then raw f64) so it
 /// can be memory-mapped on open instead of recomputed.
@@ -14732,63 +14685,39 @@ mod tests {
     }
 
     #[test]
-    fn decimal_comparison_gate_uses_cached_image() {
+    fn decimal_cache_requires_a_round_trip() {
         let tiny = format!("0.{}1", "0".repeat(324));
-        for (lexical, image, expected) in [("1.5", 0.0, true), (tiny.as_str(), 1.0, false)] {
-            let mut graph = Graph::load_str(
-                &format!("<urn:s> <urn:v> \"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
-                "ntriples",
-            )
-            .unwrap();
-            let term = Term::Literal(Literal::new_typed_literal(lexical, xsd::DECIMAL));
-            let id = graph.id_of(&term).unwrap();
-            // Controlled images pin the source of both normal and zero decisions.
-            // Reparsing either lexical would give the opposite answer. Real cache
-            // construction always supplies the correctly rounded image.
-            graph.numerics = NumData::Sparse([(id, image)].into_iter().collect());
-            assert_eq!(
-                graph.has_decimal_needing_exact_comparison(),
-                expected,
-                "{lexical}"
-            );
-        }
-    }
-
-    #[test]
-    fn decimal_comparison_cached_and_parsed_images_agree() {
-        let mut cases = vec![
-            ("1.5".to_string(), false),
-            ("007.50".to_string(), false),
-            (".5".to_string(), false),
-            ("5.".to_string(), false),
-            ("0.0".to_string(), false),
-            ("1.000000000000000001".to_string(), true),
-            (format!("0.{}1", "0".repeat(324)), true),
-            (format!("0.{}1", "0".repeat(309)), true),
-            (format!("0.{}0", "0".repeat(400)), false),
-        ];
-        for (digits, expected) in [
-            ("222507385850720", true),
-            ("222507385850721", false),
-            ("222507385850722", false),
+        let subnormal = format!("0.{}11", "0".repeat(322));
+        let zero = format!("0.{}", "0".repeat(400));
+        let normal = format!("0.{}222507385850721", "0".repeat(307));
+        for (value, expected) in [
+            (tiny.as_str(), None),
+            (subnormal.as_str(), None),
+            ("1.000000000000000001", None),
+            (zero.as_str(), Some(0.0)),
+            (normal.as_str(), Some(2.22507385850721e-308)),
+            ("007.50", Some(7.5)),
+            (".1", Some(0.1)),
+            ("5.", Some(5.0)),
         ] {
-            cases.push((format!("0.{}{digits}", "0".repeat(307)), expected));
-        }
-        for (lexical, expected) in cases {
             for sign in ["", "+", "-"] {
-                let lexical = format!("{sign}{lexical}");
-                let image = numeric_cache_value(&lexical, xsd::DECIMAL.as_str()).unwrap();
-                assert_eq!(
-                    decimal_needs_exact_comparison_with_image(&lexical, || image),
-                    expected,
-                    "cached {lexical}"
-                );
-                assert_eq!(
-                    decimal_needs_exact_comparison(&lexical),
-                    expected,
-                    "parsed {lexical}"
-                );
+                let lexical = format!("{sign}{value}");
+                let expected = expected.map(|v| if sign == "-" { -v } else { v });
+                let graph = Graph::load_str(
+                    &format!("<urn:s> <urn:v> \"{lexical}\"^^<http://www.w3.org/2001/XMLSchema#decimal> ."),
+                    "ntriples",
+                )
+                .unwrap();
+                let id = graph.iter_ids().next().unwrap()[2];
+                assert_eq!(numeric_cache_value(&lexical, xsd::DECIMAL.as_str()), expected, "{lexical}");
+                assert_eq!(graph.numeric_value(id), expected, "{lexical}");
+                assert_eq!(graph.exact_numeric_lexical(id).as_deref(), Some(lexical.as_str()));
+                assert_eq!(graph.has_decimal_needing_exact_comparison(), expected.is_none());
             }
+        }
+        // A zero image is the actual value of an underflowing floating-point literal.
+        for datatype in [xsd::FLOAT, xsd::DOUBLE] {
+            assert_eq!(numeric_cache_value(&tiny, datatype.as_str()), Some(0.0));
         }
     }
 
@@ -14837,7 +14766,7 @@ mod tests {
     }
 
     /// sq-lr2ii — `has_decimal_needing_exact_comparison` is the engine's sargable-safety gate:
-    /// Cached decimals with unsafe precision or magnitude set the guard.
+    /// Decimals with unsafe precision or magnitude miss the cache and set the guard.
     /// Cached integers, floats/doubles, and ordinary decimals do not.
     #[test]
     fn has_decimal_needing_exact_comparison_flags_only_inexact_decimals() {
@@ -14940,11 +14869,7 @@ mod tests {
             2
         );
         assert!(g.has_decimal_needing_exact_comparison());
-        assert_eq!(
-            g.numeric_value(g.id_of(&object).unwrap()),
-            Some(0.0),
-            "cache acceptance is unchanged"
-        );
+        assert_eq!(g.numeric_value(g.id_of(&object).unwrap()), None);
         #[cfg(feature = "mmap")]
         {
             let directory =
@@ -14962,7 +14887,7 @@ mod tests {
             );
             assert_eq!(
                 reopened.numeric_value(reopened.id_of(&object).unwrap()),
-                Some(0.0)
+                None
             );
             drop(reopened);
             std::fs::remove_dir_all(directory).unwrap();
@@ -15055,7 +14980,7 @@ mod tests {
                     "eager suffix: {lexical}"
                 );
                 let id = g.id_of(&triple[2]).unwrap();
-                assert!(g.numeric_value(id).is_some(), "{lexical}");
+                assert_eq!(g.numeric_value(id).is_none(), high_precision, "{lexical}");
                 assert_eq!(g.dict.term(id), triple[2]);
                 assert_eq!(
                     g.decimal_needs_exact_comparison.load(Relaxed) & 3,
@@ -15233,7 +15158,7 @@ mod tests {
         ];
         g.apply_delta(std::slice::from_ref(&inexact), &[]).unwrap();
         assert_eq!(g.decimal_needs_exact_comparison.load(Relaxed) & 3, 2);
-        assert!(g.numeric_value(g.id_of(&inexact[2]).unwrap()).is_some());
+        assert_eq!(g.numeric_value(g.id_of(&inexact[2]).unwrap()), None);
         drop(g); // Reopen must obtain the new term and numeric cache through WAL replay.
         let mut reopened = Graph::open(&dir).unwrap();
         assert_eq!(reopened.decimal_needs_exact_comparison.load(Relaxed) & 3, 0);
@@ -19461,7 +19386,7 @@ mod tests {
 
     /// (sq-74oy4 / sq-6b1lj) DIRECT unit test of the public DATATYPE-AWARE cache
     /// acceptance `numeric_cache_value` (and thereby `cached_numeric_f64` /
-    /// `numeric_datatype_wellformed`): raw lexical/facet validation and finite capacity.
+    /// `numeric_literal_f64`): raw lexical/facet validation and finite capacity.
     /// Decimal notation and boundary whitespace are invalid integer lexicals. This is the
     /// in-crate coverage anchor for the new fns; the CROSS-crate agreement with
     /// `Num::of_literal` is pinned in `sparq-substrate`'s `cache_f64_seam_vs_as_numeric_differential`.
@@ -19481,7 +19406,7 @@ mod tests {
         assert_eq!(numeric_cache_value(".5", xi), None); // no integer part, scale 1
         assert_eq!(numeric_cache_value("1E2", xi), None); // exponent on an integer
         assert_eq!(numeric_cache_value("9999999999999999999999999999999999999999", xi), None); // >i128
-        // decimals: any scale, no exponent, i128-fit.
+        // Decimal cache hits also require a safe round trip.
         assert_eq!(numeric_cache_value("1.5", xd), Some(1.5));
         assert_eq!(numeric_cache_value(".5", xd), Some(0.5));
         assert_eq!(numeric_cache_value("007.50", xd), Some(7.5));

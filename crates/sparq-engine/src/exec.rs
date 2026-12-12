@@ -412,12 +412,7 @@ impl<'dataset> LocalVocab<'dataset> {
         }
         let id = LOCAL_BASE + self.terms.len() as Id;
         self.nums.push(match &t {
-            // sq-74oy4 / sq-6b1lj: cache the DATATYPE-AWARE f64 (`numeric_cache_f64`)
-            // — the SAME acceptance the graph `numeric_value` cache and the lenient `as_num`
-            // seam use — so a computed (BIND/aggregate) numeric term joins/compares identically
-            // to a graph term. It validates raw RDF lexical bytes verbatim and rejects a per-datatype-
-            // ill-formed lexical (`"1.5"^^xsd:integer`); either folds to the NaN cache-miss
-            // sentinel, deferring `=`/`<`/`>` to the exact evaluator (which type-errors it).
+            // A cache miss sends comparisons to the same exact path as stored terms.
             Term::Literal(l) => numeric_cache_f64(l).unwrap_or(f64::NAN),
             _ => f64::NAN,
         });

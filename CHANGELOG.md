@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **sparq-core:** `decimal_needs_exact_comparison` provides the shared precision
-  and magnitude guard for stored decimals and numeric FILTER constants.
+- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
+  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
 
 - **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
   listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **sparq-core / sparq-engine:** numeric FILTER pushdown agrees with BIND for
-  nonzero decimals whose floating images are zero or subnormal (#7322). Cold
-  graph scans reuse cached numeric images instead of reparsing decimal lexicals.
+- **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
+  precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
+  numeric cache rebuilds it in memory from the dictionary.
 
 - **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
   paths. Short walks use balanced constant-graph branches; longer walks retain

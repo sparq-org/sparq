@@ -170,30 +170,20 @@ pub(super) fn pruned_scan_rows<'a>(
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
 ///
-/// (sq-lr2ii) A NUMERIC comparison is DECLINED (returns `None`) when the graph
-/// holds an uncached valid exact numeric or an f64-inexact decimal
-/// ([`Graph::has_decimal_needing_exact_comparison`]): the f64 `numerics`
-/// cache the scan probes could then decide `=`/`<`/`>`/`<=`/`>=` wrongly for that value (e.g.
-/// `"1.000000000000000001"^^xsd:decimal` collapses onto the f64 `1.0`), so such comparisons
-/// fall back to the exact general evaluator instead. Temporal pushdown is unaffected, and a
-/// graph whose exact numerics are cache-safe keeps the numeric fast path.
+/// A cache-only scan would drop valid exact numerics that miss the cache.
+/// [`Graph::has_decimal_needing_exact_comparison`] sends those comparisons
+/// to the general evaluator. Temporal pushdown is independent.
 pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(Variable, ScanCmp<'a>)> {
     if budget::strict_numeric() { return None; }
     // (threshold, whether the float tier could round it) — see the decline below.
     fn lit_num(e: &Expression) -> Option<(f64, bool)> {
         match e {
             Expression::Literal(l) if is_numeric_dt(l) => {
-                // sq-6b1lj: datatype-aware, verbatim-validated constant (`numeric_cache_f64`).
-                // A datatype-ill-formed threshold (`"1.5"^^xsd:integer`) yields `None`, so
-                // `extract_sargable` DECLINES the numeric fast path and the FILTER takes the
-                // exact general comparison — which type-errors the ill-formed constant,
-                // matching the reference semantics (a sargable f64 threshold would instead
-                // compare against it, over-including).
-                let v: f64 = numeric_cache_f64(l)?;
-                // Share the graph-side precision AND magnitude decision. A nonzero
-                // decimal threshold may collapse to zero or lose digits as a subnormal;
-                // decline so the filter takes the exact general comparison path.
-                if sparq_core::decimal_needs_exact_comparison(l.value()) {
+                // Decimal admission checks the precision and magnitude of the
+                // threshold. Retain the conservative check for other numeric types.
+                let v = numeric_cache_f64(l)?;
+                let dt = l.datatype();
+                if dt != xsd::DECIMAL && sparq_core::decimal_needs_exact_comparison(l.value()) {
                     return None;
                 }
                 // XPath compares an `xs:float` against a non-double operand in the FLOAT tier,
@@ -202,7 +192,6 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
                 // integer/decimal row would need f32 promotion); an integer/decimal constant
                 // is unsafe only if it is not exactly an `f32`, and only against a float row.
                 // A double constant promotes every row to double: the f64 compare is exact.
-                let dt = l.datatype();
                 if dt == xsd::FLOAT {
                     return None;
                 }
@@ -247,11 +236,7 @@ pub(super) fn extract_sargable<'a>(graph: &Graph, e: &'a Expression) -> Option<(
     for (var, konst, op) in [(l, r, on_left), (r, l, on_right)] {
         let Some(v) = var_of(var) else { continue };
         if let Some((c, float_tier_rounds)) = lit_num(konst) {
-            // sq-lr2ii: decline the f64 numeric fast path when the graph holds an f64-inexact
-            // decimal or an uncached exact numeric — the scan could miscompare or drop it. A numeric
-            // constant is never also a temporal one, so declining here yields `None` for this
-            // orientation; the exact general evaluator handles the residual FILTER correctly.
-            // Likewise when a float row would compare against an `f32`-rounded constant.
+            // The scan must cover all exact values and respect float promotion.
             if !graph.has_decimal_needing_exact_comparison() && !(float_tier_rounds && graph.has_float_literal()) {
                 return Some((v, num_cmp(op, c)));
             }

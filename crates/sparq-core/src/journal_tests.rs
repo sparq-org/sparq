@@ -443,6 +443,8 @@ fn decimal_guard_survives_named_wal_replay_and_packing() {
         assert!(!reader.has_decimal_needing_exact_comparison());
         let child = reader.named_graph(&name(1)).unwrap();
         assert!(child.has_decimal_needing_exact_comparison(), "{base:?}");
+        let id = child.iter_ids().next().unwrap()[2];
+        assert_eq!(child.numeric_value(id), None, "{base:?}");
         drop(reader);
         if base == ChildBase::Wal {
             Graph::open(&tmp.0).unwrap().compact().unwrap();

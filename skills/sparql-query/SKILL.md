@@ -812,19 +812,16 @@ SPARQL Update `USING` identity behavior.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
 - **Numeric FILTERs preserve exact decimal comparisons**, including underflowing values.
-  A single-pattern `?v OP const` numeric FILTER normally uses the f64 `numerics` cache.
-  `sparq_core::decimal_needs_exact_comparison` declines this path for more than
-  `f64::DIGITS` significant digits or a nonzero decimal whose image is zero/subnormal
-  (below `f64::MIN_POSITIVE`). Zero remains safe. Constants use the string predicate;
-  `Graph::has_decimal_needing_exact_comparison()` uses cached images and also flags
-  every uncached valid integer/decimal literal, including values beyond arithmetic
-  capacity. The former `has_high_precision_decimal()` name remains as a deprecated alias.
-  Forks inherit the packed verdict and scanned dictionary watermark. A safe graph
-  eagerly checks only appended IDs after a write, including UPDATE and transactions;
-  unknown memos stay lazy and unsafe verdicts remain sticky. An unsafe operand takes
-  the exact evaluator, matching BIND for `=`/`<`/`>`/`<=`/`>=`. The graph decision is
-  conservative: one unsafe term disables numeric pushdown across that graph;
-  ordinary stores retain it.
+  A single-pattern `?v OP const` numeric FILTER normally uses the floating-point cache.
+  Stored terms, locally computed terms and decimal constants share the
+  [cache admission rules](../data-formats/SKILL.md#literal-validity-and-cache-eligibility).
+  A nonzero decimal that rounds to zero or a subnormal, or a decimal with more
+  than `f64::DIGITS` significant digits, takes the exact path for
+  `=`/`<`/`>`/`<=`/`>=`, matching BIND. Literal zero remains eligible.
+  If `Graph::has_decimal_needing_exact_comparison()` finds any uncached valid
+  integer or decimal, numeric FILTER pushdown is disabled across that graph.
+  The verdict follows forks, UPDATE and transactions. The optional value join
+  can still use rounded images to find candidates because FILTER rechecks them.
 
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1

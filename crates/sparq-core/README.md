@@ -30,17 +30,17 @@ assert_eq!(count, 1);
 ## Literal validation and evaluation caches
 
 `numeric_literal_valid(value, datatype)` checks raw lexicals and integer facets independently of arithmetic capacity.
-`numeric_cache_value` omits invalid literals, values beyond capacity and NaN. Cached decimals can round to zero.
-Use `decimal_needs_exact_comparison` for constants and `Graph::has_decimal_needing_exact_comparison`
-for stored values before comparing through the cache. The graph check also covers uncached valid integers and decimals.
+`numeric_literal_f64` gives a possibly rounded image within arithmetic capacity. `numeric_cache_value`
+also excludes NaN and decimals flagged by `decimal_needs_exact_comparison`. Check
+`Graph::has_decimal_needing_exact_comparison` before a cache-only scan to avoid dropping valid exact values.
 
 `temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
 Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed input returns `None`; [API details](../../skills/data-formats/SKILL.md) cover range and cost.
 
 **Legacy mmap archives:** `Graph::open` ignores the old unversioned
 `numerics.bin`/`temporals.bin` and both v2 caches, rebuilding in memory while
-preserving RDF terms and triples. Writers use `numerics-v3.bin`/`temporals-v4.bin`; missing or
-wrong-sized current files also trigger rebuilds.
+preserving RDF terms and triples. Writers use `numerics-v3.bin` (header `SPQNUM03`) and `temporals-v4.bin`.
+Older numeric headers, missing files and wrong-sized caches trigger rebuilds.
 Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
