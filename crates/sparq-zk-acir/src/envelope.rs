@@ -1,0 +1,251 @@
+//! Narrow envelope profile for the Solid plans. Each selected consumer
+//! operates on the same signed rows as the query.
+use crate::{
+    circuit::{pow2, Circuit, W, ZERO},
+    crypto,
+    scalar::Reads,
+    suite::{property, same, Quad},
+    term::{self, TermWire},
+    Public,
+};
+use sparq_zk::Fr;
+use sparq_zk_query::{driver::BackendWitness, plan::Plan, witness::CredentialEvidence, Error};
+
+const VC: &str = "https://www.w3.org/2018/credentials#";
+const STATUS: &str = "https://www.w3.org/ns/credentials/status#";
+const SECURITY: &str = "https://w3id.org/security#";
+const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) {
+    let f = plan.envelope_features();
+    if f.mask() == 0 {
+        for &w in &p[2..] {
+            c.fix(w, 0);
+        }
+        return;
+    }
+    // One common holder, all issuers. Every credential must carry a
+    // status entry under a status policy. Other policy shapes are refused.
+    for (i, b) in [
+        (2, f.holder),
+        (9, f.status),
+        (13, f.validity),
+        (15, f.freshness),
+    ] {
+        c.fix(p[i], b);
+    }
+    for &w in &p[3..9] {
+        c.fix(w, 0);
+    }
+    c.fix(p[10], 0);
+    if f.status {
+        c.range(p[12], 3);
+        c.range(c.sub(c.constant(4), p[12]), 3);
+    } else {
+        c.fix(p[11], 0);
+        c.fix(p[12], 0);
+    }
+    for (i, b) in [(14, f.validity), (16, f.freshness)] {
+        if b {
+            c.range(p[i], 63);
+        } else {
+            c.fix(p[i], 0);
+        }
+    }
+}
+
+pub fn holder(
+    c: &Circuit,
+    plan: &Plan,
+    input: Option<&BackendWitness<'_>>,
+    digest: [W; 2],
+    count: W,
+) -> Result<Option<W>, Error> {
+    if !plan.envelope_features().holder {
+        return Ok(None);
+    }
+    c.section.set("holder signature");
+    let holders = input.map_or(&[][..], |w| w.evidence.holders.as_slice());
+    if holders.len() > 1 {
+        return Err(Error::Capacity("ACIR shared holder key".into()));
+    }
+    let pk = crypto::key(c, holders.first().map(|h| h.key));
+    let message = c.hash(&[c.constant(0x5643515f45484f4cu64), digest[0], digest[1]]);
+    crypto::verify(
+        c,
+        pk,
+        holders.first().map(|h| h.signature),
+        message,
+        c.not(c.is(count, 0)),
+    );
+    Ok(Some(term::multikey(c, pk)))
+}
+
+pub struct Slot<'a> {
+    pub c: &'a Circuit,
+    pub plan: &'a Plan,
+    pub reads: &'a Reads,
+    pub public: &'a Public,
+    pub active: W,
+    pub rows: &'a [Quad],
+    pub subject: TermWire,
+}
+
+impl Slot<'_> {
+    // A required property is unique, so the scalar sum selects the same
+    // object encoding as the corresponding table cell.
+    fn get(&self, s: TermWire, p: &str) -> (TermWire, W) {
+        let c = self.c;
+        let cell = property(c, self.rows, Some(s), p, None, self.active);
+        let predicate = term::fixed(c, &term::iri(p));
+        let encoded = c.sum(self.rows.iter().map(|q| {
+            let hit = c.mul(
+                q.active,
+                c.mul(same(c, q.cells[0], s), same(c, q.cells[1], predicate)),
+            );
+            c.mul(hit, q.object_enc)
+        }));
+        (cell, encoded)
+    }
+    fn typed(&self, s: TermWire, ty: &str) {
+        let c = self.c;
+        c.constrain(s[1], self.active);
+        property(
+            c,
+            self.rows,
+            Some(s),
+            TYPE,
+            Some(term::fixed(c, &term::iri(ty))),
+            self.active,
+        );
+    }
+    pub fn check(
+        &self,
+        created: TermWire,
+        holder: Option<W>,
+        evidence: Option<&CredentialEvidence>,
+    ) -> Result<(), Error> {
+        let c = self.c;
+        let p = &self.public.policy;
+        let features = self.plan.envelope_features();
+        if let Some(key) = holder {
+            c.section.set("holder key");
+            if evidence.is_some_and(|e| e.holder_slot != 0) {
+                return Err(Error::Unsupported("ACIR shared holder slot".into()));
+            }
+            let subject = self.get(self.subject, &format!("{VC}credentialSubject")).0;
+            c.constrain(subject[1], self.active);
+            let node = self.get(subject, &format!("{VC}confidenceMethod")).0;
+            self.typed(node, &format!("{SECURITY}Multikey"));
+            let signed = self.get(node, &format!("{SECURITY}publicKeyMultibase")).1;
+            c.implies(self.active, signed, key);
+        }
+        if features.status {
+            self.status(evidence)?;
+        }
+        c.section.set("validity");
+        let time = |t: W| c.linear(&[(pow2(176), t)], Fr::from(3) * pow2(240) + pow2(239));
+        if features.validity {
+            let now = time(p[14]);
+            for (name, start) in [("validFrom", true), ("validUntil", false)] {
+                let value = self.get(self.subject, &format!("{VC}{name}")).0;
+                self.reads.check(c, value, self.active, self.plan)?;
+                c.implies(self.active, value[3], c.constant(3));
+                let outside = if start {
+                    c.lt(now, value[4], 248)
+                } else {
+                    c.lt(value[4], now, 248)
+                };
+                c.forbid(self.active, outside);
+            }
+        }
+        if features.freshness {
+            c.implies(self.active, created[3], c.constant(3));
+            c.forbid(self.active, c.lt(created[4], time(p[16]), 248));
+        }
+        Ok(())
+    }
+
+    fn status(&self, evidence: Option<&CredentialEvidence>) -> Result<(), Error> {
+        let c = self.c;
+        c.section.set("status");
+        let p = &self.public.policy;
+        let statuses = evidence.map_or(&[][..], |e| e.statuses.as_slice());
+        if statuses.len() > 1 {
+            return Err(Error::Capacity("ACIR status entries".into()));
+        }
+        let status = statuses.first();
+        if let Some(s) = status {
+            if s.depth != 32 || s.path.len() != 32 || s.bit_len != 1 || s.path_index != 0 {
+                return Err(Error::Unsupported("ACIR singleton status list".into()));
+            }
+            if s.bit {
+                return Err(Error::Invalid("status bit set".into()));
+            }
+            if s.accepted_siblings.len() > 4 {
+                return Err(Error::Capacity("ACIR snapshot depth".into()));
+            }
+        }
+        let entry = self.get(self.subject, &format!("{VC}credentialStatus")).0;
+        self.typed(entry, &format!("{STATUS}BitstringStatusListEntry"));
+        let (list, enc) = self.get(entry, &format!("{STATUS}statusListCredential"));
+        c.constrain(list[1], self.active);
+        let string = |s: &str| {
+            sparq_merkle_suite::poseidon::term_cell(
+                &oxrdf::Literal::new_simple_literal(s).into(),
+                0,
+            )
+            .unwrap()
+            .enc
+        };
+        let purpose = c.constant(string("revocation"));
+        for (name, expected) in [
+            ("statusPurpose", purpose),
+            ("statusListIndex", c.constant(string("0"))),
+        ] {
+            c.implies(
+                self.active,
+                self.get(entry, &format!("{STATUS}{name}")).1,
+                expected,
+            );
+        }
+        property(
+            c,
+            self.rows,
+            Some(entry),
+            &format!("{STATUS}statusSize"),
+            None,
+            c.zero(),
+        );
+        // The profile fixes the clear bit, list length, index and actual
+        // depth. No independent root or direction hints enter the proof.
+        let mut root = c.constant(sparq_zk_query::envelope_policy::status_leaf(false));
+        for level in 0..32 {
+            let sibling = c.input(status.map_or(ZERO, |s| term::word(s.path[level])));
+            root = c.hash(&[root, sibling]);
+        }
+        let supplied = c.input(status.map_or(ZERO, |s| term::word(s.root)));
+        c.implies(self.active, root, supplied);
+        let snapshot = c.hash(&[
+            c.constant(0x5643515f45534e50u64),
+            enc,
+            purpose,
+            c.one(),
+            c.constant(32),
+            root,
+        ]);
+        let path: Vec<_> = status
+            .into_iter()
+            .flat_map(|s| s.accepted_siblings.iter().copied().map(term::word))
+            .collect();
+        let accepted = crypto::set_root(
+            c,
+            snapshot,
+            p[12],
+            status.map_or(0, |s| u64::from(s.accepted_index)),
+            &path,
+        );
+        c.implies(self.active, accepted, p[11]);
+        Ok(())
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "sparq-zk-acir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Research direct ACIR backend for authenticated query plans"
+
+[dependencies]
+sparq-zk-query = { path = "../sparq-zk-query" }
+sparq-zk-compose = { path = "../sparq-zk-compose" }
+sparq-merkle-suite = { path = "../sparq-merkle-suite" }
+sparq-zk = { path = "../sparq-zk" }
+ark-ff = "0.6"
+ark-ec = "0.6"
+ark-ed-on-bn254 = "0.6"
+base64 = "0.22"
+flate2 = "1"
+oxrdf.workspace = true
+oxttl.workspace = true
+serde_json = "1"
+sha2 = { version = "0.10", features = ["compress"] }
+
+[dev-dependencies]
+sparq-query-protocol = { path = "../sparq-query-protocol" }
+tempfile = "3"

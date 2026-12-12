@@ -6259,6 +6259,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparq-zk-acir"
+version = "0.1.8"
+dependencies = [
+ "ark-ec",
+ "ark-ed-on-bn254",
+ "ark-ff",
+ "base64 0.22.1",
+ "flate2",
+ "oxrdf 0.3.3",
+ "oxttl 0.2.3",
+ "serde_json",
+ "sha2 0.10.9",
+ "sparq-merkle-suite",
+ "sparq-query-protocol",
+ "sparq-zk",
+ "sparq-zk-compose",
+ "sparq-zk-query",
+ "tempfile",
+]
+
+[[package]]
 name = "sparq-zk-compose"
 version = "0.1.8"
 dependencies = [

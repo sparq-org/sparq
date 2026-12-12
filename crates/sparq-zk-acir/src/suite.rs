@@ -1,0 +1,332 @@
+//! Full credential slots, canonical issuer membership and graph assembly.
+use crate::{
+    circuit::{Circuit, ONE, W, ZERO},
+    crypto, scalar,
+    term::{self, TermWire},
+    Public,
+};
+use ark_ff::PrimeField;
+use oxrdf::Term;
+use sha2::{Digest, Sha256};
+use sparq_merkle_suite::{metadata, poseidon as suite};
+use sparq_zk::Fr;
+use sparq_zk_query::{
+    credential::{Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+    driver::BackendWitness,
+    plan::Plan,
+    Error,
+};
+
+pub(crate) struct Quad {
+    pub cells: [TermWire; 4],
+    pub active: W,
+    pub reserved: bool,
+    pub object_enc: W,
+}
+pub(crate) fn same(c: &Circuit, a: TermWire, b: TermWire) -> W {
+    [0, 1, 2, 7]
+        .into_iter()
+        .fold(c.one(), |v, i| c.mul(v, c.eq(a[i], b[i])))
+}
+pub(crate) fn property(
+    c: &Circuit,
+    rows: &[Quad],
+    subject: Option<TermWire>,
+    predicate: &str,
+    object: Option<TermWire>,
+    active: W,
+) -> TermWire {
+    let p = term::fixed(c, &term::iri(predicate));
+    let mut found = Vec::new();
+    let mut out = [c.zero(); 8];
+    for q in rows {
+        let [s, pred, o, _] = q.cells;
+        let mut hit = c.mul(q.active, same(c, p, pred));
+        if let Some(w) = subject {
+            hit = c.mul(hit, same(c, s, w));
+        }
+        if let Some(w) = object {
+            hit = c.mul(hit, same(c, o, w));
+        }
+        found.push(hit);
+        let cell = if subject.is_some() { o } else { s };
+        out = std::array::from_fn(|i| c.select(hit, cell[i], out[i]));
+    }
+    c.constrain(c.sum(found), active);
+    out
+}
+
+fn root(c: &Circuit, mut leaves: Vec<W>, active: &[W]) -> W {
+    let mut out = leaves[0];
+    let mut width = 1;
+    while leaves.len() > 1 {
+        leaves = leaves
+            .chunks_exact(2)
+            .map(|w| c.hash(&[c.constant(suite::NODE_DOMAIN), w[0], w[1]]))
+            .collect();
+        out = c.select(active[width], leaves[0], out);
+        width *= 2;
+    }
+    out
+}
+
+fn quads(credential: Option<&Credential>) -> Result<Vec<oxrdf::Quad>, Error> {
+    let Some(cred) = credential else {
+        return Ok(vec![]);
+    };
+    oxttl::NQuadsParser::new()
+        .for_slice(cred.credential.document.as_bytes())
+        .map(|q| q.map_err(|e| Error::Invalid(e.to_string())))
+        .collect()
+}
+
+pub(crate) fn dataset(
+    c: &Circuit,
+    plan: &Plan,
+    public: &Public,
+    input: Option<&BackendWitness<'_>>,
+    reads: &scalar::Reads,
+) -> Result<Vec<Quad>, Error> {
+    let creds = input.map_or(&[][..], |i| i.credentials);
+    let cap = plan.capacity().credentials as usize;
+    if creds.len() > plan.bounds().credentials as usize {
+        return Err(Error::Capacity("credential dataset".into()));
+    }
+    let count = c.input(creds.len() as u32);
+    c.range(count, 32);
+    c.range(c.sub(public.words[65], count), 32);
+    c.range(c.sub(c.constant(cap as u32), count), 32);
+    let hidden = public.words[64];
+    c.range(hidden, 1);
+    c.constrain(public.revealed[0], c.mul(c.not(hidden), count));
+    let mut messages = Vec::new();
+    let mut used = Vec::new();
+    let mut dataset = Vec::new();
+    let limits = plan.opening_profile().limits();
+    let digest = [
+        c.pack(&public.words[..16], 8),
+        c.pack(&public.words[16..32], 8),
+    ];
+    let holder = crate::envelope::holder(c, plan, input, digest, count)?;
+    for (i, n) in plan.credential_quad_capacities().into_iter().enumerate() {
+        c.section.set("suite");
+        let active = c.lt(c.constant(i as u32), count, 32);
+        used.push(active);
+        let cred = creds.get(i);
+        let rows = quads(cred)?;
+        if rows.len()
+            > plan
+                .credential_quad_bounds()
+                .get(i)
+                .copied()
+                .unwrap_or_default() as usize
+            || rows.len() > n as usize
+        {
+            return Err(Error::Capacity("credential quads".into()));
+        }
+        let qcount = c.input(rows.len() as u32);
+        c.range(qcount, 32);
+        c.range(c.sub(public.limits[i], qcount), 32);
+        c.range(c.sub(c.constant(n), public.limits[i]), 32);
+        c.constrain(c.not(c.is(qcount, 0)), active);
+        let salt = c.input(cred.map_or(ZERO, |v| v.credential.salt));
+        let graph = [
+            c.one(),
+            c.constant(2),
+            c.hash(&[
+                c.constant(metadata::GRAPH_DOMAIN),
+                digest[0],
+                digest[1],
+                c.constant(i as u32),
+            ]),
+            c.zero(),
+            c.zero(),
+            c.zero(),
+            c.zero(),
+            c.constant(i as u32 + 1),
+        ];
+        let mut leaves = vec![];
+        let mut flags = vec![];
+        let mut previous = None;
+        let mut quads = Vec::new();
+        let assertion = term::iri(VERIFIED_ISSUER);
+        for j in 0..n {
+            let q = rows.get(j as usize);
+            let live = c.lt(c.constant(j), qcount, 32);
+            flags.push(live);
+            c.section.set("term");
+            let (s, subject) =
+                term::resource(c, q.map(|q| Term::from(q.subject.clone())).as_ref())?;
+            let (p, predicate) =
+                term::resource(c, q.map(|q| Term::from(q.predicate.clone())).as_ref())?;
+            c.forbid(live, c.eq(predicate[2], c.constant(assertion.identity)));
+            let o = term::object(c, q.map(|q| &q.object), limits.object as usize)?;
+            if let Some(q) = q {
+                reads.record(c, o.cell, &q.object);
+            }
+            c.section.set("tree");
+            let hash = c.hash(&[
+                c.constant(suite::QUAD_DOMAIN),
+                s,
+                p,
+                o.enc,
+                c.constant(suite::default_graph().enc),
+            ]);
+            if let Some(prior) = previous {
+                c.implies(live, c.field_lt(prior, hash), c.one());
+            }
+            previous = Some(hash);
+            let leaf_salt = c.hash(&[c.constant(suite::SALT_DOMAIN), salt, c.constant(j)]);
+            leaves.push(c.mul(
+                live,
+                c.hash(&[c.constant(suite::LEAF_DOMAIN), hash, leaf_salt]),
+            ));
+            quads.push(Quad {
+                cells: [subject, predicate, o.cell, graph],
+                active: live,
+                reserved: false,
+                object_enc: o.enc,
+            });
+        }
+        let root = root(c, leaves, &flags);
+        c.section.set("metadata");
+        let meta = cred.map(Credential::metadata).transpose()?;
+        let method = term::method(
+            c,
+            meta.as_ref().and_then(|m| m.verification_method.as_ref()),
+            limits.method as usize,
+        )?;
+        let created = term::object(c, meta.as_ref().and_then(|m| m.created.as_ref()), 32)?;
+        scalar::check(c, &created);
+        c.fix(
+            c.sub(
+                created.cell[1],
+                c.linear(&[(Fr::from(2), created.types[3])], ONE),
+            ),
+            0,
+        );
+        let timestamp = created.cell;
+        let created = c.mul(created.types[3], created.enc);
+        let pk = crypto::key(c, cred.map(|v| v.issuer));
+        let key = term::multikey(c, pk);
+        let metadata = c.hash(&[c.constant(metadata::METADATA_DOMAIN), created, key, method]);
+        let config = cred.map_or([0; 32], |v| {
+            Sha256::digest(v.credential.proof_config.as_bytes()).into()
+        });
+        let [a, b] = [&config[..16], &config[16..]].map(|bytes| {
+            let w = c.input(Fr::from_be_bytes_mod_order(bytes));
+            c.range(w, 128);
+            w
+        });
+        let message = c.hash(&[
+            c.constant(suite::MESSAGE_DOMAIN),
+            c.constant(suite::suite_id()),
+            salt,
+            qcount,
+            root,
+            a,
+            b,
+            metadata,
+        ]);
+        c.section.set("signature");
+        crypto::verify(
+            c,
+            pk,
+            cred.map(|v| v.credential.signature),
+            message,
+            c.mul(active, hidden),
+        );
+        let released = c.mul(active, c.not(hidden));
+        c.constrain(c.mul(released, message), public.revealed[1 + i]);
+        c.constrain(c.mul(released, key), public.revealed[1 + cap + i]);
+        messages.push(c.mul(active, message));
+        c.section.set("issuer");
+        let vc = term::fixed(
+            c,
+            &term::iri("https://www.w3.org/2018/credentials#VerifiableCredential"),
+        );
+        let subject = property(
+            c,
+            &quads,
+            None,
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            Some(vc),
+            active,
+        );
+        let issuer = property(
+            c,
+            &quads,
+            Some(subject),
+            "https://www.w3.org/2018/credentials#issuer",
+            None,
+            active,
+        );
+        c.constrain(issuer[1], active);
+        // An IRI has no key. Recover its signed encoding from the same
+        // uniquely selected object, never from a supplied issuer name.
+        let pred = term::fixed(c, &term::iri("https://www.w3.org/2018/credentials#issuer"));
+        let issuer_enc = c.sum(quads.iter().map(|q| {
+            let hit = c.mul(
+                q.active,
+                c.mul(same(c, q.cells[0], subject), same(c, q.cells[1], pred)),
+            );
+            c.mul(hit, q.object_enc)
+        }));
+        let leaf = c.hash(&[
+            c.constant(0x5643515f454b4559u64),
+            issuer_enc,
+            method,
+            c.hash(&[c.constant(suite::suite_id()), pk[0], pk[1]]),
+            c.constant(term::iri("https://w3id.org/security#assertionMethod").enc),
+        ]);
+        let path = cred.map_or(&[][..], |v| v.issuer_siblings.as_slice());
+        if path.len() > 4 {
+            return Err(Error::Capacity("ACIR issuer path".into()));
+        }
+        let authorized = crypto::set_root(
+            c,
+            leaf,
+            public.policy[1],
+            cred.map_or(0, |v| v.issuer_index),
+            path,
+        );
+        c.implies(active, authorized, public.policy[0]);
+        if plan.envelope_features().mask() != 0 {
+            crate::envelope::Slot {
+                c,
+                plan,
+                reads,
+                public,
+                active,
+                rows: &quads,
+                subject,
+            }
+            .check(
+                timestamp,
+                holder,
+                input.and_then(|w| w.evidence.credentials.get(i)),
+            )?;
+        }
+        dataset.extend(quads);
+        dataset.push(Quad {
+            cells: [
+                graph,
+                term::fixed(c, &assertion),
+                issuer,
+                term::fixed(c, &term::iri(VERIFIED_ISSUERS)),
+            ],
+            active,
+            reserved: true,
+            object_enc: issuer_enc,
+        });
+    }
+    c.section.set("commitment");
+    crypto::commitment(
+        c,
+        &messages,
+        &used,
+        input.map_or([0; 32], |x| x.salt),
+        &public.words[32..64],
+    );
+    Ok(dataset)
+}

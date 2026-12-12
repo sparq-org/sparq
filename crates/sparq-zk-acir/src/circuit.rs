@@ -1,0 +1,451 @@
+//! Width-four constraints. Only shape constants may enter the constant pool.
+//! Witness hints affect values alone, never emitted coefficients or wiring.
+use crate::format::Pack;
+use ark_ff::{AdditiveGroup, BigInteger, Field, PrimeField};
+use sparq_zk::{poseidon2, Fr};
+use sparq_zk_query::Error;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct W(pub u32);
+pub(crate) const ONE: Fr = Fr::ONE;
+pub(crate) const ZERO: Fr = Fr::ZERO;
+pub(crate) fn pow2(n: u32) -> Fr {
+    Fr::from(2).pow([n as u64])
+}
+
+#[derive(Default)]
+pub(crate) struct Circuit {
+    values: RefCell<Vec<Fr>>,
+    constants: RefCell<HashMap<Fr, W>>,
+    private: RefCell<Vec<W>>,
+    public: Cell<u32>,
+    ops: RefCell<Pack>,
+    count: Cell<usize>,
+    blocks: Cell<u32>,
+    pub sections: RefCell<Vec<(&'static str, usize)>>,
+    pub stats: RefCell<BTreeMap<&'static str, usize>>,
+    pub section: Cell<&'static str>,
+    failed: Cell<Option<&'static str>>,
+    limbs: RefCell<HashMap<W, [W; 2]>>,
+}
+impl Circuit {
+    pub fn val(&self, x: W) -> Fr {
+        self.values.borrow()[x.0 as usize]
+    }
+    pub fn word(&self, x: W) -> u128 {
+        let a = self.val(x).into_bigint().0;
+        (a[0] as u128) | ((a[1] as u128) << 64)
+    }
+    pub fn check(&self) -> Result<(), Error> {
+        if let Some(section) = self.failed.get() {
+            return Err(Error::Invalid(format!("ACIR constraint in {section}")));
+        }
+        Ok(())
+    }
+    fn require(&self, ok: bool) {
+        if !ok && self.failed.get().is_none() {
+            self.failed.set(Some(self.section.get()));
+        }
+    }
+    pub fn bytecode(&self) -> Pack {
+        Pack::program(
+            self.count.get(),
+            &self.ops.borrow(),
+            self.public.get(),
+            &self.private.borrow(),
+        )
+    }
+    pub fn witness(&self) -> Pack {
+        Pack::witness(&self.values.borrow())
+    }
+
+    fn wire(&self, x: Fr) -> W {
+        let mut v = self.values.borrow_mut();
+        let w = W(v.len() as u32);
+        v.push(x);
+        w
+    }
+    pub fn public(&self, x: Fr) -> W {
+        let w = self.wire(x);
+        assert_eq!(w.0, self.public.get());
+        self.public.set(w.0 + 1);
+        w
+    }
+    pub fn input(&self, x: impl Into<Fr>) -> W {
+        let w = self.wire(x.into());
+        self.private.borrow_mut().push(w);
+        w
+    }
+    pub fn constant(&self, x: impl Into<Fr>) -> W {
+        let x = x.into();
+        *self.constants.borrow_mut().entry(x).or_insert_with(|| {
+            let w = self.wire(x);
+            self.assert_zero(None, &[(ONE, w)], -x);
+            w
+        })
+    }
+    pub fn zero(&self) -> W {
+        self.constant(ZERO)
+    }
+    pub fn one(&self) -> W {
+        self.constant(ONE)
+    }
+    fn opcode(&self, name: &'static str) -> std::cell::RefMut<'_, Pack> {
+        *self.stats.borrow_mut().entry(name).or_default() += 1;
+        self.count.set(self.count.get() + 1);
+        let mut ranges = self.sections.borrow_mut();
+        match ranges.last_mut() {
+            Some((name, n)) if *name == self.section.get() => *n = self.count.get(),
+            _ => ranges.push((self.section.get(), self.count.get())),
+        }
+        let mut p = self.ops.borrow_mut();
+        if !matches!(name, "AssertZero" | "MemoryInit" | "MemoryOp") {
+            p.tag("BlackBoxFuncCall");
+        }
+        p.tag(name);
+        p
+    }
+    pub fn assert_zero(&self, product: Option<(Fr, W, W)>, linear: &[(Fr, W)], bias: Fr) {
+        let mut p = self.opcode("AssertZero");
+        let mut v = bias;
+        p.array(3);
+        p.array(usize::from(product.is_some()));
+        if let Some((q, a, b)) = product {
+            v += q * self.val(a) * self.val(b);
+            p.array(3);
+            p.field(q);
+            p.uint(a.0);
+            p.uint(b.0);
+        }
+        // bb expects a single coefficient per wire.
+        let mut terms = [(ZERO, W(0)); 4];
+        let mut n = 0;
+        for &(q, w) in linear {
+            if let Some(pair) = terms[..n].iter_mut().find(|(_, x)| *x == w) {
+                pair.0 += q;
+            } else {
+                terms[n] = (q, w);
+                n += 1;
+            }
+        }
+        let terms = &mut terms[..n];
+        terms.sort_unstable_by_key(|(_, x)| x.0);
+        p.array(terms.iter().filter(|(q, _)| *q != ZERO).count());
+        for &(q, w) in terms.iter() {
+            if q != ZERO {
+                v += q * self.val(w);
+                p.array(2);
+                p.field(q);
+                p.uint(w.0);
+            }
+        }
+        p.field(bias);
+        self.require(v == ZERO);
+    }
+    pub fn range(&self, w: W, n: u32) {
+        assert!((1..=253).contains(&n));
+        self.require(self.val(w).into_bigint().num_bits() <= n);
+        let mut p = self.opcode("RANGE");
+        p.array(2);
+        p.input(w);
+        p.uint(n);
+    }
+    pub fn constrain(&self, a: W, b: W) {
+        if a != b {
+            self.assert_zero(None, &[(ONE, a), (-ONE, b)], ZERO);
+        }
+    }
+    pub fn fix(&self, a: W, x: impl Into<Fr>) {
+        self.assert_zero(None, &[(ONE, a)], -x.into());
+    }
+    pub fn implies(&self, flag: W, a: W, b: W) {
+        if a != b {
+            self.assert_zero(Some((ONE, flag, self.sub(a, b))), &[], ZERO);
+        }
+    }
+    pub fn forbid(&self, a: W, b: W) {
+        self.assert_zero(Some((ONE, a, b)), &[], ZERO);
+    }
+    pub fn bit(&self, x: bool) -> W {
+        let w = self.input(x);
+        self.assert_zero(Some((ONE, w, w)), &[(-ONE, w)], ZERO);
+        w
+    }
+    pub fn linear(&self, terms: &[(Fr, W)], bias: Fr) -> W {
+        if terms.is_empty() {
+            return self.constant(bias);
+        }
+        if terms.len() == 1 && terms[0].0 == ONE && bias == ZERO {
+            return terms[0].1;
+        }
+        let n = terms.len().min(3);
+        let mut a = [(ZERO, W(0)); 4];
+        a[..n].copy_from_slice(&terms[..n]);
+        let mut y = bias;
+        for &(q, x) in &terms[..n] {
+            y += q * self.val(x);
+        }
+        let mut out = self.wire(y);
+        a[n] = (-ONE, out);
+        self.assert_zero(None, &a[..n + 1], bias);
+        for chunk in terms[n..].chunks(2) {
+            a[0] = (ONE, out);
+            for (i, &(q, w)) in chunk.iter().enumerate() {
+                a[1 + i] = (q, w);
+                y += q * self.val(w);
+            }
+            out = self.wire(y);
+            a[chunk.len() + 1] = (-ONE, out);
+            self.assert_zero(None, &a[..chunk.len() + 2], ZERO);
+        }
+        out
+    }
+    pub fn sum(&self, ws: impl IntoIterator<Item = W>) -> W {
+        self.linear(&ws.into_iter().map(|x| (ONE, x)).collect::<Vec<_>>(), ZERO)
+    }
+    pub fn add(&self, x: W, y: W) -> W {
+        self.linear(&[(ONE, x), (ONE, y)], ZERO)
+    }
+    pub fn sub(&self, x: W, y: W) -> W {
+        self.linear(&[(ONE, x), (-ONE, y)], ZERO)
+    }
+    pub fn not(&self, x: W) -> W {
+        self.linear(&[(-ONE, x)], ONE)
+    }
+    pub fn mul(&self, x: W, y: W) -> W {
+        let out = self.wire(self.val(x) * self.val(y));
+        self.assert_zero(Some((ONE, x, y)), &[(-ONE, out)], ZERO);
+        out
+    }
+    pub fn or(&self, x: W, y: W) -> W {
+        let out = self.wire(self.val(x) + self.val(y) - self.val(x) * self.val(y));
+        self.assert_zero(Some((-ONE, x, y)), &[(ONE, x), (ONE, y), (-ONE, out)], ZERO);
+        out
+    }
+    pub fn select(&self, flag: W, t: W, f: W) -> W {
+        if t == f {
+            return t;
+        }
+        let d = self.sub(t, f);
+        let out = self.wire(self.val(f) + self.val(flag) * self.val(d));
+        self.assert_zero(Some((ONE, flag, d)), &[(ONE, f), (-ONE, out)], ZERO);
+        out
+    }
+    pub fn eq(&self, x: W, y: W) -> W {
+        if x == y {
+            return self.one();
+        }
+        let d = self.sub(x, y);
+        let v = self.val(d);
+        let z = self.wire(Fr::from(v == ZERO));
+        let inv = self.input(v.inverse().unwrap_or(ZERO));
+        self.assert_zero(Some((ONE, d, inv)), &[(ONE, z)], -ONE);
+        self.forbid(d, z);
+        z
+    }
+    pub fn is(&self, x: W, n: u32) -> W {
+        self.eq(x, self.constant(n))
+    }
+    /// Both operands are already n-bit integers. A single borrow bit
+    /// makes the difference fit in n bits, without field wraparound.
+    pub fn lt(&self, x: W, y: W, n: u32) -> W {
+        assert!(n <= 252);
+        let b = self.bit(self.val(x) < self.val(y));
+        self.range(self.linear(&[(ONE, x), (-ONE, y), (pow2(n), b)], ZERO), n);
+        b
+    }
+    pub fn split(&self, x: W) -> [W; 2] {
+        if let Some(pair) = self.limbs.borrow().get(&x) {
+            return *pair;
+        }
+        let bytes = sparq_merkle_suite::poseidon::field_bytes(self.val(x));
+        let [hi, lo] =
+            [&bytes[..16], &bytes[16..]].map(|s| self.input(Fr::from_be_bytes_mod_order(s)));
+        self.range(hi, 126);
+        self.range(lo, 128);
+        self.assert_zero(None, &[(pow2(128), hi), (ONE, lo), (-ONE, x)], ZERO);
+        let p = Fr::MODULUS.to_bytes_be();
+        let ph = self.constant(Fr::from_be_bytes_mod_order(&p[..16]));
+        let pl = self.constant(Fr::from_be_bytes_mod_order(&p[16..]));
+        let borrow = self.not(self.lt(lo, pl, 128));
+        self.range(
+            self.linear(&[(ONE, ph), (-ONE, hi), (-ONE, borrow)], ZERO),
+            126,
+        );
+        self.limbs.borrow_mut().insert(x, [hi, lo]);
+        [hi, lo]
+    }
+    pub fn field_lt(&self, x: W, y: W) -> W {
+        let [a, b] = self.split(x);
+        let [c, d] = self.split(y);
+        self.select(self.eq(a, c), self.lt(b, d, 128), self.lt(a, c, 126))
+    }
+    pub fn unpack(&self, x: W, n: usize, bits: u32) -> Vec<W> {
+        assert!(bits * n as u32 <= 253 && bits <= 8);
+        let v = self.val(x).into_bigint();
+        let ws: Vec<_> = (0..n)
+            .rev()
+            .map(|i| {
+                let digit = (0..bits).fold(0u32, |d, j| {
+                    d + ((v.get_bit(i * bits as usize + j as usize) as u32) << j)
+                });
+                if bits == 1 {
+                    self.bit(digit == 1)
+                } else {
+                    let w = self.input(digit);
+                    self.range(w, bits);
+                    w
+                }
+            })
+            .collect();
+        self.constrain(self.pack(&ws, bits), x);
+        ws
+    }
+    pub fn pack(&self, ws: &[W], bits: u32) -> W {
+        let mut power = ONE;
+        let step = pow2(bits);
+        self.linear(
+            &ws.iter()
+                .rev()
+                .map(|&w| {
+                    let q = power;
+                    power *= step;
+                    (q, w)
+                })
+                .collect::<Vec<_>>(),
+            ZERO,
+        )
+    }
+    fn permute(&self, state: [W; 4]) -> [W; 4] {
+        let result = poseidon2::permutation(&state.map(|w| self.val(w))).map(|v| self.wire(v));
+        let mut p = self.opcode("Poseidon2Permutation");
+        p.array(2);
+        p.inputs(&state);
+        p.outputs(&result);
+        result
+    }
+    pub fn hash(&self, words: &[W]) -> W {
+        self.sponge(words, self.constant(words.len() as u32), &[])
+    }
+    /// Optional flags select each additional rate block of a zero-padded input.
+    pub fn sponge(&self, words: &[W], len: W, more: &[W]) -> W {
+        let mut state = [
+            self.zero(),
+            self.zero(),
+            self.zero(),
+            self.linear(&[(pow2(64), len)], ZERO),
+        ];
+        for (i, block) in words.chunks(3).enumerate() {
+            let mut next = state;
+            for (j, &x) in block.iter().enumerate() {
+                next[j] = if i == 0 { x } else { self.add(state[j], x) };
+            }
+            next = self.permute(next);
+            if i > 0 && !more.is_empty() {
+                next[0] = self.select(more[i - 1], next[0], state[0]);
+            }
+            state = next;
+        }
+        state[0]
+    }
+    pub fn sha(&self, msg: [W; 16], state: [W; 8]) -> [W; 8] {
+        let mut v = state.map(|w| self.word(w) as u32);
+        let mut block = [0u8; 64];
+        for (bytes, w) in block.chunks_exact_mut(4).zip(msg) {
+            bytes.copy_from_slice(&(self.word(w) as u32).to_be_bytes());
+        }
+        sha2::compress256(&mut v, &[block.into()]);
+        let out = v.map(|x| self.wire(x.into()));
+        let mut p = self.opcode("Sha256Compression");
+        p.array(3);
+        p.inputs(&msg);
+        p.inputs(&state);
+        p.outputs(&out);
+        out
+    }
+}
+
+// ROM is column-major, so a routed occurrence uses the same constrained
+// index across all fields. The native evaluator reads the identical block.
+pub(crate) struct Rom {
+    id: u32,
+    words: Vec<W>,
+}
+impl Circuit {
+    pub fn rom(&self, words: Vec<W>) -> Rom {
+        let id = self.blocks.get();
+        self.blocks.set(id + 1);
+        let mut p = self.opcode("MemoryInit");
+        p.array(3);
+        p.uint(id);
+        p.outputs(&words);
+        p.text("Memory");
+        Rom { id, words }
+    }
+    pub fn read(&self, rom: &Rom, index: W) -> W {
+        let position = self.word(index) as usize;
+        let selected = rom.words.get(position);
+        self.require(selected.is_some() && self.val(index) == Fr::from(position as u64));
+        let result = self.wire(selected.map_or(ZERO, |&w| self.val(w)));
+        let mut p = self.opcode("MemoryOp");
+        p.array(2);
+        p.uint(rom.id);
+        p.array(3);
+        for w in [None, Some(index), Some(result)] {
+            p.array(3);
+            p.array(0);
+            p.array(usize::from(w.is_some()));
+            if let Some(w) = w {
+                p.array(2);
+                p.field(ONE);
+                p.uint(w.0);
+            }
+            p.field(ZERO);
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arithmetic_fails_for_an_incorrect_product() {
+        let c = Circuit::default();
+        let x = c.input(3);
+        let y = c.input(4);
+        c.assert_zero(Some((ONE, x, y)), &[(ONE, x), (-ONE, x)], -Fr::from(12));
+        c.check().unwrap();
+        c.assert_zero(Some((ONE, x, y)), &[], -Fr::from(13));
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn range_order_and_canonical_limbs_cover_the_field_boundary() {
+        let c = Circuit::default();
+        let x = c.input(-ONE);
+        let y = c.input(pow2(128));
+        c.fix(c.field_lt(y, x), 1);
+        c.fix(c.field_lt(x, x), 0);
+        c.check().unwrap();
+        c.range(y, 128);
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn read_only_memory_checks_index_and_value() {
+        for index in [Fr::from(2), pow2(usize::BITS) + ONE, -ONE] {
+            let c = Circuit::default();
+            let rom = c.rom(vec![c.input(11), c.input(13)]);
+            let x = c.read(&rom, c.input(1));
+            c.fix(x, 13);
+            c.check().unwrap();
+            c.read(&rom, c.input(index));
+            assert!(c.check().is_err());
+        }
+    }
+}

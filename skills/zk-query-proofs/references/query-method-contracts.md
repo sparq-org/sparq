@@ -583,3 +583,23 @@ right operand, including a filter the parser lifts into the join condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.
+
+## Direct ACIR
+
+The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
+Construct `let compiler = sparq_zk_acir::compiler(work_dir, crs_dir)?;` with a private
+local directory and the pinned bb CRS cache. Use the same query preparation,
+holder bucket policy, authenticated request and verification steps described above.
+Generate the verification key with this compiler and bind it to the request.
+A Noir key and a direct key for the same plan are different. Backend selection
+is a local decision made before accepting a presentation.
+
+`sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
+Its compile step receives only the plan. Its prover receives `BackendWitness`
+with authorized credentials, trace, presentation salt, envelope evidence and
+reconstructed public bytes. Its verifier receives the local key and the verifier's
+reconstruction. Each implementation configures its own CRS. The Noir constructor
+continues to use `with_crs_path`. The standalone `emit` function produces low-level
+artifacts for experiments and does no request or challenge handling.
+See [supported profiles](../../../research/zk-direct-acir.md). Propagate named
+refusals without changing the requested bounds or policy.

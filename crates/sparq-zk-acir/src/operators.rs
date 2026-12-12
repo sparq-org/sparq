@@ -1,0 +1,1011 @@
+//! Exact table gadgets. Each live input occurrence selects one destination.
+//! Occupancy is checked in both directions, including empty answers.
+use crate::{
+    circuit::{Circuit, ONE, W, ZERO},
+    scalar,
+    suite::{same, Quad},
+    term::{self, TermWire},
+    Public,
+};
+use sparq_zk::Fr;
+use sparq_zk_query::{
+    interp::{Table, Trace},
+    plan::{Compare, Expr, Operator, Parameter, Plan, ResultForm, Slot, Var, IN_CAPACITY},
+    plan_closed::{ClosedOperator as Closed, Predicate},
+    Error,
+};
+
+#[derive(Clone)]
+struct Row {
+    live: W,
+    cells: Vec<TermWire>,
+}
+type Rows = Vec<Row>;
+fn choose(c: &Circuit, flag: W, a: TermWire, b: TermWire) -> TermWire {
+    std::array::from_fn(|i| c.select(flag, a[i], b[i]))
+}
+fn lookup(row: &Row, schema: &[Var], v: Var) -> Option<TermWire> {
+    schema.iter().position(|&x| x == v).map(|i| row.cells[i])
+}
+fn same_row(c: &Circuit, a: &Row, b: &Row) -> W {
+    a.cells
+        .iter()
+        .zip(&b.cells)
+        .fold(c.one(), |flag, (&x, &y)| c.mul(flag, same(c, x, y)))
+}
+fn order(c: &Circuit, a: &Row, b: &Row, strict: bool) {
+    let mut less = c.zero();
+    let mut equal = c.one();
+    for (x, y) in a.cells.iter().zip(&b.cells) {
+        for j in [0, 2, 1, 7] {
+            let lt = match j {
+                0 => c.mul(c.not(x[j]), y[j]),
+                2 => c.field_lt(x[j], y[j]),
+                _ => c.lt(x[j], y[j], 32),
+            };
+            less = c.add(less, c.mul(equal, lt));
+            equal = c.mul(equal, c.eq(x[j], y[j]));
+        }
+    }
+    c.implies(
+        b.live,
+        if strict { less } else { c.add(less, equal) },
+        c.one(),
+    );
+}
+fn table(
+    c: &Circuit,
+    cap: usize,
+    width: usize,
+    hint: Option<&Table>,
+    bound: W,
+    set: bool,
+) -> Result<Rows, Error> {
+    let rows = hint.map_or(&[][..], |t| t.rows.as_slice());
+    if rows.len() > cap {
+        return Err(Error::Capacity("ACIR table".into()));
+    }
+    if rows.iter().any(|r| r.len() != width) {
+        return Err(Error::Invalid("ACIR table width".into()));
+    }
+    let mut out = Vec::new();
+    for i in 0..cap {
+        let live = c.bit(i < rows.len());
+        let mut cells = Vec::new();
+        for j in 0..width {
+            let value = rows.get(i).map(|r| r[j]).unwrap_or_default();
+            value.validate()?;
+            let cell = term::fields(value).map(|w| c.input(w));
+            for w in cell {
+                c.forbid(c.not(live), w);
+            }
+            cells.push(cell);
+        }
+        let row = Row { live, cells };
+        if let Some(last) = out.last() {
+            order(c, last, &row, set);
+            c.forbid(c.not(last.live), live);
+        }
+        out.push(row);
+    }
+    c.range(c.sub(bound, c.sum(out.iter().map(|r| r.live))), 32);
+    Ok(out)
+}
+
+// The selector matrix is a permutation between live occurrences for bags.
+// For scans, duplicate triples may share one destination. Strict identity
+// order prevents splitting duplicates, and the first hit fixes its payload.
+fn route(c: &Circuit, candidates: Rows, out: &[Row], set: bool) {
+    let mut seen = vec![c.zero(); out.len()];
+    let columns = if out.len() >= 8 && candidates.len() >= out.len() {
+        (0..out[0].cells.len() * 8)
+            .map(|k| c.rom(out.iter().map(|r| r.cells[k / 8][k % 8]).collect()))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    for row in candidates {
+        let mut selected = false;
+        let mut flags = Vec::new();
+        let mut firsts = Vec::new();
+        for (j, dst) in out.iter().enumerate() {
+            let matches = row
+                .cells
+                .iter()
+                .zip(&dst.cells)
+                .all(|(a, b)| [0, 1, 2, 7].into_iter().all(|k| c.val(a[k]) == c.val(b[k])));
+            let take = !selected
+                && matches
+                && c.val(row.live) == ONE
+                && c.val(dst.live) == ONE
+                && (set || c.val(seen[j]) == ZERO);
+            selected |= take;
+            let flag = c.bit(take);
+            flags.push(flag);
+            let first = if set {
+                c.mul(flag, c.not(seen[j]))
+            } else {
+                flag
+            };
+            firsts.push(first);
+            if columns.is_empty() {
+                for (a, b) in row.cells.iter().zip(&dst.cells) {
+                    for k in 0..8 {
+                        c.implies(
+                            if matches!(k, 0 | 1 | 2 | 7) {
+                                flag
+                            } else {
+                                first
+                            },
+                            a[k],
+                            b[k],
+                        );
+                    }
+                }
+            }
+            seen[j] = c.add(seen[j], first);
+        }
+        if !columns.is_empty() {
+            let index = c.linear(
+                &flags
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| (Fr::from(i as u32), f))
+                    .collect::<Vec<_>>(),
+                ZERO,
+            );
+            let first = if set { c.sum(firsts) } else { row.live };
+            for (k, rom) in columns.iter().enumerate() {
+                let required = if matches!(k % 8, 0 | 1 | 2 | 7) {
+                    row.live
+                } else {
+                    first
+                };
+                c.implies(required, row.cells[k / 8][k % 8], c.read(rom, index));
+            }
+        }
+        c.constrain(c.sum(flags), row.live);
+    }
+    for (count, row) in seen.into_iter().zip(out) {
+        c.constrain(count, row.live);
+    }
+}
+
+fn compatibility(c: &Circuit, a: &Row, sa: &[Var], b: &Row, sb: &[Var]) -> W {
+    let mut live = c.mul(a.live, b.live);
+    for (i, &v) in sa.iter().enumerate() {
+        if let Some(y) = lookup(b, sb, v) {
+            let x = a.cells[i];
+            live = c.mul(live, c.or(c.not(c.mul(x[0], y[0])), same(c, x, y)));
+        }
+    }
+    live
+}
+
+struct Context<'a> {
+    plan: &'a Plan,
+    c: &'a Circuit,
+    tables: Vec<Rows>,
+    terms: Vec<TermWire>,
+    indices: Vec<W>,
+    reads: scalar::Reads,
+}
+impl Context<'_> {
+    fn schema(&self, id: u32) -> &[Var] {
+        &self.plan.nodes()[id as usize].output.variables
+    }
+    fn input(&self, id: u32) -> &[Row] {
+        &self.tables[id as usize]
+    }
+    fn slot(&self, row: &Row, schema: &[Var], s: &Slot) -> TermWire {
+        match *s {
+            Slot::Parameter(p) => self.terms[p as usize],
+            Slot::Variable(v) => lookup(row, schema, v).unwrap_or([self.c.zero(); 8]),
+        }
+    }
+    fn scan(
+        &self,
+        data: &[Quad],
+        schema: &[Var],
+        pattern: &[Slot; 3],
+        graph: Option<&Slot>,
+    ) -> Rows {
+        let c = self.c;
+        let mut rows = vec![];
+        for q in data {
+            if graph.is_none() && q.reserved {
+                continue;
+            }
+            let mut cells = vec![None; schema.len()];
+            let mut live = q.active;
+            for (slot, value) in pattern.iter().chain(graph).zip(q.cells) {
+                let expected = match *slot {
+                    Slot::Parameter(p) => Some(self.terms[p as usize]),
+                    Slot::Variable(v) => {
+                        let k = schema.iter().position(|&x| x == v).expect("scan column");
+                        cells[k].replace(value)
+                    }
+                };
+                if let Some(cell) = expected {
+                    live = c.mul(live, same(c, cell, value));
+                }
+            }
+            rows.push(Row {
+                live,
+                cells: cells
+                    .into_iter()
+                    .map(|v| v.unwrap_or([c.zero(); 8]))
+                    .collect(),
+            });
+        }
+        rows
+    }
+    fn join(&self, left: u32, right: u32, schema: &[Var], optional: bool) -> Rows {
+        let c = self.c;
+        let (sa, sb) = (self.schema(left), self.schema(right));
+        let mut rows = vec![];
+        for a in self.input(left) {
+            let mut unmatched = a.live;
+            for b in self.input(right) {
+                let live = compatibility(c, a, sa, b, sb);
+                if optional {
+                    unmatched = c.mul(unmatched, c.not(live));
+                }
+                let cells = schema
+                    .iter()
+                    .map(|&v| match (lookup(a, sa, v), lookup(b, sb, v)) {
+                        (Some(x), Some(y)) => choose(c, x[0], x, y),
+                        (Some(x), _) | (_, Some(x)) => x,
+                        _ => [c.zero(); 8],
+                    })
+                    .collect();
+                rows.push(Row { live, cells });
+            }
+            if optional {
+                let cells = schema
+                    .iter()
+                    .map(|&v| lookup(a, sa, v).unwrap_or([c.zero(); 8]))
+                    .collect();
+                rows.push(Row {
+                    live: unmatched,
+                    cells,
+                });
+            }
+        }
+        rows
+    }
+    fn rows(&self, op: &Operator, schema: &[Var], data: &[Quad]) -> Result<Rows, Error> {
+        let c = self.c;
+        let z = [c.zero(); 8];
+        Ok(match op {
+            Operator::Unit => vec![Row {
+                live: c.one(),
+                cells: vec![],
+            }],
+            Operator::Scan(p) | Operator::Closed(Closed::DatasetScan { pattern: p }) => {
+                self.scan(data, schema, p, None)
+            }
+            Operator::Closed(Closed::GraphScan {
+                pattern,
+                selector,
+                context,
+            }) if context.is_none_or(|id| self.schema(id).is_empty()) => {
+                let mut candidates = self.scan(data, schema, pattern, Some(selector));
+                if let Some(id) = context {
+                    for row in &mut candidates {
+                        row.live = c.mul(row.live, self.input(*id)[0].live);
+                    }
+                }
+                candidates
+            }
+            Operator::Closed(Closed::Capture {
+                input,
+                row,
+                parent: None,
+            }) if self.schema(*input).is_empty() => self
+                .input(*input)
+                .get(*row as usize)
+                .cloned()
+                .into_iter()
+                .collect(),
+            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
+                self.join(*a, *b, schema, false)
+            }
+            Operator::Closed(Closed::LeftJoin {
+                left,
+                right,
+                condition: None,
+                context: None,
+            }) => self.join(*left, *right, schema, true),
+            Operator::Closed(Closed::Union { left, right }) => [*left, *right]
+                .into_iter()
+                .flat_map(|id| {
+                    self.input(id).iter().map(move |r| Row {
+                        live: r.live,
+                        cells: schema
+                            .iter()
+                            .map(|&v| lookup(r, self.schema(id), v).unwrap_or(z))
+                            .collect(),
+                    })
+                })
+                .collect(),
+            Operator::Closed(Closed::Minus { left, right }) => {
+                let (sa, sb) = (self.schema(*left), self.schema(*right));
+                self.input(*left)
+                    .iter()
+                    .map(|a| {
+                        let mut live = a.live;
+                        for b in self.input(*right) {
+                            let overlap = sa.iter().enumerate().fold(c.zero(), |hit, (i, &v)| {
+                                lookup(b, sb, v)
+                                    .map_or(hit, |y| c.or(hit, c.mul(a.cells[i][0], y[0])))
+                            });
+                            let remove = c.mul(overlap, compatibility(c, a, sa, b, sb));
+                            live = c.mul(live, c.not(remove));
+                        }
+                        Row {
+                            live,
+                            cells: a.cells.clone(),
+                        }
+                    })
+                    .collect()
+            }
+            Operator::Values(v) => v
+                .iter()
+                .map(|r| Row {
+                    live: c.one(),
+                    cells: r
+                        .iter()
+                        .map(|p| p.map_or(z, |i| self.terms[i as usize]))
+                        .collect(),
+                })
+                .collect(),
+            Operator::Project(a) => self
+                .input(*a)
+                .iter()
+                .map(|row| Row {
+                    live: row.live,
+                    cells: schema
+                        .iter()
+                        .map(|v| lookup(row, self.schema(*a), *v).unwrap_or(z))
+                        .collect(),
+                })
+                .collect(),
+            Operator::Distinct(a) => {
+                let rows = self.input(*a);
+                rows.iter()
+                    .enumerate()
+                    .map(|(i, r)| {
+                        let mut out = r.clone();
+                        if i > 0 {
+                            out.live = c.mul(out.live, c.not(same_row(c, r, &rows[i - 1])));
+                        }
+                        out
+                    })
+                    .collect()
+            }
+            Operator::Slice {
+                input,
+                offset,
+                limit,
+            } => {
+                let offset = self.indices[*offset as usize];
+                let end = limit.map(|p| c.add(offset, self.indices[p as usize]));
+                self.input(*input)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        let j = c.constant(i as u32);
+                        let mut live = c.mul(row.live, c.not(c.lt(j, offset, 32)));
+                        if let Some(n) = end {
+                            live = c.mul(live, c.lt(j, n, 33));
+                        }
+                        Row {
+                            live,
+                            cells: row.cells.clone(),
+                        }
+                    })
+                    .collect()
+            }
+            Operator::Filter(input, e) => {
+                self.filter(*input, &Predicate::Expression(e.clone()), None, schema)?
+            }
+            Operator::Closed(Closed::Filter {
+                input,
+                predicate,
+                context,
+            }) if context.is_none_or(|id| self.schema(id).is_empty()) => {
+                self.filter(*input, predicate, None, schema)?
+            }
+            Operator::Closed(Closed::BindBoolean {
+                input,
+                predicate,
+                variable,
+                context: None,
+            }) => self.filter(*input, predicate, Some(*variable), schema)?,
+            Operator::Closed(Closed::Extend {
+                input,
+                variable,
+                value,
+                context: None,
+            }) => {
+                let sa = self.schema(*input);
+                self.input(*input)
+                    .iter()
+                    .map(|row| Row {
+                        live: row.live,
+                        cells: schema
+                            .iter()
+                            .map(|v| {
+                                if v == variable {
+                                    self.slot(row, sa, value)
+                                } else {
+                                    lookup(row, sa, *v).unwrap_or(z)
+                                }
+                            })
+                            .collect(),
+                    })
+                    .collect()
+            }
+            Operator::Closed(Closed::Group {
+                input,
+                keys,
+                aggregates,
+            }) => self.group(*input, keys, aggregates, schema)?,
+            _ => return Err(Error::Unsupported("ACIR closed operator".into())),
+        })
+    }
+}
+
+pub(crate) fn evaluate(
+    c: &Circuit,
+    plan: &Plan,
+    public: &Public,
+    data: &[Quad],
+    trace: Option<&Trace>,
+    reads: scalar::Reads,
+) -> Result<(), Error> {
+    if trace.is_some_and(|t| t.tables.len() != plan.nodes().len()) {
+        return Err(Error::Invalid("ACIR trace length".into()));
+    }
+    c.section.set("parameters");
+    let mut ctx = Context {
+        plan,
+        c,
+        tables: vec![],
+        terms: vec![],
+        indices: vec![],
+        reads,
+    };
+    for b in [true, false] {
+        ctx.reads.literal(oxrdf::Literal::from(b));
+    }
+    let mut ti = 68;
+    let mut ii = ti + 8 * sparq_zk_query::statement::Layout::new(plan).parameters;
+    for p in plan.parameters() {
+        match p {
+            Parameter::Index(_) => {
+                let w = public.words[ii];
+                ii += 1;
+                c.range(w, 32);
+                ctx.indices.push(w);
+                ctx.terms.push([c.zero(); 8]);
+            }
+            Parameter::Term(term) => {
+                let t: TermWire = public.words[ti..ti + 8].try_into().unwrap();
+                ti += 8;
+                c.fix(t[0], 1);
+                c.fix(t[7], 0);
+                if trace.is_some() {
+                    ctx.reads.record(c, t, term);
+                }
+                ctx.terms.push(t);
+                ctx.indices.push(c.zero());
+            }
+        }
+    }
+    // An EXISTS over the unit mapping is lowered once per possible
+    // outer row. Only row zero can exist. Propagate that static fact,
+    // keeping canonical empty tables for every unreachable copy.
+    let mut empty = Vec::new();
+    for (i, node) in plan.nodes().iter().enumerate() {
+        let dead = |id: u32| empty[id as usize];
+        let unreachable = match node.operator {
+            Operator::Closed(Closed::Capture {
+                input,
+                row,
+                parent: None,
+            }) => row > 0 && matches!(plan.nodes()[input as usize].operator, Operator::Unit),
+            Operator::Closed(Closed::GraphScan {
+                context: Some(id), ..
+            }) => dead(id),
+            Operator::Join(a, b) | Operator::Closed(Closed::Join { left: a, right: b }) => {
+                dead(a) || dead(b)
+            }
+            Operator::Closed(Closed::Filter { input, .. }) | Operator::Filter(input, _) => {
+                dead(input)
+            }
+            _ => false,
+        };
+        empty.push(unreachable);
+        if unreachable {
+            if trace.is_some_and(|t| !t.tables[i].rows.is_empty()) {
+                return Err(Error::Invalid(
+                    "ACIR constraint in unreachable table".into(),
+                ));
+            }
+            ctx.tables.push(vec![
+                Row {
+                    live: c.zero(),
+                    cells: vec![[c.zero(); 8]; node.output.variables.len()]
+                };
+                node.output.capacity as usize
+            ]);
+            continue;
+        }
+        c.section.set("table");
+        let set = matches!(
+            node.operator,
+            Operator::Scan(_)
+                | Operator::Closed(Closed::GraphScan { .. } | Closed::DatasetScan { .. })
+        );
+        let schema = &node.output.variables;
+        let out = table(
+            c,
+            node.output.capacity as usize,
+            schema.len(),
+            trace.map(|t| &t.tables[i]),
+            public.words[67],
+            set,
+        )?;
+        c.section.set("operator");
+        let candidates = ctx.rows(&node.operator, schema, data)?;
+        route(c, candidates, &out, set);
+        ctx.tables.push(out);
+    }
+    c.section.set("answer");
+    let result = ctx.input(plan.result_node());
+    match plan.form() {
+        ResultForm::Ask => c.constrain(public.result[0], result[0].live),
+        ResultForm::Select => {
+            let width = plan.result_schema().abi_width();
+            for (i, chunk) in public.result.chunks_exact(8).enumerate() {
+                let mut cell = result
+                    .get(i / width)
+                    .and_then(|row| row.cells.get(i % width))
+                    .copied()
+                    .unwrap_or([c.zero(); 8]);
+                c.fix(c.is(cell[1], 2), 0);
+                cell[3] = c.zero();
+                cell[4] = c.zero();
+                for (&x, y) in chunk.iter().zip(cell) {
+                    c.constrain(x, y);
+                }
+            }
+            c.constrain(
+                *public.result.last().unwrap(),
+                c.sum(result.iter().map(|r| r.live)),
+            );
+        }
+    }
+    Ok(())
+}
+
+// SPARQL three-valued logic. Truth and falsity are disjoint. Neither
+// flag is set on error, so FILTER drops it and BIND leaves it unbound.
+struct Truth {
+    yes: W,
+    no: W,
+}
+impl Truth {
+    fn known(c: &Circuit, x: W) -> Self {
+        Self {
+            yes: x,
+            no: c.not(x),
+        }
+    }
+    fn not(self) -> Self {
+        Self {
+            yes: self.no,
+            no: self.yes,
+        }
+    }
+    fn and(self, c: &Circuit, other: Self) -> Self {
+        Self {
+            yes: c.mul(self.yes, other.yes),
+            no: c.or(self.no, other.no),
+        }
+    }
+    fn or(self, c: &Circuit, other: Self) -> Self {
+        Self {
+            yes: c.or(self.yes, other.yes),
+            no: c.mul(self.no, other.no),
+        }
+    }
+}
+
+fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Truth {
+    let enabled = c.mul(live, c.mul(a[0], b[0]));
+    for t in [a, b] {
+        let num = c.mul(enabled, c.is(t[3], 1));
+        let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
+        scalar::magnitude(c, x);
+        // Comparisons use only the supported scalar profile. In
+        // particular a mixed temporal pair must refuse even under OR.
+        let literal = c.mul(enabled, c.is(t[1], 3));
+        let admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        c.implies(literal, admitted, c.one());
+        if op != Compare::Equal {
+            c.implies(
+                c.mul(literal, c.is(t[3], 6)),
+                t[5],
+                c.constant(term::dt("string")),
+            );
+        }
+    }
+    let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
+    let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
+    c.implies(both, a[3], b[3]);
+    c.implies(both, a[5], b[5]);
+    let class = |n| c.mul(c.is(a[3], n), c.is(b[3], n));
+    let value = c.sum([class(1), class(3), class(5), class(8)]);
+    let (defined, yes) = match op {
+        Compare::Equal => {
+            let string = |t: TermWire| c.or(c.is(t[3], 6), c.is(t[3], 7));
+            let rdf = c.or(
+                c.not(c.mul(c.is(a[1], 3), c.is(b[1], 3))),
+                c.mul(string(a), string(b)),
+            );
+            (
+                c.or(value, rdf),
+                c.select(rdf, same(c, a, b), c.eq(a[4], b[4])),
+            )
+        }
+        _ => {
+            for t in [a, b] {
+                c.forbid(enabled, c.is(t[3], 7));
+            }
+            let lt = |x: W, y: W| c.lt(x, y, 248);
+            (
+                c.or(value, class(6)),
+                match op {
+                    Compare::Less => lt(a[4], b[4]),
+                    Compare::Greater => lt(b[4], a[4]),
+                    Compare::LessOrEqual => c.not(lt(b[4], a[4])),
+                    Compare::GreaterOrEqual => c.not(lt(a[4], b[4])),
+                    _ => unreachable!(),
+                },
+            )
+        }
+    };
+    let ok = c.mul(enabled, defined);
+    Truth {
+        yes: c.mul(ok, yes),
+        no: c.mul(ok, c.not(yes)),
+    }
+}
+
+impl Context<'_> {
+    fn membership(
+        &self,
+        row: &Row,
+        term: TermWire,
+        start: u32,
+        count: u32,
+        identity: bool,
+    ) -> Truth {
+        let c = self.c;
+        let n = self.indices[count as usize];
+        c.range(c.sub(c.constant(IN_CAPACITY as u32), n), 32);
+        let mut result = Truth::known(c, c.zero());
+        for j in 0..IN_CAPACITY {
+            let active = c.lt(c.constant(j as u32), n, 32);
+            let item = self.terms[start as usize + j];
+            let v = if identity {
+                Truth::known(c, c.mul(term[0], same(c, term, item)))
+            } else {
+                compare(c, Compare::Equal, term, item, c.mul(row.live, active))
+            };
+            result = result.or(c, Truth::known(c, active).and(c, v));
+        }
+        result
+    }
+    fn expr(&self, row: &Row, sa: &[Var], e: &Expr) -> Result<Truth, Error> {
+        let c = self.c;
+        let eval = |e| self.expr(row, sa, e);
+        let read = |s: &Slot| -> Result<TermWire, Error> {
+            let cell = self.slot(row, sa, s);
+            if matches!(s, Slot::Variable(_)) {
+                self.reads.check(c, cell, row.live, self.plan)?;
+            }
+            Ok(cell)
+        };
+        let term = |e: &Expr| {
+            if let Expr::Term(s) = e {
+                read(s)
+            } else {
+                Err(Error::Unsupported("ACIR nested value".into()))
+            }
+        };
+        Ok(match e {
+            Expr::Compare(op, a, b) => compare(c, *op, term(a)?, term(b)?, row.live),
+            Expr::In(lhs, options) => {
+                let x = term(lhs)?;
+                let mut v = Truth::known(c, c.zero());
+                for rhs in options {
+                    v = v.or(c, compare(c, Compare::Equal, x, term(rhs)?, row.live));
+                }
+                v
+            }
+            Expr::And(a, b) => eval(a)?.and(c, eval(b)?),
+            Expr::Or(a, b) => eval(a)?.or(c, eval(b)?),
+            Expr::Not(a) => eval(a)?.not(),
+            Expr::InList {
+                value,
+                start,
+                count,
+            } => self.membership(row, term(value)?, *start, *count, false),
+            Expr::Term(s) => {
+                let x = read(s)?;
+                c.implies(c.mul(row.live, x[0]), x[3], c.constant(5));
+                let zero = c.eq(x[4], c.constant(Fr::from(5) * crate::circuit::pow2(240)));
+                Truth {
+                    yes: c.mul(x[0], c.not(zero)),
+                    no: c.mul(x[0], zero),
+                }
+            }
+        })
+    }
+    fn predicate(
+        &self,
+        index: usize,
+        row: &Row,
+        sa: &[Var],
+        e: &Predicate,
+    ) -> Result<Truth, Error> {
+        let c = self.c;
+        let eval = |e| self.predicate(index, row, sa, e);
+        Ok(match e {
+            Predicate::Expression(e) => self.expr(row, sa, e)?,
+            Predicate::And(a, b) => eval(a)?.and(c, eval(b)?),
+            Predicate::Or(a, b) => eval(a)?.or(c, eval(b)?),
+            Predicate::Not(a) => eval(a)?.not(),
+            Predicate::Membership {
+                variable,
+                start,
+                count,
+            } => self.membership(
+                row,
+                lookup(row, sa, *variable).unwrap_or([c.zero(); 8]),
+                *start,
+                *count,
+                true,
+            ),
+            Predicate::Exists(ids) => {
+                let id = ids
+                    .get(index)
+                    .ok_or_else(|| Error::Capacity("ACIR EXISTS rows".into()))?;
+                Truth::known(c, self.input(*id)[0].live)
+            }
+            Predicate::SemiJoin(b) => Truth::known(
+                c,
+                self.input(*b).iter().fold(c.zero(), |hit, r| {
+                    c.or(hit, compatibility(c, row, sa, r, self.schema(*b)))
+                }),
+            ),
+            _ => return Err(Error::Unsupported("ACIR correlated predicate".into())),
+        })
+    }
+    fn filter(
+        &self,
+        id: u32,
+        e: &Predicate,
+        bind: Option<Var>,
+        schema: &[Var],
+    ) -> Result<Rows, Error> {
+        let c = self.c;
+        let sa = self.schema(id);
+        let boolean = |v: bool| {
+            term::fixed(
+                c,
+                &sparq_merkle_suite::poseidon::term_cell(&oxrdf::Literal::from(v).into(), 0)
+                    .unwrap(),
+            )
+        };
+        let mut rows = vec![];
+        for (index, r) in self.input(id).iter().enumerate() {
+            let v = self.predicate(index, r, sa, e)?;
+            if let Some(var) = bind {
+                let blank = [c.zero(); 8];
+                let value = choose(
+                    c,
+                    v.yes,
+                    boolean(true),
+                    choose(c, v.no, boolean(false), blank),
+                );
+                rows.push(Row {
+                    live: r.live,
+                    cells: schema
+                        .iter()
+                        .map(|&k| {
+                            if k == var {
+                                value
+                            } else {
+                                lookup(r, sa, k).unwrap_or(blank)
+                            }
+                        })
+                        .collect(),
+                });
+            } else {
+                rows.push(Row {
+                    live: c.mul(r.live, v.yes),
+                    cells: r.cells.clone(),
+                });
+            }
+        }
+        Ok(rows)
+    }
+}
+
+use sparq_zk_query::{interp_closed_group::AggregateKind as Kind, plan_closed::GroupAggregate};
+
+impl Context<'_> {
+    fn group(
+        &self,
+        id: u32,
+        keys: &[Var],
+        aggregates: &[GroupAggregate],
+        schema: &[Var],
+    ) -> Result<Rows, Error> {
+        let c = self.c;
+        let rows = self.input(id);
+        let cell = |i: usize, v: &Var| lookup(&rows[i], self.schema(id), *v).expect("group schema");
+        let mut groups = Vec::new();
+        // With no keys the global group exists even on empty input.
+        for i in 0..if keys.is_empty() { 1 } else { rows.len() } {
+            let mut live = if keys.is_empty() {
+                c.one()
+            } else {
+                rows[i].live
+            };
+            let mut members = Vec::new();
+            for (j, r) in rows.iter().enumerate() {
+                let member = keys
+                    .iter()
+                    .fold(r.live, |hit, k| c.mul(hit, same(c, cell(i, k), cell(j, k))));
+                if j < i {
+                    live = c.mul(live, c.not(member));
+                }
+                members.push(member);
+            }
+            let mut cells = Vec::new();
+            for v in schema {
+                if let Some(agg) = aggregates.iter().find(|a| a.variable == *v) {
+                    cells.push(self.aggregate(id, agg, &members)?);
+                } else {
+                    cells.push(cell(i, v));
+                }
+            }
+            groups.push(Row { live, cells });
+        }
+        Ok(groups)
+    }
+
+    fn aggregate(&self, id: u32, a: &GroupAggregate, members: &[W]) -> Result<TermWire, Error> {
+        let c = self.c;
+        let rows = self.input(id);
+        let blank = [c.zero(); 8];
+        let operand = |j: usize| {
+            a.operand
+                .and_then(|v| lookup(&rows[j], self.schema(id), v))
+                .unwrap_or(blank)
+        };
+        let mut value = blank;
+        let mut count = c.zero();
+        let mut total = c.zero();
+        let mut decimal = c.zero();
+        let mut error = c.zero();
+        for (i, &member) in members.iter().enumerate() {
+            let t = operand(i);
+            let mut take = member;
+            if a.distinct {
+                for (j, &prior) in members[..i].iter().enumerate() {
+                    let duplicate = if a.kind == Kind::CountAll {
+                        same_row(c, &rows[i], &rows[j])
+                    } else {
+                        same(c, t, operand(j))
+                    };
+                    take = c.mul(take, c.not(c.mul(duplicate, prior)));
+                }
+            }
+            if matches!(a.kind, Kind::CountAll | Kind::Count) {
+                count = c.add(
+                    count,
+                    if a.kind == Kind::CountAll {
+                        take
+                    } else {
+                        c.mul(take, t[0])
+                    },
+                );
+                continue;
+            }
+            self.reads.check(c, t, rows[i].live, self.plan)?;
+            error = c.or(error, c.mul(take, c.not(t[0])));
+            take = c.mul(take, t[0]);
+            c.implies(take, t[3], c.one());
+            let x = c.mul(take, c.linear(&[(ONE, t[4])], -scalar::bias()));
+            scalar::magnitude(c, x);
+            match a.kind {
+                Kind::Sum => {
+                    decimal = c.or(
+                        decimal,
+                        c.mul(take, c.eq(t[5], c.constant(term::dt("decimal")))),
+                    );
+                    total = c.add(total, x);
+                    scalar::magnitude(c, total);
+                }
+                Kind::Min | Kind::Max => {
+                    let lt = if a.kind == Kind::Min {
+                        c.lt(t[4], value[4], 248)
+                    } else {
+                        c.lt(value[4], t[4], 248)
+                    };
+                    let tie = c.mul(c.eq(t[4], value[4]), c.field_lt(t[2], value[2]));
+                    let best = c.or(c.not(value[0]), c.or(lt, tie));
+                    value = choose(c, c.mul(take, best), t, value);
+                }
+                _ => return Err(Error::Unsupported("ACIR aggregate".into())),
+            }
+        }
+        match a.kind {
+            Kind::Count | Kind::CountAll => {
+                for i in 0..=rows.len() {
+                    let literal = oxrdf::Literal::from(i as i64);
+                    self.reads.literal(literal.clone());
+                    let cell = sparq_merkle_suite::poseidon::term_cell(&literal.into(), 0).unwrap();
+                    value = choose(c, c.is(count, i as u32), term::fixed(c, &cell), value);
+                }
+            }
+            Kind::Sum => value = scalar::numeric(c, &self.reads, total, decimal)?,
+            _ => {}
+        }
+        Ok(choose(c, error, blank, value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_temporal_comparisons_are_refused_at_the_read() {
+        let c = Circuit::default();
+        let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {
+            let literal = oxrdf::Literal::new_typed_literal(text, datatype);
+            term::fixed(
+                &c,
+                &sparq_merkle_suite::poseidon::term_cell(&literal.into(), 0).unwrap(),
+            )
+        };
+        let date = value("2026-01-01", oxrdf::vocab::xsd::DATE);
+        let time = value("2026-01-01T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME);
+        compare(&c, Compare::Equal, date, date, c.one());
+        compare(&c, Compare::Less, date, time, c.zero());
+        c.check().unwrap();
+        compare(&c, Compare::Less, date, time, c.one());
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn neither_lost_nor_invented_occurrences_fit_the_routing_relation() {
+        for (n, m) in [(1, 0), (0, 1), (2, 1), (1, 2), (2, 2)] {
+            let c = Circuit::default();
+            let r = Row {
+                live: c.one(),
+                cells: vec![],
+            };
+            route(&c, vec![r.clone(); n], &vec![r; m], false);
+            assert_eq!(c.check().is_ok(), n == m);
+        }
+    }
+}

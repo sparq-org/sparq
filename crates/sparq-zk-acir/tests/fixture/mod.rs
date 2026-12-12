@@ -1,0 +1,330 @@
+use ark_ff::PrimeField;
+use serde_json::{json, Value};
+use sparq_merkle_suite::poseidon;
+use sparq_zk::{sig, Fr};
+use sparq_zk_query::{
+    capacity::{Bounds, OpeningProfile},
+    credential::{self, Credential, SuiteEncoder},
+    driver::BackendWitness,
+    envelope_policy::{self, PolicyInput},
+    interp::{self, EncodeTerm, Trace},
+    lower,
+    plan::{EnvelopeFeatures, Plan},
+    plan_closed,
+    statement::{self, Layout, Statement},
+    witness::EnvelopeWitness,
+    Error,
+};
+
+pub const SALT: [u8; 32] = [3; 32];
+pub const DIGEST: [u8; 32] = [7; 32];
+
+pub struct Fixture {
+    pub plan: Plan,
+    pub credentials: Vec<Credential>,
+    pub policy: PolicyInput,
+    pub trace: Trace,
+    pub public: Vec<u8>,
+    pub evidence: EnvelopeWitness,
+}
+
+pub fn catalogue(name: &str) -> Value {
+    let catalogue: Value = serde_json::from_str(include_str!(
+        "../../../../js/zk-query/assets/catalogue.json"
+    ))
+    .unwrap();
+    let examples: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../../js/zk-query/test/fixtures/n0.json"
+    ))
+    .unwrap();
+    let mut x = catalogue["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["example"]["name"] == name)
+        .unwrap()["example"]
+        .clone();
+    if let Some(sample) = examples.iter().find(|e| e["name"] == name) {
+        x["sources"] = sample["sources"].clone();
+    } else if name == "authenticated-smoke" {
+        x["sources"] = json!([""]);
+    }
+    x
+}
+
+pub fn plan(x: &Value) -> Result<Plan, Error> {
+    let b = &x["bounds"];
+    let bounds = Bounds {
+        credentials: b["credentials"].as_u64().unwrap() as u32,
+        quads_per_credential: b["quadsPerCredential"].as_u64().unwrap() as u32,
+        rows_per_table: b["rowsPerTable"].as_u64().unwrap() as u32,
+    };
+    let e = &x["envelope"];
+    let profile = match e["openingProfile"].as_str() {
+        Some("extended") => OpeningProfile::Extended,
+        Some("long-objects") => OpeningProfile::LongObjects,
+        _ => OpeningProfile::Solid,
+    };
+    let mut p = lower::lower(x["query"].as_str().unwrap(), bounds)?
+        .with_opening_profile(profile)
+        .with_envelope_features(EnvelopeFeatures {
+            status: e["status"] == true,
+            holder: e["holder"] == true,
+            validity: e["validity"] == true,
+            freshness: e["freshness"] == true,
+        });
+    if let Some(a) = e["tableRowBounds"].as_array() {
+        p = plan_closed::with_row_bounds(
+            p,
+            bounds,
+            &a.iter()
+                .map(|x| x.as_u64().unwrap() as u32)
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    if let Some(a) = x["credentialQuadBounds"].as_array() {
+        p = p.with_credential_quad_bounds(
+            &a.iter()
+                .map(|x| x.as_u64().unwrap() as u32)
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    Ok(p)
+}
+
+impl Fixture {
+    pub fn new(x: &Value) -> Result<Self, Error> {
+        let plan = plan(x)?;
+        let mut credentials = vec![];
+        let mut policy = PolicyInput::default();
+        let mut issuers = Vec::new();
+        let mut cells = Vec::new();
+        for (i, source) in x["sources"]
+            .as_array()
+            .ok_or_else(|| Error::Unsupported("fixture sources".into()))?
+            .iter()
+            .enumerate()
+        {
+            let doc = source.as_str().unwrap();
+            let issuer = x["issuers"][i].as_str().unwrap_or("urn:issuer");
+            let method = x["methods"][i].as_str().unwrap_or("urn:method");
+            let mut config=format!("<urn:proof> <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n<urn:proof> <https://w3id.org/security#verificationMethod> <{method}> .\n");
+            if let Some(date) = x["created"].as_str() {
+                config+=&format!("<urn:proof> <http://purl.org/dc/terms/created> \"{date}\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
+            }
+            let key = sig::SecretKey::from_seed(
+                19 + if plan.envelope_features().status {
+                    i as u64
+                } else {
+                    0
+                },
+            );
+            let mut source = doc.to_owned();
+            if !doc.contains("credentials#VerifiableCredential>") {
+                source+=&format!("\n<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <{issuer}> .\n");
+            }
+            if plan.envelope_features().status {
+                source+=&format!("<urn:vc> <{VC}credentialStatus> <urn:entry> .\n<urn:entry> <{TYPE}> <{STATUS}BitstringStatusListEntry> .\n<urn:entry> <{STATUS}statusListCredential> <urn:list:{i}> .\n<urn:entry> <{STATUS}statusPurpose> \"revocation\" .\n<urn:entry> <{STATUS}statusListIndex> \"0\" .\n");
+                for (kind, year) in [("validFrom", 2020), ("validUntil", 2030)] {
+                    source+=&format!("<urn:vc> <{VC}{kind}> \"{year}-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> .\n");
+                }
+                if plan.envelope_features().holder {
+                    let key = sparq_merkle_suite::metadata::multikey(
+                        &sig::SecretKey::from_seed(23).public_key(),
+                    )
+                    .unwrap();
+                    source+=&format!("<urn:vc> <{VC}credentialSubject> <urn:subject> .\n<urn:subject> <{VC}confidenceMethod> <urn:holder:key> .\n<urn:holder:key> <{TYPE}> <https://w3id.org/security#Multikey> .\n<urn:holder:key> <https://w3id.org/security#publicKeyMultibase> \"{key}\" .\n");
+                }
+            }
+            let credential = poseidon::issue(&source, &config, &key, Fr::from(i as u32 + 101))
+                .map_err(|e| Error::Invalid(e.to_string()))?;
+            let cred = Credential {
+                credential,
+                issuer: key.public_key(),
+                issuer_index: 0,
+                issuer_siblings: vec![],
+            };
+            let member = cred.trust_member()?;
+            issuers.push(SuiteEncoder.encode(&member.issuer.clone().into())?);
+            if !policy.trust_members.iter().any(|m| {
+                m.issuer == member.issuer
+                    && m.verification_method == member.verification_method
+                    && m.key == member.key
+            }) {
+                policy.trust_members.push(member);
+            }
+            cells.push(cred.cells_with_profile(i as u32, plan.opening_profile())?);
+            credentials.push(cred);
+        }
+        for cred in &mut credentials {
+            let (_, index, path) = cred.authorization_path(&policy.trust_members)?;
+            cred.issuer_index = index.into();
+            cred.issuer_siblings = path
+                .iter()
+                .map(|w| Fr::from_be_bytes_mod_order(w))
+                .collect();
+        }
+        let evidence = make_evidence(&plan, &credentials, &mut policy)?;
+        let dataset = credential::assemble_dataset(&cells, &issuers, DIGEST)?;
+        let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
+        let statement = Statement {
+            request_digest: DIGEST,
+            input_commitment: credential::dataset_commitment(&credentials, SALT)?,
+            signature_mode: 1,
+            result: trace.result.clone(),
+        };
+        let envelope = envelope_policy::derive(&policy)?.into();
+        let public = statement::public_input_bytes(
+            &Layout::new(&plan)
+                .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)?,
+        );
+        Ok(Self {
+            plan,
+            credentials,
+            trace,
+            policy,
+            public,
+            evidence,
+        })
+    }
+    pub fn input(&self) -> BackendWitness<'_> {
+        BackendWitness {
+            credentials: &self.credentials,
+            trace: &self.trace,
+            salt: SALT,
+            evidence: &self.evidence,
+            public: &self.public,
+        }
+    }
+}
+impl Fixture {
+    pub fn controls(&self) {
+        use sparq_zk_acir::emit;
+        let mut trace = self.trace.clone();
+        if trace.tables[0].rows.is_empty() {
+            trace.tables[0].rows.push(vec![
+                Default::default();
+                self.plan.nodes()[0].output.variables.len()
+            ]);
+        } else {
+            trace.tables[0].rows.pop();
+        }
+        let check = |input| {
+            assert!(
+                matches!(emit(&self.plan,Some(input)),Err(Error::Invalid(ref why)) if why.starts_with("ACIR constraint"))
+            )
+        };
+        check(BackendWitness {
+            trace: &trace,
+            ..self.input()
+        });
+        let mut creds = self.credentials.clone();
+        creds[0].credential.signature.s += ark_ed_on_bn254::Fr::from(1);
+        check(BackendWitness {
+            credentials: &creds,
+            ..self.input()
+        });
+        let mut digest = self.public.clone();
+        digest[31] ^= 1;
+        check(BackendWitness {
+            public: &digest,
+            ..self.input()
+        });
+        let mut result = self.public.clone();
+        let layout = Layout::new(&self.plan);
+        result[(68 + layout.parameters * 8 + layout.indices) * 32 + 31] ^= 1;
+        // Rebind the statement so that only the answer relation can reject it.
+        Self::rebind(&mut result);
+        check(BackendWitness {
+            public: &result,
+            ..self.input()
+        });
+    }
+    pub fn rebind(result: &mut [u8]) {
+        let last = result.len() - 32;
+        let binding = statement::binding(
+            &result[..last]
+                .chunks_exact(32)
+                .map(|b| b.try_into().unwrap())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        result[last..].copy_from_slice(&binding);
+    }
+}
+
+const VC: &str = "https://www.w3.org/2018/credentials#";
+const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const STATUS: &str = "https://www.w3.org/ns/credentials/status#";
+
+fn make_evidence(
+    plan: &Plan,
+    creds: &[Credential],
+    policy: &mut PolicyInput,
+) -> Result<EnvelopeWitness, Error> {
+    use sparq_zk_query::{
+        envelope_policy::{AcceptedSnapshots, HolderBinding},
+        witness::{CredentialEvidence, HolderWitness, StatusWitness},
+    };
+    let mut evidence = EnvelopeWitness::default();
+    let f = plan.envelope_features();
+    if f.holder {
+        let key = sig::SecretKey::from_seed(23);
+        policy.holder_binding = Some(HolderBinding { issuers: None });
+        evidence.holders.push(HolderWitness {
+            key: key.public_key(),
+            signature: sig::sign_deterministic(&key, &envelope_policy::holder_message(&DIGEST)),
+        });
+    }
+    let instant = 1_788_220_800_000;
+    policy.validity_time = f.validity.then_some(instant);
+    policy.earliest_created = f.freshness.then_some(instant);
+    if !f.status {
+        return Ok(evidence);
+    }
+    let mut node = envelope_policy::status_leaf(false);
+    let mut empty = Fr::from(0);
+    let mut path = Vec::new();
+    for _ in 0..32 {
+        path.push(poseidon::field_bytes(empty));
+        node = sparq_zk::poseidon2::hash(&[node, empty]);
+        empty = sparq_zk::poseidon2::hash(&[empty, empty]);
+    }
+    let root = poseidon::field_bytes(node);
+    let encoded = |t| poseidon::field_bytes(poseidon::term_cell(&t, 0).unwrap().enc);
+    let purpose = encoded(oxrdf::Literal::new_simple_literal("revocation").into());
+    let mut digests = Vec::new();
+    for i in 0..creds.len() {
+        let list = encoded(oxrdf::NamedNode::new_unchecked(format!("urn:list:{i}")).into());
+        digests.push(envelope_policy::snapshot_digest(
+            list, purpose, 1, 32, root,
+        )?);
+    }
+    for (cred, &digest) in creds.iter().zip(&digests) {
+        let (_, accepted_index, accepted_siblings) =
+            envelope_policy::canonical_set_membership(&digests, digest)?;
+        let quad_index = oxttl::NQuadsParser::new()
+            .for_slice(cred.credential.document.as_bytes())
+            .position(|q| q.unwrap().predicate.as_str() == format!("{VC}credentialStatus"))
+            .unwrap();
+        evidence.credentials.push(CredentialEvidence {
+            holder_slot: 0,
+            statuses: vec![StatusWitness {
+                quad_index,
+                bit_len: 1,
+                depth: 32,
+                root,
+                accepted_index,
+                accepted_siblings,
+                bit: false,
+                path_index: 0,
+                path: path.clone(),
+            }],
+        });
+    }
+    policy.accepted_snapshots = Some(AcceptedSnapshots {
+        digests,
+        allow_missing: false,
+    });
+    Ok(evidence)
+}

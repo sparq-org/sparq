@@ -1,6 +1,6 @@
 # sparq-zk-query
 
-Research grade Noir query compiler; not externally audited, unpublished and opt-in.
+Research grade, externally unaudited, unpublished and opt-in. The default compiler uses Noir. [Native ACIR](../sparq-zk-acir) uses `Compiler::native` with its own key cache.
 
 ## ✨ Compiler contracts
 

@@ -15,7 +15,7 @@ use crate::{
 };
 use oxrdf::Term;
 use sparq_query_protocol::{consume_challenge, ChallengeStore, Identifier};
-use sparq_zk_compose::driver::ProgramProver;
+use sparq_zk_compose::driver::{ProgramProver, ProofArtifacts};
 use std::{
     collections::BTreeMap,
     fs,
@@ -26,9 +26,37 @@ use std::{
 
 pub use crate::presentation::{Prepared, Presentation};
 
+/// Authorized private inputs and independently reconstructed statement for a native prover.
+pub struct BackendWitness<'a> {
+    pub credentials: &'a [Credential],
+    pub trace: &'a interp::Trace,
+    pub salt: [u8; 32],
+    pub evidence: &'a witness::EnvelopeWitness,
+    pub public: &'a [u8],
+}
+
+/// Trusted local alternative to the Noir program driver. Each compiler owns
+/// one backend and one isolated key cache. No presentation selects the backend.
+pub trait NativeBackend: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Compile from the plan alone and return the artifact and canonical key.
+    fn compile(&self, plan: &Plan, work: &Path) -> Result<(serde_json::Value, Vec<u8>), Error>;
+    fn prove(
+        &self,
+        plan: &Plan,
+        input: BackendWitness<'_>,
+        work: &Path,
+    ) -> Result<ProofArtifacts, Error>;
+    fn verify(&self, proof: &[u8], public: &[u8], key: &[u8], work: &Path) -> Result<bool, Error>;
+}
+
+enum Driver {
+    Noir(ProgramProver),
+    Native(Arc<dyn NativeBackend>),
+}
+
 struct Compiled {
     _workspace: tempfile::TempDir,
-    driver: ProgramProver,
+    driver: Driver,
     key: Vec<u8>,
     artifact: serde_json::Value,
 }
@@ -46,6 +74,7 @@ type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync + UnwindSafe + RefUnwin
 pub struct Compiler {
     root: PathBuf,
     zk: PathBuf,
+    backend: Option<Arc<dyn NativeBackend>>,
     crs_path: Option<PathBuf>,
     bucket_policy: BucketPolicy,
     capacity_diagnostic: Option<CapacityDiagnostic>,
@@ -62,6 +91,7 @@ impl Compiler {
         fs::create_dir_all(&root).map_err(infrastructure)?;
         Ok(Self {
             root,
+            backend: None,
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
             bucket_policy: BucketPolicy::catalogue()?.clone(),
@@ -69,6 +99,18 @@ impl Compiler {
             cache: Mutex::new(BTreeMap::new()),
         })
     }
+    /// Use a locally configured native backend with its own tool and CRS configuration.
+    /// This constructor needs no Noir source tree.
+    pub fn native(
+        root: impl Into<PathBuf>,
+        backend: impl NativeBackend + 'static,
+    ) -> Result<Self, Error> {
+        let root = root.into();
+        let mut compiler = Self::new(&root, &root)?;
+        compiler.backend = Some(Arc::new(backend));
+        Ok(compiler)
+    }
+
     /// Select bb's CRS cache without changing its toolchain or verifier target.
     pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.crs_path = Some(path.into());
@@ -165,7 +207,11 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
-        let files = library_files(&self.zk)?;
+        let files = if self.backend.is_some() {
+            BTreeMap::new()
+        } else {
+            library_files(&self.zk)?
+        };
         let mut fingerprint = blake3::Hasher::new();
         for (name, bytes) in &files {
             fingerprint.update(&(name.len() as u64).to_be_bytes());
@@ -184,11 +230,22 @@ impl Compiler {
         if let Some(compiled) = cache.get(&cache_key) {
             return Ok(Arc::clone(compiled));
         }
-        let package = codegen::generate(plan)?;
         let workspace = tempfile::Builder::new()
             .prefix("noir_query_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
+        if let Some(backend) = &self.backend {
+            let (artifact, key) = backend.compile(plan, workspace.path())?;
+            let compiled = Arc::new(Compiled {
+                _workspace: workspace,
+                driver: Driver::Native(Arc::clone(backend)),
+                key,
+                artifact,
+            });
+            cache.insert(cache_key, Arc::clone(&compiled));
+            return Ok(compiled);
+        }
+        let package = codegen::generate(plan)?;
         for (name, bytes) in files {
             write(workspace.path().join("zk").join(name), bytes)?;
         }
@@ -210,7 +267,7 @@ impl Compiler {
             .map_err(infrastructure)?;
         let compiled = Arc::new(Compiled {
             _workspace: workspace,
-            driver,
+            driver: Driver::Noir(driver),
             key,
             artifact,
         });
@@ -303,26 +360,40 @@ impl Compiler {
             &envelope,
             revealed.as_ref(),
         )?);
-        let input = witness::render_authorized(
-            &plan,
-            credentials,
-            &trace,
-            request.digest(),
-            salt,
-            witness::CanonicalInput {
-                public: &envelope,
-                evidence,
-                revealed: revealed.as_ref(),
-            },
-        )?;
         let work = tempfile::Builder::new()
             .prefix("proof_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        let artifacts = compiled
-            .driver
-            .prove(&input, work.path(), "query")
-            .map_err(infrastructure)?;
+        let artifacts = match &compiled.driver {
+            Driver::Native(backend) => backend.prove(
+                &plan,
+                BackendWitness {
+                    credentials,
+                    trace: &trace,
+                    salt,
+                    evidence,
+                    public: &public,
+                },
+                work.path(),
+            )?,
+            Driver::Noir(driver) => {
+                let input = witness::render_authorized(
+                    &plan,
+                    credentials,
+                    &trace,
+                    request.digest(),
+                    salt,
+                    witness::CanonicalInput {
+                        public: &envelope,
+                        evidence,
+                        revealed: revealed.as_ref(),
+                    },
+                )?;
+                driver
+                    .prove(&input, work.path(), "query")
+                    .map_err(infrastructure)?
+            }
+        };
         if artifacts.vk != compiled.key {
             return Err(Error::Invalid("prover key mismatch".into()));
         }
@@ -380,11 +451,15 @@ impl Compiler {
             .prefix("verify_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        if !compiled
-            .driver
-            .verify_with(&presentation.proof, &public, &compiled.key, work.path())
-            .map_err(infrastructure)?
-        {
+        let valid = match &compiled.driver {
+            Driver::Native(backend) => {
+                backend.verify(&presentation.proof, &public, &compiled.key, work.path())?
+            }
+            Driver::Noir(driver) => driver
+                .verify_with(&presentation.proof, &public, &compiled.key, work.path())
+                .map_err(infrastructure)?,
+        };
+        if !valid {
             return Err(Error::Invalid("query proof".into()));
         }
         freshness(request, now())?;
