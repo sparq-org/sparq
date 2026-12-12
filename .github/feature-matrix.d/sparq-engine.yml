@@ -28,6 +28,12 @@
   features: "cs-planner"
   test: true
 
+# Exercise the DISTINCT semijoin differentials in tests/distinct_pushdown.rs.
+- name: "sparq-engine (cs-anchor-incidence)"
+  crate: "sparq-engine"
+  features: "cs-anchor-incidence"
+  test: true
+
 # sq-dzbg2: persistent planner statistics are entirely behind the
 # default-OFF `persistent-stats` feature, including the catalog round-trip,
 # corruption-rejection, deterministic-encoding, and query-equivalence tests in

@@ -339,3 +339,41 @@ fn actual_exact_guest_rejects_v5_input_and_still_accepts_v3() {
         );
     }
 }
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_binds_open_signing_keys() {
+    use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
+
+    let mut witness = fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
+    let signature = std::mem::take(&mut witness.dataset.credentials[0].signature);
+    // An agreed commitment covers the signature mode as well as the key table.
+    witness.request.policy.signature_mode = auth::SignatureMode::Revealed;
+    let commitment = auth::dataset_commitment(&witness.dataset, &witness.request.policy).unwrap();
+    let disclosed = witness.request.policy.authorization.clone();
+    let request = OpenIssuerRequest {
+        query: witness.request.query.clone(),
+        authority: DatasetAuthority::VerifierAgreed { commitment },
+        evaluation: witness.request.policy.evaluation.clone(),
+        cryptosuite: witness.request.policy.cryptosuite,
+        nonce: NONCE,
+    };
+    witness.request = request.guest_request(&disclosed).unwrap();
+    let native = auth::evaluate(&witness).unwrap();
+    let journal: auth::Journal = accepted(
+        &bytes(&words(&witness)),
+        embedded_authrdf_artifact(),
+        "open issuers",
+    )
+    .decode()
+    .expect("V5 journal");
+    assert_eq!(journal, native);
+    let expected = request.guest_request(&disclosed).unwrap();
+    auth::bind_journal(&journal, &expected).unwrap();
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(auth::check_revealed_signatures(&journal, &expected, &[]).is_err());
+    auth::check_revealed_signatures(&journal, &expected, &[signature]).unwrap();
+    let mut changed = disclosed;
+    changed[0].verification_method = fixture::OTHER_VM.into();
+    assert!(auth::bind_journal(&journal, &request.guest_request(&changed).unwrap()).is_err());
+}
