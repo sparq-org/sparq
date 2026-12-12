@@ -1888,9 +1888,9 @@ pub(super) fn capped_rhs<'a>(
     (&cached.scan, Some(&mut cached.index))
 }
 
-// A scan already owns the keys and rows. Keep just bucket heads and a next
-// offset per row so the index can fit alongside a multi-block scan. The slot
-// allowance bounds even the largest retained row offset well below u32::MAX.
+// Bucket chains link one representative per distinct key. Each representative
+// heads the rows with that key, so a miss skips all their duplicates.
+// The scan allowance bounds every retained row offset well below u32::MAX.
 pub(super) fn capped_hash_join(
     left: &Bindings,
     rhs: &Bindings,
@@ -1903,10 +1903,11 @@ pub(super) fn capped_hash_join(
     };
     let n = rhs.rows.len();
     let build = index.is_empty();
+    let mut charge = 0;
     if build {
         // No speculative build on the last block. A declined index leaves
         // the scan reusable and keeps the usual smaller-side join.
-        let len = n + n.next_power_of_two();
+        let len = 2 * n + n.next_power_of_two();
         if !more_blocks
             || n == 0
             || len > *remaining / size_of::<u32>()
@@ -1914,19 +1915,19 @@ pub(super) fn capped_hash_join(
         {
             return hash_join_ref(left, rhs);
         }
-        let bytes = index.capacity() * size_of::<u32>();
-        if bytes > *remaining {
+        charge = index.capacity() * size_of::<u32>();
+        if charge > *remaining {
             *index = Vec::new();
             return hash_join_ref(left, rhs);
         }
-        *remaining -= bytes;
         index.resize(len, u32::MAX);
     }
     // Earlier blocks can choose different join kernels and hence different
     // left column positions. join_layout enumerates shared columns in RHS
     // order, stable because the set of preceding patterns is fixed.
     let (vars, shared, right_only) = join_layout(left, rhs);
-    let (next, heads) = index.split_at_mut(n);
+    let (next_row, rest) = index.split_at_mut(n);
+    let (next_key, heads) = rest.split_at_mut(n);
     let mask = heads.len() - 1;
     // Both sides hash the same fixed-width projection. Feed ids directly
     // to the hasher so a three-column key never spills to the heap.
@@ -1939,12 +1940,36 @@ pub(super) fn capped_hash_join(
         hash.finish() as usize & mask
     };
     if build {
-        #[cfg(test)]
-        capped_rhs_tests::observe(5);
+        // There are at least as many buckets as rows. Bound unusually long
+        // chains of distinct keys to keep both insertion and lookup cheap.
+        const MAX_BUCKET_KEYS: usize = 32;
         // Prepending in reverse preserves scan order within each posting list.
         for (i, row) in rhs.rows.iter().enumerate().rev() {
-            next[i] = std::mem::replace(&mut heads[bucket(row, true)], i as u32);
+            let mut link = &mut heads[bucket(row, true)];
+            let mut skipped = 0;
+            while *link != u32::MAX {
+                let j = *link as usize;
+                if shared.iter().all(|&(_, rc)| row[rc] == rhs.rows[j][rc]) {
+                    break;
+                }
+                skipped += 1;
+                if skipped == MAX_BUCKET_KEYS {
+                    // Discard only the uncharged index, leaving the scan cached.
+                    *index = Vec::new();
+                    return hash_join_ref(left, rhs);
+                }
+                link = &mut next_key[j];
+            }
+            let old = std::mem::replace(link, i as u32);
+            if old != u32::MAX {
+                // The new representative inherits the old one's bucket link.
+                next_row[i] = old;
+                next_key[i] = next_key[old as usize];
+            }
         }
+        *remaining -= charge;
+        #[cfg(test)]
+        capped_rhs_tests::observe(5);
     }
     #[cfg(test)]
     capped_rhs_tests::observe(6);
@@ -1952,11 +1977,17 @@ pub(super) fn capped_hash_join(
     for l in &left.rows {
         let mut i = heads[bucket(l, false)];
         while i != u32::MAX {
+            #[cfg(test)]
+            capped_rhs_tests::KEY_CHECKS.with(|count| count.set(count.get() + 1));
             let r = &rhs.rows[i as usize];
             if shared.iter().all(|&(lc, rc)| l[lc] == r[rc]) {
-                rows.push(merge_rows(l, r, &shared, &right_only));
+                while i != u32::MAX {
+                    rows.push(merge_rows(l, &rhs.rows[i as usize], &shared, &right_only));
+                    i = next_row[i as usize];
+                }
+                break;
             }
-            i = next[i as usize];
+            i = next_key[i as usize];
         }
     }
     Bindings::unsorted(vars, rows)

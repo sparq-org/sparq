@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 thread_local! {
     // Calls, blocks, scans, binds, GOO picks, retained builds, cached probes.
     static WORK: Cell<[usize; 7]> = const { Cell::new([0; 7]) };
+    pub(super) static KEY_CHECKS: Cell<usize> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Vec<Step>>> = const { RefCell::new(None) };
 }
 
@@ -704,24 +705,94 @@ fn capped_rhs_hash_random_bags_match_nested_loops_across_layouts() {
     }
 }
 
+// Find keys in the same bucket for a 256-row scan on this target.
+fn colliding_keys() -> impl Iterator<Item = Id> {
+    use std::hash::Hasher;
+    (1..=Id::MAX).filter(|&id| {
+        let mut hash = rustc_hash::FxHasher::default();
+        hash.write_u32(id);
+        hash.finish() & 255 == 0
+    })
+}
+
+#[test]
+fn capped_rhs_hash_miss_skips_colliding_postings() {
+    // Interleave two frequent RHS keys so the build must also find
+    // duplicates behind another key.
+    let keys: Vec<_> = colliding_keys().take(3).collect();
+    let s = Variable::new("s").unwrap();
+    let rhs = Bindings::unsorted(
+        vec![s.clone(), Variable::new("o").unwrap()],
+        (0..256)
+            .map(|i| Row::from_slice(&[keys[i % 2], i as Id]))
+            .collect(),
+    );
+    let mut left = Bindings::unsorted(vec![s], vec![Row::from_slice(&[keys[2]]); 128]);
+    let mut index = Vec::new();
+    let mut remaining = CAPPED_RHS_STORAGE;
+    take_work();
+    for first in [true, false] {
+        KEY_CHECKS.set(0);
+        let joined = capped_hash_join(&left, &rhs, Some(&mut index), &mut remaining, first);
+        assert!(joined.rows.is_empty());
+        assert_eq!(KEY_CHECKS.get(), 2 * left.rows.len());
+    }
+    // Both groups in the same bucket must still emit every matching row.
+    for &key in &keys[..2] {
+        left.rows = vec![Row::from_slice(&[key])];
+        let joined = capped_hash_join(&left, &rhs, Some(&mut index), &mut remaining, false);
+        assert!(joined
+            .rows
+            .iter()
+            .eq(rhs.rows.iter().filter(|r| r[0] == key)));
+    }
+    assert_eq!(&take_work()[5..], &[1, 4]);
+}
+
+#[test]
+fn capped_rhs_hash_declines_long_distinct_chain_but_keeps_scan() {
+    let s = Variable::new("s").unwrap();
+    let rows = colliding_keys()
+        .take(256)
+        .map(|id| Row::from_slice(&[id]))
+        .collect();
+    let input = Bindings::unsorted(vec![s], rows);
+    let mut slot = None;
+    let mut uncached = None;
+    let mut remaining = CAPPED_RHS_STORAGE;
+    let (scan, index) = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, || input);
+    let after_scan = remaining;
+    let pointer = scan.rows.as_ptr();
+    take_work();
+    let joined = capped_hash_join(scan, scan, index, &mut remaining, true);
+    assert_eq!(joined.rows, scan.rows);
+    assert_eq!(&take_work()[5..], &[0, 0]);
+    let (reused, index) = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, || {
+        panic!("declining the index must not evict the scan")
+    });
+    assert_eq!(reused.rows.as_ptr(), pointer);
+    assert_eq!(index.unwrap().capacity(), 0);
+    assert_eq!(remaining, after_scan);
+}
+
 #[test]
 fn capped_rhs_hash_declines_without_room_or_another_block() {
     let input = Bindings::unsorted(
         vec![Variable::new("s").unwrap()],
         vec![Row::from_slice(&[1]), Row::from_slice(&[2])],
     );
-    // Two rows need two links and two bucket heads. First prove an exact fit.
+    // Two rows need two posting links, two key links and two bucket heads.
     let mut index = Vec::new();
-    let mut remaining = 16;
+    let mut remaining = 24;
     take_work();
     let joined = capped_hash_join(&input, &input, Some(&mut index), &mut remaining, true);
     assert_eq!(joined.rows, input.rows);
-    assert_eq!((index.len(), remaining), (4, 0));
+    assert_eq!((index.len(), remaining), (6, 0));
     assert_eq!(&take_work()[5..], &[1, 1]);
 
     // Short allowance, excess allocated capacity, final block respectively.
     for (allowance, capacity, more_blocks) in
-        [(15, 0, true), (16, 5, true), (CAPPED_RHS_STORAGE, 0, false)]
+        [(23, 0, true), (24, 7, true), (CAPPED_RHS_STORAGE, 0, false)]
     {
         let mut index = Vec::with_capacity(capacity);
         let mut remaining = allowance;
