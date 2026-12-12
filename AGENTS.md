@@ -29,6 +29,7 @@ Read [`skills/SKILL.md`](skills/SKILL.md) first — it is the router skill that 
 - [`skills/helm-deploy/SKILL.md`](skills/helm-deploy/SKILL.md) — deploy either native server to Kubernetes with the secure-default Helm chart.
 - [`skills/javascript-wasm/SKILL.md`](skills/javascript-wasm/SKILL.md) — the `@sparq-org/sparq` npm package.
 - [`skills/python/SKILL.md`](skills/python/SKILL.md) — the `sparq` Python package.
+- [`skills/zkrdf/SKILL.md`](skills/zkrdf/SKILL.md) — research-grade, unaudited BBS selective disclosure for open-world SPARQL answers.
 - [`skills/merkle-credentials/SKILL.md`](skills/merkle-credentials/SKILL.md) — the internal, research-grade Merkle credential suite family and Noir credential-opening library; externally unaudited.
 - [`skills/zk-result-javascript/SKILL.md`](skills/zk-result-javascript/SKILL.md) — Node successful-result proofs with bundled artifacts; research grade, not externally audited.
 - [`skills/zk-query-javascript/SKILL.md`](skills/zk-query-javascript/SKILL.md) — Node authenticated query proofs with a local native prover; research grade, not externally audited.
