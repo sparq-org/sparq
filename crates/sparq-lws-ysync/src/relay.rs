@@ -129,7 +129,7 @@ struct Pending {
     file: LogFile,
     retry: Instant,
     delay: Duration,
-    failed: Option<CreateAttempts>,
+    attempts: Option<CreateAttempts>,
 }
 
 impl Pending {
@@ -143,11 +143,19 @@ struct CreateAttempts {
     revision: u64,
     nonce: u32,
     timestamps: Vec<u64>,
+    calls: usize,
     bytes: usize,
 }
 
+#[derive(Default)]
+struct AttemptStatus {
+    unseen_files: usize,
+    unseen_bytes: usize,
+    replayable: bool,
+}
+
 impl CreateAttempts {
-    fn record(&mut self, millis: u64, cutoff: Option<(u64, u32)>) {
+    fn record_timestamp(&mut self, millis: u64, cutoff: Option<(u64, u32)>) {
         // A file below the cutoff cannot account for a new attempt's reservation.
         if let Some((since, _)) = cutoff {
             self.timestamps.retain(|&ms| ms >= since);
@@ -163,22 +171,29 @@ impl CreateAttempts {
         self.timestamps.push(millis);
     }
 
-    fn in_log(&self, files: &HashMap<String, Retained>, cutoff: Option<(u64, u32)>) -> bool {
-        files.values().any(|file| {
-            file.kind == LogKind::Update
-                && file.key.1 == self.nonce
-                && cutoff.is_none_or(|cutoff| file.key.0 >= cutoff.0)
-                && self.timestamps.contains(&file.key.0)
-        })
-    }
-
-    fn confirms(
+    // One replayable record confirms a revision. Each retained name accounts
+    // for just one create, even if several resources share that record's key.
+    fn status(
         &self,
-        revision: u64,
         files: &HashMap<String, Retained>,
         cutoff: Option<(u64, u32)>,
-    ) -> bool {
-        self.revision == revision && self.in_log(files, cutoff)
+    ) -> AttemptStatus {
+        let mut status = AttemptStatus {
+            unseen_files: self.calls,
+            unseen_bytes: self.bytes,
+            replayable: false,
+        };
+        for file in files.values() {
+            if file.kind == LogKind::Update
+                && file.key.1 == self.nonce
+                && self.timestamps.contains(&file.key.0)
+            {
+                status.unseen_files = status.unseen_files.saturating_sub(1);
+                status.unseen_bytes = status.unseen_bytes.saturating_sub(file.bytes);
+                status.replayable |= cutoff.is_none_or(|cutoff| file.key.0 >= cutoff.0);
+            }
+        }
+        status
     }
 }
 
@@ -228,7 +243,7 @@ struct Room {
 impl Room {
     // Storage reserved in addition to the retained log and the incoming revision.
     fn write_reservations(&self, editing: &Agent) -> (usize, usize) {
-        let mut files = 0;
+        let mut files = 0usize;
         let mut bytes = 0;
         if let Some((author, revision, size)) = &self.flushing {
             let pending = self.pending.get(author);
@@ -238,21 +253,23 @@ impl Room {
             bytes = *size;
         }
         for (author, batch) in &self.pending {
-            if let Some(failed) = &batch.failed {
-                // A notification may have accounted for this revision already.
-                if failed.confirms(batch.revision, &self.files, self.cutoff) {
-                    continue;
-                }
-                if (author == editing || batch.revision != failed.revision)
-                    && !failed.in_log(&self.files, None)
+            if let Some(attempts) = &batch.attempts {
+                let status = attempts.status(&self.files, self.cutoff);
+                files = files.saturating_add(status.unseen_files);
+                bytes = bytes.saturating_add(status.unseen_bytes);
+
+                // A queued revision can use its own reservation. An in-flight
+                // retry or a newer revision still needs a separate one.
+                let retrying = self.flushing.as_ref().is_some_and(|(a, _, _)| a == author);
+                if !retrying
+                    && attempts.revision == batch.revision
+                    && (status.unseen_files > 0 || status.replayable)
                 {
-                    // The attempted write and a newer revision can both persist.
-                    files += 1;
-                    bytes = bytes.saturating_add(failed.bytes);
+                    continue;
                 }
             }
             if author != editing {
-                files += 1;
+                files = files.saturating_add(1);
                 bytes = bytes.saturating_add(batch.update.len().saturating_add(16));
             }
         }
@@ -612,10 +629,10 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                     }
                     {
                         let random = nonce()?;
-                        let (retry, delay, failed) = room
+                        let (retry, delay, attempts) = room
                             .pending
                             .remove(&session.agent)
-                            .map(|p| (p.retry, p.delay, p.failed))
+                            .map(|p| (p.retry, p.delay, p.attempts))
                             .unwrap_or((Instant::now(), Duration::from_millis(500), None));
                         room.doc.replace(state, doc);
                         room.sequence += 1;
@@ -635,7 +652,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                                 file,
                                 retry,
                                 delay,
-                                failed,
+                                attempts,
                             },
                         );
                         room.remember_writer(&session.agent, self.0.limits.peers_per_room);
@@ -994,7 +1011,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 if batch.retry > Instant::now() {
                     continue;
                 }
-                batch.failed.is_some()
+                batch.attempts.is_some()
             };
             // Refresh before reserving another copy, even when it would exceed the bounds.
             if reconcile && self.reload(name, room).await.is_err() {
@@ -1003,17 +1020,21 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 }
                 continue;
             }
-            let (file, mut attempts) = {
+            let (file, revision, status) = {
                 let guard = &mut *room.lock().await;
                 let Some(batch) = guard.pending.get_mut(&agent) else {
                     continue;
                 };
-                if batch.failed.as_ref().is_some_and(|failed| {
-                    failed.confirms(batch.revision, &guard.files, guard.cutoff)
-                }) {
-                    guard.pending.remove(&agent);
-                    continue;
-                }
+                let status = if let Some(attempts) = &batch.attempts {
+                    let status = attempts.status(&guard.files, guard.cutoff);
+                    if attempts.revision == batch.revision && status.replayable {
+                        guard.pending.remove(&agent);
+                        continue;
+                    }
+                    status
+                } else {
+                    AttemptStatus::default()
+                };
                 let bytes = batch.update.len().saturating_add(16);
                 if guard.files.len() >= self.0.limits.max_log_files
                     || guard.retained_bytes.saturating_add(bytes) > self.0.limits.replay_limit(true)
@@ -1026,46 +1047,47 @@ impl<B: RoomStore + Authorizer> Relay<B> {
                 }
                 // A snapshot can commit after the listing but before this create.
                 batch.file.millis = millis().max(batch.file.millis).max(guard.newest_ms);
-                let attempts = batch
-                    .failed
-                    .take()
-                    .filter(|failed| failed.revision == batch.revision)
-                    .unwrap_or_else(|| CreateAttempts {
-                        revision: batch.revision,
-                        nonce: batch.file.nonce,
-                        timestamps: Vec::new(),
-                        bytes,
-                    });
                 guard.flushing = Some((agent.clone(), batch.revision, bytes));
-                (batch.file.clone(), attempts)
+                (batch.file.clone(), batch.revision, status)
             };
+            // Keep previous failures visible to admission throughout the create.
             let created = self.0.backend.create(name, &agent, &file).await;
             let mut guard = room.lock().await;
             guard.flushing = None;
-            let path = match created {
-                Ok(path) => path,
-                Err(_) => {
-                    attempts.record(file.millis, guard.cutoff);
-                    if let Some(held) = guard.pending.get_mut(&agent) {
-                        held.failed = Some(attempts);
-                        held.back_off();
-                    }
-                    continue;
-                }
-            };
-            Self::retain(&mut guard, path, &file);
-            if let Some(cutoff) = guard.cutoff.filter(|cutoff| file.millis < cutoff.0) {
-                if let Some(held) = guard.pending.get_mut(&agent) {
-                    held.file.millis = held.file.millis.max(cutoff.0);
-                    held.retry = Instant::now();
-                }
-                continue;
+            let cutoff = guard.cutoff;
+            let failed = created.is_err();
+            if let Ok(path) = created {
+                Self::retain(&mut guard, path, &file);
             }
-            if guard
-                .pending
-                .get(&agent)
-                .is_some_and(|p| p.revision == attempts.revision)
-            {
+            let Some(held) = guard.pending.get_mut(&agent) else {
+                continue;
+            };
+            let previous = held.attempts.take();
+            if failed || status.unseen_files > 0 {
+                // Carry only unobserved copies forward, even across revisions.
+                // Count this call separately even when it repeats a timestamp.
+                let mut attempts = CreateAttempts {
+                    revision,
+                    nonce: file.nonce,
+                    timestamps: previous
+                        .filter(|attempts| attempts.revision == revision)
+                        .map(|attempts| attempts.timestamps)
+                        .unwrap_or_default(),
+                    calls: status.unseen_files.saturating_add(1),
+                    bytes: status
+                        .unseen_bytes
+                        .saturating_add(file.update.len().saturating_add(16)),
+                };
+                attempts.record_timestamp(file.millis, cutoff);
+                held.attempts = Some(attempts);
+                // A successful retry can refresh the inventory on the next tick.
+                if failed {
+                    held.back_off();
+                }
+            } else if let Some(cutoff) = cutoff.filter(|cutoff| file.millis < cutoff.0) {
+                held.file.millis = held.file.millis.max(cutoff.0);
+                held.retry = Instant::now();
+            } else if held.revision == revision {
                 guard.pending.remove(&agent);
             }
         }

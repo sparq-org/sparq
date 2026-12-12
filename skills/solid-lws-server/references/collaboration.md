@@ -86,8 +86,12 @@ with the current time during the listing therefore leaves the retry replayable
 even if its notification arrives later. The relay keeps each revision's suffix and
 remembers the first replayable attempt's timestamp and up to fifteen distinct
 recent retry timestamps. A listing can confirm any of those keys at or after the
-snapshot cutoff. If the relay observes a newer cutoff before a create returns,
-an update below it remains queued even when the create succeeded.
+snapshot cutoff. If a listing hides the only committed retry until its intermediate
+timestamp falls out of this history, the relay can no longer confirm that copy.
+When another copy would exceed the flush limit, the batch can stay pending and
+block live compaction even after listings catch up.
+If the relay observes a newer cutoff before a create returns, an update below
+it remains queued even when the create succeeded.
 
 Every log resource has a 16-byte envelope before its Yjs v1 payload. The first
 four bytes identify an update (`JYU1`) or snapshot (`JYS1`); the next eight hold
@@ -157,9 +161,12 @@ Replies to one binary message share a byte budget equal to `DOCUMENT_BYTES` plus
 `MESSAGE_BYTES`; exceeding it ends the connection with the capacity code.
 Ticket request bodies are limited to 8192 bytes as they are read. Pending authors
 reserve log entries before their updates are admitted, including an additional
-entry when an update overlaps that author's in-progress flush. After a create
-error, admission still reserves space for the attempted write alongside newer
-edits until the log accounts for it or the relay retries the write.
+entry when an update overlaps that author's in-progress flush. During retries
+and backoff, admission reserves a file slot and replay bytes for each create
+that may have committed, including calls that share an envelope key. Each
+observed resource accounts for one call. A notification can confirm a revision
+while other copies remain hidden. The relay refreshes the log before releasing
+those reservations, even after a successful retry.
 
 The crate `sparq-lws-ysync` is internal and has no HTTP framework dependency.
 Its store/authorizer traits are supplied by the native server adapter; standalone

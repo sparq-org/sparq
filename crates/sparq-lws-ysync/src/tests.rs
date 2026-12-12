@@ -265,6 +265,24 @@ fn assert_snapshot(store: &Memory, expected: &str) {
     assert_eq!(restored_text(&snapshot.update), expected);
 }
 
+fn seed_snapshot(store: &Memory, characters: usize, millis: u64) -> Doc {
+    let doc = Doc::with_client_id(9700);
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), &"x".repeat(characters));
+    store.insert_log(
+        "seed",
+        &LogFile {
+            kind: LogKind::Snapshot,
+            millis,
+            nonce: 1,
+            update: doc
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default()),
+        },
+    );
+    doc
+}
+
 async fn seeded_failed_create(quiet: bool) -> (Memory, Relay<Memory>, Session, Doc) {
     let store = Memory::default();
     store.fail_after_create.store(true, Ordering::SeqCst);
@@ -274,24 +292,11 @@ async fn seeded_failed_create(quiet: bool) -> (Memory, Relay<Memory>, Session, D
         compact_after: 1,
         ..Default::default()
     };
-    let doc = Doc::with_client_id(9700);
-    let text = doc.get_or_insert_text("text");
-    text.push(&mut doc.transact_mut(), &"x".repeat(80));
-    store.files.lock().unwrap().insert(
-        "seed".into(),
-        LogFile {
-            kind: LogKind::Snapshot,
-            millis: 0,
-            nonce: 1,
-            update: doc
-                .transact()
-                .encode_state_as_update_v1(&StateVector::default()),
-        }
-        .encode(),
-    );
+    let doc = seed_snapshot(&store, 80, 0);
     let relay = Relay::new(store.clone(), limits.clone(), store.changes.clone());
     let session = join_writer(&relay, 71, "writer").await;
-    text.push(&mut doc.transact_mut(), &"x".repeat(20));
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), &"x".repeat(20));
     let update = doc
         .transact()
         .encode_state_as_update_v1(&StateVector::default());
@@ -565,6 +570,181 @@ fn assert_two_updates(store: &Memory, expected: &str) {
     assert_eq!(restored_text(&restored), expected);
 }
 
+async fn hide_first_create(store: &Memory, relay: &Relay<Memory>, doc: &Doc) -> (Session, Session) {
+    let writer = join_writer(relay, 1, "writer").await;
+    let other = join_writer(relay, 2, "other").await;
+    let text = doc.get_or_insert_text("text");
+    text.push(&mut doc.transact_mut(), "xx");
+    relay.handle(&writer, &update_frame(doc)).await.unwrap();
+    flush_tick().await;
+    if !store.fail.load(Ordering::SeqCst) {
+        store.omit_update_once();
+    }
+    (writer, other)
+}
+
+fn append_delta(doc: &Doc, suffix: &str) -> Vec<u8> {
+    let before = doc.transact().state_vector();
+    doc.get_or_insert_text("text")
+        .push(&mut doc.transact_mut(), suffix);
+    let delta = doc.transact().encode_state_as_update_v1(&before);
+    Message::Sync(SyncMessage::Update(delta)).encode_v1()
+}
+
+async fn check_hidden_copy_reservation(store: &Memory, relay: &Relay<Memory>, doc: &Doc) {
+    let (_, other) = hide_first_create(store, relay, doc).await;
+    // Only the retry is announced. Both creates wrote a distinct resource.
+    let listed = store.files.lock().unwrap().len() - 1;
+    let reads = store.reads.load(Ordering::SeqCst);
+    store.quiet_create.store(false, Ordering::SeqCst);
+    flush_tick().await;
+    tokio::task::yield_now().await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(store.lists.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        reads + listed + 1,
+        "the relay must have read the retry notification"
+    );
+    store.fail_after_create.store(false, Ordering::SeqCst);
+
+    assert_eq!(
+        relay.handle(&other, &append_delta(doc, "!")).await,
+        Err(Fault::Capacity)
+    );
+    flush_tick().await;
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2, "still backing off");
+    flush_tick().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn quiet_retry_reserves_both_slots_during_and_after_create() {
+    let (store, relay) = two_slot_room(true);
+    let doc = Doc::with_client_id(1);
+    let (_, other) = hide_first_create(&store, &relay, &doc).await;
+    let frame = append_delta(&doc, "!");
+    store.pause_create.store(true, Ordering::SeqCst);
+    tokio::time::timeout(std::time::Duration::from_secs(2), store.entered.notified())
+        .await
+        .expect("retry must reach storage");
+    assert_eq!(relay.handle(&other, &frame).await, Err(Fault::Capacity));
+    store.released.notify_one();
+    tokio::task::yield_now().await;
+    assert_two_updates(&store, "xx");
+    assert_eq!(relay.handle(&other, &frame).await, Err(Fault::Capacity));
+}
+
+#[tokio::test(start_paused = true)]
+async fn successful_retry_keeps_hidden_slot_until_refresh() {
+    for committed in [true, false] {
+        let (store, relay) = two_slot_room(true);
+        let doc = Doc::with_client_id(1);
+        // The same empty listing can mean the first call left no file.
+        store.fail.store(!committed, Ordering::SeqCst);
+        let (_, other) = hide_first_create(&store, &relay, &doc).await;
+        store.fail.store(false, Ordering::SeqCst);
+        store.fail_after_create.store(false, Ordering::SeqCst);
+        flush_tick().await;
+        let frame = append_delta(&doc, "!");
+        assert_eq!(relay.handle(&other, &frame).await, Err(Fault::Capacity));
+        flush_tick().await;
+        assert_eq!(store.lists.load(Ordering::SeqCst), 3);
+        if committed {
+            assert_two_updates(&store, "xx");
+        } else {
+            relay.handle(&other, &frame).await.unwrap();
+            flush_tick().await;
+            assert_eq!(store.files.lock().unwrap().len(), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn newer_revision_keeps_hidden_slot_until_refresh() {
+    let (store, relay) = two_slot_room(true);
+    let doc = Doc::with_client_id(1);
+    let (writer, other) = hide_first_create(&store, &relay, &doc).await;
+    relay
+        .handle(&writer, &append_delta(&doc, "!"))
+        .await
+        .unwrap();
+    store.quiet_create.store(false, Ordering::SeqCst);
+    flush_tick().await;
+    tokio::task::yield_now().await;
+    assert_two_updates(&store, "xx!");
+    assert_eq!(
+        relay.handle(&other, &append_delta(&doc, "!")).await,
+        Err(Fault::Capacity)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_file_and_hidden_retry_each_use_one_slot() {
+    let store = Memory::default();
+    store.quiet_create.store(true, Ordering::SeqCst);
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    let limits = Limits {
+        max_log_files: 5,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    let writer = join_writer(&relay, 1, "writer").await;
+    let other = join_writer(&relay, 2, "other").await;
+    let doc = Doc::with_client_id(1);
+    relay
+        .handle(&writer, &append_delta(&doc, "x"))
+        .await
+        .unwrap();
+    flush_tick().await;
+
+    // Both refreshes see the stale first file and its replacement snapshot.
+    // The retry is hidden and only the next copy sends a notification.
+    seed_snapshot(&store, 0, u64::MAX);
+    let listed = store.files.lock().unwrap().keys().cloned().collect();
+    *store.listing.lock().unwrap() = Some(listed);
+    flush_tick().await;
+    store.quiet_create.store(false, Ordering::SeqCst);
+    flush_tick().await;
+    flush_tick().await;
+    tokio::task::yield_now().await;
+    assert_eq!(store.files.lock().unwrap().len(), 4);
+    relay
+        .handle(&other, &append_delta(&doc, "y"))
+        .await
+        .unwrap();
+    assert_eq!(
+        relay.handle(&writer, &append_delta(&doc, "z")).await,
+        Err(Fault::Capacity)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_notification_keeps_hidden_file_slot_reserved_for_restart() {
+    let (store, relay) = two_slot_room(true);
+    check_hidden_copy_reservation(&store, &relay, &Doc::with_client_id(1)).await;
+    assert_two_updates(&store, "xx");
+    let restart = Relay::new(store.clone(), relay.limits().clone(), store.changes.clone());
+    let mut reader = join_writer(&restart, 3, "reader").await;
+    assert_eq!(synced_text(&restart, &mut reader).await, "xx");
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_notification_keeps_hidden_bytes_reserved_for_compaction() {
+    let store = Memory::default();
+    store.fail_after_create.store(true, Ordering::SeqCst);
+    store.quiet_create.store(true, Ordering::SeqCst);
+    // Pin both creates to the same envelope key, even if the wall clock advances.
+    let doc = seed_snapshot(&store, 94, u64::MAX);
+    let limits = Limits {
+        document_bytes: 128,
+        compact_after: 1,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    check_hidden_copy_reservation(&store, &relay, &doc).await;
+    assert_snapshot(&store, &"x".repeat(96));
+}
+
 #[tokio::test(start_paused = true)]
 async fn failed_create_reserves_one_slot_until_reconciled() {
     for (quiet, omit) in [(false, false), (true, false), (false, true)] {
@@ -587,14 +767,8 @@ async fn failed_create_reserves_one_slot_until_reconciled() {
             );
             store.omit_update_once();
         }
-        let first = doc.transact().state_vector();
-        text.push(&mut doc.transact_mut(), "-other");
-        let delta = doc.transact().encode_state_as_update_v1(&first);
         relay
-            .handle(
-                &other,
-                &Message::Sync(SyncMessage::Update(delta)).encode_v1(),
-            )
+            .handle(&other, &append_delta(&doc, "-other"))
             .await
             .unwrap();
         flush_tick().await;

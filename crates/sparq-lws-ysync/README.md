@@ -12,10 +12,10 @@ Each log resource begins with a fixed envelope: a four-byte update or snapshot
 marker, a big-endian millisecond timestamp and a big-endian ordering suffix,
 followed by a Yjs v1 update. Loading orders envelopes, selects the newest
 snapshot and applies updates at or after its timestamp. Listing order breaks
-snapshot ties. After errors the relay checks the log, including known files
-omitted from the listing. Each update attempt uses the latest of the clock,
-queued timestamp and newest observed header. A bounded key history lets a later
-listing confirm a replayable attempt. Newer edits reserve space separately.
+snapshot ties. After errors the relay checks a bounded history of keys against
+the log, including omitted known files. Updates use the latest of the clock,
+queued timestamp and newest observed header. Admission reserves space for each
+possible copy and newer edits, even when multiple calls share a key.
 Compaction checks writer authority before reading the log and backs off without
 progress. Reload reads outside the room lock and retains concurrently recorded
 files. Compaction confirms snapshot creation before deleting any folded resources.
