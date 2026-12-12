@@ -34,8 +34,20 @@ MIT.
 ## VC-API test service
 
 The default-off `vc-api` feature adds `sparq-vc-api`, a credential issue/verify
-HTTP runner, and `sparq_vc::api` for in-process hosts. Its issuer key is test-only
+HTTP runner, presentation verification at `POST /presentations/verify`, and `sparq_vc::api` for in-process hosts. Its issuer key is test-only
 and comes from `SPARQ_VC_TEST_SEED`; JSON-LD contexts are prepared before startup.
 See [the runbook](vercel/README.md) and
 [usage skill](../../skills/vc-api/SKILL.md) for configuration, W3C suite runs,
-and the separate Vercel adapter.
+and the separate Vercel adapter. The service preserves single digests and digest
+lists in `relatedResource`, including case-insensitive SRI algorithm names,
+SRI digests in standard or URL-safe base64 with or without padding, and
+SHA3-256 and SHA3-384 multihashes.
+It checks digests against exact bytes when the resource is already in its
+offline cache. Verification compares supplied
+domain options as sets. The `VC-API interoperability` workflow collects W3C
+suite reports from pinned suite commits and context snapshots verified against
+the checked-in manifest. Direct runs require a clean sparq checkout.
+
+Problem types and the DID document's `testOnly` context term share the namespace
+`https://sparq.jeswr.org/ns/vc-api#`. Issuance and verification apply the same
+jsonld.js context-document compatibility rule described in the usage skill.

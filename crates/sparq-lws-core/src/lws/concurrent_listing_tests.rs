@@ -207,38 +207,37 @@ async fn listing_fallback_times_out_and_releases_a_later_create() {
     })
     .await
     .expect("slow create reached its held store reply with the parent shared");
-    let read = tokio::spawn({
-        let app = app.clone();
-        async move { call(&app, "GET", "/", &[("accept", LWS_JSON)], "").await }
-    });
-    tokio::time::timeout(LOCK_WAIT, async {
-        while state.locks.listing_fallbacks.load(Ordering::SeqCst) == 0 {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    })
-    .await
-    .expect("busy member queues the exclusive fallback");
-
-    let later = call(&app, "POST", "/", &[("slug", "later")], "new");
-    tokio::pin!(later);
-    tokio::select! {
-        biased;
-        _ = &mut later => panic!("later create must queue behind the listing fallback"),
-        _ = tokio::task::yield_now() => {}
-    }
-    let created = tokio::time::timeout(LOCK_WAIT + Duration::from_millis(1), later)
-        .await
-        .expect("later create proceeds within the usual lock wait despite the held store reply");
-    assert_eq!(created.status(), StatusCode::CREATED);
-    assert!(!slow.is_finished(), "slow store reply remains held");
-    let response = read.await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
-    assert!(String::from_utf8(response_bytes(response).await.2.to_vec())
-        .unwrap()
-        .contains("the resource is busy"));
+    let read = call(&app, "GET", "/", &[("accept", LWS_JSON)], "");
+    tokio::pin!(read);
+    let deadline = tokio::time::Instant::now() + LOCK_WAIT;
+    assert!(futures_util::poll!(&mut read).is_pending());
     assert_eq!(state.locks.listing_fallbacks.load(Ordering::SeqCst), 1);
 
+    // Start the later create while the fallback is still queued.
+    tokio::time::advance(LOCK_WAIT / 2).await;
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(state.locks.try_read(&state.cfg.storage()).is_none());
+    let later = call(&app, "POST", "/", &[("slug", "later")], "new");
+    tokio::pin!(later);
+    assert!(
+        futures_util::poll!(&mut later).is_pending(),
+        "later create must queue behind the listing fallback"
+    );
+
+    let response = tokio::time::timeout_at(deadline + Duration::from_millis(1), read)
+        .await
+        .expect("listing answers within the usual lock wait");
+    assert!(tokio::time::Instant::now() >= deadline);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "5");
+    assert_eq!(body_json(response).await["detail"], "the resource is busy");
+    assert_eq!(state.locks.listing_fallbacks.load(Ordering::SeqCst), 1);
+
+    let created = tokio::time::timeout(LOCK_WAIT, later)
+        .await
+        .expect("later create proceeds despite the held store reply");
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert!(!slow.is_finished(), "slow store reply remains held");
     release.add_permits(1);
     assert_eq!(slow.await.unwrap().status(), StatusCode::CREATED);
     assert_eq!(listing(&app).await["totalItems"], 2);

@@ -94,7 +94,8 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true
     name: real exact-dataset guest and proof
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Genuine proving dominates this job and its time varies with the hosted runner.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -153,11 +154,16 @@ jobs:
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_exact_evaluator_*.py'
           python3 -m unittest discover -s bench/zk-bindings -p 'test_*.py'
+          python3 -m unittest discover -s zk/sparql-evaluator/scripts -p 'test_paper_executor_audit.py'
 
       - name: Exact experiment native contract and rejection-class regressions
         if: steps.changes.outputs.proof_required == 'true'
         # Native fixture/adapter tests; this step generates no receipt.
         run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --example exact_experiment
+
+      - name: Test the answer receipt bridge against a development receipt
+        if: steps.changes.outputs.proof_required == 'true'
+        run: cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml -p sparq-proved-evaluator --features authenticated-rdf --example answer_receipt
 
       - name: Export source-bound actual guest and genuine proof evidence
         if: steps.changes.outputs.proof_required == 'true'
@@ -175,7 +181,7 @@ jobs:
 
       - name: Upload exact artifact and campaign evidence
         if: always() && steps.changes.outputs.proof_required == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: exact-evaluator-${{ github.sha }}-${{ github.run_attempt }}
           path: |
@@ -256,7 +262,7 @@ jobs:
 
       - name: Upload guest reproducibility evidence
         if: always() && steps.changes.outputs.required == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: guest-reproducibility-${{ github.sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/sparq-guest-determinism

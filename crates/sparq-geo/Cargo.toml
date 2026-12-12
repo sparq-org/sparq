@@ -166,6 +166,8 @@ sparq-reason = { path = "../sparq-reason", version = "0.1.8", default-features =
 # here rather than on the `[dependencies]` entry so the SHIPPED crate — and the
 # wasm bundle downstream of it — still links no `oxrdfxml`.
 sparq-core = { path = "../sparq-core", version = "0.1.8", features = ["rdfxml"] }
+# Exercise parameter binding and the exact SERVICE request without an HTTP listener.
+sparq-engine = { path = "../sparq-engine", version = "0.1.8", features = ["params", "service-local"] }
 
 # sq-ql2iy — the 206-query GeoSPARQL Compliance Benchmark runner.
 # Needs the opt-in query-rewrite entry point (the QRW requirements R28–R30) and

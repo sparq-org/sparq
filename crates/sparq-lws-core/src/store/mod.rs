@@ -63,6 +63,7 @@ pub struct Lifecycle {
 
 impl Lifecycle {
     /// Take the lease, unless it is held: the guard gives it back when dropped.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> Option<LifecycleGuard> {
         use std::sync::atomic::Ordering;
         self.held
@@ -511,7 +512,8 @@ pub trait Store: Send + Sync {
     }
 
     /// Begin the index's writer epoch under the held lifecycle lease, before recovery.
-    /// Wrappers forward this to their backend. In-process stores need no durable epoch.
+    /// Wrappers that support LWS startup forward this to their backend. In-process stores need no
+    /// durable epoch.
     async fn begin_epoch(&self, lease: &LifecycleGuard) -> ServerResult<u64> {
         let _ = lease;
         Ok(0)

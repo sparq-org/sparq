@@ -131,10 +131,20 @@ A failed sync can leave a prefix of unacknowledged frames for recovery.
 A group failure freezes the tree: discard the handle and reopen. Dropping an
 unfinished group does not checkpoint its uncommitted memory. In-memory groups are no-ops.
 
-`clear_txn()` requests an immediate checkpoint: dirty WALs, new slot bases, manifest
-and directory entries become durable before the journal is truncated and synced.
+`clear_txn()` requests an immediate checkpoint. New slots created within a transaction
+use an empty-base marker and a log for their triples. Checkpoint syncs the affected WALs,
+slot directories and manifest changes before truncating the journal. The first layout
+checkpoint on an older manifest writes a version-3 image. Later layout checkpoints
+append slot changes and fold history once the manifest grows beyond a bounded share of the
+live image. Compaction folds manifest history on rewrite and packs eligible small named
+graphs while preserving their dictionary IDs. When the outside lock is held, compaction
+can also migrate full bases in a clean image and preserve the permutation encoding of
+bases that stay full. For downgrade,
+open the store with the current build and call `save` into a fresh directory.
 Base rewrites and saves checkpoint first and refuse unfinished materialization;
-writable open checkpoints after ordered replay. Switching between parent and child
+writable open checks access to existing logs, checks that missing logs can be created,
+and checkpoints after ordered replay. Missing logs for compact child bases are retained
+from the first append. Switching between parent and child
 journals checkpoints the earlier completed transaction to preserve their recovery order.
 `close(self)` consumes the handle, refuses unfinished materialization and reports checkpoint errors;
 clean drop attempts the same checkpoint. A refused
@@ -196,6 +206,16 @@ cargo build -p sparq-cli --features hdt
 ```
 
 ## Key APIs
+
+To read a pattern incrementally, call `graph.store().scan_batches(&pattern, sort_col, visit)`.
+Pass `None` for `scan` order or `Some(column)` for the same preference as `scan_sorted`.
+Each `Scan` batch borrows its rows for the duration of the callback. Batches are nonempty.
+If nothing matches, the scan returns `Continue(())` without calling `visit`. Use `batch.to_spo(row)`
+on each element of `batch.rows.iter()` to recover canonical IDs. Return
+`std::ops::ControlFlow::Continue(())` to keep reading or `Break(())` to stop before the next
+block. Untouched raw ranges can arrive as one slice. Compressed scans reuse a decode buffer.
+Overlay merges deliver surviving rows before reading the next block and keep pending
+inserts in the store's cached permutation order.
 
 `sparq_core::Graph` — construction / ingest (all take a `format: &str`):
 
@@ -451,6 +471,11 @@ let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexe
 
 On open, small persisted dictionary, cache and permutation files use owned memory;
 larger files remain mapped. This read choice leaves the stored format unchanged.
+
+A six-index build can open raw or compressed images written with `compact-index`.
+For a nonempty compact base, `g.store().scan_perm` returns `None` for SOP, PSO
+and OPS, even on a fork with pending updates. Use `scan` for any matching order
+or check `scan_sorted`'s returned `perm` before relying on a particular sort order.
 
 `g.is_directory_backed()` is `true` for a graph opened this way, or one holding a named graph
 opened this way (updates are written through to the directory), and `false` for a wholly

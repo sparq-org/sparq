@@ -12,20 +12,25 @@
 //!
 //! Private integer predicates retain lexical-to-value binding and accept only
 //! canonical nonnegative `xsd:integer` values through [`MAX_PRIVATE_INTEGER`].
+//! A hidden canonical timezone-free `xsd:date` predicate opens the same literal
+//! bytes used to derive its Gregorian comparison key.
 //! Public predicates run in the independent verifier. An all-public predicate
 //! query selects the member without any numeric predicate circuitry.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::driver::{CircuitProver, DriverError};
 use crate::manifest::{DisclosedTerm, FieldHex, StatusListSnapshot};
 use crate::planner::signed::{NumericProfile, SignedDisclosureQuery};
 use crate::planner::{
-    optimize_disclosure_admitted, plan_disclosure_admitted, DisclosureQuery, MembershipRef,
-    OptimizationCompletion, OptimizationLimits, PlannerLimits, QueryKind, QuerySlot,
+    optimize_disclosure_admitted, plan_disclosure_admitted, AdmittedIssuerQuery, DisclosureQuery,
+    MembershipRef, OptimizationCompletion, OptimizationLimits, PlannerLimits, QueryKind, QuerySlot,
 };
 use crate::revocation::{
     accepted_set_root, accepted_set_witness, merkle_root, merkle_witness, AcceptedStatusEntry,
 };
-use crate::verifier::{SeenNonces, VerifierNonce};
+use crate::verifier::VerifierNonce;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::verifier::SeenNonces;
 use oxrdf::{NamedOrBlankNode, Term, Triple};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -39,7 +44,9 @@ use sparq_zk::field::{
 };
 use sparq_zk::sig::{self, PublicKey, Signature};
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 /// Maximum canonical nonnegative private integer accepted by the full-width profile.
@@ -57,6 +64,45 @@ const POLICY_DEPTH: u32 = 4;
 /// Separately versioned signed-integer successful-result preparation and verification.
 pub mod signed;
 
+fn select_package(
+    contract: NumericContract,
+    query: &DisclosureQuery,
+    credentials: usize,
+    numeric_filters: usize,
+    depth: u32,
+    legacy: bool,
+) -> Result<(&'static str, u32), ResultError> {
+    let hidden_in = query
+        .in_filters
+        .iter()
+        .filter(|f| !query.projection.contains(&f.variable))
+        .count();
+    if hidden_in == 0 {
+        return contract.package(credentials, numeric_filters, depth, legacy);
+    }
+    if hidden_in != 1
+        || numeric_filters != 0
+        || depth != 10
+        || legacy
+        || !matches!(contract, NumericContract::Unsigned(_))
+    {
+        return Err(reject("hidden IN requires one membership predicate, no hidden numeric predicates and status depth ten"));
+    }
+    if !matches!(
+        contract,
+        NumericContract::Unsigned(PrivateIntegerCapacity::TwoDigits)
+    ) {
+        return Err(reject("hidden IN requires the default integer capacity"));
+    }
+    match credentials {
+        1 => Ok(("result_v5_k1_n16_p3_r4_f1_in_d10", BOUND_VERSION)),
+        2 => Ok(("result_v5_k2_n16_p3_r4_f1_in_d10", BOUND_VERSION)),
+        _ => Err(reject("hidden IN credential capacity")),
+    }
+}
+
+
+
 // Adversarial corpus access stays test-only; private witnesses are not a public API.
 #[cfg(test)]
 mod proof_bindings;
@@ -67,6 +113,7 @@ mod proof_bindings;
 enum NumericContract {
     Unsigned(PrivateIntegerCapacity),
     Signed,
+    Date,
     // beadzkp-15.1: opt-in version four; unsigned public filters only.
     PublicPattern,
 }
@@ -74,7 +121,7 @@ enum NumericContract {
 impl NumericContract {
     fn profile(self) -> NumericProfile {
         match self {
-            Self::Unsigned(_) | Self::PublicPattern => NumericProfile::Unsigned,
+            Self::Unsigned(_) | Self::Date | Self::PublicPattern => NumericProfile::Unsigned,
             Self::Signed => NumericProfile::Signed,
         }
     }
@@ -91,6 +138,7 @@ impl NumericContract {
         match self {
             Self::Unsigned(_) => matches!(version, 1 | 2 | BOUND_VERSION),
             Self::Signed => version == signed::VERSION,
+            Self::Date => version == BOUND_VERSION,
             Self::PublicPattern => version == PUBLIC_PATTERN_VERSION,
         }
     }
@@ -118,6 +166,7 @@ impl NumericContract {
             }
             Self::Unsigned(capacity) => package(credentials, filters, capacity, depth),
             Self::Signed => signed::package(credentials, filters, depth),
+            Self::Date => date_package(credentials, filters, depth),
             Self::PublicPattern => public_pattern_package(credentials, filters, depth),
         }?;
         require_method_bound_or_opt_in(selected, admit_unbound_legacy)
@@ -134,13 +183,15 @@ impl NumericContract {
             Self::Unsigned(PrivateIntegerCapacity::TwoDigits),
             Self::Unsigned(PrivateIntegerCapacity::FullU64),
             Self::Signed,
+            Self::Date,
             Self::PublicPattern,
         ];
-        let mut covered = [false; 3];
+        let mut covered = [false; 4];
         for contract in &all {
             match contract {
                 Self::Unsigned(_) => covered[0] = true,
                 Self::Signed => covered[1] = true,
+                Self::Date => covered[3] = true,
                 Self::PublicPattern => covered[2] = true,
             }
         }
@@ -428,7 +479,9 @@ pub struct ResultWork {
 pub struct PreparedResult {
     presentation: ResultPresentation,
     package: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
     toml: String,
+    witness_inputs: BTreeMap<String, Value>,
     public_inputs: Vec<u8>,
     work: ResultWork,
 }
@@ -441,6 +494,7 @@ pub enum ResultError {
     /// Search ended before finding a complete feasible plan; infeasibility is unknown.
     SearchExhausted,
     /// Prover/backend failure; never interpreted as successful verification.
+    #[cfg(not(target_arch = "wasm32"))]
     Driver(DriverError),
 }
 
@@ -452,11 +506,13 @@ impl std::fmt::Display for ResultError {
                 f,
                 "successful-result search exhausted without a feasible plan"
             ),
+            #[cfg(not(target_arch = "wasm32"))]
             Self::Driver(e) => e.fmt(f),
         }
     }
 }
 impl std::error::Error for ResultError {}
+#[cfg(not(target_arch = "wasm32"))]
 impl From<DriverError> for ResultError {
     fn from(e: DriverError) -> Self {
         Self::Driver(e)
@@ -630,9 +686,8 @@ impl ResultPolicy {
 
 /// The METHOD-BOUND member for a capacity bucket, or a named refusal.
 ///
-/// Only the two `(K, 0, 10)` buckets have a `result_v5_*` member so far; every
-/// other bucket is refused rather than silently issued through a method-unbound
-/// legacy member. The remaining capacity points are tracked on sq-j506.
+/// Hidden integer predicates use the full-width members at every status depth.
+/// Predicate-free members retain their existing shallow status capacity.
 fn bound_package(
     credentials: usize,
     hidden_filters: usize,
@@ -650,11 +705,45 @@ fn bound_package(
     match (credentials, bits, depth) {
         (1, 0, 10) => Ok(("result_v5_k1_n16_p3_r4_f0_d10", BOUND_VERSION)),
         (2, 0, 10) => Ok(("result_v5_k2_n16_p3_r4_f0_d10", BOUND_VERSION)),
+        (1, 64, 10) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d10", BOUND_VERSION)),
+        (1, 64, 17) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d17", BOUND_VERSION)),
+        (1, 64, 20) => Ok(("result_v5_k1_n16_p3_r4_f2_i64_d20", BOUND_VERSION)),
+        (2, 64, 10) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d10", BOUND_VERSION)),
+        (2, 64, 17) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d17", BOUND_VERSION)),
+        (2, 64, 20) => Ok(("result_v5_k2_n16_p3_r4_f2_i64_d20", BOUND_VERSION)),
         _ => Err(reject(
             "no method-bound successful-result member at this capacity bucket; \
-issue at one or two credentials with no private predicate and status depth 10, \
+use full-width capacity for hidden integers or a supported public-predicate bucket, \
 or take the written-down ResultPolicy::admit_unbound_legacy downgrade",
         )),
+    }
+}
+
+fn date_package(
+    credentials: usize,
+    filters: usize,
+    depth: u32,
+) -> Result<(&'static str, u32), ResultError> {
+    match (credentials, filters, depth) {
+        (1, 1, 10) => Ok(("result_v5_k1_n16_p3_r4_f1_date_d10", BOUND_VERSION)),
+        (2, 1, 10) => Ok(("result_v5_k2_n16_p3_r4_f1_date_d10", BOUND_VERSION)),
+        _ => Err(reject(
+            "no method-bound xsd:date member at this capacity bucket",
+        )),
+    }
+}
+
+fn unsigned_contract(
+    capacity: PrivateIntegerCapacity,
+    query: &DisclosureQuery,
+) -> Result<NumericContract, ResultError> {
+    if crate::planner::date::hidden_date(query).map_err(|e| reject(e.to_string()))? {
+        if capacity != PrivateIntegerCapacity::FullU64 {
+            return Err(reject("xsd:date member requires full key capacity"));
+        }
+        Ok(NumericContract::Date)
+    } else {
+        Ok(NumericContract::Unsigned(capacity))
     }
 }
 
@@ -775,6 +864,21 @@ fn public_statement(
     policy: &ResultPolicy,
     nonce: &VerifierNonce,
 ) -> Result<PublicStatement, ResultError> {
+    public_statement_with_admission(p, policy, nonce, None)
+}
+
+fn public_statement_with_admission(
+    p: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    admitted: Option<DisclosureQuery>,
+) -> Result<PublicStatement, ResultError> {
+    if matches!(p.version, 1 | 2) && !policy.admit_unbound_legacy {
+        return Err(reject(
+            "no method-bound successful-result member verifies a method-unbound legacy presentation; \
+use ResultPolicy::admit_unbound_legacy for already-issued material",
+        ));
+    }
     // beadzkp-15.1: dispatch uses only the public version; the
     // specialized pattern is then re-derived from the query, never the witness.
     let contract = if p.version == PUBLIC_PATTERN_VERSION {
@@ -783,16 +887,33 @@ fn public_statement(
         }
         NumericContract::PublicPattern
     } else {
-        NumericContract::Unsigned(p.integer_capacity)
+        match &admitted {
+            Some(query) => unsigned_contract(p.integer_capacity, query)?,
+            None => unsigned_contract(
+                p.integer_capacity,
+                &DisclosureQuery::parse(&p.query).map_err(|e| reject(e.to_string()))?,
+            )?,
+        }
     };
-    public_statement_for(p.into(), contract, policy, nonce)
+    public_statement_for_admitted(p.into(), contract, policy, nonce, admitted)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn public_statement_for(
     p: PresentationView<'_>,
     contract: NumericContract,
     policy: &ResultPolicy,
     nonce: &VerifierNonce,
+) -> Result<PublicStatement, ResultError> {
+    public_statement_for_admitted(p, contract, policy, nonce, None)
+}
+
+fn public_statement_for_admitted(
+    p: PresentationView<'_>,
+    contract: NumericContract,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    admitted: Option<DisclosureQuery>,
 ) -> Result<PublicStatement, ResultError> {
     if !contract.accepts_version(p.version) || p.challenge != &nonce.as_field_hex() {
         return Err(reject("version or challenge mismatch"));
@@ -800,7 +921,11 @@ fn public_statement_for(
     if p.issuer_slots.is_empty() || p.issuer_slots.len() > MAX_CREDENTIALS {
         return Err(reject("unsupported credential capacity bucket"));
     }
-    let query = contract.parse(p.query)?;
+    let query = match (admitted, contract) {
+        (Some(query), NumericContract::PublicPattern) => public_prefix(query)?,
+        (Some(query), _) => query,
+        (None, _) => contract.parse(p.query)?,
+    };
     // Keep ASK out of this first wire contract; no accidental false/absence claim.
     if query.kind != QueryKind::SelectDistinct {
         return Err(reject("only SELECT DISTINCT is supported"));
@@ -843,6 +968,19 @@ fn public_statement_for(
         }
         rows.push(row);
     }
+    for filter in &query.in_filters {
+        if !query.projection.contains(&filter.variable) {
+            continue;
+        }
+        for row in &rows {
+            if !row
+                .get(&filter.variable)
+                .is_some_and(|value| filter.accepts(value))
+            {
+                return Err(reject("public IN FILTER is false"));
+            }
+        }
+    }
     let hidden_filters: Vec<_> = query
         .filters
         .iter()
@@ -858,13 +996,11 @@ fn public_statement_for(
         }
         if expected.contains(&filter.variable) {
             for row in &rows {
-                let value = contract
-                    .profile()
-                    .value(&row[&filter.variable])
+                let value = filter.value(contract.profile(), &row[&filter.variable])
                     .ok_or_else(|| {
                         reject(match contract {
-                            NumericContract::Unsigned(_) | NumericContract::PublicPattern => {
-                                "public FILTER operand is not a canonical nonnegative integer"
+                            NumericContract::Unsigned(_) | NumericContract::Date | NumericContract::PublicPattern => {
+                                "public FILTER operand does not match the canonical integer or xsd:date datatype"
                             }
                             NumericContract::Signed => {
                                 "public FILTER operand is not a canonical signed integer"
@@ -880,7 +1016,7 @@ fn public_statement_for(
     let entries = policy.entries()?;
     let status_depth = policy.status_depth()?;
     let (package, version) =
-        contract.package(
+        select_package(contract, &query,
             p.issuer_slots.len(),
             hidden_filters.len(),
             status_depth,
@@ -946,9 +1082,14 @@ fn public_statement_for(
         ("filter_count", json!(hidden_filters.len())),
     ];
     if !hidden_filters.is_empty() {
-        let mut fvars = [1u32; F];
-        let mut ops = [0u32; F];
-        let mut bounds = [0u64; F];
+        let slots = if matches!(contract, NumericContract::Date) {
+            1
+        } else {
+            F
+        };
+        let mut fvars = vec![1u32; slots];
+        let mut ops = vec![0u32; slots];
+        let mut bounds = vec![0u64; slots];
         for (f, &index) in hidden_filters.iter().enumerate() {
             let filter = &query.filters[index];
             fvars[f] = (vars
@@ -963,6 +1104,21 @@ fn public_statement_for(
             ("filter_vars", json!(fvars)),
             ("filter_ops", json!(ops)),
             ("filter_bounds", json!(bounds)),
+        ]);
+    }
+    if let Some(filter) = query.in_filters.iter()
+        .find(|f| !query.projection.contains(&f.variable))
+    {
+        let variable = vars.iter().position(|v| v == &filter.variable)
+            .ok_or_else(|| reject("unbound IN variable"))? + 1;
+        let mut constants = vec![field_to_hex(&Fr::from(0u64)); 16];
+        for (slot, term) in filter.constants.iter().enumerate() {
+            constants[slot] = field_to_hex(&field(term)?);
+        }
+        fields.extend([
+            ("in_filter_var", json!(variable)),
+            ("in_filter_count", json!(filter.constants.len())),
+            ("in_filter_constants", json!(constants)),
         ]);
     }
     if matches!(contract, NumericContract::PublicPattern) {
@@ -1031,10 +1187,12 @@ pub enum WitnessSelection {
 /// Chooses whether to disclose the small private-integer capacity.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IntegerCapacityPolicy {
-    /// Use the small member when every selected private operand is at most 99.
+    /// Choose the smallest admitted range bucket; method-bound hidden integers
+    /// use full width, while legacy opt-in issuance retains its small bucket.
     #[default]
     Smallest,
-    /// Use the full-u64 member for any private predicate, hiding the small bucket.
+    /// Use the full-u64 member for hidden integer comparisons, hiding the small bucket.
+    /// Hidden IN requires the default capacity policy.
     HideInU64,
 }
 
@@ -1110,6 +1268,33 @@ pub fn prepare_result_with_options(
     )
 }
 
+/// Prepares a result for an adapter-admitted query.
+///
+/// The adapter must resolve [AdmittedIssuerQuery::issuer] through receiver policy
+/// and supply only credentials signed by that key when a scope is present.
+///
+/// # Errors
+/// Returns the same witness and capacity errors as [prepare_result_with_options].
+pub fn prepare_admitted_result(
+    query: &AdmittedIssuerQuery<'_>,
+    credentials: &[ResultCredential],
+    rows: &[BTreeMap<String, Term>],
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+    options: ResultOptions,
+) -> Result<PreparedResult, ResultError> {
+    prepare_result_contract(
+        (query.original(), Some(query.disclosure().clone())),
+        credentials,
+        rows,
+        policy,
+        nonce,
+        options,
+        NumericProfile::Unsigned,
+        false,
+    )
+}
+
 // beadzkp-15.1: explicit opt-in; ResultOptions is unchanged so
 // existing struct literals and default dispatch keep their behavior.
 /// Prepares a version-four result whose first public pattern skips typed openings.
@@ -1136,7 +1321,7 @@ pub fn prepare_result_public_pattern(
     options: ResultOptions,
 ) -> Result<PreparedResult, ResultError> {
     prepare_result_contract(
-        query,
+        (query, None),
         credentials,
         rows,
         policy,
@@ -1157,7 +1342,7 @@ fn prepare_result_numeric(
     profile: NumericProfile,
 ) -> Result<PreparedResult, ResultError> {
     prepare_result_contract(
-        query,
+        (query, None),
         credentials,
         rows,
         policy,
@@ -1170,7 +1355,7 @@ fn prepare_result_numeric(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_result_contract(
-    query: &str,
+    (query, admitted): (&str, Option<DisclosureQuery>),
     credentials: &[ResultCredential],
     rows: &[BTreeMap<String, Term>],
     policy: &ResultPolicy,
@@ -1184,7 +1369,20 @@ fn prepare_result_contract(
     if credentials.len() > crate::planner::MAX_DISCLOSURE_CREDENTIALS {
         return Err(reject("input credentials exceed disclosure planning limit"));
     }
-    let mut parsed = parse_numeric_query(query, profile)?;
+    let mut parsed = match admitted {
+        Some(query) => query,
+        None => parse_numeric_query(query, profile)?,
+    };
+    if options.integer_capacity == IntegerCapacityPolicy::HideInU64
+        && parsed
+            .in_filters
+            .iter()
+            .any(|filter| !parsed.projection.contains(&filter.variable))
+    {
+        return Err(reject("hidden IN requires the default integer capacity"));
+    }
+    let hidden_date =
+        crate::planner::date::hidden_date(&parsed).map_err(|e| reject(e.to_string()))?;
     let entries = policy.entries()?;
     let status_depth = policy.status_depth()?;
     // beadzkp-15.1: unsupported opt-in shapes reject before search.
@@ -1203,6 +1401,7 @@ fn prepare_result_contract(
             return Err(reject("unsupported public-pattern capacity bucket"));
         }
     }
+    let mut method_refusal = None;
     let eligible: Vec<bool> = credentials
         .iter()
         .map(|c| {
@@ -1245,7 +1444,7 @@ fn prepare_result_contract(
             // The METHOD must authenticate as string-canonical, not merely the
             // signature as valid: a dual-leaf credential's leaves are not the
             // shape this relation proves.
-            authenticate_string_canonical(
+            match authenticate_string_canonical(
                 FoldedMessage::BeforeSelection,
                 policy.admit_unbound_legacy,
                 &c.issuer,
@@ -1253,10 +1452,20 @@ fn prepare_result_contract(
                 &c.graph.commitment,
                 &c.graph.salt,
                 &reference,
-            )
-            .is_ok()
+            ) {
+                Ok(_) => true,
+                Err(error) => {
+                    method_refusal = Some(error);
+                    false
+                }
+            }
         })
         .collect();
+    if !eligible.iter().any(|eligible| *eligible) {
+        if let Some(error) = method_refusal {
+            return Err(error);
+        }
+    }
     let graphs: Vec<_> = credentials.iter().map(|c| c.graph.clone()).collect();
     let admit = |pattern: usize, witness: MembershipRef, triple: &Triple| {
         if !eligible[witness.credential] {
@@ -1269,7 +1478,11 @@ fn prepare_result_contract(
             if let QuerySlot::Variable(v) = &parsed.patterns[pattern][slot] {
                 if !parsed.projection.contains(v) && parsed.filters.iter().any(|f| &f.variable == v)
                 {
-                    return profile.value(term).is_some();
+                    return parsed
+                        .filters
+                        .iter()
+                        .filter(|f| &f.variable == v)
+                        .all(|f| f.value(profile, term).is_some());
                 }
             }
             true
@@ -1377,6 +1590,8 @@ fn prepare_result_contract(
     }
     let integer_capacity = if hidden_filters != 0
         && (matches!(profile, NumericProfile::Signed)
+            || hidden_date
+            || !policy.admit_unbound_legacy
             || needs_wide
             || options.integer_capacity == IntegerCapacityPolicy::HideInU64)
     {
@@ -1386,11 +1601,11 @@ fn prepare_result_contract(
     };
     let contract = match profile {
         _ if public_pattern => NumericContract::PublicPattern,
-        NumericProfile::Unsigned => NumericContract::Unsigned(integer_capacity),
+        NumericProfile::Unsigned => unsigned_contract(integer_capacity, &parsed)?,
         NumericProfile::Signed => NumericContract::Signed,
     };
     let (_, version) =
-        contract.package(used.len(), hidden_filters, status_depth, policy.admit_unbound_legacy)?;
+        select_package(contract, &parsed, used.len(), hidden_filters, status_depth, policy.admit_unbound_legacy)?;
     // sq-j506: the issuer message every selected credential is witnessed under is
     // the one THIS member's relation folds, so a method-bound attestation is never
     // witnessed into a legacy member (or the reverse).
@@ -1420,7 +1635,13 @@ fn prepare_result_contract(
             .collect(),
         proof: Vec::new(),
     };
-    let statement = public_statement_for((&presentation).into(), contract, policy, nonce)?;
+    let statement = public_statement_for_admitted(
+        (&presentation).into(),
+        contract,
+        policy,
+        nonce,
+        Some(parsed),
+    )?;
     let public_inputs = public_bytes(&statement.fields)?;
     let mut fields = statement.fields.clone();
     let zero = field_to_hex(&Fr::from(0u64));
@@ -1505,7 +1726,9 @@ fn prepare_result_contract(
     let mut values = vec![vec![zero.clone(); V]; R];
     let mut selected_types = [[[0u32; 3]; P]; R];
     let mut selected_hashes = vec![vec![vec![zero; 3]; P]; R];
-    let mut filter_values = [[0u64; F]; R];
+    let filter_slots = if hidden_date { 1 } else { F };
+    let mut filter_values = vec![vec![0u64; filter_slots]; R];
+    let mut date_literals = vec![vec![vec![0u8; 53]; filter_slots]; R];
     let mut memberships = BTreeSet::new();
     for (r, row) in plan.rows.iter().enumerate() {
         let mut bindings = BTreeMap::new();
@@ -1544,10 +1767,10 @@ fn prepare_result_contract(
         for (f, &index) in statement.hidden_filters.iter().enumerate() {
             let filter = &statement.query.filters[index];
             let term = &bindings[&filter.variable];
-            let value = profile.value(term).ok_or_else(|| {
+            let value = filter.value(profile, term).ok_or_else(|| {
                 reject(match profile {
                     NumericProfile::Unsigned => {
-                        "private FILTER operand is not a canonical nonnegative integer"
+                        "private FILTER operand does not match the canonical integer or xsd:date datatype"
                     }
                     NumericProfile::Signed => {
                         "private FILTER operand is not a canonical signed integer"
@@ -1560,6 +1783,9 @@ fn prepare_result_contract(
                 return Err(reject("private FILTER exceeds bounded integer lane"));
             }
             filter_values[r][f] = value;
+            if hidden_date {
+                date_literals[r][f] = term.to_string().into_bytes();
+            }
         }
     }
     fields.extend([
@@ -1582,24 +1808,33 @@ fn prepare_result_contract(
     ]);
     if !statement.hidden_filters.is_empty() {
         fields.push(("filter_values", json!(filter_values)));
+        if hidden_date {
+            fields.push(("date_literals", json!(date_literals)));
+        }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let toml = fields
         .iter()
         .map(|(name, value)| format!("{name} = {}\n", toml_witness_value(value)))
         .collect();
+    let parsed = &statement.query;
     let work = ResultWork {
         selected_credentials,
         shared_memberships: memberships.len(),
         witness_uses: rows.len() * parsed.patterns.len(),
-        public_predicates: rows.len() * (parsed.filters.len() - statement.hidden_filters.len()),
-        private_predicates: rows.len() * statement.hidden_filters.len(),
+        public_predicates: rows.len() * (parsed.filters.len() - statement.hidden_filters.len()
+            + parsed.in_filters.iter().filter(|f| parsed.projection.contains(&f.variable)).count()),
+        private_predicates: rows.len() * (statement.hidden_filters.len()
+            + parsed.in_filters.iter().filter(|f| !parsed.projection.contains(&f.variable)).count()),
         signature_checks: used.len(),
         optimization,
     };
     Ok(PreparedResult {
         presentation,
         package: statement.package,
+        #[cfg(not(target_arch = "wasm32"))]
         toml,
+        witness_inputs: fields.into_iter().map(|(name, value)| (name.to_owned(), toml_witness_value(&value))).collect(),
         public_inputs,
         work,
     })
@@ -1619,6 +1854,7 @@ fn toml_witness_value(value: &Value) -> Value {
 }
 
 // beadzkp-13.5: exact version field, not a substring of lossy stdout.
+#[cfg(not(target_arch = "wasm32"))]
 fn pinned_toolchain() -> Result<(), ResultError> {
     for (tool, version) in crate::toolchain::PINNED_TOOLS {
         let out = Command::new(tool)
@@ -1633,6 +1869,26 @@ fn pinned_toolchain() -> Result<(), ResultError> {
 }
 
 impl PreparedResult {
+    /// Exact private input map for the selected circuit ABI. Contains credential secrets.
+    pub fn witness_inputs(&self) -> &BTreeMap<String, Value> {
+        &self.witness_inputs
+    }
+
+    /// Canonical member derived by the shared relation.
+    pub fn member(&self) -> &str {
+        self.package
+    }
+
+    /// Public presentation with an empty proof, ready for a subprocess-free backend.
+    pub fn presentation_skeleton(&self) -> &ResultPresentation {
+        &self.presentation
+    }
+
+    /// Independently derived public input bytes in circuit ABI order.
+    pub fn public_inputs(&self) -> &[u8] {
+        &self.public_inputs
+    }
+
     /// Returns prover-local work counts without any hidden term values.
     pub fn work(&self) -> &ResultWork {
         &self.work
@@ -1646,6 +1902,7 @@ impl PreparedResult {
     /// # Errors
     /// Rejects mismatched toolchain versions, invalid tags, unsatisfiable
     /// witnesses, backend failures, and public-input serialization drift.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn prove(
         &self,
         prover: &CircuitProver,
@@ -1677,6 +1934,77 @@ pub struct VerifiedResult {
     pub rows: Vec<BTreeMap<String, Term>>,
 }
 
+/// Independently reconstructed successful-result public inputs and canonical member.
+#[derive(Debug)]
+pub struct ReconstructedResult {
+    /// Member selected from the expected query and verifier policy.
+    pub member: &'static str,
+    /// Public inputs in the exact circuit ABI order, big-endian field words.
+    pub public_inputs: Vec<u8>,
+    /// Released mappings admitted by the shared verifier checks.
+    pub released: Vec<BTreeMap<String, Term>>,
+}
+
+fn expected_statement(
+    expected_query: &str,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<PublicStatement, ResultError> {
+    if presentation.query != expected_query {
+        return Err(reject("query differs from relying-party request"));
+    }
+    public_statement(presentation, policy, nonce)
+}
+
+/// Runs the same independent statement reconstruction used by the native verifier.
+///
+/// This performs no proof verification and grants no acceptance on its own.
+/// # Errors
+/// Rejects mismatched query, challenge, policy, released terms, version or capacity.
+pub fn reconstruct_result_public_inputs(
+    expected_query: &str,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<ReconstructedResult, ResultError> {
+    let statement = expected_statement(expected_query, presentation, policy, nonce)?;
+    Ok(ReconstructedResult {
+        member: statement.package,
+        public_inputs: public_bytes(&statement.fields)?,
+        released: statement.rows,
+    })
+}
+
+/// Reconstructs a result statement from the adapter-admitted receiver query.
+///
+/// The adapter must resolve [AdmittedIssuerQuery::issuer] through receiver policy
+/// and check the authenticated issuer slots before accepting the proof.
+///
+/// # Errors
+/// Returns the same statement errors as [reconstruct_result_public_inputs].
+pub fn reconstruct_admitted_result_public_inputs(
+    expected_query: &AdmittedIssuerQuery<'_>,
+    presentation: &ResultPresentation,
+    policy: &ResultPolicy,
+    nonce: &VerifierNonce,
+) -> Result<ReconstructedResult, ResultError> {
+    if presentation.query != expected_query.original() {
+        return Err(reject("query differs from relying-party request"));
+    }
+    let statement = public_statement_with_admission(
+        presentation,
+        policy,
+        nonce,
+        Some(expected_query.disclosure().clone()),
+    )?;
+    Ok(ReconstructedResult {
+        member: statement.package,
+        public_inputs: public_bytes(&statement.fields)?,
+        released: statement.rows,
+    })
+}
+
 /// Verifies a released result against the relying party's exact request and policy.
 ///
 /// Re-parses the query, checks public predicates, reconstructs every public input
@@ -1686,6 +2014,7 @@ pub struct VerifiedResult {
 ///
 /// # Errors
 /// Rejects any statement, policy, nonce, proof or pinned-toolchain mismatch.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn verify_result(
     expected_query: &str,
     presentation: &ResultPresentation,
@@ -1695,10 +2024,7 @@ pub fn verify_result(
     prover: &CircuitProver,
     work_dir: &Path,
 ) -> Result<VerifiedResult, ResultError> {
-    if presentation.query != expected_query {
-        return Err(reject("query differs from relying-party request"));
-    }
-    let statement = public_statement(presentation, policy, nonce)?;
+    let statement = expected_statement(expected_query, presentation, policy, nonce)?;
     verify_statement(
         expected_query,
         &presentation.proof,
@@ -1710,6 +2036,7 @@ pub fn verify_result(
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verify_statement(
     expected_query: &str,
     proof: &[u8],
@@ -1738,6 +2065,9 @@ fn verify_statement(
 }
 
 #[cfg(test)]
+mod method_predicates;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::verifier::InMemorySeenNonces;
@@ -1748,6 +2078,84 @@ mod tests {
     const QUERY: &str = "SELECT DISTINCT ?name WHERE { ?person <urn:name> ?name . ?person <urn:age> ?age . ?person <urn:licensed> <urn:yes> . FILTER(?age >= 18) }";
     const PUBLIC_QUERY: &str =
         "SELECT DISTINCT ?age WHERE { ?person <urn:age> ?age . FILTER(?age >= 18) }";
+
+    #[test]
+    fn hidden_in_selects_only_its_bound_member_and_supported_capacity() {
+        let query = DisclosureQuery::parse("SELECT DISTINCT ?person WHERE { ?person <urn:degree> ?value . FILTER(?value IN (\"BSc\", \"MSc\")) }").unwrap();
+        let contract = NumericContract::Unsigned(PrivateIntegerCapacity::TwoDigits);
+        for (credentials, member) in [
+            (1, "result_v5_k1_n16_p3_r4_f1_in_d10"),
+            (2, "result_v5_k2_n16_p3_r4_f1_in_d10"),
+        ] {
+            assert_eq!(select_package(contract, &query, credentials, 0, 10, false).unwrap(), (member, BOUND_VERSION));
+        }
+        assert!(select_package(contract, &query, 1, 1, 10, false).is_err());
+        assert!(select_package(contract, &query, 1, 0, 17, false).is_err());
+        assert!(select_package(contract, &query, 1, 0, 10, true).is_err());
+        let mut repeated = query.clone();
+        repeated.in_filters.push(query.in_filters[0].clone());
+        assert!(select_package(contract, &repeated, 1, 0, 10, false).is_err());
+    }
+
+    #[test]
+    fn reconstruct_hidden_in_requires_the_default_integer_capacity() {
+        let (fixtures, mut policy, nonce, _) = fixture();
+        policy.admit_unbound_legacy = false;
+        let rows = vec![BTreeMap::from([("person".into(), iri("urn:alice").into())])];
+        let credentials = [
+            credential_signed_over(
+                vec![triple(
+                    "urn:alice",
+                    "urn:degree",
+                    Literal::new_simple_literal("BSc").into(),
+                )],
+                1,
+                fixtures[0].status_index,
+                &fixtures[0].status_list,
+                result_presentation_message,
+            ),
+            credential_signed_over(
+                fixtures[1].graph.canonical.triples.clone(),
+                2,
+                fixtures[1].status_index,
+                &fixtures[1].status_list,
+                result_presentation_message,
+            ),
+        ];
+        for (count, member, extra_pattern) in [
+            (1, "result_v5_k1_n16_p3_r4_f1_in_d10", ""),
+            (
+                2,
+                "result_v5_k2_n16_p3_r4_f1_in_d10",
+                "?person <urn:licensed> <urn:yes> .",
+            ),
+        ] {
+            let query = format!(
+                "SELECT DISTINCT ?person WHERE {{ ?person <urn:degree> ?value . {extra_pattern} FILTER(?value IN (\"BSc\", \"MSc\")) }}"
+            );
+            let prepared =
+                prepare_result(&query, &credentials[..count], &rows, &policy, &nonce).unwrap();
+            let mut presentation = prepared.presentation;
+            assert_eq!(
+                presentation.integer_capacity,
+                PrivateIntegerCapacity::TwoDigits
+            );
+            let reconstructed =
+                reconstruct_result_public_inputs(&query, &presentation, &policy, &nonce).unwrap();
+            assert_eq!(reconstructed.member, member);
+            assert_eq!(reconstructed.public_inputs, prepared.public_inputs);
+
+            presentation.integer_capacity = PrivateIntegerCapacity::FullU64;
+            let Err(error) = reconstruct_result_public_inputs(&query, &presentation, &policy, &nonce)
+            else {
+                panic!("nondefault integer capacity accepted for {member}");
+            };
+            assert!(error
+                .to_string()
+                .contains("hidden IN requires the default integer capacity"));
+        }
+    }
+
 
     fn iri(s: &str) -> NamedNode {
         NamedNode::new(s).unwrap()
@@ -2734,6 +3142,7 @@ mod tests {
                 projection: Vec::new(),
                 patterns: vec![pattern],
                 filters: Vec::new(),
+                in_filters: Vec::new(),
             };
             assert!(public_triples(&query, &rows).is_err());
         }
@@ -2746,6 +3155,7 @@ mod tests {
                 QuerySlot::Variable("o".into()),
             ]],
             filters: Vec::new(),
+            in_filters: Vec::new(),
         };
         let blank_rows = vec![BTreeMap::from([(
             "o".into(),

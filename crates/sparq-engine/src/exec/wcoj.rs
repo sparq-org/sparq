@@ -23,7 +23,7 @@ use super::*;
 /// of those variables (sorted ascending). Repeated-variable patterns keep only
 /// rows where all positions of a variable agree.
 pub(super) fn build_trie(
-    graph: &Graph,
+    (_graph, store): (&Graph, &sparq_core::store::TripleStore),
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
     var_levels: &FxHashMap<Variable, usize>,
@@ -41,7 +41,7 @@ pub(super) fn build_trie(
     var_positions.sort_by_key(|(v, _)| var_levels[v]);
     let levels: Vec<usize> = var_positions.iter().map(|(v, _)| var_levels[v]).collect();
 
-    let scan = graph.store().scan(id_pat);
+    let scan = store.scan(id_pat);
     let mut tuples: Vec<Vec<Id>> = Vec::with_capacity(scan.rows.len());
     // zk-trace hook: the WCOJ path's per-pattern input set is the trie's
     // source scan (the consistency-passing rows), recorded pre-projection.
@@ -69,14 +69,66 @@ pub(super) fn build_trie(
     }
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
-        crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, false);
+        crate::zk::record_scan_ids(_graph, id_pat, pos_vars, &zk_matched, false);
     }
-    tuples.sort_unstable();
-    tuples.dedup();
-    (sjoin::Trie { tuples }, levels)
+    (sorted_trie(tuples), levels)
 }
 
-pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
+fn sorted_trie(mut tuples: Vec<Vec<Id>>) -> sjoin::Trie {
+    tuples.sort_unstable();
+    tuples.dedup();
+    sjoin::Trie { tuples }
+}
+
+/// Can the first connecting scan supply a strict subset of the input keys?
+pub(super) fn split_input_keys(patterns: &[TriplePattern], input: &Bindings) -> bool {
+    if patterns.len() < 2 || input.vars.len() < 2 {
+        return false;
+    }
+    let mut keys = collect_vars(patterns);
+    keys.retain(|v| input.col(v).is_some());
+    keys.len() > 1
+        && patterns.iter().any(|tp| {
+            let vars = [
+                tp_var(&tp.subject),
+                nnp_var(&tp.predicate),
+                tp_var(&tp.object),
+            ];
+            let matches = keys
+                .iter()
+                .filter(|v| vars.iter().flatten().any(|x| x == *v))
+                .count();
+            matches > 0 && matches < keys.len()
+        })
+}
+
+/// Project a relation in global trie order. UNDEF is a wildcard, so a
+/// column with even one unbound value must wait for the compatibility join.
+fn binding_trie(table: &Bindings, order: &[Variable]) -> Option<(sjoin::Trie, Vec<usize>)> {
+    let (levels, columns): (Vec<_>, Vec<_>) = order
+        .iter()
+        .enumerate()
+        .filter_map(|(level, v)| Some((level, table.col(v)?)))
+        .filter(|&(_, col)| table.rows.iter().all(|row| row[col] != NO_ID))
+        .unzip();
+    if columns.is_empty() {
+        return None;
+    }
+    let tuples = table
+        .rows
+        .iter()
+        .map(|row| columns.iter().map(|&col| row[col]).collect())
+        .collect();
+    Some((sorted_trie(tuples), levels))
+}
+
+pub(super) fn eval_bgp_wcoj<'a>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    input: Option<&Bindings>,
+    constraints: &[QuotedConstraint],
+) -> Result<Bindings, String> {
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -96,7 +148,10 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let order_vars = wcoj_global_order(graph, patterns, &prepared);
+    let mut order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    for constraint in constraints {
+        collect_quoted_vars(&constraint.pattern, &mut order_vars);
+    }
     let n_levels = order_vars.len();
 
     let var_levels: FxHashMap<Variable, usize> =
@@ -106,14 +161,15 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // for existence (empty range => empty BGP).
     let mut tries: Vec<sjoin::Trie> = Vec::new();
     let mut trie_levels: Vec<Vec<usize>> = Vec::new();
-    for (id_pat, pos_vars) in &prepared {
+    for (i, (id_pat, pos_vars)) in prepared.iter().enumerate() {
+        let store = store_for(i);
         if pos_vars.iter().all(|v| v.is_none()) {
-            if graph.store().estimate(id_pat) == 0 {
+            if store.estimate(id_pat) == 0 {
                 return Ok(Bindings::unsorted(order_vars, vec![]));
             }
             continue;
         }
-        let (trie, levels) = build_trie(graph, id_pat, pos_vars, &var_levels);
+        let (trie, levels) = build_trie((graph, store), id_pat, pos_vars, &var_levels);
         if trie.tuples.is_empty() {
             return Ok(Bindings::unsorted(order_vars, vec![]));
         }
@@ -124,6 +180,22 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
     // No variables: BGP is a ground check that already succeeded.
     if n_levels == 0 {
         return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
+    }
+
+    // Each structural relation links the synthetic slot to its inner
+    // variables. They participate in the same intersection as the input.
+    for constraint in constraints {
+        let relation = quoted_relation(graph, constraint);
+        if relation.rows.is_empty() {
+            return Ok(Bindings::unsorted(order_vars, vec![]));
+        }
+        let (trie, levels) = binding_trie(&relation, &order_vars).expect("bound triple-term slot");
+        tries.push(trie);
+        trie_levels.push(levels);
+    }
+    if let Some((trie, levels)) = input.and_then(|table| binding_trie(table, &order_vars)) {
+        tries.push(trie);
+        trie_levels.push(levels);
     }
 
     // Participating tries per global level.
@@ -144,14 +216,23 @@ pub(super) fn eval_bgp_wcoj(graph: &Graph, patterns: &[TriplePattern]) -> Result
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
-    Ok(Bindings { vars: order_vars, rows: out, sorted_by })
+    let bindings = Bindings {
+        vars: order_vars,
+        rows: out,
+        sorted_by,
+    };
+    if constraints.is_empty() {
+        Ok(bindings)
+    } else {
+        project_quoted_bindings(bindings)
+    }
 }
 
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first
 /// (highest pattern degree, ties broken by the smallest estimate among the
 /// patterns mentioning the variable). Shared by `eval_bgp_wcoj` and EXPLAIN.
-pub(crate) fn wcoj_global_order(
-    graph: &Graph,
+pub(crate) fn wcoj_global_order<'a>(
+    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
     patterns: &[TriplePattern],
     prepared: &[(IdPattern, [Option<Variable>; 3])],
 ) -> Vec<Variable> {
@@ -159,8 +240,9 @@ pub(crate) fn wcoj_global_order(
     let min_est = |v: &Variable| {
         prepared
             .iter()
-            .filter(|(_, pv)| pv.iter().flatten().any(|x| x == v))
-            .map(|(ip, _)| graph.store().estimate(ip))
+            .enumerate()
+            .filter(|(_, (_, pv))| pv.iter().flatten().any(|x| x == v))
+            .map(|(i, (ip, _))| store_for(i).estimate(ip))
             .min()
             .unwrap_or(usize::MAX)
     };
@@ -268,6 +350,12 @@ pub(super) fn prepare_pattern(graph: &Graph, tp: &TriplePattern) -> Result<(IdPa
     Ok((id_pat, pos_vars, unsat))
 }
 
+// Use one function item for unfiltered scans so seed scans and ordinary
+// scans share a single specialization of the row builder.
+pub(super) fn accept_all_rows(_: [Id; 3]) -> bool {
+    true
+}
+
 pub(super) fn scan_to_bindings(
     graph: &Graph,
     id_pat: &IdPattern,
@@ -284,6 +372,22 @@ pub(super) fn scan_to_bindings(
     // signature and per-row path are byte-identical.
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
+    scan_to_bindings_from(
+        (graph, graph.store(), accept_all_rows), id_pat, pos_vars, sort_col, filter, limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        prefilter,
+    )
+}
+
+pub(super) fn scan_to_bindings_from(
+    (graph, store, accepts): (&Graph, &sparq_core::store::TripleStore, impl Fn([Id; 3]) -> bool + Sync),
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    sort_col: Option<usize>,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
+    #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
+) -> Bindings {
     let mut vars: Vec<Variable> = Vec::new();
     let mut var_positions: Vec<Vec<usize>> = Vec::new();
     for (pos, v) in pos_vars.iter().enumerate() {
@@ -296,43 +400,23 @@ pub(super) fn scan_to_bindings(
             }
         }
     }
+    #[cfg(all(test, feature = "value-join"))]
+    eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
-        Some(c) => graph.store().scan_sorted(id_pat, c),
-        None => graph.store().scan(id_pat),
+        Some(c) => store.scan_sorted(id_pat, c),
+        None => store.scan(id_pat),
     };
-    // The TRUE sort column is the first unbound canonical column in the chosen
-    // permutation's order — NOT necessarily the requested `sort_col`: with fewer than
-    // six permutations the store may not have the requested order, in which case the
-    // engine must report the real one so merge joins fall back to hash and range-
-    // pruning is skipped (both keyed off the truthful `sorted_by` / `actual_sort`).
-    let actual_sort = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none());
+    let (actual_sort, scan_rows) = pruned_scan_rows(&scan, id_pat, filter);
     let sorted_by = actual_sort.and_then(|c| pos_vars[c].clone());
-
-    // Range-pruning: when the pushed-down filter is on the scan's ACTUAL sort column and
-    // that column holds inline integers (which sort by value), binary-search to the
-    // passing value range instead of scanning + filtering the whole relation. Safe
-    // only when EVERY value in the column is inline (so no dictionary-encoded
-    // numeric in another datatype, scattered below INLINE_BASE, is skipped).
-    let mut scan_rows: &[[Id; 3]] = scan.rows.as_ref();
-    if let Some((fpos, cmp)) = filter {
-        if actual_sort == Some(fpos) && scan_rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
-            scan_rows = match inline_pass_values(cmp) {
-                Some((lo, hi)) => {
-                    let (lo_id, hi_id) = (dict::INLINE_BASE + lo, dict::INLINE_BASE + hi);
-                    let start = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] < lo_id);
-                    let end = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] <= hi_id);
-                    &scan_rows[start..end]
-                }
-                None => &[],
-            };
-        }
-    }
 
     // Per-row builder: apply the semi-join prefilter (if any) and the pushed-down
     // filter, then project (with the repeated-variable consistency check); `None`
     // drops the row.
     let build_row = |row: &[Id; 3]| -> Option<Row> {
         let spo = scan.to_spo(row);
+        if !accepts(spo) {
+            return None;
+        }
         // (sq-gr8mb / §A3) Semi-join prefilter: drop a row whose connecting-
         // variable id is absent from the other side's join-key set — it cannot survive the
         // downstream join. EXACT membership, so the result is unchanged (only this wasted
@@ -536,11 +620,28 @@ pub(super) fn hash_join_ref(left: &Bindings, right: &Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-/// Index-nested-loop join of a (small) `result` with a single triple pattern on one
-/// shared variable: groups the result by the join value, and for each distinct value
-/// looks up the pattern's matches with that variable BOUND (a binary-search range on a
-/// permutation index) — so a large, selective pattern is never fully scanned. The
-/// pattern must have distinct variables; a pushed-down sargable filter is applied inline.
+/// Skip a gap between successive bind keys. Exponential search keeps adjacent
+/// probes cheap and avoids walking the intervening rows of a sparse index.
+fn bind_seek(rows: &[[Id; 3]], col: usize, key: Id) -> usize {
+    let mut start = 0;
+    let mut step = 1;
+    while start + step <= rows.len() && rows[start + step - 1][col] < key {
+        start += step;
+        step *= 2;
+    }
+    let end = rows.len().min(start + step - 1);
+    start + rows[start..end].partition_point(|row| row[col] < key)
+}
+
+fn sort_bind_rows(rows: &mut [Row], rk: usize) {
+    rows.sort_unstable_by_key(|row| row[rk]);
+    #[cfg(test)]
+    bind_join_run_grouping::observe_sort();
+}
+
+/// Index-nested-loop join on one shared variable. Seek ascending key runs
+/// in the bound probe's index when it groups them after the fixed prefix.
+/// The pattern must have distinct variables.
 pub(super) fn bind_join(
     graph: &Graph,
     result: Bindings,
@@ -549,70 +650,86 @@ pub(super) fn bind_join(
     rk: usize,
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
-) -> Bindings {
+) -> Result<Bindings, String> {
+    bind_join_from((graph, graph.store()), result, id_pat, pos_vars, rk, pp, filt)
+}
+
+pub(super) fn bind_join_from(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    mut result: Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    rk: usize,
+    pp: usize,
+    filt: Option<(usize, ScanCmp)>,
+) -> Result<Bindings, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
-    let new_positions: Vec<usize> = (0..3).filter(|&p| p != pp && pos_vars[p].is_some()).collect();
-    let mut out_vars = result.vars.clone();
+    let new_positions: SmallVec<[usize; 2]> = (0..3)
+        .filter(|&p| p != pp && pos_vars[p].is_some())
+        .collect();
+    let mut out_vars = result.vars;
     for &p in &new_positions {
         out_vars.push(pos_vars[p].clone().unwrap());
     }
 
-    // Verify metadata candidates without allocating: stale sortedness
-    // must not split a key across runs and repeat scans (or accumulate duplicate zk
-    // matches). Unsorted bags keep the existing hash grouping. Verified runs carry
-    // contiguous row ranges, avoiding an allocated identity-index vector.
-    let nrows = result.rows.len();
-    let presorted = result.sorted_by.as_ref().is_some_and(|sv| result.vars.get(rk) == Some(sv))
-        && result.rows.windows(2).all(|pair| pair[0][rk] <= pair[1][rk]);
-    #[cfg(test)]
-    bind_join_run_grouping::observe_strategy(presorted);
-    enum GroupRows {
-        Contiguous(std::ops::Range<usize>),
-        Indexed(Vec<usize>),
-    }
-    let mut groups: FxHashMap<Id, Vec<usize>> = FxHashMap::default();
+    // Stale metadata must never split a key across runs. The input is owned,
+    // so sorting it in place needs neither per-key postings nor a row index.
+    let presorted = result
+        .sorted_by
+        .as_ref()
+        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        && result.rows.is_sorted_by_key(|row| row[rk]);
     if !presorted {
-        for (ri, row) in result.rows.iter().enumerate() {
-            groups.entry(row[rk]).or_default().push(ri);
-        }
+        sort_bind_rows(&mut result.rows, rk);
     }
 
-    debug_assert!(!presorted || groups.is_empty());
-    // Both strategies share the scan/filter/budget body. Owned hash-group vectors
-    // still drop after their iteration; contiguous ranges contain only two indices.
-    let mut start = 0usize;
-    let runs = std::iter::from_fn(|| {
-        if !presorted || start == nrows {
-            return None;
-        }
-        let val = result.rows[start][rk];
-        let mut end = start + 1;
-        while end < nrows && result.rows[end][rk] == val {
-            end += 1;
-        }
-        let range = start..end;
-        start = end;
-        Some((val, GroupRows::Contiguous(range)))
-    });
-    let hashed = groups.into_iter().map(|(val, ris)| (val, GroupRows::Indexed(ris)));
-
+    let mut batch: Option<sparq_core::store::Scan<'_>> = None;
+    let col = id_pat.iter().flatten().count();
+    let mut cursor = 0;
     let mut out_rows: Vec<Row> = Vec::new();
-    // zk-trace hook: accumulate the matched triples across all bound rescans
-    // of this pattern (recorded once, under the pattern's ORIGINAL key, so
-    // the input set merges with any full scans of the same pattern).
+    // Record filtered matches once under the original pattern key, across all runs.
     #[cfg(feature = "zk")]
     let mut zk_matched: Vec<[Id; 3]> = Vec::new();
-    for (val, ris) in runs.chain(hashed) {
-        // Coarse budget check once per distinct join value.
+    for (i, run) in result.rows.chunk_by(|a, b| a[rk] == b[rk]).enumerate() {
         if budget::exhausted(out_rows.len()) {
             break;
         }
-        let mut bound = *id_pat;
-        bound[pp] = Some(val);
-        #[cfg(test)]
-        bind_join_run_grouping::observe_scan();
-        let scan = graph.store().scan(&bound);
+        let val = run[0][rk];
+        let scan = if let Some(source) = &batch {
+            cursor += bind_seek(&source.rows[cursor..], col, val);
+            let start = cursor;
+            while cursor < source.rows.len() && source.rows[cursor][col] == val {
+                cursor += 1;
+            }
+            sparq_core::store::Scan {
+                rows: std::borrow::Cow::Borrowed(&source.rows[start..cursor]),
+                perm: source.perm,
+            }
+        } else {
+            let mut bound = *id_pat;
+            bound[pp] = Some(val);
+            let probe = store.scan(&bound);
+            #[cfg(test)]
+            bind_join_run_grouping::observe_scan(probe.perm);
+            // All keys have the same bound positions, so the first probe
+            // determines the exact permutation for every subsequent probe.
+            // Removing the key leaves a valid prefix in that permutation
+            // only if the key followed all constants. Otherwise scan_perm
+            // declines and we keep making individual bound probes.
+            if i == 0
+                && run.len() < result.rows.len()
+                && !store.has_overlay()
+                && matches!(probe.rows, std::borrow::Cow::Borrowed(_))
+            {
+                batch = store.scan_perm(id_pat, probe.perm);
+                #[cfg(test)]
+                if let Some(source) = &batch {
+                    bind_join_run_grouping::observe_scan(source.perm);
+                }
+            }
+            probe
+        };
         for prow in scan.rows.iter() {
             let pspo = scan.to_spo(prow);
             if let Some((fpos, cmp)) = filt {
@@ -625,24 +742,17 @@ pub(super) fn bind_join(
                 zk_matched.push(pspo);
             }
             let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
-            // The per-(result-row, match) combine is the shared substrate's `bind_combine`
-            // (sq-hknqs): the scan + filter pushdown above stay engine-private (they own the
-            // store + `ScanCmp`); only the id-tuple combine is shared.
-            match &ris {
-                GroupRows::Contiguous(range) => {
-                    sjoin::bind_combine_rows(&result.rows[range.clone()], &new_vals, &mut out_rows);
-                }
-                GroupRows::Indexed(indices) => {
-                    sjoin::bind_combine(&result.rows, indices, &new_vals, &mut out_rows);
-                }
-            }
+            sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
         }
     }
+    // The last run has no following poll. Charge the full intermediate
+    // before a residual filter or another join can shrink it.
+    budget::check_with_width(out_rows.len(), out_vars.len())?;
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);
     }
-    Bindings::unsorted(out_vars, out_rows)
+    Ok(Bindings::unsorted(out_vars, out_rows))
 }
 
 

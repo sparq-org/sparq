@@ -26,6 +26,10 @@ vcq:TrustRequirement a rdfs:Class ; rdfs:label "Trust requirement"@en ;
   rdfs:comment "A way of identifying the issuers a verifier trusts."@en .
 vcq:IssuerKeys a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Issuer keys"@en ;
   rdfs:comment "An issuer and its verification methods, given with their public keys."@en .
+vcq:TrustListReference a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trust-list reference"@en ;
+  rdfs:comment "A URL and SHA-256 digest identifying one external issuer list snapshot."@en .
+vcq:OpenIssuers a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Open issuers"@en ;
+  rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en .
 vcq:TrustedList a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trusted list (reserved)"@en ;
   rdfs:comment "Reserved: issuers on an ETSI trusted list or list of trusted entities."@en .
 vcq:FederationTrustAnchor a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Federation trust anchor (reserved)"@en ;
@@ -48,7 +52,15 @@ vcq:query a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:string 
 vcq:inputCommitment a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "input commitment"@en ;
   rdfs:comment "A multibase-encoded dataset commitment."@en .
 vcq:trustedIssuers a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range vcq:TrustRequirement ; rdfs:label "trusted issuers"@en ;
-  rdfs:comment "A trust requirement; an issuer is trusted if it meets at least one."@en .
+  rdfs:comment "Issuer policy consisting of listed keys, one trust-list reference or one open requirement."@en .
+vcq:trustListUrl a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:label "Trust-list URL"@en ;
+  rdfs:comment "The HTTP or HTTPS URL of an issuer list."@en .
+vcq:trustListDigest a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:range sec:multibase ; rdfs:label "Trust-list digest"@en ;
+  rdfs:comment "SHA-256 of the exact list bytes."@en .
+vcq:trustListContent a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range sec:multibase ; rdfs:label "Trust-list content"@en ;
+  rdfs:comment "The bytes of the snapshot identified by the verifier's trust-list reference."@en .
+vcq:credentialIndex a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "Credential index"@en ;
+  rdfs:comment "Zero-based position of an open issuer disclosure in the proof method's credential order."@en .
 vcq:issuer a rdf:Property ; rdfs:domain vcq:TrustRequirement ; rdfs:label "issuer"@en ;
   rdfs:comment "The issuer a trust requirement names."@en .
 vcq:signatureMode a rdf:Property ; rdfs:range vcq:SignatureMode ; rdfs:label "signature mode"@en ;
@@ -77,3 +89,14 @@ vcq:result a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range
   rdfs:comment "A SELECT or ASK result as a SPARQL 1.2 Query Results JSON document."@en .
 vcq:resultGraph a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:label "result graph"@en ;
   rdfs:comment "A CONSTRUCT result, as a named graph."@en .
+
+# Draft credential statement profile; implementing methods require admission.
+vcq:verifiedIssuer a rdf:Property ; rdfs:range rdfs:Resource ; rdfs:label "verified issuer"@en ;
+  rdfs:comment "Draft: an assertion in vcq:verifiedIssuers from a presentation-local credential graph blank node to the issuer IRI whose trust-set key verified that credential. The issuer spelling matches the trust member and credential exactly. Input credentials using this predicate are refused."@en .
+
+vcq:verifiedIssuers rdfs:label "verified issuer graph"@en ;
+  rdfs:comment "Draft: the reserved named graph containing only method-derived vcq:verifiedIssuer assertions."@en .
+vcq:holderBinding a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:label "holder binding"@en ;
+  rdfs:comment "Draft: a holder-key requirement with an optional vcq:issuer RDF list. Omission of the list means all trusted issuers. When present, the list must be non-empty; an empty list is refused. To require no holder keys, omit holderBinding. Exactly one request-digest signature is required per distinct required holder key."@en .
+vcq:earliestCreated a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:dateTime ; rdfs:label "earliest created"@en ;
+  rdfs:comment "Draft: the inclusive lower bound on every credential's authenticated creation instant, separate from validity. Unknown creation refuses this requirement; absence imposes no freshness condition. The request digest covers the bound."@en .

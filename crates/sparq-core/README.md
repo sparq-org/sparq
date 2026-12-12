@@ -29,10 +29,10 @@ assert_eq!(count, 1);
 
 ## Literal validation and evaluation caches
 
-`numeric_literal_valid(value, datatype)` checks lexical forms and integer
-subtype facets on the raw RDF lexical form, independently of finite arithmetic
-capacity. `numeric_cache_value` omits invalid lexicals/facets, values outside its
-representation and the existing NaN sentinel; larger literals can remain valid.
+`numeric_literal_valid(value, datatype)` checks raw lexicals and integer facets independently of arithmetic capacity.
+`numeric_cache_value` omits invalid literals, values beyond capacity and NaN. Cached decimals can round to zero.
+Use `decimal_needs_exact_comparison` for constants and `Graph::has_decimal_needing_exact_comparison`
+for stored values before comparing through the cache. The graph check also covers uncached valid integers and decimals.
 
 `temporal::ExactTimeline` / `Graph::exact_temporal_value` borrow exact fractional keys with checked calendar/timezone parsing; initialized keys survive dictionary appends, which parse only new temporal IDs. Legacy epoch caches remain approximate.
 Raw lexicals preserve whitespace; dateTimeStamp requires a timezone. Malformed input returns `None`; [API details](../../skills/data-formats/SKILL.md) cover range and cost.
@@ -45,7 +45,7 @@ Legacy opens cost a dictionary scan and cache allocation until migrated with
 `Graph::open(old)?.save(new)?`. Current compatible caches remain memory-mapped.
 Versions mark semantic compatibility, not integrity; the trusted-storage contract
 still applies. A directory has one writable holder (`dir_lock`); read-only opens share it among
-readers. A second conflicting holder gets `WouldBlock`. Named graphs use manifest-recorded slots; create and drop change only their own entries. Removing a child from memory keeps its persisted entry. Writable opens validate the layout before cleaning undeclared slots; read-only opens leave them alone. Saves, builds and manifest publication sync root files and caches.
+readers. A second conflicting holder gets `WouldBlock`. Journal checkpoints append named-slot changes, fold manifest history as it grows, and store new slots with an empty-base marker and a WAL. Compaction packs eligible small child bases while preserving dictionary IDs. With the outside lock held, compaction also migrates eligible full bases in a clean image and preserves the index encoding of bases that stay full. Removing a child from memory keeps its persisted entry. Writable opens check write access to existing logs, check that missing logs can be created, and validate the layout before cleaning undeclared slots. Read-only opens leave undeclared slots alone. Full saves and builds sync their index files and caches.
 Ownership checks are advisory; concurrently creating nested stores or racing filesystem changes is unsupported. See the [data-formats guide](../../skills/data-formats/SKILL.md).
 
 ## ✨ Features
@@ -67,7 +67,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
   resolution delegates to the same `oxiri` automaton oxttl uses, so resolved terms match, and the
   full W3C rdf-turtle suite passes an *identical* pass/fail set (a differential + conformance
   ratchet pin this). Only anonymous blank-node labels differ, as they do between two oxttl runs.
-- **Triple-pattern scans** — look up any triple pattern over the loaded graph.
+- **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `scan_perm` returns `None` for unavailable orders. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch.
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
   a whole batch with `apply_delta` — in place, with an optional write-ahead log.

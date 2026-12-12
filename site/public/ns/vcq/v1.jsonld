@@ -11,6 +11,8 @@
     "QueryAnswerPresentation": "vcq:QueryAnswerPresentation",
     "QueryAnswerProof": "vcq:QueryAnswerProof",
     "IssuerKeys": "vcq:IssuerKeys",
+    "TrustListReference": "vcq:TrustListReference",
+    "OpenIssuers": "vcq:OpenIssuers",
     "Multikey": "sec:Multikey",
     "hidden": "vcq:hidden",
     "revealed": "vcq:revealed",
@@ -23,6 +25,22 @@
     "trustedIssuers": {
       "@id": "vcq:trustedIssuers",
       "@container": "@set"
+    },
+    "trustListUrl": {
+      "@id": "vcq:trustListUrl",
+      "@type": "@id"
+    },
+    "trustListDigest": {
+      "@id": "vcq:trustListDigest",
+      "@type": "sec:multibase"
+    },
+    "trustListContent": {
+      "@id": "vcq:trustListContent",
+      "@type": "sec:multibase"
+    },
+    "credentialIndex": {
+      "@id": "vcq:credentialIndex",
+      "@type": "xsd:nonNegativeInteger"
     },
     "issuer": {
       "@id": "vcq:issuer",
@@ -109,6 +127,25 @@
     "proofValue": {
       "@id": "sec:proofValue",
       "@type": "sec:multibase"
+    },
+    "verifiedIssuers": "vcq:verifiedIssuers",
+    "verifiedIssuer": {
+      "@id": "vcq:verifiedIssuer",
+      "@type": "@id"
+    },
+    "holderBinding": {
+      "@id": "vcq:holderBinding",
+      "@context": {
+        "issuer": {
+          "@id": "vcq:issuer",
+          "@type": "@id",
+          "@container": "@list"
+        }
+      }
+    },
+    "earliestCreated": {
+      "@id": "vcq:earliestCreated",
+      "@type": "xsd:dateTime"
     }
   }
 }

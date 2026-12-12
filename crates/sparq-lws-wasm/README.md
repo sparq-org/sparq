@@ -75,8 +75,19 @@ console.log(response.status);
   and journals nothing, so `snapshot()` is `undefined` for it. Restart preserves
   the content-derived `ETag` but re-stamps `Last-Modified`; the host owns the
   durable medium and the flush policy.
+  The snapshot decorator serves LDP and uses the default `Store::begin_epoch`.
 - No Tokio reactor, native listener, filesystem, TLS, OIDC verifier, PoP,
   notifications, or network backend is linked into the wasm artifact.
+
+## Contributor checks
+
+The `js` workflow runs strict Clippy on both adapter tiers. Run the same checks
+from the workspace with the `wasm32-unknown-unknown` target installed.
+
+```sh
+cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
+cargo clippy --locked -p sparq-lws-wasm --target wasm32-unknown-unknown --all-targets --features sparql-endpoint -- -D warnings
+```
 
 ## 📚 Learn more
 

@@ -140,6 +140,9 @@ const response = await pod.handleRequest(
 );
 ```
 
+When changing the adapter or its shared server code, run strict Clippy for both tiers.
+[Contributor checks](../../crates/sparq-lws-wasm/README.md#contributor-checks)
+
 The host MUST complete OIDC validation before supplying an authenticated WebID; the constructor's
 owner parameter only provisions WAC and is not authentication. Do not enable or stub
 `solid-oidc-verifier` inside wasm: its pinned crypto backend is native-only.

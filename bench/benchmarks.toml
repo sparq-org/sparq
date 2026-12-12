@@ -2092,3 +2092,100 @@ pinning     = "crates/sparq-lws-crypt/tests/vectors/e1.json"
 records_to  = "stdout"
 featured    = false
 status      = "planning"
+
+[[benchmark]]
+id          = "zk-result-node-contract"
+name        = "Successful-result Node contract — registry stub"
+category    = "zk"
+measures    = "Proof acceptance and verifier rejection controls; no timing claim"
+invoke      = "cd js/zk-result && npm test"
+source      = "crates/sparq-zk-result-wasm/src/lib.rs, js/zk-result/test/result.test.js"
+dataset     = "Synthetic test-issued credential graphs and public predicates"
+quiet_box_sensitive = false
+pinning     = "Package lock and bundled circuit/key registry"
+records_to  = "Node test output"
+featured    = false
+status      = "ok"
+
+[[benchmark]]
+id = "zk-query-assurance"
+name = "Query circuit assurance"
+category = "zk"
+measures = "bounded answer agreement, wiring and assertion controls"
+invoke = "python3 bench/zk-paper/assurance/run.py checks --smoke"
+source = "bench/zk-paper/assurance/README.md, crates/sparq-zk-query/examples/"
+dataset = "pinned query manifests, seeded graphs and synthetic credentials"
+quiet_box_sensitive = false
+pinning = "repository toolchain and experiment seeds"
+records_to = "stdout and optional local JSONL"
+featured = false
+status = "ok"
+
+[[benchmark]]
+id = "zk-answers-contracts"
+name = "SPARQL answer method contracts"
+category = "zk"
+measures = "method agreement, issuer verification and named refusals"
+invoke = "cargo test --locked --manifest-path proof-methods/Cargo.toml -p sparq-zk-answers"
+source = "proof-methods/answers/tests/answers.rs"
+dataset = "synthetic lender credentials and W3C disclosure vectors"
+quiet_box_sensitive = false
+pinning = "detached proof-methods lockfile and embedded fixtures"
+records_to = "test output"
+featured = false
+status = "ok"
+
+[[benchmark]]
+id = "zk-query-contracts"
+name = "Query method compiler contracts"
+category = "zk"
+measures = "canonical plan identity and named admission refusals"
+invoke = "cargo test -p sparq-zk-query"
+source = "crates/sparq-zk-query/tests/plan.rs"
+dataset = "embedded deterministic queries"
+quiet_box_sensitive = false
+pinning = "source fixtures and pinned Noir toolchain"
+records_to = "test output"
+status = "ok"
+
+[[benchmark]]
+id = "merkle-suite-vectors"
+name = "Merkle credential suite compatibility vectors"
+category = "zk"
+measures = "deterministic term, key, quad, leaf, root and message compatibility"
+invoke = "cargo run -p sparq-merkle-suite --example vectors"
+source = "crates/sparq-merkle-suite/; zk/noir-query/core/"
+dataset = "fixed RDF credential suite vectors"
+quiet_box_sensitive = false
+pinning = "suite constants pinned between Rust and Noir"
+records_to = "stdout"
+status = "diagnostic"
+featured = false
+
+[[benchmark]]
+id = "zk-query-node-contract"
+name = "Authenticated query Node contract — registry stub"
+category = "zk"
+measures = "Research grade, not externally audited: proof acceptance, deterministic issuance and refusal controls"
+invoke = "cd js/zk-query && npm test"
+source = "crates/sparq-zk-query-wasm/src/lib.rs, js/zk-query/test/api.test.js"
+dataset = "Synthetic signed graphs and stored requests"
+quiet_box_sensitive = false
+pinning = "Package lock, catalogue, binary and CRS digests"
+records_to = "Node test output"
+featured = false
+status = "ok"
+
+[[benchmark]]
+id = "zkrdf-contracts"
+name = "zkRDF selective disclosure contracts"
+category = "zk"
+measures = "BBS draft vectors, positive answers and verification refusals"
+invoke = "cargo test -p sparq-zkrdf"
+source = "crates/sparq-zkrdf/tests/method.rs"
+dataset = "embedded ground RDF and draft BBS SHA-256 fixtures"
+quiet_box_sensitive = false
+pinning = "draft-irtf-cfrg-bbs-signatures-15 and Cargo.lock"
+records_to = "test output"
+featured = false
+status = "ok"

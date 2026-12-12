@@ -1207,6 +1207,37 @@ fn lws_builder_effects_match_full_forks() {
 }
 
 #[tokio::test]
+async fn durable_child_creation_does_not_fork_the_container() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    client.put_meta(PARENT, meta("container")).await.unwrap();
+    let sibling = "https://pod.example/c/sibling";
+    client.create_child(PARENT, sibling, meta("sibling")).await.unwrap();
+    client
+        .dispatch(|_| {
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    client.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    client
+        .dispatch(|_| {
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(client);
+    let reopened = dir.open();
+    assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("child"));
+    assert_eq!(reopened.get_meta(sibling).await.unwrap(), meta("sibling"));
+    let mut children = reopened.list_children(PARENT).await.unwrap();
+    children.sort_unstable();
+    assert_eq!(children, [CHILD, sibling]);
+}
+
+#[tokio::test]
 async fn durable_single_resource_commit_forks_only_named_slots() {
     let dir = Directory(std::env::temp_dir().join(format!(
         "lws-scoped-fork-{}-{}",

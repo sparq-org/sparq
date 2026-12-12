@@ -41,6 +41,16 @@ fn strings(values: &[&str]) -> Vec<Term> {
 }
 
 #[test]
+fn encode_for_uri_supports_the_current_and_legacy_operator_names() {
+    for name in ["encode-for-uri", "encode"] {
+        assert_eq!(
+            eval(&format!(r#"[sparql:{name} ("café? a")]"#)).unwrap(),
+            strings(&["caf%C3%A9%3F%20a"])
+        );
+    }
+}
+
+#[test]
 fn failures_are_distinct_from_empty_and_propagate_through_named_operators() {
     assert_eq!(eval("[]").unwrap(), vec![]);
     for expr in [
@@ -423,6 +433,45 @@ fn sum_preserves_exact_digits_and_distinguishes_capacity_from_failure() {
 }
 
 #[test]
+fn sum_preserves_fine_scale_when_adding_zero() {
+    let tiny = format!("0.{}1", "0".repeat(40));
+    let expected = [Literal::new_typed_literal(&tiny, oxrdf::vocab::xsd::DECIMAL).into()];
+    for members in [format!("0 {tiny}"), format!("{tiny} 0")] {
+        assert_eq!(
+            eval(&format!("[shnex:sum ({members})]")).unwrap(),
+            expected,
+            "{members}"
+        );
+    }
+}
+
+#[test]
+fn sum_preserves_cancellation_at_the_decimal_capacity_boundary() {
+    let integer = "17014118346046923173168730371588410573";
+    let decimal = "17014118346046923173168730371588410572.7";
+    for (members, expected) in [
+        (format!("{integer} -{decimal}"), "0.3"),
+        (format!("{decimal} -{integer}"), "-0.3"),
+    ] {
+        assert_eq!(
+            eval(&format!("[shnex:sum ({members})]")).unwrap(),
+            [Literal::new_typed_literal(expected, oxrdf::vocab::xsd::DECIMAL).into()],
+            "{members}"
+        );
+    }
+}
+
+#[test]
+fn nested_sum_preserves_the_minimum_decimal_mantissa() {
+    let expression = "[shnex:sum ([shnex:sum (-17014118346046923173168730371588410573 0.2)] 1)]";
+    let expected = Literal::new_typed_literal(
+        "-17014118346046923173168730371588410571.8",
+        oxrdf::vocab::xsd::DECIMAL,
+    );
+    assert_eq!(eval(expression).unwrap(), [expected.into()]);
+}
+
+#[test]
 fn numeric_extrema_and_sort_refine_values_beyond_the_float_range() {
     let low = format!("1{}", "0".repeat(400));
     let high = format!("1{}1", "0".repeat(399));
@@ -593,6 +642,28 @@ fn review_conformance_resolves_untyped_dynamic_shapes() {
             vec![Literal::from(expected).into()]
         );
     }
+}
+
+#[test]
+fn conformance_resolves_condition_objects_and_rejects_rule_only_nodes() {
+    let shapes = graph(
+        r#"
+        ex:Rule a sh:SPARQLRule; sh:condition ex:Empty;
+            sh:construct "CONSTRUCT {} WHERE {}" .
+        ex:Explicit a sh:NodeShape .
+        ex:Decl ex:expr [shnex:conformsToShape (ex:a [shnex:var "shape"])] .
+        "#,
+    );
+    let data = graph("");
+    let check = |shape| {
+        let mut scope = Scope::default();
+        scope.insert("shape".into(), vec![iri(shape)]);
+        run(&data, &shapes, &scope)
+    };
+    let conforms = Ok(vec![Literal::from(true).into()]);
+    assert_eq!(check("Explicit"), conforms);
+    assert_eq!(check("Empty"), conforms);
+    assert_eq!(check("Rule"), Err("Unknown shape".into()));
 }
 
 #[test]

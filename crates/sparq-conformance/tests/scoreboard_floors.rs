@@ -385,7 +385,7 @@ const SHARED_CRATE_FLOORS: &[&str] = &[
 /// textual-guard floor is bumped, and exactly how `LIB_SOURCED_EXPECTED` pins the six
 /// JSON-LD lanes).
 const SHARED_CRATE_EXPECTED: &[(&str, usize)] = &[
-    ("GeoSPARQL Compliance Benchmark", 124),
+    ("GeoSPARQL Compliance Benchmark", 139),
     ("W3C SHACL core", 98),
     ("W3C SHACL-SPARQL", 5),
     ("OGC GeoSPARQL topology compliance", 197),

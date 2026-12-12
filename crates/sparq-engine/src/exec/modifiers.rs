@@ -4,6 +4,11 @@ use super::*;
 
 pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
     let cols: Vec<Option<usize>> = vars.iter().map(|v| b.col(v)).collect();
+    // A join can already emit the requested columns in order. Reuse its
+    // rows instead of copying the full fan-out into a second buffer.
+    if cols.len() == b.vars.len() && cols.iter().enumerate().all(|(i, c)| *c == Some(i)) {
+        return b;
+    }
     let rows = b
         .rows
         .iter()

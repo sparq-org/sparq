@@ -60,8 +60,8 @@ pub fn p_delete_marker() -> String {
 }
 /// The reserved scratch graph that per-operation delete markers are written into. It is a DISTINCT
 /// graph from any resource's own graph, so dropping a resource's graph never touches a marker, and a
-/// marker can confirm a delete whose own graph is gone. (Markers are operation-scoped + pruned by the
-/// reconciler — M3-next.)
+/// marker can confirm a delete whose own graph is gone. The HTTP client attempts to remove the
+/// marker after confirmation and any required receipt read succeed.
 pub fn g_delete_markers() -> String {
     format!("{PSS_NS}deleteMarkers")
 }
@@ -362,17 +362,45 @@ fn read_plan_names<'a>(
     target: &'a str,
     candidates: &'a [String],
 ) -> impl Iterator<Item = Result<String, BuildError>> + 'a {
-    let mut seen = Vec::with_capacity(1 + candidates.len());
+    #[cfg(not(test))]
+    let mut seen = std::collections::HashSet::with_capacity(1 + candidates.len());
+    // Fix the seed in tests so the number of collision comparisons is reproducible.
+    #[cfg(test)]
+    let mut seen = std::collections::HashSet::with_capacity_and_hasher(
+        1 + candidates.len(),
+        std::hash::BuildHasherDefault::<std::hash::DefaultHasher>::default(),
+    );
+    // Filtering in input order keeps the first occurrence of each name.
     std::iter::once(target)
         .chain(candidates.iter().map(String::as_str))
-        .filter_map(move |raw| {
-            if seen.contains(&raw) {
-                None
-            } else {
-                seen.push(raw);
-                Some(iri(raw))
-            }
-        })
+        .filter(move |&raw| seen.insert(ReadPlanName(raw)))
+        .map(iri)
+}
+
+#[cfg_attr(not(test), derive(PartialEq, Hash))]
+#[derive(Eq)]
+struct ReadPlanName<'a>(&'a str);
+
+#[cfg(test)]
+thread_local! {
+    // Count both hashing and comparisons so a pairwise name scan also shows up.
+    pub(super) static READ_PLAN_NAME_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+impl PartialEq for ReadPlanName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        READ_PLAN_NAME_PROBES.set(READ_PLAN_NAME_PROBES.get() + 1);
+        self.0 == other.0
+    }
+}
+
+#[cfg(test)]
+impl std::hash::Hash for ReadPlanName<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        READ_PLAN_NAME_PROBES.set(READ_PLAN_NAME_PROBES.get() + 1);
+        self.0.hash(state);
+    }
 }
 
 fn read_plan_union(names: &[String], output: &mut String) {

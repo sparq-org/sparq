@@ -136,6 +136,36 @@ pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
     (lo <= hi).then_some((lo as u32, hi as u32))
 }
 
+/// Share the actual sort and inclusive inline bounds between bindings and JSON.
+/// A sorted batch starting with an inline id is entirely inline, even if an
+/// earlier batch contained dictionary ids. Mixed batches still need the row test.
+pub(super) fn pruned_scan_rows<'a>(
+    scan: &'a sparq_core::store::Scan<'_>,
+    id_pat: &IdPattern,
+    filter: Option<(usize, ScanCmp<'_>)>,
+) -> (Option<usize>, &'a [[Id; 3]]) {
+    // Compact indexes may not provide the requested sort. Only the first
+    // unbound column in the actual permutation can be binary-searched.
+    let order = scan.perm.order();
+    let Some(col) = order.iter().position(|&c| id_pat[c].is_none()) else {
+        return (None, &scan.rows);
+    };
+    let sort = Some(order[col]);
+    let rows = scan.rows.as_ref();
+    let Some((pos, cmp)) = filter else {
+        return (sort, rows);
+    };
+    if sort != Some(pos) || !rows.first().is_some_and(|r| dict::is_inline(r[col])) {
+        return (sort, rows);
+    }
+    let Some((lo, hi)) = inline_pass_values(cmp) else {
+        return (sort, &[]);
+    };
+    let start = rows.partition_point(|r| r[col] < dict::INLINE_BASE + lo);
+    let end = rows.partition_point(|r| r[col] <= dict::INLINE_BASE + hi);
+    (sort, &rows[start..end])
+}
+
 /// Recognises a FILTER of the form `?v OP constant` (or the symmetric
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
@@ -253,6 +283,11 @@ pub(super) fn pattern_var_pos(tp: &TriplePattern, var: &Variable) -> Option<usiz
     None
 }
 
+#[cfg(all(test, feature = "value-join"))]
+thread_local! {
+    pub(super) static SCAN_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Splits FILTERs into per-pattern sargable numeric predicates (pushed into the
 /// scan of the first pattern that binds the variable) and the residual filters
 /// (applied normally afterwards).
@@ -270,7 +305,10 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
     }
     let mut pat_filters: Vec<Option<(usize, ScanCmp)>> = vec![None; patterns.len()];
     let mut residual = Vec::new();
-    for f in filters {
+    let mut free_slots = patterns.len();
+    for (index, f) in filters.iter().enumerate() {
+        #[cfg(all(test, feature = "value-join"))]
+        SCAN_COMPARISONS.set(SCAN_COMPARISONS.get() + 1);
         if let Some((var, cmp)) = extract_sargable(graph, f) {
             if let Some((i, pos)) = patterns
                 .iter()
@@ -278,6 +316,13 @@ pub(crate) fn split_sargable<'a>(graph: &Graph, patterns: &[TriplePattern], filt
                 .find_map(|(i, tp)| pattern_var_pos(tp, &var).filter(|_| pat_filters[i].is_none()).map(|pos| (i, pos)))
             {
                 pat_filters[i] = Some((pos, cmp));
+                // Once every scan is filtered, later equalities stay residual.
+                // Keep the original capacity checks under an active budget.
+                free_slots -= 1;
+                if cfg!(feature = "value-join") && free_slots == 0 && !budget::active() {
+                    residual.extend_from_slice(&filters[index + 1..]);
+                    break;
+                }
                 continue;
             }
         }
