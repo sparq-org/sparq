@@ -72,25 +72,36 @@ LWS creator metadata records the author; Solid retains the same server metadata
 beside the binary resource. A failed flush remains queued, with exponential
 retry delays capped at thirty seconds while the room remains live. Before retrying
 a failed create, the relay refreshes the log listing and matches the attempted
-update by its envelope timestamp and suffix. A matching record clears only the
-confirmed batch revision; newer queued edits remain pending. Records older than
-the current snapshot cutoff must still be persisted again. A failed refresh keeps
-the batch queued and backs off without another create. Reconciliation runs before
-the replay and file capacity checks; an already stored batch needs no extra copy.
-Retries wait when another retained resource would exceed a replay or file bound.
+update by its envelope timestamp and suffix. If the listing omits a known file,
+the relay reads it by name. A readable log file counts once. `RoomStore::read`
+reports `Fault::NotFound` for confirmed absence. An inconclusive read or failed
+listing keeps the batch queued and delays another attempt. Reconciliation runs
+before the replay and file capacity checks, so a confirmed batch needs no extra
+copy. Newer queued edits remain pending.
 A persistence retry must still pass the ordinary access check. Internal create notifications
 bring log-mode appends into live rooms; no periodic container scan is used.
-Queued updates are timestamped at least as late as the newest observed log header
-when flushed, including after a snapshot arrives during a retry. If a newer
-snapshot arrives during a successful create, the batch remains queued and is
-persisted again at or after that snapshot's timestamp.
+Each update write, including a retry, uses the latest of the current clock,
+the queued timestamp and the newest observed log header. A snapshot stamped
+with the current time during the listing therefore leaves the retry replayable
+even if its notification arrives later. The relay keeps each revision's suffix and
+remembers the first replayable attempt's timestamp and up to fifteen distinct
+recent retry timestamps. A listing can confirm any of those keys at or after the
+snapshot cutoff. If a listing hides the only committed retry until its intermediate
+timestamp falls out of this history, the relay can no longer confirm that copy.
+When another copy would exceed the flush limit, the batch can stay pending and
+block live compaction even after listings catch up.
+If the relay observes a newer cutoff before a create returns, an update below
+it remains queued even when the create succeeded.
 
 Every log resource has a 16-byte envelope before its Yjs v1 payload. The first
 four bytes identify an update (`JYU1`) or snapshot (`JYS1`); the next eight hold
 an unsigned epoch-millisecond timestamp in big-endian order; the final four hold
 an unsigned ordering suffix in big-endian order. Relay updates use random
-suffixes; replacement snapshots advance the folded snapshot key. Loaders order these headers,
-regardless of filenames. Resource URIs follow each mode’s ordinary creation path.
+suffixes; replacement snapshots advance the folded snapshot key. Loaders order
+these headers regardless of filenames. The relay reads each name once in
+listing order, then checks omitted known names in lexical order. For identical
+snapshot keys the last snapshot in this order wins.
+Resource URIs follow each mode’s ordinary creation path.
 Apply the newest snapshot first, then update resources
 whose timestamp is at least the snapshot's. Orphaned older updates are harmless.
 Ingest follows the same rules: it skips updates older than the selected snapshot's
@@ -150,7 +161,12 @@ Replies to one binary message share a byte budget equal to `DOCUMENT_BYTES` plus
 `MESSAGE_BYTES`; exceeding it ends the connection with the capacity code.
 Ticket request bodies are limited to 8192 bytes as they are read. Pending authors
 reserve log entries before their updates are admitted, including an additional
-entry when an update overlaps that author's in-progress flush.
+entry when an update overlaps that author's in-progress flush. During retries
+and backoff, admission reserves a file slot and replay bytes for each create
+that may have committed, including calls that share an envelope key. Each
+observed resource accounts for one call. A notification can confirm a revision
+while other copies remain hidden. The relay refreshes the log before releasing
+those reservations, even after a successful retry.
 
 The crate `sparq-lws-ysync` is internal and has no HTTP framework dependency.
 Its store/authorizer traits are supplied by the native server adapter; standalone
