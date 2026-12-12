@@ -2875,10 +2875,10 @@ mod tests {
         assert!(whole.ends_with("]}}"));
     }
 
-    /// A cancellation raised by the sink after its first chunk stops a large parallel
-    /// stream: no later chunk and no `]}}`, so the aborted body never looks complete.
+    /// Even above the parallel threshold a scan flushes at a row boundary near
+    /// the byte target. Cancellation from that first chunk stops the stream.
     #[test]
-    fn cancel_from_the_first_chunk_stops_a_parallel_select_json_stream() {
+    fn cancel_from_the_first_chunk_stops_a_large_select_json_scan() {
         use std::fmt::Write as _;
         use std::ops::ControlFlow;
         use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -2898,6 +2898,13 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "query budget exceeded (cancelled)");
         assert_eq!(chunks, 1, "chunks kept flowing after cancellation");
+        // Allow one binding of overshoot. A parallel fragment would include
+        // many more rows before reaching the sink.
+        assert!(
+            (64 * 1024..64 * 1024 + 128).contains(&body.len()),
+            "first chunk: {} bytes",
+            body.len()
+        );
         assert!(!body.ends_with("]}}"), "a cancelled stream was closed");
     }
 

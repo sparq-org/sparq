@@ -47,7 +47,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // any rows are valid.
             if let Some(len) = length {
                 if let Some(cap) = start.checked_add(*len) {
-                    if let Some(mut b) = try_capped(graph, local, inner, cap)? {
+                    if let Some(mut b) = try_capped(graph, local, inner, cap, CapUse::Slice)? {
                         slice_bindings(&mut b, *start, *length);
                         return Ok(b);
                     }
@@ -1410,6 +1410,25 @@ pub(super) fn probe_anchor_distinct(
     Ok(Some((out, scanned)))
 }
 
+#[derive(Clone, Copy)]
+enum CapUse {
+    Slice,
+    JoinProbe,
+    // Keep the original capped left block and evaluate all OPTIONAL matches
+    // when a consumer can raise a whole-query error on a later solution.
+    PreserveOptional,
+}
+
+impl CapUse {
+    fn through_expression(self, expr: &Expression) -> Self {
+        if can_skip_expression(expr) {
+            self
+        } else {
+            Self::PreserveOptional
+        }
+    }
+}
+
 /// Evaluates a pattern with an early-termination row cap, when that is safe. The
 /// contract every arm preserves (and the `Slice` caller relies on): the returned
 /// rows are a sub-multiset of the full result, and a return of FEWER than `cap`
@@ -1422,18 +1441,19 @@ pub(super) fn probe_anchor_distinct(
 /// numeric filter) under projection — the scan itself stops at `cap` rows; a
 /// conjunctive multi-pattern BGP (+ FILTERs) — the block-driven join chain
 /// (`eval_bgp_binary_capped`); UNION — left branch first, the right branch is not
-/// evaluated when the left already satisfies the cap; OPTIONAL — capping the LEFT
-/// side caps the output, since no left row is ever dropped; Join — a capped-left
+/// evaluated when the left already satisfies the cap; OPTIONAL — cap the left
+/// and seed eligible right patterns from its keys; Join — a capped-left
 /// probe joined through the SIP correlated path, declining when the probe misses;
 /// BIND — row-count preserving. Everything else returns `None` and the caller falls
 /// back to full evaluation — in particular DISTINCT / ORDER BY / aggregation need
 /// the full result, and a bare FILTER over a non-conjunctive inner cannot count
 /// capped rows soundly (a row may only count once it has passed every filter).
-pub(super) fn try_capped(
+fn try_capped(
     graph: &Graph,
     local: &mut LocalVocab,
     inner: &GraphPattern,
     cap: usize,
+    usage: CapUse,
 ) -> Result<Option<Bindings>, String> {
     // zk-trace: early termination would consume only part of each scan range,
     // recording a TRUNCATED input set — but the completeness witness (the
@@ -1449,9 +1469,9 @@ pub(super) fn try_capped(
     }
     match inner {
         GraphPattern::Project { inner, variables } => {
-            Ok(try_capped(graph, local, inner, cap)?.map(|b| project_bindings(b, variables)))
+            Ok(try_capped(graph, local, inner, cap, usage)?.map(|b| project_bindings(b, variables)))
         }
-        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap),
+        GraphPattern::Reduced { inner } => try_capped(graph, local, inner, cap, usage),
         p if is_conjunctive(p) => {
             let mut patterns = Vec::new();
             let mut filters = Vec::new();
@@ -1464,22 +1484,7 @@ pub(super) fn try_capped(
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
-                    let (id_pat, pos_vars, unsat) = prepare_pattern(graph, &patterns[0])?;
-                    if unsat {
-                        return Ok(Some(Bindings::unsorted(collect_vars(&patterns), vec![])));
-                    }
-                    let filt = pat_filters[0];
-                    let sort_col = filt.map(|(c, _)| c);
-                    return Ok(Some(scan_to_bindings(
-                        graph,
-                        &id_pat,
-                        &pos_vars,
-                        sort_col,
-                        filt,
-                        Some(cap),
-                        #[cfg(feature = "semijoin-bitmap")]
-                        None,
-                    )));
+                    return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
             // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
@@ -1490,7 +1495,7 @@ pub(super) fn try_capped(
             // Left branch first; the right branch is only touched when the left did
             // not already satisfy the cap (the ASK short-circuit: a non-empty left
             // branch answers the query alone).
-            let l = match try_capped(graph, local, left, cap)? {
+            let l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, left)?,
             };
@@ -1502,14 +1507,18 @@ pub(super) fn try_capped(
             }
             // Fewer than `cap` rows ⇒ `l` is the COMPLETE left result (the
             // contract): the union needs only `cap - |l|` further rows.
-            let r = match try_capped(graph, local, right, cap - l.rows.len())? {
+            let r = match try_capped(graph, local, right, cap - l.rows.len(), usage)? {
                 Some(b) => b,
                 None => eval_graph_pattern(graph, local, right)?,
             };
             Ok(Some(union_bindings(l, r)))
         }
         GraphPattern::Join { left, right } => {
-            let l = match try_capped(graph, local, left, cap)? {
+            let probe = match usage {
+                CapUse::Slice => CapUse::JoinProbe,
+                other => other,
+            };
+            let l = match try_capped(graph, local, left, cap, probe)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1524,7 +1533,7 @@ pub(super) fn try_capped(
             // left — the same machinery as the full Join arm (sq-7d3dj.30.3). Joins
             // are per-left-row local, so the joined rows are exactly the full join's
             // rows originating from `l`'s rows.
-            let joined = match try_sip_join(graph, local, &l, right)? {
+            let joined = match try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 Some(j) => j,
                 None => {
                     let r = eval_graph_pattern(graph, local, right)?;
@@ -1539,21 +1548,92 @@ pub(super) fn try_capped(
             Ok(None)
         }
         GraphPattern::LeftJoin { left, right, expression } => {
-            // OPTIONAL never drops a left row (each yields >= 1 output row, joined
-            // or kept with the right unbound), so capping the LEFT side caps the
-            // output. The right side is still evaluated in full so every emitted row
-            // is a genuine LeftJoin solution (v1 boundary: no correlated OPTIONAL).
-            let l = match try_capped(graph, local, left, cap)? {
+            // A condition also observes the matches of OPTIONALs on its left.
+            let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
+            let mut l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
-            let r = eval_graph_pattern(graph, local, right)?;
-            Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?))
+            // Checked expressions can fail the whole query, including on other
+            // right keys or on a left row past the cap in the final block.
+            // EXISTS captures also take precedence over same-named left keys.
+            if matches!(usage, CapUse::PreserveOptional)
+                || budget::evaluation_capacity_active()
+                || !local.correlation.is_empty()
+                || local.substitute_exists_domains
+            {
+                let r = eval_graph_pattern(graph, local, right)?;
+                return Ok(Some(left_outer_join(graph, local, l, r, expression.as_ref())?));
+            }
+            // Every left row survives OPTIONAL, so a final slice can trim
+            // the block and its matches. An enclosing Join can reject either
+            // prefix. Keep the whole probe to avoid restarting on a false miss.
+            let final_slice = matches!(usage, CapUse::Slice);
+            let cap = if final_slice { cap } else { usize::MAX };
+            if l.rows.len() > cap {
+                // A child can finish its last batch after its final budget poll.
+                budget::check_with_width(l.rows.len(), l.vars.len())?;
+                l.rows.truncate(cap);
+            }
+            if l.rows.is_empty() && matches!(right.as_ref(), GraphPattern::Bgp { .. }) {
+                return Ok(Some(union_bindings(l, Bindings::unsorted(in_scope_vars(right), vec![]))));
+            }
+            // Reject scope boundaries before building SIP key groups.
+            use GraphPattern as G;
+            let mut direct = None;
+            let candidate = match right.as_ref() {
+                _ if !sip::enabled() || l.rows.len() > SIP_MAX_SMALL_ROWS || trace::enabled() => false,
+                G::Bgp { patterns } if patterns.len() == 1 && has_quoted_triple_term(&patterns[0]) => false,
+                G::Bgp { patterns } if patterns.len() == 1 => {
+                    // Apply the binary planner's bind-join crossover. A probe
+                    // has to read all matches anyway, so scan a small right
+                    // side directly when it fits the budget.
+                    let crossover = l.rows.len().saturating_mul(8);
+                    let threshold = if final_slice { crossover } else { crossover.max(SIP_MAX_SMALL_ROWS) };
+                    direct = try_single_scan(graph, &patterns[0], None, None, Some(threshold))?;
+                    direct.is_none()
+                }
+                // Under a working-set limit, only consider a larger BGP if
+                // every scan can benefit from a left key. Reject chains with
+                // an unseeded tail before computing certain variables and IRIs.
+                G::Bgp { patterns }
+                    if patterns.len() >= 3
+                        && budget::snapshot().working_set_limited()
+                        && patterns.iter().any(|tp| !l.vars.iter().any(|v| pattern_var_pos(tp, v).is_some())) =>
+                {
+                    // This untraced BGP is already flat. Borrow it for the
+                    // ordinary plan, retaining the operator's budget checks.
+                    budget::check(0)?;
+                    direct = Some(eval_flat_conjunctive(graph, local, patterns, Vec::new())?);
+                    false
+                }
+                G::Bgp { .. } | G::Join { .. } | G::Union { .. } | G::Filter { .. } | G::Path { .. } => true,
+                _ => false,
+            };
+            if candidate {
+                let join = SipJoin::CappedOptional { expression: expression.as_ref(), cap };
+                if let Some(joined) = try_sip_join(graph, local, &l, right, join)? {
+                    return Ok(Some(joined));
+                }
+            }
+            let r = match direct {
+                Some(r) => {
+                    budget::check_with_width(r.rows.len(), r.vars.len())?;
+                    r
+                }
+                None => eval_graph_pattern(graph, local, right)?,
+            };
+            // Even if seeding would disconnect the right, the final join
+            // only needs to emit the slice. Probes still retain all matches.
+            let joined = left_outer_join_capped(graph, local, l, r, expression.as_ref(), cap)?;
+            budget::check_with_width(joined.rows.len(), joined.vars.len())?;
+            Ok(Some(joined))
         }
         GraphPattern::Extend { inner, variable, expression } => {
-            // BIND is row-count preserving (an expression error leaves the variable
-            // unbound, the row is kept), so extending a capped subset is sound.
-            let b = match try_capped(graph, local, inner, cap)? {
+            // Ordinary BIND errors leave the variable unbound. Hard failures
+            // must still be observed on every match of a capped OPTIONAL.
+            let usage = usage.through_expression(expression);
+            let b = match try_capped(graph, local, inner, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1561,6 +1641,39 @@ pub(super) fn try_capped(
         }
         _ => Ok(None),
     }
+}
+
+/// Prepare a single scan once. A row limit stops the scan after enough
+/// matches. A range threshold instead declines a large scan before reading
+/// any rows, letting OPTIONAL seed it from the left.
+pub(super) fn try_single_scan(
+    graph: &Graph,
+    tp: &TriplePattern,
+    filter: Option<(usize, ScanCmp)>,
+    limit: Option<usize>,
+    max_range: Option<usize>,
+) -> Result<Option<Bindings>, String> {
+    let (pat, vars, unsat) = prepare_pattern(graph, tp)?;
+    if unsat {
+        let vars = collect_vars(std::slice::from_ref(tp));
+        return Ok(Some(Bindings::unsorted(vars, vec![])));
+    }
+    if let Some(max) = max_range {
+        let rows = graph.store().estimate(&pat);
+        if rows > max || !budget::fits(rows, vars.iter().flatten().count()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(scan_to_bindings(
+        graph,
+        &pat,
+        &vars,
+        filter.map(|(c, _)| c),
+        filter,
+        limit,
+        #[cfg(feature = "semijoin-bitmap")]
+        None,
+    )))
 }
 
 /// The syntactic in-scope variables of a pattern (spargebra's authoritative
@@ -2711,7 +2824,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // (incl. inside UNION branches) from `l`'s bound IRIs instead of cold.
             // Conservative: any scope/threshold condition failure returns `None` and
             // we fall through to the cold join below, bit-for-bit. (sq-7d3dj.30.3)
-            if let Some(joined) = try_sip_join(graph, local, &l, right)? {
+            if let Some(joined) = try_sip_join(graph, local, &l, right, SipJoin::Inner)? {
                 return Ok(joined);
             }
             let r = eval_graph_pattern(graph, local, right)?;
