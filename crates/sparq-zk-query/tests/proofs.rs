@@ -14,7 +14,7 @@ use sparq_zk_query::{
     capacity::{Bounds, BucketPolicy},
     envelope_policy::PolicyInput,
     method::{Compiler, Prepared},
-    request::{Request, SignatureMode, PROFILE},
+    request::{IssuerPolicy, Request, SignatureMode, PROFILE},
     Error,
 };
 use std::{collections::HashSet, sync::Mutex};
@@ -2003,4 +2003,381 @@ fn native_acceptance_cases_use_the_complete_method_dataset() {
             );
         }
     }
+}
+
+fn issuer_request(
+    prepared: &Prepared,
+    query: &str,
+    issuers: IssuerPolicy,
+    policy: PolicyInput,
+) -> Result<Request, Error> {
+    Request::new_authenticated_with_issuer_policy(
+        authenticated_stored(&stored(prepared, query, 7, "urn:verifier", None)),
+        prepared.plan.bounds(),
+        prepared.verification_key.clone(),
+        policy,
+        issuers,
+        None,
+    )
+}
+
+fn referenced(url: &str, content: &[u8]) -> IssuerPolicy {
+    use sha2::{Digest, Sha256};
+    IssuerPolicy::TrustList {
+        url: oxrdf::NamedNode::new(url).unwrap(),
+        sha256: Sha256::digest(content).into(),
+    }
+}
+
+#[test]
+fn issuer_policy_binds_reference_and_preserves_listed_bytes() {
+    use sparq_zk_query::{issuer_policy::encode_trust_list, statement::hex};
+    let query = "ASK {}";
+    let plan = sparq_zk_query::lower::lower(query, B).unwrap();
+    let key = vec![1];
+    let prepared = Prepared {
+        descriptor: sparq_zk_query::request::descriptor(&plan, &key).unwrap(),
+        plan,
+        verification_key: key,
+        artifact: serde_json::Value::Null,
+    };
+    let request = |issuers| issuer_request(&prepared, query, issuers, PolicyInput::default());
+    let listed = issuer_request(
+        &prepared,
+        query,
+        IssuerPolicy::default(),
+        canonical_policy(),
+    )
+    .unwrap();
+    // Captured from the listed-only implementation.
+    assert_eq!(listed.issuer_policy(), &IssuerPolicy::Listed);
+    assert_eq!(
+        hex(listed.plan().unwrap().hash()),
+        "0x38a0ed6243ac211c44698b108013c7877ddc1532a13b99d8dad26bfd16d4905d"
+    );
+    assert_eq!(
+        hex(listed.digest()),
+        "0x32011923f00696583c5971e300fdd582dde806a2377eaf4e0569d312e170c520"
+    );
+    let revealed = listed
+        .clone()
+        .with_signature_mode(SignatureMode::Revealed)
+        .unwrap();
+    assert_eq!(
+        hex(revealed.digest()),
+        "0x9a8d2dee9bffcd8488d77c88dece722c7e9fbe5722162266d6c205c7cfa5c8bb"
+    );
+    let content = encode_trust_list(&canonical_policy().trust_members);
+    let url = "https://example.org/keys";
+    let reference = request(referenced(url, &content)).unwrap();
+    assert_ne!(listed.digest(), reference.digest());
+    assert_ne!(
+        reference.digest(),
+        request(referenced("https://example.org/v2", &content))
+            .unwrap()
+            .digest()
+    );
+    assert_ne!(
+        reference.digest(),
+        request(referenced(url, b"[]")).unwrap().digest()
+    );
+    assert_eq!(
+        reference.issuer_root().unwrap_err(),
+        Error::Invalid("missing issuer evidence".into())
+    );
+    let resolved = reference.clone().with_issuer_evidence(&content).unwrap();
+    assert_eq!(reference.digest(), resolved.digest());
+    assert_eq!(resolved.envelope_inputs(), listed.envelope_inputs());
+    assert_eq!(resolved.plan(), listed.plan());
+    assert_eq!(
+        resolved
+            .clone()
+            .with_signature_mode(SignatureMode::Revealed)
+            .unwrap()
+            .digest(),
+        reference
+            .clone()
+            .with_signature_mode(SignatureMode::Revealed)
+            .unwrap()
+            .digest()
+    );
+    assert!(listed.clone().with_issuer_evidence(&content).is_err());
+    for invalid_url in ["urn:list", "https:///list", "https://:80/list"] {
+        assert!(request(referenced(invalid_url, &content)).is_err());
+    }
+    assert!(issuer_request(
+        &prepared,
+        query,
+        referenced(url, &content),
+        canonical_policy()
+    )
+    .is_err());
+    let mut changed = content.clone();
+    changed.push(b' ');
+    assert_eq!(
+        reference.with_issuer_evidence(&changed).unwrap_err(),
+        Error::Invalid("trust list digest".into())
+    );
+    for invalid in [b"[]".as_slice(), b"null", br#"[["urn:i","urn:k","00"]]"#] {
+        assert!(request(referenced(url, invalid))
+            .unwrap()
+            .with_issuer_evidence(invalid)
+            .is_err());
+    }
+    let too_many = encode_trust_list(&vec![canonical_policy().trust_members[0].clone(); 17]);
+    assert_eq!(
+        request(referenced(url, &too_many))
+            .unwrap()
+            .with_issuer_evidence(&too_many)
+            .unwrap_err(),
+        Error::Capacity("issuer list entries".into())
+    );
+    let open = request(IssuerPolicy::Open).unwrap();
+    assert_eq!(open.signature_mode(), SignatureMode::Revealed);
+    assert_ne!(open.digest(), revealed.digest());
+    assert_eq!(open.plan(), listed.plan());
+    assert!(open
+        .clone()
+        .with_signature_mode(SignatureMode::Hidden)
+        .is_err());
+    assert!(open.issuer_root().is_err());
+    assert!(issuer_request(&prepared, query, IssuerPolicy::Open, canonical_policy()).is_err());
+    assert_eq!(
+        open.clone()
+            .with_issuer_evidence(&content)
+            .unwrap()
+            .digest(),
+        open.digest()
+    );
+}
+
+fn two_issuers() -> [sparq_zk_query::credential::Credential; 2] {
+    use sparq_zk::sig;
+    [
+        authenticated::canonical_sign("<urn:a> <urn:p> <urn:x> .", 0),
+        authenticated::canonical_sign_with_key(
+            "<urn:b> <urn:q> <urn:y> .",
+            1,
+            "urn:other",
+            "urn:other:key",
+            &sig::SecretKey::from_seed(21),
+        ),
+    ]
+}
+
+#[test]
+fn open_issuer_evidence_matches_every_revealed_slot_in_order() {
+    use sparq_zk_query::{issuer_policy::disclose_issuers, presentation::Presentation};
+    let query = "ASK {}";
+    let plan = sparq_zk_query::lower::lower(
+        query,
+        Bounds {
+            credentials: 2,
+            ..B
+        },
+    )
+    .unwrap();
+    let prepared = Prepared {
+        descriptor: sparq_zk_query::request::descriptor(&plan, &[1]).unwrap(),
+        plan,
+        verification_key: vec![1],
+        artifact: serde_json::Value::Null,
+    };
+    let request =
+        issuer_request(&prepared, query, IssuerPolicy::Open, PolicyInput::default()).unwrap();
+    let mut answer = Presentation {
+        request_digest: request.digest(),
+        input_commitment: [3; 32],
+        signature_mode: SignatureMode::Revealed.word(),
+        revealed_signatures: Vec::new(),
+        result: Answer::Ask(true),
+        proof: Vec::new(),
+    };
+    assert!(request.revealed_inputs(&answer).is_err());
+    let empty = request.clone().with_issuer_evidence(b"[]").unwrap();
+    assert!(empty.revealed_inputs(&answer).unwrap().is_some());
+    let data = two_issuers();
+    let resolved = request
+        .with_issuer_evidence(&disclose_issuers(&data).unwrap())
+        .unwrap();
+    assert!(resolved.revealed_inputs(&answer).is_err());
+    answer.revealed_signatures = resolved.disclosed_signatures(&data).unwrap();
+    assert!(resolved.revealed_inputs(&answer).unwrap().is_some());
+    answer.revealed_signatures.swap(0, 1);
+    assert_eq!(
+        resolved.revealed_inputs(&answer).unwrap_err(),
+        Error::Invalid("open issuer disclosure".into())
+    );
+    let repeated = [
+        authenticated::canonical_sign("<urn:a> <urn:p> <urn:x> .", 0),
+        authenticated::canonical_sign("<urn:b> <urn:q> <urn:y> .", 1),
+    ];
+    let resolved = resolved
+        .with_issuer_evidence(&disclose_issuers(&repeated).unwrap())
+        .unwrap();
+    answer.revealed_signatures = resolved.disclosed_signatures(&repeated).unwrap();
+    assert!(resolved.revealed_inputs(&answer).unwrap().is_some());
+    answer.revealed_signatures.pop();
+    assert!(resolved.revealed_inputs(&answer).is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn issuer_policies_verify_bound_slots_before_consuming_the_challenge() {
+    let Some(gate) = support::gate(
+        "issuer_policies_verify_bound_slots_before_consuming_the_challenge",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    use sparq_zk_compose::driver::ProgramProver;
+    use sparq_zk_query::{
+        credential::assemble_issuer_dataset,
+        interp::evaluate_dataset,
+        issuer_policy::{disclose_issuers, encode_trust_list},
+        statement::{hex, RevealedInputs},
+        witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let compiler = Compiler::new(
+        tmp.path(),
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"),
+    )
+    .unwrap()
+    .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let query = "ASK {?s <urn:p> ?x}";
+    let prepared = compiler
+        .prepare(
+            query,
+            Bounds {
+                credentials: 2,
+                quads_per_credential: 4,
+                rows_per_table: 2,
+            },
+        )
+        .unwrap();
+    let plan = &prepared.plan;
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let data = two_issuers();
+    let content = disclose_issuers(&data).unwrap();
+    let policy = PolicyInput {
+        trust_members: data.iter().map(|c| c.trust_member().unwrap()).collect(),
+        ..Default::default()
+    };
+    let url = "https://example.org/list";
+    let request =
+        |issuers| issuer_request(&prepared, query, issuers, PolicyInput::default()).unwrap();
+    let prove =
+        |request: &Request| compiler.prove(request, &data, &[], &FixtureEncoder, [3; 32], || NOW);
+    let first_only = canonical_policy();
+    let incomplete = encode_trust_list(&first_only.trust_members);
+    let listed = issuer_request(&prepared, query, IssuerPolicy::Listed, first_only).unwrap();
+    for short in [
+        listed,
+        request(referenced(url, &incomplete))
+            .with_issuer_evidence(&incomplete)
+            .unwrap(),
+    ] {
+        assert_eq!(
+            prove(&short).unwrap_err(),
+            Error::Invalid("issuer authorization set".into())
+        );
+    }
+    let package = sparq_zk_query::codegen::generate(plan).unwrap();
+    let workspace = fixture_support::Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    let audience = id("urn:verifier");
+    for issuers in [referenced(url, &content), IssuerPolicy::Open] {
+        let stored = request(issuers.clone());
+        let holder = stored.clone().with_issuer_evidence(&content).unwrap();
+        let digest = stored.digest();
+        let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
+        let trace = evaluate_dataset(plan, &dataset, &FixtureEncoder).unwrap();
+        let revealed = (issuers == IssuerPolicy::Open)
+            .then(|| RevealedInputs::verify(&holder.disclosed_signatures(&data).unwrap()).unwrap());
+        let render = |trace: &sparq_zk_query::interp::Trace, digest| {
+            prover_toml_enveloped(
+                plan,
+                &data,
+                trace,
+                digest,
+                [3; 32],
+                EnvelopeInput {
+                    policy: &policy,
+                    evidence: &EnvelopeWitness::default(),
+                    revealed: revealed.as_ref(),
+                },
+            )
+            .unwrap()
+        };
+        let input = render(&trace, digest);
+        driver.execute(&input, "honest").unwrap();
+        let table = input
+            .lines()
+            .find(|line| line.starts_with("t0 = "))
+            .unwrap();
+        let mut cell = trace.tables[0].rows[0][0].enc;
+        let original = hex(cell);
+        cell[31] ^= 1;
+        let changed = input.replace(table, &table.replacen(&original, &hex(cell), 1));
+        fixture_support::assert_execution_refused(
+            &driver,
+            &changed,
+            "bad_table",
+            "scan completeness or capacity",
+        );
+        fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, digest));
+        fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
+        let presentation = prove(&holder).unwrap();
+        let verifier = stored.with_issuer_evidence(&content).unwrap();
+        let store = Store::default();
+        let verify = |p| compiler.verify(&verifier, p, &FixtureEncoder, &audience, &store, || NOW);
+        if issuers == IssuerPolicy::Open {
+            assert_eq!(
+                verify(&presentation),
+                Err(Error::Invalid("open issuer decision required".into()))
+            );
+            let decide = |p, expected: Option<bool>| {
+                compiler.verify_with_issuer_decision(
+                    &verifier,
+                    p,
+                    &audience,
+                    &store,
+                    || NOW,
+                    |keys| {
+                        assert_eq!(keys, [data[0].issuer, data[1].issuer]);
+                        expected.expect("unverified keys must never reach the verifier decision")
+                    },
+                )
+            };
+            let mut bad = presentation.clone();
+            bad.revealed_signatures.pop();
+            assert_eq!(
+                decide(&bad, None),
+                Err(Error::Invalid("open issuer disclosure".into()))
+            );
+            let mut bad = presentation.clone();
+            bad.result = Answer::Ask(false);
+            assert_eq!(
+                decide(&bad, None),
+                Err(Error::Invalid("query proof".into()))
+            );
+            assert_eq!(
+                decide(&presentation, Some(false)),
+                Err(Error::Invalid("open issuer decision rejected".into()))
+            );
+            assert!(store.0.lock().unwrap().is_empty());
+            assert_eq!(
+                decide(&presentation, Some(true)).unwrap(),
+                Answer::Ask(true)
+            );
+        } else {
+            assert!(presentation.revealed_signatures.is_empty());
+            assert_eq!(verify(&presentation).unwrap(), Answer::Ask(true));
+        }
+        assert_eq!(store.0.lock().unwrap().len(), 1);
+    }
+    support::complete(gate);
 }

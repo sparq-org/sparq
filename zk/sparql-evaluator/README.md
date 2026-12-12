@@ -418,6 +418,22 @@ job the remainder. The research registry lists it as
 [V5 guest reference](../../skills/zk-query-proofs/references/authenticated-rdf-guest.md)
 for digests, identities and audit records.
 
+The research-grade, externally unaudited low-level V5 host supports listed
+keys (default) and open issuers only. For open use
+`authenticated_rdf::OpenIssuerRequest` with query, authority, evaluation
+bounds, cryptosuite and original nonce. The holder supplies one `AuthorizedKey`
+per distinct used verification method. Both parties call
+`guest_request(&disclosed)` to derive the revealed V5 request with a
+domain-separated nonce. A verifier-agreed commitment must already bind
+this table and revealed mode. Move the signatures out of the witness before
+calling `prove_with_artifact`. Send the table alongside the `AnswerPresentation`
+with detached signatures in journal order.
+Use `open.verify_with_artifact(&answer, &disclosed, &mut nonces, &guest, accept)`.
+After checking the receipt, table and signatures the verifier calls `accept`
+with each used entry in journal order. Only acceptance consumes the original
+nonce. Every issuer key is public. Trust-list references are unsupported.
+The separate VCQ adapter below accepts only listed keys.
+
 ## vcq adapter for authenticated RDF (V5)
 
 zkp-14.6 adds the optional `vcq-authenticated` host feature (off by

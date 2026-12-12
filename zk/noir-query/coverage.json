@@ -230,6 +230,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "issuer-claim-join",
         "join-shared-variable",
         "repeated-variable-no-match"
       ],
@@ -1149,6 +1150,10 @@
   "cases": [
     {
       "id": "bgp-projection-bag",
+      "status": "passing"
+    },
+    {
+      "id": "issuer-claim-join",
       "status": "passing"
     },
     {

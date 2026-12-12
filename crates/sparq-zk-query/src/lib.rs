@@ -13,6 +13,7 @@ pub mod closed_arith;
 pub mod driver;
 pub mod envelope_policy;
 pub mod interp;
+pub mod issuer_policy;
 pub mod interp_closed_group;
 mod interp_closed_group_plan;
 pub mod interp_closed_order;

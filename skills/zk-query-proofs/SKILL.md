@@ -66,7 +66,8 @@ original challenge once. It has no backend, interoperable wire encoding, transpo
 hash or other cryptography, ships no production challenge store, proves no cryptographic claim,
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
-cover portable planning, canonical envelope policy, verifier-selected capacities,
+cover portable planning, [issuer policy](references/query-method-contracts.md#issuer-policy)
+(`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
 credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
@@ -77,6 +78,8 @@ remains native. The [closed graph fixture adapter](references/query-method-contr
 documents canonical fixture ordering, per-table bounds and the current integration
 boundary. Source generation, interpreter checks, circuit execution and proof
 verification have separate evidence requirements.
+Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The separate V5
+zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
 The [Lean operator model](../../formal/zk-sparql-lean/README.md) proves bag semantics
 for a hand-written fragment and lists the assumptions for relating it to Noir.
 The Noir query compiler admits bounded property paths. Sequences and alternatives

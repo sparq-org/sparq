@@ -70,3 +70,4 @@ live tests/property_paths.rs::generated_paths_execute_with_bag_set_and_graph_sco
 live tests/property_paths.rs::equal_path_plans_execute_in_both_cache_orders
 live tests/property_paths.rs::authenticated_path_endpoints_feed_the_checked_value_read
 live tests/property_paths.rs::authenticated_paths_use_the_reserved_issuer_graph_only_in_graph_scope
+live tests/proofs.rs::issuer_policies_verify_bound_slots_before_consuming_the_challenge

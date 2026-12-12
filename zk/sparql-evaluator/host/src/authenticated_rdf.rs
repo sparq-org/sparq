@@ -43,6 +43,10 @@
 //! [`verify_with_artifact`]: crate::authenticated_rdf::verify_with_artifact
 //! [`check_query_profile`]: crate::authenticated_rdf::check_query_profile
 
+#[path = "open_issuers.rs"]
+mod open_issuers;
+pub use open_issuers::OpenIssuerRequest;
+
 use crate::v3::CheckedFailure;
 use crate::{AcceptedGuest, Error, Nonces, Presentation, prove_serialized, verify_receipt};
 use serde::{Deserialize, Serialize};

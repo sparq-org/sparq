@@ -26,6 +26,10 @@ vcq:TrustRequirement a rdfs:Class ; rdfs:label "Trust requirement"@en ;
   rdfs:comment "A way of identifying the issuers a verifier trusts."@en .
 vcq:IssuerKeys a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Issuer keys"@en ;
   rdfs:comment "An issuer and its verification methods, given with their public keys."@en .
+vcq:TrustListReference a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trust-list reference"@en ;
+  rdfs:comment "A URL and SHA-256 digest identifying one external issuer list snapshot."@en .
+vcq:OpenIssuers a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Open issuers"@en ;
+  rdfs:comment "Disclose each credential's signing key for the verifier to evaluate after verification."@en .
 vcq:TrustedList a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Trusted list (reserved)"@en ;
   rdfs:comment "Reserved: issuers on an ETSI trusted list or list of trusted entities."@en .
 vcq:FederationTrustAnchor a rdfs:Class ; rdfs:subClassOf vcq:TrustRequirement ; rdfs:label "Federation trust anchor (reserved)"@en ;
@@ -48,7 +52,15 @@ vcq:query a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range xsd:string 
 vcq:inputCommitment a rdf:Property ; rdfs:range sec:multibase ; rdfs:label "input commitment"@en ;
   rdfs:comment "A multibase-encoded dataset commitment."@en .
 vcq:trustedIssuers a rdf:Property ; rdfs:domain vcq:QueryRequest ; rdfs:range vcq:TrustRequirement ; rdfs:label "trusted issuers"@en ;
-  rdfs:comment "A trust requirement; an issuer is trusted if it meets at least one."@en .
+  rdfs:comment "Issuer policy consisting of listed keys, one trust-list reference or one open requirement."@en .
+vcq:trustListUrl a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:label "Trust-list URL"@en ;
+  rdfs:comment "The HTTP or HTTPS URL of an issuer list."@en .
+vcq:trustListDigest a rdf:Property ; rdfs:domain vcq:TrustListReference ; rdfs:range sec:multibase ; rdfs:label "Trust-list digest"@en ;
+  rdfs:comment "SHA-256 of the exact list bytes."@en .
+vcq:trustListContent a rdf:Property ; rdfs:domain vcq:QueryAnswerPresentation ; rdfs:range sec:multibase ; rdfs:label "Trust-list content"@en ;
+  rdfs:comment "The bytes of the snapshot identified by the verifier's trust-list reference."@en .
+vcq:credentialIndex a rdf:Property ; rdfs:range xsd:nonNegativeInteger ; rdfs:label "Credential index"@en ;
+  rdfs:comment "Zero-based position of an open issuer disclosure in the proof method's credential order."@en .
 vcq:issuer a rdf:Property ; rdfs:domain vcq:TrustRequirement ; rdfs:label "issuer"@en ;
   rdfs:comment "The issuer a trust requirement names."@en .
 vcq:signatureMode a rdf:Property ; rdfs:range vcq:SignatureMode ; rdfs:label "signature mode"@en ;
