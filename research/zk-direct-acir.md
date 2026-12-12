@@ -219,7 +219,6 @@ measurements, per-case summaries and refusal reasons outside the repository.
 Development runs share a cloud container. Performance conclusions require repeated
 paired observations under comparable load. No unmeasured plan inherits a timing claim.
 
-
 ## Reproducing a comparison
 
 Build the release example as described in the [crate README](../crates/sparq-zk-acir/README.md).
