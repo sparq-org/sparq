@@ -48,7 +48,8 @@ All invoked as `sparq-cli <subcommand> <args...>`:
 - `ingest <file[.gz|.bz2|.zst]> [parse|intern|full] [max_millions]` — streaming-throughput experiment over N-Triples: `parse` (decompress+parse+count), `intern` (+dictionary), `full` (+build indexes). Reports triples/s.
 - `bench <data-file> <format> <queries-dir> [iters=5] [count|materialize|json]` — load once, run every `*.rq` in the dir (sorted) `iters` times, print TSV `<name>\t<rows>\t<min_micros>`. Mode default `materialize`. `--json <results.json>` (also on `bench-mmap`) additionally writes the per-query `name`/`rows`/`min_micros` results as a JSON document; stdout is unchanged.
 - `memstat <data-file> <format> [compressed]` *(sq-7d3dj.32)* prints `name<TAB>value` lines. The trailing `compressed` or `SPARQ_STORE_PROFILE=compressed` applies `Graph::into_compressed` once before reporting. Check `mode` for the selected layout.
-  - `heap_b_per_triple` estimates storage owned by the graph. The breakdown reports dictionary, permutation indexes and the remainder (including literal caches). It excludes temporary buffers and allocator overhead.
+  - `triples` counts only the default graph. Every per-triple field divides by this count, using one when the default graph is empty.
+  - `heap_b_per_triple` estimates the default graph's dictionary, permutation indexes and literal caches. The estimate includes the named-graph lookup index but excludes the named graphs' own stores and dictionaries, temporary buffers and allocator overhead. Process RSS includes resident memory for named graphs, so use a single default graph for RSS-to-heap comparisons.
   - `rss_b_per_triple` uses the whole process's resident memory after load. The default CLI asks mimalloc to release idle pages once after the shared in-memory build, including any compression. `load_s` includes this call. Builds without `mimalloc` leave reclamation to the system allocator. Partially used pages, worker heaps and other process memory can keep RSS above the graph estimate.
   - `hwm_b_per_triple` uses the process high-water mark. Allow room for parallel parsing, radix sort scratch and, during compression, the raw indexes. Returning pages after the build cannot lower that peak.
   - For comparisons, run each mode in a fresh process on the same input with the same worker count and allocator settings. Linux supplies `VmRSS` and `VmHWM` via `/proc/self/status`. Zero means unavailable when these counters cannot be read. Both vary by host and run. See `scripts/bench/bytes-per-triple.sh` for the at-scale benchmark.
@@ -207,6 +208,10 @@ The `reserved_output_refusal_leaves_the_store_untouched` unit test uses
 `SPARQ_TEST_RESERVED_OUTPUT` (unset by default) to pass its output path to a child
 test process. This variable exists only in the test harness; setting it makes that
 child exercise the output refusal guard.
+
+The post-load test passes its fixture path to child processes via `SPARQ_TEST_POST_LOAD`
+(unset by default). It uses the test runner's `--nocapture` flag to check the modes
+printed by `memstat` with and without a profile override.
 
 ## See also
 

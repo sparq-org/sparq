@@ -1825,6 +1825,8 @@ fn apply_store_profile(g: sparq_core::Graph, profile: StoreProfile) -> sparq_cor
         StoreProfile::Raw => g,
         StoreProfile::Compressed => g.into_compressed(),
     };
+    #[cfg(test)]
+    post_load_tests::profile_ready(&graph);
     // Radix scratch drops at the end of each sort. Let mimalloc reuse those
     // pages during the build, then request a purge after any compression
     // has also released the raw indexes. Callers time this as part of load.
@@ -1993,26 +1995,85 @@ fn cmd_memstat(args: &[String]) {
 #[cfg(test)]
 mod post_load_tests {
     use super::*;
+    use std::cell::RefCell;
 
-    // Observe the real collection on this test's thread. RSS and page return
-    // depend on the OS and allocator settings, so neither is a test oracle.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Event {
+        Ready(StoreProfile),
+        #[cfg(feature = "mimalloc")]
+        Collected,
+        Sampled,
+    }
+
+    // Observe the real operations in order without relying on volatile RSS values.
     thread_local! {
-        static COLLECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(event: Event) {
+        EVENTS.with_borrow_mut(|events| events.push(event));
+    }
+
+    pub(super) fn profile_ready(graph: &sparq_core::Graph) {
+        // A fresh store has no overlay. Raw scans borrow the index, while
+        // compressed scans must decode the rows into an owned buffer.
+        let profile = match graph.store().scan(&[None; 3]).rows {
+            std::borrow::Cow::Borrowed(_) => StoreProfile::Raw,
+            std::borrow::Cow::Owned(_) => StoreProfile::Compressed,
+        };
+        record(Event::Ready(profile));
     }
 
     #[cfg(feature = "mimalloc")]
     pub(super) fn mi_collect(force: bool) {
         assert!(force);
         super::mi_collect(force);
-        COLLECTIONS.set(COLLECTIONS.get() + 1);
+        record(Event::Collected);
+    }
+
+    fn check_loads(file: &str) {
+        let profile = match std::env::var("SPARQ_STORE_PROFILE").as_deref() {
+            Err(std::env::VarError::NotPresent) => StoreProfile::Raw,
+            Ok("compressed") => StoreProfile::Compressed,
+            other => panic!("unexpected child profile {other:?}"),
+        };
+        let mut expected = vec![Event::Ready(profile)];
+        #[cfg(feature = "mimalloc")]
+        expected.push(Event::Collected);
+
+        let graph = load_quiet(file, "ntriples");
+        assert_eq!(EVENTS.take(), expected, "query load");
+        let data = std::fs::read_to_string(file).unwrap();
+        let rows = data.lines().map(str::to_owned).collect();
+        assert_eq!(diff_triples(&graph), rows);
+        assert_eq!(graph.len(), rows.len());
+
+        let mut args = vec![
+            String::new(),
+            "memstat".into(),
+            file.into(),
+            "ntriples".into(),
+        ];
+        expected.push(Event::Sampled);
+        cmd_memstat(&args);
+        assert_eq!(EVENTS.take(), expected, "memstat");
+
+        args.push("compressed".into());
+        expected[0] = Event::Ready(StoreProfile::Compressed);
+        cmd_memstat(&args);
+        assert_eq!(EVENTS.take(), expected, "memstat with positional override");
     }
 
     #[test]
     fn loads_collect_once_with_mimalloc_and_preserve_every_triple() {
         use std::fmt::Write;
+        const CHILD: &str = "SPARQ_TEST_POST_LOAD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            return check_loads(path.to_str().unwrap());
+        }
+
         let path = std::env::temp_dir().join(format!("sparq-post-load-{}.nt", std::process::id()));
         let mut data = String::new();
-        let mut rows = std::collections::BTreeSet::new();
         let mut state = 0x5eed_u32;
         for i in 0..8192 {
             state = state.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -2023,42 +2084,34 @@ mod post_load_tests {
                 state >> 28
             );
             writeln!(data, "{line}").unwrap();
-            rows.insert(line);
         }
         std::fs::write(&path, data).unwrap();
-        let file = path.to_str().unwrap();
-        let expected = usize::from(cfg!(feature = "mimalloc"));
-        for compressed in [false, true] {
-            let graph = if compressed {
-                apply_store_profile(load_quiet_raw(file, "ntriples"), StoreProfile::Compressed)
+        let results = ["raw", "compressed"].map(|mode| {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args([
+                "--exact",
+                "post_load_tests::loads_collect_once_with_mimalloc_and_preserve_every_triple",
+                "--nocapture",
+            ]);
+            child.env(CHILD, &path);
+            if mode == "raw" {
+                child.env_remove("SPARQ_STORE_PROFILE");
             } else {
-                load_quiet(file, "ntriples")
-            };
-            assert_eq!(
-                COLLECTIONS.replace(0),
-                expected,
-                "query load, compressed={compressed}"
-            );
-            assert_eq!(diff_triples(&graph), rows);
-            assert_eq!(graph.len(), rows.len());
-
-            let mut args = vec![
-                String::new(),
-                "memstat".into(),
-                file.into(),
-                "ntriples".into(),
-            ];
-            if compressed {
-                args.push("compressed".into());
+                child.env("SPARQ_STORE_PROFILE", mode);
             }
-            cmd_memstat(&args);
-            assert_eq!(
-                COLLECTIONS.replace(0),
-                expected,
-                "memstat, compressed={compressed}"
-            );
-        }
+            (mode, child.output())
+        });
         std::fs::remove_file(path).unwrap();
+        for (mode, result) in results {
+            let output = result.unwrap();
+            assert!(output.status.success(), "{mode} child failed: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let modes: Vec<_> = stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("mode\t"))
+                .collect();
+            assert_eq!(modes, [mode, "compressed"]);
+        }
     }
 }
 
@@ -2066,6 +2119,8 @@ mod post_load_tests {
 /// bytes from Linux `/proc/self/status`. Returns `(0, 0)` where the file is unavailable
 /// (non-Linux), so `memstat`'s deterministic heap lines still work there.
 fn proc_vm_bytes() -> (u64, u64) {
+    #[cfg(test)]
+    post_load_tests::record(post_load_tests::Event::Sampled);
     let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
         return (0, 0);
     };
