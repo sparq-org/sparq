@@ -2,7 +2,7 @@ use super::*;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     materialise_select(graph, &local, bindings)
 }
 
@@ -73,6 +73,41 @@ fn materialise_select(
     let rows: Vec<Vec<Option<Term>>> = sequential();
     budget::check(bindings.rows.len())?;
     Ok(QueryResult { vars: out_vars, rows })
+}
+
+/// Only the root can prove the BGP has no surrounding slice, filter, VALUES
+/// or expression. Recursive modifier and seeded evaluations keep their plans.
+fn select_bindings(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    pattern: &GraphPattern,
+) -> Result<Bindings, String> {
+    #[cfg(feature = "dp-planner")]
+    if let GraphPattern::Project { inner, variables } = pattern {
+        if let GraphPattern::Bgp { patterns } = inner.as_ref() {
+            if plain_dp_candidate(patterns) {
+                let b = eval_flat_binary_inner::<false>(graph, patterns, &[], &[], None, None, true)?
+                    .unwrap_or_else(|| Bindings::unsorted(collect_vars(patterns), vec![]));
+                return Ok(project_bindings(b, variables));
+            }
+        }
+    }
+    eval_modified(graph, local, pattern)
+}
+
+#[cfg(feature = "dp-planner")]
+fn plain_dp_candidate(patterns: &[TriplePattern]) -> bool {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return false;
+    }
+    (3..=crate::dp::MAX_PATTERNS).contains(&patterns.len())
+        && crate::dp::active().is_some_and(|cfg| cfg.max_subgraphs > 0)
+        && !budget::active()
+        && !trace::enabled()
+        && !view::default_is_empty()
+        && !patterns.iter().any(has_quoted_triple_term)
+        && bgp_uses_binary(patterns)
 }
 
 /// Map `rows` through `materialise`, re-checking the installed budget's deadline and
@@ -422,7 +457,7 @@ pub fn eval_select_json_emit(
         return Ok(());
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
 
     let out_vars: Vec<&Variable> = bindings.vars.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).collect();
@@ -623,7 +658,7 @@ pub fn count_select(graph: &Graph, pattern: &GraphPattern) -> Result<usize, Stri
         return Ok(n);
     }
     let mut local = LocalVocab::for_dataset(graph);
-    let bindings = eval_modified(graph, &mut local, pattern)?;
+    let bindings = select_bindings(graph, &mut local, pattern)?;
     budget::check(bindings.rows.len())?; // final gate (see eval_select)
     Ok(bindings.rows.len())
 }

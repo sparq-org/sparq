@@ -27,19 +27,16 @@
 //!    chosen so that whenever the engine's own evaluator ([`equal_expr`]) would
 //!    return TRUE for a pair, the two keys are EQUAL. Per term class:
 //!    IRIs / blank nodes / unknown-datatype / ill-formed literals can only be
-//!    `=`-TRUE via term identity → keyed by dictionary id; numeric literals are
-//!    `=`-TRUE only when their cached `f64` values agree (mirrors `eval_numeric`,
-//!    which the evaluator's numeric fast path uses) → keyed by the canonicalised
-//!    `f64` bits from the SAME `Graph::numeric_value` cache (`-0.0` folded into
-//!    `+0.0`); `xsd:string` by the dictionary id of its value; language-tagged literals by
-//!    (lowercased tag, value); well-formed `xsd:boolean` by parsed value. Rows
+//!    `=`-TRUE via term identity → keyed by dictionary id. Plain literals and
+//!    explicit `xsd:string` literals with the same value share a dictionary id,
+//!    which serves as their join key. Keyable numeric operands use canonicalised
+//!    `f64` bits (`-0.0` folded into `+0.0`), even for decimals excluded from
+//!    the comparison cache. Language-tagged literals use (lowercased tag, value)
+//!    and well-formed `xsd:boolean` literals use their parsed value. Rows
 //!    with no provable key — local-vocab ids, RDF 1.2 triple terms,
 //!    value-comparable temporals (`xsd:dateTime`/`dateTimeStamp`/`date`, where
-//!    different lexicals can denote one instant), and numeric-DATATYPE literals
-//!    that missed the numeric cache (as of sq-6b1lj the cache acceptance ⟺
-//!    `Num::of_literal`, so a miss is a genuinely ill-formed-for-datatype lexical
-//!    the exact evaluator also type-errors — `Hard` defers to it) — fall into a
-//!    [`JKey::Hard`]
+//!    different lexicals can denote one instant), floats, NaN, invalid numeric
+//!    lexicals and values beyond arithmetic capacity — fall into a [`JKey::Hard`]
 //!    class that is paired by running the EXACT evaluator (`equal_expr`) against
 //!    every row of the other side: exactly today's semantics for those rows.
 //! 2. **False positives are rechecked** — the pass NEVER consumes the FILTER: the
@@ -398,8 +395,8 @@ enum JKey {
     /// Term identity is the only TRUE route (IRI, blank node, string, unknown/ill-formed
     /// literal classes): the dictionary id.
     Term(Id),
-    /// Numeric literal: canonicalised bits of the SAME `f64` the evaluator's
-    /// numeric fast path compares (`Graph::numeric_value`; `-0.0` folded to `+0.0`).
+    /// Canonicalised floating image for candidate selection. The residual
+    /// FILTER rechecks numeric equality, including decimal collisions.
     Num(u64),
     /// Language-tagged literal: (lowercased tag, value) — tags compare
     /// case-insensitively.
@@ -478,8 +475,14 @@ fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey 
             _ => JKey::Term(id),
         };
     }
-    // Numeric cache misses include invalid lexicals, NaN and representation
-    // limits. Leave those to the exact evaluator, even for identical terms.
+    // A rounded decimal can still select a superset of candidates. This path
+    // serves both stored values and constants, and never decides equality.
+    if datatype == xsd::DECIMAL.as_str() {
+        if let Some(image) = sparq_core::numeric_literal_f64(value, datatype) {
+            return numeric_key(image);
+        }
+    }
+    // Leave invalid lexicals, NaN and values beyond capacity to the evaluator.
     if is_numeric_datatype(datatype) {
         return JKey::Hard;
     }

@@ -61,6 +61,25 @@ fn numeric_fold_skips_unbound_and_non_numeric_while_count_keeps_rows() {
 }
 
 #[test]
+fn window_average_includes_uncached_decimals() {
+    let tiny = format!("0.{}1", "0".repeat(324));
+    let decimal = oxrdf::vocab::xsd::DECIMAL;
+    assert_eq!(
+        sparq_core::numeric_cache_value(&tiny, decimal.as_str()),
+        None
+    );
+    let window = result(
+        &["x"],
+        vec![
+            vec![number(4)],
+            vec![Some(Literal::new_typed_literal(tiny, decimal).into())],
+            vec![Some(Literal::from(f64::NAN).into())],
+        ],
+    );
+    assert_eq!(window_aggregate(&window, "x", Agg::Avg), Some(2.0));
+}
+
+#[test]
 fn absent_variable_returns_none_for_every_aggregate() {
     let window = result(&["x"], vec![vec![number(1)]]);
 

@@ -16,15 +16,13 @@
 //! patterns that do not share a variable, so on shapes where greedy mis-orders it
 //! finds a provably `Cout`-optimal tree.
 //!
-//! ## Order-only; result-equivalent
+//! ## Execution
 //!
-//! A BGP is a conjunctive natural join, which is commutative and associative on
-//! multisets, so **every** join tree over the same patterns yields the **same**
-//! bindings. The DP therefore only changes the *order* (and shape) in which the
-//! executor joins — never the answer. Cost is seeded from the same
-//! index-range/characteristic-set cardinality estimator the greedy planner uses
-//! (`Prepared::est` + `pattern_var_ndv`), so the two planners consume identical
-//! statistics.
+//! For an unbudgeted SELECT projection over a plain BGP with one key at
+//! each split and no repeated slots, the executor can use ordered scans,
+//! index bind joins and optional semijoin filters. Other DP plans retain
+//! full leaf scans and generic natural joins. Both execute the same winning
+//! splits and preserve the solution multiset.
 //!
 //! ## Bounded blow-up: greedy fallback above a budget
 //!
@@ -67,7 +65,7 @@ const DEFAULT_MAX_SUBGRAPHS: usize = 4096;
 /// Pattern-count ceiling: the join graph is a `u64` bitset over patterns, and beyond
 /// this the budget would trip first anyway. A BGP with more patterns than this is
 /// planned greedily.
-const MAX_PATTERNS: usize = 63;
+pub(crate) const MAX_PATTERNS: usize = 63;
 
 /// Multiplier that derives the csg/cmp **pair** budget from `max_subgraphs`. The
 /// connected-subgraph count (the DP-table size) bounds `max_subgraphs`, but the number
@@ -153,7 +151,7 @@ pub(crate) fn active() -> Option<DpConfig> {
 /// Runs `f` with the DP join-order planner installed at the default subgraph budget:
 /// every BGP the closure evaluates on this thread is planned by the DPccp enumerator
 /// when it fits the budget and is connected, and by greedy GOO otherwise. The result
-/// of any query is identical to the greedy default — only join order changes.
+/// multiset of a BGP is independent of the chosen join order.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
 /// compatibility and explicit scoped-override semantics.
