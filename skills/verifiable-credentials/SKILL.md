@@ -189,6 +189,7 @@ expect, nor credential status. Check those yourself on `VerifiedProof::config`.
 
 ## See also
 
+- [`zk-answers`](../zk-answers/SKILL.md) — compare full Ed25519 disclosure with a detached P-256 `ecdsa-sd-2023` profile. Research grade and externally unaudited.
 - [`zk-query-proofs`](../zk-query-proofs/SKILL.md) — the zero-knowledge / selective-disclosure complement (in-circuit, `nargo`/`bb`).
 - [`rdf-canon`](../rdf-canon/SKILL.md) — the RDFC-1.0 canonical unit the proof binds to.
 - [`prov-lineage`](../prov-lineage/SKILL.md) — W3C PROV-O lineage for derived graphs.
