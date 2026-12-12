@@ -514,6 +514,16 @@ pub fn eval_select_json_emit(
     Ok(())
 }
 
+/// The modifier spine used by both ASK execution and plan replay.
+pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        // Proof markers reference the original tree.
+        return pattern.clone();
+    }
+    ask_simplify(pattern)
+}
+
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
@@ -522,13 +532,7 @@ pub fn eval_select_json_emit(
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
-    // Fail-closed: an armed zk-trace recorder keeps the ORIGINAL plan (its operator
-    // markers reference the unsimplified tree; every capped path below already
-    // declines while recording, so the recorded evaluation is the full one).
-    #[cfg(feature = "zk")]
-    let simplified = if crate::zk::enabled() { pattern.clone() } else { ask_simplify(pattern) };
-    #[cfg(not(feature = "zk"))]
-    let simplified = ask_simplify(pattern);
+    let simplified = ask_plan(pattern);
     // Exact-count fast path (a single-pattern BGP answers from the index).
     if let Some(n) = try_count(graph, &simplified) {
         budget::check(0)?;

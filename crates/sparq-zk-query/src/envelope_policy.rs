@@ -239,6 +239,20 @@ impl PublicPolicy {
 /// Derive roots, depths, flags and canonical zero values from stored policy input.
 /// This function does not accept roots or flags chosen by a presentation.
 pub fn derive(input: &PolicyInput) -> Result<PublicPolicy, Error> {
+    let trust = input
+        .trust_members
+        .iter()
+        .map(trust_member_digest)
+        .collect::<Result<Vec<_>, _>>()?;
+    let issuer = canonical_set_root(&trust)?;
+    derive_with_root(input, issuer.root, issuer.depth)
+}
+
+pub(crate) fn derive_with_root(
+    input: &PolicyInput,
+    issuer_root: Word,
+    issuer_depth: u32,
+) -> Result<PublicPolicy, Error> {
     if [input.validity_time, input.earliest_created]
         .into_iter()
         .flatten()
@@ -246,15 +260,9 @@ pub fn derive(input: &PolicyInput) -> Result<PublicPolicy, Error> {
     {
         return Err(Error::Invalid("envelope instant range".into()));
     }
-    let trust = input
-        .trust_members
-        .iter()
-        .map(trust_member_digest)
-        .collect::<Result<Vec<_>, _>>()?;
-    let issuer = canonical_set_root(&trust)?;
     let mut policy = PublicPolicy {
-        issuer_root: issuer.root,
-        issuer_depth: issuer.depth,
+        issuer_root,
+        issuer_depth,
         holder_required: input.holder_binding.is_some(),
         holder_issuers_present: false,
         holder_issuer_count: 0,
