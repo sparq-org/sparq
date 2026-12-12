@@ -2,11 +2,11 @@
 
 
 [RDF/JS](https://rdf.js.org/)-style bindings for **sparq**, a Rust RDF
-triplestore + SPARQL engine compiled to WebAssembly. One compact wasm artifact,
-one tiny runtime npm dependency ([`fzstd`](https://www.npmjs.com/package/fzstd),
-dynamically imported only when ingesting zstd); works in Node ≥ 18 and the
-browser. (The wasm bundle bytes are tracked per-commit on the perf dashboard,
-<https://sparq.jeswr.org/dev/bench>.)
+triplestore + SPARQL engine compiled to WebAssembly. The package ships browser
+and Node builds and loads its only runtime dependency
+([`fzstd`](https://www.npmjs.com/package/fzstd)) only when ingesting zstd.
+It works in Node ≥ 18 and the browser. The [benchmarks dashboard](https://sparq.jeswr.org/dev/bench)
+tracks the lean Cargo build separately.
 
 - Dictionary-encoded in-memory store (optionally block-compressed: substantially
   less index memory for a bounded scan cost).
@@ -113,17 +113,16 @@ the engine actually landed:
 node -e "import('@sparq-org/sparq').then(m=>m.SparqStore.fromString('<a> <b> <c> .','ntriples')).then(s=>{s.free?.();console.log('ok')})"
 ```
 
-Maintainers run the publish guardrail this repo gates on — `npm run
-check:package` — which proves `prepare` is wired, the `files` allowlist is
-intact, and the packed tarball actually ships `dist/` + `wasm/*_bg.wasm`.
+`npm run check:package` verifies the install hook and packed files. It also
+runs the same bundle test as `npm test`. Each default engine in `wasm/` and
+`wasm-node/` must fit the Solid Suite SDK budget with headroom, both raw
+and gzipped. Run `node --test test/wasm-budget.test.mjs` after `npm run build`
+to check just these files.
 
-The default build (and the published bundle) ships with `--features shacl` so
-`SparqStore.validate` works out of the box. SHACL is not free in the wasm
-binary — it pulls in the SHACL engine + `regex` + the SPARQL query path for
-`sh:sparql`, which roughly **doubles** the `.wasm` (measured ~1.21 MiB → ~2.19
-MiB, +~1.0 MiB / +85%, before gzip). If you do not need validation and bundle
-size matters, build the lean variant — `npm run build:wasm:lean` — which omits
-SHACL entirely (`SparqStore.validate` then throws a clear error if called).
+The default builds optimise JSON-LD, SHACL and pattern parsing for size.
+`SparqStore.validate` and `Store.loadJsonLdWithContexts` work out of the box.
+For a smaller browser build, `npm run build:wasm:lean` omits these optional
+features. Calling `SparqStore.validate` then throws a clear error.
 
 ### CommonJS (`require`) consumers
 
