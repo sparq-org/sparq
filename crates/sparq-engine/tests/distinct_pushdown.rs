@@ -788,7 +788,9 @@ mod incidence {
         load(&ttl)
     }
 
-    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
+    // Check both incidence settings against the full join and report whether the
+    // exact block scan completed. Leave the enabled run's diagnostics for callers.
+    fn check_conditioned_results(g: &Graph, body: &str, predicates: &[&str]) -> bool {
         let q = format!("SELECT DISTINCT ?predicate WHERE {{ {body} }}");
         let mut expected: Table = predicates
             .iter()
@@ -816,7 +818,11 @@ mod incidence {
         );
         // A branch may prune before a later UNION branch declines the entire pushdown.
         assert_eq!(distinct_pushdown_testing::stats().0, exact_fired);
+        exact_fired
+    }
 
+    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
+        let exact_fired = check_conditioned_results(g, body, predicates);
         // A bound object needs OPS for blocks and OSP for incidence. A bound
         // subject needs SPO and SOP respectively. Compact indexes lack OPS and SOP.
         let (built, skipped) = anchor_incidence_testing::stats();
@@ -833,6 +839,47 @@ mod incidence {
         } else {
             assert_eq!((built, skipped), (false, 0), "incidence must decline");
         }
+    }
+
+    #[test]
+    fn reopened_compact_store_preserves_base_and_overlay_predicates() {
+        let root = std::env::temp_dir().join(format!(
+            "sparq-incidence-{}",
+            oxrdf::BlankNode::default().as_str()
+        ));
+        let graph = conditioned_dataset();
+        let object = "?person rdf:type foaf:Person . ?person ?predicate ex:target";
+        let subject = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        for compressed in [false, true] {
+            let dir = root.join(if compressed { "compressed" } else { "raw" });
+            if compressed {
+                graph.save_compressed(&dir).unwrap();
+            } else {
+                graph.save(&dir).unwrap();
+            }
+            // Reproduce the compact writer's empty permutation files even when
+            // this test binary has all six orders compiled in.
+            for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+                std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+            }
+            let base = Graph::open(&dir).unwrap();
+            // Missing OPS forces a full join. Missing SOP only disables incidence
+            // because SPO still supports the exact subject-bound block scan.
+            assert!(!check_conditioned_results(&base, object, &["hit"]));
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
+            assert!(check_conditioned_results(&base, subject, &["incomingHit"]));
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
+
+            let mut fork = base.fork();
+            sparq_engine::update_in_place(
+                &mut fork,
+                &format!("{PFX}INSERT DATA {{ ex:p4 ex:new ex:target }}"),
+            )
+            .unwrap();
+            assert!(fork.store().has_overlay());
+            assert!(!check_conditioned_results(&fork, object, &["hit", "new"]));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

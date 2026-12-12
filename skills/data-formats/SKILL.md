@@ -449,6 +449,11 @@ let g = sparq_core::Graph::open(Path::new("/data/idx"))?;   // query with indexe
 On open, small persisted dictionary, cache and permutation files use owned memory;
 larger files remain mapped. This read choice leaves the stored format unchanged.
 
+A six-index build can open raw or compressed images written with `compact-index`.
+For a nonempty compact base, `g.store().scan_perm` returns `None` for SOP, PSO
+and OPS, even on a fork with pending updates. Use `scan` for any matching order
+or check `scan_sorted`'s returned `perm` before relying on a particular sort order.
+
 `g.is_directory_backed()` is `true` for a graph opened this way, or one holding a named graph
 opened this way (updates are written through to the directory), and `false` for a wholly
 in-memory graph or without the `mmap` feature.
