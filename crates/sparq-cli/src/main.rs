@@ -2173,7 +2173,8 @@ mod post_load_tests {
             let line = "<urn:s> <urn:p> <urn:o> .\n";
             let long = format!("<urn:s> <urn:p> \"{}\" .\n", "x".repeat(300_000));
             let cases = [
-                (line.to_owned(), false),
+                // Slightly larger than the decoded q05a fixture, still below the purge limit.
+                (line.repeat(9_000), false),
                 (line.repeat(16_384), true),
                 (long, true),
             ];
