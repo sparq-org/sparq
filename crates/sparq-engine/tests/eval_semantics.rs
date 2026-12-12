@@ -1272,26 +1272,15 @@ mod numeric_raw_whitespace_consistency {
 ///     xsd:decimal`) is a type error on ALL of `=`/`<`/`>` (the
 ///     cache no longer over-includes it on the sargable `=`/`<` fast path).
 ///
-/// Method: each case runs against a graph WITH the fast path (sargable numeric pushdown
-/// enabled) and a graph carrying a high-precision decimal that DISABLES sargable numeric
-/// pushdown (`Graph::has_high_precision_decimal` → the exact general comparison path), and
-/// asserts identical results against the validated lexical/value expectations.
+/// BIND keeps the comparison outside the pattern scan even when every stored
+/// numeric is eligible for scan-local comparison.
 mod numeric_fast_slow_path_agreement {
     use super::*;
 
-    /// Build a one-triple graph `ex:s ex:v <object>`; when `force_slow`, also add a
-    /// high-precision decimal object on a DIFFERENT subject/predicate so
-    /// `has_high_precision_decimal()` is true (which makes `extract_sargable` decline the
-    /// numeric fast path) WITHOUT changing the `ex:s ex:v ?o` row under test.
-    fn graph_with(object: &str, force_slow: bool) -> Graph {
-        let mut ttl = String::from(
-            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n@prefix ex: <http://ex/> .\n",
+    fn graph_with(object: &str) -> Graph {
+        let ttl = format!(
+            "@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n<http://ex/s> <http://ex/v> {object} ."
         );
-        ttl.push_str(&format!("ex:s ex:v {} .\n", object));
-        if force_slow {
-            // 19 significant digits > 15 → high-precision decimal → sargable numeric declined.
-            ttl.push_str("ex:hp ex:w \"1.000000000000000001\"^^xsd:decimal .\n");
-        }
         Graph::load_str(&ttl, "turtle").unwrap()
     }
 
@@ -1299,8 +1288,10 @@ mod numeric_fast_slow_path_agreement {
     /// and slow paths; asserts they agree, then returns the (agreed) row count.
     fn filter_rows(object: &str, filter: &str) -> usize {
         let q = format!("SELECT ?s WHERE {{ ?s <http://ex/v> ?o FILTER({filter}) }}");
-        let fast = query(&graph_with(object, false), &q).unwrap().rows.len();
-        let slow = query(&graph_with(object, true), &q).unwrap().rows.len();
+        let bind = format!("SELECT ?s WHERE {{ ?s <http://ex/v> ?o BIND(({filter}) AS ?ok) FILTER(?ok) }}");
+        let g = graph_with(object);
+        let fast = query(&g, &q).unwrap().rows.len();
+        let slow = query(&g, &bind).unwrap().rows.len();
         assert_eq!(
             fast, slow,
             "fast-path vs slow-path disagree for object {} filter {}: fast={} slow={}",
@@ -1371,7 +1362,7 @@ mod numeric_fast_slow_path_agreement {
             assert_eq!(filter_rows(obj, "?o = 100"), 0, "{obj} = … excluded ({why})");
             // BOUND(?o) remains true independently of numeric validity or capacity.
             let bound = query(
-                &graph_with(obj, false),
+                &graph_with(obj),
                 "SELECT ?s WHERE { ?s <http://ex/v> ?o FILTER(BOUND(?o)) }",
             )
             .unwrap();
@@ -1440,7 +1431,7 @@ mod numeric_fast_slow_path_agreement {
     /// excludes it (integer "1.5" is a type error).
     #[test]
     fn mutation_witness_datatype_aware_cache_excludes_integer_fraction() {
-        let g = graph_with("\"1.5\"^^xsd:integer", false);
+        let g = graph_with("\"1.5\"^^xsd:integer");
         let r = query(
             &g,
             "SELECT ?s WHERE { ?s <http://ex/v> ?o FILTER(?o = 1.5) }",

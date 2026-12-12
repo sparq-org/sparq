@@ -584,7 +584,7 @@ fn filtered_object_runs_decline_compression_and_pending_updates() {
             &[Some(subject), None, Some(key)],
             0,
             2,
-            Some((2, ScanCmp::Num(NumCmp::Lt(30.0)))),
+            Some((2, ScanCmp::Num(NumCmp::double(CmpOp::Lt, 30.0)))),
         )
         .unwrap();
         assert_eq!(take_observed(), (1, scans));
