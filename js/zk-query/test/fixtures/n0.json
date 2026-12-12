@@ -133,8 +133,8 @@
       "rowsPerTable": 8
     },
     "name": "distinct",
-    "packageName": "query_f185267b1a6e6661d7fd6d04d3b6af703210944161f844d2d47662286d5c81d9",
-    "planHash": "f185267b1a6e6661d7fd6d04d3b6af703210944161f844d2d47662286d5c81d9",
+    "packageName": "query_6e23932941744d9cf3723f3507aaba52496f2dce2d642437b6e9e0162d9bccc6",
+    "planHash": "6e23932941744d9cf3723f3507aaba52496f2dce2d642437b6e9e0162d9bccc6",
     "query": "SELECT DISTINCT ?p WHERE {?s ?p ?o}",
     "sources": [
       "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n<urn:a> <urn:p> \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:b> <urn:p> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"

@@ -8147,9 +8147,14 @@ impl Wal {
         Self::write_frame(&mut open_log(&path)?, &path, &buf)
     }
 
+    fn record_count(inserts: usize, deletes: usize) -> std::io::Result<u32> {
+        // Keep the exact total for the diagnostic even when it exceeds usize.
+        let count = inserts as u128 + deletes as u128;
+        u32::try_from(count).map_err(|_| Self::too_big("the record count", count))
+    }
+
     fn frame(inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> std::io::Result<Vec<u8>> {
-        let n_records = u32::try_from(inserts.len() + deletes.len())
-            .map_err(|_| Self::too_big("the record count", inserts.len() + deletes.len()))?;
+        let n_records = Self::record_count(inserts.len(), deletes.len())?;
         let mut body = Vec::new();
         for t in deletes {
             Self::push_record(&mut body, Self::DELETE, t)?;
@@ -8203,7 +8208,7 @@ impl Wal {
     }
 
     /// The error a frame field too large for its `u32` on-disk slot is refused with, UNWRITTEN.
-    fn too_big(what: &str, n: usize) -> std::io::Error {
+    fn too_big(what: &str, n: impl std::fmt::Display) -> std::io::Error {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
@@ -15135,6 +15140,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn wal_record_count_at_and_above_the_encoding_limit() {
+        let max = u32::MAX as usize;
+        assert_eq!(Wal::record_count(max - 2, 2).unwrap(), u32::MAX);
+
+        for (inserts, deletes, total) in [
+            (max - 2, 3, u128::from(u32::MAX) + 1),
+            (7, usize::MAX, usize::MAX as u128 + 7),
+        ] {
+            let err = Wal::record_count(inserts, deletes).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "WAL batch refused: the record count is {total}, which does not fit \
+                     the on-disk u32 field"
+                )
+            );
+        }
+    }
+
     /// Kill-during-write simulation: a WAL whose trailing BATCH is torn (header, body, or
     /// commit trailer) must replay only the fully-COMMITTED batches and truncate the torn
     /// tail. (review 1593) Each `apply_delta` is one atomic batch frame:
@@ -18103,6 +18130,31 @@ mod tests {
             encode_graph_name(&mut buf, name).unwrap();
         }
         std::fs::write(dir.join(NAMED_MANIFEST), &buf).unwrap();
+    }
+
+    #[cfg(feature = "mmap")]
+    #[test]
+    fn empty_v1_manifest_allocates_slot_zero_and_preserves_the_first_graph() {
+        let root = txn_tmp_dir("empty-v1");
+        let dir = root.join("store");
+        save_named_store(&dir, &[]);
+        write_v1_manifest(&dir, &[]);
+        assert_eq!(dir.join(NAMED_MANIFEST).metadata().unwrap().len(), 12);
+
+        let name = named("first");
+        {
+            let mut g = Graph::open(&dir).unwrap();
+            assert!(g.named().is_empty());
+            let i = g.ensure_named(&name).unwrap();
+            g.apply_delta_to_named(i, &[one_triple()], &[]).unwrap();
+        }
+        let reopened = Graph::open(&dir).unwrap();
+        assert_eq!(declared_manifest_slots(&dir), [0]);
+        let child = reopened.named_graph(&name).unwrap();
+        let [s, p, o] = one_triple().map(|term| term.to_string());
+        assert_eq!(dump_terms(child), [(s, p, o)]);
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "mmap")]

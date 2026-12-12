@@ -192,6 +192,7 @@ impl TermDefinition {
 /// definitions (JSON-LD 1.1 API §3.1). Construct one with [`ActiveContext::new`] and fold
 /// contexts into it with [`ActiveContext::process`].
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct ActiveContext {
     // Term → definition. A present key is a defined term (its definition may carry a null
     // IRI mapping, i.e. the term expands to null / is dropped); an absent key means the

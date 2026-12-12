@@ -37,6 +37,47 @@ pub(super) struct Correlation {
     pub(super) kind: CorrKind,
 }
 
+/// OPTIONAL evaluates the condition for every compatible pair. Probing can
+/// reorder pairs and stop on the first match, hiding a later query error.
+/// Check the entire condition, including short-circuit arms and arguments.
+#[derive(Default)]
+struct ProbeCondition {
+    has_extension: bool,
+}
+
+impl crate::algebra_walk::Visitor for ProbeCondition {
+    fn expression(&mut self, e: &Expression) -> bool {
+        use spargebra::algebra::Function as F;
+        let Expression::FunctionCall(f, args) = e else {
+            return !matches!(e, Expression::Exists(_));
+        };
+        match f {
+            // Unary XSD constructors run before registry lookup. With capacity
+            // checks disabled an invalid lexical is a row-level error.
+            F::Custom(iri) if XsdCast::from_iri(iri.as_ref()).is_some() => args.len() == 1,
+            F::Custom(iri) => {
+                // Unknown functions can abort the query. Registered callbacks
+                // can observe candidate order even when they return a row error.
+                self.has_extension = true;
+                functions::lookup(iri.as_str()).is_some()
+            }
+            F::Regex | F::Replace => cfg!(feature = "regex"),
+            F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
+            F::Now => cfg!(not(any(target_arch = "wasm32", target_os = "zkvm"))),
+            // Only builtins handled unconditionally by eval_function_inner.
+            // Volatile and unrecognized calls retain OPTIONAL evaluation.
+            F::Str | F::Lang | F::LangMatches | F::Datatype | F::Iri | F::Abs | F::Ceil
+            | F::Floor | F::Round | F::Concat | F::SubStr | F::StrLen | F::UCase | F::LCase
+            | F::EncodeForUri | F::Contains | F::StrStarts | F::StrEnds | F::StrBefore
+            | F::StrAfter | F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds
+            | F::Timezone | F::Tz | F::StrLang | F::StrDt | F::IsIri | F::IsBlank
+            | F::IsLiteral | F::IsNumeric | F::Triple | F::Subject | F::Predicate | F::Object
+            | F::IsTriple | F::LangDir | F::HasLang | F::HasLangDir | F::StrLangDir => true,
+            _ => false,
+        }
+    }
+}
+
 /// Attempts the correlated theta anti-join for `Filter(!bound(?nb), LeftJoin(A, B, F))`.
 ///
 /// Returns `Ok(Some(result))` when the shape matched AND the path fired (result is
@@ -57,6 +98,21 @@ pub(super) fn try_theta_antijoin(
         return Ok(None);
     };
 
+    // Keep the original OPTIONAL boundary and pattern keys in the scan trace.
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    // Captured operands override row columns. Capacity checks can fail even
+    // for comparisons that an ID probe would skip as definite non-matches.
+    let mut condition = ProbeCondition::default();
+    if !local.correlation.is_empty()
+        || budget::evaluation_capacity_active()
+        || !crate::algebra_walk::all_expr(cond, &mut condition)
+    {
+        return Ok(None);
+    }
+
     // `?nb` must be a right-only anti-join witness: certain in `B` (so the LeftJoin
     // binds it on EVERY match, hence `!bound` selects exactly the non-matches) and
     // ABSENT from `A` (else `!bound(?nb)` is not the anti-join predicate — decline).
@@ -64,6 +120,16 @@ pub(super) fn try_theta_antijoin(
     certain_vars(right, &mut b_certain);
     if !b_certain.contains(&nb) || pattern_has_var(left, &nb) {
         return Ok(None);
+    }
+
+    // Moving a second constraint on the same inner variable to the residual
+    // can group nonadjacent left rows together. A callback can observe that
+    // change in order. Decline before evaluating either side of the OPTIONAL.
+    if condition.has_extension {
+        let mut seen = FxHashSet::default();
+        if seedable_inner_vars(cond, left, &b_certain).any(|v| !seen.insert(v)) {
+            return Ok(None);
+        }
     }
 
     // (sq-7d3dj.30.20) Static early-decline: this path exists ONLY to SEED the
@@ -80,7 +146,7 @@ pub(super) fn try_theta_antijoin(
     // depend on any left ROW), and a decline always yields the identical cold-plan result, so it
     // is BAG-RESULT-EQUIVALENT to the feature-off build. OPT-IN; when off, byte-identical.
     #[cfg(feature = "antijoin-static-decline")]
-    if !cond_has_seedable_correlation(cond, left, &b_certain) {
+    if seedable_inner_vars(cond, left, &b_certain).next().is_none() {
         theta_antijoin::record_early_decline();
         return Ok(None);
     }
@@ -129,7 +195,11 @@ pub(super) fn try_theta_antijoin(
             // `?inner` must not also be a left variable (that would be a shared join
             // var handled by compatibility, not a seedable correlation) and the outer
             // must be resolvable to a column.
-            if left_b.col(&inner_var).is_some() {
+            // Seed each inner variable once. A second constraint on the same
+            // slot must still be checked, even when the outer values disagree.
+            if left_b.col(&inner_var).is_some()
+                || correlations.iter().any(|c| c.inner_var == inner_var)
+            {
                 residual.push(c);
                 continue;
             }
@@ -149,32 +219,35 @@ pub(super) fn try_theta_antijoin(
     }
 
     // Distinct correlation tuples on the LEFT (dedup for evaluation planning only).
-    let mut order: Vec<Vec<Id>> = Vec::new();
-    let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
+    let mut order: Vec<Key> = Vec::new();
+    let mut groups: FxHashMap<Key, Posting> = FxHashMap::default();
     for (ri, row) in left_b.rows.iter().enumerate() {
-        let key: Vec<Id> = correlations.iter().map(|c| row[c.left_col]).collect();
+        let key: Key = correlations.iter().map(|c| row[c.left_col]).collect();
         match groups.entry(key.clone()) {
             std::collections::hash_map::Entry::Occupied(mut e) => e.get_mut().push(ri),
             std::collections::hash_map::Entry::Vacant(e) => {
                 order.push(key);
-                e.insert(vec![ri]);
+                e.insert(smallvec::smallvec![ri]);
             }
         }
     }
 
-    // The residual theta, evaluated on the merged (A-row ⊕ B-row) tuple via full SPARQL
-    // 3-valued semantics; a conjunct that is not effectively-true (false OR error OR
-    // unbound) means this `b` does NOT match, so the left row is NOT eliminated by it.
-    let residual_owned: Vec<Expression> = residual.into_iter().cloned().collect();
+    // The merged header and checks are identical across groups. Exact ID probes
+    // enforce the correlations, so they only need the residual suffix. A value
+    // scan must recheck each correlation with its own relation (= or sameTerm).
+    let header = Bindings::unsorted(out_vars.clone(), Vec::new());
+    let value_checks: Vec<Expression> = correlations
+        .iter()
+        .map(|c| corr_recheck_expr(c, &out_vars))
+        .chain(residual.into_iter().cloned())
+        .collect();
+    let residual_checks = &value_checks[correlations.len()..];
 
     // STRATEGY SELECTION.
     //  * Large correlation cardinality → HASH ANTI-JOIN: evaluate `B` ONCE cold,
     //    partition its rows by the `?inner` id tuple, then probe each left row's bucket
-    //    for a theta match. One `B` scan, O(|A| + |B|) — the q06 win. A left row whose
-    //    correlation values are all IRIs id-probes its bucket EXACTLY (IRI value-
-    //    equality IS id-equality); a left row with a non-IRI (literal) correlation value
-    //    can NOT be id-probed (the sq-lr2ii value-equality class), so it takes a
-    //    VALUE-CORRECT full scan over `B` with the correlation `=` re-checked verbatim.
+    //    for a theta match. A literal under value equality requires a full
+    //    scan with the comparison re-checked. sameTerm is exact for every id.
     //  * Small correlation cardinality (≤ SIP_MAX_SMALL_ROWS) → SIP-SEED: evaluate a
     //    tiny correlated `B'` per distinct correlation (few evals amortise well, and
     //    seeding restricts each scan).
@@ -194,29 +267,27 @@ pub(super) fn try_theta_antijoin(
             // A correlation `?inner` unexpectedly missing from B's header — decline.
             return Ok(None);
         };
-        // Partition B rows by their ?inner id tuple (exact for IRI keys).
-        let mut buckets: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
+        // Only keys already grouped on the left can be probed. Reuse their
+        // posting lists for right row indices. Value comparisons still scan
+        // all of B, including rows with keys absent from this table.
+        let mut buckets = groups;
+        for rows in buckets.values_mut() {
+            rows.clear();
+        }
         for (bi, brow) in b_all.rows.iter().enumerate() {
-            let key: Vec<Id> = inner_cols.iter().map(|&c| brow[c]).collect();
-            buckets.entry(key).or_default().push(bi);
+            let key: Key = inner_cols.iter().map(|&c| brow[c]).collect();
+            if let Some(rows) = buckets.get_mut(&key) {
+                rows.push(bi);
+            }
         }
         let all_b: Vec<usize> = (0..b_all.rows.len()).collect();
-        let (out_src, tmp_vars) = merged_row_plan(&out_vars, &left_b, &b_all);
+        let out_src = merged_row_plan(&out_vars, &left_b, &b_all);
         let shared: Vec<(usize, usize)> = left_b
             .vars
             .iter()
             .enumerate()
             .filter_map(|(lc, v)| b_all.col(v).map(|bc| (lc, bc)))
             .collect();
-        // The correlation re-checks, for the value-correct scan of a NON-id-probeable
-        // left row (an id-probeable row's correlation is already exact via the id bucket).
-        // Each conjunct uses ITS OWN relation: `=` for a value-equality correlation, but
-        // `sameTerm` for a sameTerm correlation (they DIFFER on value-equal id-distinct
-        // literals). (sq-3cmr4)
-        let corr_checks: Vec<Expression> =
-            correlations.iter().map(|c| corr_recheck_expr(c, &out_vars)).collect();
-        let mut value_checks: Vec<Expression> = corr_checks.clone();
-        value_checks.extend(residual_owned.iter().cloned());
 
         // Per-left-row elimination verdict: `true` iff SOME right row eliminates `lrow`
         // (so the row does NOT survive the anti-join). Every input it reads — `graph`,
@@ -238,19 +309,20 @@ pub(super) fn try_theta_antijoin(
                 .iter()
                 .all(|c| corr_id_probeable(c.kind, term_of(graph, local, lrow[c.left_col]).as_ref()));
             if id_hashable {
-                let key: Vec<Id> = correlations.iter().map(|c| lrow[c.left_col]).collect();
-                match buckets.get(&key) {
-                    None => Ok(false),
-                    Some(cands) => antijoin_row_matches(
-                        graph, local, lrow, &b_all, cands, &shared, &out_src, &tmp_vars,
-                        &residual_owned,
-                    ),
+                let key: Key = correlations.iter().map(|c| lrow[c.left_col]).collect();
+                let cands = &buckets[&key];
+                if cands.is_empty() {
+                    return Ok(false);
                 }
+                antijoin_row_matches(
+                    graph, local, lrow, &b_all, cands, &shared, &out_src, &header,
+                    residual_checks,
+                )
             } else {
                 // Literal-keyed left row: value-correct full scan with the correlation
                 // relation re-checked (`=` or `sameTerm` per kind).
                 antijoin_row_matches(
-                    graph, local, lrow, &b_all, &all_b, &shared, &out_src, &tmp_vars,
+                    graph, local, lrow, &b_all, &all_b, &shared, &out_src, &header,
                     &value_checks,
                 )
             }
@@ -264,9 +336,8 @@ pub(super) fn try_theta_antijoin(
         // order. Because only the verdicts are parallelised (never the ordered output
         // build, never `local` interning), the result is byte-identical to the serial
         // probe — the order-preserving `collect` + serial truncation reproduce exactly the
-        // serial loop's early-`break`-on-budget survivor prefix. The EXISTS residual re-
-        // enters the thread-local function / view / spatial state, so each worker installs
-        // the snapshot exactly like the FILTER / BIND parallel paths.
+        // serial loop's early-`break`-on-budget survivor prefix. Each worker installs
+        // the same evaluation context as the FILTER / BIND parallel paths.
         //
         // (sq-qk6ac) An exhausted budget must block the VERDICT loop, not
         // just the output build: one verdict is a whole probe of `B` (a bucket scan plus
@@ -282,7 +353,7 @@ pub(super) fn try_theta_antijoin(
         // path: today the build truncates to nothing and the caller's operator-exit
         // `budget::check` raises this same message, just after the wasted work.
         #[cfg(feature = "parallel")]
-        if left_b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+        if left_b.rows.len() >= PAR_THRESHOLD {
             use rayon::prelude::*;
             let limits = budget::snapshot();
             let fns = functions::snapshot();
@@ -356,51 +427,27 @@ pub(super) fn try_theta_antijoin(
         return Ok(Some(Bindings::unsorted(out_vars, result_rows)));
     }
 
-    // ---- SIP-seed anti-join (small correlation cardinality / literal keys) ----
+    // ---- SIP-seed anti-join (small correlation cardinality) ----
     let mut fired = false;
     'groups: for key in &order {
         let members = &groups[key];
-        let ri0 = members[0];
-
-        // Seed iff every correlation value in this group is an IRI (`=` IS term
-        // identity for IRIs). A literal value routes to the cold `B` + value `=` recheck.
-        let mut smap: FxHashMap<Variable, oxrdf::NamedNode> = FxHashMap::default();
-        let mut all_iri = true;
-        for c in &correlations {
-            match term_of(graph, local, left_b.rows[ri0][c.left_col]) {
-                Some(Term::NamedNode(n)) => {
-                    smap.insert(c.inner_var.clone(), n);
-                }
-                _ => {
-                    all_iri = false;
-                    break;
-                }
-            }
-        }
-        let (b_prime, seeded) = if all_iri {
-            match subst_pattern(right, &smap) {
-                Some(subst) => (eval_graph_pattern(graph, local, &subst)?, true),
-                None => (eval_graph_pattern(graph, local, right)?, false),
-            }
-        } else {
-            (eval_graph_pattern(graph, local, right)?, false)
+        let (b_prime, seeded) = match try_seed_right(
+            graph, local, right, &correlations, key, &condition,
+        )? {
+            Some(b) => (b, true),
+            None => (eval_graph_pattern(graph, local, right)?, false),
         };
         total_child_rows += b_prime.rows.len();
         fired = true;
 
-        let (mut out_src, tmp_vars) = merged_row_plan(&out_vars, &left_b, &b_prime);
-        // When seeded, `?inner` was folded to a constant inside `B`, so `b_prime` no
-        // longer binds it — re-materialise its id so a residual referencing `?inner`
-        // still sees the seeded value on the merged row.
+        let mut out_src = merged_row_plan(&out_vars, &left_b, &b_prime);
+        // The scan has folded each inner variable into a constant. Residual
+        // expressions must still see its exact value on the merged row.
         if seeded {
-            for c in &correlations {
-                if let Some(nn) = smap.get(&c.inner_var) {
-                    if let Some(oi) = out_vars.iter().position(|v| v == &c.inner_var) {
-                        if matches!(out_src[oi], MergeSrc::Unbound) {
-                            let t = Term::NamedNode(nn.clone());
-                            let id = graph.id_of(&t).unwrap_or_else(|| local.intern(t));
-                            out_src[oi] = MergeSrc::Const(id);
-                        }
+            for (c, &id) in correlations.iter().zip(key) {
+                if let Some(oi) = out_vars.iter().position(|v| v == &c.inner_var) {
+                    if matches!(out_src[oi], MergeSrc::Unbound) {
+                        out_src[oi] = MergeSrc::Const(id);
                     }
                 }
             }
@@ -411,17 +458,7 @@ pub(super) fn try_theta_antijoin(
             .enumerate()
             .filter_map(|(lc, v)| b_prime.col(v).map(|bc| (lc, bc)))
             .collect();
-        // When NOT seeded, the correlation equalities were not enforced by substitution
-        // — prepend them to the theta so they are re-checked with their FULL relation
-        // (`=` for a value-equality correlation, `sameTerm` for a sameTerm correlation:
-        // they differ on value-equal id-distinct literals). (sq-3cmr4)
-        let mut checks: Vec<Expression> = Vec::new();
-        if !seeded {
-            for c in &correlations {
-                checks.push(corr_recheck_expr(c, &out_vars));
-            }
-        }
-        checks.extend(residual_owned.iter().cloned());
+        let checks = if seeded { residual_checks } else { &value_checks };
 
         let all_cands: Vec<usize> = (0..b_prime.rows.len()).collect();
         for &ri in members {
@@ -433,7 +470,7 @@ pub(super) fn try_theta_antijoin(
                 break 'groups;
             }
             let matched = antijoin_row_matches(
-                graph, local, lrow, &b_prime, &all_cands, &shared, &out_src, &tmp_vars, &checks,
+                graph, local, lrow, &b_prime, &all_cands, &shared, &out_src, &header, checks,
             )?;
             if !matched {
                 let mut combined: Row = lrow.clone();
@@ -447,6 +484,74 @@ pub(super) fn try_theta_antijoin(
         theta_antijoin::record(total_child_rows, order.len());
     }
     Ok(Some(Bindings::unsorted(out_vars, result_rows)))
+}
+
+/// Restrict B by a tuple of exact correlation keys, or decline for a value
+/// comparison or a shape where replacing variables could change their scope.
+fn try_seed_right(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    right: &GraphPattern,
+    correlations: &[Correlation],
+    key: &[Id],
+    condition: &ProbeCondition,
+) -> Result<Option<Bindings>, String> {
+    let mut iris = FxHashMap::default();
+    for (c, &id) in correlations.iter().zip(key) {
+        let term = term_of(graph, local, id);
+        if !corr_id_probeable(c.kind, term.as_ref()) {
+            return Ok(None);
+        }
+        if let Some(Term::NamedNode(n)) = term {
+            iris.insert(c.inner_var.clone(), n);
+        }
+    }
+    // Preserve the existing IRI rewrite, including its wider algebra support.
+    if iris.len() == key.len() {
+        let Some(subst) = subst_pattern(right, &iris) else {
+            return Ok(None);
+        };
+        return eval_graph_pattern(graph, local, &subst).map(Some);
+    }
+    // A different scan order can change the answer for a stateful extension.
+    // Keep the original unseeded candidates for non-IRI tuples in that case.
+    if condition.has_extension {
+        return Ok(None);
+    }
+
+    // A stored blank node cannot be represented by TermPattern::BlankNode,
+    // which denotes an existential variable. Bind flat BGP scan slots by id.
+    // Structural triple-term patterns require their own decomposition. Cycles
+    // need the ordinary trie planner to avoid large binary intermediates.
+    let GraphPattern::Bgp { patterns } = right else {
+        return Ok(None);
+    };
+    // Re-estimating a join after binding a key can put a many-to-many
+    // join before a selective scan, even within a connected component.
+    // Keep the original plan under a working-set cap. A single scan can
+    // only shrink, and the existing IRI substitution above is unaffected.
+    if patterns.len() > 1 && budget::working_set_limited() {
+        return Ok(None);
+    }
+    if patterns.iter().any(has_quoted_triple_term) || !bgp_uses_binary(patterns) {
+        return Ok(None);
+    }
+    let mut seeds = SmallVec::<[(&Variable, Id); 2]>::new();
+    for (c, &id) in correlations.iter().zip(key) {
+        // Only graph ids can be used as index keys. A missing term makes
+        // the pattern unsatisfiable, just like any other absent constant.
+        let id = if is_local(id) {
+            graph.id_of(local.term(id)).unwrap_or(NO_ID)
+        } else {
+            id
+        };
+        seeds.push((&c.inner_var, id));
+    }
+    eval_operator(graph, right, &seeds, || {
+        budget::check(0)?;
+        eval_bgp_binary_seeded(graph, patterns, &[], &seeds)
+    })
+    .map(Some)
 }
 
 /// How to fill each `out_vars` slot in a merged (left ⊕ right) candidate row.
@@ -466,14 +571,13 @@ pub(super) enum MergeSrc {
     Unbound,
 }
 
-/// Builds the per-`(left, right)` merge plan for the static `out_vars` layout: how to
-/// source each output column, plus the `tmp_vars` header for `eval_expr`.
+/// Choose the source of each output column for this pair of input headers.
 pub(super) fn merged_row_plan(
     out_vars: &[Variable],
     left: &Bindings,
     right: &Bindings,
-) -> (Vec<MergeSrc>, Vec<Variable>) {
-    let out_src = out_vars
+) -> Vec<MergeSrc> {
+    out_vars
         .iter()
         .map(|v| match (left.col(v), right.col(v)) {
             // Shared column: mirror `merge_rows` — left, falling through to right when
@@ -483,8 +587,7 @@ pub(super) fn merged_row_plan(
             (None, Some(bc)) => MergeSrc::Right(bc),
             (None, None) => MergeSrc::Unbound,
         })
-        .collect();
-    (out_src, out_vars.to_vec())
+        .collect()
 }
 
 /// `true` iff SOME candidate right row (`cands` = indices into `b.rows`) is compatible
@@ -501,18 +604,18 @@ pub(super) fn antijoin_row_matches(
     cands: &[usize],
     shared: &[(usize, usize)],
     out_src: &[MergeSrc],
-    tmp_vars: &[Variable],
+    header: &Bindings,
     checks: &[Expression],
 ) -> Result<bool, String> {
-    let tmp = Bindings { vars: tmp_vars.to_vec(), rows: vec![], sorted_by: None };
+    // Wide merged rows spill to the heap. Refill one buffer per probe.
+    let mut combined = Row::from_elem(NO_ID, out_src.len());
     for &bi in cands {
         let rrow = &b.rows[bi];
         if !compatible(lrow, rrow, shared) {
             continue;
         }
-        let combined: Row = out_src
-            .iter()
-            .map(|s| match s {
+        for (slot, src) in combined.iter_mut().zip(out_src) {
+            *slot = match src {
                 MergeSrc::Left(lc) => lrow[*lc],
                 MergeSrc::Right(bc) => rrow[*bc],
                 MergeSrc::LeftThenRight(lc, bc) => {
@@ -524,11 +627,11 @@ pub(super) fn antijoin_row_matches(
                 }
                 MergeSrc::Const(id) => *id,
                 MergeSrc::Unbound => NO_ID,
-            })
-            .collect();
+            };
+        }
         let mut ok = true;
         for e in checks {
-            if !effective_boolean(&eval_expr(graph, local, &tmp, &combined, e)?, local.ebv_semantics) {
+            if !effective_boolean(&eval_expr(graph, local, header, &combined, e)?, local.ebv_semantics) {
                 ok = false;
                 break;
             }
@@ -634,43 +737,23 @@ pub(super) fn as_not_bound_var(e: &Expression) -> Option<Variable> {
     }
 }
 
-/// (sq-7d3dj.30.20) STATIC over-approximation of "does the OPTIONAL condition
-/// `cond` contain at least one conjunct the theta anti-join could seed sideways?", decided
-/// from the left-side variable SET and the certain-in-`B` set — WITHOUT evaluating either
-/// side (no graph access). Used by [`try_theta_antijoin`]'s early-decline gate (opt-in
-/// `antijoin-static-decline`) so it never pays to evaluate the mandatory left side only to
-/// discard it on the `correlations.is_empty()` decline.
-///
-/// A conjunct is a SEEDABLE correlation exactly when the runtime partition (in
-/// `try_theta_antijoin`) would place it in `correlations` rather than `residual`: it is a
-/// var-to-var pair (`?a = ?b` / `sameTerm(?a, ?b)` / `?a IN (?b)`) with ONE side certain in
-/// `B` and the OTHER a LEFT variable, and the certain-in-`B` side (the `?inner`) NOT also a
-/// left variable. This mirrors that logic with `left_vars` standing in for the runtime
-/// `left_b.col(v).is_some()` test — SOUND because for the conjunctive/BGP left sides this path
-/// runs over, `left_b.vars` equals `left`'s in-scope variables. The over-approximation
-/// direction is SAFE regardless: if this returns `true` when no correlation actually seeds, the
-/// gate simply does NOT decline early and the unchanged runtime partition declines instead
-/// (same result, one extra left evaluation — i.e. exactly the pre-feature behaviour). It only
-/// ever declines early when the runtime would ALSO have found `correlations.is_empty()`.
-#[cfg(feature = "antijoin-static-decline")]
-pub(super) fn cond_has_seedable_correlation(
-    cond: &Expression,
+/// Find potential correlation slots before evaluating the left side. Mirror the
+/// runtime orientation using in-scope variables in place of binding columns.
+/// Keep repetitions so the callback guard can detect a change in grouping.
+fn seedable_inner_vars<'a>(
+    cond: &'a Expression,
     left: &GraphPattern,
-    b_certain: &FxHashSet<Variable>,
-) -> bool {
+    b_certain: &'a FxHashSet<Variable>,
+) -> impl Iterator<Item = Variable> + 'a {
     let left_vars: FxHashSet<Variable> = in_scope_vars(left).into_iter().collect();
-    split_and(cond).into_iter().any(|c| {
-        let Some((va, vb, _)) = as_correlation_pair(c) else { return false };
-        // Same orientation choice as the runtime partition: pick the certain-in-B side as
-        // `inner` and the left side as `outer`; a seedable correlation additionally requires
-        // the chosen `inner` NOT to be a left variable.
-        if b_certain.contains(&vb) && left_vars.contains(&va) {
-            !left_vars.contains(&vb)
-        } else if b_certain.contains(&va) && left_vars.contains(&vb) {
-            !left_vars.contains(&va)
-        } else {
-            false
-        }
+    split_and(cond).into_iter().filter_map(move |c| {
+        let (a, b, _) = as_correlation_pair(c)?;
+        let inner = match (left_vars.contains(&a), left_vars.contains(&b)) {
+            (true, false) => b,
+            (false, true) => a,
+            _ => return None,
+        };
+        b_certain.contains(&inner).then_some(inner)
     })
 }
 

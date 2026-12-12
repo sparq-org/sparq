@@ -61,3 +61,7 @@ required-features = ["phase-cycles"]
 [[example]]
 name = "paper_verify"
 required-features = ["authenticated-rdf"]
+
+[[example]]
+name = "answer_receipt"
+required-features = ["authenticated-rdf"]
