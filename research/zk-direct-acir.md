@@ -93,7 +93,10 @@ depth-32 path. A clear bit and the supplied siblings derive the root. The list a
 purpose encodings, length, depth and root determine the accepted snapshot leaf.
 Validity requires both signed endpoints. Inclusive containment implies their order.
 Freshness requires a checked creation time. Omitted consumers require their disabled
-public words. The profile admits no issuer exceptions or missing-status exception.
+public words. The native prover returns `Unsupported` for a holder issuer list or
+status `allowMissing` in the reconstructed policy. This decision depends on the
+request even when every supplied credential has matching evidence. The generated
+circuit continues to require both flags to be false.
 
 ## Exact evaluation
 
@@ -160,10 +163,21 @@ reconstruction and challenge consumption. Each proof job checks the verifier-der
 key and public bytes and verifies before appending a record. The first repetition
 also runs four negative controls per implementation. The campaign checks named
 admissions against the manifest and catalogue plan hashes against the Node assets.
-An interrupted run resumes from complete JSON lines with the same binary.
+Each path prepares its own fixture. A refusal on one path leaves the other eligible.
+The driver records a runtime failure separately, continues with the other jobs
+and exits unsuccessfully. Repeating the command retries failed attempts and skips
+completed repetitions and named refusals with the same binary.
+
+Use `--report` to rebuild `inventory.json` and the timing summaries from the output
+directory. An empty backend entry means no attempt has been recorded. The inventory
+checks that the plan and reconstructed statement match across paths. A paired
+comparison requires the requested minimum of five distinct verified repetitions
+and all four negative controls on both paths. Complete evidence additionally
+requires gate attribution on both paths.
 
 Use `--attribute` with a narrow `--cases` filter to include bb's per-opcode gate
 accounting. The script assigns Noir costs to the nearest mapped library frame and
 direct costs to emitter sections. Shared hash and ABI costs can move between
-categories. A timing run should use a separate directory without attribution.
+categories. To keep attribution separate from timing, run `--gates-only --attribute` in the
+same output directory. Its records go to `gates.jsonl` and never count as proofs.
 Use `--path acir` or `--path noir` to schedule one side of a pair at a time.

@@ -5,8 +5,8 @@ Opt-in, unpublished Rust backend for authenticated query plans. Research grade a
 Use `sparq_zk_acir::compiler(work, crs)?` with a private working directory and a local CRS cache.
 Then use the query compiler's prepare, request, prove and verify workflow. Prepare a fresh key for this backend.
 Direct execution requires the pinned `bb`. The paired experiment also requires the pinned `nargo`.
-Witness preparation can return `Unsupported` or `Capacity` for a signed literal or a value read
-outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence). Propagate the refusal.
+Propagate `Unsupported` and `Capacity` during witness preparation for values outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidence).
+Status `allowMissing` and issuer-scoped holder binding each return a named `Unsupported` refusal.
 
 | Noir source or gadget | Direct emitter |
 |---|---|
@@ -21,10 +21,10 @@ outside the [direct profile](../../research/zk-direct-acir.md#limits-and-evidenc
 | Hashes and private reads | `Circuit::sponge`, `sha`, `rom`, `read` |
 
 See [design and limits](../../research/zk-direct-acir.md) and [coverage](coverage.json).
-Run `cargo test -p sparq-zk-acir` and the pinned live tests with `cargo test -p sparq-zk-acir -- --ignored`.
+Run host and pinned live tests with `cargo test -p sparq-zk-acir -- --include-ignored --test-threads=1`.
 Build `cargo build --release -p sparq-zk-acir --example campaign` first for paired measurements.
 With Python 3, msgpack, `CARGO_TARGET_DIR` and the CRS in `/tmp/sparq_noir_query_crs`, run
-`python3 crates/sparq-zk-acir/examples/measure.py /tmp/acir-results` from the repository root.
-Use a fresh output directory per build. Repeat the same command to resume, or select cases with `--cases REGEX`.
-Use `--admission` for an inventory or `--controls` for native negative checks alone.
+`python3 crates/sparq-zk-acir/examples/measure.py /tmp/acir-results` or run `test_measure.py` alongside it.
+Resume in the same directory per build. Filter with `--cases REGEX`, `--path acir` or `--path noir`. Both paths run independently by default.
+Use `--admission` for fixture preparation, `--controls` for witness checks or `--report` to rebuild the inventory.
 Use `--gates-only` to collect deterministic counts without proving. Add `--attribute` for per-gadget costs.

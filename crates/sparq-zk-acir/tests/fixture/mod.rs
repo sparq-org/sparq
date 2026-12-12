@@ -12,7 +12,7 @@ use sparq_zk_query::{
     plan::{EnvelopeFeatures, Plan},
     plan_closed,
     statement::{self, Layout, Statement},
-    witness::EnvelopeWitness,
+    witness::{self, EnvelopeWitness},
     Error,
 };
 
@@ -167,25 +167,44 @@ impl Fixture {
         let evidence = make_evidence(&plan, &credentials, &mut policy)?;
         let dataset = credential::assemble_dataset(&cells, &issuers, DIGEST)?;
         let trace = interp::evaluate_dataset(&plan, &dataset, &SuiteEncoder)?;
-        let statement = Statement {
-            request_digest: DIGEST,
-            input_commitment: credential::dataset_commitment(&credentials, SALT)?,
-            signature_mode: 1,
-            result: trace.result.clone(),
-        };
-        let envelope = envelope_policy::derive(&policy)?.into();
-        let public = statement::public_input_bytes(
-            &Layout::new(&plan)
-                .reconstruct_authenticated_with_envelope(&plan, &statement, &envelope)?,
-        );
-        Ok(Self {
+        let mut fixture = Self {
             plan,
             credentials,
             trace,
             policy,
-            public,
+            public: Vec::new(),
             evidence,
-        })
+        };
+        fixture.reconstruct()?;
+        Ok(fixture)
+    }
+    pub fn reconstruct(&mut self) -> Result<(), Error> {
+        let statement = Statement {
+            request_digest: DIGEST,
+            input_commitment: credential::dataset_commitment(&self.credentials, SALT)?,
+            signature_mode: 1,
+            result: self.trace.result.clone(),
+        };
+        let envelope = envelope_policy::derive(&self.policy)?.into();
+        self.public = statement::public_input_bytes(
+            &Layout::new(&self.plan)
+                .reconstruct_authenticated_with_envelope(&self.plan, &statement, &envelope)?,
+        );
+        Ok(())
+    }
+    pub fn noir_toml(&self) -> Result<String, Error> {
+        witness::prover_toml_enveloped(
+            &self.plan,
+            &self.credentials,
+            &self.trace,
+            DIGEST,
+            SALT,
+            witness::EnvelopeInput {
+                policy: &self.policy,
+                evidence: &self.evidence,
+                revealed: None,
+            },
+        )
     }
     pub fn input(&self) -> BackendWitness<'_> {
         BackendWitness {

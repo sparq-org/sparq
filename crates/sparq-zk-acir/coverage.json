@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profile": "authenticated bounded direct ACIR, research grade and externally unaudited",
-  "evidence": "Synthetic hidden signatures. Admitted means native witness equality with the generated statement and four rejected controls. Live proof evidence is recorded separately. Corpus cases add signed credential metadata.",
+  "evidence": "Synthetic hidden signatures. Admitted means native witness equality with the generated statement and four rejected controls. The campaign inventory.json records admission, runtime failures, verified repetitions, controls and gate attribution separately for each backend. Corpus cases add signed credential metadata.",
   "cases": [
     {
       "id": "authenticated-smoke",

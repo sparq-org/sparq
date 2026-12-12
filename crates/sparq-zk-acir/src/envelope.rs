@@ -1,7 +1,7 @@
 //! Narrow envelope profile for the Solid plans. Each selected consumer
 //! operates on the same signed rows as the query.
 use crate::{
-    circuit::{pow2, Circuit, W, ZERO},
+    circuit::{pow2, Circuit, ONE, W, ZERO},
     crypto,
     scalar::Reads,
     suite::{property, same, Quad},
@@ -16,13 +16,23 @@ const STATUS: &str = "https://www.w3.org/ns/credentials/status#";
 const SECURITY: &str = "https://w3id.org/security#";
 const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) {
+pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) -> Result<(), Error> {
     let f = plan.envelope_features();
     if f.mask() == 0 {
         for &w in &p[2..] {
             c.fix(w, 0);
         }
-        return;
+        return Ok(());
+    }
+    // These flags come from the reconstructed public policy. Refuse the
+    // whole policy even if this credential would satisfy the narrower rule.
+    if f.status && c.val(p[10]) == ONE {
+        return Err(Error::Unsupported("ACIR status allowMissing".into()));
+    }
+    if f.holder && c.val(p[3]) == ONE {
+        return Err(Error::Unsupported(
+            "ACIR issuer-scoped holder binding".into(),
+        ));
     }
     // One common holder, all issuers. Every credential must carry a
     // status entry under a status policy. Other policy shapes are refused.
@@ -52,6 +62,7 @@ pub fn policy(c: &Circuit, plan: &Plan, p: &[W]) {
             c.fix(p[i], 0);
         }
     }
+    Ok(())
 }
 
 pub fn holder(

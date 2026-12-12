@@ -20,6 +20,7 @@ from cases import ROOT, cases
 
 TARGET = ["-t", "noir-recursive"]
 CRS = ["--crs_path", "/tmp/sparq_noir_query_crs"]
+CONTROLS = ["table", "result", "request_digest", "credential"]
 BIN = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/campaign"
 
 
@@ -86,9 +87,13 @@ def opcodes(path):
 
 
 def controls(directory, pkg):
+    if not (directory / "target/noir.gz").is_file():
+        raise RuntimeError("honest Noir execution produced no witness")
     source = (directory / pkg / "Prover.toml").read_text()
     for name in ["result", "t0", "request_digest", "credential_proof_0"]:
         match = re.search(rf"^{name} = (.*)$", source, re.MULTILINE)
+        if match is None:
+            raise ValueError(f"missing witness input {name}")
         old = match[1]
         if old in ("true", "false"):
             new = "false" if old == "true" else "true"
@@ -112,12 +117,16 @@ def controls(directory, pkg):
             ["nargo", "execute", "bad", "--package", pkg, "--prover-name", "Bad"],
             True,
         )
+        if (directory / "target/bad.gz").exists():
+            raise RuntimeError(f"Noir produced a witness after altering {name}")
 
 
 def attribution(artifact, gates, sections):
     """Assign opcode costs to native ranges or the closest Noir library frame."""
     counts = collections.Counter()
     costs = gates["gates_per_opcode"]
+    if len(costs) != gates["acir_opcodes"]:
+        raise ValueError("incomplete per-opcode costs")
     if sections:
         start = 0
         for label, end in sections:
@@ -179,6 +188,11 @@ def measure(d, info, path, rss, check, attribute, gates_only):
             sample["witness_s"] += info["noir_render_s"]
             if check:
                 controls(d, pkg)
+    if check and not gates_only:
+        sample["controls"] = CONTROLS
+    sample["statement_sha256"] = hashlib.sha256(
+        (d / "expected").read_bytes()
+    ).hexdigest()
     sample["opcodes"] = opcodes(artifact)
     options = ["--include_gates_per_opcode"] if attribute and check else []
     g = json.loads(step("gates", "bb", "gates", "-b", artifact, *TARGET, *options))[
@@ -240,14 +254,71 @@ def measure(d, info, path, rss, check, attribute, gates_only):
     )
 
 
-def summary(records, out):
+def evidence(records, names):
+    """Keep fixture admission, runtime failures, and measured pairs distinct."""
+    result = {name: {"acir": {}, "noir": {}} for name in names}
+    for row in records:
+        case = result[row["case"]]
+        side = case[row["path"]]
+        if row.get("status") == "failed":
+            side.setdefault("failures", []).append(row["error"])
+            continue
+        if row.get("status") == "refused":
+            side["refusal"] = row["error"]
+            continue
+        for key in ("plan", "statement_sha256"):
+            if key in row and case.setdefault(key, row[key]) != row[key]:
+                raise ValueError(f"{key} mismatch for {row['case']}")
+        side["admitted"] = True
+        if row.get("controls") == CONTROLS:
+            side["controls"] = True
+        if "circuit_size" in row:
+            if (
+                side.setdefault("circuit_size", row["circuit_size"])
+                != row["circuit_size"]
+            ):
+                raise ValueError(
+                    f"circuit size changed for {row['case']}/{row['path']}"
+                )
+        if "gadget_gates" in row:
+            if sum(row["gadget_gates"].values()) != row["circuit_size"]:
+                raise ValueError(
+                    f"incomplete gate attribution for {row['case']}/{row['path']}"
+                )
+            side["attributed"] = True
+        if row.get("verified"):
+            reps = side.setdefault("verified_reps", [])
+            if row["rep"] in reps:
+                raise ValueError(
+                    f"duplicate repetition for {row['case']}/{row['path']}"
+                )
+            reps.append(row["rep"])
+    for case in result.values():
+        sides = [case["acir"], case["noir"]]
+        case["paired"] = all(
+            len(side.get("verified_reps", [])) >= 5 and side.get("controls")
+            for side in sides
+        )
+        case["complete"] = case["paired"] and all(
+            side.get("attributed") for side in sides
+        )
+    return result
+
+
+def summary(records, out, inventory):
     groups = collections.defaultdict(list)
     for x in records:
         if x.get("verified"):
             groups[x["case"], x["path"]].append(x)
     result = []
     for (name, path), rows in sorted(groups.items()):
-        data = {"case": name, "path": path, "repetitions": len(rows)}
+        data = {
+            "case": name,
+            "path": path,
+            "repetitions": len(rows),
+            "paired": inventory[name]["paired"],
+            "complete": inventory[name]["complete"],
+        }
         for key in (
             "environment",
             "cpu",
@@ -258,6 +329,8 @@ def summary(records, out):
             "bb",
             "target",
             "git",
+            "binary_sha256",
+            "statement_sha256",
             "plan",
         ):
             data[key] = rows[0][key]
@@ -298,7 +371,9 @@ def summary(records, out):
         "# Direct ACIR and Noir",
         "",
         (
-            "Development runs on a shared four-vCPU cloud container. "
+            "Research grade and externally unaudited. Development runs on a shared four-vCPU cloud container. "
+            "See inventory.json for admission, refusals, failed attempts, controls and attribution by path. "
+            "Only pairs with at least five verified repetitions and four rejections per path meet the timing criterion. "
             "See raw.jsonl for machine and version information and summary.json for medians and inclusive IQRs. "
             "RSS is the maximum child process high-water mark including the common input generator. "
             "Witness timing includes serialization. Noir compilation is forced. "
@@ -313,7 +388,7 @@ def summary(records, out):
         def metric(k, x=x):
             return (
                 f"{x[k]['median']:.4g} ({x[k]['iqr']:.3g})"
-                if x[k]["iqr"] is not None
+                if x["paired"]
                 else "incomplete"
             )
 
@@ -322,6 +397,62 @@ def summary(records, out):
             f"| {x['dyadic']['median']} | {metric('prove_s')} | {metric('verify_s')} |"
         )
     (out / "summary.md").write_text("\n".join(lines) + "\n")
+
+
+def attempt(d, case, path, rep, args, expected, pinned):
+    (d / "zk").symlink_to(ROOT / "zk", target_is_directory=True)
+    (d / "case.json").write_text(json.dumps(case))
+    cmd = [BIN, d / "case.json", d, path]
+    if path == "acir" and rep == 1 and not (args.admission or args.gates_only):
+        cmd.append("controls")
+    output, _, peak = invoke(d, cmd)
+    info = json.loads(output)
+    if info.get("status") == "failed":
+        raise RuntimeError(info["error"])
+    # coverage.json describes the direct profile only.
+    if path == "acir" and expected and expected.get("reason") != info.get("error"):
+        raise ValueError(f"direct admission changed: {info.get('error')}")
+    if "error" in info:
+        return dict(info, path=path)
+
+    plan = info["plan"][6:]
+    if pinned and plan != pinned:
+        raise ValueError("catalogue plan mismatch")
+    if expected.get("plan", plan) != plan:
+        raise ValueError("plan changed")
+    if not (args.admission or args.controls):
+        return measure(d, info, path, peak, rep == 1, args.attribute, args.gates_only)
+    if args.controls:
+        if path == "noir":
+            invoke(d, ["nargo", "execute", "noir", "--package", info["plan"]])
+            controls(d, info["plan"])
+        info["controls"] = CONTROLS
+    info.pop("sections", None)
+    return dict(info, path=path, plan=plan, status="admitted")
+
+
+def read_run(out, meta):
+    records = {}
+    for name in ("raw", "admission", "controls", "gates"):
+        path = out / (name + ".jsonl")
+        rows = (
+            [json.loads(line) for line in path.read_text().splitlines()]
+            if path.exists()
+            else []
+        )
+        if any(row.get("binary_sha256") != meta["binary_sha256"] for row in rows):
+            raise ValueError(
+                "resume with the original binary or use a fresh results directory"
+            )
+        records[name] = rows
+    return records
+
+
+def report(out, names, records):
+    inventory = evidence((row for rows in records.values() for row in rows), names)
+    (out / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
+    if records["raw"]:
+        summary(records["raw"], out, inventory)
 
 
 def main():
@@ -335,6 +466,9 @@ def main():
         help="collect the slow per-opcode gate report on the first repetition",
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--report", action="store_true", help="rebuild summaries from existing records"
+    )
     mode.add_argument("--admission", action="store_true")
     mode.add_argument(
         "--gates-only",
@@ -344,7 +478,7 @@ def main():
     mode.add_argument(
         "--controls",
         action="store_true",
-        help="native constraints and negative controls, without proving",
+        help="check honest and altered witnesses on each selected path, without proving",
     )
     parser.add_argument("--path", choices=["noir", "acir", "both"], default="both")
     args = parser.parse_args()
@@ -352,35 +486,30 @@ def main():
     out.mkdir(exist_ok=True, parents=True)
     meta = facts()
     meta["binary_sha256"] = hashlib.sha256(BIN.read_bytes()).hexdigest()
-    probes = args.admission or args.controls
-    once = probes or args.gates_only
     paths = ("acir", "noir") if args.path == "both" else (args.path,)
-    raw = out / (
-        "admission.jsonl"
-        if args.admission
-        else "controls.jsonl"
-        if args.controls
-        else "gates.jsonl"
-        if args.gates_only
-        else "raw.jsonl"
-    )
-    rows = [json.loads(x) for x in raw.read_text().splitlines()] if raw.exists() else []
-    if any(row.get("binary_sha256") != meta["binary_sha256"] for row in rows):
-        raise ValueError(
-            "resume with the original binary or use a fresh results directory"
-        )
+    records = read_run(out, meta)
+    kind = "raw"
+    if args.admission:
+        kind = "admission"
+    elif args.controls:
+        kind = "controls"
+    elif args.gates_only:
+        kind = "gates"
+    raw = out / (kind + ".jsonl")
+    rows = records[kind]
+    once = kind != "raw"
     done = {
-        (x["case"], x["rep"], x.get("path"))
+        (x["case"], x["rep"], x["path"])
         for x in rows
-        if x.get("verified") or "error" in x or once
+        if x.get("verified")
+        or (
+            once
+            and "error" not in x
+            and not (args.gates_only and args.attribute and "gadget_gates" not in x)
+        )
     }
-
-    def save(row):
-        rows.append(dict(meta, case=name, rep=rep, **row))
-        with raw.open("a") as f:
-            print(json.dumps(rows[-1]), file=f)
-        if not once:
-            summary(rows, out)
+    stopped = {(x["case"], x["path"]) for x in rows if x.get("status") == "refused"}
+    failed = False
 
     catalogue = json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())
     pinned = {x["example"]["name"]: x["planHash"] for x in catalogue["entries"]}
@@ -393,55 +522,42 @@ def main():
     fixtures = dict(cases())
     if expected and fixtures.keys() != expected.keys():
         raise ValueError("coverage inventory and benchmark fixtures differ")
+    if args.report:
+        report(out, fixtures, records)
+        return
     for name, case in fixtures.items():
         if not re.search(args.cases, name):
             continue
-        with tempfile.TemporaryDirectory() as tmp:
-            d = Path(tmp)
-            (d / "zk").symlink_to(ROOT / "zk", target_is_directory=True)
-            (d / "case.json").write_text(json.dumps(case))
-            for rep in range(1, 2 if once else args.reps + 1):
-                todo = [p for p in paths if (name, rep, p) not in done]
-                if not todo or (name, rep, None) in done:
+        for rep in range(1, 2 if once else args.reps + 1):
+            for path in paths:
+                if (name, rep, path) in done or (name, path) in stopped:
                     continue
-                print(name, rep, flush=True)
-                cmd = [BIN, d / "case.json", d]
-                if rep == 1 and not (args.admission or args.gates_only):
-                    cmd.append("controls")
-                output, _, peak = invoke(d, cmd)
-                info = json.loads(output)
-                if name in expected:
-                    reason = expected[name].get("reason")
-                    if reason != info.get("error"):
-                        raise ValueError(
-                            f"admission changed for {name}: {info.get('error')}"
+                print(name, rep, path, flush=True)
+                try:
+                    with tempfile.TemporaryDirectory() as tmp:
+                        row = attempt(
+                            Path(tmp),
+                            case,
+                            path,
+                            rep,
+                            args,
+                            expected.get(name, {}),
+                            pinned.get(name),
                         )
-                    if not reason and expected[name]["plan"] != info["plan"][6:]:
-                        raise ValueError(f"plan changed for {name}")
-                if (
-                    "error" not in info
-                    and name in pinned
-                    and info["plan"][6:] != pinned[name]
-                ):
-                    raise ValueError(f"catalogue plan mismatch for {name}")
-                if "error" in info or probes:
-                    if args.controls and "error" not in info:
-                        info["controls"] = [
-                            "table",
-                            "result",
-                            "request_digest",
-                            "credential",
-                        ]
-                    if probes:
-                        info.pop("sections", None)
-                    save(info)
-                    break
-                for p in todo:
-                    save(
-                        measure(
-                            d, info, p, peak, rep == 1, args.attribute, args.gates_only
-                        )
-                    )
+                except (OSError, RuntimeError, ValueError) as error:
+                    # A failed attempt can be retried on resume. It neither
+                    # refuses this input nor suppresses the other backend.
+                    failed = True
+                    row = dict(path=path, status="failed", error=str(error))
+                    print(error, flush=True)
+                if "error" in row:
+                    stopped.add((name, path))
+                rows.append(dict(meta, case=name, rep=rep, **row))
+                with raw.open("a") as f:
+                    print(json.dumps(rows[-1]), file=f)
+    report(out, fixtures, records)
+    if failed:
+        raise SystemExit("one or more attempts failed, see " + str(raw))
 
 
 if __name__ == "__main__":

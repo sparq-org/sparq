@@ -70,7 +70,7 @@ impl Public {
         for &w in &words[65..68] {
             c.range(w, 32);
         }
-        envelope::policy(c, plan, &words[policy..limits]);
+        envelope::policy(c, plan, &words[policy..limits])?;
         c.range(words[policy + 1], 3);
         c.range(c.sub(c.constant(4), words[policy + 1]), 3);
         for &w in &words[limits..revealed] {
