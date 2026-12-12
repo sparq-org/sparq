@@ -2,7 +2,8 @@ use super::*;
 use std::cell::{Cell, RefCell};
 
 thread_local! {
-    static WORK: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
+    // Calls, blocks, scans, binds, GOO picks, retained builds, cached probes.
+    static WORK: Cell<[usize; 7]> = const { Cell::new([0; 7]) };
     static STEPS: RefCell<Option<Vec<Step>>> = const { RefCell::new(None) };
 }
 
@@ -143,9 +144,13 @@ fn capped_rhs_replacement_releases_old_slot_before_scan() {
         vec![Row::from_slice(&[1])],
     );
     let bytes = capped_rhs_storage(&mut initial, CAPPED_RHS_STORAGE).unwrap();
-    let mut slot = Some((None, initial, bytes));
-    let mut remaining = CAPPED_RHS_STORAGE - bytes;
+    let mut slot = None;
+    let mut remaining = CAPPED_RHS_STORAGE;
     let mut uncached = None;
+    let (scan, index) = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, || initial);
+    let joined = capped_hash_join(scan, scan, index, &mut remaining, true);
+    assert_eq!(joined.rows, scan.rows);
+    assert!(remaining < CAPPED_RHS_STORAGE - bytes);
     // A failed replacement leaves the actual slot empty only if old ownership
     // was released before invoking the scan. This is not a timing/heap estimate.
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -162,7 +167,7 @@ fn capped_rhs_replacement_releases_old_slot_before_scan() {
         slot.is_none(),
         "old RHS remained live through replacement scan"
     );
-    let replacement = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
+    let (replacement, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
         Bindings::unsorted(
             vec![Variable::new("x").unwrap()],
             vec![Row::from_slice(&[2])],
@@ -311,6 +316,7 @@ fn capped_rhs_exact_fit_and_nonfitting_lifetime() {
     let mut uncached = None;
     let mut remaining = bytes;
     let ptr = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, make)
+        .0
         .rows
         .as_ptr();
     assert_eq!(remaining, 0);
@@ -319,6 +325,7 @@ fn capped_rhs_exact_fit_and_nonfitting_lifetime() {
         capped_rhs(&mut slot, &mut remaining, &mut uncached, None, || panic!(
             "fit was rescanned"
         ))
+        .0
         .rows
         .as_ptr(),
         ptr
@@ -326,7 +333,7 @@ fn capped_rhs_exact_fit_and_nonfitting_lifetime() {
     drop(slot.take());
     remaining = bytes - 1;
     for _ in 0..2 {
-        let rhs = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, make);
+        let (rhs, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, None, make);
         assert_eq!(rhs.rows, [Row::from_slice(&[1])]);
         assert!(slot.is_none(), "non-fitting scan must not survive its step");
         assert_eq!(remaining, bytes - 1);
@@ -401,8 +408,8 @@ pub(super) fn observe(index: usize) {
     });
 }
 
-fn take_work() -> [usize; 4] {
-    WORK.with(|cell| cell.replace([0; 4]))
+fn take_work() -> [usize; 7] {
+    WORK.with(|cell| cell.replace([0; 7]))
 }
 
 #[test]
@@ -418,7 +425,7 @@ fn capped_rhs_three_block_miss() {
     take_work();
     assert!(!crate::ask(&graph, &format!("PREFIX : <http://ex/> ASK {{ {body} }}")).unwrap());
     let ask_work = take_work();
-    assert_eq!(ask_work, [1, 3, 1, 0]);
+    assert_eq!(ask_work, [1, 3, 1, 0, 1, 0, 0]);
     assert!(
         crate::query(
             &graph,
@@ -429,9 +436,9 @@ fn capped_rhs_three_block_miss() {
         .is_empty()
     );
     let limit_work = take_work();
-    assert_eq!(limit_work, [1, 3, 1, 0]);
+    assert_eq!(limit_work, [1, 3, 1, 0, 1, 0, 0]);
     println!(
-        "ASK and LIMIT miss: entries/blocks/RHS scans/bind calls = {ask_work:?}, {limit_work:?}"
+        "ASK and LIMIT miss: entries/blocks/scans/binds/picks/builds/probes = {ask_work:?}, {limit_work:?}"
     );
     // The budget permits the old scan. Its presence must disable retention,
     // independently of whether it actually trips on this query.
@@ -449,7 +456,7 @@ fn capped_rhs_three_block_miss() {
     );
     assert_eq!(
         take_work(),
-        [1, 3, 3, 0],
+        [1, 3, 3, 0, 1, 0, 0],
         "armed budget must retain original scan behavior"
     );
     // Armed but untripped cancellation/deadline must still disable reuse.
@@ -470,7 +477,11 @@ fn capped_rhs_three_block_miss() {
             &format!("PREFIX : <http://ex/> ASK {{ {body} }}"),
             &live
         ).unwrap());
-        assert_eq!(take_work(), [1, 3, 3, 0], "armed but untripped budget must not retain RHS");
+        assert_eq!(
+            take_work(),
+            [1, 3, 3, 0, 1, 0, 0],
+            "armed but untripped budget must not retain RHS"
+        );
     }
     let row_limited = crate::QueryBudget {
         max_rows: Some(10),
@@ -524,7 +535,7 @@ fn capped_rhs_keeps_rows_and_actual_order_until_request_changes() {
     let mut remaining = CAPPED_RHS_STORAGE;
     let mut uncached = None;
     let variable = Variable::new("x").unwrap();
-    let first = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
+    let (first, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
         Bindings {
             vars: vec![variable.clone()],
             rows: vec![Row::from_slice(&[1]), Row::from_slice(&[1])],
@@ -535,7 +546,7 @@ fn capped_rhs_keeps_rows_and_actual_order_until_request_changes() {
     let pointer = first.rows.as_ptr();
     assert_eq!(first.rows.len(), 2);
     assert_eq!(first.sorted_by, None);
-    let reused = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
+    let (reused, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
         panic!("identical scan was repeated")
     });
     assert_eq!(
@@ -547,7 +558,7 @@ fn capped_rhs_keeps_rows_and_actual_order_until_request_changes() {
         reused.rows[0], reused.rows[1],
         "bag multiplicity is retained"
     );
-    let changed = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(2), || {
+    let (changed, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(2), || {
         Bindings {
             vars: vec![variable.clone()],
             rows: vec![Row::from_slice(&[2])],
@@ -577,7 +588,7 @@ fn capped_rhs_public_bags_repeated_variables_and_first_block_hit() {
         &format!("PREFIX : <http://ex/> SELECT ?s WHERE {{ {body} }} LIMIT 10"),
     )
     .unwrap();
-    assert_eq!(take_work(), [1, 1, 1, 0]);
+    assert_eq!(take_work(), [1, 1, 1, 0, 1, 0, 0]);
     assert_eq!(limited.rows, full.rows);
     assert_eq!(limited.rows.len(), 2);
     assert_eq!(
@@ -586,7 +597,7 @@ fn capped_rhs_public_bags_repeated_variables_and_first_block_hit() {
     );
     take_work();
     assert!(crate::ask(&graph, &format!("PREFIX : <http://ex/> ASK {{ {body} }}")).unwrap());
-    assert_eq!(take_work(), [1, 1, 1, 0]);
+    assert_eq!(take_work(), [1, 1, 1, 0, 1, 0, 0]);
     let repeated = "?s :p ?s . ?s :q ?o . FILTER(?s != <http://ex/missing>)";
     let result = crate::query(
         &graph,
@@ -597,5 +608,162 @@ fn capped_rhs_public_bags_repeated_variables_and_first_block_hit() {
         result.rows.len(),
         1,
         "off-diagonal repeated-variable rows must not survive"
+    );
+}
+
+#[test]
+fn capped_rhs_hash_build_survives_two_empty_filtered_blocks() {
+    let mut ttl = String::from("@prefix : <http://ex/> .\n");
+    for i in 0..65_540 {
+        ttl.push_str(&format!(":s{i} :p {i} ; :q :s{i} .\n"));
+    }
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    // Scan the seed by ?o. Repeating ?s rules out a bind regardless of block
+    // size. The arithmetic filter is residual, so only the tail can satisfy it.
+    let query = "PREFIX : <http://ex/> SELECT ?s ?o WHERE {
+        { ?s :p ?o . FILTER(?o >= 0) } ?s :q ?s . FILTER(?o + 0 >= 65536)
+    }";
+    let full = crate::query(&graph, query).unwrap();
+    assert_eq!(full.rows.len(), 4);
+    let limited = format!("{query} LIMIT 5");
+    take_work();
+    assert_eq!(bag(&crate::query(&graph, &limited).unwrap()), bag(&full));
+    assert_eq!(take_work(), [1, 3, 1, 0, 1, 1, 3]);
+
+    // An armed budget still runs each scan and ordinary hash join. Its
+    // untripped result also witnesses the bag under a different build side.
+    let budget = crate::QueryBudget {
+        max_bytes: Some(usize::MAX),
+        ..Default::default()
+    };
+    let (result, steps) = trace(|| crate::query_with_budget(&graph, &limited, &budget).unwrap());
+    assert_eq!(bag(&result), bag(&full));
+    assert_eq!(take_work(), [1, 3, 3, 0, 1, 0, 0]);
+    assert!(steps.iter().all(|s| s.kernel == "hash" && s.scanned));
+}
+
+#[test]
+fn capped_rhs_hash_random_bags_match_nested_loops_across_layouts() {
+    // Low cardinalities produce repeated keys and multiple matches per key.
+    // Probe a second block with the shared columns in different positions.
+    let mut state = 0x937a_bb73u32;
+    let mut id = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        1 + (state >> 16) % 5
+    };
+    let vars = |names: &[&str]| names.iter().map(|v| Variable::new(*v).unwrap()).collect();
+    for width in 1..=3 {
+        for _ in 0..24 {
+            let mut rhs = Bindings::unsorted(
+                vars(&["a", "b", "c"]),
+                (0..37)
+                    .map(|_| Row::from_slice(&[id(), id(), id()]))
+                    .collect(),
+            );
+            // Exercise repeated identical postings too.
+            rhs.rows.push(rhs.rows[0].clone());
+            let mut index = Vec::new();
+            let mut remaining = CAPPED_RHS_STORAGE;
+            take_work();
+            for first in [true, false] {
+                let mut names = vec!["x", "a", "b", "c"];
+                names.truncate(width + 1);
+                if !first {
+                    names.reverse();
+                }
+                let left = Bindings::unsorted(
+                    vars(&names),
+                    (0..31)
+                        .map(|_| names.iter().map(|_| id()).collect())
+                        .collect(),
+                );
+                let x = left.col(&Variable::new("x").unwrap()).unwrap();
+                let mut expected = Vec::new();
+                for l in &left.rows {
+                    for r in &rhs.rows {
+                        if (0..width).all(|j| l[left.col(&rhs.vars[j]).unwrap()] == r[j]) {
+                            expected.push([l[x], r[0], r[1], r[2]]);
+                        }
+                    }
+                }
+                let joined = capped_hash_join(&left, &rhs, Some(&mut index), &mut remaining, first);
+                assert!(joined.sorted_by.is_none());
+                let cols =
+                    ["x", "a", "b", "c"].map(|v| joined.col(&Variable::new(v).unwrap()).unwrap());
+                let mut actual: Vec<_> = joined.rows.iter().map(|r| cols.map(|c| r[c])).collect();
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    remaining + index.capacity() * size_of::<u32>(),
+                    CAPPED_RHS_STORAGE
+                );
+            }
+            assert_eq!(&take_work()[5..], &[1, 2]);
+        }
+    }
+}
+
+#[test]
+fn capped_rhs_hash_declines_without_room_or_another_block() {
+    let input = Bindings::unsorted(
+        vec![Variable::new("s").unwrap()],
+        vec![Row::from_slice(&[1]), Row::from_slice(&[2])],
+    );
+    // Two rows need two links and two bucket heads. First prove an exact fit.
+    let mut index = Vec::new();
+    let mut remaining = 16;
+    take_work();
+    let joined = capped_hash_join(&input, &input, Some(&mut index), &mut remaining, true);
+    assert_eq!(joined.rows, input.rows);
+    assert_eq!((index.len(), remaining), (4, 0));
+    assert_eq!(&take_work()[5..], &[1, 1]);
+
+    // Short allowance, excess allocated capacity, final block respectively.
+    for (allowance, capacity, more_blocks) in
+        [(15, 0, true), (16, 5, true), (CAPPED_RHS_STORAGE, 0, false)]
+    {
+        let mut index = Vec::with_capacity(capacity);
+        let mut remaining = allowance;
+        take_work();
+        let joined = capped_hash_join(
+            &input,
+            &input,
+            Some(&mut index),
+            &mut remaining,
+            more_blocks,
+        );
+        assert_eq!(joined.rows, input.rows);
+        assert_eq!((index.capacity(), remaining), (0, allowance));
+        assert_eq!(&take_work()[5..], &[0, 0]);
+    }
+}
+
+#[test]
+fn capped_rhs_later_block_extends_the_plan_and_preserves_projected_duplicates() {
+    let mut ttl = String::from("@prefix : <http://ex/> .\n");
+    for i in 0..2_400 {
+        // Only the later seed block reaches :r. Extra nonmatching :q rows
+        // keep the seed choice independent of the number of matches.
+        let q = if i < 1_024 { i + 1 } else { i };
+        ttl.push_str(&format!(":s{i} :p {i} ; :q {q} ; :r 1, 2 .\n"));
+    }
+    ttl.push_str(":extra :q 0 .");
+    let graph = Graph::load_str(&ttl, "turtle").unwrap();
+    let query = "PREFIX : <http://ex/> SELECT ?x WHERE {
+        ?s :p ?o . ?s :q ?o . ?s :r ?x . FILTER(?o >= 0)
+    }";
+    let full = crate::query(&graph, query).unwrap();
+    assert_eq!(full.rows.len(), 2 * (2_400 - 1_024));
+    take_work();
+    let (limited, steps) = trace(|| crate::query(&graph, &format!("{query} LIMIT 3000")).unwrap());
+    assert_eq!(bag(&limited), bag(&full));
+    assert_eq!(take_work(), [1, 2, 2, 0, 2, 0, 0]);
+    assert_eq!(
+        steps
+            .iter()
+            .map(|s| (s.start, s.pattern))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1024, 1), (1024, 2)]
     );
 }
