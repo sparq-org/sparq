@@ -175,6 +175,12 @@ Relational comparisons (`=`, `!=`, `<`, `<=`, `>`, `>=`) between well-formed
 integer/decimal values and `ORDER BY` use exact lexical comparison when the
 bounded numeric fast path cannot represent or align the values. They accept
 mantissas beyond `i128` in both capacity modes; this does not expand arithmetic.
+Comparison shortcuts can use cached graph and query-local numerics or validated
+constants under unary signs. Negated arithmetic can use fixed-point comparison
+when each operation stays in the integer or decimal tier. Rounded ties between
+exact operands get an exact recheck, including bounded negation that preserves
+the numeric tier. A cached tie can also decide equality in the promoted floating
+tier. Unresolved ties, cache misses and strict capacity use typed evaluation.
 Other scalar comparisons retain their checked numeric capacity failures.
 Direct RDF output, valid unary plus, `isNumeric` and `sameTerm` preserve large
 lexicals without asserting arithmetic support. Numeric EBV separately classifies

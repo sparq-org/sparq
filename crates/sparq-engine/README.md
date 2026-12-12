@@ -38,11 +38,11 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   Nullable paths preserve constant seeds and variable node domains. Path substitution admits
   positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
-  arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
+  arithmetic capacity. Negated comparisons can use cached graph and query-local numerics or validated constants.
+  Integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
   one-based interval. Date accessors validate calendars/offsets and normalize next-day midnight; `MIN`/`MAX` retain input terms. Raw numeric/boolean lexical
-  forms are checked verbatim; XML whitespace normalization applies to string casts only. [Bounded coverage and numeric limits](../../skills/sparql-query/SKILL.md)
-  remain explicit; these corrections do not establish complete builtin conformance.
+  forms are checked verbatim; XML whitespace normalization applies to string casts only. [Builtin coverage and numeric limits](../../skills/sparql-query/SKILL.md).
 - **Named graphs** — query across an active dataset with `GRAPH` and `FROM` / `FROM NAMED`.
   Read-query `FROM` standardizes source blank nodes apart; `GRAPH` preserves identity.
   Nested `GRAPH` preserves the catalog, empty graphs, bindings and `FROM NAMED` restrictions.

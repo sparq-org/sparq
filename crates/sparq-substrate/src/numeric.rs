@@ -367,20 +367,9 @@ pub fn cmp_decimal_parts(
     if a_zero && b_zero {
         return Ordering::Equal;
     }
-    // Magnitude: longer (normalised) integer part wins, then integer digits, then
-    // fraction digits with implicit trailing-zero padding.
-    let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(ib)).then_with(|| {
-        let n = fa.len().max(fb.len());
-        (0..n)
-            .map(|i| {
-                (
-                    fa.as_bytes().get(i).copied().unwrap_or(b'0'),
-                    fb.as_bytes().get(i).copied().unwrap_or(b'0'),
-                )
-            })
-            .find_map(|(x, y)| if x != y { Some(x.cmp(&y)) } else { None })
-            .unwrap_or(Ordering::Equal)
-    });
+    // Trailing zeros have already been removed. A proper fraction prefix is
+    // smaller because the longer fraction has a nonzero digit after it.
+    let mag = ia.len().cmp(&ib.len()).then_with(|| ia.cmp(ib)).then_with(|| fa.cmp(fb));
     let neg_a = na && !a_zero;
     let neg_b = nb && !b_zero;
     match (neg_a, neg_b) {
