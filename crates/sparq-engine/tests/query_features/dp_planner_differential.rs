@@ -1,19 +1,14 @@
 //! (sq-iywur) Result-equivalence for the opt-in `dp-planner` DPccp
 //! join-order enumerator.
 //!
-//! The DP planner (`exec::eval_bgp_dp`, enumeration in `dp::plan`) picks a
-//! `Cout`-optimal BUSHY join tree for a BGP instead of the greedy GOO left-deep order.
-//! Its load-bearing CORRECTNESS CONTRACT is ORDER-ONLY: a BGP is a commutative and
-//! associative natural join, so EVERY join tree over the same patterns yields the SAME
-//! bindings — the planner changes join order, never the answer.
+//! The library builds with greedy GOO by default. Enabling `dp-planner`
+//! selects DP for eligible groups. Both planners use sorted scans, bind joins,
+//! optional bitmap prefilters and merge/hash joins. The optimized
+//! DP executor handles only plain, unbudgeted single-key joins.
 //!
-//! This file is DELIBERATELY NOT feature-gated, so it runs in BOTH states:
-//!  * default `cargo test` (feature OFF) validates every query's answer against an
-//!    INDEPENDENT brute-force reference (a hand nested-loop join sharing no code with the
-//!    engine) — and proves the test compiles clean without the feature; and
-//!  * the `opt-in sparq-engine (dp-planner)` matrix leg (feature ON) additionally runs
-//!    the SAME query under `with_dp_planner` at several budgets and asserts it is
-//!    byte-for-byte equal to the greedy default (and hence to the brute-force reference).
+//! The natural-join cases run in both builds against an independent nested
+//! loop oracle. With DP compiled, `without_dp_planner` and zero or tiny
+//! planning budgets supply explicit greedy controls.
 //!
 //! That cross-build identity (DP == greedy == brute-force) IS the on-vs-off equivalence
 //! proof. Shapes cover: chain, star, snowflake, a disconnected cross-product BGP (the DP
@@ -31,13 +26,16 @@ type T = (String, String, String);
 /// Run `q` and return its solutions as a SORTED bag of `(var, lexical)` rows —
 /// order-independent (join order is never observable) but exact on bound terms.
 fn result_bag(graph: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
+    sorted_bag(query(graph, &format!("{PFX}{q}")).unwrap())
+}
+
+fn sorted_bag(r: sparq_engine::QueryResult) -> Vec<Vec<(String, String)>> {
     // Unbound cells are recorded with an explicit NUL-delimited sentinel, NOT the empty
     // string: no `Term::to_string()` can ever produce this marker (every bound RDF term
     // serializes as `<iri>`, `"lex"…`, or `_:b` — even the empty literal renders WITH its
     // surrounding quotes), so an unbound slot can never collide with a legitimately bound
     // value. sq-iywur (addresses Copilot review re: empty-string ambiguity).
     const UNBOUND: &str = "\0\u{1}unbound\u{1}\0";
-    let r = query(graph, &format!("{PFX}{q}")).unwrap();
     let vars: Vec<String> = r.vars.iter().map(|v| v.as_str().to_string()).collect();
     let mut bag: Vec<Vec<(String, String)>> = r
         .rows
@@ -56,14 +54,13 @@ fn result_bag(graph: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
     bag
 }
 
-/// Runs `q` under the greedy default and — when the `dp-planner` feature is on — under the
-/// DP planner at several budgets (0 = always greedy, 1 = tiny so multi-pattern BGPs fall
-/// back, and a generous budget where the DP genuinely engages), asserting every run agrees.
-/// Returns the (greedy) bag for comparison against the brute-force reference.
+/// Compare the compiled default and scoped overrides as complete sorted bags.
 fn run_all(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
-    let greedy = result_bag(g, q);
+    let default = result_bag(g, q);
     #[cfg(feature = "dp-planner")]
     {
+        let greedy = sparq_engine::without_dp_planner(|| result_bag(g, q));
+        assert_eq!(default, greedy, "compiled default must match greedy for: {q}");
         for &budget in &[0usize, 1, 4096, 1 << 16] {
             let dp = sparq_engine::with_dp_planner_budget(budget, || result_bag(g, q));
             assert_eq!(greedy, dp, "DP (budget={}) must match greedy for: {}", budget, q);
@@ -71,7 +68,7 @@ fn run_all(g: &Graph, q: &str) -> Vec<Vec<(String, String)>> {
         let dp = sparq_engine::with_dp_planner(|| result_bag(g, q));
         assert_eq!(greedy, dp, "DP (default budget) must match greedy for: {}", q);
     }
-    greedy
+    default
 }
 
 /// Brute-force reference conjunctive-BGP evaluator: a dead-simple nested-loop join sharing
@@ -360,4 +357,96 @@ fn empty_result_matches_brute_force() {
         "SELECT ?p WHERE { ?p ex:name ?name . ?p ex:age ?age . ?p ex:nonexistent ?z }",
     );
     assert!(engine.is_empty(), "no such predicate ⇒ empty under every plan");
+}
+
+#[cfg(feature = "dp-planner")]
+fn assert_greedy_bag(
+    g: &Graph,
+    q: &sparq_engine::PreparedQuery,
+    budget: &sparq_engine::QueryBudget,
+    count: usize,
+) {
+    use sparq_engine::{
+        count_prepared_with_budget, query_json_prepared_with_budget, query_prepared_with_budget,
+        without_dp_planner,
+    };
+    let run = || sorted_bag(query_prepared_with_budget(g, q, budget).unwrap());
+    let expected = without_dp_planner(run);
+    assert_eq!(expected.len(), count);
+    assert_eq!(run(), expected);
+    assert_eq!(count_prepared_with_budget(g, q, budget).unwrap(), count);
+    let json = query_json_prepared_with_budget(g, q, budget).unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["results"]["bindings"].as_array().unwrap().len(), count);
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_selective_natural_join_precedes_broad_comparison() {
+    use sparq_engine::{PreparedQuery, QueryBudget};
+
+    let mut ttl = String::from("@prefix ex: <http://ex/> .\n");
+    for i in 0..1024 {
+        ttl.push_str(&format!("ex:p{i} ex:country \"US\" .\n"));
+    }
+    for i in 0..10 {
+        ttl.push_str(&format!("ex:p0 ex:award ex:a{i} .\n"));
+    }
+    for i in 0..8 {
+        ttl.push_str(&format!("ex:o{i} ex:serves \"US\" .\n"));
+    }
+    // Each scan fits, but joining countries to offices before restricting
+    // the people to award winners would overflow the working set.
+    let budget = QueryBudget {
+        max_rows: Some(2000),
+        ..Default::default()
+    };
+    let people = "?p ex:country ?x . ?p ex:award ?award .";
+    let offices = "?office ex:serves ?z .";
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for body in [format!("{people} {offices}"), format!("{offices} {people}")] {
+            let q = PreparedQuery::parse(&format!(
+                "{PFX} SELECT ?p ?award ?office WHERE {{ {body} FILTER(?x = ?z) }}"
+            ))
+            .unwrap();
+            assert_greedy_bag(&g, &q, &budget, 80);
+        }
+    }
+}
+
+#[cfg(feature = "dp-planner")]
+#[test]
+fn dp_partial_overlap_restricts_people_before_pairing_scores() {
+    use sparq_engine::{PreparedQuery, QueryBudget};
+
+    let mut ttl = String::from(
+        "@prefix ex: <http://ex/> . ex:gold ex:minimum 15 . ex:silver ex:minimum 10 .\n",
+    );
+    for i in 0..100 {
+        ttl.push_str(&format!(
+            "ex:p{i} ex:score 20,21,22,23,24,25,26,27,28,29 . ex:p{} ex:award ex:a0,ex:a1,ex:a2 .\n",
+            i + 90
+        ));
+    }
+    let q = PreparedQuery::parse(&format!(
+        "{PFX} SELECT ?p ?a ?medal WHERE {{
+            ?p ex:score ?x . ?p ex:award ?a . ?medal ex:minimum ?threshold
+            FILTER(?x > ?threshold)
+        }}"
+    ))
+    .unwrap();
+    for compressed in [false, true] {
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let g = if compressed { g.into_compressed() } else { g };
+        for (max_rows, max_bytes) in [(Some(1500), None), (None, Some(16000))] {
+            let budget = QueryBudget {
+                max_rows,
+                max_bytes,
+                ..Default::default()
+            };
+            assert_greedy_bag(&g, &q, &budget, 600);
+        }
+    }
 }

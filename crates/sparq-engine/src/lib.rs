@@ -145,10 +145,9 @@ pub mod txn;
 #[cfg(feature = "cs-planner")]
 pub use cs::{with_cs_table, CsSet, CsTable};
 // [OPUS-4.8] (sq-iywur) Opt-in DPccp dynamic-programming join-order enumerator — gated
-// on the non-default `dp-planner` feature. `with_dp_planner`(`_budget`) installs it per
-// thread (like `with_cs_table`); the default planner stays greedy GOO. Order-only: it
-// changes join order, never the query answer. When off, zero DP code compiles and the
-// default native + wasm builds are byte-identical.
+// on the non-default `dp-planner` library feature. Once compiled, DP is active
+// by default. `without_dp_planner` or a zero budget selects greedy GOO within
+// the calling thread's scope. Plain BGPs can use indexed execution.
 #[cfg(feature = "dp-planner")]
 pub mod dp;
 #[cfg(feature = "dp-planner")]
@@ -2954,7 +2953,7 @@ mod tests {
         use spargebra::algebra::GraphPattern;
 
         let graph = Graph::load_str(
-            "<urn:a> <urn:p> <urn:b> . <urn:b> <urn:p> <urn:c>, <urn:d> .",
+            "@prefix : <urn:> . :a :p :b . :b :p :c, :d . :c :p :e . :d :p :f .",
             "turtle",
         )
         .unwrap();
@@ -2986,6 +2985,23 @@ mod tests {
                 Some(graph.dict().term(allowed[0])),
                 Some(graph.dict().term(allowed[2])),
             ]]
+        );
+
+        // Three connected patterns qualify for DP on the default store.
+        // Only the middle scan reads the alternate index here, and both
+        // copies of the input must survive without following the :d edge.
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s <urn:p> ?x . ?x <urn:p> ?y . ?y <urn:p> ?z"),
+            (1, &source),
+            Some(&source_input("VALUES ?s { <urn:a> <urn:a> }")),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(
+            &result,
+            ["s", "x", "y", "z"],
+            &[["urn:a", "urn:b", "urn:c", "urn:e"]; 2],
         );
     }
 

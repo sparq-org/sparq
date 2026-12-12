@@ -78,7 +78,7 @@ impl RoomStore for Memory {
         if self.fail.load(Ordering::SeqCst) || agent.subject == "blocked" {
             return Err(Fault::Store);
         }
-        if file.kind == LogKind::Update && self.pause_create.load(Ordering::SeqCst) {
+        if self.pause_create.load(Ordering::SeqCst) {
             self.entered.notify_one();
             self.released.notified().await;
         }
@@ -312,6 +312,33 @@ async fn failed_create_reconciliation_keeps_newer_edits() {
     assert_eq!(restored_text(&restored), "first-later");
 }
 
+async fn join_compacting_room(store: &Memory) -> (Relay<Memory>, Session) {
+    let relay = Relay::new(
+        store.clone(),
+        Limits {
+            compact_after: 1,
+            ..Default::default()
+        },
+        store.changes.clone(),
+    );
+    let writer = Agent {
+        subject: "writer".into(),
+        client: None,
+        origin: None,
+    };
+    relay.ticket([72; 32], "room", writer).await.unwrap();
+    let session = relay.join([72; 32], "room").await.unwrap();
+    (relay, session)
+}
+
+fn only_snapshot(store: &Memory) -> LogFile {
+    let files = store.files.lock().unwrap();
+    assert_eq!(files.len(), 1, "expected a single compacted log file");
+    let snapshot = LogFile::decode(files.values().next().unwrap()).unwrap();
+    assert_eq!(snapshot.kind, LogKind::Snapshot);
+    snapshot
+}
+
 #[tokio::test(start_paused = true)]
 async fn missing_folded_file_does_not_delay_compaction() {
     for kind in [LogKind::Snapshot, LogKind::Update] {
@@ -334,27 +361,7 @@ async fn missing_folded_file_does_not_delay_compaction() {
                 .encode(),
             );
         }
-        let relay = Relay::new(
-            store.clone(),
-            Limits {
-                compact_after: 1,
-                ..Default::default()
-            },
-            store.changes.clone(),
-        );
-        relay
-            .ticket(
-                [72; 32],
-                "room",
-                Agent {
-                    subject: "writer".into(),
-                    client: None,
-                    origin: None,
-                },
-            )
-            .await
-            .unwrap();
-        let _session = relay.join([72; 32], "room").await.unwrap();
+        let (_relay, _session) = join_compacting_room(&store).await;
         tokio::time::advance(std::time::Duration::from_millis(500)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -365,12 +372,60 @@ async fn missing_folded_file_does_not_delay_compaction() {
             "finish in the first cycle"
         );
         assert!(store.delete_fault.lock().unwrap().is_none());
-        let files = store.files.lock().unwrap();
-        assert_eq!(files.len(), 1);
-        let snapshot = LogFile::decode(files.values().next().unwrap()).unwrap();
-        assert_eq!(snapshot.kind, LogKind::Snapshot);
-        assert_eq!(snapshot.update, update);
+        assert_eq!(only_snapshot(&store).update, update);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_last_folded_update_allows_compaction_on_the_next_tick() {
+    use std::time::Duration;
+    let store = Memory::default();
+    let doc = Doc::with_client_id(9751);
+    let text = doc.get_or_insert_text("text");
+    text.push(&mut doc.transact_mut(), "first");
+    let original = LogFile {
+        kind: LogKind::Update,
+        millis: 10,
+        nonce: 1,
+        update: doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default()),
+    };
+    store
+        .files
+        .lock()
+        .unwrap()
+        .insert("original".into(), original.encode());
+
+    // Remove the only folded file between the compactor's read and its delete.
+    store.pause_create.store(true, Ordering::SeqCst);
+    let (relay, session) = join_compacting_room(&store).await;
+    tokio::time::timeout(Duration::from_secs(2), store.entered.notified())
+        .await
+        .expect("snapshot creation must start");
+    assert!(store.files.lock().unwrap().remove("original").is_some());
+    store.pause_create.store(false, Ordering::SeqCst);
+    store.released.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), store.committed.notified())
+        .await
+        .expect("snapshot creation must finish");
+    assert_eq!(restored_text(&only_snapshot(&store).update), "first");
+
+    // A new writer would reset the backoff and mask a failed deletion.
+    let before = doc.transact().state_vector();
+    text.push(&mut doc.transact_mut(), "-next");
+    let delta = doc.transact().encode_state_as_update_v1(&before);
+    relay
+        .handle(
+            &session,
+            &Message::Sync(SyncMessage::Update(delta)).encode_v1(),
+        )
+        .await
+        .unwrap();
+    // Past the next flush tick, but before the first retry would be due.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert_eq!(restored_text(&only_snapshot(&store).update), "first-next");
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test(start_paused = true)]
@@ -390,27 +445,7 @@ async fn folded_snapshot_delete_fault_keeps_updates() {
                 .encode(),
             );
         }
-        let relay = Relay::new(
-            store.clone(),
-            Limits {
-                compact_after: 1,
-                ..Default::default()
-            },
-            store.changes.clone(),
-        );
-        relay
-            .ticket(
-                [73; 32],
-                "room",
-                Agent {
-                    subject: "writer".into(),
-                    client: None,
-                    origin: None,
-                },
-            )
-            .await
-            .unwrap();
-        let _session = relay.join([73; 32], "room").await.unwrap();
+        let (_relay, _session) = join_compacting_room(&store).await;
         tokio::time::advance(std::time::Duration::from_millis(500)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
