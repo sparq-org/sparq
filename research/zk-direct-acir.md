@@ -113,15 +113,23 @@ preparation checks the original signed decimal string and snapshot evidence
 before returning `Unsupported`. A clear bit and the supplied siblings derive the
 root. The list and purpose encodings, length, depth and root determine the
 accepted snapshot leaf.
+Status evidence selects the signed `credentialStatus` row and uses canonical field
+encodings for the root and both sibling paths. When status is disabled, both
+backends require empty status evidence lists. A signed suspension purpose with
+matching evidence returns `Unsupported`. Setting `statusSize` on the selected entry
+to the integer `1` returns `Unsupported("ACIR explicit statusSize")`. Other sizes
+fail validation.
+Malformed or nonzero signed indices return `Invalid("ACIR status index")`.
+
 Validity requires both signed endpoints. Inclusive containment implies their order.
-Freshness requires a checked creation time. Omitted consumers require their disabled
-public words. The profile admits no issuer exceptions or missing-status exception.
-Witness preparation returns `Unsupported` for issuer-scoped holder binding,
-status `allowMissing`, suspension with matching evidence, explicit integer status size one and valid intervals
-with missing endpoints. Empty presentations require empty holder evidence.
-Status evidence selects the signed credentialStatus
-row and uses canonical field encodings for its root and both sibling paths.
-When status is disabled, both backends require empty status evidence lists.
+For an otherwise valid open interval, the prover names the missing `validFrom` or
+`validUntil` using the same signed cells as the circuit. If neither is present,
+a valid creation time leads to a refusal naming `validFrom` first.
+Freshness requires a checked creation time. Empty presentations require empty
+holder evidence. Omitted consumers require their disabled public words.
+The prover returns `Unsupported` for an explicit holder issuer list or status
+`allowMissing` in the reconstructed policy even when every supplied credential
+has matching evidence. The circuit requires both flags to be false.
 
 ## Exact evaluation
 
@@ -180,6 +188,10 @@ The source profile accepts default-graph IRI resources, IRI objects, and a subse
 of integer, decimal, date, whole-second UTC dateTime, Boolean and plain string
 literals. Blank source terms and released graph labels, general property paths,
 captures of bound outer variables and general arithmetic are outside this profile.
+ASK, a projection of other terms and an empty SELECT can all use the same
+credential graph pattern. A live SELECT cell containing the credential graph
+label returns `Unsupported("ACIR credential graph label release")`. The circuit
+excludes these cells.
 
 During witness preparation, the emitter returns named refusals before invoking the
 prover. An ill-typed literal, an unrepresentable key or a local dateTime affects
@@ -190,10 +202,10 @@ seconds and a final `Z`. Ordering needs a complete string key, while equality
 can use RDF identity even for a prefix key. Effective boolean value requires a
 boolean operand. The profile supports COUNT and SAMPLE. SUM, AVG, MIN and MAX
 require numeric bound operands. A selected operand or partial sum whose absolute
-scaled value reaches the 112-bit limit returns `Capacity`. Live graph labels in
-SELECT output and unsupported literal classes in enabled comparisons return
-`Unsupported`. AVG refuses quotients outside the exact decimal
-profile. Default graph negated property sets are supported in either direction.
+scaled value reaches the 112-bit limit returns `Capacity`. Unsupported literal
+classes in enabled comparisons return `Unsupported`. AVG refuses quotients
+outside the exact decimal profile. Default graph negated property sets are
+supported in either direction.
 
 These checks report `Unsupported` for excluded forms and `Capacity` for exceeded
 numeric or key limits. They leave the corresponding constraints in the program
@@ -228,18 +240,43 @@ and checks which assertion rejects it. It substitutes another decimal for AVG,
 tests SAMPLE with distinct candidates and removes a required endpoint from
 each nonempty negated path direction. The campaign checks named
 admissions against the manifest and catalogue plan hashes against the Node assets.
-An interrupted run resumes from the last published JSONL checkpoint with
-the same executable, fixtures, environment and revision. A refusal stops that
-case on that backend only. A failed process is retried on resume. The driver
-checks the public statement digest across paths and repetitions and the key
-digest within each backend and plan. Admission means host preparation only.
-The issuer-scoped controls use a fixed trust roster, including a second issuer.
-The payment cases are synthetic adaptations with fixed public buckets.
+Admission means host preparation only. The issuer-scoped controls use a fixed
+trust roster, including a second issuer. The payment cases are synthetic
+adaptations with fixed public buckets.
+
+Each path prepares its own fixture. A refusal on one path leaves the other eligible.
+The driver records a runtime failure separately, continues with the other jobs
+and exits unsuccessfully. Repeating the command retries failed attempts and skips
+completed repetitions and named refusals for the same campaign build.
+Each invocation holds an exclusive lock on its output directory through the
+final report. Each checkpoint replaces the previous JSONL file atomically.
+If a resume or `--report` finds the directory busy, retry after the active
+invocation exits.
+
+Run `nargo check --program-dir zk/noir-query/core` first to populate a cold
+dependency cache. The driver hashes its own source, the release example, pinned
+tools, proving target, generated fixtures, catalogue plan pins, coverage expectations
+and transitive Noir manifests and sources into `build_sha256`. The `git` field records
+HEAD at invocation. You can resume across commits when the build stays the same.
+Summaries list the group's `invocation_commits`. A changed build,
+incompatible machine or tool metadata, or older data without a build identity
+requires a fresh output directory. The driver checks compatibility before
+resuming and checks the build and accumulated evidence before appending a row.
+
+Use `--report` to rebuild `inventory.json` and the timing summaries from the output
+directory. An empty backend entry means no attempt has been recorded. The inventory
+checks that the plan and reconstructed statement match across paths and
+repetitions. It checks the key digest for each backend and plan, and the opcode
+counts and circuit size for each case and backend. A paired comparison requires
+at least five distinct verified repetitions, the four common controls and any
+required operator controls on both paths. Complete evidence also requires
+gate attribution on both paths.
 
 Use `--attribute` with a narrow `--cases` filter to include bb's per-opcode gate
 accounting. The script assigns Noir costs to the nearest mapped library frame and
 direct costs to emitter sections. Shared hash and ABI costs can move between
-categories. A timing run should use a separate directory without attribution.
+categories. To keep attribution separate from timing, run `--gates-only --attribute` in the
+same output directory. Its records go to `gates.jsonl` and never count as proofs.
 Use `--path acir` or `--path noir` to schedule one side of a pair at a time.
 
 ## Below ACIR

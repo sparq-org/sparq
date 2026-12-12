@@ -184,9 +184,10 @@ impl Slot<'_> {
         let time = |t: W| c.linear(&[(pow2(176), t)], Fr::from(3) * pow2(240) + pow2(239));
         if features.validity {
             let now = time(p[14]);
-            let mut endpoints = 0;
+            let mut endpoints = [false; 2];
             let mut valid = true;
-            for (predicate, start) in VALIDITY_ENDPOINTS {
+            for ((predicate, start), present) in VALIDITY_ENDPOINTS.into_iter().zip(&mut endpoints)
+            {
                 let value = self.get(self.subject, predicate).0;
                 self.reads.check(c, value, self.active, self.plan)?;
                 c.implies(self.active, value[3], c.constant(3));
@@ -197,20 +198,22 @@ impl Slot<'_> {
                 };
                 c.forbid(self.active, outside);
                 if c.val(value[0]) == ONE {
-                    endpoints += 1;
+                    *present = true;
                     valid &= c.val(value[3]) == Fr::from(3) && c.val(outside) == ZERO;
                 }
             }
             // Classify open intervals only for admission. The circuit above
             // always requires both endpoints. Noir falls back to creation
             // when neither endpoint is signed.
-            if endpoints == 0 {
+            let [from, until] = endpoints;
+            if !from && !until {
                 valid = c.val(created[3]) == Fr::from(3) && c.val(created[4]) <= c.val(now);
             }
-            if c.val(self.active) == ONE && endpoints < 2 && valid {
-                return Err(Error::Unsupported(
-                    "ACIR validity requires both endpoints".into(),
-                ));
+            if c.val(self.active) == ONE && !(from && until) && valid {
+                let missing = if from { "validUntil" } else { "validFrom" };
+                return Err(Error::Unsupported(format!(
+                    "ACIR validity requires {missing}"
+                )));
             }
         }
         if features.freshness {

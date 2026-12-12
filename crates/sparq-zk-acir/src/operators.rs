@@ -678,7 +678,9 @@ pub(crate) fn evaluate(
                     .unwrap_or([c.zero(); 8]);
                 let graph = c.is(cell[1], 2);
                 if c.val(graph) == ONE {
-                    return Err(Error::Unsupported("ACIR released graph label".into()));
+                    return Err(Error::Unsupported(
+                        "ACIR credential graph label release".into(),
+                    ));
                 }
                 c.fix(graph, 0);
                 if !plan.released_set() {

@@ -1,14 +1,16 @@
-"""Resumable paired UltraHonk measurements. Run with Python 3 and msgpack."""
+"""Resumable paired UltraHonk measurements. Run with Python 3.11+ and msgpack."""
 
 import argparse
 import base64
 import collections
+import fcntl
 import gzip
 import hashlib
 import io
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -17,6 +19,7 @@ import zlib
 from pathlib import Path
 
 import msgpack
+import tomllib
 from cases import ROOT, cases
 
 TARGET = ["-t", "noir-recursive"]
@@ -24,6 +27,7 @@ CRS = ["--crs_path", "/tmp/sparq_noir_query_crs"]
 CONTROLS = ["table", "result", "request_digest", "credential"]
 BIN = Path(os.environ["CARGO_TARGET_DIR"]) / "release/examples/campaign"
 MANIFEST = Path(__file__).resolve().parents[1] / "coverage.json"
+ENVIRONMENT = ("environment", "cpu", "nproc", "ram", "rust", "nargo", "bb", "target")
 
 
 def facts():
@@ -35,7 +39,7 @@ def facts():
     if nargo != "nargo version = 1.0.0-beta.21" or bb != "5.0.0-nightly.20260324":
         raise RuntimeError("wrong toolchain")
     return {
-        "environment": "development, shared four-vCPU cloud container",
+        "environment": "development, shared cloud container",
         "git": run("git", "rev-parse", "HEAD"),
         "cpu": run("grep", "-m1", "model name", "/proc/cpuinfo").split(":")[-1].strip(),
         "ram": run("head", "-1", "/proc/meminfo"),
@@ -45,6 +49,56 @@ def facts():
         "nargo": nargo,
         "target": TARGET[-1],
     }
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def noir_sources():
+    """Hash the library and its path and pinned Git dependencies as read by nargo."""
+    packages = {}
+
+    def visit(directory):
+        directory = directory.resolve()
+        if directory in packages:
+            return packages[directory]
+        manifest = directory / "Nargo.toml"
+        files = [manifest, *sorted((directory / "src").rglob("*.nr"))]
+        sources = {str(p.relative_to(directory)): sha256(p) for p in files}
+        for name, dep in (
+            tomllib.loads(manifest.read_text()).get("dependencies", {}).items()
+        ):
+            if "path" in dep:
+                child = directory / dep["path"]
+            else:
+                repo = dep["git"].removeprefix("https://")
+                child = (
+                    Path.home() / "nargo" / repo / dep["tag"] / dep.get("directory", "")
+                )
+            sources[name] = visit(child)
+        packages[directory] = sources
+        return sources
+
+    return visit(ROOT / "zk/noir-query/core")
+
+
+def build_identity(fixtures, pinned, expected):
+    # HEAD identifies an invocation. Committing an unchanged working tree
+    # must not split a campaign, and editing inputs without committing must.
+    inputs = {
+        "binary": sha256(BIN),
+        "driver": sha256(Path(__file__)),
+        "tools": {tool: sha256(Path(shutil.which(tool))) for tool in ("nargo", "bb")},
+        "target": TARGET,
+        "noir": noir_sources(),
+        "fixtures": fixtures,
+        "catalogue": pinned,
+        "coverage": expected,
+    }
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    return {"binary_sha256": inputs["binary"], "build_sha256": digest}
 
 
 def invoke(directory, args, reject=False, expected=()):
@@ -82,7 +136,9 @@ def opcodes(path):
     with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as raw:
         if raw.read(1) != b"\x03":
             raise ValueError("unexpected ACIR encoding")
-        return count_opcodes(msgpack.Unpacker(raw, strict_map_key=False))
+        return count_opcodes(
+            msgpack.Unpacker(raw, strict_map_key=False, max_buffer_size=2**31)
+        )
 
 
 def count_opcodes(unpacker):
@@ -304,6 +360,7 @@ def evidence(records, names, manifest=None):
     """Keep fixture admission, runtime failures, and measured pairs distinct."""
     result = {name: {"acir": {}, "noir": {}} for name in names}
     keys = {}
+    opcodes_by_path = {}
     for row in records:
         case = result[row["case"]]
         side = case[row["path"]]
@@ -331,6 +388,12 @@ def evidence(records, names, manifest=None):
             if row.get("operator_controls"):
                 side["operator_controls"] = row["operator_controls"]
         if "circuit_size" in row:
+            pair = row["case"], row["path"]
+            if (
+                "opcodes" in row
+                and opcodes_by_path.setdefault(pair, row["opcodes"]) != row["opcodes"]
+            ):
+                raise ValueError(f"opcodes changed for {pair}")
             if (
                 side.setdefault("circuit_size", row["circuit_size"])
                 != row["circuit_size"]
@@ -379,17 +442,11 @@ def summary(records, out, inventory):
             "paired": inventory[name]["paired"],
             "complete": inventory[name]["complete"],
         }
+        data["invocation_commits"] = sorted({r["git"] for r in rows})
         for key in (
-            "environment",
-            "cpu",
-            "nproc",
-            "ram",
-            "rust",
-            "nargo",
-            "bb",
-            "target",
-            "git",
+            *ENVIRONMENT,
             "binary_sha256",
+            "build_sha256",
             "statement_sha256",
             "plan",
         ):
@@ -424,15 +481,13 @@ def summary(records, out, inventory):
                 "iqr": q[2] - q[0] if q else None,
             }
         data["opcodes"] = rows[0]["opcodes"]
-        if any(r["opcodes"] != data["opcodes"] for r in rows):
-            raise ValueError("different artifacts in a measurement group")
         result.append(data)
     (out / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
     lines = [
         "# Direct ACIR and Noir",
         "",
         (
-            "Research grade and externally unaudited. Development runs on a shared four-vCPU cloud container. "
+            "Research grade and externally unaudited. Development runs on a shared cloud container. "
             "See inventory.json for admission, refusals, failed attempts, controls and attribution by path. "
             "Only pairs with at least five verified repetitions and all required rejections per path meet the timing criterion. "
             "See raw.jsonl for machine and version information and summary.json for medians and inclusive IQRs. "
@@ -517,18 +572,20 @@ def read_run(out, meta):
             if path.exists()
             else []
         )
-        if any(any(row.get(k) != v for k, v in meta.items()) for row in rows):
-            raise ValueError(
-                "resume with the original build, fixtures and environment or use a fresh results directory"
-            )
+        for key in ("build_sha256", "binary_sha256", *ENVIRONMENT):
+            if any(row.get(key) != meta[key] for row in rows):
+                raise ValueError(
+                    f"incompatible {key} in {path}, use a fresh results directory"
+                )
         records[name] = rows
     return records
 
 
-def report(out, names, records, manifest):
-    inventory = evidence(
-        (row for rows in records.values() for row in rows), names, manifest
-    )
+def inventory_for(records, names, manifest):
+    return evidence((row for rows in records.values() for row in rows), names, manifest)
+
+
+def report(out, records, inventory):
     (out / "inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
     if records["raw"]:
         summary(records["raw"], out, inventory)
@@ -563,14 +620,38 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(exist_ok=True, parents=True)
+    # All checkpoint files and reports share one snapshot for this invocation.
+    directory = os.open(out, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit(f"campaign directory is busy: {out}") from None
+        run_campaign(args, out)
+    finally:
+        os.close(directory)
+
+
+def run_campaign(args, out):
     meta = facts()
-    meta["binary_sha256"] = hashlib.sha256(BIN.read_bytes()).hexdigest()
-    paths = ("acir", "noir") if args.path == "both" else (args.path,)
+    catalogue = json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())
+    pinned = {x["example"]["name"]: x["planHash"] for x in catalogue["entries"]}
+    expected = (
+        {r["id"]: r for r in json.loads(MANIFEST.read_text())["cases"]}
+        if MANIFEST.exists()
+        else {}
+    )
     fixtures = dict(cases())
-    meta["fixtures_sha256"] = hashlib.sha256(
-        json.dumps(fixtures, sort_keys=True).encode()
-    ).hexdigest()
+    if expected and fixtures.keys() != expected.keys():
+        raise ValueError("coverage inventory and benchmark fixtures differ")
+    build = build_identity(fixtures, pinned, expected)
+    meta.update(build)
+    paths = ("acir", "noir") if args.path == "both" else (args.path,)
     records = read_run(out, meta)
+    inventory = inventory_for(records, fixtures, expected)
+    if args.report:
+        report(out, records, inventory)
+        return
     kind = "raw"
     if args.admission:
         kind = "admission"
@@ -594,21 +675,9 @@ def main():
     stopped = {(x["case"], x["path"]) for x in rows if x.get("status") == "refused"}
     failed = False
 
-    catalogue = json.loads((ROOT / "js/zk-query/assets/catalogue.json").read_text())
-    pinned = {x["example"]["name"]: x["planHash"] for x in catalogue["entries"]}
-    expected = (
-        {r["id"]: r for r in json.loads(MANIFEST.read_text())["cases"]}
-        if MANIFEST.exists()
-        else {}
-    )
-    if expected and fixtures.keys() != expected.keys():
-        raise ValueError("coverage inventory and benchmark fixtures differ")
-    if args.report:
-        report(out, fixtures, records, expected)
-        return
     selected = [name for name in fixtures if re.search(args.cases, name)]
     if not selected or args.reps < 1:
-        parser.error("select at least one fixture and a positive repetition count")
+        raise SystemExit("select at least one fixture and a positive repetition count")
     for name in selected:
         case = fixtures[name]
         for rep in range(1, 2 if once else args.reps + 1):
@@ -631,11 +700,16 @@ def main():
                     # A failed attempt can be retried on resume. It neither
                     # refuses this input nor suppresses the other backend.
                     failed = True
-                    row = dict(path=path, status="failed", error=str(error))
+                    row = {"path": path, "status": "failed", "error": str(error)}
                     print(error, flush=True)
                 if "error" in row:
                     stopped.add((name, path))
+                # A long job can span a rebuild. Check both the inputs and
+                # the resulting statement before persisting a new checkpoint.
+                if build_identity(fixtures, pinned, expected) != build:
+                    raise ValueError("campaign build changed during measurement")
                 rows.append(dict(meta, case=name, rep=rep, **row))
+                inventory = inventory_for(records, fixtures, expected)
                 # Publish whole JSONL checkpoints. An interruption leaves
                 # the preceding checkpoint readable, even during a write.
                 pending = raw.with_suffix(".part")
@@ -643,7 +717,7 @@ def main():
                     for record in rows:
                         print(json.dumps(record), file=f)
                 pending.replace(raw)
-        report(out, fixtures, records, expected)
+        report(out, records, inventory)
     if failed:
         raise SystemExit("one or more attempts failed, see " + str(raw))
 

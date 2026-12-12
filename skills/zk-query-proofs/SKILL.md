@@ -79,6 +79,11 @@ For the research-grade, externally unaudited Rust alternative, see
 literal and operand limits before proving. Use `xsd:dateTime` for optional creation
 metadata and revocation with the exact string index `"0"` for direct status checks.
 Malformed or nonzero signed index strings return `Invalid("ACIR status index")`.
+Omit `statusSize` on the signed entry. The direct prover returns `Unsupported`
+for an explicit integer size of one, status `allowMissing`, issuer-scoped holder
+binding and credential graph label release. With validity enabled, supply both
+signed endpoints. A refusal for an otherwise valid open interval names the
+missing endpoint.
 Include computed SUM and AVG terms in the
 [result vocabulary](references/query-method-contracts.md#result-vocabulary). Its profile includes exact numeric AVG,
 canonical SAMPLE and negated property sets on the default graph.

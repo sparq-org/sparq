@@ -300,10 +300,40 @@ fn numeric_extrema_refuse_both_signs_at_the_first_integer_over_capacity() {
     }
 }
 
+fn graph_case(form: &str) -> Fixture {
+    with_object(
+        &format!("{form} {{ GRAPH ?g {{ ?s <urn:p> ?x }} }}"),
+        "<urn:o>",
+    )
+}
+
+#[test]
+fn only_releasing_the_credential_graph_label_is_unsupported() {
+    let select = graph_case("SELECT ?g WHERE");
+    assert_eq!(
+        emit(&select.plan, Some(select.input())).err(),
+        Some(Error::Unsupported(
+            "ACIR credential graph label release".into()
+        ))
+    );
+    for form in ["ASK", "SELECT ?x WHERE"] {
+        let f = graph_case(form);
+        emit(&f.plan, Some(f.input())).unwrap();
+    }
+    let empty = with_object(
+        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:absent> ?x } }",
+        "<urn:o>",
+    );
+    assert_eq!(select.plan.hash(), empty.plan.hash());
+    assert_eq!(
+        emit(&select.plan, None).unwrap().artifact,
+        emit(&empty.plan, Some(empty.input())).unwrap().artifact
+    );
+}
+
 #[test]
 fn only_live_graph_labels_and_enabled_comparison_literals_are_excluded() {
     for query in [
-        "SELECT ?g WHERE { GRAPH ?g { ?s <urn:p> ?x } }",
         "SELECT (SAMPLE(?g) AS ?v) WHERE { GRAPH ?g { ?s <urn:p> ?x } }",
         r#"ASK { ?s <urn:p> ?x FILTER(?x = "2025-06-01T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) }"#,
     ] {
@@ -312,7 +342,7 @@ fn only_live_graph_labels_and_enabled_comparison_literals_are_excluded() {
         let reason = if query.starts_with("ASK") {
             "ACIR comparison literal class"
         } else {
-            "ACIR released graph label"
+            "ACIR credential graph label release"
         };
         assert_eq!(
             emit(&f.plan, Some(f.input())).err(),
@@ -663,17 +693,17 @@ fn validity_profile_refuses_open_intervals_but_preserves_policy_errors() {
         program.artifact,
         emit(&valid.plan, Some(valid.input())).unwrap().artifact
     );
-    for f in [
-        validity_case(Some(2020), None, None),
-        validity_case(None, Some(2030), None),
-        validity_case(None, None, Some(2020)),
+    for (f, missing) in [
+        (validity_case(Some(2020), None, None), "validUntil"),
+        (validity_case(None, Some(2030), None), "validFrom"),
+        (validity_case(None, None, Some(2020)), "validFrom"),
     ] {
         assert_eq!(f.plan.hash(), valid.plan.hash());
         assert_eq!(
             emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Unsupported(
-                "ACIR validity requires both endpoints".into()
-            ))
+            Some(Error::Unsupported(format!(
+                "ACIR validity requires {missing}"
+            )))
         );
     }
     for f in [
@@ -882,25 +912,38 @@ fn suspension_refusal_requires_valid_status_evidence() {
     assert_eq!(emit(&f.plan, Some(f.input())).err(), invalid);
 }
 
-#[test]
-fn status_profile_distinguishes_explicit_size_from_invalid_size() {
-    let invalid = Some(Error::Invalid("ACIR constraint in status".into()));
-    for (entry, value, expected) in [
-        ("urn:other", typed("1", "integer"), None),
-        (
-            "urn:entry",
-            typed("01", "integer"),
-            Some(Error::Unsupported("ACIR explicit statusSize".into())),
-        ),
-        ("urn:entry", typed("2", "integer"), invalid.clone()),
-        ("urn:entry", typed("1.0", "decimal"), invalid),
-    ] {
-        let mut case = envelope_case();
+fn status_size_case(size: Option<(&str, &str)>) -> Fixture {
+    let mut case = envelope_case();
+    case["envelope"] = serde_json::json!({"status": true});
+    if let Some((entry, value)) = size {
         case["sources"][0] =
             format!("<{entry}> <https://www.w3.org/ns/credentials/status#statusSize> {value} .")
                 .into();
-        let f = Fixture::new(&case).unwrap();
-        assert_eq!(emit(&f.plan, Some(f.input())).err(), expected);
+    }
+    Fixture::new(&case).unwrap()
+}
+
+#[test]
+fn status_profile_distinguishes_explicit_size_from_invalid_size() {
+    let omitted = status_size_case(None);
+    let compiled = emit(&omitted.plan, None).unwrap();
+    let unrelated = status_size_case(Some(("urn:other", &typed("1", "integer"))));
+    for f in [omitted, unrelated] {
+        assert_eq!(
+            compiled.artifact,
+            emit(&f.plan, Some(f.input())).unwrap().artifact
+        );
+    }
+    let invalid = Error::Invalid("ACIR constraint in status".into());
+    let unsupported = Error::Unsupported("ACIR explicit statusSize".into());
+    for (value, expected) in [
+        (typed("1", "integer"), unsupported.clone()),
+        (typed("01", "integer"), unsupported),
+        (typed("2", "integer"), invalid.clone()),
+        (typed("1.0", "decimal"), invalid),
+    ] {
+        let f = status_size_case(Some(("urn:entry", &value)));
+        assert_eq!(emit(&f.plan, Some(f.input())).err(), Some(expected));
     }
 }
 
@@ -939,14 +982,52 @@ fn noir_solves_empty_presentation_only_with_empty_holder_evidence() {
 #[test]
 #[ignore = "requires pinned nargo and bb"]
 fn noir_solves_both_policies_refused_by_direct_admission() {
+    compare_with_noir(&excluded_policies().map(|(f, reason)| (f, Some(reason))));
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_omitted_and_explicit_singleton_status_size() {
+    compare_with_noir(&[
+        (status_size_case(None), None),
+        (
+            status_size_case(Some(("urn:entry", &typed("1", "integer")))),
+            Some("ACIR explicit statusSize"),
+        ),
+    ]);
+}
+
+#[test]
+#[ignore = "requires pinned nargo and bb"]
+fn noir_solves_graph_and_validity_cases_across_the_direct_profile_boundary() {
+    compare_with_noir(&[(
+        graph_case("SELECT ?g WHERE"),
+        Some("ACIR credential graph label release"),
+    )]);
+    compare_with_noir(&[(graph_case("ASK"), None)]);
+    compare_with_noir(&[
+        (
+            validity_case(Some(2020), None, Some(2020)),
+            Some("ACIR validity requires validUntil"),
+        ),
+        (
+            validity_case(None, Some(2030), Some(2020)),
+            Some("ACIR validity requires validFrom"),
+        ),
+        (validity_case(Some(2020), Some(2030), Some(2020)), None),
+    ]);
+}
+
+fn compare_with_noir(fixtures: &[(Fixture, Option<&str>)]) {
     let root = tempfile::tempdir().unwrap();
-    let fixtures = excluded_policies();
-    let prover = noir_prover(&fixtures[0].0, root.path());
-    for (f, reason) in fixtures {
-        prover.execute(&f.noir_toml().unwrap(), "policy").unwrap();
+    let first = &fixtures[0].0;
+    let prover = noir_prover(first, root.path());
+    for (f, refusal) in fixtures {
+        assert_eq!(first.plan.hash(), f.plan.hash());
+        prover.execute(&f.noir_toml().unwrap(), "profile").unwrap();
         assert_eq!(
             emit(&f.plan, Some(f.input())).err(),
-            Some(Error::Unsupported(reason.into()))
+            refusal.map(|why| Error::Unsupported(why.into()))
         );
     }
 }

@@ -689,9 +689,19 @@ with matching revocation evidence returns `Unsupported("ACIR padded status index
 An all-zero index longer than the Noir witness limit of 20 bytes returns `Capacity`.
 An entry with purpose `"suspension"` and matching evidence returns
 `Unsupported("ACIR suspension status purpose")`.
-Validity requires both signed endpoints and the status entry must omit `statusSize`.
-Issuer-scoped binding, open validity intervals, explicit status size one, optional
-status and released graph labels return `Unsupported`.
+Malformed or nonzero signed indices return `Invalid("ACIR status index")`.
+Omit `statusSize` on the selected entry. An explicit integer one returns
+`Unsupported("ACIR explicit statusSize")`. Other sizes fail validation.
+The direct prover rejects `allowMissing: true` and an explicit holder issuer list
+even when every credential has matching evidence. The respective `Unsupported`
+reasons are `ACIR status allowMissing` and `ACIR issuer-scoped holder binding`.
+For validity, supply signed `validFrom` and `validUntil` on each active credential.
+An otherwise valid open interval returns `Unsupported` with `ACIR validity requires validFrom`
+or `ACIR validity requires validUntil`. If both are absent and the creation time
+would satisfy the policy, the refusal names `validFrom` first.
+ASK and SELECT can match a credential graph. Returning its label in a SELECT
+cell gives `Unsupported("ACIR credential graph label release")`.
+
 Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
 for both signed objects and value reads. Even an unread ill-typed literal can
 prevent opening the credential. Decimal reads count trailing fractional zeros.
