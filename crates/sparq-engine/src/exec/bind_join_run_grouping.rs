@@ -47,10 +47,8 @@ fn values_seed_drives_index_probes_through_a_star() {
     assert_eq!(take_observed().2, 4);
 }
 
-#[test]
-fn capped_values_probe_a_missing_component_once_per_key() {
+fn independent_links(n: usize) -> String {
     let mut ttl = String::from("PREFIX : <urn:>\n");
-    let n = 8;
     for i in 0..n + 2 {
         if i < n {
             ttl.push_str(&format!(":s :member :m{i} ; :tag :t{i} ; :author :a{i} .\n"));
@@ -63,6 +61,13 @@ fn capped_values_probe_a_missing_component_once_per_key() {
         }
         ttl.push_str(&format!(":other{i} a :Target .\n"));
     }
+    ttl
+}
+
+#[test]
+fn capped_values_probe_a_missing_component_once_per_key() {
+    let n = 8;
+    let mut ttl = independent_links(n);
     let g = Graph::load_str(&ttl, "turtle").unwrap();
     let body = "{ ?s :member ?m ; :tag ?t ; :author ?a ; :link ?l .
                   ?l a :Target . VALUES ?s { :s } }";
@@ -85,6 +90,77 @@ fn capped_values_probe_a_missing_component_once_per_key() {
     assert!(rows
         .iter()
         .all(|r| r[0].as_ref().unwrap().to_string() == "<urn:l0>"));
+}
+
+#[test]
+fn capped_values_probe_a_matching_component_once_per_key() {
+    for n in [8, 32, 128] {
+        let ttl = independent_links(n) + ":l0 a :Target .";
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        // Exhaust the product. Each tag must see the same one matching link.
+        let q = format!(
+            "PREFIX : <urn:> SELECT ?t ?l WHERE {{
+                ?s :tag ?t ; :link ?l . ?l a :Target . VALUES ?s {{ :s }}
+            }} LIMIT {}",
+            n + 1
+        );
+        take_observed();
+        let rows = crate::query(&g, &q).unwrap().rows;
+        let probes = take_observed().2;
+        assert_eq!(rows.len(), n);
+        assert!(rows
+            .iter()
+            .all(|r| r[1].as_ref().unwrap().to_string() == "<urn:l0>"));
+        assert_eq!(rows.iter().map(|r| &r[0]).collect::<FxHashSet<_>>().len(), n);
+        // One link scan and one type probe per link, independent of tag count.
+        assert_eq!(probes, n + 2);
+    }
+}
+
+#[test]
+fn capped_values_replay_only_the_current_groups_suffixes() {
+    let ttl = independent_links(4) + ":l0 a :Target . :l1 a :Target . :s2 :link :l0 .";
+    let g = Graph::load_str(&ttl, "turtle").unwrap();
+    let q = "PREFIX : <urn:> SELECT ?s ?t ?a ?l ?note WHERE {
+        ?s :tag ?t ; :author ?a ; :link ?l . ?l a :Target .
+        VALUES (?s ?t ?note) { (:s2 UNDEF :m1) (:s UNDEF :m0) (:s :t2 :m2)
+                                (:s UNDEF :m1) (:s UNDEF :m0) }
+    }";
+    let prev = sip::set_enabled(false);
+    let expected = crate::query(&g, q).unwrap().rows;
+    sip::set_enabled(prev);
+    assert_eq!(expected.len(), 9 + 3 * 32 + 8);
+    let budget = crate::QueryBudget {
+        max_rows: Some(expected.len()),
+        max_bytes: Some(expected.len() * 5 * budget::BYTES_PER_ID),
+        ..crate::QueryBudget::unlimited()
+    };
+    take_observed();
+    let full = format!("{q} LIMIT {}", expected.len() + 1);
+    let rows = crate::query_with_budget(&g, &full, &budget).unwrap().rows;
+    // The three distinct restrictions each open the remaining components
+    // once and check each of their links once, even for duplicate members.
+    assert_eq!(take_observed().2, 3 + 7 + 7);
+    let bag = |rows: Vec<_>| {
+        let mut counts = FxHashMap::default();
+        for row in rows {
+            *counts.entry(row).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    assert_eq!(bag(rows), bag(expected));
+    // Cut through the second key's product. Replayed rows count against
+    // both the requested cap and the working budget.
+    let limited = format!("{q} LIMIT 50");
+    assert_eq!(crate::query_with_budget(&g, &limited, &budget).unwrap().len(), 50);
+    let tight = crate::QueryBudget {
+        max_rows: Some(49),
+        ..budget
+    };
+    assert_eq!(
+        crate::query_with_budget(&g, &limited, &tight).unwrap_err(),
+        "query budget exceeded (max-rows)"
+    );
 }
 
 /// `ex:n2` carries TWO ages, so one run must fan out to two matches.

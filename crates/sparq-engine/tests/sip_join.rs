@@ -416,6 +416,33 @@ fn selective_star_keeps_its_seed_under_row_and_byte_caps() {
     }
 }
 
+fn check_selective_seed(
+    g: &Graph,
+    body: &str,
+    budget: &QueryBudget,
+    rows: usize,
+    child_rows: usize,
+    keys: usize,
+) {
+    let sel = format!("{PFX}SELECT * WHERE {body}");
+    let prev = sip_testing::set_enabled(false);
+    let expected = query(g, &sel).unwrap();
+    sip_testing::set_enabled(prev);
+    assert_eq!(expected.len(), rows);
+    sip_testing::reset_stats();
+    let result = query_with_budget(g, &sel, budget).unwrap();
+    assert_eq!(result.vars, expected.vars);
+    assert_eq!(sorted_rows(&result), sorted_rows(&expected));
+    assert_eq!(sip_testing::stats(), (true, child_rows, keys));
+    assert_eq!(
+        ask_with_budget(g, &format!("{PFX}ASK {body}"), budget),
+        Ok(true)
+    );
+    let limited = query_with_budget(g, &format!("{sel} LIMIT 1"), budget).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert!(expected.rows.contains(&limited.rows[0]));
+}
+
 #[test]
 fn selective_course_seed_survives_a_final_many_to_many_join() {
     let ttl: String = (0..100)
@@ -438,23 +465,7 @@ fn selective_course_seed_survives_a_final_many_to_many_join() {
             2,
         ),
     ] {
-        let sel = format!("{PFX}SELECT * WHERE {body}");
-        let prev = sip_testing::set_enabled(false);
-        let expected = query(&g, &sel).unwrap();
-        sip_testing::set_enabled(prev);
-        assert_eq!(expected.len(), rows);
-        sip_testing::reset_stats();
-        let result = query_with_budget(&g, &sel, &budget).unwrap();
-        assert_eq!(result.vars, expected.vars);
-        assert_eq!(sorted_rows(&result), sorted_rows(&expected));
-        assert_eq!(sip_testing::stats(), (true, 4, keys));
-        assert_eq!(
-            ask_with_budget(&g, &format!("{PFX}ASK {body}"), &budget),
-            Ok(true)
-        );
-        let limited = query_with_budget(&g, &format!("{sel} LIMIT 1"), &budget).unwrap();
-        assert_eq!(limited.len(), 1);
-        assert!(expected.rows.contains(&limited.rows[0]));
+        check_selective_seed(&g, &body, &budget, rows, 4, keys);
     }
 }
 
@@ -650,6 +661,65 @@ fn capped_values_count_only_compatible_solutions() {
 }
 
 #[test]
+fn capped_values_reject_a_partial_key_conflict_before_the_product() {
+    let g = load(
+        "ex:good a ex:Thing ; ex:p ex:ok ; ex:q ex:ok ; ex:r ex:ok ; ex:t ex:ok .
+         ex:skip a ex:Thing ; ex:p 1,2,3,4 ; ex:q 1,2,3,4 ; ex:r 1,2,3,4 ; ex:t 1,2,3,4 .",
+    );
+    let body = "{ ?s a ex:Thing ; ex:p ?p ; ex:q ?q ; ex:r ?r ; ex:t ?t .
+                  VALUES (?s ?p) { (ex:skip ex:ok) (ex:good UNDEF) } }";
+    sip_testing::reset_stats();
+    assert_eq!(ask(&g, &format!("{PFX}ASK {body}")), Ok(true));
+    let ask_stats = sip_testing::stats();
+    sip_testing::reset_stats();
+    let rows = multiset(&g, &format!("SELECT ?s ?p WHERE {body} LIMIT 1"));
+    assert_eq!(
+        rows,
+        vec![vec![
+            Some("<http://example.org/good>".into()),
+            Some("<http://example.org/ok>".into())
+        ]]
+    );
+    // Only the wildcard key produces a complete candidate, in either form.
+    assert_eq!([ask_stats, sip_testing::stats()], [(true, 1, 2); 2]);
+}
+
+#[test]
+fn selective_seed_restricts_every_prefix_of_an_expanding_chain() {
+    let ttl: String = (0..200)
+        .map(|i| {
+            format!(
+                "ex:n{i} ex:follows ex:n{}, ex:n{} ; ex:tag ex:x, ex:y, ex:z . ex:f{i} ex:tag ex:x .\n",
+                (i + 1) % 200,
+                (i + 2) % 200
+            )
+        })
+        .collect();
+    let g = load(&ttl);
+    let budget = QueryBudget {
+        max_rows: Some(32),
+        ..QueryBudget::unlimited()
+    };
+    let chain = "?u ex:follows ?a . ?a ex:follows ?b . ?b ex:follows ?c . ?c ex:follows ?d .";
+    for driver in ["VALUES ?u { ex:n0 }", "BIND(ex:n0 AS ?u)"] {
+        let body = format!("{{ {driver} {chain} }}");
+        check_selective_seed(&g, &body, &budget, 16, 16, 1);
+    }
+    // The tag scan still comes last, but fixing ?u disconnects it.
+    // Fixing only the tag leaves the entire leading chain unrestricted.
+    for tail in [
+        "?u ex:tag ?tag . VALUES ?u { ex:n0 }",
+        "?d ex:tag ?tag . VALUES ?tag { ex:x }",
+    ] {
+        let q = format!("SELECT * WHERE {{ {chain} {tail} }}");
+        sip_testing::reset_stats();
+        let (off, on) = on_off(&g, &q);
+        assert_eq!(on, off);
+        assert!(!sip_testing::stats().0);
+    }
+}
+
+#[test]
 fn selective_pattern_precedes_many_to_many_join_with_or_without_a_budget() {
     // Only q0 has a rank. Seeding ?k first can join every matching ?p with
     // every subject tagged ex:g before checking that last pattern.
@@ -671,7 +741,7 @@ fn selective_pattern_precedes_many_to_many_join_with_or_without_a_budget() {
         (values, bgp),
         // A dictionary miss on the first key must not hide the risky second plan.
         (bgp, "VALUES ?k { ex:missing ex:K }"),
-        // A third possible expansion still leaves two before the final step.
+        // A third expansion still declines when seeding moves the rank check.
         (bgp, "?q ex:detail ?d . VALUES ?k { ex:K }"),
     ] {
         let q = format!("{PFX}SELECT ?p ?q WHERE {{ {left} {right} }}");
@@ -772,6 +842,8 @@ proptest::proptest! {
             "?s ?p ?s . ?s ex:score ?n .",
             // Binding ?s and ?p disconnects the first scan from the other two.
             "?s ?p ?o . ?s ?p ?m . ?m ex:score ?n .",
+            // Nested products with a partially bound prefix and a duplicate payload.
+            "?s ex:score ?n . ?s ?p ?m . ?s ?p ?o .",
             "?o ?p ?s . ?o ex:score ?n . ?o ?q ?m .",
         ] {
             let q = format!("SELECT ?tag ?n ?s ?p ?o ?q ?m WHERE {{ {bgp} {table} }}");

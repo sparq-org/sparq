@@ -1009,19 +1009,23 @@ SPARQL Update `USING` identity behavior.
 - **Sideways information passing (SIP)** is enabled by default. A small materialized left
   input (up to 64 rows) can drive the right side of a join. A trailing `VALUES` table can
   also drive a flat, acyclic basic graph pattern (BGP) on its left. The executor checks
-  the raw table before changing the evaluation order. Only shared columns bound in every
-  input row can drive the join. For a single triple pattern, a group containing just
+  the raw table before changing the evaluation order. Shared columns bound in every
+  input row form the initial key. For a single triple pattern, a group containing
   one row can also check that row’s other bound columns in the index.
   - **Direct index probes** use exact term IDs, including IRIs, literals and blank nodes.
-    For longer BGPs the executor keeps the ordinary plan when multiple scans could
-    multiply rows on join keys before later patterns restrict the result. If two
-    scans could expand a key, seeding remains eligible when the second expansion
-    comes last. A star with a bound subject can still use probes under a row or
-    byte budget. A trailing table stays after the BGP if it exceeds the available
-    rows or bytes, or would add local terms under a byte or year limit.
+    For longer BGPs the executor guards against moving a selective scan behind
+    a many-to-many join. Two expanding scans are eligible if the second comes
+    last. Longer chains can also use probes when the first scan binds the entire
+    key and the connected scan order stays the same. A star with a bound
+    subject can still use probes under a row or byte budget. A trailing table
+    stays after the BGP if it exceeds the available rows or bytes, or would
+    add local terms under a byte or year limit.
   - For eligible `ASK` and `LIMIT` queries the probes stop once enough complete,
-    compatible solutions have been found. If binding a key splits the BGP into
-    independent parts, an empty part rules out that key immediately.
+    compatible solutions have been found. For multiple patterns, rows with the
+    same key are grouped by their other shared cells so each probe can apply
+    bound values early and leave `UNDEF` free. If binding splits the BGP into
+    independent parts, the executor stops on an empty part and reuses successful
+    matches from the capped result.
   - **Algebra substitution** requires IRI keys and variables guaranteed bound in the
     affected scopes. For example, a known `?erdoes` IRI can restrict the
     `?document dc:creator ?erdoes` scan inside each eligible `UNION` branch.
