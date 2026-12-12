@@ -735,8 +735,28 @@ pub(super) fn transitive_closure_pairs(pairs: FxHashSet<(Id, Id)>) -> FxHashSet<
 }
 
 pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bindings, String> {
+    eval_bgp_from::<false>(graph, patterns, None, None)
+}
+
+/// Keep the alternate index out of ordinary queries, including lean builds
+/// where only the default graph planner is reachable.
+pub(super) fn eval_bgp_from<const MIXED: bool>(
+    graph: &Graph,
+    patterns: &[TriplePattern],
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
+    input: Option<Bindings>,
+) -> Result<Bindings, String> {
+    let (alternate, input) = if MIXED {
+        (alternate, input)
+    } else {
+        (None, None)
+    };
+    if input.as_ref().is_some_and(|table| table.rows.is_empty()) {
+        // The entry point recovers the full schema on an empty result.
+        return Ok(Bindings::unsorted(vec![], vec![]));
+    }
     if patterns.is_empty() {
-        return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
+        return Ok(input.unwrap_or_else(|| Bindings::unsorted(vec![], vec![Row::new()])));
     }
     // DefaultGraphMode::Empty (L1 dataset view): a non-empty BGP at top-level
     // graph scope has ZERO rows, with its normal variable schema (the empty BGP
@@ -747,17 +767,35 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
     // RDF 1.2 triple-term patterns with variables decompose into synthetic-variable
     // slots + structural-unification relations, joined by the ordinary machinery (F14).
     let (rewritten, constraints) = extract_quoted_constraints(patterns);
-    if !constraints.is_empty() {
+    if !constraints.is_empty() && input.is_none() {
         // zk-trace: structural-unification relations scan the store without
         // per-pattern attribution — mark Op::QuotedTriples so a consumer
         // fails closed (ZkTrace::first_uncaptured).
         #[cfg(feature = "zk")]
         let _zk = crate::zk::op_scope(crate::zk::Op::QuotedTriples);
-        let bindings = eval_bgp(graph, &rewritten)?;
+        let bindings = eval_bgp_from::<MIXED>(graph, &rewritten, alternate, None)?;
         return join_quoted_constraints(graph, bindings, &constraints);
     }
-    if patterns.len() >= 3 && bgp_is_cyclic(patterns) {
-        return eval_bgp_wcoj(graph, patterns);
+    // Even an acyclic block can form a cycle with the input table. If a
+    // scan supplies only part of the key, joining on it can multiply rows
+    // before another scan or triple-term constraint supplies the rest.
+    if !constraints.is_empty()
+        || !bgp_uses_binary(patterns)
+        || input
+            .as_ref()
+            .is_some_and(|table| split_input_keys(patterns, table))
+    {
+        let store_for = |i| match alternate {
+            Some((index, store)) if index == i => store,
+            _ => graph.store(),
+        };
+        let bindings = eval_bgp_wcoj(graph, &rewritten, store_for, input.as_ref(), &constraints)?;
+        // The key trie is a semijoin. Restore multiplicity, unbound cells
+        // and the columns that were private to the input.
+        return Ok(match input {
+            Some(input) => join_bindings(input, bindings),
+            None => bindings,
+        });
     }
     // (sq-5zf8i / §A4) Acyclic BGP: optionally run the Yannakakis bottom-up
     // full-semijoin PREPASS before the binary join (opt-in `yannakakis` feature, OFF by
@@ -767,8 +805,8 @@ pub(super) fn eval_bgp(graph: &Graph, patterns: &[TriplePattern]) -> Result<Bind
     // nothing to gain; its result is identical to the binary plan (semijoin reduction is
     // answer-preserving), so with the feature OFF this is byte-identical to before.
     #[cfg(feature = "yannakakis")]
-    if patterns.len() >= 2 {
+    if !MIXED && patterns.len() >= 2 {
         return eval_bgp_yannakakis(graph, patterns, &[]);
     }
-    eval_bgp_binary(graph, patterns, &[])
+    eval_bgp_binary_from::<MIXED>(graph, patterns, &[], alternate, input)
 }
