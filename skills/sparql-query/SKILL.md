@@ -1167,9 +1167,16 @@ SPARQL Update `USING` identity behavior.
   An unconditional single-pattern scan can also stop early when the seed covers every shared
   variable. Small ranges that fit the budget are scanned once in full. If seeding would
   leave a join disconnected from other scans, OPTIONAL keeps the original right plan to
-  avoid a premature Cartesian product.
-  Captured EXISTS bindings, strict numeric capacity and temporal year limits also keep the
-  ordinary right evaluation and join.
+  avoid a premature Cartesian product. With a row or byte limit, OPTIONAL only considers
+  seeding a plain BGP of three or more patterns if each pattern mentions a left variable.
+  It also keeps the original plan for chains of that size that remain connected after
+  seeding. Changing the starting scan could otherwise expand a large intermediate before
+  a selective join.
+  The engine checks the full left block against working-set limits before trimming it.
+  Captured EXISTS bindings, strict numeric capacity and temporal year limits keep the
+  ordinary right evaluation and join. So do OPTIONAL conditions and enclosing BINDs
+  that could raise a query error on a later match, including EXISTS and extension calls.
+  SIP skips substitution when a nested FILTER uses a builtin disabled in this build.
   `Join(A, B)` probes with a capped `A` through SIP and falls back when the probe misses.
   An OPTIONAL inside that probe keeps the full left block and all its matches because
   the enclosing join can reject earlier solutions.

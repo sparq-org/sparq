@@ -386,6 +386,42 @@ pub(super) fn subst_nnp(p: &NamedNodePattern, sub: &FxHashMap<Variable, oxrdf::N
     }
 }
 
+/// Restricting a scan or stopping a join can skip calls. Exclude extensions,
+/// volatile functions and builtins that eval_function_inner cannot execute.
+fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
+    use spargebra::algebra::Function as F;
+    match f {
+        F::Regex | F::Replace => cfg!(feature = "regex"),
+        F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
+        _ => matches!(
+            f,
+            F::Str | F::Lang | F::LangMatches | F::Datatype | F::Iri | F::Abs | F::Ceil
+            | F::Floor | F::Round | F::Concat | F::SubStr | F::StrLen | F::UCase | F::LCase
+            | F::EncodeForUri | F::Contains | F::StrStarts | F::StrEnds | F::StrBefore
+            | F::StrAfter | F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds
+            | F::Timezone | F::Tz | F::StrLang | F::StrDt | F::IsIri | F::IsBlank
+            | F::IsLiteral | F::IsNumeric | F::Triple | F::Subject | F::Predicate | F::Object
+            | F::IsTriple | F::LangDir | F::HasLang | F::HasLangDir | F::StrLangDir
+        ),
+    }
+}
+
+/// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
+/// Inspect even short-circuit arms, since later solutions can reach them.
+pub(super) fn can_skip_expression(expr: &Expression) -> bool {
+    struct Skippable;
+    impl crate::algebra_walk::Visitor for Skippable {
+        fn expression(&mut self, e: &Expression) -> bool {
+            match e {
+                Expression::Exists(_) => false,
+                Expression::FunctionCall(f, _) => can_skip_call(f),
+                _ => true,
+            }
+        }
+    }
+    crate::algebra_walk::all_expr(expr, &mut Skippable)
+}
+
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {
     use Expression as E;
     let bx = |x: Option<Expression>| x.map(Box::new);
@@ -421,10 +457,7 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
         ),
         E::Coalesce(list) => E::Coalesce(list.iter().map(|x| subst_expr(x, sub)).collect::<Option<Vec<_>>>()?),
         E::FunctionCall(f, args) => {
-            use spargebra::algebra::Function as F;
-            // Volatile or externally supplied behavior must not be duplicated
-            // across the optimizer's binding partitions.
-            if matches!(f, F::Now | F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Custom(_)) {
+            if !can_skip_call(f) {
                 return None;
             }
             E::FunctionCall(f.clone(), args.iter().map(|x| subst_expr(x, sub)).collect::<Option<Vec<_>>>()?)
@@ -449,32 +482,35 @@ pub(super) enum SipJoin<'a> {
 /// Replacing a shared variable by a constant can disconnect a BGP. The
 /// greedy planner may then cross an unrelated scan with the first scan
 /// of another component before a selective join reduces that component.
-/// A seeded star of independent scans has no such join left to perform.
-fn optional_seed_may_cross_early(
+/// Even a connected chain can expand before a selective join if binding
+/// changes its cheapest starting scan. With a working-set limit, keep the
+/// original plan for these chains too. Independent scans have no join left
+/// that could reduce a partial product.
+fn optional_seed_may_expand_early(
     p: &GraphPattern,
     seeded: impl Fn(&Variable) -> bool + Copy,
 ) -> bool {
     use GraphPattern as G;
-    let mixed_components = |patterns: &[TriplePattern]| {
+    let risky_order = |patterns: &[TriplePattern]| {
         if patterns.len() < 3 {
             return false;
         }
         let (_, count) = pattern_components(patterns, seeded);
-        count > 1 && count < patterns.len()
+        count < patterns.len() && (count > 1 || budget::snapshot().working_set_limited())
     };
 
     match p {
-        G::Bgp { patterns } => mixed_components(patterns),
-        G::Filter { inner, .. } => optional_seed_may_cross_early(inner, seeded),
+        G::Bgp { patterns } => risky_order(patterns),
+        G::Filter { inner, .. } => optional_seed_may_expand_early(inner, seeded),
         G::Join { .. } if is_conjunctive(p) => {
             // The evaluator plans adjacent conjunctive groups together.
             let mut patterns = Vec::new();
             flatten_conjunction(p, &mut patterns, &mut Vec::new());
-            mixed_components(&patterns)
+            risky_order(&patterns)
         }
         G::Join { left, right } | G::Union { left, right } => {
-            optional_seed_may_cross_early(left, seeded)
-                || optional_seed_may_cross_early(right, seeded)
+            optional_seed_may_expand_early(left, seeded)
+                || optional_seed_may_expand_early(right, seeded)
         }
         _ => false,
     }
@@ -525,9 +561,9 @@ pub(super) fn try_sip_join(
         return Ok(None);
     }
     // Every group substitutes the same variables. Decline before building
-    // groups if that would leave a join disconnected from other scans.
+    // groups if reordering the right side risks a large intermediate.
     if matches!(join, SipJoin::CappedOptional { .. })
-        && optional_seed_may_cross_early(right, |v| push.iter().any(|(key, ..)| key == v))
+        && optional_seed_may_expand_early(right, |v| push.iter().any(|(key, ..)| key == v))
     {
         return Ok(None);
     }
