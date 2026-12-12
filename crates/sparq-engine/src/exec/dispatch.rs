@@ -1462,9 +1462,20 @@ fn try_capped(
                     return try_single_scan(graph, &patterns[0], pat_filters[0], Some(cap), None);
                 }
             }
-            // Multi-pattern (or residual-FILTER) conjunctive shape: the block-driven
-            // capped join chain.
-            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap)
+            // Probe a cross-component equality before the binary chain would
+            // materialise the components' product for each seed block.
+            #[cfg(feature = "value-join")]
+            if !matches!(usage, CapUse::PreserveOptional)
+                && patterns.len() > 1
+                && !filters.is_empty()
+            {
+                if let Some(b) =
+                    eqjoin::try_eq_component_join(graph, local, &patterns, &filters, Some(cap))?
+                {
+                    return Ok(Some(b));
+                }
+            }
+            eval_bgp_binary_capped(graph, local, &patterns, &filters, cap, |block, _| Ok(block))
         }
         GraphPattern::Union { left, right } => {
             // Left branch first; the right branch is only touched when the left did
@@ -1693,15 +1704,18 @@ pub(super) const CAPPED_SEED_BLOCK_2: usize = 65_536;
 /// each block's actual cardinality and sort metadata. Pinning a cached hash build
 /// to the RHS can change row order, which the multiset contract allows.
 ///
+/// `finish` completes a filtered block (identity, or a value-join probe) with
+/// the remaining cap. Only the completed rows count towards early termination.
 /// Returns `None` (caller falls back to full evaluation) for the shapes the binary
 /// chain does not cover: cyclic (WCOJ / LFTJ) BGPs and quoted-triple (RDF 1.2)
 /// constraint decompositions.
 pub(super) fn eval_bgp_binary_capped(
     graph: &Graph,
-    local: &mut LocalVocab,
+    local: &LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
     cap: usize,
+    mut finish: impl FnMut(Bindings, usize) -> Result<Bindings, String>,
 ) -> Result<Option<Bindings>, String> {
     if !bgp_uses_binary(patterns) {
         return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
@@ -1866,6 +1880,7 @@ pub(super) fn eval_bgp_binary_capped(
             #[cfg(not(feature = "id-filter-fastpath"))]
             apply_filter(graph, local, &mut result, f)?;
         }
+        let result = finish(result, cap - acc.as_ref().map_or(0, |a| a.rows.len()))?;
         let merged = match acc.take() {
             None => result,
             Some(a) => union_bindings(a, result),
@@ -2716,7 +2731,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         // provably safe declines (`Ok(None)`) to the verbatim path below — see the
         // `eqjoin` module docs for the eligibility conditions and the soundness argument.
         #[cfg(feature = "value-join")]
-        if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters)? {
+        if let Some(b) = eqjoin::try_eq_component_join(graph, local, &patterns, &filters, None)? {
             return Ok(b);
         }
         return eval_flat_conjunctive(graph, local, &patterns, filters);

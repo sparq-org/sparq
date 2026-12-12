@@ -35,8 +35,8 @@
 //!    `Num::of_literal`, so a miss is a genuinely ill-formed-for-datatype lexical
 //!    the exact evaluator also type-errors — `Hard` defers to it) — fall into a
 //!    [`JKey::Hard`]
-//!    class that is paired by running the EXACT evaluator (`equal_expr`) against
-//!    every row of the other side: exactly today's semantics for those rows.
+//!    class that is paired by running the exact equality against every row
+//!    of the other side (in the residual FILTER itself for a capped probe).
 //! 2. **False positives are rechecked** — the pass NEVER consumes the FILTER: the
 //!    original filter expressions (including the equality) are re-applied verbatim
 //!    over the joined rows, so a key collision (e.g. two distinct high-precision
@@ -77,6 +77,12 @@
 //! component's evaluation (`eval_flat_conjunctive`, so sargable pushdown still
 //! applies); every other filter — including the join equalities — stays residual
 //! and runs verbatim after the joins.
+//!
+//! For ASK and unordered slices over two binary-plan components, the smaller
+//! seed drives the existing capped block chain. The other component is indexed
+//! once. Every probe pair passes the original residual expressions before it
+//! can satisfy the cap, including pairs with unkeyable terms. Exhausting the
+//! disjoint seed blocks therefore gives the complete bag on a short return.
 
 use super::*;
 use std::cell::Cell;
@@ -90,6 +96,10 @@ thread_local! {
     /// thread — the anti-vacuity witness for tests: eligible shapes must increment
     /// it, decline shapes must not.
     static FIRED: Cell<u64> = const { Cell::new(0) };
+    #[cfg(test)]
+    static CAPPED_PAIRS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    static PROBE_ROWS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -103,14 +113,14 @@ fn fired() -> u64 {
 }
 
 /// The value-join attempt over a flattened conjunctive group. `Ok(None)` = declined
-/// (the caller runs the verbatim path); `Ok(Some(b))` = the complete, filtered result
-/// of the group (residual filters already applied). See the module docs for the
-/// eligibility conditions and the soundness argument.
+/// (the caller runs the verbatim path). With a cap, the filtered result may be
+/// partial only after that many solutions have passed every residual filter.
 pub(super) fn try_eq_component_join(
     graph: &Graph,
     local: &mut LocalVocab,
     patterns: &[TriplePattern],
     filters: &[Expression],
+    cap: Option<usize>,
 ) -> Result<Option<Bindings>, String> {
     if DISABLED.with(|d| d.get()) {
         return Ok(None);
@@ -143,7 +153,10 @@ pub(super) fn try_eq_component_join(
     // Connected components of the pattern set (patterns sharing a variable join
     // anyway; only DISCONNECTED components cross-product today).
     let (comp_of_pattern, n_comps) = pattern_components(patterns, |_| false);
-    if n_comps < 2 {
+    // A capped probe must be the final join. With more components, later
+    // joins could still eliminate or multiply rows. Captured variables can
+    // also override a row's key during FILTER evaluation.
+    if n_comps < 2 || (cap.is_some() && (n_comps != 2 || !local.correlation.is_empty())) {
         return Ok(None);
     }
     let mut comp_vars: Vec<FxHashSet<Variable>> = vec![FxHashSet::default(); n_comps];
@@ -168,11 +181,11 @@ pub(super) fn try_eq_component_join(
             }
         }
     }
-    if edges.is_empty() {
+    if edges.is_empty() || (cap.is_some() && !bgp_uses_binary(patterns)) {
         return Ok(None);
     }
 
-    // Committed: everything below returns `Some`.
+    // Committed to the component plan.
     FIRED.with(|f| f.set(f.get() + 1));
 
     // Split the filters: a filter whose variables all live in one component is
@@ -191,15 +204,55 @@ pub(super) fn try_eq_component_join(
         }
     }
 
-    // Evaluate each component through exactly the machinery the whole group uses.
-    let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
-    for (ci, cf) in comp_filters.into_iter().enumerate() {
-        let pats: Vec<TriplePattern> = patterns
+    let component_patterns = |ci| {
+        patterns
             .iter()
             .enumerate()
             .filter(|(i, _)| comp_of_pattern[*i] == ci)
             .map(|(_, tp)| tp.clone())
-            .collect();
+            .collect::<Vec<_>>()
+    };
+    if let Some(cap) = cap {
+        let empty = || Bindings::unsorted(collect_vars(patterns), vec![]);
+        if cap == 0 {
+            return Ok(Some(empty()));
+        }
+        // Drive the component containing the original chain's smallest seed.
+        // Each disjoint block probes the SAME complete opposite component.
+        let prepared = prepare_bgp(graph, patterns)?;
+        if prepared.iter().any(|p| p.unsatisfiable) {
+            return Ok(Some(empty()));
+        }
+        let probe = comp_of_pattern[goo_seed(&prepared)];
+        let build = 1 - probe;
+        let (a, b) = &edges[0];
+        let (lv, rv) = if var_comp[a] == probe { (a, b) } else { (b, a) };
+        let right = eval_flat_conjunctive(
+            graph,
+            local,
+            &component_patterns(build),
+            std::mem::take(&mut comp_filters[build]),
+        )?;
+        if right.rows.is_empty() {
+            return Ok(Some(empty()));
+        }
+        let index = ValueIndex::new(graph, &right, right.col(rv).expect("build key"));
+        let result = eval_bgp_binary_capped(
+            graph,
+            local,
+            &component_patterns(probe),
+            &comp_filters[probe],
+            cap,
+            |block, remaining| index.probe_capped(graph, local, block, lv, &residual, remaining),
+        )?;
+        // Empty seed scans never visit the probe, but still need both headers.
+        return Ok(result.map(|b| if b.rows.is_empty() { empty() } else { b }));
+    }
+
+    // Evaluate each component through exactly the machinery the whole group uses.
+    let mut clusters: Vec<Option<Bindings>> = Vec::with_capacity(n_comps);
+    for (ci, cf) in comp_filters.into_iter().enumerate() {
+        let pats = component_patterns(ci);
         clusters.push(Some(eval_flat_conjunctive(graph, local, &pats, cf)?));
     }
 
@@ -429,6 +482,85 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
     }
 }
 
+/// One posting per build row, including duplicates. Keep the unkeyable
+/// rows separate so a keyed probe never has to scan the whole build.
+struct ValueIndex<'a> {
+    right: &'a Bindings,
+    keyed: FxHashMap<JKey, Vec<&'a Row>>,
+    hard: Vec<&'a Row>,
+}
+
+impl<'a> ValueIndex<'a> {
+    fn new(graph: &Graph, right: &'a Bindings, col: usize) -> Self {
+        let mut keyed: FxHashMap<JKey, Vec<&Row>> = FxHashMap::default();
+        let mut hard = Vec::new();
+        for row in &right.rows {
+            match key_of(graph, row[col]) {
+                JKey::Hard => hard.push(row),
+                key => keyed.entry(key).or_default().push(row),
+            }
+        }
+        Self { right, keyed, hard }
+    }
+
+    // A hard probe visits every build row. A keyed probe visits its bucket
+    // and the hard rows. These sets are disjoint even for hard/hard pairs.
+    fn candidates(&self, key: &JKey) -> impl Iterator<Item = &'a Row> + '_ {
+        let (hard, all) = if *key == JKey::Hard {
+            (&[][..], self.right.rows.as_slice())
+        } else {
+            (self.hard.as_slice(), &[][..])
+        };
+        let matches = self.keyed.get(key).into_iter().flatten();
+        matches.chain(hard).copied().chain(all)
+    }
+
+    fn probe_capped(
+        &self,
+        graph: &Graph,
+        local: &LocalVocab,
+        left: Bindings,
+        lv: &Variable,
+        residual: &[Expression],
+        cap: usize,
+    ) -> Result<Bindings, String> {
+        if left.rows.is_empty() {
+            return Ok(left);
+        }
+        #[cfg(test)]
+        PROBE_ROWS.set(PROBE_ROWS.get() + left.rows.len());
+        let lc = left.col(lv).expect("probe key");
+        let mut vars = left.vars;
+        vars.extend_from_slice(&self.right.vars);
+        let mut out = Bindings::unsorted(vars, Vec::new());
+        // The original FILTERs include the exact equality, so they also
+        // decide hard pairs and reject coarse numeric key collisions.
+        let checks: Vec<_> = residual
+            .iter()
+            .map(|f| compile_expr(f, &out, local))
+            .collect();
+        for l in left.rows {
+            'pair: for r in self.candidates(&key_of(graph, l[lc])) {
+                #[cfg(test)]
+                CAPPED_PAIRS.set(CAPPED_PAIRS.get() + 1);
+                let mut row = l.clone();
+                row.extend_from_slice(r);
+                for check in &checks {
+                    let value = eval_compiled(graph, local, &out, &row, check)?;
+                    if !effective_boolean(&value, local.ebv_semantics) {
+                        continue 'pair;
+                    }
+                }
+                out.rows.push(row);
+                if out.rows.len() == cap {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
 /// VALUE-equality semantics: keyable rows go through an id-free [`JKey`] hash table;
 /// [`JKey::Hard`] rows are paired by the exact evaluator against every opposite row
@@ -448,7 +580,7 @@ fn value_join(
         return Ok(join_bindings(left, right));
     };
     let lkeys: Vec<JKey> = left.rows.iter().map(|r| key_of(graph, r[lc])).collect();
-    let rkeys: Vec<JKey> = right.rows.iter().map(|r| key_of(graph, r[rc])).collect();
+    let index = ValueIndex::new(graph, &right, rc);
 
     let mut out_vars = left.vars.clone();
     out_vars.extend(right.vars.iter().cloned());
@@ -460,19 +592,10 @@ fn value_join(
     };
 
     // Keyed rows: build on the right, probe with the left.
-    let mut table: FxHashMap<&JKey, Vec<u32>> = FxHashMap::default();
-    for (ri, k) in rkeys.iter().enumerate() {
-        if !matches!(k, JKey::Hard) {
-            table.entry(k).or_default().push(ri as u32);
-        }
-    }
     for (li, lk) in lkeys.iter().enumerate() {
-        if matches!(lk, JKey::Hard) {
-            continue;
-        }
-        if let Some(idx) = table.get(lk) {
-            for &ri in idx {
-                emit(&mut rows, &left.rows[li], &right.rows[ri as usize]);
+        if let Some(matches) = index.keyed.get(lk) {
+            for rrow in matches {
+                emit(&mut rows, &left.rows[li], rrow);
             }
         }
     }
@@ -496,17 +619,14 @@ fn value_join(
             }
         }
     }
-    for (ri, rk) in rkeys.iter().enumerate() {
-        if !matches!(rk, JKey::Hard) {
-            continue;
-        }
-        let idb = right.rows[ri][rc];
+    for rrow in index.hard {
+        let idb = rrow[rc];
         for (li, lk) in lkeys.iter().enumerate() {
             if matches!(lk, JKey::Hard) {
                 continue;
             }
             if pair_true(left.rows[li][lc], idb)? {
-                emit(&mut rows, &left.rows[li], &right.rows[ri]);
+                emit(&mut rows, &left.rows[li], rrow);
             }
         }
     }
@@ -571,6 +691,202 @@ mod tests {
         let out = bag(g, q);
         assert_eq!(fired(), before, "value-join must DECLINE for this shape: {}", q);
         out
+    }
+
+    #[test]
+    fn capped_q12a_stops_at_first_verified_pair() {
+        let graph = Graph::load_str(
+            r#"@prefix : <http://ex/> .
+               :a a :Article ; :creator :p1, :p2 .
+               :b a :Inproc ; :creator :p3, :p4, :p5 .
+               :p1 :name "shared" . :p2 :name "shared" .
+               :p3 :name "shared" . :p4 :name "shared" . :p5 :name "shared" ."#,
+            "turtle",
+        )
+        .unwrap();
+        let body = "?a a ex:Article ; ex:creator ?p . ?p ex:name ?x .
+                    ?b a ex:Inproc ; ex:creator ?q . ?q ex:name ?y . FILTER(?x = ?y)";
+        let ask = format!("{PFX} ASK {{ {body} }}");
+        CAPPED_PAIRS.set(0);
+        assert!(crate::ask(&graph, &ask).unwrap());
+        assert_eq!(CAPPED_PAIRS.get(), 1, "stop inside a duplicate bucket");
+        let select = format!("{PFX} SELECT ?x WHERE {{ {body} }} LIMIT 7");
+        assert_eq!(assert_on_off_equal(&graph, &select).len(), 6);
+    }
+
+    #[test]
+    fn capped_probe_continues_after_rejected_blocks_and_uses_remaining_cap() {
+        let mut ttl = String::from("@prefix : <http://ex/> .\n");
+        for i in 0..1200 {
+            ttl.push_str(&format!(":l :p {i} . :r :q {i} .\n"));
+        }
+        ttl.push_str(":l :p 1200 .");
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        // Only the inline integer varies, so every index gives the same
+        // order. The smaller seed ?y has no passing pair in its first block.
+        let body = "ex:l ex:p ?x . ex:r ex:q ?y . FILTER(?x = ?y && ?x + ?y >= 2200)";
+        let q = format!("{PFX} SELECT ?x WHERE {{ {body} }}");
+        CAPPED_PAIRS.set(0);
+        PROBE_ROWS.set(0);
+        let rows = query(&g, &format!("{q} LIMIT 101")).unwrap().rows;
+        assert_eq!(rows.len(), 100);
+        assert_eq!(CAPPED_PAIRS.get(), 1200, "exhaust both blocks");
+        assert_eq!(PROBE_ROWS.get(), 1200, "drive the smaller seed");
+        PROBE_ROWS.set(0);
+        assert!(crate::ask(&g, &format!("{PFX} ASK {{ {body} }}")).unwrap());
+        assert_eq!(PROBE_ROWS.get(), 1200, "ASK must reach the late match");
+        let q = q.replace("2200", "0");
+        PROBE_ROWS.set(0);
+        assert_eq!(query(&g, &format!("{q} LIMIT 1")).unwrap().rows.len(), 1);
+        assert_eq!(PROBE_ROWS.get(), CAPPED_SEED_BLOCK);
+        CAPPED_PAIRS.set(0);
+        assert_eq!(
+            query(&g, &format!("{q} LIMIT 2 OFFSET 1024"))
+                .unwrap()
+                .rows
+                .len(),
+            2
+        );
+        assert_eq!(CAPPED_PAIRS.get(), 1026);
+    }
+
+    #[test]
+    fn capped_exact_recheck_rejects_collisions_and_probes_hard_rows() {
+        let g = Graph::load_str(
+            r#"@prefix : <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+               :a :p 1.00000000000000001 . :b :q 1.00000000000000002 .
+               :a :f "0.1"^^xsd:float . :b :d 0.1 .
+               :a :t "2020-01-01T12:00:00Z"^^xsd:dateTime .
+               :b :u "2020-01-01T13:00:00+01:00"^^xsd:dateTime ."#,
+            "turtle",
+        )
+        .unwrap();
+        for (p, q, n) in [("p", "q", 0), ("f", "d", 1), ("d", "f", 1), ("t", "u", 1)] {
+            let query =
+                format!("{PFX} SELECT * WHERE {{ ?a ex:{p} ?x . ?b ex:{q} ?y . FILTER(?x = ?y) }}");
+            let expected = assert_on_off_equal(&g, &query);
+            assert_eq!(expected.len(), n);
+            assert_eq!(
+                assert_on_off_equal(&g, &format!("{query} LIMIT 2")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn capped_empty_components_preserve_the_group_header() {
+        let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
+        for body in [
+            "?a ex:absent ?x . ?b ex:q ?y",
+            "{ ?a ex:p ?x FILTER(?x != \"v\") } ?b ex:q ?y",
+            "?a ex:p ?x { ?b ex:q ?y FILTER(?y != \"v\") }",
+        ] {
+            let q = format!("{PFX} ASK {{ {body} FILTER(?x = ?y) }}");
+            let spargebra::Query::Ask { pattern, .. } =
+                spargebra::SparqlParser::new().parse_query(&q).unwrap()
+            else {
+                unreachable!()
+            };
+            let mut patterns = Vec::new();
+            let mut filters = Vec::new();
+            let GraphPattern::Project { inner, .. } = pattern else {
+                unreachable!()
+            };
+            flatten_conjunction(&inner, &mut patterns, &mut filters);
+            // Inspect the internal header before SELECT projection can restore it.
+            let mut local = LocalVocab::for_dataset(&g);
+            let result = try_eq_component_join(&g, &mut local, &patterns, &filters, Some(1))
+                .unwrap()
+                .expect("eligible component join");
+            assert!(result.rows.is_empty());
+            let names: Vec<_> = result.vars.iter().map(Variable::as_str).collect();
+            assert_eq!(names, ["a", "x", "b", "y"]);
+            let before = fired();
+            assert!(!crate::ask(&g, &q).unwrap());
+            assert_eq!(fired(), before + 1);
+        }
+    }
+
+    #[test]
+    fn capped_random_slices_are_subbags_of_naive_products() {
+        let mut state = 0x2798_u32;
+        let mut draw = |n| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as usize % n
+        };
+        let terms = [
+            "1",
+            "1.0",
+            "2",
+            "2.0",
+            "0.1",
+            "\"0.1\"^^xsd:float",
+            "\"s\"",
+            "\"s\"@en",
+            ":iri",
+        ];
+        for _ in 0..48 {
+            let mut ttl = String::from(
+                "@prefix : <http://ex/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n",
+            );
+            for side in ["p", "q"] {
+                for i in 0..(1 + draw(12)) {
+                    let term = terms[draw(terms.len())];
+                    ttl.push_str(&format!(":{side}{i} :{side} {term} ; :n {} .\n", draw(4)));
+                }
+            }
+            let g = Graph::load_str(&ttl, "turtle").unwrap();
+            let body = "{ ?a ex:p ?x ; ex:n ?i FILTER(?i > 0) } ?b ex:q ?y ; ex:n ?j .
+                        FILTER(?y = ?x && ?i + ?j < 5)";
+            let q = format!("{PFX} SELECT ?x WHERE {{ {body} }}");
+            // Uncapped cross product with the same three-valued predicate.
+            let full = assert_declines(&g, &q.replace("?y = ?x", "!(?y != ?x)"));
+            let before = fired();
+            assert_eq!(
+                crate::ask(&g, &format!("{PFX} ASK {{ {body} }}")).unwrap(),
+                !full.is_empty()
+            );
+            assert_eq!(fired(), before + 1);
+            for (limit, offset) in [(0, 0), (1 + draw(5), draw(4)), (full.len() + 1, 0)] {
+                let rows = bag(&g, &format!("{q} LIMIT {limit} OFFSET {offset}"));
+                assert_eq!(rows.len(), limit.min(full.len().saturating_sub(offset)));
+                let mut remaining = full.clone();
+                for row in rows {
+                    let pos = remaining
+                        .iter()
+                        .position(|r| *r == row)
+                        .expect("excess occurrence");
+                    remaining.swap_remove(pos);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn capped_declines_unsafe_keys_and_armed_budgets() {
+        let g = load("<http://ex/a> <http://ex/p> \"v\" .\n<http://ex/b> <http://ex/q> \"v\" .\n");
+        let q =
+            format!("{PFX} SELECT * WHERE {{ ?a ex:p ?x . ?b ex:q ?y . FILTER(?x = ?y) }} LIMIT 1");
+        assert_eq!(assert_on_off_equal(&g, &q).len(), 1);
+        for filter in ["?x = ?y || false", "?x = ?y && STRLEN(?x) > 0"] {
+            assert_eq!(assert_declines(&g, &q.replace("?x = ?y", filter)).len(), 1);
+        }
+        let third = q.replace("FILTER", "?c ex:q ?z . FILTER");
+        assert_eq!(assert_declines(&g, &third).len(), 1);
+        let bind = format!(
+            "{PFX} SELECT * WHERE {{
+            {{ ?a ex:p ?x . ?b ex:q ?y . FILTER(?x = ?y) }}
+            BIND(IF(?x = \"v\", true, ex:custom(?y)) AS ?ok)
+        }} LIMIT 1"
+        );
+        assert_eq!(assert_declines(&g, &bind).len(), 1);
+        let budget = QueryBudget {
+            max_rows: Some(10),
+            ..Default::default()
+        };
+        let before = fired();
+        assert_eq!(query_with_budget(&g, &q, &budget).unwrap().rows.len(), 1);
+        assert_eq!(fired(), before);
     }
 
     // ---- q05a-shaped acceptance: two stars glued only by FILTER(?n1 = ?n2) ----
