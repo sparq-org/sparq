@@ -148,8 +148,7 @@ pub(super) fn single_pattern_scan_json_emit(
     if patterns.len() != 1 {
         return None;
     }
-    // Only pushed-down sargable numeric FILTER(s); a residual filter needs the general
-    // expression evaluator.
+    // Only pushed-down numeric or temporal comparisons can run inside the scan.
     let (pat_filters, residual) = split_sargable(graph, &patterns, &filters);
     if !residual.is_empty() {
         return None;
@@ -164,16 +163,27 @@ pub(super) fn single_pattern_scan_json_emit(
         Some(vs) => vs.iter().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
         None => pos_vars.iter().flatten().filter(|v| !v.as_str().starts_with(BNODE_VAR_PREFIX)).cloned().collect(),
     };
-    let cols: Vec<Option<usize>> = out_vars.iter().map(|v| pos_vars.iter().position(|x| x.as_ref() == Some(v))).collect();
-
+    // Every match binds the same columns. Escape each key once. Unbound
+    // projected variables appear only in the header.
+    let mut cols = Vec::with_capacity(out_vars.len());
     let mut head = String::from("{\"head\":{\"vars\":[");
     for (i, v) in out_vars.iter().enumerate() {
         if i > 0 {
             head.push(',');
         }
+        let start = head.len();
         head.push('"');
         crate::json::escape_into(&mut head, v.as_str());
         head.push('"');
+        if let Some(c) = pos_vars.iter().position(|x| x.as_ref() == Some(v)) {
+            let mut key = String::with_capacity(head.len() - start + 2);
+            if !cols.is_empty() {
+                key.push(',');
+            }
+            key.push_str(&head[start..]);
+            key.push(':');
+            cols.push((key, c));
+        }
     }
     head.push_str("]},\"results\":{\"bindings\":[");
     if unsat {
@@ -182,167 +192,132 @@ pub(super) fn single_pattern_scan_json_emit(
         return Some(());
     }
 
-    let scan = match filt {
-        Some((c, _)) => graph.store().scan_sorted(&id_pat, c),
-        None => graph.store().scan(&id_pat),
-    };
-    // Range-prune an all-inline filter column (identical to scan_to_bindings) so the
-    // order matches the general path exactly (byte-identical output).
-    let mut scan_rows: &[[Id; 3]] = scan.rows.as_ref();
-    if let Some((fpos, cmp)) = filt {
-        let actual_sort = scan.perm.order().into_iter().find(|&c| id_pat[c].is_none());
-        if actual_sort == Some(fpos) && scan_rows.first().is_some_and(|r| dict::is_inline(scan.to_spo(r)[fpos])) {
-            scan_rows = match inline_pass_values(cmp) {
-                Some((lo, hi)) => {
-                    let (lo_id, hi_id) = (dict::INLINE_BASE + lo, dict::INLINE_BASE + hi);
-                    let start = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] < lo_id);
-                    let end = scan_rows.partition_point(|r| scan.to_spo(r)[fpos] <= hi_id);
-                    &scan_rows[start..end]
-                }
-                None => &[],
-            };
-        }
-    }
-    // Per-row check: a no-op on a fully range-pruned slice; required for a mixed-datatype
-    // column where pruning was skipped.
-    let passes = |row: &[Id; 3]| -> bool {
-        match filt {
-            Some((fpos, cmp)) => cmp.test_id(graph, scan.to_spo(row)[fpos]),
-            None => true,
-        }
-    };
-    let write_row = |row: &[Id; 3], s: &mut String| {
-        let spo = scan.to_spo(row);
+    // Sorted scans repeat subjects and predicates. Remember offsets into
+    // the current chunk so a repeated id needs no dictionary lookup or
+    // escaping. A slot collision just replaces the older id.
+    const SLOTS: usize = 64;
+    let write_row = |spo: [Id; 3], s: &mut String, recent: &mut [Option<(Id, usize, usize)>]| {
         s.push('{');
-        let mut first = true;
-        for (vi, &col) in cols.iter().enumerate() {
-            let Some(c) = col else { continue };
-            if !first {
-                s.push(',');
+        for (key, c) in &cols {
+            s.push_str(key);
+            let id = spo[*c];
+            let slot = recent.get_mut(id as usize % SLOTS);
+            if let Some(&Some((cached, start, end))) = slot.as_deref() {
+                if cached == id {
+                    s.extend_from_within(start..end);
+                    continue;
+                }
             }
-            first = false;
-            s.push('"');
-            crate::json::escape_into(s, out_vars[vi].as_str());
-            s.push_str("\":");
-            write_store_id_json(graph, spo[c], s);
+            let start = s.len();
+            write_store_id_json(graph, id, s);
+            if let Some(slot) = slot {
+                *slot = Some((id, start, s.len()));
+            }
         }
         s.push('}');
     };
 
+    let mut recent = [None; SLOTS];
     let mut s = head;
-    // roborev 1538 / sq-7d3dj.10 (audit item 6): fan the JSON serialize out
-    // across cores when the installed budget cannot be violated by doing so — NO budget,
-    // or a DEADLINE-ONLY budget (the default HTTP server's 30s timeout, which has no
-    // row/byte cap). The fan-out builds every matching fragment before it can know a row
-    // or byte count, so a ROW / BYTE cap stays on the cooperative serial loop below
-    // (which checks `budget::exhausted` every 1024 rows and stops early). A deadline-only
-    // budget is admitted because the coarse `limits.hit(0)` re-check at each par-chunk
-    // boundary stops launching new chunks once the wall-clock deadline passes, bounding
-    // the overrun to ~one chunk per worker. A blanket !budget-active → true flip is
-    // REJECTED (see `parallel_json_fanout`).
-    #[cfg(feature = "parallel")]
-    if scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
-        if let Some(limits) = budget::parallel_json_fanout() {
-            use rayon::prelude::*;
-            // One string per chunk (≈ per worker), not per row — avoids one heap
-            // allocation per result cell. Chunks stay in order, so on the success path
-            // the bytes are identical to the serial path.
-            let chunk = scan_rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
-            let frags: Vec<(usize, String)> = scan_rows
-                .par_chunks(chunk)
-                .map(|rows| {
-                    // Coarse deadline re-check at the chunk boundary: once the wall-clock
-                    // deadline has passed, every later chunk produces nothing, so at most
-                    // the chunks already in flight (~one per worker) run to completion.
-                    // The installing thread's post-fan-out gate turns the passed deadline
-                    // into the timeout error, discarding this (now partial) result — so a
-                    // skipped chunk NEVER escapes as a truncated body. Under no budget / an
-                    // unexpired deadline this is one non-tripping `Instant` read per chunk.
-                    if limits.hit(0) {
-                        return (0usize, String::new());
-                    }
-                    let mut n = 0usize;
-                    let mut f = String::new();
-                    for row in rows {
-                        if !passes(row) {
-                            continue;
+    let mut written = 0;
+    let mut write_batch = |scan: sparq_core::store::Scan<'_>| {
+        #[cfg(test)]
+        lazy_scan_tests::INPUT.with(|counts| {
+            let (batches, rows) = counts.get();
+            counts.set((batches + 1, rows + scan.rows.len()));
+        });
+        // A pruned batch may have no surviving rows. Still check for cancellation
+        // before fetching the next block.
+        if budget::exhausted(written) {
+            return ControlFlow::Break(());
+        }
+        let (_, rows) = pruned_scan_rows(&scan, &id_pat, filt);
+        let matching = |row: &[Id; 3]| {
+            let spo = scan.to_spo(row);
+            filt.is_none_or(|(pos, cmp)| cmp.test_id(graph, spo[pos]))
+                .then_some(spo)
+        };
+
+        // Only a buffered, single-string request can afford to collect all the
+        // fragments. Streaming must reach the sink without waiting for Rayon.
+        #[cfg(feature = "parallel")]
+        if flush.is_none() && rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
+            if let Some(limits) = budget::parallel_json_fanout() {
+                use rayon::prelude::*;
+                let chunk = rows.len().div_ceil(rayon::current_num_threads() * 4).max(1);
+                let frags: Vec<_> = rows
+                    .par_chunks(chunk)
+                    .map(|part| {
+                        // Row and byte caps stay serial. A deadline is checked by
+                        // each worker and again on the installing thread below.
+                        let mut n = 0;
+                        let mut fragment = String::new();
+                        if !limits.hit(0) {
+                            for spo in part.iter().filter_map(matching) {
+                                if n != 0 {
+                                    fragment.push(',');
+                                }
+                                write_row(spo, &mut fragment, &mut []);
+                                n += 1;
+                            }
                         }
-                        if !f.is_empty() {
-                            f.push(',');
-                        }
-                        n += 1;
-                        write_row(row, &mut f);
-                    }
-                    (n, f)
-                })
-                .collect();
-            // Budget gate on the installing thread over the total row count — and, for a
-            // deadline-only budget, the now-past wall clock: sets the sticky flag the
-            // caller's `budget::check(0)` converts into the budget error (a chunk skipped
-            // above means the deadline is globally past, so this fires deterministically).
-            let total: usize = frags.iter().map(|(n, _)| n).sum();
-            budget::exhausted(total);
-            // Accumulate into `pending` and hand a chunk to `emit` at each flush boundary
-            // (byte-identical concatenation to the old `emit_chunk` Vec layout — only the
-            // chunk *boundaries* differ, and the concat is what the byte-identity contract
-            // covers). `s` already holds the head.
-            let mut pending = s;
-            let mut wrote = false;
-            for (_, f) in frags {
-                if f.is_empty() {
-                    continue;
+                        (n, fragment)
+                    })
+                    .collect();
+                if budget::exhausted(0) {
+                    return ControlFlow::Break(());
                 }
-                if wrote {
-                    pending.push(',');
-                }
-                wrote = true;
-                pending.push_str(&f);
-                if flush.is_some_and(|n| pending.len() >= n) {
-                    if emit(std::mem::take(&mut pending)).is_break() {
-                        return Some(());
+                for (n, fragment) in frags {
+                    if n == 0 {
+                        continue;
                     }
-                    // A cancellation (possibly set by the sink itself) or a deadline that
-                    // passed while emitting stops the stream here, rechecked per chunk.
-                    if budget::exhausted(total) {
-                        return Some(());
+                    if written != 0 {
+                        s.push(',');
                     }
+                    s.push_str(&fragment);
+                    written += n;
                 }
+                return ControlFlow::Continue(());
             }
-            // Never close the document over a result the budget cut short (#4239): the
-            // caller reports the abort, and a sink that saw `]}}` would hold a complete-
-            // looking but truncated body. Rechecked here, not cached from before emission.
-            if !budget::exhausted(total) {
-                pending.push_str("]}}");
-            }
-            if !pending.is_empty() {
-                let _ = emit(pending);
-            }
-            return Some(());
         }
+
+        for (i, row) in rows.iter().enumerate() {
+            if i != 0 && i & 1023 == 0 && budget::exhausted(written) {
+                return ControlFlow::Break(());
+            }
+            let Some(spo) = matching(row) else { continue };
+            if written != 0 {
+                s.push(',');
+            }
+            written += 1;
+            write_row(spo, &mut s, &mut recent);
+            if flush.is_some_and(|n| s.len() >= n) {
+                if budget::exhausted(written) {
+                    return ControlFlow::Break(());
+                }
+                emit(std::mem::take(&mut s))?;
+                recent.fill(None);
+                if budget::exhausted(written) {
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    };
+
+    let sort_col = filt.map(|(c, _)| c);
+    let flow = if flush.is_some() {
+        graph.store().scan_batches(&id_pat, sort_col, write_batch)
+    } else {
+        write_batch(match sort_col {
+            Some(c) => graph.store().scan_sorted(&id_pat, c),
+            None => graph.store().scan(&id_pat),
+        })
+    };
+    if flow.is_break() {
+        return Some(());
     }
-    let mut written = 0usize;
-    for (i, row) in scan_rows.iter().enumerate() {
-        // Coarse budget check every 1024 scanned rows; the caller's sticky check
-        // turns an early stop into the budget error (never a truncated result).
-        if i & 1023 == 0 && budget::exhausted(written) {
-            break;
-        }
-        if !passes(row) {
-            continue;
-        }
-        if written > 0 {
-            s.push(',');
-        }
-        written += 1;
-        write_row(row, &mut s);
-        if flush.is_some_and(|n| s.len() >= n)
-            && (emit(std::mem::take(&mut s)).is_break() || budget::exhausted(written))
-        {
-            return Some(());
-        }
-    }
-    // Final row-count gate (sticky). An exhausted budget leaves the document unclosed
-    // (#4239), as above.
+    // Never close a document that was cut short by the budget.
     if !budget::exhausted(written) {
         s.push_str("]}}");
     }
@@ -722,6 +697,177 @@ pub(super) fn count_leftjoin(
         total += cl * cr.max(1);
     }
     Some(total)
+}
+
+#[cfg(test)]
+mod lazy_scan_tests {
+    use super::*;
+    use crate::{query, query_json, query_json_stream_with_budget, QueryBudget};
+    use std::fmt::Write;
+
+    thread_local! {
+        // Count input batches and rows handed to the serializer, including
+        // rows that a pushed-down predicate will subsequently discard.
+        pub(super) static INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+
+    const DUMP: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
+
+    fn stream(graph: &Graph, q: &str) -> (String, usize) {
+        INPUT.set((0, 0));
+        let mut body = String::new();
+        query_json_stream_with_budget(graph, q, &QueryBudget::unlimited(), |chunk| {
+            body.push_str(&chunk);
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        (body, INPUT.get().0)
+    }
+
+    #[test]
+    fn first_flush_can_stop_a_compressed_dump_before_the_scan_finishes() {
+        let nt: String = (0..4000)
+            .map(|i| format!("<http://ex/s{i}> <http://ex/p> \"v{i}\" .\n"))
+            .collect();
+        let graph = Graph::load_str_compressed(&nt, "ntriples").unwrap();
+        INPUT.set((0, 0));
+        let mut at_break = None;
+        query_json_stream_with_budget(&graph, DUMP, &QueryBudget::unlimited(), |chunk| {
+            assert!(at_break.is_none());
+            assert!(chunk.starts_with("{\"head\""));
+            // The flush can overshoot the target by at most one binding.
+            assert!((64 * 1024..64 * 1024 + 256).contains(&chunk.len()));
+            let (batches, rows) = INPUT.get();
+            assert!(
+                batches > 1 && rows < graph.len(),
+                "input at first flush: {rows}"
+            );
+            at_break = Some((batches, rows));
+            ControlFlow::Break(())
+        })
+        .unwrap();
+        assert_eq!(at_break, Some(INPUT.get()), "scan continued after Break");
+
+        // A cap spans blocks, even when the sink would otherwise stop at the
+        // first flush. A later batch cannot reset the count or hide the error.
+        let budget = QueryBudget {
+            max_rows: Some(200),
+            ..QueryBudget::unlimited()
+        };
+        let result = query_json_stream_with_budget(&graph, DUMP, &budget, |_| {
+            panic!("an over-budget chunk reached the sink")
+        });
+        assert_eq!(result.unwrap_err(), "query budget exceeded (max-rows)");
+    }
+
+    #[test]
+    fn randomized_scan_bytes_match_materialized_terms() {
+        let mut state = 0xbc12_73dfu32;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        let mut ttl = String::from("@prefix e: <http://ex/> .\ne:remove e:n 222 .\n");
+        for i in 0..1500 {
+            let value = next() % 512;
+            let mixed = match next() % 4 {
+                0 => format!("{value}.5"),
+                1 => format!("\"quoted \\\"{value}\\\" Ω\"@fr"),
+                2 => format!("e:s{value}"),
+                _ => value.to_string(),
+            };
+            writeln!(ttl, "e:s{i} e:n {value} ; e:m {mixed} .").unwrap();
+        }
+        for (compressed, mut graph) in [
+            (false, Graph::load_str(&ttl, "turtle").unwrap()),
+            (true, Graph::load_str_compressed(&ttl, "turtle").unwrap()),
+        ] {
+            for overlay in [false, true] {
+                if overlay {
+                    crate::update_in_place(
+                        &mut graph,
+                        "PREFIX e: <http://ex/> DELETE DATA { e:remove e:n 222 }; INSERT DATA { e:new e:n 123 }",
+                    )
+                    .unwrap();
+                    assert!(graph.store().has_overlay());
+                }
+                // Only scans that include e:n intersect the pending changes.
+                let check = |q: &str, includes_n: bool| {
+                    let (body, batches) = stream(&graph, q);
+                    if compressed || (overlay && includes_n) {
+                        assert!(batches > 1, "expected incremental batches for {q}");
+                    } else {
+                        assert_eq!(batches, 1, "expected a single raw range for {q}");
+                    }
+                    let expected = crate::json::to_sparql_json(&query(&graph, q).unwrap());
+                    assert!(body == expected, "materialized terms differ for {q}");
+                    assert!(
+                        body == query_json(&graph, q).unwrap(),
+                        "buffered bytes differ for {q}"
+                    );
+                };
+                check(DUMP, true);
+                check("SELECT ?o ?absent ?s WHERE { ?s <http://ex/n> ?o }", true);
+                check(
+                    "SELECT ?s WHERE { ?s <http://ex/n> ?o FILTER(?o < 0) }",
+                    true,
+                );
+                for op in ["<", "<=", "=", ">=", ">"] {
+                    for p in ["m", "n"] {
+                        let k = next() % 512;
+                        let q = format!(
+                            "SELECT ?o ?s WHERE {{ ?s <http://ex/{p}> ?o FILTER(?o {op} {k}) }}"
+                        );
+                        check(&q, p == "n");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_scan_declines_without_bypassing_the_general_evaluator() {
+        let ttl: String = (0..300)
+            .map(|i| format!("<http://ex/s{i}> <http://ex/p> <http://ex/s0> .\n"))
+            .collect();
+        let g = Graph::load_str_compressed(&ttl, "ntriples").unwrap();
+        let (dump, batches) = stream(&g, DUMP);
+        assert!(batches > 1);
+        let exact = "SELECT * WHERE { <http://ex/s0> <http://ex/p> <http://ex/s0> }";
+        assert_eq!(
+            stream(&g, exact),
+            (crate::json::to_sparql_json(&query(&g, exact).unwrap()), 1)
+        );
+        for q in [
+            "SELECT ?x WHERE { ?x ?p ?x }",
+            "SELECT ?s WHERE { ?s ?p ?o FILTER(isIRI(?s)) }",
+            "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1",
+        ] {
+            let (body, batches) = stream(&g, q);
+            assert_eq!(batches, 0, "failed to decline {q}");
+            assert_eq!(body, crate::json::to_sparql_json(&query(&g, q).unwrap()));
+        }
+        let view = crate::DatasetView {
+            base: &g,
+            named: Default::default(),
+            default: crate::DefaultGraphMode::Empty,
+        };
+        let (empty, batches) = crate::with_view(&view, || stream(&g, DUMP));
+        assert_eq!(batches, 0);
+        assert!(empty.ends_with("\"bindings\":[]}}"));
+        assert_ne!(empty, dump);
+
+        #[cfg(feature = "zk")]
+        {
+            let _guard = crate::zk::install();
+            assert_eq!(stream(&g, DUMP), (dump, 0));
+            let trace = crate::zk::take();
+            assert_eq!(trace.patterns.len(), 1);
+            assert_eq!(trace.patterns[0].triples.len(), g.len());
+        }
+    }
 }
 
 #[cfg(test)]

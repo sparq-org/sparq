@@ -6329,6 +6329,7 @@ dependencies = [
  "sparq-merkle-suite",
  "sparq-query-protocol",
  "sparq-spargebra",
+ "sparq-substrate",
  "sparq-zk",
  "sparq-zk-compose",
  "tempfile",

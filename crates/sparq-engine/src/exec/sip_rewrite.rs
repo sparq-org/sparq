@@ -386,6 +386,42 @@ pub(super) fn subst_nnp(p: &NamedNodePattern, sub: &FxHashMap<Variable, oxrdf::N
     }
 }
 
+/// Restricting a scan or stopping a join can skip calls. Exclude extensions,
+/// volatile functions and builtins that eval_function_inner cannot execute.
+fn can_skip_call(f: &spargebra::algebra::Function) -> bool {
+    use spargebra::algebra::Function as F;
+    match f {
+        F::Regex | F::Replace => cfg!(feature = "regex"),
+        F::Md5 | F::Sha1 | F::Sha256 | F::Sha384 | F::Sha512 => cfg!(feature = "digest"),
+        _ => matches!(
+            f,
+            F::Str | F::Lang | F::LangMatches | F::Datatype | F::Iri | F::Abs | F::Ceil
+            | F::Floor | F::Round | F::Concat | F::SubStr | F::StrLen | F::UCase | F::LCase
+            | F::EncodeForUri | F::Contains | F::StrStarts | F::StrEnds | F::StrBefore
+            | F::StrAfter | F::Year | F::Month | F::Day | F::Hours | F::Minutes | F::Seconds
+            | F::Timezone | F::Tz | F::StrLang | F::StrDt | F::IsIri | F::IsBlank
+            | F::IsLiteral | F::IsNumeric | F::Triple | F::Subject | F::Predicate | F::Object
+            | F::IsTriple | F::LangDir | F::HasLang | F::HasLangDir | F::StrLangDir
+        ),
+    }
+}
+
+/// EXISTS can re-enter arbitrary graph evaluation, including a failing SERVICE.
+/// Inspect even short-circuit arms, since later solutions can reach them.
+pub(super) fn can_skip_expression(expr: &Expression) -> bool {
+    struct Skippable;
+    impl crate::algebra_walk::Visitor for Skippable {
+        fn expression(&mut self, e: &Expression) -> bool {
+            match e {
+                Expression::Exists(_) => false,
+                Expression::FunctionCall(f, _) => can_skip_call(f),
+                _ => true,
+            }
+        }
+    }
+    crate::algebra_walk::all_expr(expr, &mut Skippable)
+}
+
 pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedNode>) -> Option<Expression> {
     use Expression as E;
     let bx = |x: Option<Expression>| x.map(Box::new);
@@ -421,10 +457,7 @@ pub(super) fn subst_expr(e: &Expression, sub: &FxHashMap<Variable, oxrdf::NamedN
         ),
         E::Coalesce(list) => E::Coalesce(list.iter().map(|x| subst_expr(x, sub)).collect::<Option<Vec<_>>>()?),
         E::FunctionCall(f, args) => {
-            use spargebra::algebra::Function as F;
-            // Volatile or externally supplied behavior must not be duplicated
-            // across the optimizer's binding partitions.
-            if matches!(f, F::Now | F::Rand | F::Uuid | F::StrUuid | F::BNode | F::Custom(_)) {
+            if !can_skip_call(f) {
                 return None;
             }
             E::FunctionCall(f.clone(), args.iter().map(|x| subst_expr(x, sub)).collect::<Option<Vec<_>>>()?)
@@ -594,7 +627,7 @@ pub(super) fn try_values_bgp(
     if let Some(cap) = cap {
         return capped_values_join(graph, patterns, &table, &cols, cap).map(Some);
     }
-    eval_sip_groups(graph, local, &table, bgp, Some(patterns), &cols)
+    eval_sip_groups(graph, local, &table, bgp, Some(patterns), &cols, SipJoin::Inner)
 }
 
 fn seed_columns<R>(
@@ -658,20 +691,71 @@ fn seed_columns<R>(
     Some(cols)
 }
 
-/// Attempts sideways-information-passing evaluation of `Join(left, right)` given the
-/// already-evaluated `left`. Returns `Ok(Some(result))` when correlated evaluation
-/// fired (bag-equivalent to the cold join), or `Ok(None)` to fall back to cold. See
-/// the module comment for the soundness argument.
+pub(super) enum SipJoin<'a> {
+    Inner,
+    CappedOptional {
+        expression: Option<&'a Expression>,
+        cap: usize,
+    },
+}
+
+/// Replacing a shared variable by a constant can disconnect a BGP. The
+/// greedy planner may then cross an unrelated scan with the first scan
+/// of another component before a selective join reduces that component.
+/// Even a connected chain can expand before a selective join if binding
+/// changes its cheapest starting scan. With a working-set limit, keep the
+/// original plan for these chains too. Independent scans have no join left
+/// that could reduce a partial product.
+fn optional_seed_may_expand_early(
+    p: &GraphPattern,
+    seeded: impl Fn(&Variable) -> bool + Copy,
+) -> bool {
+    use GraphPattern as G;
+    let risky_order = |patterns: &[TriplePattern]| {
+        if patterns.len() < 3 {
+            return false;
+        }
+        let (_, count) = pattern_components(patterns, seeded);
+        count < patterns.len() && (count > 1 || budget::snapshot().working_set_limited())
+    };
+
+    match p {
+        G::Bgp { patterns } => risky_order(patterns),
+        G::Filter { inner, .. } => optional_seed_may_expand_early(inner, seeded),
+        G::Join { .. } if is_conjunctive(p) => {
+            // The evaluator plans adjacent conjunctive groups together.
+            let mut patterns = Vec::new();
+            flatten_conjunction(p, &mut patterns, &mut Vec::new());
+            risky_order(&patterns)
+        }
+        G::Join { left, right } | G::Union { left, right } => {
+            optional_seed_may_expand_early(left, seeded)
+                || optional_seed_may_expand_early(right, seeded)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluate the right child once per distinct group of shared keys.
+/// Inner joins return the full bag. OPTIONAL stops once enough complete
+/// solutions have been emitted. Return `None` to use the ordinary join.
 pub(super) fn try_sip_join(
     graph: &Graph,
     local: &mut LocalVocab,
     left: &Bindings,
     right: &GraphPattern,
+    join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
     if !can_drive_sip(local, left.rows.len()) || matches!(right, GraphPattern::Values { .. }) {
         return Ok(None);
     }
-    if let Some(patterns) = seedable_bgp(right) {
+    // Direct term-ID probes are for inner joins. OPTIONAL needs the
+    // substitution checks and must preserve unmatched left rows.
+    let patterns = match join {
+        SipJoin::Inner => seedable_bgp(right),
+        SipJoin::CappedOptional { .. } => None,
+    };
+    if let Some(patterns) = patterns {
         let Some(cols) = seed_columns(
             graph,
             patterns,
@@ -682,7 +766,7 @@ pub(super) fn try_sip_join(
         ) else {
             return Ok(None);
         };
-        return eval_sip_groups(graph, local, left, right, Some(patterns), &cols);
+        return eval_sip_groups(graph, local, left, right, Some(patterns), &cols, join);
     }
     // Keep the original scope-checked IRI substitution for wider algebra.
     let mut cert = FxHashSet::default();
@@ -701,7 +785,12 @@ pub(super) fn try_sip_join(
     if cols.is_empty() {
         return Ok(None);
     }
-    eval_sip_groups(graph, local, left, right, None, &cols)
+    if matches!(join, SipJoin::CappedOptional { .. })
+        && optional_seed_may_expand_early(right, |v| cols.iter().flatten().any(|&c| &left.vars[c] == v))
+    {
+        return Ok(None);
+    }
+    eval_sip_groups(graph, local, left, right, None, &cols, join)
 }
 
 fn seed_bindings<'a>(
@@ -742,12 +831,20 @@ fn eval_sip_groups(
     right: &GraphPattern,
     patterns: Option<&[TriplePattern]>,
     cols: &[Option<usize>],
+    join: SipJoin<'_>,
 ) -> Result<Option<Bindings>, String> {
     // Evaluate each distinct tuple once, then reattach every member of its bag.
     let (keys, groups) = build_groups(left, cols);
     let mut result: Option<Bindings> = None;
     let mut total_child_rows = 0usize;
-    for (key, members) in keys.iter().zip(groups) {
+    for (index, (key, members)) in keys.iter().zip(groups).enumerate() {
+        let remaining = match join {
+            SipJoin::Inner => usize::MAX,
+            SipJoin::CappedOptional { cap, .. } => {
+                cap - result.as_ref().map_or(0, |b| b.rows.len())
+            }
+        };
+
         let bindings = seed_bindings(left, cols, key, &members, patterns);
         let b_prime = if let Some(patterns) = patterns {
             eval_seeded_bgp(graph, local, right, patterns, bindings)?
@@ -762,7 +859,29 @@ fn eval_sip_groups(
             let Some(subst) = subst_pattern(right, &smap) else {
                 return Ok(None);
             };
-            eval_graph_pattern(graph, local, &subst)?
+            // Without a condition or remaining shared variable every right
+            // solution matches every member. Otherwise, a late match could
+            // invalidate an apparent unmatched row.
+            let capped = match (&join, &subst) {
+                (
+                    SipJoin::CappedOptional {
+                        expression: None, ..
+                    },
+                    GraphPattern::Bgp { patterns },
+                ) if patterns.len() == 1
+                    && collect_vars(patterns).iter().all(|v| left.col(v).is_none()) =>
+                {
+                    try_single_scan(graph, &patterns[0], None, Some(remaining), None)?
+                }
+                _ => None,
+            };
+            match capped {
+                Some(b) => {
+                    budget::check_with_width(b.rows.len(), b.vars.len())?;
+                    b
+                }
+                None => eval_graph_pattern(graph, local, &subst)?,
+            }
         };
         total_child_rows += b_prime.rows.len();
         // `A_C`: the left rows whose pushed values equal this C (multiplicity intact).
@@ -770,11 +889,19 @@ fn eval_sip_groups(
             left.vars.clone(),
             members.iter().map(|&ri| left.rows[ri].clone()).collect(),
         );
-        let joined = join_bindings(a_c, b_prime);
+        // The pushed variables are certain on the right, so no row
+        // outside this partition could match a member. The original left
+        // rows supply the substituted columns to the OPTIONAL condition.
+        let joined = match join {
+            SipJoin::Inner => join_bindings(a_c, b_prime),
+            SipJoin::CappedOptional { expression, .. } => {
+                left_outer_join_capped(graph, local, a_c, b_prime, expression, remaining)?
+            }
+        };
         let merged = match result {
             None => joined,
-            // Avoid copying the accumulated bag for each additional key.
-            // Different seed values can still produce different join orders.
+            // Avoid repeatedly copying the prefix when the layouts agree.
+            // Different constants can change the planner's column order.
             Some(mut acc) if acc.vars == joined.vars => {
                 acc.rows.extend(joined.rows);
                 acc.sorted_by = None;
@@ -782,7 +909,15 @@ fn eval_sip_groups(
             }
             Some(acc) => union_bindings(acc, joined),
         };
+        // The accumulated prefix counts against the working set even if
+        // a subsequent projection or OFFSET discards most of it.
         budget::check_with_width(merged.rows.len(), merged.vars.len())?;
+        if let SipJoin::CappedOptional { cap, .. } = join {
+            if merged.rows.len() >= cap {
+                sip::record(total_child_rows, index + 1);
+                return Ok(Some(merged));
+            }
+        }
         result = Some(merged);
     }
     sip::record(total_child_rows, keys.len());
@@ -974,9 +1109,9 @@ impl CappedValues<'_> {
                         *slot = Some(row[c]);
                     }
                 }
-                #[cfg(test)]
-                bind_join_run_grouping::observe_scan();
                 let child = graph.store().scan(&pat);
+                #[cfg(test)]
+                bind_join_run_grouping::observe_scan(child.perm);
                 if !child.rows.is_empty() {
                     stack.push((child, 0, std::mem::take(&mut row)));
                 } else if !step.connected {

@@ -136,6 +136,36 @@ pub(super) fn inline_pass_values(cmp: ScanCmp) -> Option<(u32, u32)> {
     (lo <= hi).then_some((lo as u32, hi as u32))
 }
 
+/// Share the actual sort and inclusive inline bounds between bindings and JSON.
+/// A sorted batch starting with an inline id is entirely inline, even if an
+/// earlier batch contained dictionary ids. Mixed batches still need the row test.
+pub(super) fn pruned_scan_rows<'a>(
+    scan: &'a sparq_core::store::Scan<'_>,
+    id_pat: &IdPattern,
+    filter: Option<(usize, ScanCmp<'_>)>,
+) -> (Option<usize>, &'a [[Id; 3]]) {
+    // Compact indexes may not provide the requested sort. Only the first
+    // unbound column in the actual permutation can be binary-searched.
+    let order = scan.perm.order();
+    let Some(col) = order.iter().position(|&c| id_pat[c].is_none()) else {
+        return (None, &scan.rows);
+    };
+    let sort = Some(order[col]);
+    let rows = scan.rows.as_ref();
+    let Some((pos, cmp)) = filter else {
+        return (sort, rows);
+    };
+    if sort != Some(pos) || !rows.first().is_some_and(|r| dict::is_inline(r[col])) {
+        return (sort, rows);
+    }
+    let Some((lo, hi)) = inline_pass_values(cmp) else {
+        return (sort, &[]);
+    };
+    let start = rows.partition_point(|r| r[col] < dict::INLINE_BASE + lo);
+    let end = rows.partition_point(|r| r[col] <= dict::INLINE_BASE + hi);
+    (sort, &rows[start..end])
+}
+
 /// Recognises a FILTER of the form `?v OP constant` (or the symmetric
 /// `constant OP ?v`) over a numeric or temporal constant, returning the variable
 /// and the comparison to push down.
