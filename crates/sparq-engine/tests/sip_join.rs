@@ -292,15 +292,61 @@ fn public_toggle_and_stats() {
     assert!(!fired && rows == 0 && bindings == 0, "stats not cleared by reset");
 }
 
-// Give both possible unrestricted scans enough rows for a selective
-// subject lookup to win, even for the largest admitted table.
-fn focus_data() -> String {
-    (0..512)
+fn focus_pairs(n: usize) -> String {
+    (0..n)
         .map(|i| format!("ex:s{i} ex:p ex:v{i} . ex:v{i} a ex:T .\n"))
         .collect()
 }
 
+fn focus_data() -> String {
+    focus_pairs(512)
+}
+
 const FOCUS: &str = "?s ex:p ?v . ?v a ex:T .";
+
+#[test]
+fn trailing_focus_charges_for_distinct_iri_groups() {
+    let check = |g: &Graph, q: &str, rows, seeded| {
+        sip_testing::reset_stats();
+        let (off, on) = on_off(g, q);
+        assert_eq!(on, off);
+        assert_eq!(on.len(), rows);
+        let stats = if seeded {
+            (true, rows, rows)
+        } else {
+            (false, 0, 0)
+        };
+        assert_eq!(sip_testing::stats(), stats, "{} triples, {q}", g.len());
+    };
+    let keys = (0..8).map(|i| format!("ex:s{i} ")).collect::<String>();
+    for n in [160, 256, 512, 1024, 2048] {
+        let ttl = focus_pairs(n);
+        for graph in [load(&ttl), load(&ttl).into_compressed()] {
+            for (values, rows, seeded) in [("ex:s0", 1, true), (keys.as_str(), 8, n == 2048)] {
+                let q = format!("SELECT ?s ?v WHERE {{ {FOCUS} VALUES ?s {{ {values} }} }}");
+                check(&graph, &q, rows, seeded);
+            }
+        }
+    }
+
+    // Unrelated rows clear the store-size check. Each actual range must
+    // also clear the cutoff, including changes in the update overlay.
+    let mut g = load(&(focus_pairs(1024) + "ex:other ex:q ex:a, ex:b .")).into_compressed();
+    let q = format!("SELECT ?s ?v WHERE {{ {FOCUS} VALUES ?s {{ {keys} }} }}");
+    for (triple, seeded) in [("ex:new ex:p ex:extra", false), ("ex:extra a ex:T", true)] {
+        sparq_engine::update_in_place(&mut g, &format!("{PFX}INSERT DATA {{ {triple} }}")).unwrap();
+        assert!(g.store().has_overlay());
+        check(&g, &q, 8, seeded);
+    }
+
+    // With a shared predicate the check range is part of the edge range.
+    let ttl = (0..1200)
+        .map(|i| format!("ex:v{i} ex:p ex:T .\n"))
+        .chain((0..8).map(|i| format!("ex:s{i} ex:p ex:v{i} .\n")))
+        .collect::<String>();
+    let q = format!("SELECT ?s ?v WHERE {{ ?s ex:p ?v . ?v ex:p ex:T . VALUES ?s {{ {keys} }} }}");
+    check(&load(&ttl), &q, 8, true);
+}
 
 #[test]
 fn trailing_focus_reuses_leading_iri_probes() {
@@ -1157,7 +1203,8 @@ proptest::proptest! {
         edges in proptest::collection::vec((0..8u8, 0..6u8, proptest::bool::ANY), 0..40),
         keys in proptest::collection::vec(0..10u8, 1..=8),
     ) {
-        let mut ttl = focus_data();
+        // Leave room for setup even when every generated key is distinct.
+        let mut ttl = focus_pairs(2048);
         for (s, v, typed) in edges {
             ttl.push_str(&format!("ex:f{s} ex:p ex:o{v} .\n"));
             if typed {

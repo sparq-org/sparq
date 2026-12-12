@@ -119,6 +119,39 @@ fn wcoj_repeated_variable_pattern() {
 
 // ---- (sq-5zf8i / §A4) Yannakakis full-semijoin prepass ---------
 
+#[cfg(feature = "yannakakis")]
+#[test]
+fn trailing_focus_scans_the_full_type_relation_once() {
+    // Include a catalog where even the multi-key cost check would allow
+    // substitution. The type pattern is unchanged by binding the student.
+    for (edges, types) in [(256, 16_384), (2048, YANNAKAKIS_MIN_REL)] {
+        let mut ttl = String::from("PREFIX : <urn:>\n");
+        for i in 0..edges {
+            ttl.push_str(&format!(":s{i} :enrolled :c{i} .\n"));
+        }
+        for i in 0..types {
+            ttl.push_str(&format!(":c{i} a :Course .\n"));
+        }
+        let g = Graph::load_str(&ttl, "turtle").unwrap();
+        let check = bgp("PREFIX : <urn:> SELECT * WHERE { ?c a :Course }");
+        let type_scan = prepare_pattern(&g, &check[0]).unwrap().0;
+        assert_eq!(g.store().estimate(&type_scan), types);
+        let q = "PREFIX : <urn:> SELECT ?s ?c WHERE {
+            ?s :enrolled ?c . ?c a :Course .
+            VALUES ?s { :s0 :s1 :s2 :s3 :s4 :s5 :s6 :s7 }
+        }";
+        sip::reset_stats();
+        let (result, scans) = with_scans(|| crate::query(&g, q).unwrap());
+        assert_eq!(result.len(), 8);
+        assert_eq!(
+            scans.iter().filter(|&&pat| pat == type_scan).count(),
+            1,
+            "{edges} edges"
+        );
+        assert!(!sip::stats().0);
+    }
+}
+
 /// A direct unit test for the ENGAGED prepass: a relation large enough to clear the
 /// `YANNAKAKIS_MIN_REL` cost-gate, with most rows DANGLING (no join partner), so the
 /// reduction actually fires. The prepass result must equal the binary plan's, row for

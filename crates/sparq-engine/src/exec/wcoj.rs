@@ -379,6 +379,18 @@ pub(super) fn scan_to_bindings(
     )
 }
 
+#[cfg(all(test, any(feature = "value-join", feature = "yannakakis")))]
+thread_local! {
+    static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, any(feature = "value-join", feature = "yannakakis")))]
+pub(super) fn with_scans<T>(run: impl FnOnce() -> T) -> (T, Vec<IdPattern>) {
+    SCANS.set(Some(Vec::new()));
+    let result = run();
+    (result, SCANS.take().unwrap())
+}
+
 pub(super) fn scan_to_bindings_from(
     (graph, store, accepts): (&Graph, &sparq_core::store::TripleStore, impl Fn([Id; 3]) -> bool + Sync),
     id_pat: &IdPattern,
@@ -400,8 +412,12 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    #[cfg(all(test, feature = "value-join"))]
-    eqjoin::observe_scan(*id_pat);
+    #[cfg(all(test, any(feature = "value-join", feature = "yannakakis")))]
+    SCANS.with_borrow_mut(|scans| {
+        if let Some(scans) = scans {
+            scans.push(*id_pat);
+        }
+    });
     let scan = match sort_col {
         Some(c) => store.scan_sorted(id_pat, c),
         None => store.scan(id_pat),

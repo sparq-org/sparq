@@ -1050,7 +1050,9 @@ SPARQL Update `USING` identity behavior.
   VALUES ?s { <urn:focus> } }` looks up edges from the focus and checks the target type.
   This requires two distinct variables, fixed predicates, an IRI object in the second
   pattern and a single column of up to eight IRIs for the first subject. The executor
-  checks that the total lookup work is small compared with both unrestricted scans.
+  compares lookup work, including setup for distinct IRIs, with both unrestricted
+  scans. With `yannakakis`, the executor keeps the original join order when the
+  prepass would materialize the second pattern for each group.
   Duplicates retain their multiplicity. Nested joins, solution modifiers, ASK, active
   query limits and proof recording keep their original evaluation order.
 - **Correlated (theta) anti-join for `OPTIONAL … FILTER(!bound)`** is a DEFAULT-ON,

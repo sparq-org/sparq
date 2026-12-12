@@ -34,25 +34,63 @@ pub(super) fn can_seed_focus(graph: &Graph, left: &GraphPattern, right: &GraphPa
     if s != key || s == v || v != subject {
         return false;
     }
-    let id = |iri: &oxrdf::NamedNode| graph.id_of(&Term::NamedNode(iri.clone()));
-    let (Some(p), Some(q), Some(object)) = (id(p), id(q), id(object)) else {
-        return false;
-    };
+    // Leading VALUES prepares a separate BGP per distinct IRI. For multiple
+    // groups, allow a block of scan work per group for setup and boundary
+    // decodes. Distinct predicates have disjoint ranges, so the smaller
+    // one cannot exceed half the store. Stop counting as soon as it loses.
     let store = graph.store();
-    let mut probes = bindings.len();
+    let upper_bound = if p == q { store.len() } else { store.len() / 2 };
+    let mut keys = SmallVec::<[&oxrdf::NamedNode; 8]>::new();
+    let mut groups = 0;
+    let mut setup = 0;
     for row in bindings {
         let [Some(GroundTerm::NamedNode(iri))] = row.as_slice() else {
             return false;
         };
+        if !keys.contains(&iri) {
+            groups += 1;
+            if groups > 1 {
+                setup = groups * sparq_core::compress::BLOCK;
+                if upper_bound <= setup {
+                    return false;
+                }
+            }
+        }
+        keys.push(iri);
+    }
+    let id = |iri: &oxrdf::NamedNode| graph.id_of(&Term::NamedNode(iri.clone()));
+    let (Some(p), Some(q), Some(object)) = (id(p), id(q), id(object)) else {
+        return false;
+    };
+    // The predicate count can rule out the swap without decoding either
+    // range. It describes only the base, so include any pending updates.
+    let edges = if store.has_overlay() {
+        store.estimate(&[None, Some(p), None])
+    } else {
+        store.pred_stat(p).map_or(0, |stat| stat.count)
+    };
+    if edges <= setup {
+        return false;
+    }
+    let checks = store.estimate(&[None, Some(q), Some(object)]);
+    // Substitution bounds the edge scan, but the prepass would materialize
+    // the unchanged check relation for every group.
+    #[cfg(feature = "yannakakis")]
+    if checks >= YANNAKAKIS_MIN_REL {
+        return false;
+    }
+    if checks <= setup {
+        return false;
+    }
+    let mut probes = bindings.len();
+    for iri in keys {
         if let Some(s) = id(iri) {
             probes = probes.saturating_add(store.estimate(&[Some(s), Some(p), None]));
         }
     }
     // Use the binary planner's bind-join margin against BOTH possible
     // starting scans. Counting duplicate keys separately is conservative.
-    probes <= SIP_MAX_SMALL_ROWS
-        && probes * 8 < store.estimate(&[None, Some(p), None])
-        && probes * 8 < store.estimate(&[None, Some(q), Some(object)])
+    probes <= SIP_MAX_SMALL_ROWS && probes * 8 < edges.min(checks)
 }
 
 /// Certain (always-bound) REAL variables of a graph pattern — a sound

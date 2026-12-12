@@ -99,17 +99,7 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
     pub(super) static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(super) fn observe_scan(pattern: IdPattern) {
-    SCANS.with_borrow_mut(|scans| {
-        if let Some(scans) = scans {
-            scans.push(pattern);
-        }
-    });
 }
 
 #[cfg(test)]
@@ -833,12 +823,6 @@ mod tests {
     fn iri_id(g: &Graph, iri: &str) -> Id {
         let node = oxrdf::NamedNode::new(iri).unwrap();
         g.id_of(&Term::NamedNode(node)).unwrap()
-    }
-
-    fn with_scans<T>(run: impl FnOnce() -> T) -> (T, Vec<IdPattern>) {
-        SCANS.set(Some(Vec::new()));
-        let result = run();
-        (result, SCANS.take().unwrap())
     }
 
     #[test]
