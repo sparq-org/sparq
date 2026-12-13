@@ -157,6 +157,18 @@ fn rendered_runs_are_contiguous_bracketed_paths_of_the_signed_index_tree() {
             subjects.push(checked(rendered,start+i).subject.to_string());
         }
         assert_eq!(subjects,expected.iter().map(|s|format!("<{s}>")).collect::<Vec<_>>(),"{query}");
+        // `start` itself must be right, not merely consistent with the leaves
+        // rendered beside it: every index position of a matching quad is inside
+        // the claimed run, and every other position is outside it. Computed from
+        // the document and the index order alone, never from the witness.
+        for position in 0..count {
+            let quad=&document[tree.offsets()[position]];
+            let subject=quad.subject.to_string();
+            let matching=quad.predicate.as_str()=="urn:p"
+                && expected.contains(&subject.trim_matches(['<','>']));
+            assert_eq!(matching,(start..start+length).contains(&position),
+                "{query}: position {position} is on the wrong side of the claimed run");
+        }
         // Both brackets are real neighbours, or the run touches the signed end.
         if start>0 {
             checked(value(&toml,"before_0_0"),start-1);
@@ -326,4 +338,28 @@ fn indexed_execution_and_controls() {
         assert_ne!(changed,honest);
         assert_execution_refused(&prover,&changed,"boundary","indexed boundary");
     }
+}
+
+/// A backend that compiles nothing. Only its presence matters here.
+struct Absent;
+impl sparq_zk_query::driver::NativeBackend for Absent {
+    fn compile(&self,_:&sparq_zk_query::plan::Plan,_:&std::path::Path)
+        ->Result<(serde_json::Value,Vec<u8>),Error> {Ok((serde_json::Value::Null,vec![]))}
+    fn prove(&self,_:&sparq_zk_query::plan::Plan,_:sparq_zk_query::driver::BackendWitness<'_>,
+        _:&std::path::Path)->Result<sparq_zk_compose::driver::ProofArtifacts,Error> {
+        Err(Error::Unsupported("stub".into()))
+    }
+    fn verify(&self,_:&[u8],_:&[u8],_:&[u8],_:&std::path::Path)->Result<bool,Error> {Ok(false)}
+}
+
+/// The indexed openings are generated Noir programs, so a compiler configured
+/// with a native backend must refuse them by name instead of compiling a program
+/// that would silently drop the index checks.
+#[test]
+fn a_native_backend_refuses_an_indexed_opening() {
+    let temp=tempfile::tempdir().unwrap();
+    let compiler=sparq_zk_query::method::Compiler::native(temp.path(),Absent).unwrap();
+    let indexed=compiler.prepare_with_opening_profile(ASK,B,None,profile(1,true));
+    assert!(matches!(&indexed,Err(Error::Unsupported(name)) if name=="indexed opening requires Noir"),
+        "{:?}",indexed.err());
 }

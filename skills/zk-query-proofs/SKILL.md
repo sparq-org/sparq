@@ -314,8 +314,11 @@ optional envelope consumer beyond issuer authorization, which is always enforced
 a plan with a holder, status, validity or freshness consumer keeps the
 Poseidon2 member's full recomputation, as does anything else outside these
 shapes. A run longer than `run` is a named
-capacity refusal, never a truncation. What these openings establish, and the
-issuer-side ordering a verifier still relies on, are set out in the
+capacity refusal, never a truncation. Both openings are generated Noir programs,
+so a `Compiler::native(..)` configured with a native backend refuses an indexed
+profile with `Error::Unsupported("indexed opening requires Noir")` rather than
+compile a program without the index checks. What these openings establish, and
+the issuer-side ordering a verifier still relies on, are set out in the
 [cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
 
 Generate a supplied-cell operator program directly from the lowered plan with
