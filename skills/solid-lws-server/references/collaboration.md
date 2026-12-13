@@ -130,10 +130,12 @@ storage operations. Reload also reads storage outside the room lock, so connecte
 peers can edit, exchange awareness and sync while a listing is pending. Its refreshed
 inventory preserves files recorded during the read and recomputes retained bytes
 and update counts. If a listed member read returns `Fault::NotFound`, the room
-loader refreshes the listing once to pick up any replacement snapshot. Both
-passes check omitted known files. Other read failures and a second missing
-listed member end the attempt. If a retry cannot fit after a refresh, the
-relay keeps the attempted keys and checks again after backoff.
+loader refreshes the listing once to pick up any replacement snapshot. After
+reading the refreshed listing, it checks omitted names from both the room's
+inventory and the entire first listing, even on initial join. Each readable
+log counts once toward `MAX_LOG_FILES`. Other read failures and a second
+missing listed member end the attempt. If a retry cannot fit after a refresh,
+the relay keeps the attempted keys and checks again after backoff.
 Compaction reuses a lone snapshot only when merging the live document into
 it leaves the snapshot unchanged, including its deletions. Otherwise the
 relay writes the merged state before cleanup.

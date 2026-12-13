@@ -519,11 +519,14 @@ impl<B: RoomStore + Authorizer> Relay<B> {
 
     async fn read_room(&self, room: &str, known: &BTreeSet<String>) -> Result<Loaded, Fault> {
         let files = self.0.backend.list(room).await?;
-        match self.read_listed_room(files, known).await {
-            // A replacement snapshot may have appeared since the listing.
+        match self.read_listed_room(&files, known).await {
             Err(Fault::NotFound) => {
-                let files = self.0.backend.list(room).await?;
-                self.read_listed_room(files, known).await
+                // A refresh may reveal a replacement snapshot but omit other
+                // members, including names we hadn't reached on the first pass.
+                let refreshed = self.0.backend.list(room).await?;
+                let mut known = known.clone();
+                known.extend(files);
+                self.read_listed_room(&refreshed, &known).await
             }
             result => result,
         }
@@ -531,7 +534,7 @@ impl<B: RoomStore + Authorizer> Relay<B> {
 
     async fn read_listed_room(
         &self,
-        files: Vec<String>,
+        files: &[String],
         known: &BTreeSet<String>,
     ) -> Result<Loaded, Fault> {
         if files.len() > self.0.limits.max_log_files {
@@ -559,6 +562,9 @@ impl<B: RoomStore + Authorizer> Relay<B> {
             };
             if !body.starts_with(b"JYU1") && !body.starts_with(b"JYS1") {
                 continue;
+            }
+            if logs.len() >= self.0.limits.max_log_files {
+                return Err(Fault::Capacity);
             }
             bytes = bytes.saturating_add(body.len());
             if body.len() > self.0.limits.document_bytes.saturating_add(16)

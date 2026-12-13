@@ -91,7 +91,7 @@ impl RoomStore for Memory {
             return Ok(names);
         }
         let omit = self.omit_once.lock().unwrap().take();
-        let files = self
+        let mut files: Vec<_> = self
             .files
             .lock()
             .unwrap()
@@ -100,6 +100,8 @@ impl RoomStore for Memory {
             .cloned()
             .collect();
         if self.pause_list.swap(false, Ordering::SeqCst) {
+            // Let tests place a disappearing member before or after another name.
+            files.sort_unstable();
             self.list_entered.notify_one();
             self.list_released.notified().await;
         }
@@ -328,11 +330,12 @@ async fn seeded_failed_create(quiet: bool) -> (Memory, Relay<Memory>, Session, D
         compact_after: 1,
         ..Default::default()
     };
-    let doc = seed_snapshot(&store, 80, 0);
+    // A duplicate full update would leave too little room for the snapshot.
+    let doc = seed_snapshot(&store, 97, 0);
     let relay = Relay::new(store.clone(), limits.clone(), store.changes.clone());
     let session = join_writer(&relay, 71, "writer").await;
     doc.get_or_insert_text("text")
-        .push(&mut doc.transact_mut(), &"x".repeat(20));
+        .push(&mut doc.transact_mut(), "xxx");
     let update = doc
         .transact()
         .encode_state_as_update_v1(&StateVector::default());
@@ -390,18 +393,76 @@ async fn pause_next_listing(store: &Memory) {
 }
 
 // Let the first listing capture a name that disappears before its read.
-async fn reconcile_after_removal(store: &Memory) {
-    let omitted = store.omit_once.lock().unwrap().clone();
+async fn pause_for_removal(store: &Memory) {
     store
         .files
         .lock()
         .unwrap()
-        .insert("vanishing".into(), Vec::new());
+        .insert("gone".into(), Vec::new());
     pause_next_listing(store).await;
-    assert!(store.files.lock().unwrap().remove("vanishing").is_some());
+    assert!(store.files.lock().unwrap().remove("gone").is_some());
+}
+
+async fn reconcile_after_removal(store: &Memory) {
+    let omitted = store.omit_once.lock().unwrap().clone();
+    pause_for_removal(store).await;
     *store.omit_once.lock().unwrap() = omitted;
     store.list_released.notify_one();
     tokio::task::yield_now().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refresh_recognizes_silent_commit_seen_only_in_first_listing() {
+    let (store, _relay, _session, _) = seeded_failed_create(true).await;
+    store.fail_after_create.store(false, Ordering::SeqCst);
+    pause_for_removal(&store).await;
+    store.omit_update_once();
+    store.list_released.notify_one();
+    tokio::task::yield_now().await;
+    assert_snapshot(&store, &"x".repeat(100));
+    assert_eq!(store.calls.load(Ordering::SeqCst), 2, "no duplicate update");
+}
+
+async fn join_during_refresh(new_files: usize) -> Result<String, Fault> {
+    let store = Memory::default();
+    seed_snapshot(&store, 5, 10);
+    let limits = Limits {
+        max_log_files: 2,
+        ..Default::default()
+    };
+    let relay = Relay::new(store.clone(), limits, store.changes.clone());
+    let (joined, ()) = tokio::join!(try_join_writer(&relay, 1, "writer"), async {
+        // "gone" sorts before "seed", so the first pass never reads the snapshot.
+        pause_for_removal(&store).await;
+        *store.omit_once.lock().unwrap() = Some("seed".into());
+        for i in 0..new_files {
+            store.insert_log(
+                &format!("z-new-{i}"),
+                &LogFile {
+                    kind: LogKind::Snapshot,
+                    millis: 10,
+                    nonce: 1,
+                    update: vec![0, 0],
+                },
+            );
+        }
+        store.list_released.notify_one();
+    });
+    assert_eq!(store.lists.load(Ordering::SeqCst), 2);
+    let mut peer = joined?;
+    Ok(synced_text(&relay, &mut peer).await)
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_refresh_rechecks_snapshot_seen_only_in_first_listing() {
+    assert_eq!(join_during_refresh(0).await.unwrap(), "xxxxx");
+    // "seed" sorts before "z-new-0" but follows the refreshed listing and wins the tie.
+    assert_eq!(join_during_refresh(1).await.unwrap(), "xxxxx");
+}
+
+#[tokio::test(start_paused = true)]
+async fn initial_refresh_limits_the_combined_retained_log() {
+    assert_eq!(join_during_refresh(2).await, Err(Fault::Capacity));
 }
 
 #[tokio::test(start_paused = true)]
