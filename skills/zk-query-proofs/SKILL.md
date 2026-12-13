@@ -88,6 +88,8 @@ Include computed SUM and AVG terms in the
 [result vocabulary](references/query-method-contracts.md#result-vocabulary). Its profile includes exact numeric AVG,
 canonical SAMPLE and negated property sets on the default graph.
 
+For `ASK { ?x <urn:p> ?x }` and `ASK { ?x !<urn:q> ?x }`, Noir SCAN matches subject and
+object by RDF term identity and keeps the subject's payload in the private trace.
 Default patterns read the credential merge.
 Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to

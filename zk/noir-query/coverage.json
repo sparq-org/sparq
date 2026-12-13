@@ -235,6 +235,7 @@
       "positive_cases": [
         "issuer-claim-join",
         "join-shared-variable",
+        "repeated-variable-match",
         "repeated-variable-no-match"
       ],
       "rejection_cases": [],
@@ -358,6 +359,7 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "path-negated-set",
+        "path-negated-repeated-variable",
         "path-negated-duplicate-forward",
         "path-negated-duplicate-reverse",
         "path-negated-both-orientations"
@@ -1184,6 +1186,10 @@
       "status": "passing"
     },
     {
+      "id": "repeated-variable-match",
+      "status": "passing"
+    },
+    {
       "id": "repeated-variable-no-match",
       "status": "passing"
     },
@@ -1384,6 +1390,10 @@
     },
     {
       "id": "path-negated-set",
+      "status": "passing"
+    },
+    {
+      "id": "path-negated-repeated-variable",
       "status": "passing"
     },
     {
