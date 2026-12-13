@@ -118,6 +118,12 @@ pub(crate) struct PreparedSparql {
     current_shape: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct BatchedSparqlResult {
+    pub(crate) results: Vec<ValidationResult>,
+    pub(crate) failures: usize,
+}
+
 impl PreparedSparql {
     /// Parse and check the author's SELECT before inserting pre-bindings.
     /// Malformed queries return `Ok(None)`; admission violations return `Err`.
@@ -225,11 +231,11 @@ impl PreparedSparql {
         foci: &[Term],
         constraint: &SparqlConstraint,
         mut make_result: impl FnMut(&Term, ResultFields) -> ValidationResult,
-    ) -> FxHashMap<Term, Vec<ValidationResult>> {
+    ) -> FxHashMap<Term, BatchedSparqlResult> {
         // Every focus expressible as a VALUES ground term gets a (possibly empty)
         // entry so the caller treats it as covered; a blank-node focus is excluded
         // (no VALUES syntax) and left absent for per-focus evaluation.
-        let mut grouped: FxHashMap<Term, Vec<ValidationResult>> = FxHashMap::default();
+        let mut grouped: FxHashMap<Term, BatchedSparqlResult> = FxHashMap::default();
         let ground: Vec<&Term> = foci
             .iter()
             .filter(|f| is_ground(f))
@@ -252,20 +258,20 @@ impl PreparedSparql {
             let result_vars: Vec<String> =
                 result.vars.iter().map(|v| v.as_str().to_string()).collect();
             for row in &result.rows {
-                if solution_failure(&result.vars, row) {
-                    crate::functions::record_failure(&constraint.node);
-                    continue;
-                }
                 // The row's ?this routes it to its focus group. `?this` is always
                 // projected + bound (the injected VALUES binds it), so this is Some
                 // in practice; a row without it is skipped rather than mis-grouped.
                 let Some(this) = tpos.and_then(|i| row.get(i)).and_then(|c| c.clone()) else {
                     continue;
                 };
-                let fields =
-                    row_to_fields(&this, row, vpos, ppos, mpos, &result_vars, constraint);
-                let vr = make_result(&this, fields);
-                grouped.entry(this).or_default().push(vr);
+                if solution_failure(&result.vars, row) {
+                    grouped.entry(this).or_default().failures += 1;
+                } else {
+                    let fields =
+                        row_to_fields(&this, row, vpos, ppos, mpos, &result_vars, constraint);
+                    let vr = make_result(&this, fields);
+                    grouped.entry(this).or_default().results.push(vr);
+                }
             }
         }
         grouped
@@ -3372,10 +3378,10 @@ mod tests {
         assert_eq!(exec_count() - before, 1, "batched path must fire exactly once");
         // Every focus has an entry; only the negative-age foci have a violation.
         assert_eq!(grouped.len(), 4);
-        assert_eq!(grouped[&foci[0]].len(), 1); // ex:a age -1
-        assert_eq!(grouped[&foci[1]].len(), 0); // ex:b age 5
-        assert_eq!(grouped[&foci[2]].len(), 1); // ex:c age -2
-        assert_eq!(grouped[&foci[3]].len(), 0); // ex:d age 9
+        assert_eq!(grouped[&foci[0]].results.len(), 1); // ex:a age -1
+        assert_eq!(grouped[&foci[1]].results.len(), 0); // ex:b age 5
+        assert_eq!(grouped[&foci[2]].results.len(), 1); // ex:c age -2
+        assert_eq!(grouped[&foci[3]].results.len(), 0); // ex:d age 9
     }
 }
 
@@ -3409,7 +3415,7 @@ mod version_tests {
             prepared.evaluate(&graph, &focus, &constraint, |_| record(&focus), &mut out);
             assert_eq!(out.len(), count);
             let batched = prepared.evaluate_batch(&graph, std::slice::from_ref(&focus), &constraint, |f, _| record(f));
-            assert_eq!(batched[&focus].len(), count);
+            assert_eq!(batched[&focus].results.len(), count);
             let PreparedValidator::Select(query) = PreparedValidator::build(&select, false).unwrap() else { panic!("SELECT validator") };
             out.clear();
             select_validate(

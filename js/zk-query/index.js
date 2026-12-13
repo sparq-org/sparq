@@ -6,10 +6,11 @@ import { createBackend, sha256, verifyProofSync } from './internal/runtime.mjs';
 
 const host = createRequire(import.meta.url)('./wasm/sparq_zk_query_wasm.cjs');
 const assets = new URL('./assets/', import.meta.url);
-const call = (operation, input) => {
-  try { return JSON.parse(host.hostCall(operation, JSON.stringify(input))); }
+const decode = run => {
+  try { return JSON.parse(run()); }
   catch (error) { throw error instanceof Error ? error : new Error(String(error)); }
 };
+const call = (operation, input) => decode(() => host.hostCall(operation, JSON.stringify(input)));
 const clock = () => Math.floor(Date.now() / 1000);
 const snapshot = value => JSON.parse(JSON.stringify(value));
 const refused = reason => ({ verified: false, released: [], reason: String(reason) });
@@ -74,20 +75,23 @@ export function request({ query, policy, nonce }) {
   const entry = member(plan.planHash);
   return call('request', { query, policy, nonce, verificationKey: entry.key.toString('hex'), clock: clock() });
 }
-export async function prove({ request, credentials, holder, statusLists = [], backend = 'native' }) {
+export async function prove({ request, credentials, holder, statusLists = [], backend = 'native', onCapacityDiagnostic }) {
   request = snapshot(request);
   const known = catalogue();
   const checked = call('holder', { request, clock: clock() });
   const entry = member(checked.planHash, known);
+  if (onCapacityDiagnostic !== undefined && typeof onCapacityDiagnostic !== 'function') throw new Error('capacity diagnostic callback rejected');
   const options = typeof backend === 'string' ? { type: backend } : snapshot(backend);
   if (!options || !['native', 'wasm'].includes(options.type) || Object.keys(options).some(k => !['type', 'nargoPath', 'bbPath', 'presentationSaltHex'].includes(k))) throw new Error('prover backend rejected');
   if (options.type === 'wasm' && !entry.wasmProving) throw new Error('catalogue plan requires the native prover backend');
   if (options.type === 'native') { const native = await import('./native.mjs'); await native.preflight(options); }
   const program = artifact(entry, request);
   const plan = call('plan', { query: request.query, policy: request.policy });
-  const prepared = call('prepareProof', { request, credentials, clock: clock(), statusLists: snapshot(statusLists),
+  const input = { request, credentials, clock: clock(), statusLists: snapshot(statusLists),
     ...(holder === undefined ? {} : { holderSecretKeyHex: holder.secretKeyHex }),
-    ...(options.presentationSaltHex === undefined ? {} : { presentationSaltHex: options.presentationSaltHex }) });
+    ...(options.presentationSaltHex === undefined ? {} : { presentationSaltHex: options.presentationSaltHex }) };
+  const prepared = onCapacityDiagnostic === undefined ? call('prepareProof', input)
+    : decode(() => host.prepareProofWithCapacityDiagnostics(JSON.stringify(input), onCapacityDiagnostic));
   const pins = crsPins(known.table), crsDirectory = new URL('crs/', assets);
   const common = { expectedKey: entry.key, publicInputs: prepared.publicInputs, crsDirectory, crsPins: pins };
   let result;

@@ -108,6 +108,7 @@ pub(crate) fn parse_document(
             context,
         ));
     }
+    crate::to_rdf::limits::check_loaded(&parsed)?;
     Ok((parsed, remote))
 }
 

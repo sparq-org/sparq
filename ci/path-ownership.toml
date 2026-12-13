@@ -504,11 +504,11 @@ crates = ["sparq-zk-query"]
 pattern = "zk/sparql-evaluator/fixtures/conformance/core.nt"
 crates = ["sparq-zk-query"]
 
-# sparq-zk-query's native tests copy the Noir library roots they compile against
+# sparq-zk-query's and sparq-zk-acir's native tests copy the Noir library roots they compile against
 # (zk/noir-query/core, zk/compose/compose_core, zk/dual-leaf-v2) from the zk root.
 [[map]]
 pattern = "zk"
-crates = ["sparq-zk-query"]
+crates = ["sparq-zk-query", "sparq-zk-acir"]
 
 [[map]]
 pattern = "zk/compose/compose_core/**"
@@ -535,12 +535,17 @@ crates = ["sparq-merkle-suite"]
 pattern = "zk/compose/compose_core"
 crates = ["sparq-zk-query", "sparq-merkle-suite"]
 
-# The query compiler's proof tests read the Node catalogue to pick a catalogued plan.
+# The native holder and query adapter both embed the published catalogue.
 [[map]]
 pattern = "js/zk-query/assets/catalogue.json"
-crates = ["sparq-zk-query-wasm", "sparq-zk-query"]
+crates = ["sparq-zk-query-wasm", "sparq-zk-query", "sparq-zk-acir"]
 
-# The query adapter embeds catalogue and binary pins for independent validation.
+# The direct ACIR tests read the package's n0 witness fixture.
+[[map]]
+pattern = "js/zk-query/test/fixtures/n0.json"
+crates = ["sparq-zk-query-wasm", "sparq-zk-acir"]
+
+# The query adapter embeds binary pins for independent validation.
 [[map]]
 pattern = "js/zk-query/**"
 crates = ["sparq-zk-query-wasm"]

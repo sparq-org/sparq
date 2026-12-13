@@ -173,7 +173,10 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "exists-filter-only-outer-variable",
-        "exists-mixed-arithmetic-boolean"
+        "exists-mixed-arithmetic-boolean",
+        "optional-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-exists-empty-right"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -230,6 +233,7 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
       "status": "partial_fixture_coverage",
       "positive_cases": [
+        "issuer-claim-join",
         "join-shared-variable",
         "repeated-variable-no-match"
       ],
@@ -273,7 +277,9 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "not-exists-correlated",
-        "not-exists-fixed-pattern-removes-all"
+        "not-exists-fixed-pattern-removes-all",
+        "optional-not-exists-empty",
+        "optional-not-exists-unbound"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -293,7 +299,12 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#optionals",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "optional-unbound-versus-empty"
+        "optional-unbound-versus-empty",
+        "optional-exists-empty",
+        "optional-not-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-not-exists-unbound",
+        "optional-exists-empty-right"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -301,8 +312,11 @@
     {
       "id": "optional_correlation",
       "spec": "https://www.w3.org/TR/sparql11-query/#OptionalMatching",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-exists-merged-conjunct",
+        "optional-not-exists-unbound"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -311,7 +325,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "limit-zero"
+        "limit-zero",
+        "ordered-unbound-first"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -412,8 +427,10 @@
     {
       "id": "reduced",
       "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "reduced-unique-input"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -627,16 +644,23 @@
     {
       "name": "EXISTS",
       "group": "exists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-exists-empty",
+        "optional-exists-merged-conjunct",
+        "optional-exists-empty-right"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
     {
       "name": "NOT EXISTS",
       "group": "not_exists",
-      "status": "not_attempted",
-      "positive_cases": [],
+      "status": "partial_fixture_coverage",
+      "positive_cases": [
+        "optional-not-exists-empty",
+        "optional-not-exists-unbound"
+      ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1152,6 +1176,10 @@
       "status": "passing"
     },
     {
+      "id": "issuer-claim-join",
+      "status": "passing"
+    },
+    {
       "id": "join-shared-variable",
       "status": "passing"
     },
@@ -1217,6 +1245,26 @@
     },
     {
       "id": "not-in-absent",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-empty",
+      "status": "passing"
+    },
+    {
+      "id": "optional-not-exists-empty",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-merged-conjunct",
+      "status": "passing"
+    },
+    {
+      "id": "optional-not-exists-unbound",
+      "status": "passing"
+    },
+    {
+      "id": "optional-exists-empty-right",
       "status": "passing"
     },
     {
@@ -1288,8 +1336,7 @@
     },
     {
       "id": "ordered-unbound-first",
-      "status": "refused",
-      "refusal": "ORDER BY is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "limit-zero",
@@ -1565,8 +1612,7 @@
     },
     {
       "id": "reduced-unique-input",
-      "status": "refused",
-      "refusal": "REDUCED is not yet supported by the query method"
+      "status": "passing"
     },
     {
       "id": "reject-update",

@@ -3909,3 +3909,295 @@ fn a_class_hermit_misreports_unsatisfiable_has_a_model() {
         Consistency::Consistent
     );
 }
+
+fn run_extended(body: &str) -> (Dict, DlReport) {
+    use sparq_reason_dl::owl2dl::{
+        check_with_datatype_map, extract_with_datatype_map, DatatypeMap,
+    };
+
+    let (dict, triples) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
+    let map = DatatypeMap::Extended;
+    let onto = extract_with_datatype_map(&dict, &triples, map).unwrap();
+    let report = check_with_datatype_map(&dict, &onto, Budget::default(), map);
+    (dict, report)
+}
+
+#[test]
+fn extended_temporal_ranges_validate_literals_and_keep_standard_profile() {
+    for (datatype, valid, invalid) in [
+        ("date", "2000-02-29+14:00", "1900-02-29"),
+        ("time", "24:00:00Z", "24:00:00.01"),
+        ("gYear", "-0004", "02000"),
+        ("gYearMonth", "2026-12-00:15", "2026-13"),
+        ("duration", "-P2Y3M4DT5H6M7.000000000000000001S", "P1DT"),
+    ] {
+        let body = format!(
+            r#":p a owl:DatatypeProperty ; rdfs:range xsd:{datatype} .
+            :a :p "{valid}"^^xsd:{datatype} ."#
+        );
+        let standard = run(&body).1;
+        assert!(matches!(
+            standard.consistency,
+            Consistency::Unknown(UnknownReason::OutOfFragment { .. })
+        ));
+        let extended = run_extended(&body).1;
+        assert_eq!(extended.profile, standard.profile);
+        assert_eq!(extended.consistency, Consistency::Consistent, "{datatype}");
+        let ill = format!(r#"{body} :a :p "{invalid}"^^xsd:{datatype} ."#);
+        assert_eq!(
+            run_extended(&ill).1.consistency,
+            Consistency::Inconsistent,
+            "{datatype}"
+        );
+        let wrong_range = format!(r#"{body} :a :p "{valid}"^^xsd:string ."#);
+        assert_eq!(
+            run_extended(&wrong_range).1.consistency,
+            Consistency::Inconsistent,
+            "{datatype}"
+        );
+    }
+
+    // The selected map participates in inferring a property kind from its range.
+    let undeclared = r#":p rdfs:range xsd:date . :a :p "2025-02-29"^^xsd:date ."#;
+    assert_eq!(
+        run_extended(undeclared).1.consistency,
+        Consistency::Inconsistent
+    );
+    let facet = r#":p a owl:DatatypeProperty ; rdfs:range [
+        owl:onDatatype xsd:date ; owl:withRestrictions ([ xsd:minInclusive "2000-01-01"^^xsd:date ])
+    ] ."#;
+    assert!(matches!(
+        run_extended(facet).1.consistency,
+        Consistency::Unknown(UnknownReason::DatatypeUnknown { .. })
+    ));
+}
+
+#[test]
+fn extended_temporal_dataranges_reason_by_value() {
+    let body = r#"
+        :d a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:range xsd:duration .
+        :a :d "P1YT24H"^^xsd:duration, "P12M1D"^^xsd:duration .
+        :t a owl:DatatypeProperty ; rdfs:range xsd:time .
+        :a :t "24:00:00+00:00"^^xsd:time .
+        :B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :t ;
+            owl:minQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onDataRange
+            [ a rdfs:Datatype ; owl:oneOf ( "00:00:00Z"^^xsd:time "24:00:00-00:00"^^xsd:time ) ] ] .
+        :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :t ;
+            owl:minQualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onDataRange
+            [ a rdfs:Datatype ; owl:intersectionOf ( xsd:time
+                [ a rdfs:Datatype ; owl:datatypeComplementOf [ a rdfs:Datatype ;
+                  owl:oneOf ( "00:00:00Z"^^xsd:time ) ] ] ) ] ] .
+        :D rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :t ; owl:someValuesFrom xsd:date ] .
+    "#;
+    let (d, r) = run_extended(body);
+    assert_eq!(r.consistency, Consistency::Consistent);
+    let mut expected = vec![ex(&d, "B"), ex(&d, "D")];
+    expected.sort_unstable();
+    assert_eq!(r.classification.unwrap().unsatisfiable, expected);
+    let distinct = format!(r#"{body} :a :d "P365D"^^xsd:duration ."#);
+    assert_eq!(
+        run_extended(&distinct).1.consistency,
+        Consistency::Inconsistent
+    );
+}
+
+#[test]
+fn extended_duration_second_spellings_share_values() {
+    let body = ":p a owl:DatatypeProperty, owl:FunctionalProperty ; rdfs:range xsd:duration .";
+    for (short, ordinary) in [("PT.5S", "PT0.5S"), ("PT5.S", "PT5.0S")] {
+        let equivalent =
+            format!(r#"{body} :a :p "{short}"^^xsd:duration, "{ordinary}"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&equivalent).1.consistency,
+            Consistency::Consistent,
+            "{short}"
+        );
+        let distinct = format!(r#"{equivalent} :a :p "PT6S"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&distinct).1.consistency,
+            Consistency::Inconsistent,
+            "{short}"
+        );
+    }
+    for invalid in ["PT.S", "P1.D", "PT.5.0S"] {
+        let input = format!(r#"{body} :a :p "{invalid}"^^xsd:duration ."#);
+        assert_eq!(
+            run_extended(&input).1.consistency,
+            Consistency::Inconsistent,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn justification_keeps_whole_rdf_axioms() {
+    use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
+
+    let body = r#"
+        :A a owl:Class, owl:ObjectProperty . :q a owl:ObjectProperty .
+        :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :A ; owl:someValuesFrom :B ],
+                           [ a owl:Restriction ; owl:onProperty :A ; owl:allValuesFrom :C ],
+                           [ a owl:Restriction ; owl:onProperty :q ; owl:allValuesFrom :B ] .
+        :B owl:disjointWith :C .
+    "#;
+    let (d, triples) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let budget = Budget::default();
+    let report = check(&d, &onto, budget);
+    let proofs = justify(&d, &triples, &onto, &report, budget, DatatypeMap::Owl2, 32);
+    let [(class, proof)] = proofs.unsatisfiable.as_slice() else {
+        panic!("expected one justification, got {proofs:?}");
+    };
+    assert_eq!(*class, ex(&d, "A"));
+    assert_eq!(proof.declarations.len(), 2);
+    let lines: Vec<_> = triples
+        .iter()
+        .map(|&[s, p, o]| format!("{} {} {} .", d.term(s), d.term(p), d.term(o)))
+        .collect();
+    let used: Vec<_> = onto
+        .logical_axioms()
+        .filter(|a| a.source.iter().all(|&i| proof.triples.contains(&lines[i])))
+        .collect();
+    assert_eq!(used.len(), 3);
+    assert_eq!(proof.triples.len(), 9);
+    assert_eq!(
+        used.iter().flat_map(|a| a.source.iter()).count(),
+        proof.triples.len()
+    );
+    let replay = |removed: &[usize]| {
+        let kept = proof
+            .triples
+            .iter()
+            .filter(|line| !removed.iter().any(|&i| &lines[i] == *line));
+        let document = proof
+            .declarations
+            .iter()
+            .chain(kept)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (d, triples) = Graph::parse_to_triples(&document, "ntriples").unwrap();
+        let onto = extract(&d, &triples).unwrap();
+        let reasoner = Reasoner::new(&d, &onto, budget).unwrap();
+        assert_eq!(reasoner.consistency(), Consistency::Consistent);
+        reasoner.is_satisfiable("http://ex/A")
+    };
+    assert_eq!(replay(&[]), Some(false));
+    for record in used {
+        assert_eq!(replay(&record.source), Some(true));
+    }
+}
+
+#[test]
+fn justification_checks_a_complemented_datatype_within_the_probe_limit() {
+    use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
+
+    let body = r#"
+        :p a owl:DatatypeProperty . :D a rdfs:Datatype . :a a owl:NamedIndividual .
+        :p rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] .
+        :D owl:equivalentClass xsd:integer .
+        :a :p 42 .
+    "#;
+    let (d, triples) = Graph::parse_to_triples(&format!("{PRE}{body}"), "turtle").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let budget = Budget::default();
+    let report = check(&d, &onto, budget);
+    assert_eq!(report.consistency, Consistency::Inconsistent);
+
+    let explain = |checks| {
+        justify(
+            &d,
+            &triples,
+            &onto,
+            &report,
+            budget,
+            DatatypeMap::Owl2,
+            checks,
+        )
+    };
+    // Three single deletions, two interpretations of the datatype, and a final replay.
+    assert_eq!(explain(5).inconsistency, None);
+    let proof = explain(6).inconsistency.expect("replayed justification");
+    assert_eq!(proof.triples.len(), 5);
+    let definition = concat!(
+        "<http://ex/D> <http://www.w3.org/2002/07/owl#equivalentClass> ",
+        "<http://www.w3.org/2001/XMLSchema#integer> ."
+    );
+    assert!(proof.triples.iter().any(|line| line == definition));
+}
+
+#[test]
+fn justification_witness_supplies_multiple_values_on_both_sides_of_a_datatype() {
+    use sparq_reason_dl::owl2dl::{justify, DatatypeMap};
+
+    let body = r#"
+        :p a owl:DatatypeProperty . :D a rdfs:Datatype .
+        :Required a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:intersectionOf (
+            [ a owl:Restriction ; owl:onProperty :p ; owl:minQualifiedCardinality
+              "2"^^xsd:nonNegativeInteger ; owl:onDataRange :D ]
+            [ a owl:Restriction ; owl:onProperty :p ; owl:minQualifiedCardinality
+              "2"^^xsd:nonNegativeInteger ; owl:onDataRange
+              [ a rdfs:Datatype ; owl:datatypeComplementOf :D ] ]
+        ) ] .
+    "#;
+    let (d, control) = run(&format!("{body} :D owl:equivalentClass xsd:string ."));
+    assert_eq!(control.consistency, Consistency::Consistent);
+    assert!(!control
+        .classification
+        .unwrap()
+        .unsatisfiable
+        .contains(&ex(&d, "Required")));
+
+    let document = format!("{PRE}{body} :D owl:equivalentClass rdfs:Literal .");
+    let (d, triples) = Graph::parse_to_triples(&document, "turtle").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let budget = Budget::default();
+    let report = check(&d, &onto, budget);
+    assert_eq!(report.consistency, Consistency::Consistent);
+    let class_id = ex(&d, "Required");
+    assert_eq!(
+        report.classification.as_ref().unwrap().unsatisfiable,
+        [class_id]
+    );
+
+    // Two axiom deletions, four candidate interpretations and one replay.
+    let explain = |checks| {
+        justify(
+            &d,
+            &triples,
+            &onto,
+            &report,
+            budget,
+            DatatypeMap::Owl2,
+            checks,
+        )
+    };
+    assert!(explain(6).unsatisfiable.is_empty());
+    let proofs = explain(7);
+    let [(class, proof)] = proofs.unsatisfiable.as_slice() else {
+        panic!("expected one justification, got {proofs:?}");
+    };
+    assert_eq!(*class, class_id);
+    let mut expected: Vec<_> = onto
+        .logical_axioms()
+        .flat_map(|record| record.source.iter())
+        .map(|&i| {
+            let [s, p, o] = triples[i];
+            format!("{} {} {} .", d.term(s), d.term(p), d.term(o))
+        })
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    let mut actual = proof.triples.clone();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    let replay = [&proof.declarations[..], &proof.triples[..]]
+        .concat()
+        .join("\n");
+    let (d, triples) = Graph::parse_to_triples(&replay, "ntriples").unwrap();
+    let onto = extract(&d, &triples).unwrap();
+    let reasoner = Reasoner::new(&d, &onto, budget).unwrap();
+    assert_eq!(reasoner.consistency(), Consistency::Consistent);
+    assert_eq!(reasoner.is_satisfiable("http://ex/Required"), Some(false));
+}

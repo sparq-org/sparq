@@ -317,7 +317,7 @@ async fn runtime_flag_controls_periodic_sweep_without_weakening_delete_safety() 
 
 #[cfg(feature = "crypt")]
 #[tokio::test]
-async fn shared_blob_adapter_preserves_scoped_encryption_writes() {
+async fn shared_blob_adapter_preserves_scoped_encryption_writes_and_subtree_moves() {
     use sparq_lws_core::store::{
         blob_crypt::{CryptOptions, CryptScheme, EncryptingBlobStore},
         CompositeStore, Store,
@@ -350,9 +350,11 @@ async fn shared_blob_adapter_preserves_scoped_encryption_writes() {
     )
     .await
     .unwrap();
+    let encrypted = SharedStore::new(encrypted);
+    shared_subtree(index.clone(), encrypted.clone()).await;
     let store = CompositeStore::with_body_cache(
         index.clone(),
-        SharedStore::new(encrypted),
+        encrypted,
         sparq_lws_core::store::BodyCache::disabled(),
     );
     let iri = "https://pod.example/alice/shared";
@@ -365,4 +367,99 @@ async fn shared_blob_adapter_preserves_scoped_encryption_writes() {
     assert!(
         matches!(store.read(other).await, Err(sparq_lws_core::error::ServerError::Storage(e)) if e.contains("data-key pod"))
     );
+}
+
+async fn shared_subtree<S: SparqClient + 'static, B: BlobStore + 'static>(
+    index: SharedStore<S>,
+    blob: SharedStore<B>,
+) {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use sparq_lws_core::{
+        lws::{self, LwsConfig, LWS_JSON},
+        store::{history::HistoryConfig, CompositeStore, Store},
+    };
+    use tower::ServiceExt;
+
+    let mut cfg = LwsConfig::new("https://pod.example");
+    cfg.open = true;
+    let root = cfg.storage();
+    let folder = format!("{root}tree/");
+    let leaf = format!("{folder}note");
+    let store = CompositeStore::with_body_cache(
+        index,
+        blob.clone(),
+        sparq_lws_core::store::BodyCache::disabled(),
+    )
+    .with_history(HistoryConfig {
+        trash: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let app = lws::router(store.clone(), cfg).await.unwrap();
+    store
+        .create_in_container(&root, &folder, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    let key = store
+        .create_in_container(&folder, &leaf, "kept".into(), "text/plain")
+        .await
+        .unwrap()
+        .blob_key;
+    let send = |method: &str, path: &str, body: String| {
+        app.clone().oneshot(
+            Request::builder()
+                .method(method)
+                .uri(path)
+                .header("depth", "infinity")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+    for restore in [true, false] {
+        let response = send("DELETE", "/tree/", String::new()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(!store.exists(&leaf).await.unwrap());
+        let member = store.trash_entries().await.unwrap().remove(0).member;
+        assert_eq!(
+            store.read(&format!("{member}note")).await.unwrap().body,
+            "kept"
+        );
+        let id = member
+            .strip_prefix(sparq_lws_core::store::history::TRASH)
+            .unwrap();
+        let url = format!("{root}.lws/trash/{id}");
+        if restore {
+            let body = serde_json::json!({"restore": url}).to_string();
+            let response = send("POST", "/.lws/trash/", body).await.unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            assert_eq!(store.read(&leaf).await.unwrap().body, "kept");
+        } else {
+            let path = url.strip_prefix("https://pod.example").unwrap();
+            let response = send("DELETE", path, String::new()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(!blob.exists(&key).await.unwrap());
+        }
+        assert!(store.trash_entries().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn shared_subtree_memory() {
+    shared_subtree(
+        SharedStore::new(InMemorySparqClient::new()),
+        SharedStore::new(TestBlobStore::default()),
+    )
+    .await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn shared_subtree_embedded() {
+    shared_subtree(
+        SharedStore::new(sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap()),
+        SharedStore::new(TestBlobStore::default()),
+    )
+    .await;
 }

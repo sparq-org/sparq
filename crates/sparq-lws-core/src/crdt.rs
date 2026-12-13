@@ -762,24 +762,23 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[tokio::test]
+async fn room_read_reports_confirmed_absence() {
     use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
 
-    #[tokio::test]
-    async fn reading_removed_room_member_reports_not_found() {
-        let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
-        let state = Arc::new(LdpState::new(store, "https://pod.example"));
-        let backend = Backend::Solid(state.clone());
-        let member = "https://pod.example/room/update";
-        let body = b"JYU1";
-        state
-            .store
-            .write(member, Bytes::from_static(body), "application/octet-stream")
-            .await
-            .unwrap();
-        assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
-        state.store.delete(member, None).await.unwrap();
-        assert_eq!(backend.read(member).await, Err(Fault::NotFound));
-    }
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    let state = Arc::new(LdpState::new(store, "https://pod.example"));
+    let backend = Backend::Solid(state.clone());
+    let member = "https://pod.example/room/update";
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
+
+    let body = b"JYU1";
+    state
+        .store
+        .write(member, Bytes::from_static(body), "application/octet-stream")
+        .await
+        .unwrap();
+    assert_eq!(backend.read(member).await.as_deref(), Ok(body.as_slice()));
+    state.store.delete(member, None).await.unwrap();
+    assert_eq!(backend.read(member).await, Err(Fault::NotFound));
 }

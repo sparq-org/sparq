@@ -1758,50 +1758,82 @@ pub async fn patch_handler<S: Store>(
     // header, BEFORE the target read.
     state.guard_conditional_requires_read(&target.iri, &headers, &granted, &token)?;
 
-    let reader = may_read(&target.iri, &granted);
-    let unread = |e: ServerError| {
-        if reader {
-            e
-        } else if token.web_id.is_none() {
-            state.unauthenticated()
-        } else {
-            ServerError::Forbidden
-        }
-    };
-    if !reader {
+    if !may_read(&target.iri, &granted) {
+        let denial = || {
+            if token.web_id.is_none() {
+                state.unauthenticated()
+            } else {
+                ServerError::Forbidden
+            }
+        };
         if headers.contains_key(header::IF_MATCH) || headers.contains_key(header::IF_NONE_MATCH) {
-            return Err(unread(ServerError::Forbidden));
+            return Err(denial());
         }
         // A container is refused from its IRI alone, before any target lookup.
         if target.iri.ends_with('/') {
-            return Err(unread(ServerError::Forbidden));
+            return Err(denial());
         }
-        let text = appended_ntriples(&patch).ok_or_else(|| unread(ServerError::Forbidden))??;
-        match state.store.append(&target.iri, Bytes::from(text)).await {
-            Ok(()) => {
-                #[cfg(not(target_arch = "wasm32"))]
+        let insert = Bytes::from(appended_ntriples(&patch).ok_or_else(denial)??);
+        let created_in = match state.store.append(&target.iri, insert.clone()).await {
+            Ok(()) => None,
+            Err(ServerError::NotFound) => {
+                let parent = parent_container(&target).ok_or_else(denial)?;
                 state
-                    .notifications
-                    .notify(&target.iri, ActivityType::Update, None)
-                    .await;
-                return Ok(StatusCode::NO_CONTENT.into_response());
+                    .authorize_container_modification(&target.iri, &token, origin)
+                    .await?;
+                ensure_ancestor_containers(state.as_ref(), &target.iri).await?;
+                let patched = apply_patch(&[], &patch).map_err(|_| denial())?;
+                let body = serialize_triples(RdfFormat::Turtle, &patched).map_err(|_| denial())?;
+                if state
+                    .store
+                    .create_in_container_if_absent(
+                        &parent,
+                        &target.iri,
+                        Bytes::from(body),
+                        RdfFormat::Turtle.media_type(),
+                    )
+                    .await?
+                {
+                    Some(parent)
+                } else {
+                    // Another writer created the target. Retry the original insert against its row.
+                    state
+                        .store
+                        .append(&target.iri, insert)
+                        .await
+                        .map_err(|e| match e {
+                            ServerError::NotFound => ServerError::ResourceChanged,
+                            ServerError::Forbidden => denial(),
+                            other => other,
+                        })?;
+                    None
+                }
             }
-            Err(ServerError::NotFound) => {} // The create path below authorizes containment.
-            Err(ServerError::Forbidden) => return Err(unread(ServerError::Forbidden)),
+            Err(ServerError::Forbidden) => return Err(denial()),
             Err(e) => return Err(e),
-        }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        state
+            .notifications
+            .notify(
+                &target.iri,
+                if created_in.is_some() {
+                    ActivityType::Create
+                } else {
+                    ActivityType::Update
+                },
+                created_in.as_deref(),
+            )
+            .await;
+        #[cfg(target_arch = "wasm32")]
+        let _ = created_in;
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
-    // Readers load the current representation. An append that found no row uses
-    // the create path, whose container authorization is checked below.
-    let current: Option<crate::store::Resource> = if reader {
-        match state.store.read(&target.iri).await {
-            Ok(r) => Some(r),
-            Err(ServerError::NotFound) => None,
-            Err(e) => return Err(unread(e)),
-        }
-    } else {
-        None
+    let current = match state.store.read(&target.iri).await {
+        Ok(r) => Some(r),
+        Err(ServerError::NotFound) => None,
+        Err(e) => return Err(e),
     };
 
     // Apply preconditions against the current state's tag and modification time.
@@ -1833,8 +1865,8 @@ pub async fn patch_handler<S: Store>(
         }
     };
 
-    let patched = apply_patch(&existing_triples, &patch).map_err(unread)?;
-    let mut new_body = serialize_triples(stored_as, &patched).map_err(unread)?;
+    let patched = apply_patch(&existing_triples, &patch)?;
+    let mut new_body = serialize_triples(stored_as, &patched)?;
     // An N-Quads document's named graphs are not the patch's: they are kept as stored.
     if let (Some(res), RdfFormat::NQuads) = (&current, stored_as) {
         new_body.extend(named_graph_nquads(&res.body)?);
@@ -1920,12 +1952,7 @@ pub async fn patch_handler<S: Store>(
     // read resolves against the patched ACL immediately.
     state.invalidate_acl_if_acl(&target.iri);
 
-    let reader = may_read(&target.iri, &granted);
-    if reader {
-        Ok(write_response(existed, &meta, &target, reader))
-    } else {
-        Ok(StatusCode::NO_CONTENT.into_response())
-    }
+    Ok(write_response(existed, &meta, &target, true))
 }
 
 /// `OPTIONS /{path}` — advertise the methods + write media types for a target (RFC 9110 §9.3.7 +

@@ -1,7 +1,10 @@
 //! Request-only insert storage through the real authenticated LDP router.
 mod common;
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -10,8 +13,9 @@ use solid_oidc_verifier::{
     config::VerifierConfig, replay::InMemoryReplayStore, verifier::Verifier,
 };
 use sparq_lws_core::store::{
-    BackendCounters, BodyCache, CompositeStore, CounterSnapshot, CountingBlobStore,
-    CountingSparqClient, InMemoryBlobStore, InMemorySparqClient, InMemoryStoreLimits, Store,
+    BackendCounters, BlobEntry, BlobError, BlobStore, BodyCache, CompositeStore, CounterSnapshot,
+    CountingBlobStore, CountingSparqClient, InMemoryBlobStore, InMemorySparqClient,
+    InMemoryStoreLimits, Store,
 };
 use sparq_lws_core::{
     app::{build_router, AppState},
@@ -26,11 +30,11 @@ const TARGET: &str = "https://pod.example/doc";
 const INSERT: &str = "<https://e.example/s> <https://e.example/p> \"new\" .\n";
 const PATCH: &str = "@prefix solid: <http://www.w3.org/ns/solid/terms#>.\n_:p solid:inserts { <https://e.example/s> <https://e.example/p> \"new\" . }.";
 
-type CountedStore =
-    CompositeStore<CountingSparqClient<InMemorySparqClient>, CountingBlobStore<InMemoryBlobStore>>;
-struct Harness {
+type CountedStore<B> =
+    CompositeStore<CountingSparqClient<InMemorySparqClient>, CountingBlobStore<B>>;
+struct Harness<B: BlobStore = InMemoryBlobStore> {
     app: axum::Router,
-    store: CountedStore,
+    store: CountedStore<B>,
     counters: Arc<BackendCounters>,
     issuer: KeyKit,
     client: KeyKit,
@@ -53,6 +57,27 @@ impl Harness {
         spare: Option<usize>,
         mode: &str,
     ) -> Self {
+        Self::with_blobs(
+            body,
+            ct,
+            container_append,
+            spare,
+            mode,
+            InMemoryBlobStore::with_limits,
+        )
+        .await
+    }
+}
+
+impl<B: BlobStore + 'static> Harness<B> {
+    async fn with_blobs(
+        body: Option<Bytes>,
+        ct: &str,
+        container_append: bool,
+        spare: Option<usize>,
+        mode: &str,
+        blobs: impl FnOnce(InMemoryStoreLimits) -> B,
+    ) -> Self {
         let root_acl = format!("@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#o> a acl:Authorization; acl:agent <{OWNER}>; acl:accessTo <{BASE_URL}/>; acl:default <{BASE_URL}/>; acl:mode acl:Read, acl:Write, acl:Control.\n{}",
             if container_append { format!("<#w> a acl:Authorization; acl:agent <{WRITER}>; acl:accessTo <{BASE_URL}/>; acl:default <{BASE_URL}/>; acl:mode acl:{mode}.") } else { String::new() });
         let target_acl = format!("@prefix acl: <http://www.w3.org/ns/auth/acl#>.\n<#o> a acl:Authorization; acl:agent <{OWNER}>; acl:accessTo <{TARGET}>; acl:mode acl:Read, acl:Write, acl:Control.\n<#w> a acl:Authorization; acl:agent <{WRITER}>; acl:accessTo <{TARGET}>; acl:mode acl:{mode}.");
@@ -61,7 +86,7 @@ impl Harness {
         let counters = BackendCounters::new();
         let store = CompositeStore::with_body_cache(
             CountingSparqClient::new(InMemorySparqClient::with_limits(limits), counters.clone()),
-            CountingBlobStore::new(InMemoryBlobStore::with_limits(limits), counters.clone()),
+            CountingBlobStore::new(blobs(limits), counters.clone()),
             BodyCache::disabled(),
         );
         store
@@ -351,6 +376,94 @@ async fn residual_creating_by_insert_needs_append_on_the_container() {
     let absent = Harness::new(None, "text/turtle", false, None).await;
     assert_eq!(absent.insert().await.0, StatusCode::FORBIDDEN);
     assert!(!absent.store.exists(TARGET).await.unwrap());
+}
+
+#[derive(Clone, Default)]
+struct PausingCreate(Arc<CreateGate>);
+
+#[derive(Default)]
+struct CreateGate {
+    inner: InMemoryBlobStore,
+    pause: AtomicBool,
+    entered: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for PausingCreate {
+    async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        self.0.inner.get(key).await
+    }
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        if self.0.pause.swap(false, Ordering::SeqCst) {
+            self.0.entered.notify_one();
+            self.0.resume.notified().await;
+        }
+        self.0.inner.put(key, body).await
+    }
+    async fn exists(&self, key: &str) -> Result<bool, BlobError> {
+        self.0.inner.exists(key).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.0.inner.delete(key).await
+    }
+    async fn list(&self) -> Result<Vec<BlobEntry>, BlobError> {
+        self.0.inner.list().await
+    }
+    async fn delete_if_unchanged(&self, key: &str, generation: u64) -> Result<bool, BlobError> {
+        self.0.inner.delete_if_unchanged(key, generation).await
+    }
+}
+
+#[tokio::test]
+async fn an_insert_appends_if_another_writer_creates_its_missing_target() {
+    let blobs = PausingCreate::default();
+    let h = Arc::new(
+        Harness::with_blobs(None, "text/turtle", true, None, "Append", |_| blobs.clone()).await,
+    );
+    blobs.0.pause.store(true, Ordering::SeqCst);
+    let writer = h.clone();
+    let insert = tokio::spawn(async move { writer.insert().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        blobs.0.entered.notified(),
+    )
+    .await
+    .expect("the PATCH reached its create's blob put");
+
+    let parent = format!("{BASE_URL}/");
+    let original = b"<https://e.example/a> <https://e.example/b> \"old\" .\n";
+    let creator = h
+        .store
+        .create_in_container(
+            &parent,
+            TARGET,
+            Bytes::from_static(original),
+            "application/n-triples",
+        )
+        .await
+        .unwrap();
+    blobs.0.resume.notify_one();
+
+    let (status, headers, body, _) = insert.await.unwrap();
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(!headers.contains_key("location"));
+    assert!(!headers.contains_key("etag"));
+    assert!(body.is_empty());
+    let current = h.store.read(TARGET).await.unwrap();
+    assert_eq!(current.meta.blob_key, creator.blob_key);
+    assert_eq!(current.meta.content_type, creator.content_type);
+    assert_eq!(current.meta.append_seq, 1);
+    assert_eq!(
+        current.body,
+        [original.as_slice(), INSERT.as_bytes()].concat()
+    );
+    assert_eq!(h.store.list_children(&parent).await.unwrap().len(), 1);
+    assert_eq!(
+        blobs.list().await.unwrap().len(),
+        5,
+        "the losing create's blob is reclaimed"
+    );
 }
 
 #[tokio::test]

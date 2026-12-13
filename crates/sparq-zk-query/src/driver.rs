@@ -3,31 +3,60 @@
 
 use crate::{
     answer::Answer,
-    capacity::{Bounds, OpeningProfile},
+    capacity::{Bounds, BucketPolicy, OpeningProfile},
     codegen,
     credential::{Credential, SuiteEncoder},
     interp::{self, EncodeTerm},
     lower::lower,
     plan::{EnvelopeFeatures, Plan},
-    request::{self, Request},
+    request::{self, IssuerPolicy, Request},
     statement::{public_input_bytes, Layout, Statement},
     witness, Error,
 };
 use oxrdf::Term;
 use sparq_query_protocol::{consume_challenge, ChallengeStore, Identifier};
-use sparq_zk_compose::driver::ProgramProver;
+use sparq_zk_compose::driver::{ProgramProver, ProofArtifacts};
 use std::{
     collections::BTreeMap,
     fs,
+    panic::{RefUnwindSafe, UnwindSafe},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 pub use crate::presentation::{Prepared, Presentation};
 
+/// Authorized private inputs and independently reconstructed statement for a native prover.
+pub struct BackendWitness<'a> {
+    pub credentials: &'a [Credential],
+    pub trace: &'a interp::Trace,
+    pub salt: [u8; 32],
+    pub evidence: &'a witness::EnvelopeWitness,
+    pub public: &'a [u8],
+}
+
+/// Trusted local alternative to the Noir program driver. Each compiler owns
+/// one backend and one isolated key cache. No presentation selects the backend.
+pub trait NativeBackend: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Compile from the plan alone and return the artifact and canonical key.
+    fn compile(&self, plan: &Plan, work: &Path) -> Result<(serde_json::Value, Vec<u8>), Error>;
+    fn prove(
+        &self,
+        plan: &Plan,
+        input: BackendWitness<'_>,
+        work: &Path,
+    ) -> Result<ProofArtifacts, Error>;
+    fn verify(&self, proof: &[u8], public: &[u8], key: &[u8], work: &Path) -> Result<bool, Error>;
+}
+
+enum Driver {
+    Noir(ProgramProver),
+    Native(Arc<dyn NativeBackend>),
+}
+
 struct Compiled {
     _workspace: tempfile::TempDir,
-    driver: ProgramProver,
+    driver: Driver,
     key: Vec<u8>,
     artifact: serde_json::Value,
 }
@@ -38,12 +67,17 @@ struct CacheKey {
     library: [u8; 32],
 }
 
-/// In-process key cache indexed by shape hash and invalidated when trusted
-/// library source changes. Keys are derived locally, never loaded from a request.
+type CapacityDiagnostic = Box<dyn Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe>;
+
+/// In-process key cache indexed by plan hash and trusted library source.
+/// Keys are derived locally.
 pub struct Compiler {
     root: PathBuf,
     zk: PathBuf,
+    backend: Option<Arc<dyn NativeBackend>>,
     crs_path: Option<PathBuf>,
+    bucket_policy: BucketPolicy,
+    capacity_diagnostic: Option<CapacityDiagnostic>,
     cache: Mutex<BTreeMap<CacheKey, Arc<Compiled>>>,
 }
 
@@ -51,20 +85,58 @@ impl Compiler {
     /// Both directories are local configuration. `zk` is the repository's trusted
     /// library tree; `root` holds private, isolated generated workspaces.
     /// Choose `root` outside any existing Nargo workspace.
+    /// The holder policy starts with the published catalogue.
     pub fn new(root: impl Into<PathBuf>, zk: impl Into<PathBuf>) -> Result<Self, Error> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(infrastructure)?;
         Ok(Self {
             root,
+            backend: None,
             zk: zk.into().canonicalize().map_err(infrastructure)?,
             crs_path: None,
+            bucket_policy: BucketPolicy::catalogue()?.clone(),
+            capacity_diagnostic: None,
             cache: Mutex::new(BTreeMap::new()),
         })
     }
+    /// Use a locally configured native backend with its own tool and CRS configuration.
+    /// This constructor needs no Noir source tree.
+    pub fn native(
+        root: impl Into<PathBuf>,
+        backend: impl NativeBackend + 'static,
+    ) -> Result<Self, Error> {
+        let root = root.into();
+        let mut compiler = Self::new(&root, &root)?;
+        compiler.backend = Some(Arc::new(backend));
+        Ok(compiler)
+    }
+
     /// Select bb's CRS cache without changing its toolchain or verifier target.
     pub fn with_crs_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.crs_path = Some(path.into());
         self
+    }
+    /// Replace the catalogue defaults with the holder's locally configured allow-list.
+    pub fn with_bucket_policy(mut self, policy: BucketPolicy) -> Self {
+        self.bucket_policy = policy;
+        self
+    }
+
+    /// Receive interpreter capacity details in a holder-local callback.
+    /// The callback must be unwind-safe so the compiler can be used in `catch_unwind`.
+    pub fn with_capacity_diagnostics(
+        mut self,
+        diagnostic: impl Fn(&str) + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.capacity_diagnostic = Some(Box::new(diagnostic));
+        self
+    }
+
+    /// Reconstruct and check the request's plan against the holder's row bucket policy.
+    pub fn holder_plan(&self, request: &Request) -> Result<Plan, Error> {
+        let plan = request.plan()?;
+        self.bucket_policy.check(&plan)?;
+        Ok(plan)
     }
     pub fn prepare(&self, query: &str, bounds: Bounds) -> Result<Prepared, Error> {
         let plan = lower(query, bounds)?;
@@ -135,7 +207,11 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
-        let files = library_files(&self.zk)?;
+        let files = if self.backend.is_some() {
+            BTreeMap::new()
+        } else {
+            library_files(&self.zk)?
+        };
         let mut fingerprint = blake3::Hasher::new();
         for (name, bytes) in &files {
             fingerprint.update(&(name.len() as u64).to_be_bytes());
@@ -154,11 +230,22 @@ impl Compiler {
         if let Some(compiled) = cache.get(&cache_key) {
             return Ok(Arc::clone(compiled));
         }
-        let package = codegen::generate(plan)?;
         let workspace = tempfile::Builder::new()
             .prefix("noir_query_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
+        if let Some(backend) = &self.backend {
+            let (artifact, key) = backend.compile(plan, workspace.path())?;
+            let compiled = Arc::new(Compiled {
+                _workspace: workspace,
+                driver: Driver::Native(Arc::clone(backend)),
+                key,
+                artifact,
+            });
+            cache.insert(cache_key, Arc::clone(&compiled));
+            return Ok(compiled);
+        }
+        let package = codegen::generate(plan)?;
         for (name, bytes) in files {
             write(workspace.path().join("zk").join(name), bytes)?;
         }
@@ -180,7 +267,7 @@ impl Compiler {
             .map_err(infrastructure)?;
         let compiled = Arc::new(Compiled {
             _workspace: workspace,
-            driver,
+            driver: Driver::Noir(driver),
             key,
             artifact,
         });
@@ -221,9 +308,10 @@ impl Compiler {
         now: impl Fn() -> u64,
     ) -> Result<Presentation, Error> {
         let envelope = request.envelope_inputs()?;
-        let plan = request.plan()?;
+        let plan = self.holder_plan(request)?;
         let compiled = self.checked_key(request, &plan)?;
         freshness(request, now())?;
+        evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
@@ -244,7 +332,11 @@ impl Compiler {
             .collect::<Result<Vec<_>, _>>()?;
         let vocabulary = release_vocabulary(credentials, vocabulary)?;
         let dataset = crate::credential::assemble_dataset(&cells, &issuers, request.digest())?;
-        let trace = interp::evaluate_dataset(&plan, &dataset, encoder)?;
+        let trace = interp::evaluate_for_holder(&plan, &dataset, encoder, |reason| {
+            if let Some(diagnostic) = &self.capacity_diagnostic {
+                diagnostic(reason);
+            }
+        })?;
         let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
         let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
         agreement(request, input_commitment)?;
@@ -261,7 +353,7 @@ impl Compiler {
             request_digest: request.digest(),
             input_commitment,
             signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
+            result: presentation.result.encode_for_plan(&plan)?,
         };
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,
@@ -269,26 +361,40 @@ impl Compiler {
             &envelope,
             revealed.as_ref(),
         )?);
-        let input = witness::render_authorized(
-            &plan,
-            credentials,
-            &trace,
-            request.digest(),
-            salt,
-            witness::CanonicalInput {
-                public: &envelope,
-                evidence,
-                revealed: revealed.as_ref(),
-            },
-        )?;
         let work = tempfile::Builder::new()
             .prefix("proof_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        let artifacts = compiled
-            .driver
-            .prove(&input, work.path(), "query")
-            .map_err(infrastructure)?;
+        let artifacts = match &compiled.driver {
+            Driver::Native(backend) => backend.prove(
+                &plan,
+                BackendWitness {
+                    credentials,
+                    trace: &trace,
+                    salt,
+                    evidence,
+                    public: &public,
+                },
+                work.path(),
+            )?,
+            Driver::Noir(driver) => {
+                let input = witness::render_authorized(
+                    &plan,
+                    credentials,
+                    &trace,
+                    request.digest(),
+                    salt,
+                    witness::CanonicalInput {
+                        public: &envelope,
+                        evidence,
+                        revealed: revealed.as_ref(),
+                    },
+                )?;
+                driver
+                    .prove(&input, work.path(), "query")
+                    .map_err(infrastructure)?
+            }
+        };
         if artifacts.vk != compiled.key {
             return Err(Error::Invalid("prover key mismatch".into()));
         }
@@ -312,7 +418,31 @@ impl Compiler {
         store: &dyn ChallengeStore,
         now: impl Fn() -> u64,
     ) -> Result<Answer, Error> {
-        let encoder = &SuiteEncoder;
+        if request.issuer_policy() == &IssuerPolicy::Open {
+            return Err(Error::Invalid("open issuer decision required".into()));
+        }
+        self.verify_with_issuer_decision(
+            request,
+            presentation,
+            expected_audience,
+            store,
+            now,
+            |_| true,
+        )
+    }
+
+    /// Verify the statement, then apply the verifier's decision to every open
+    /// credential's signing key in slot order, including repeated keys. Listed
+    /// and digest-pinned requests enforce membership without calling `accept`.
+    pub fn verify_with_issuer_decision(
+        &self,
+        request: &Request,
+        presentation: &Presentation,
+        expected_audience: &Identifier,
+        store: &dyn ChallengeStore,
+        now: impl Fn() -> u64,
+        accept: impl FnOnce(&[sparq_zk::sig::PublicKey]) -> bool,
+    ) -> Result<Answer, Error> {
         let envelope = request.envelope_inputs()?;
         if request.stored().audience() != expected_audience {
             return Err(Error::Invalid("request audience".into()));
@@ -334,7 +464,7 @@ impl Compiler {
             request_digest: request.digest(),
             input_commitment: presentation.input_commitment,
             signature_mode: request.signature_mode().word(),
-            result: presentation.result.encode(encoder)?,
+            result: presentation.result.encode_for_plan(&plan)?,
         };
         let public = public_input_bytes(&Layout::new(&plan).reconstruct_authenticated_mode(
             &plan,
@@ -346,12 +476,26 @@ impl Compiler {
             .prefix("verify_")
             .tempdir_in(&self.root)
             .map_err(infrastructure)?;
-        if !compiled
-            .driver
-            .verify_with(&presentation.proof, &public, &compiled.key, work.path())
-            .map_err(infrastructure)?
-        {
+        let valid = match &compiled.driver {
+            Driver::Native(backend) => {
+                backend.verify(&presentation.proof, &public, &compiled.key, work.path())?
+            }
+            Driver::Noir(driver) => driver
+                .verify_with(&presentation.proof, &public, &compiled.key, work.path())
+                .map_err(infrastructure)?,
+        };
+        if !valid {
             return Err(Error::Invalid("query proof".into()));
+        }
+        if request.issuer_policy() == &IssuerPolicy::Open {
+            let keys: Vec<_> = presentation
+                .revealed_signatures
+                .iter()
+                .map(|s| s.key)
+                .collect();
+            if !accept(&keys) {
+                return Err(Error::Invalid("open issuer decision rejected".into()));
+            }
         }
         freshness(request, now())?;
         let answer = presentation.result.clone();
@@ -367,7 +511,12 @@ impl Compiler {
     }
 }
 
-fn release_vocabulary(credentials: &[Credential], vocabulary: &[Term]) -> Result<Vec<Term>, Error> {
+/// Combine caller-supplied result terms with the terms in each credential
+/// for [`Answer::release`]. This reads the documents without authenticating them.
+pub fn release_vocabulary(
+    credentials: &[Credential],
+    vocabulary: &[Term],
+) -> Result<Vec<Term>, Error> {
     let mut terms = vocabulary.to_vec();
     for credential in credentials {
         for quad in credential.quads()? {
@@ -401,7 +550,12 @@ fn resource_bounds(request: &Request, presentation: &Presentation) -> Result<(),
             return Err(Error::Capacity("released result".into()));
         }
     }
-    if presentation.encoded()?.len() > bounds.presentation_bytes() as usize {
+    if presentation
+        .encoded()?
+        .len()
+        .saturating_add(request.issuer_evidence_len())
+        > bounds.presentation_bytes() as usize
+    {
         return Err(Error::Capacity("presentation bytes".into()));
     }
     Ok(())
