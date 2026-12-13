@@ -762,6 +762,10 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
     let k = order.iter().position(|&c| c == target_pos)?;
     let rows = scan.rows.as_ref();
     if order.into_iter().find(|&c| id_pat[c].is_none()) == Some(target_pos) {
+        #[cfg(feature = "cs-anchor-incidence")]
+        if graph.store().has_overlay() {
+            return anchor_incidence::overlay_anchor_ids(rows, k);
+        }
         let mut out: Vec<Id> = Vec::new();
         let mut i = 0usize;
         while i < rows.len() {
@@ -770,14 +774,7 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             }
             let v = rows[i][k];
             out.push(v);
-            // A type anchor usually has one row per member. Only search for
-            // the end of a run when the next row repeats the same member.
-            i += 1;
-            if i < rows.len() && rows[i][k] == v {
-                #[cfg(all(test, feature = "cs-anchor-incidence"))]
-                anchor_incidence::ANCHOR_SEEKS.set(anchor_incidence::ANCHOR_SEEKS.get() + 1);
-                i += rows[i..].partition_point(|r| r[k] <= v);
-            }
+            i += rows[i..].partition_point(|r| r[k] <= v).max(1);
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
@@ -808,16 +805,8 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
-    // Clip to the nonempty anchor's id window before probing. This also
-    // skips long runs of departed members when rebuilding incidence. A
-    // deleted predicate may have no live rows left at all.
-    let (a_min, a_max) = (anchor.sorted[0], anchor.sorted[anchor.sorted.len() - 1]);
-    if block.is_empty() || block[block.len() - 1][jk] < a_min || block[0][jk] > a_max {
-        return (false, 0);
-    }
-    let start = block.partition_point(|r| r[jk] < a_min);
-    let end = block.partition_point(|r| r[jk] <= a_max);
-    let block = &block[start..end];
+    #[cfg(all(test, feature = "cs-anchor-incidence"))]
+    anchor_incidence::INTERSECTIONS.set(anchor_incidence::INTERSECTIONS.get() + 1);
     // Cost model: the hash gallop touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
     // walk only when it is strictly cheaper — i.e. when the anchor is small enough that
@@ -1099,13 +1088,14 @@ use anchor_incidence::IncidenceCache;
 /// form a contiguous range. Checking actual anchor membership within it gives exactly
 /// `{ predicate(t) : t matches probe_ip and t[probe_jpos] ∈ anchor }`.
 ///
-/// SOUNDNESS. This set is EXACT on the merged index: a predicate P is in it iff a matching triple
+/// SOUNDNESS. This set is EXACT on the clean index: a predicate P is in it iff a matching triple
 /// uses P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
 /// non-empty. So `P ∉ set` ⇒ that branch contributes no solution ⇒ P can be pruned WITHOUT
 /// scanning P's block, and `P ∈ set` still takes the exact per-block scan. Pruning only
 /// provably-empty checks makes the DISTINCT answer identical to the block-scan path.
 ///
 /// Returns `None` (caller keeps the exact block scan for every P) when:
+/// * pending updates require the separate merged-block scan;
 /// * `probe_jpos` is the predicate slot (1) — a predicate never joins to the anchor here;
 /// * no permutation sorted by `probe_jpos` is built (e.g. the compact wasm index);
 /// * the scan exceeds the query budget.
@@ -1116,6 +1106,9 @@ pub(super) fn anchor_probe_incidence(
     probe_jpos: usize,
     probe_ip: &IdPattern,
 ) -> Option<FxHashSet<Id>> {
+    if graph.store().has_overlay() {
+        return None;
+    }
     if probe_jpos == 1 || anchor.sorted.is_empty() {
         return None;
     }
@@ -1330,6 +1323,8 @@ pub(super) fn probe_anchor_distinct(
     // bound position. Only triples satisfying that constraint contribute to the set, so an
     // absent predicate provably has no hit. Non-predicate projections use the exact scan.
     #[cfg(feature = "cs-anchor-incidence")]
+    let mut refresh = None;
+    #[cfg(feature = "cs-anchor-incidence")]
     let incidence = if anchor_incidence::enabled() && ppos == 1 {
         let key = anchor_incidence::Key {
             anchor: *anchor_ip,
@@ -1337,8 +1332,26 @@ pub(super) fn probe_anchor_distinct(
             probe_pos: jpos,
             bound: probe_ip[third],
         };
-        let inc = incidence_cache.get(graph, key, &a, rows);
-        if inc.is_some() {
+        let entry = incidence_cache.entry(key);
+        // A repeated overlay arm can contribute no further DISTINCT ids.
+        if graph.store().has_overlay() && matches!(entry, std::collections::hash_map::Entry::Occupied(_)) {
+            return Ok(Some((Vec::new(), 0)));
+        }
+        let mut inc = entry
+            .or_insert_with(|| anchor_probe_incidence(graph, &a, jpos, probe_ip))
+            .as_ref();
+        // A later arm skips predicates already emitted by other arms.
+        // Its partial output cannot seed a complete incidence set.
+        if inc.is_none() && seen.is_empty() && graph.store().has_overlay() {
+            refresh = key.prepare(graph, &a, rows);
+            inc = refresh.as_ref().and_then(|read| read.candidates.as_ref());
+        }
+        if let Some(predicates) = inc {
+            // Include the final insertion before slicing the DISTINCT result.
+            // Capped overlay reads always decline before taking a snapshot.
+            if budget::exhausted(predicates.len()) {
+                return Ok(None);
+            }
             anchor_incidence::note_built();
         }
         inc
@@ -1348,6 +1361,8 @@ pub(super) fn probe_anchor_distinct(
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
     let mut i = 0usize;
+    // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
+    let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return Ok(None);
@@ -1364,8 +1379,9 @@ pub(super) fn probe_anchor_distinct(
         // NOT contain this predicate, the (anchor ⋈ probe-on-`pv_id`) branch is provably empty
         // — skip the whole block WITHOUT the clip+gallop scan (one metadata consultation counts
         // as one unit of examination). A `pv_id` IN the set falls through to the exact block
-        // scan below. Toggling incidence preserves this scan's row order. Across builds
-        // the DISTINCT set is the same, but row order may differ without ORDER BY.
+        // scan below, including a former hit that may have lost its last witness.
+        // Toggling incidence preserves this scan's row order. Across builds the DISTINCT
+        // set is the same, but row order may differ without ORDER BY.
         #[cfg(feature = "cs-anchor-incidence")]
         if let Some(inc) = incidence {
             if !inc.contains(&pv_id) {
@@ -1374,12 +1390,44 @@ pub(super) fn probe_anchor_distinct(
                 continue;
             }
         }
-        // Count the range check even if clipping skips the entire block.
+        #[cfg(all(test, feature = "cs-anchor-incidence"))]
+        anchor_incidence::BLOCK_SEARCHES.set(anchor_incidence::BLOCK_SEARCHES.get() + 1);
+        // The block is join-variable-sorted, so its join range is [first, last]. When that
+        // range is DISJOINT from the anchor set's id range, no anchor member can occur in
+        // it — reject the whole `?p` in O(1) (the common loose-scan win for value-typed
+        // predicates whose objects never overlap the entity id range).
+        let (bmin, bmax) = (block[0][jk], block[block.len() - 1][jk]);
         scanned += 1;
-        let (hit, examined) = block_intersects_anchor(block, jk, &a);
+        if bmax < a_min || bmin > a_max {
+            continue;
+        }
+        // (sq-7d3dj.30.10) CLIP the join-sorted block to the anchor's id window
+        // `[a_min, a_max]` with two binary searches: every anchor member lies in that
+        // window, so no join value OUTSIDE it can be a hit — dropping them cannot change
+        // the answer. When the anchor entities occupy a narrow id band this discards the
+        // bulk of a large no-hit block in O(log n); when they do not it is two cheap
+        // binary searches and the full gallop below still runs.
+        let cs = block.partition_point(|r| r[jk] < a_min);
+        let ce = block.partition_point(|r| r[jk] <= a_max);
+        let clipped = &block[cs..ce];
+        // Existence: does any join value in the clipped block belong to the anchor set?
+        // Drive from whichever side is shorter: gallop the clipped block's distinct values
+        // with an O(1) hash probe when the block (post-clip) is the shorter side; otherwise
+        // walk the sorted anchor and binary-search each member into the block. Early-exit
+        // on the first common id. (sq-7d3dj.30.10)
+        let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
         scanned += examined;
         if hit {
             out.push(pv_id);
+        }
+    }
+    #[cfg(feature = "cs-anchor-incidence")]
+    if ppos == 1 && anchor_incidence::enabled() && graph.store().has_overlay() {
+        if budget::exhausted(out.len()) {
+            return Ok(None);
+        }
+        if let Some(read) = refresh {
+            read.finish(graph, &out);
         }
     }
     Ok(Some((out, scanned)))

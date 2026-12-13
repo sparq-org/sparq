@@ -1196,17 +1196,19 @@ SPARQL Update `USING` identity behavior.
   subject or object. In `SELECT DISTINCT ?p WHERE { ?person a <urn:Person> . ?person ?p <urn:target> }`,
   only triples with object `<urn:target>` contribute to the set. The same rule applies to
   `<urn:source> ?p ?person` and to literal objects.
-  Each pushdown caches sets by anchor, join positions and probe pattern, so UNION branches
-  with different constants get separate sets. The evaluating thread retains a bounded number
-  of recent sets and snapshots of pending updates. Inserts add matching predicates. Deletes
-  trigger exact checks of affected blocks, including when a person leaves the anchor.
-  Changes to anchor membership also update incidence for existing edges. When many
-  member lookups would repeatedly scan the same deletions, the engine rebuilds the
-  set from the merged predicate blocks. Row and byte limits also use these live
-  blocks so that only current witnesses count toward the incidence set's budget.
-  On a cache miss or a change of base, the engine reuses those blocks if updates
-  are pending. This avoids merging a second index. Without pending updates or
-  working-set limits, a cold build scans the index ordered by the join column.
+  A clean graph builds the set in join order, including under row or byte
+  limits. The pushdown shares sets across identical UNION branches. The
+  anchor, both join positions and the probe constant distinguish each set.
+  With pending updates, the engine searches the merged predicate blocks
+  once. It can retain a complete result on the evaluating thread when
+  sampled predicate runs in the anchor range justify the cost. A later
+  query can use that set to skip misses after small changes. Inserts add
+  candidates. The same output scan verifies every candidate, so deleting
+  the last witness removes the predicate from the next set.
+  A change of base or anchor membership forces an exact scan. So do
+  working-set limits on an updated graph, too few eligible blocks, large
+  overlays and UNION arms that must skip earlier results. The engine
+  checks the final working set before applying LIMIT or OFFSET.
   No incidence data is written to disk. Non-predicate projections and missing
   required index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.

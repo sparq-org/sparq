@@ -1366,6 +1366,9 @@ impl TripleStore {
         // `added` rows. It never re-sorts the range; the cost is the copy plus the interleave.
         let rows = match &self.overlay {
             None => base,
+            #[cfg(not(feature = "overlay-diff"))]
+            Some(ov) if ov.count_correction(perm, lo, hi) == (0, 0) => base,
+            #[cfg(feature = "overlay-diff")]
             Some(ov)
                 if ov.added_rows(perm, lo, hi).is_empty() && !ov.has_deletion(perm, lo, hi) =>
             {

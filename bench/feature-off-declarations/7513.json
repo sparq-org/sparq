@@ -1,5 +1,5 @@
 {
   "pr": 7513,
   "date": "2026-12-13",
-  "reason": "The store scan checks for additions before testing for deletions. The shared DISTINCT scan clips blocks to the anchor range and skips binary searches for singleton anchor rows. These changes compile with anchor incidence disabled."
+  "reason": "The opt-in overlay and DISTINCT changes move source locations in store.rs and dispatch.rs that are embedded in the feature-off bundle. The default scan uses the original range counts."
 }

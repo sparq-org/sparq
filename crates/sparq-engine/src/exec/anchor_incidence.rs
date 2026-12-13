@@ -1,17 +1,13 @@
 //! Exact predicate incidence for the opt-in DISTINCT semijoin.
 //!
-//! UNION branches share one overlay snapshot and one set per key. Keep a small
-//! working set on the evaluating thread across queries. A cold thread, eviction
-//! or a different immutable base starts from the live indexes. No graph, mapping
-//! or dictionary is retained.
+//! Clean graphs use the per-pushdown join-ordered scan. With pending updates,
+//! retain only complete results of the exact block scan. A previous result can
+//! rule out misses after a small change, but every candidate still needs a hit.
 
-use super::{
-    anchor_probe_incidence, block_intersects_anchor, budget, AnchorSet, Graph, Id, IdPattern,
-};
+use super::{budget, AnchorSet, Graph, Id, IdPattern};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::store::OverlaySnapshot;
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
 
 type Predicates = FxHashSet<Id>;
 
@@ -23,225 +19,174 @@ pub(super) struct Key {
     pub(super) bound: Option<Id>,
 }
 
+pub(super) type IncidenceCache = FxHashMap<Key, Option<Predicates>>;
+
+// Keep the overlay shortcut out of the clean index's per-member loop.
+// Most type anchors have one row per member. Seek only on a repeated id.
+pub(super) fn overlay_anchor_ids(mut rows: &[[Id; 3]], k: usize) -> Option<Vec<Id>> {
+    let mut ids = Vec::new();
+    while let Some((first, tail)) = rows.split_first() {
+        if budget::exhausted(ids.len()) {
+            return None;
+        }
+        let id = first[k];
+        ids.push(id);
+        rows = tail;
+        if rows.first().is_some_and(|r| r[k] == id) {
+            #[cfg(test)]
+            ANCHOR_SEEKS.set(ANCHOR_SEEKS.get() + 1);
+            rows = &rows[rows.partition_point(|r| r[k] <= id)..];
+        }
+    }
+    Some(ids)
+}
+
 struct Entry {
     key: Key,
-    snapshot: Rc<OverlaySnapshot>,
-    predicates: Rc<Predicates>,
+    snapshot: OverlaySnapshot,
+    delta: usize,
+    predicates: Predicates,
 }
 
-// Bound retention even for queries with many constants or large write bursts.
-// Larger inputs still get exact, per-pushdown incidence.
 const MAX_KEYS: usize = 8;
-const MAX_RETAINED_ROWS: usize = 16_384;
 
-#[derive(Default)]
-pub(super) struct IncidenceCache {
-    snapshot: Option<Rc<OverlaySnapshot>>,
-    sets: FxHashMap<Key, Option<Rc<Predicates>>>,
-}
+// A fixed number of row reads bounds both the decision and the retained
+// state. Each distinct predicate sampled inside the anchor window costs
+// the exact scan at least one intersection, even with highly skewed runs.
+// Missing a run can only cause a decline.
+const SAMPLES: usize = 32;
+// Copy, compare, check store membership, and possibly search a new block.
+const WORK_PER_CHANGE: usize = 4;
 
-impl IncidenceCache {
-    pub(super) fn get(
-        &mut self,
-        graph: &Graph,
-        key: Key,
-        anchor: &AnchorSet,
-        blocks: &[[Id; 3]],
-    ) -> Option<&Predicates> {
-        self.sets
-            .entry(key)
-            .or_insert_with(|| key.load(graph, anchor, blocks, &mut self.snapshot))
-            .as_deref()
-    }
+pub(super) struct OverlayRead {
+    key: Key,
+    snapshot: Option<OverlaySnapshot>,
+    delta: usize,
+    runs: usize,
+    pub(super) candidates: Option<Predicates>,
 }
 
 impl Key {
-    fn load(
+    // Called only for a complete probe (no earlier UNION results to skip).
+    pub(super) fn prepare(
         self,
         graph: &Graph,
         anchor: &AnchorSet,
         blocks: &[[Id; 3]],
-        snapshot: &mut Option<Rc<OverlaySnapshot>>,
-    ) -> Option<Rc<Predicates>> {
-        // A sticky working-set check must never see the old set or the union
-        // of old and new witnesses halfway through a repair. Under a cap,
-        // build monotonically from live rows. Also skip snapshot creation
-        // when copying and comparing the delta would touch more rows
-        // than the two live inputs together.
+    ) -> Option<OverlayRead> {
         let delta = graph.store().overlay_len();
         if budget::snapshot().working_set_limited()
-            || delta > MAX_RETAINED_ROWS
-            || delta > blocks.len().saturating_add(anchor.sorted.len()) / 2
+            || delta >= SAMPLES / WORK_PER_CHANGE
+            || blocks.is_empty()
         {
-            return self.rebuild_from_blocks(anchor, blocks).map(Rc::new);
-        }
-        let rebuild = || {
-            // With pending updates, scan_sorted would merge a second permutation
-            // before clipping to the anchor window. Reuse the live probe rows
-            // and retain the result just like a clean-base rebuild.
-            if delta != 0 {
-                return self.rebuild_from_blocks(anchor, blocks).map(Rc::new);
-            }
-            let mut probe = [None; 3];
-            probe[2 - self.probe_pos] = self.bound;
-            anchor_probe_incidence(graph, anchor, self.probe_pos, &probe).map(Rc::new)
-        };
-        let current = snapshot.get_or_insert_with(|| Rc::new(graph.store().overlay_snapshot()));
-        // Take the old entry out before repair. A cancelled repair can never
-        // publish a partial set or associate it with a new snapshot.
-        let old = RECENT.with_borrow_mut(|entries| {
-            let i = entries.iter().position(|e| e.key == self)?;
-            Some(entries.remove(i))
-        });
-        let predicates = match old {
-            Some(mut entry) => {
-                if let Some(changes) = current.changed_triples(&entry.snapshot) {
-                    self.repair(
-                        graph,
-                        anchor,
-                        blocks,
-                        changes,
-                        Rc::make_mut(&mut entry.predicates),
-                    )?;
-                    entry.predicates
-                } else {
-                    rebuild()?
-                }
-            }
-            None => rebuild()?,
-        };
-        if budget::exhausted(predicates.len()) {
             return None;
         }
-        if predicates.capacity() <= MAX_RETAINED_ROWS {
-            RECENT.with_borrow_mut(|entries| {
-                if entries.len() == MAX_KEYS {
-                    entries.remove(0);
-                }
-                entries.push(Entry {
-                    key: self,
-                    snapshot: Rc::clone(current),
-                    predicates: Rc::clone(&predicates),
-                });
-            });
-        }
-        Some(predicates)
-    }
-
-    // The caller already merged and restricted the probe to its bound prefix.
-    // Each predicate block is sorted by the join column immediately after it.
-    fn rebuild_from_blocks(self, anchor: &AnchorSet, mut blocks: &[[Id; 3]]) -> Option<Predicates> {
         let kp = usize::from(self.bound.is_some());
-        let mut predicates = Predicates::default();
-        while let Some(row) = blocks.first() {
-            if budget::exhausted(predicates.len()) {
+        let window = anchor.sorted[0]..=anchor.sorted[anchor.sorted.len() - 1];
+        let mut previous = None;
+        let mut runs = 0;
+        for chunk in blocks.chunks(blocks.len().div_ceil(SAMPLES)) {
+            let p = chunk[0][kp];
+            if previous != Some(p) && window.contains(&chunk[0][kp + 1]) {
+                previous = Some(p);
+                runs += 1;
+            }
+        }
+        // Bound both overlays and one search per old hit before taking
+        // a snapshot. A few long runs can contain many rows but hit early.
+        if runs <= WORK_PER_CHANGE * delta {
+            return None;
+        }
+        let old = RECENT.with_borrow_mut(|entries| {
+            let i = entries.iter().position(|e| e.key == self)?;
+            Some(entries.swap_remove(i))
+        });
+        let mut snapshot = None;
+        let candidates = if let Some(entry) = old {
+            if runs <= WORK_PER_CHANGE * (delta + entry.delta) + entry.predicates.len() {
                 return None;
             }
-            let p = row[kp];
-            let (block, rest) = blocks.split_at(blocks.partition_point(|r| r[kp] <= p));
-            if block_intersects_anchor(block, kp + 1, anchor).0 {
-                predicates.insert(p);
-            }
-            blocks = rest;
-        }
-        (!budget::exhausted(predicates.len())).then_some(predicates)
+            let current = snapshot.insert(capture(graph));
+            self.candidates(graph, anchor, current, entry)
+        } else {
+            None
+        };
+        Some(OverlayRead {
+            key: self,
+            snapshot,
+            delta,
+            runs,
+            candidates,
+        })
     }
 
-    fn repair(
+    fn candidates(
         self,
         graph: &Graph,
         anchor: &AnchorSet,
-        blocks: &[[Id; 3]],
-        changes: impl Iterator<Item = [Id; 3]>,
-        predicates: &mut Predicates,
-    ) -> Option<()> {
-        let mut members = FxHashSet::default();
-        let mut removed = Vec::new();
-        let other = 2 - self.probe_pos;
-        for (n, t) in changes.enumerate() {
-            if n & 4095 == 0 && budget::exhausted(predicates.len()) {
-                return None;
-            }
-            // A triple can affect both sides of the join.
+        current: &OverlaySnapshot,
+        entry: Entry,
+    ) -> Option<Predicates> {
+        let changes = current.changed_triples(&entry.snapshot)?;
+        let mut predicates = entry.predicates;
+        for t in changes {
             if self
                 .anchor
                 .iter()
                 .zip(t)
                 .all(|(v, id)| v.is_none_or(|v| v == id))
             {
-                members.insert(t[self.anchor_pos]);
-                // Each range count can walk every tombstone. Even reverting
-                // to a clean base still costs an index seek per member.
-                let seek = graph.len().max(1).ilog2() as usize;
-                let scan_cost = graph.store().overlay_len().max(seek);
-                if members.len().saturating_mul(scan_cost) > blocks.len() {
-                    *predicates = self.rebuild_from_blocks(anchor, blocks)?;
-                    return Some(());
-                }
+                // Existing edges of a new member can introduce arbitrary
+                // predicates. Do not perform per-member scans to find them.
+                return None;
             }
-            if self.bound.is_some_and(|v| v != t[other]) {
+            if self.bound.is_some_and(|v| v != t[2 - self.probe_pos])
+                || !anchor.hash.contains(&t[self.probe_pos])
+                || predicates.contains(&t[1])
+            {
                 continue;
             }
-            if graph.store().contains(t) {
-                if anchor.hash.contains(&t[self.probe_pos]) {
-                    predicates.insert(t[1]);
-                    #[cfg(test)]
-                    tests::after_insert(predicates, t[1]);
-                }
-            } else if predicates.contains(&t[1]) {
-                removed.push((t[self.probe_pos], t[1]));
-            }
-        }
-        // Only a current or potentially departed member could have supplied
-        // a witness. Wait for all anchor changes before screening deletions.
-        let mut dirty = FxHashSet::default();
-        for (member, p) in removed {
-            if anchor.hash.contains(&member) || members.contains(&member) {
-                dirty.insert(p);
-            }
-        }
-        // A member entering/leaving the anchor changes even its unchanged
-        // probe edges. Removed edges were already covered by the delta above.
-        for member in members {
-            if budget::exhausted(predicates.len()) {
-                return None;
-            }
-            let mut pattern = [None; 3];
-            pattern[self.probe_pos] = Some(member);
-            pattern[other] = self.bound;
-            let live = anchor.hash.contains(&member);
             #[cfg(test)]
-            tests::MEMBER_SCANS.set(tests::MEMBER_SCANS.get() + 1);
-            let scan = graph.store().scan(&pattern);
-            for (n, row) in scan.rows.iter().enumerate() {
-                if n & 4095 == 0 && budget::exhausted(predicates.len()) {
-                    return None;
-                }
-                let p = scan.to_spo(row)[1];
-                if live {
-                    predicates.insert(p);
-                } else if predicates.contains(&p) {
-                    dirty.insert(p);
-                }
+            LOOKUPS.set(LOOKUPS.get() + 1);
+            if graph.store().contains(t) {
+                predicates.insert(t[1]);
+                #[cfg(test)]
+                tests::after_insert(&predicates, t[1]);
             }
         }
-        // A removed witness need not be the last one. Only recheck affected
-        // predicates, using the already merged [bound?, predicate, join, ...]
-        // blocks and the current (deduplicated) anchor.
-        let kp = usize::from(self.bound.is_some());
-        for p in dirty {
-            if budget::exhausted(predicates.len()) {
-                return None;
-            }
-            let lo = blocks.partition_point(|r| r[kp] < p);
-            let hi = blocks.partition_point(|r| r[kp] <= p);
-            if !block_intersects_anchor(&blocks[lo..hi], kp + 1, anchor).0 {
-                predicates.remove(&p);
-            }
+        // Deleted witnesses remain candidates until the output scan.
+        // That single search verifies survivors and drops last deletions.
+        Some(predicates)
+    }
+}
+
+fn capture(graph: &Graph) -> OverlaySnapshot {
+    #[cfg(test)]
+    SNAPSHOTS.set(SNAPSHOTS.get() + 1);
+    graph.store().overlay_snapshot()
+}
+
+impl OverlayRead {
+    // The output contains exactly the predicates with a live witness. Never
+    // publish the candidate set, which can still include deleted predicates.
+    pub(super) fn finish(self, graph: &Graph, out: &[Id]) {
+        // A cold scan can reject a hit-heavy result before copying any delta.
+        if self.runs <= WORK_PER_CHANGE * self.delta + out.len() {
+            return;
         }
         #[cfg(test)]
-        tests::REPAIRED.set(true);
-        Some(())
+        tests::REPAIRED.set(self.candidates.is_some());
+        RECENT.with_borrow_mut(|entries| {
+            if entries.len() == MAX_KEYS {
+                entries.remove(0);
+            }
+            entries.push(Entry {
+                key: self.key,
+                snapshot: self.snapshot.unwrap_or_else(|| capture(graph)),
+                delta: self.delta,
+                predicates: out.iter().copied().collect(),
+            });
+        });
     }
 }
 
@@ -250,6 +195,14 @@ thread_local! {
     pub(super) static ANCHOR_SEEKS: Cell<usize> = const { Cell::new(0) };
     #[cfg(test)]
     pub(super) static PROBE_SCANS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static BLOCK_SEARCHES: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static INTERSECTIONS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static LOOKUPS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static SNAPSHOTS: Cell<usize> = const { Cell::new(0) };
     static RECENT: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };
     static BUILT: Cell<bool> = const { Cell::new(false) };

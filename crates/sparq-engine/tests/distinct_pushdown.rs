@@ -717,7 +717,17 @@ mod incidence {
     #[test]
     fn overlay_repairs_incidence_on_insert_and_last_delete() {
         let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        let mut g = q09_dataset(300, 900);
+        // Enough distinct misses to justify repair even for the largest
+        // overlay below. The incoming arm can publish a complete set.
+        let mut data = String::new();
+        for i in 0..300 {
+            data.push_str(&format!("ex:p{i} rdf:type foaf:Person .\n"));
+        }
+        for i in 0..1200 {
+            data.push_str(&format!("ex:d0 ex:noise{i} ex:d1 .\n"));
+        }
+        data.push_str("ex:last rdf:type foaf:Person .");
+        let mut g = Graph::load_str_with_base(&format!("{PFX}{data}"), "turtle", "urn:test:").unwrap();
         // Leave a non-member witness so a stale positive would still cause
         // an exact block scan. Check the pruning diagnostics as well as rows.
         let change = |g: &mut Graph, verb: &str, triple: &str| {
@@ -737,6 +747,10 @@ mod incidence {
             assert!(built && skipped > 0);
             skipped
         };
+        // The cold read uses one exact scan and retains its verified output.
+        anchor_incidence_testing::reset_stats();
+        assert_eq!(table(&g, &q).len(), 1);
+        assert_eq!(anchor_incidence_testing::stats(), (false, 0));
         let initial = check(&g, false);
         change(&mut g, "INSERT", "ex:p0 ex:befriends ex:p1");
         assert!(check(&g, true) < initial);
@@ -744,6 +758,8 @@ mod incidence {
         change(&mut g, "DELETE", "ex:p0 ex:befriends ex:p1");
         assert!(check(&g, true) < initial);
         change(&mut g, "DELETE", "ex:p2 ex:befriends ex:p3");
+        // The first read verifies the old hit. The next one can skip it.
+        assert!(check(&g, false) < initial);
         assert_eq!(check(&g, false), initial);
     }
 
@@ -819,9 +835,9 @@ mod incidence {
     }
 
     fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
-        // Compact indexes lack OPS for object-bound blocks and SOP for a
-        // cold, clean subject-bound incidence scan.
-        if BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop) {
+        // Compact indexes lack OPS or SOP. These small bound ranges also
+        // have too few runs to justify snapshot work after an update.
+        if !g.store().has_overlay() && BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop) {
             assert_conditioned_prunes(g, body, predicates);
         } else {
             check_conditioned_results(g, body, predicates);
@@ -870,7 +886,8 @@ mod incidence {
             .unwrap();
             assert!(fork.store().has_overlay());
             assert!(!check_conditioned_results(&fork, object, &["hit", "new"]));
-            assert_conditioned_prunes(&fork, subject, &["incomingHit"]);
+            assert_conditioned(&fork, subject, &["incomingHit"]);
+            assert!(distinct_pushdown_testing::stats().0);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -910,8 +927,8 @@ mod incidence {
         )
         .unwrap();
         assert!(g.store().has_overlay());
-        // Merged SPO blocks suffice for incidence even without SOP.
-        assert_conditioned_prunes(&g, body, &["incomingMiss"]);
+        assert_conditioned(&g, body, &["incomingMiss"]);
+        assert!(distinct_pushdown_testing::stats().0);
     }
 
     #[test]
@@ -921,15 +938,14 @@ mod incidence {
         let incoming = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
         assert_conditioned(&g, out, &["hit"]);
         assert_conditioned(&g, incoming, &["incomingHit"]);
-        // The first query with an overlay seeds subsequent repairs back to
-        // the frozen base, even on a compact store without SOP.
+        // Alternate the updated graph and the frozen clean view.
         let check = |g: &Graph, active: bool| {
             if active {
                 assert_conditioned(g, out, &["miss", "never"]);
-                assert_conditioned_prunes(g, incoming, &["incomingMiss", "incomingNever"]);
+                assert_conditioned(g, incoming, &["incomingMiss", "incomingNever"]);
             } else {
                 assert_conditioned(g, out, &["hit"]);
-                assert_conditioned_prunes(g, incoming, &["incomingHit"]);
+                assert_conditioned(g, incoming, &["incomingHit"]);
             }
         };
         let frozen = g.snapshot();
