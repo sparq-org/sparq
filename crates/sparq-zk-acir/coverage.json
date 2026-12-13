@@ -1,0 +1,1149 @@
+{
+  "schema_version": 1,
+  "profile": "authenticated bounded direct ACIR, research grade and externally unaudited",
+  "evidence": "Synthetic hidden signatures. Admitted cases pass RDF release and re-encoding, match the reconstructed statement and reject the four common controls. Named operator controls additionally change a well-formed output table. The campaign inventory.json records admissions, failures, verified repetitions, controls and gate attribution separately for each backend. Corpus cases add signed credential metadata.",
+  "cases": [
+    {
+      "id": "authenticated-smoke",
+      "status": "admitted",
+      "plan": "84db884431f7b091d40a8838b7817629135fa8dacaa4fee97d4a107c996a9403"
+    },
+    {
+      "id": "bgp",
+      "status": "admitted",
+      "plan": "fea2d6e1faa8ad64be96da05b9f584791fc1c822612b5a6d7c293620c6edd794"
+    },
+    {
+      "id": "join-one-credential",
+      "status": "admitted",
+      "plan": "0d4faaaace867308f6fa01dad972828d35b395b4fdf09cb95cfb1f3b2fe9db13"
+    },
+    {
+      "id": "join-two-credentials",
+      "status": "admitted",
+      "plan": "2e98bce8fbaac7f40248996bcde4879957f8a4806cfb10f4daf9f2818a540155"
+    },
+    {
+      "id": "integer-range",
+      "status": "admitted",
+      "plan": "4b884c0285b534b5fdcc4346659287526b00b47873bda39c63f58f6a73df92c5"
+    },
+    {
+      "id": "date-range",
+      "status": "admitted",
+      "plan": "a58d4ef68f06e5daa5b89abf5fa4fb8ff80ed26fb06f1261b1a74de803501478"
+    },
+    {
+      "id": "membership",
+      "status": "admitted",
+      "plan": "314c4028bbcd48968f70cc50766f84cc23ac348b232ac44a153607a67f1ef253"
+    },
+    {
+      "id": "values",
+      "status": "admitted",
+      "plan": "d57808cdc2aa517e2764f19002ff1eaa9decaea068f3e5ee2be5e3a449c32094"
+    },
+    {
+      "id": "projection-bag",
+      "status": "admitted",
+      "plan": "d970e60d72eecfa3a72ce31cb1cf301085db269a62fa230aafbc25989bc4e1b9"
+    },
+    {
+      "id": "distinct",
+      "status": "admitted",
+      "plan": "6e23932941744d9cf3723f3507aaba52496f2dce2d642437b6e9e0162d9bccc6"
+    },
+    {
+      "id": "slice",
+      "status": "admitted",
+      "plan": "9d58b0ec3018d91aadac7210a5f70124435a6398038ce0922226ab7846c68c7b"
+    },
+    {
+      "id": "ask-true",
+      "status": "admitted",
+      "plan": "6df8bff912b931cf353c535818ab91025971a61d2fb59c954d42cc288850ff8b"
+    },
+    {
+      "id": "ask-false",
+      "status": "admitted",
+      "plan": "f4208e36020d573760fff521d7ec3c6de1dfb5be46f79b960ecef87af749b8a4"
+    },
+    {
+      "id": "solid-target-insurance-1a",
+      "status": "admitted",
+      "plan": "afd53879adca40870f630553e4c137954661d450c36171c4f5ccd1d9c4b87665"
+    },
+    {
+      "id": "target-insurance-1a",
+      "status": "admitted",
+      "plan": "8e39e46416f57a16a1d7cec76b1d2524ba4c0247cb5310819f499f5dcc445488"
+    },
+    {
+      "id": "solid-target-insurance-1b",
+      "status": "admitted",
+      "plan": "c511b42b519d491ed633f754c13db85bed6f76e46b15a010dc5364f0ac3bc9e9"
+    },
+    {
+      "id": "target-insurance-1b",
+      "status": "admitted",
+      "plan": "41f679ad37ffd814fef6823f0b87640c987b6a4391c507f188b62c70a4b5a2fb"
+    },
+    {
+      "id": "solid-target-trial",
+      "status": "admitted",
+      "plan": "8dff6001f8d731ed921987899e675394b651a071495e596b86a56730456db4d8"
+    },
+    {
+      "id": "target-trial",
+      "status": "admitted",
+      "plan": "cc9b0a22f1ba4fa589bc05c02e039ce7fcf559d93040a08e9aa7bd2933da879a"
+    },
+    {
+      "id": "solid-target-recycled-min",
+      "status": "admitted",
+      "plan": "7ca2c5d0dbff6a4b4812dfe76131b1666e8f73d2ff5b6a9dc9f46b17148eca1c"
+    },
+    {
+      "id": "target-recycled-min",
+      "status": "admitted",
+      "plan": "6670daab944b69c3580e88c619e7d8d2cb811ac309fdf1f5f43f04d9f7705c52"
+    },
+    {
+      "id": "solid-target-recycled-sum",
+      "status": "admitted",
+      "plan": "dfa9ae9d54a1492f1692dfdd786faac0d9a8411822a4118fb9ac6fceaebcca3e"
+    },
+    {
+      "id": "target-recycled-sum",
+      "status": "admitted",
+      "plan": "35d577c29573eb7d541b2c1815070a127dde8e56377878e175fb264895d9665a"
+    },
+    {
+      "id": "solid-target-recycled-having",
+      "status": "admitted",
+      "plan": "455dfc7d31a0eac052066f2180bbc5b823f39d5ab77fc66f858054d2e0712e68"
+    },
+    {
+      "id": "target-recycled-having",
+      "status": "admitted",
+      "plan": "d42e3403fbd71ef048b6bad1cfbb00f686b1a0165ee1ccc9d09848ff76f6c9ab"
+    },
+    {
+      "id": "solid-consumer-insurance-count",
+      "status": "admitted",
+      "plan": "7d7763f7af59be7c553132b70eb479a094e673ed0f85bd206b56132cff974a0c"
+    },
+    {
+      "id": "consumer-insurance-count",
+      "status": "admitted",
+      "plan": "5eeb83fe4b1ed035ab2cad9621be28d2270491493a12dc525b0f909517bba881"
+    },
+    {
+      "id": "solid-consumer-insurance-absence",
+      "status": "admitted",
+      "plan": "79d70a60a35189e6aa6857fd4eef448aca7fe5754cd293955646ff28edbba642"
+    },
+    {
+      "id": "consumer-insurance-absence",
+      "status": "admitted",
+      "plan": "2d358ff22e468e8952cab75214220e8a3c807ea488054fa28512df0a6ac9b305"
+    },
+    {
+      "id": "solid-consumer-trial",
+      "status": "admitted",
+      "plan": "537f7f85aa03e26fde0f33f4ea0af3d1061aebddc9b87dc77fcc2bfd1e2094c3"
+    },
+    {
+      "id": "consumer-trial",
+      "status": "admitted",
+      "plan": "c71c0d53f6eed3233a0812e12c41b4c3dea65f2d499ce89ae901ddffd4626953"
+    },
+    {
+      "id": "solid-consumer-recycled-min",
+      "status": "admitted",
+      "plan": "7b7c57c0e16296e56a9a8a60025ce47ce987da58b715f6df99dd75dcffdfbd70"
+    },
+    {
+      "id": "consumer-recycled-min",
+      "status": "admitted",
+      "plan": "75903bf95ef9f9b066e0d058b2f4dd9df8c9d4b42f030bd0afb7c9bb50428a0c"
+    },
+    {
+      "id": "consumer-degree",
+      "status": "admitted",
+      "plan": "511597a8591d53ac30c6b98e569a2d8a00a2cf78710926814b2c62128556a73f"
+    },
+    {
+      "id": "consumer-degree-hidden",
+      "status": "admitted",
+      "plan": "2029b93729c3db6feeef2138d7bf536c92af9ee34c3a8503f0ba90e5c5fb7afe"
+    },
+    {
+      "id": "consumer-degree-typed",
+      "status": "admitted",
+      "plan": "5e7aa21c71e0a5a19174f00c65ab305ed8a3ca9d3c439fa3f9b53a7e241cf25c"
+    },
+    {
+      "id": "consumer-degree-typed-hidden",
+      "status": "admitted",
+      "plan": "2e82ec9b11bf07e596b8d5a7e18a1b54a9532d1007d7cb862b75456ddc92f11f"
+    },
+    {
+      "id": "released-bindings",
+      "status": "admitted",
+      "plan": "ee239a8a3359daa56505a628569e6197ba77d4248d64118d09b971c8dfe1dd76"
+    },
+    {
+      "id": "paper-q1-false-n1",
+      "status": "admitted",
+      "plan": "f89a5ff21ac6fd7a1f16938adae05d7b3296a05c3dec6b09e7e85335ea597ce7"
+    },
+    {
+      "id": "paper-q1-true-n1",
+      "status": "admitted",
+      "plan": "f89a5ff21ac6fd7a1f16938adae05d7b3296a05c3dec6b09e7e85335ea597ce7"
+    },
+    {
+      "id": "paper-q1-false-n2",
+      "status": "admitted",
+      "plan": "fc70be63c67c476e92ed6d82813df7ef1073226d413053840c14640261a8a585"
+    },
+    {
+      "id": "paper-q1-true-n2",
+      "status": "admitted",
+      "plan": "fc70be63c67c476e92ed6d82813df7ef1073226d413053840c14640261a8a585"
+    },
+    {
+      "id": "paper-q1-false-n4",
+      "status": "admitted",
+      "plan": "c7777821c25959bac0cdc387f95b57a8c4477d9d0ee4388c735967342e6fe303"
+    },
+    {
+      "id": "paper-q1-true-n4",
+      "status": "admitted",
+      "plan": "c7777821c25959bac0cdc387f95b57a8c4477d9d0ee4388c735967342e6fe303"
+    },
+    {
+      "id": "paper-q1-false-envelope-n1",
+      "status": "admitted",
+      "plan": "a84a861e18f0de90fb43640f731909b0d3ba456509fca598cd55e5c979544e42"
+    },
+    {
+      "id": "paper-q2-n1",
+      "status": "admitted",
+      "plan": "26d9baf935af4026a9739ff22e9bb1806bf51c49c9fc92b3126bbf1fff71322d"
+    },
+    {
+      "id": "paper-q2-n2",
+      "status": "admitted",
+      "plan": "ac34f30e32cf0f3026605f41d79b393dd292b5a6b6c3702c9f2212f174dad52c"
+    },
+    {
+      "id": "paper-q2-n4",
+      "status": "admitted",
+      "plan": "985e15751b38b920f895bc828f6b1ce1d9b5e65e6b464d03d703f006fd1f4a61"
+    },
+    {
+      "id": "paper-q3-n1",
+      "status": "refused",
+      "reason": "CONSTRUCT is not yet supported by the query method"
+    },
+    {
+      "id": "paper-q3-n2",
+      "status": "refused",
+      "reason": "CONSTRUCT is not yet supported by the query method"
+    },
+    {
+      "id": "paper-q3-n4",
+      "status": "refused",
+      "reason": "CONSTRUCT is not yet supported by the query method"
+    },
+    {
+      "id": "paper-q4-n1",
+      "status": "admitted",
+      "plan": "407351d952efd30776eef66a082e6d37c15773e7466485926d377d896e0d2062"
+    },
+    {
+      "id": "paper-q4-n2",
+      "status": "admitted",
+      "plan": "8133686c7344dc5799d6e43ec7bfa707580d7e5891da63132c915fd4d86db378"
+    },
+    {
+      "id": "paper-q4-n4",
+      "status": "admitted",
+      "plan": "984522e545a043b504f5f000949ef794058490deb68feb5e08e6dde99e2be4fa"
+    },
+    {
+      "id": "paper-q5-n1",
+      "status": "refused",
+      "reason": "STRSTARTS is not yet supported by the query method"
+    },
+    {
+      "id": "paper-q5-n2",
+      "status": "refused",
+      "reason": "STRSTARTS is not yet supported by the query method"
+    },
+    {
+      "id": "paper-q5-n4",
+      "status": "refused",
+      "reason": "STRSTARTS is not yet supported by the query method"
+    },
+    {
+      "id": "e2-ask-covering-clean",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-covering-returned",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-return-outside-period",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-no-bank-record",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-stale-record",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-period",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-account",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-no-completeness-statement",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-wrong-issuer",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-forged-issuer-claim",
+      "status": "refused",
+      "reason": "invalid query-method input: issuer authorization set"
+    },
+    {
+      "id": "e2-ask-overlap-both",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-overlap-returned-only",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-records-3",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-ask-probe-rows-2x4",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-payments-4",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-rows-2x5",
+      "status": "refused",
+      "reason": "capacity refusal: operator output"
+    },
+    {
+      "id": "e2-ask-probe-payments-5",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-probe-payments-6",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-ask-probe-payments-7",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-ask-clean",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-ask-returned",
+      "status": "admitted",
+      "plan": "685dd9262a07b8693981323ad19b581372159371b3158b5749fcf40825e6283f"
+    },
+    {
+      "id": "e2-select-covering-clean",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-covering-returned",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-return-outside-period",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-no-bank-record",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-stale-record",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-period",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-account",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-no-completeness-statement",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-wrong-issuer",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-forged-issuer-claim",
+      "status": "refused",
+      "reason": "invalid query-method input: issuer authorization set"
+    },
+    {
+      "id": "e2-select-overlap-both",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-overlap-returned-only",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-records-3",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-select-probe-rows-2x4",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-payments-4",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-rows-2x5",
+      "status": "refused",
+      "reason": "capacity refusal: operator output"
+    },
+    {
+      "id": "e2-select-probe-payments-5",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-probe-payments-6",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-select-probe-payments-7",
+      "status": "refused",
+      "reason": "capacity refusal: credential dataset"
+    },
+    {
+      "id": "e2-select-clean",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-select-returned",
+      "status": "admitted",
+      "plan": "b53ed80b323292c44f9d72a30b8432eb714156795efd475989153acd5985aef4"
+    },
+    {
+      "id": "e2-universal-overlap-both",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
+    },
+    {
+      "id": "e2-universal-overlap-returned-only",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
+    },
+    {
+      "id": "e2-universal-clean",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
+    },
+    {
+      "id": "e2-universal-returned",
+      "status": "admitted",
+      "plan": "878090df9b8f21e980637e4b89ee7081282b5639499679bbbfefd129f80e5e61"
+    },
+    {
+      "id": "sample-distinct-candidates",
+      "status": "admitted",
+      "plan": "4b20aeade87282f428bf1dffbcacb05de2a7dcdc95323497d67bfe3dc2f88494",
+      "operator_controls": [
+        "sample"
+      ]
+    },
+    {
+      "id": "corpus-bgp-projection-bag",
+      "status": "admitted",
+      "plan": "c6421c8df6db0074065cf942364611098270de5dd8a251c8aaa40d035406634e"
+    },
+    {
+      "id": "corpus-join-shared-variable",
+      "status": "admitted",
+      "plan": "a5f2cf03a5490069a8bf9222910af08be95241ea537bd600c563afc1bcded0c5"
+    },
+    {
+      "id": "corpus-repeated-variable-no-match",
+      "status": "admitted",
+      "plan": "69717596bed53e05a35836329efa7a768cb6a415fa63b6f6c2a38fb5d6374a32"
+    },
+    {
+      "id": "corpus-rdf-graph-deduplicates-source",
+      "status": "admitted",
+      "plan": "66c83cd53f910f435f22de82ebb1b522c33ecce523beaa9556ae22ecc56b5d74"
+    },
+    {
+      "id": "corpus-distinct-projection",
+      "status": "admitted",
+      "plan": "598b86065b90beff50762615bd7cf4bdeb8a8022435b7d1cbd0509b1018985c9"
+    },
+    {
+      "id": "corpus-empty-group-one-empty-mapping",
+      "status": "admitted",
+      "plan": "1ada4c04b92f8236b3c7abb4a9dea51703166e871fa9adcecfb81008fd4a7523"
+    },
+    {
+      "id": "corpus-union-keeps-duplicates",
+      "status": "admitted",
+      "plan": "5999859df7d33b3e527b82e1acd0857c11f466305efba78bfcf76a007f1ae3a4"
+    },
+    {
+      "id": "corpus-values-undef-duplicate-bind",
+      "status": "refused",
+      "reason": "arithmetic expression ?x + \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-values-tuple-compatible-join",
+      "status": "admitted",
+      "plan": "5bf1a254e87d95813c95ca6d755dc389a6cb448038d02f8b66aa79e430b6a3e7"
+    },
+    {
+      "id": "corpus-filter-error-removes-only-error-row",
+      "status": "admitted",
+      "plan": "b764601f69a127b18ba4d134ca7f9993cc922d2d1a089292c46b22b92b1bd67b"
+    },
+    {
+      "id": "corpus-bind-error-keeps-mapping-unbound",
+      "status": "refused",
+      "reason": "arithmetic expression ?x + \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-error-or-true",
+      "status": "admitted",
+      "plan": "f074bec8b5701cbebef10ec9002574f865b8e3993efe555eeb098036af0dab59"
+    },
+    {
+      "id": "corpus-error-and-false",
+      "status": "admitted",
+      "plan": "48527ea13a0e859bc423c8b10e0360c2a2a15bd1ec8162bd6ccbf3d61697f47b"
+    },
+    {
+      "id": "corpus-if-lazy-branch",
+      "status": "refused",
+      "reason": "IF is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-coalesce-skips-errors",
+      "status": "refused",
+      "reason": "COALESCE is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-in-match-survives-error",
+      "status": "admitted",
+      "plan": "799b21e888c7bdde94ddd04d51ba5c8e860b958668491d27ee5a54b6b64ff07f"
+    },
+    {
+      "id": "corpus-not-in-absent",
+      "status": "admitted",
+      "plan": "63ab7e3b57e91fdcc2265c5863c5505b8ce07f13418469f6fca03056190efca2"
+    },
+    {
+      "id": "corpus-optional-unbound-versus-empty",
+      "status": "admitted",
+      "plan": "fef367ed33623760b35c90edce406b8afaa52e82a13070328aac8332123d05c6"
+    },
+    {
+      "id": "corpus-optional-filter-correlated",
+      "status": "refused",
+      "reason": "arithmetic expression ?score + \"10\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-minus-removes-compatible",
+      "status": "admitted",
+      "plan": "290e7414330201a89b1278d508f43530636c198ee6cbccca1795a1254933faf4"
+    },
+    {
+      "id": "corpus-minus-disjoint-domains-keeps-left",
+      "status": "admitted",
+      "plan": "cd1c505e39584437b8e86bb37ec53e04ccb80a236add0882ac3d8c0fe14b9762"
+    },
+    {
+      "id": "corpus-not-exists-correlated",
+      "status": "admitted",
+      "plan": "f8e3cd815d69170f21d1aff3a613938375ee665fe419013b88868ce1f48d7626"
+    },
+    {
+      "id": "corpus-not-exists-fixed-pattern-removes-all",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-correlated-filter",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-aggregate-group-having",
+      "status": "admitted",
+      "plan": "12e085f54212f00eda64aba0d22a50deed4f7047520b8ea6737731c878417a53"
+    },
+    {
+      "id": "corpus-aggregate-empty-count",
+      "status": "admitted",
+      "plan": "8e05b840a28528ef9aabd7da539421e525ae4362a520f291081450a59f929a3b"
+    },
+    {
+      "id": "corpus-aggregate-count-distinct-unbound",
+      "status": "admitted",
+      "plan": "22a0ceaaf28eac16ce9178d6a3f8c581df1369318ccbb082138958d5d4bae531"
+    },
+    {
+      "id": "corpus-aggregate-min-max",
+      "status": "admitted",
+      "plan": "e3b7ac801d1980bb70c84abfbcfadab288061114ba445cd604a8633d541da6d1"
+    },
+    {
+      "id": "corpus-aggregate-average-value",
+      "status": "admitted",
+      "plan": "885dc6bc6ffe9c094610d9f031d64e8738f4049fb69012141125078687f78716",
+      "operator_controls": [
+        "avg"
+      ]
+    },
+    {
+      "id": "corpus-aggregate-sample-unambiguous",
+      "status": "admitted",
+      "plan": "1598def00b2c3aece15e210ea912f89c1efb0718f6dffb1cd0dddae8e063bbee",
+      "operator_controls": [
+        "sample"
+      ]
+    },
+    {
+      "id": "corpus-aggregate-group-concat-unambiguous",
+      "status": "refused",
+      "reason": "GROUP_CONCAT lexical opening required is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-subquery-project-scope",
+      "status": "admitted",
+      "plan": "3296c261ffa99e8890a709abd3bf03211221cc3164a4da6260dac6af67ab2ba5"
+    },
+    {
+      "id": "corpus-ordered-limit-offset",
+      "status": "refused",
+      "reason": "ORDER BY is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-ordered-unbound-first",
+      "status": "admitted",
+      "plan": "cb15cd26f2b44ea5d779cd0df29f51d54d6126a0d2b356e5876cf74438008a77"
+    },
+    {
+      "id": "corpus-limit-zero",
+      "status": "admitted",
+      "plan": "24e0d7433ed4861c6d6a12b0a32190e84ae50881826d9c36b5377b82e33882dc"
+    },
+    {
+      "id": "corpus-ask-true",
+      "status": "admitted",
+      "plan": "1f4cba5046f0737750603ebf012612ebf452c37e40e74c2f3868a15bc23968d7"
+    },
+    {
+      "id": "corpus-ask-false",
+      "status": "admitted",
+      "plan": "cfa76644a85a2768bb6f34a31f2da1f32cccc553f2e9713da51aea488ae30871"
+    },
+    {
+      "id": "corpus-path-sequence",
+      "status": "admitted",
+      "plan": "52bd86e2707e53971827a317e61672255c5ab59ae3ce1fc6e5b7502b8fd3a403"
+    },
+    {
+      "id": "corpus-path-inverse",
+      "status": "admitted",
+      "plan": "66c83cd53f910f435f22de82ebb1b522c33ecce523beaa9556ae22ecc56b5d74"
+    },
+    {
+      "id": "corpus-path-alternative-duplicates",
+      "status": "admitted",
+      "plan": "90a921b2ad31ecc1297ecaa6b5f3b7752e4873293911e2ea25bf454f6c226dca"
+    },
+    {
+      "id": "corpus-path-transitive-deduplicates",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-path-zero-length",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-path-zero-or-one",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-path-negated-set",
+      "status": "admitted",
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726",
+      "operator_controls": [
+        "negated"
+      ]
+    },
+    {
+      "id": "corpus-term-types",
+      "status": "refused",
+      "reason": "isIRI is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-term-identity",
+      "status": "refused",
+      "reason": "sameTerm is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-term-str-lang-datatype",
+      "status": "refused",
+      "reason": "STR is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-term-constructors",
+      "status": "refused",
+      "reason": "IRI is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-length-unicode",
+      "status": "refused",
+      "reason": "STRLEN is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-substring",
+      "status": "refused",
+      "reason": "SUBSTR is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-case",
+      "status": "refused",
+      "reason": "UCASE is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-start-end-contains",
+      "status": "refused",
+      "reason": "STRSTARTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-before-after",
+      "status": "refused",
+      "reason": "STRBEFORE is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-concat",
+      "status": "refused",
+      "reason": "CONCAT is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-langmatches",
+      "status": "refused",
+      "reason": "LANGMATCHES is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-uri-encode",
+      "status": "refused",
+      "reason": "ENCODE_FOR_URI is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-regex-flags",
+      "status": "refused",
+      "reason": "REGEX is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-string-replace",
+      "status": "refused",
+      "reason": "REPLACE is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-numeric-promotion",
+      "status": "admitted",
+      "plan": "2c152da174c30f4d64bf15c952e694aae4ccbe9c2c53df328aa19f273cd2f173"
+    },
+    {
+      "id": "corpus-numeric-divide",
+      "status": "refused",
+      "reason": "arithmetic expression \"5\"^^<http://www.w3.org/2001/XMLSchema#integer> / \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-numeric-abs",
+      "status": "refused",
+      "reason": "ABS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-numeric-rounding",
+      "status": "refused",
+      "reason": "CEIL is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-numeric-unary",
+      "status": "admitted",
+      "plan": "09c9563bc465d0855113d0ac7856446bb2ab7b7dce2ee31bb83c59944ec9363a"
+    },
+    {
+      "id": "corpus-date-components",
+      "status": "refused",
+      "reason": "YEAR is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-date-zone",
+      "status": "refused",
+      "reason": "TZ is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-date-comparison",
+      "status": "admitted",
+      "plan": "09c9563bc465d0855113d0ac7856446bb2ab7b7dce2ee31bb83c59944ec9363a"
+    },
+    {
+      "id": "corpus-xsd-casts",
+      "status": "refused",
+      "reason": "<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-hash-md5",
+      "status": "refused",
+      "reason": "MD5 is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-hash-sha1",
+      "status": "refused",
+      "reason": "SHA1 is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-hash-sha256",
+      "status": "refused",
+      "reason": "SHA256 is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-hash-sha384",
+      "status": "refused",
+      "reason": "SHA384 is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-hash-sha512",
+      "status": "refused",
+      "reason": "SHA512 is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-named-graph",
+      "status": "admitted",
+      "plan": "d725e604996bd3abd439a5e9f7e3241f9285935c094417c05aa5c4886a69c439"
+    },
+    {
+      "id": "corpus-reject-from-default",
+      "status": "refused",
+      "reason": "FROM is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-from-named",
+      "status": "refused",
+      "reason": "FROM NAMED is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-construct",
+      "status": "refused",
+      "reason": "CONSTRUCT is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-describe",
+      "status": "refused",
+      "reason": "DESCRIBE is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-service",
+      "status": "refused",
+      "reason": "SERVICE is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-query-blank-node",
+      "status": "refused",
+      "reason": "query blank node is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-custom-function",
+      "status": "refused",
+      "reason": "<http://example.org/custom> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-now",
+      "status": "refused",
+      "reason": "NOW is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-rand",
+      "status": "refused",
+      "reason": "RAND is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-uuid",
+      "status": "refused",
+      "reason": "UUID is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-struuid",
+      "status": "refused",
+      "reason": "STRUUID is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-bnode",
+      "status": "refused",
+      "reason": "BNODE is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-dataset-blank-subject",
+      "status": "refused",
+      "reason": "ACIR blank resource is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-dataset-blank-object",
+      "status": "refused",
+      "reason": "ACIR object kind is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-bound-unbound",
+      "status": "refused",
+      "reason": "BOUND is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-datetime-cast",
+      "status": "refused",
+      "reason": "<http://www.w3.org/2001/XMLSchema#dateTime> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-uri-constructor-alias",
+      "status": "refused",
+      "reason": "IRI is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reduced-unique-input",
+      "status": "admitted",
+      "plan": "db6b327f23c965bb3472d82c7f204c1bfff0c563827531d3d6934cc4c81f5470"
+    },
+    {
+      "id": "corpus-reject-update",
+      "status": "refused",
+      "reason": "SPARQL Update is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-rdf12-triple-function",
+      "status": "refused",
+      "reason": "TRIPLE is excluded by the query method"
+    },
+    {
+      "id": "corpus-reject-rdf12-direction-function",
+      "status": "refused",
+      "reason": "STRLANGDIR is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-rdf12-direction-literal",
+      "status": "refused",
+      "reason": "directional literal is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-not-exists-correlated-filter",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-filter-only-outer-variable",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-subquery-order-does-not-order-outer-bag",
+      "status": "refused",
+      "reason": "ORDER BY is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-minus-disjoint-domain-after-substitution",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-optional",
+      "status": "refused",
+      "reason": "EXISTS capture in OPTIONAL right operand is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-values",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-bind",
+      "status": "refused",
+      "reason": "arithmetic expression ?n + \"1\"^^<http://www.w3.org/2001/XMLSchema#integer> is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-subquery",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-aggregate",
+      "status": "refused",
+      "reason": "correlated GROUP BY / aggregate substitution is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-ordered-slice",
+      "status": "refused",
+      "reason": "ORDER BY is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-nullable-path",
+      "status": "refused",
+      "reason": "residual property path in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-residual-path",
+      "status": "refused",
+      "reason": "residual property path in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-nested-exists",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-nested-not-exists",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-nested-in-function",
+      "status": "refused",
+      "reason": "EXISTS in a value expression is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-nullable-path-alternative-absent-constant",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-nullable-path-lowered-sequence",
+      "status": "refused",
+      "reason": "nullable path composition is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-nullable-path-nested-quantifier",
+      "status": "refused",
+      "reason": "nullable path composition is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-path-negated-duplicate-forward",
+      "status": "admitted",
+      "plan": "f4c6e5ef1e5469bcb5f0adadb1947e3573b6a26e1e4aa8af4ab42a642b0b99c5",
+      "operator_controls": [
+        "negated"
+      ]
+    },
+    {
+      "id": "corpus-path-negated-duplicate-reverse",
+      "status": "admitted",
+      "plan": "da8314f2b2d4fa0ca129a806650d663f4b903150e935c88e282b3ffab53ae726",
+      "operator_controls": [
+        "negated"
+      ]
+    },
+    {
+      "id": "corpus-path-negated-both-orientations",
+      "status": "admitted",
+      "plan": "6944c33239ed73a90b888833466bffc4550a2d658f7866702c9e7f95fd14bc75",
+      "operator_controls": [
+        "negated",
+        "negated"
+      ]
+    },
+    {
+      "id": "corpus-issuer-claim-join",
+      "status": "admitted",
+      "plan": "d704f99f6a69473348b8d81c9177e2b913e9a4fc54ccf401f1f0f725f1f7c882"
+    },
+    {
+      "id": "corpus-exists-mixed-arithmetic-boolean",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-path-sequence-aggregate-bag",
+      "status": "admitted",
+      "plan": "308ec93d297546c43337c3632a31006f3bb8b0c5aa961d845d87950a93d29380"
+    },
+    {
+      "id": "corpus-path-alternative-aggregate-bag",
+      "status": "admitted",
+      "plan": "595883e23ff822dd60c027c765745c3377713ab624e81b26d98f6f3e08ff2bbc"
+    }
+  ]
+}

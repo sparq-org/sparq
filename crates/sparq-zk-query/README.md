@@ -1,6 +1,6 @@
 # sparq-zk-query
 
-Research grade Noir query compiler. Externally unaudited, unpublished and opt-in.
+Research grade, externally unaudited, unpublished and opt-in. The default compiler uses Noir. [Native ACIR](../sparq-zk-acir) uses `Compiler::native` with its own key cache.
 
 ## ✨ Compiler contracts
 
@@ -18,7 +18,7 @@ source payload. Default scans mask the reserved issuer slots. Closed graph scans
 graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
 complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
-Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md).
+Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.
 Value consumers recompute keys from authenticated lexicals for integer, decimal, date,
@@ -93,8 +93,8 @@ are Unix epoch milliseconds. Present-empty holder issuer lists are refused.
 The existing `new_authenticated_with_policy` accepts verifier-stored policy words.
 Generated programs use the canonical issuer and envelope consumers. `prove_with_envelope`
 adds private holder signatures and status paths; `prove` uses empty private evidence.
-Both reconstruct public policy from the stored request. Each credential opens once;
-its named graph and the subject of its verified-issuer assertion share one fixed slot index.
+Both reconstruct public policy from the request. `EnvelopeWitness::check_slots` limits credential evidence to the presented count and holders to plan capacity. Empty presentations require empty evidence.
+Leave status lists empty when disabled. Each opening binds its graph and verified-issuer assertion to the same slot.
 
 The agreement ratchet compares native and WebAssembly bytecode and keys for passing plans.
 Run `cargo test -p sparq-zk-query --test coverage -- --include-ignored` for the live corpus.
