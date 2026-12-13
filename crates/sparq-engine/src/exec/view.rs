@@ -74,6 +74,17 @@ pub(crate) fn allows(name: &Term) -> bool {
     ACTIVE.with(|a| a.borrow().named.as_ref().is_none_or(|s| s.contains(name)))
 }
 
+/// Check the whole active dataset, even inside GRAPH where the default
+/// graph scan rule is suspended. Dictionaries include triple term components,
+/// but a graph name need not occur in any dictionary.
+pub(super) fn contains_blank_node(dataset: &Graph, node: &Term) -> bool {
+    (!ACTIVE.with(|a| a.borrow().default_empty) && dataset.id_of(node).is_some())
+        || dataset
+            .named()
+            .iter()
+            .any(|(name, graph)| allows(name) && (name == node || graph.id_of(node).is_some()))
+}
+
 /// Resolve a fixed GRAPH target against the query's catalog in both
 /// execution and EXPLAIN. A graph outside the view behaves as absent.
 pub(crate) fn named_graph<'a>(dataset: &'a Graph, name: &Term) -> Option<&'a Graph> {

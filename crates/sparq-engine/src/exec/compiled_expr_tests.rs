@@ -39,6 +39,59 @@ fn one_row_graph() -> Graph {
     .unwrap()
 }
 
+#[test]
+fn bnode_string_avoids_named_graph_terms_and_graph_names() {
+    let name = Term::NamedNode(oxrdf::NamedNode::new("urn:active").unwrap());
+    let b = Bindings::unsorted(vec![], vec![Row::new()]);
+    let expr = Expression::FunctionCall(Function::BNode, vec![str_expr("x")]);
+    // Keep the row scope fixed and store each candidate in turn. This forces
+    // collisions without predicting the scope or duplicating the label format.
+    let mint = |dataset: &Graph| {
+        let active = view::named_graph(dataset, &name).unwrap();
+        let local = LocalVocab::for_dataset(dataset);
+        let result = eval_expr(active, &local, &b, &[], &expr).unwrap();
+        let Value::Term(term @ Term::BlankNode(_)) = result else {
+            panic!("BNODE(string) must bind a blank node");
+        };
+        assert_compiled_matches_original(active, &local, &b, &expr);
+        term
+    };
+    let mut dataset = Graph::new();
+    dataset.add_named(name.clone(), Graph::new()).unwrap();
+    let first = mint(&dataset);
+    let sibling = Graph::load_str(
+        &format!("<urn:s> <urn:p> <<( <urn:x> <urn:q> {first} )>> ."),
+        "ntriples",
+    )
+    .unwrap();
+    dataset
+        .add_named(oxrdf::NamedNode::new("urn:g").unwrap().into(), sibling)
+        .unwrap();
+    let second = mint(&dataset);
+    assert_ne!(second, first);
+    dataset.add_named(second.clone(), Graph::new()).unwrap();
+    let third = mint(&dataset);
+    assert_ne!(third, first);
+    assert_ne!(third, second);
+    assert_eq!(third, mint(&dataset));
+
+    // In a restricted view the hidden graphs must behave as absent, even
+    // when evaluating inside GRAPH (where the default scan rule is suspended).
+    let iri = oxrdf::NamedNode::new("urn:p").unwrap();
+    dataset
+        .insert_triple(iri.clone(), iri, first.clone())
+        .unwrap();
+    let view = crate::DatasetView {
+        base: &dataset,
+        named: std::sync::Arc::new([name.clone()].into_iter().collect()),
+        default: crate::DefaultGraphMode::Empty,
+    };
+    crate::with_view(&view, || {
+        let _scope = view::enter_graph();
+        assert_eq!(mint(&dataset), first);
+    });
+}
+
 /// FILTER parity: apply_filter_scalar (which uses eval_compiled internally) produces
 /// the same surviving rows as a reference path that applies eval_expr + effective_boolean
 /// directly per row.  sq-7d3dj.4

@@ -1507,13 +1507,15 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 }
 
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
-/// Unsupported functions (hashes, dateTime, REGEX, BNODE/RAND/UUID) return a clear error rather
-/// than a silent wrong answer. SPARQL type errors map to `Value::Error` (EBV false; unbound on BIND).
+/// Unsupported functions return an error. SPARQL type errors map to
+/// `Value::Error` (EBV false, unbound on BIND).
 ///
 /// Inner body of SPARQL function evaluation, generic over the per-argument evaluator `ev`.
 /// Called both from [`eval_function`] (with `eval_expr` as evaluator) and from [`eval_compiled`]
 /// (with `eval_compiled` as evaluator). sq-7d3dj.4.
 pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
+    graph: &Graph,
+    local: &LocalVocab,
     f: &spargebra::algebra::Function,
     nargs: usize,
     ev: E,
@@ -1736,22 +1738,21 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             None => Value::Error,
         },
         F::BNode => {
+            let dataset = local.dataset.unwrap_or(graph);
             if nargs == 0 {
                 // BNODE(): a fresh blank node per call.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!("fnb{n}"))))
+                fresh_bnode(dataset, format_args!("fnb{n}"))
             } else {
-                // BNODE(str): the label is derived from (solution-row scope, argument),
-                // so equal arguments within ONE solution map to the same blank node and
-                // everything else stays distinct (see ROW_SCOPE).
+                // Equal arguments within one solution share a blank node (see ROW_SCOPE).
                 match string_literal(&ev(0)?) {
                     Some(s) => {
                         let (scope, idx) = ROW_SCOPE.get();
-                        Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!(
-                            "fnb{scope:x}r{idx}h{:016x}",
-                            fx64(&s)
-                        ))))
+                        fresh_bnode(
+                            dataset,
+                            format_args!("fnb{scope:x}r{idx}h{:016x}", fx64(&s)),
+                        )
                     }
                     None => Value::Error,
                 }
@@ -1976,7 +1977,9 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(f, args.len(), |i| eval_expr(graph, local, b, row, &args[i]))
+    eval_function_inner(graph, local, f, args.len(), |i| {
+        eval_expr(graph, local, b, row, &args[i])
+    })
 }
 
 // ── Compiled comparison / arithmetic helpers (sq-7d3dj.4) ───────────────────────────────
@@ -2272,9 +2275,9 @@ pub(super) fn eval_compiled(
             }
             Ok(if errored { Value::Error } else { Value::Bool(false) })
         }
-        FunctionCall(f, args) => {
-            eval_function_inner(f, args.len(), |i| eval_compiled(graph, local, b, row, &args[i]))
-        }
+        FunctionCall(f, args) => eval_function_inner(graph, local, f, args.len(), |i| {
+            eval_compiled(graph, local, b, row, &args[i])
+        }),
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
     }
 }
@@ -2670,6 +2673,18 @@ pub(super) fn now_lexical() -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
+/// ID lookup. Neither base format contains '_', so retries for different
+/// bases stay disjoint. Identical BNODE(str) calls repeat the same search.
+fn fresh_bnode(dataset: &Graph, base: std::fmt::Arguments<'_>) -> Value {
+    let mut term = Term::BlankNode(BlankNode::new_unchecked(base.to_string()));
+    let mut suffix = 0u64;
+    while view::contains_blank_node(dataset, &term) {
+        term = Term::BlankNode(BlankNode::new_unchecked(format!("{base}_{suffix}")));
+        suffix += 1;
+    }
+    Value::Term(term)
+}
 
 /// 64-bit FxHash of a string (label material for BNODE(str)).
 pub(super) fn fx64(s: &str) -> u64 {
