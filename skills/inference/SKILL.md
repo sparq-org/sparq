@@ -214,8 +214,8 @@ pub fn statement_keys(f: &[Term; 3]) -> [String; 3];      // structural identity
 // Stratification covers the evaluated set (data rules + both documents' `<=` rules + query
 // premises): a negation cycle a query-supplied `<=` rule closes is an error.
 // A query premise's own @forAll is supported in stored-predicate subjects/objects
-// (including lists and triple terms), through the forward firing's shared independence
-// check. Ground facts, aliases and blank-node-holding bindings prove no universal.
+// (including lists and triple terms) and in nested forward implications. Only data
+// rules supply evidence. Forward firing and query projection both check independence.
 // Backward rules in EITHER document or unsupported placements give the same quantified-
 // antecedent error as forward rules. Compiled/incremental APIs have no N3 query surface.
 pub fn reason_n3_query(dict: &mut Dict, data: &str, query: &str) -> Result<Vec<[Id;3]>, String>;
@@ -350,7 +350,15 @@ impl BoundRuleSet<'_> { pub fn eval(&self, dict: &mut Dict, facts: &[[Id;3]]) ->
                             -> Result<(Vec<[Id;3]>, ClosureCharge), String>; }
 ```
 
-Compiled-rules scope is EXACTLY the WAC/ACP/ODRL-spike corpus subset (store-scoped `log:notIncludes`, stratified automatically like `reason_n3`, whose subject must be an IRI, a non-`true` literal, or a variable used only as a `log:notIncludes` subject — `{}` (the empty formula) or a bindable subject is a `compile` error, `log:uri`, `log:(not)equalTo`, `string:` concatenation / encodeForUri / scrape (a regex that cannot compile is a `compile` error) / notGreaterThan) **plus RDF 1.2 triple terms in premises** (`sq-6d43t`); anything else is a loud `compile` error — full N3 stays with `reason_n3`. Closure set-equality vs `reason_n3` is pinned by `crates/sparq-reason/tests/compiled_equivalence.rs`.
+The compiled subset covers the WAC/ACP/ODRL rules, RDF 1.2 triple terms in premises,
+and store-scoped `log:includes` and `log:notIncludes` with plain patterns. Use an IRI,
+a literal other than `true`, or a variable used only as a containment subject for the
+store. A formula scope, `{}`, or a subject that can bind elsewhere causes a compile
+error. Positive containment exports bindings. Negative containment keeps them local
+and uses the same stratification as `reason_n3`. Supported builtins include `log:uri`,
+`log:(not)equalTo` and `string:` concatenation, encodeForUri, scrape and notGreaterThan.
+The compiler rejects invalid regular expressions. See
+`crates/sparq-reason/tests/compiled_equivalence.rs` for the closure comparison.
 
 **Compiled-rules limits (GH #6855).** `eval` runs under the text engine's `ClosureLimits` (`eval_with_limits` takes them; `eval` uses the default) and returns the text engine's `Err("n3: forward closure limit exceeded …")`, never a truncated closure. Each term a builtin builds is sized before it is built, with the text engine's helpers: the `( … )` argument list `string:concatenation` / `string:scrape` would substitute, then the result (concatenation, including its numeric pieces, `string:encodeForUri`, `string:scrape`, `log:uri` both ways). Conclusions copy ids the premise bound and build no new term. Both engines are bounded by the same limits and refuse with the same error, but their fixpoint schedules differ (the text engine's closing naive check round and transitivity fast path, and its quoted-triple substitution checkpoints, which have no compiled counterpart), so under equal `ClosureLimits` they can accept or refuse differently near a boundary. `compiled_equivalence.rs` checks that they agree at the limits it sweeps (`max_term_bytes`, `max_rounds`, `max_facts`) on its fixtures, and `n3_join_work_limits.rs` at every `max_join_rows` it sweeps.
 
@@ -1136,7 +1144,12 @@ the profile.
   - the document's own parse, which is not charged: its memory is bounded by its input text. A `log:parsedAsN3` / `log:semantics` parse is charged; beyond its allowance it holds only a scratch copy of one token, or an error message quoting one, at a time (each bounded by the length of the source token), the spare capacity of its strings, vectors and maps, its fixed-size state, and the text it parses;
   - the text a resolver supplies (`log:content`, `log:semantics`), which the caller allocates before it is sized (the literal or formula built from it is refused);
   - total memory: the rows of one round are bounded only by `max_join_rows` (below), which is unbounded unless set; set it, as `max_facts`, to bound a run's memory;
-  - the steps of a formula-scope search beyond the matches it finds (each search has its own step budget, `CONTAINMENT_BUDGET`, and a search it stops is a cut), and the pairings formula unification tries (`formula_unify`: a `{ … }` pattern against a `{ … }` value), which yields at most one binding and so adds no rows. Each unification has its own step budget: `UNIFICATION_BUDGET` steps, plus a free allowance for its outermost formula match that covers a search that never backtracks and is dropped when that match ends, so it never tops up the budget. A unification that runs out does not match, and the run records a cut (`formula unification exhausted its step budget`), so a negation or aggregation that read it is refused. The unifications inside one formula-containment search share one such budget; one that runs out stops the search as a containment cut ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
+  - the steps of a formula-scope search beyond its matches (`CONTAINMENT_BUDGET`) and
+    the pairings tried during formula unification (`UNIFICATION_BUDGET`). Each unification
+    gets an additional allowance for a scan without backtracking. A fact join or quantified
+    implication shares one budget across its formulas and charges each match as a join row.
+    Unifications within a containment search also share a budget. Exhaustion records a cut,
+    so negation or aggregation cannot read an incomplete search ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
 
   **Join work per round (GH #6938).** `ClosureLimits::max_join_rows` bounds the binding rows and rule firings one round may produce, counted together; each round (and each nested closure) gets it afresh. **The default is unbounded (`usize::MAX`)**: that sentinel turns the accounting off entirely, so the default never refuses. It is opt-in, like a lowered `max_facts`. Without it a premise of k unconstrained patterns over n facts builds n^k rows in one round however few facts it concludes. Every engine (text, `compiled-rules`, the incremental counting path) charges the same things: a **row** for each binding row a step that can multiply rows produces (a join atom's stored-fact matches, backward proofs and semi-naive delta seeds; `list:member` / `list:in` / `list:iterate`; each match a formula-scope search finds, for `log:includes` / `log:notIncludes` / `log:collectAllIn` / `log:forAllIn` over a written formula; the rows of store-scoped clauses such as a `log:notIncludes` body), and a **firing** for each conclusion triple a complete binding instantiates (the transitivity fast path included), new or not. Filters and functional builtins keep at most one row per input row and are not charged. The text and counting engines charge each row before storing it; the compiled hash join checks the allowance once per probed candidate and charges its output in one batch; every engine charges a rule's firings in one batch before instantiating any. Past a set allowance the call returns `Err("n3: forward closure limit exceeded: … max_join_rows …")` and records a cut. An N3 query charges its premise rows over the closure as one more round. The text and compiled engines charge the same per round on `tests/n3_join_work_limits.rs`'s fixtures (the compiled evaluator's first round of a stratum is naive, as the text engine's is); in general their schedules differ (debug builds' closing naive round, the transitivity fast path), so near a boundary they can refuse differently. The counting engine's rounds are propagation waves: past the allowance it rebuilds through the batch engine under the same limits, so it never refuses a closure the batch engine accepts, but a mutation whose wave fits is kept even when a from-scratch batch round over the new facts would not fit.
 
@@ -1145,7 +1158,78 @@ the profile.
   **The incremental counting engine behind `MaterializedN3Graph` is covered ([GH #6854](https://github.com/sparq-org/sparq/issues/6854)).** `MaterializedN3Graph::with_limits` takes the graph's `ClosureLimits` for its whole life (`new` uses the default). On the counting path each whitelisted builtin substitutes its subject and object through `bounded::substitute` (so a `( … )` argument list is sized before it is built) and sizes its result with the text engine's own checkpoint (`output_bytes` for `string:concatenation` / `scrape` / `encodeForUri`, the shared `log:uri` sizing both ways); conclusions are variables, IRIs and literals and build no new term. Each propagation (a construction or rebuild, one `insert`, one `delete`) is charged one round per wave, and per round of a recursive layer's local fixpoint, against `max_rounds`. Each new distinct fact is checked against `max_facts` as it is collected, and so is the closure after each wave (the last included): a closure of exactly `max_facts` facts is accepted, and none larger is published. Past any limit the graph rebuilds through the batch engine under the same limits: when that refuses, the graph fails closed (`new` / `with_limits` return the `Err`; after a mutation the closure is the base alone, `stratification_warning()` holds the error and `fallback_reason()` names the limit) until a mutation brings it back within them. The counting path's rounds are propagation waves, not the batch engine's fixpoint schedule, so under equal round or fact limits the graph can hold a closure that a from-scratch batch run near the boundary refuses. `tests/incremental_n3_closure_limits.rs` checks that the graph and the batch engine agree at every `max_term_bytes` it sweeps, through construction, insert and delete, on its fixtures.
 
   **Deliberate over-refusal:** a builtin's argument list is itself a term it builds. So `log:conjunction` over many copies of one large formula is refused when the copies together pass the limit, even if the merged result would fit.
-- **A formula-level `@forAll` binds only in its formula (GH #6754, the Team Submission's quantification rules).** A document-level `@forAll :x` is one variable, `?__ua.<iri>`, everywhere after it (unchanged). Inside a formula, `@forAll :x` makes each later mention of `:x` in that formula and its inner formulae (until an inner formula re-declares `:x`) the variable `?__uf.<n>.<iri>`, where `n` is the number of formula boundaries between the mention and the declaring formula (a de Bruijn index). Consequences: (1) a rule's premise and conclusion, sibling formulae, and a nested re-declaration never share a variable; (2) the name depends only on the formula's own structure, so two copies of one closed formula are the SAME term (`log:equalTo` holds, `log:notEqualTo` does not), wherever each sits; copies that declare DIFFERENT IRIs are different terms, as blank labels are; (3) the `.` keeps every generated name outside the quickvar lexical space, so no `?…` can spell or capture it. In a rule `{ P } => { C }`, the premise's own universals (`__up.<iri>`) are quantified in the premise only, never in the conclusion (GH #6882): `{ @forAll :x. :x :p :b } => C` fires only where the store proves `∀x. x :p :b`. The text engine binds a premise universal like a rule variable, then keeps a firing only if each one bound a universal of this run's store (a document-level `__ua.` one; inside a `log:conclusion` / `log:supports` run, that formula's own, never an enclosing formula's or the document's), distinct premise universals bound distinct store universals, and no other variable of the firing mentions that store universal at any depth (so `@forAll :z. :z :p :z.` does not prove `{ @forAll :x. :x :p ?y }`), nor binds a value holding a blank node (an existential scoped inside the universal, so `@forAll :z. :z :p _:b.` does not prove it either; refusing every blank is conservative). A ground fact proves nothing. Matching is sound, not complete: one store universal must carry the whole premise (`∀z. z :p :o` and `∀w. w :q :r`, stored apart, do not prove `{ @forAll :x. :x :p :o. :x :q :r }`). It is supported where the universal is the subject or object (or inside a list or triple term there) of a forward or query rule's stored-predicate atom, with no backward rules in either the data or query document. Query projection and forward firing use the same independence check. Anywhere else (a premise that also holds a blank constant, as a rule closed inside a formula can, a builtin operand, a quoted formula, a variable predicate, `rdf:first` / `rdf:rest`, a scoped or aggregated clause, a backward rule, a document with backward rules), naive, compiled and incremental engines all return `N3: universally quantified antecedents are unsupported (@forAll in a rule premise or scoped body pattern)`. The `compiled-rules` engine compiles a supported rule as one that never fires (its store holds ground ids only and it refuses universal facts, so the text engine never fires it there either); `MaterializedN3Graph` runs it in fallback mode (the batch engine). One recursive check tells executable formulas from values: the premise, a containment pattern (`log:includes`, `log:notIncludes`, `log:supports`), the `log:collectAllIn` clause and both `log:forAllIn` clauses are executable, at any nesting depth (an aggregation inside another's clause included); a `collectAllIn` template, a scope and any other quoted formula term are values. A universal bound by an executable formula is rejected wherever it occurs below it; a value's own universals are allowed (a template is collected, and a formula quoted inside a pattern matches by identity). A clause or `log:includes` / `log:notIncludes` pattern reached through a variable is checked on its bound value, by the same walk, when the builtin is evaluated, and the run fails with the same error; the incremental graph rejects them before choosing counting or fallback execution. Quantified formulas used as containment subjects still hold opaque terms. The conclusion's own (`__uc.<iri>`) are not bound by the premise: a forward firing asserts them as document-level universals (`__ua.<iri>`; a conclusion triple left holding one at top level is not ground and is dropped, as any unbound variable is), and a backward rule matches goals through them. Every other formula-level universal belongs to its quoted formula: it matches only itself (an ordinary premise atom `:a :says { @forAll :x. :x :q :z }` matches that formula term, not `:a :says { :k :q :z }`), substitution never reaches it, and no rule variable can bind to it on its own (`{ ?s :q :z }` does not match `{ @forAll :x. :x :q :z }`; a `log:includes` pattern blank still does when the quantified scope is supplied as a formula value). `log:conclusion` / `log:supports` reason over a formula's statements with its own universals as that run's document-level ones, so a quoted rule under the formula's `@forAll` fires; universals a rule's conclusion asserts during that run are that run's too; the result formula names all of them as its own again. Two different IRIs with one local name (`@forAll a:x, b:x`) are two variables. A document parsed at run time (`log:parsedAsN3`, `log:semantics`) becomes a quoted formula, so its top-level `@forAll` binds in that formula: `"@forAll :x. :x :p :b." log:parsedAsN3 ?g` gives the same term as `{ @forAll :x. :x :p :b }` (not a document-level `__ua` universal), and a parsed quantified formula used as a clause is rejected like the inline one.
+- **Formula-level `@forAll` scope (GH #6754).** A document declaration gives `:x` the
+  variable `__ua.<iri>`. A declaration inside a formula applies from there through its
+  inner formulas until shadowed. The name `__uf.<n>.<iri>` records the number of
+  intervening formula boundaries. Identical closed formulas compare equal wherever
+  they occur. Different declared IRIs stay distinct even with the same local name.
+  A source quickvar cannot spell these internal names.
+- **Universally quantified premises (GH #6882).** Use `reason_n3_terms` for a closure
+  containing universal facts. This document derives `:hit :by :rule`.
+
+  ```n3
+  @prefix : <http://ex/>.
+  @forAll :z. :z :p :b.
+  { @forAll :x. :x :p :b } => { :hit :by :rule }.
+  ```
+
+  Each premise binder (`__up.<iri>`) needs a distinct universal of the current run.
+  Document quickvars and document-level declarations qualify at top level.
+  In `log:conclusion` and `log:supports` only the formula's own universals qualify.
+  No other binding may contain the chosen universal, even in a list, formula or triple
+  term. A blank node may depend on the universal, so such bindings are excluded too.
+  A ground instance or `@forAll :z. :z :p :z.` cannot prove
+  `{ @forAll :x. :x :p ?y }`. Repeated mentions require the same stored universal
+  across all atoms. This can miss entailments that require combining separately
+  quantified facts.
+
+  `log:conclusion` and `log:supports` first substitute outer bindings throughout
+  an inline subject. A formula received through a variable keeps its stored
+  terms. Enclosing declarations and quickvars supplied by an outer binding
+  stay fixed during the closure, including on both sides of an implication.
+  Variables introduced by the inner rule can still bind locally.
+
+  Forward rules and queries support these binders in the subject or object of a
+  stored-predicate atom, including lists and triple terms, and across the two sides
+  of an implication. For example, `{ ?z :p :b } => { ?z :q :b }.` proves
+  `{ @forAll :x. { :x :p :b } => { :x :q :b } }`. Only asserted data rules
+  supply rule evidence. Query rules and derived `log:implies` facts cannot prove
+  a quantified implication. The empty premise in `{} => { :x :p :b }` matches
+  an unconditional rule. Stratification treats a quantified lookup as a read
+  of the fixed rule set. An ordinary `?s log:implies ?o` join depends on stored facts.
+  The matcher tries statement pairings on both sides under one substitution.
+  Ordinary formula joins also pass each matching binding to later atoms.
+  A containment test can retry nested statement pairings when a later
+  pattern rules out its first choice. A virtual list access (`rdf:first` or
+  `rdf:rest`) still takes the first match for its computed value.
+  With `explain`, `why_n3_document` and `MaterializedN3Graph::why` show the
+  supporting assertion as a leaf, preserving its statement order. For equal
+  bindings of an existential firing, the original statements and their
+  evidence kinds break ties in premise order. An ordinary
+  fact with the same terms retains its own derivation.
+  The assertion stays outside ordinary fact joins and dictionary proof steps.
+  The incremental graph evaluates quantified premises with the batch engine.
+  The compiled store holds ground ids only, so a fact pattern requiring
+  universal evidence cannot fire.
+  For a premise consisting of one quantified implication with a ground rule head,
+  the compiler checks the rule document once. Compiled rules still require
+  every head variable to be bound by the premise, including in evidence rules.
+
+  A premise binder in a builtin, a variable predicate, `rdf:first` or `rdf:rest`,
+  an arbitrary quoted value or a scoped clause is unsupported. The same applies
+  when the quantified premise contains a blank constant or either document has
+  backward rules. These cases return a quantified-antecedent error.
+- **Quoted universals are rigid.** In a value or inline `log:includes`,
+  `log:notIncludes` or `log:supports` pattern, the formula's own universal matches
+  only itself. A ground instance cannot satisfy that pattern. A pattern blank can
+  match a quantified term in a formula scope without exporting its binding.
+  Universals declared by aggregation clauses or by executable patterns supplied
+  through variables are still refused. This also applies to quantified patterns
+  parsed at runtime by `log:parsedAsN3` or `log:semantics`, which treat the parsed
+  document as a quoted formula. A conclusion's own binder (`__uc.<iri>`) is
+  independent of the premise. Forward firing promotes it to the current run's
+  universal scope, dropping triples with an uninstantiated top-level variable.
+  Backward rules can match goals through a conclusion binder.
 - **`reason_n3_pass_all` echoes rules, with fixpoint exceptions and a grounding caveat.** `RuleVars::N3` output re-parses to the same rules. Re-running it is a FIXPOINT when no conclusion mints fresh existentials and the output retains no unbound backward variables. A conclusion existential (a blank node) gets a fresh `_:__sk…` label per firing, so such a document grows on every re-run (the same existential caveat EYE carries). An unbound backward name is written under a legal, bijective spelling; reading it back makes it an ordinary source variable. Re-deriving its formula can add another distinct variable and fact on every pass. The bijection preserves sharing within one output document, not generated-name identity across separate runs. `RuleVars::VarIris` (the `--pass-all-ground` form) replaces `?x` with `<http://www.w3.org/2000/10/swap/var#x>` throughout the echoed RULES — at every depth, quoted `{ … }` formulae included, since N3 quantifies `?x` in the outermost formula — but the rule is then made of CONSTANTS, so feeding that document back to the reasoner does **not** re-derive anything. It grounds rules, not data: a document that ASSERTS a formula-valued fact carrying a variable (`:a :p { ?x :q :b }.`) still echoes that `?x` in the closure half, so "no `?` anywhere" holds for rule documents, not for every input. Parity is by construction (closure + rules), not byte-verified against EYE's own writer: sparq emits full `<…>` IRIs with no `@prefix` reconstruction and sorts the closure statements. It is exact or it fails: each `@forAll` universal is declared once, on a document `@forAll` line before the first fact or rule using it (units ordered so plain mentions of the IRI come first), and the whole output is re-parsed and compared, universals by exact name; when a closure fact or rule has no lossless N3 form (a unit mixing a plain mention and the universal, a cycle of such units, a backward-chaining copy of a universal) the call returns `Err` instead of writing different term structure under the document-wide variable bijection.
 - **`why()` is a witness, not a proof set.** It returns the first derivation in deterministic order, or `None` if the triple isn't in the closure or `ExplainOpts` caps (default depth 128, 65 536 nodes) are exceeded — not an enumeration of all derivations.
 - **Deletion semantics:** `delete` removes *base* (asserted) triples; a deleted base triple still derivable from the remainder stays in the closure, and deleting a derived-only fact is a no-op (standard materialized-view semantics).
