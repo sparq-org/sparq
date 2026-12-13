@@ -88,6 +88,7 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             assert(cell.key_class != 2, "floating-point EBV not yet supported");
         } else {
             assert(cell.key_class != 0x7f, "literal comparison range");
+
         }
         let prefix: Field = cell.key_class as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
         if invalid_ebv & effective_boolean {
