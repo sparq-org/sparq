@@ -431,10 +431,8 @@ pub(super) fn eval_exists_inner(
     // including variables used only in FILTER expressions. A separate local
     // vocabulary preserves actual term identity across graph/local ID spaces.
     let mut inner_local = LocalVocab {
-        ebv_semantics: local.ebv_semantics,
         correlation: local.correlation.clone(),
-        dataset: local.dataset,
-        ..LocalVocab::default()
+        ..local.nested()
     };
     for (column, variable) in b.vars.iter().enumerate() {
         if let Some(term) = term_of(graph, local, row[column]) {
@@ -1738,20 +1736,28 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             None => Value::Error,
         },
         F::BNode => {
-            let dataset = local.dataset.unwrap_or(graph);
+            use view::BNODE_PREFIX;
+            let fallback;
+            let occupied = match &local.blank_nodes {
+                Some(nodes) => nodes,
+                None => {
+                    fallback = view::BlankNodes::new(local.dataset.unwrap_or(graph), view::snapshot());
+                    &fallback
+                }
+            };
             if nargs == 0 {
                 // BNODE(): a fresh blank node per call.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                fresh_bnode(dataset, format_args!("fnb{n}"))
+                fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))
             } else {
                 // Equal arguments within one solution share a blank node (see ROW_SCOPE).
                 match string_literal(&ev(0)?) {
                     Some(s) => {
                         let (scope, idx) = ROW_SCOPE.get();
                         fresh_bnode(
-                            dataset,
-                            format_args!("fnb{scope:x}r{idx}h{:016x}", fx64(&s)),
+                            occupied,
+                            format_args!("{BNODE_PREFIX}{scope:x}r{idx}h{:016x}", fx64(&s)),
                         )
                     }
                     None => Value::Error,
@@ -2676,10 +2682,10 @@ pub(super) fn now_lexical() -> String {
 /// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
 /// ID lookup. Neither base format contains '_', so retries for different
 /// bases stay disjoint. Identical BNODE(str) calls repeat the same search.
-fn fresh_bnode(dataset: &Graph, base: std::fmt::Arguments<'_>) -> Value {
+fn fresh_bnode(occupied: &view::BlankNodes, base: std::fmt::Arguments<'_>) -> Value {
     let mut term = Term::BlankNode(BlankNode::new_unchecked(base.to_string()));
     let mut suffix = 0u64;
-    while view::contains_blank_node(dataset, &term) {
+    while occupied.contains(&term) {
         term = Term::BlankNode(BlankNode::new_unchecked(format!("{base}_{suffix}")));
         suffix += 1;
     }

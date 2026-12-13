@@ -3,7 +3,8 @@ use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// The installed view, plus the "inside GRAPH" suspend flag:
 /// `eval_graph_named` swaps evaluation to the named sub-`Graph`, whose inner
@@ -71,18 +72,92 @@ pub(crate) fn enter_graph() -> GraphScope {
 /// (always true with no view installed).
 #[inline]
 pub(crate) fn allows(name: &Term) -> bool {
-    ACTIVE.with(|a| a.borrow().named.as_ref().is_none_or(|s| s.contains(name)))
+    ACTIVE.with(|a| a.borrow().allows(name))
 }
 
-/// Check the whole active dataset, even inside GRAPH where the default
-/// graph scan rule is suspended. Dictionaries include triple term components,
-/// but a graph name need not occur in any dictionary.
-pub(super) fn contains_blank_node(dataset: &Graph, node: &Term) -> bool {
-    (!ACTIVE.with(|a| a.borrow().default_empty) && dataset.id_of(node).is_some())
-        || dataset
-            .named()
-            .iter()
-            .any(|(name, graph)| allows(name) && (name == node || graph.id_of(node).is_some()))
+impl State {
+    fn allows(&self, name: &Term) -> bool {
+        self.named.as_ref().is_none_or(|s| s.contains(name))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAMED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) const BNODE_PREFIX: &str = "fnb";
+
+#[derive(Default)]
+struct NamedIndex {
+    probed: AtomicBool,
+    labels: OnceLock<FxHashSet<Box<str>>>,
+}
+
+/// BNODE checks the query's dataset even inside GRAPH, where the default
+/// scan rule is suspended. Updates reserve the entire destination instead.
+/// The default dictionary always needs just one probe. For larger catalogs
+/// share a lazy index of candidate labels across GRAPH, EXISTS and workers.
+#[derive(Clone)]
+pub(super) struct BlankNodes<'a> {
+    dataset: &'a Graph,
+    view: State,
+    index: Option<Arc<NamedIndex>>,
+}
+
+impl<'a> BlankNodes<'a> {
+    pub(super) fn new(dataset: &'a Graph, view: State) -> Self {
+        Self {
+            dataset,
+            view,
+            index: (dataset.named().len() > 8).then(Arc::default),
+        }
+    }
+
+    fn named(&self) -> impl Iterator<Item = &'a (Term, Graph)> + '_ {
+        self.dataset.named().iter().filter(|(name, _)| {
+            #[cfg(test)]
+            NAMED_VISITS.set(NAMED_VISITS.get() + 1);
+            self.view.allows(name)
+        })
+    }
+
+    pub(super) fn contains(&self, node: &Term) -> bool {
+        if !self.view.default_empty && self.dataset.id_of(node).is_some() {
+            return true;
+        }
+        let probe = || self.named().any(|(name, g)| name == node || g.id_of(node).is_some());
+        let Some(index) = &self.index else {
+            return probe();
+        };
+        // A single candidate should never force a scan of large dictionaries.
+        // Only the choice of first probe is relaxed. OnceLock publishes the index.
+        if index.labels.get().is_none() && !index.probed.swap(true, Ordering::Relaxed) {
+            return probe();
+        }
+        let labels = index.labels.get_or_init(|| {
+            let mut labels = FxHashSet::default();
+            let mut reserve = |label: &str| {
+                if label.starts_with(BNODE_PREFIX) {
+                    labels.insert(Box::<str>::from(label));
+                }
+            };
+            for (name, graph) in self.named() {
+                // Graph names need not occur in any dictionary. Triple term
+                // components, on the other hand, are interned individually.
+                if let Term::BlankNode(b) = name {
+                    reserve(b.as_str());
+                }
+                for (_, part) in graph.dict().iter() {
+                    if let sparq_core::dict::TermParts::Blank(label) = part {
+                        reserve(label);
+                    }
+                }
+            }
+            labels
+        });
+        matches!(node, Term::BlankNode(b) if labels.contains(b.as_str()))
+    }
 }
 
 /// Resolve a fixed GRAPH target against the query's catalog in both
@@ -105,32 +180,76 @@ pub(crate) fn default_is_empty() -> bool {
     })
 }
 
-/// Snapshot of the installed view for the rayon-parallel expression branches
-/// (`None` — no view, the common case — makes [`worker_install`] free).
+/// Snapshot the initiating query's view, including an unrestricted view.
+pub(crate) fn snapshot() -> State {
+    ACTIVE.with(|a| a.borrow().clone())
+}
+
+/// A worker can steal work while running a different query. Replace its
+/// state even for unrestricted work and restore it on return or unwind.
 #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn snapshot() -> Option<State> {
+pub(crate) fn worker_install(snap: &State) -> Option<Guard> {
     ACTIVE.with(|a| {
-        let s = a.borrow();
-        (s.named.is_some() || s.default_empty).then(|| s.clone())
+        // Skip the swap only when neither thread has a view installed.
+        if snap.named.is_none() && a.borrow().named.is_none() {
+            None
+        } else {
+            Some(Guard(a.replace(snap.clone())))
+        }
     })
 }
 
-/// Scoped re-install of a snapshot inside a rayon worker item. Restores the
-/// PREVIOUS thread-local value on drop: rayon runs some items on the
-/// installing thread itself, whose view must survive the item.
-pub(crate) struct WorkerGuard(Option<State>);
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        if let Some(prev) = self.0.take() {
-            ACTIVE.with(|a| *a.borrow_mut() = prev);
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[cfg_attr(not(feature = "parallel"), allow(dead_code))]
-pub(crate) fn worker_install(snap: &Option<State>) -> WorkerGuard {
-    match snap {
-        None => WorkerGuard(None),
-        Some(s) => WorkerGuard(Some(ACTIVE.with(|a| std::mem::replace(&mut *a.borrow_mut(), s.clone())))),
+    #[test]
+    fn bnode_worker_installs_unrestricted_snapshot_and_restores_view() {
+        let dataset = Graph::load_str("_:fnb0 <urn:p> <urn:v> .", "ntriples").unwrap();
+        let node = Term::BlankNode(oxrdf::BlankNode::new("fnb0").unwrap());
+        let unrestricted = snapshot();
+        let other = Graph::new();
+        let view = DatasetView {
+            base: &other,
+            named: Arc::default(),
+            default: DefaultGraphMode::Empty,
+        };
+        crate::with_view(&view, || {
+            assert!(!BlankNodes::new(&dataset, snapshot()).contains(&node));
+            {
+                let _worker = worker_install(&unrestricted);
+                assert!(BlankNodes::new(&dataset, snapshot()).contains(&node));
+                assert!(!default_is_empty());
+                assert!(allows(&node));
+            }
+            assert!(!BlankNodes::new(&dataset, snapshot()).contains(&node));
+            assert!(default_is_empty());
+            assert!(!allows(&node));
+        });
+    }
+
+    #[test]
+    fn bnode_catalog_visits_are_shared_across_graph_scopes() {
+        let data: String = (0..64)
+            .map(|i| format!("<urn:s> <urn:p> <urn:v> <urn:g{i}> .\n"))
+            .collect();
+        let dataset = Graph::load_dataset(&data, "nquads").unwrap();
+        for text in [
+            "SELECT ?g ?k WHERE { GRAPH ?g { ?s <urn:p> ?o BIND(BNODE() AS ?k) } }",
+            "SELECT ?g ?k WHERE { GRAPH ?g { ?s <urn:p> ?o } BIND(BNODE() AS ?k) }",
+            "SELECT ?g ?k WHERE {
+                GRAPH ?g { ?s <urn:p> ?o BIND(BNODE() AS ?a) }
+                BIND(BNODE('x') AS ?k)
+             }",
+        ] {
+            NAMED_VISITS.set(0);
+            let result = crate::query(&dataset, text).unwrap();
+            assert_eq!(result.len(), 64);
+            for row in result.rows {
+                assert!(row[1].as_ref().unwrap().is_blank_node());
+            }
+            // One direct probe and one index build for the whole query.
+            assert_eq!(NAMED_VISITS.get(), 2 * dataset.named().len(), "{text}");
+        }
     }
 }

@@ -259,7 +259,9 @@ Update (data lives in the default + named graphs):
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
   graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. Use
+  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  anywhere in the request, including nested expressions. They reserve labels against
+  the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
   complete dataset. The atomic helpers retain a full fork because they replace the whole dataset.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`

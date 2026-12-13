@@ -388,18 +388,41 @@ pub struct LocalVocab<'dataset> {
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
     dataset: Option<&'dataset Graph>,
+    blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
-    fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+    fn for_dataset(dataset: &'dataset Graph) -> Self {
+        Self::for_evaluation(dataset, None)
     }
 
-    fn for_dataset(dataset: &'dataset Graph) -> Self {
-        Self { dataset: Some(dataset), ..Self::for_query() }
+    fn for_evaluation(dataset: &'dataset Graph, destination: Option<&'dataset Graph>) -> Self {
+        // USING and read views only narrow the input. Every blank node
+        // visible to WHERE also occurs in the destination graph store.
+        let blank_nodes = match destination {
+            Some(store) => view::BlankNodes::new(store, view::State::default()),
+            None => view::BlankNodes::new(dataset, view::snapshot()),
+        };
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            dataset: Some(dataset),
+            blank_nodes: Some(blank_nodes),
+            ..Self::default()
+        }
     }
+
+    /// A new ID space within the same query.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            dataset: self.dataset,
+            blank_nodes: self.blank_nodes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {

@@ -54,6 +54,8 @@ fn bnode_string_avoids_named_graph_terms_and_graph_names() {
             panic!("BNODE(string) must bind a blank node");
         };
         assert_compiled_matches_original(active, &local, &b, &expr);
+        let repeated = eval_expr(active, &local, &b, &[], &expr).unwrap();
+        assert!(matches!(repeated, Value::Term(t) if t == term));
         term
     };
     let mut dataset = Graph::new();
@@ -73,6 +75,13 @@ fn bnode_string_avoids_named_graph_terms_and_graph_names() {
     let third = mint(&dataset);
     assert_ne!(third, first);
     assert_ne!(third, second);
+    assert_eq!(third, mint(&dataset));
+
+    // The shared index must make the same decisions as direct probes.
+    for i in 0..16 {
+        let extra = oxrdf::NamedNode::new(format!("urn:extra{i}")).unwrap();
+        dataset.add_named(extra.into(), Graph::new()).unwrap();
+    }
     assert_eq!(third, mint(&dataset));
 
     // In a restricted view the hidden graphs must behave as absent, even

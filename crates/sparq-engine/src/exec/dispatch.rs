@@ -2473,10 +2473,8 @@ pub(super) fn eval_graph_named_pref(
         #[cfg(feature = "zk")]
         let _zk = crate::zk::graph_scope(gname);
         let mut sub_local = LocalVocab {
-            ebv_semantics: local.ebv_semantics,
             correlation: local.correlation.clone(),
-            dataset: local.dataset,
-            ..LocalVocab::default()
+            ..local.nested()
         };
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
         let rows: Vec<Row> = b
@@ -2520,7 +2518,7 @@ pub(super) fn eval_graph_named_pref(
                     #[cfg(feature = "zk")]
                     let _zk = crate::zk::graph_scope(&target);
                     let empty = Graph::new();
-                    let mut el = LocalVocab { ebv_semantics: local.ebv_semantics, dataset: local.dataset, ..LocalVocab::default() };
+                    let mut el = local.nested();
                     let mut b = eval_graph_pattern(&empty, &mut el, inner)?;
                     b.rows.clear();
                     Ok(b)
