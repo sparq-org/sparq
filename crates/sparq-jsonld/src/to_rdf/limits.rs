@@ -65,8 +65,27 @@ pub(super) fn check_tree(value: &Json, depth: usize, left: &mut usize) -> Result
 
 // Expansion has several recursive entry points, including context imports.
 // Like the shared work budget, meter only the dynamic extent of this call.
+#[derive(Clone, Copy)]
+struct Expansion {
+    depth: usize,
+    // Caller code shares the depth and context work limits, but its temporary
+    // trees are outside the expanded payload of the document being loaded.
+    left: Option<usize>,
+}
+
 thread_local! {
-    static EXPANSION: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    static EXPANSION: Cell<Option<Expansion>> = const { Cell::new(None) };
+}
+
+fn with_expansion<T>(state: Option<Expansion>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Expansion>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            EXPANSION.set(self.0);
+        }
+    }
+    let _restore = Restore(EXPANSION.replace(state));
+    f()
 }
 
 pub(crate) fn active() -> bool {
@@ -74,7 +93,7 @@ pub(crate) fn active() -> bool {
 }
 
 pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
-    if let Some((depth, _)) = EXPANSION.get() {
+    if let Some(Expansion { depth, .. }) = EXPANSION.get() {
         let mut size = usize::MAX;
         check_tree(doc, depth, &mut size)?;
     }
@@ -84,9 +103,11 @@ pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
 // Charge new payload as it is retained. The final tree check also covers
 // structural changes such as array flattening and top-level graph reduction.
 fn meter(f: impl FnOnce(&mut usize) -> Result<(), JsonLdError>) -> Result<(), JsonLdError> {
-    if let Some((depth, mut left)) = EXPANSION.get() {
-        f(&mut left)?;
-        EXPANSION.set(Some((depth, left)));
+    if let Some(mut state) = EXPANSION.get() {
+        if let Some(left) = &mut state.left {
+            f(left)?;
+            EXPANSION.set(Some(state));
+        }
     }
     Ok(())
 }
@@ -108,7 +129,12 @@ struct MeteredLoader<'a> {
 
 impl DocumentLoader for MeteredLoader<'_> {
     fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
-        let response = self.inner.load_document(url).map_err(|mut error| {
+        let suspended = EXPANSION.get().map(|state| Expansion {
+            left: None,
+            ..state
+        });
+        let response = with_expansion(suspended, || self.inner.load_document(url));
+        let response = response.map_err(|mut error| {
             // Even a forwarded error from another conversion belongs to the loader.
             error.is_limit = false;
             error
@@ -140,15 +166,14 @@ impl ToRdfLimits {
             inner: loader,
             left: Cell::new(left),
         };
-        struct Restore(Option<(usize, usize)>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                EXPANSION.set(self.0);
-            }
-        }
-        let _restore = Restore(EXPANSION.replace(Some((depth, self.max_bytes))));
-        budget::with_work_limit(self.max_context_work, || {
-            crate::expand(input, options, &loader)
+        let state = Expansion {
+            depth,
+            left: Some(self.max_bytes),
+        };
+        with_expansion(Some(state), || {
+            budget::with_work_limit(self.max_context_work, || {
+                crate::expand(input, options, &loader)
+            })
         })
     }
 }

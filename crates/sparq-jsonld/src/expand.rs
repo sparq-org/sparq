@@ -191,7 +191,7 @@ fn expand_element(
                 // step 5.2.2: a @list container over a nested array becomes a list object.
                 let expanded = match expanded {
                     Some(Json::Arr(inner)) if container.iter().any(|c| c == "@list") => {
-                        Some(Json::Obj(vec![("@list".to_string(), Json::Arr(inner))]))
+                        Some(wrap_container("@list", Json::Arr(inner))?)
                     }
                     other => other,
                 };
@@ -419,17 +419,17 @@ fn expand_object(
 
         // step 13.10: a @list container wraps a non-list into a list object.
         if container.iter().any(|c| c == "@list") && !expanded_value.is_list_object() {
-            expanded_value = Json::Obj(vec![("@list".to_string(), array_of(expanded_value))]);
+            expanded_value = wrap_container("@list", expanded_value)?;
         }
         // step 13.11: a bare @graph container wraps each value into a graph object.
         if container.iter().any(|c| c == "@graph")
             && !container.iter().any(|c| c == "@id")
             && !container.iter().any(|c| c == "@index")
         {
-            let wrapped: Vec<Json> = as_array(expanded_value)
+            let wrapped = as_array(expanded_value)
                 .into_iter()
-                .map(|v| Json::Obj(vec![("@graph".to_string(), array_of(v))]))
-                .collect();
+                .map(|v| wrap_container("@graph", v))
+                .collect::<Result<_, _>>()?;
             expanded_value = Json::Arr(wrapped);
         }
 
@@ -908,8 +908,7 @@ fn expand_property_value(
             for mut item in as_array(expanded.unwrap_or_else(|| Json::Arr(Vec::new()))) {
                 // @graph container: wrap a non-graph value.
                 if has("@graph") && !is_graph_object(&item) {
-                    limits::materialize(1 + "@graph".len() + 1)?;
-                    item = Json::Obj(vec![("@graph".to_string(), array_of(item))]);
+                    item = wrap_container("@graph", item)?;
                 }
                 if has("@index") {
                     if index_key != "@index" {
@@ -973,10 +972,12 @@ fn expand_property_value(
 
     // step 13.8: a @json type mapping keeps the value verbatim as a JSON literal.
     if td.and_then(|t| t.type_mapping()) == Some("@json") {
-        return Ok(Some(Json::Obj(vec![
+        let literal = Json::Obj(vec![
             ("@value".to_string(), value.clone()),
             ("@type".to_string(), Json::Str("@json".to_string())),
-        ])));
+        ]);
+        limits::materialize_value(&literal)?;
+        return Ok(Some(literal));
     }
 
     // step 13.8 (else): the general recursion.
@@ -1147,11 +1148,8 @@ fn cleanup(
                 }
             }
         }
-        return Ok(Some(Json::Obj(members)));
-    }
-
-    // step 17: a list or set object.
-    if has(&members, "@list") || has(&members, "@set") {
+    } else if has(&members, "@list") || has(&members, "@set") {
+        // step 17: a list or set object.
         const ALLOWED: &[&str] = &["@list", "@set", "@index"];
         if members.iter().any(|(k, _)| !ALLOWED.contains(&k.as_str())) {
             return Err(JsonLdError::new(E::InvalidSetOrListObject));
@@ -1161,11 +1159,8 @@ fn cleanup(
             let set_val = members.into_iter().find(|(k, _)| k == "@set").map(|(_, v)| v).unwrap();
             return Ok(Some(set_val));
         }
-        return Ok(Some(Json::Obj(members)));
-    }
-
-    // step 16: a node object's @type is always an array.
-    if let Some(slot) = members.iter_mut().find(|(k, _)| k == "@type") {
+    } else if let Some(slot) = members.iter_mut().find(|(k, _)| k == "@type") {
+        // step 16: a node object's @type is always an array.
         if !matches!(slot.1, Json::Arr(_)) {
             slot.1 = Json::Arr(vec![slot.1.clone()]);
         }
@@ -1176,13 +1171,32 @@ fn cleanup(
         return Ok(None);
     }
 
-    // Count the node and its identifier only after the free-floating drop.
+    // Only validated, retained objects contribute their keyword fields.
     // A reverse map is merged into its parent instead of retained as a node.
     if limits::active() && active_property != Some("@reverse") {
         limits::materialize(1)?;
-        if let Some(id) = obj_get(&members, "@id") {
-            limits::materialize("@id".len())?;
-            limits::materialize_value(id)?;
+        for (key, value) in &members {
+            match key.as_str() {
+                "@id" | "@value" | "@index" | "@language" | "@direction" => {
+                    limits::materialize(key.len())?;
+                    limits::materialize_value(value)?;
+                }
+                "@type" => {
+                    // expand_keyword charged the text before scalar collapse.
+                    let entries = match value {
+                        Json::Arr(items) => items.len(),
+                        _ => 0,
+                    };
+                    limits::materialize(key.len() + 1 + entries)?;
+                }
+                // Top-level graph reduction retains only the array.
+                "@graph" if active_property.is_none() && members.len() == 1 => {}
+                // Recursive expansion already charged the children.
+                "@graph" | "@list" | "@included" | "@reverse" => {
+                    limits::materialize(key.len() + 1)?;
+                }
+                _ => {}
+            }
         }
     }
     Ok(Some(Json::Obj(members)))
@@ -1206,6 +1220,12 @@ fn array_of(j: Json) -> Json {
         Json::Arr(_) => j,
         other => Json::Arr(vec![other]),
     }
+}
+
+// Children are already metered. Only the object, key and array are new.
+fn wrap_container(key: &str, value: Json) -> Result<Json, JsonLdError> {
+    limits::materialize(1 + key.len() + 1)?;
+    Ok(Json::Obj(vec![(key.to_string(), array_of(value))]))
 }
 
 /// The keys of a map, in insertion order, or lexicographically sorted when `ordered`.
