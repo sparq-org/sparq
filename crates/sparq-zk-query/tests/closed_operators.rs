@@ -97,6 +97,100 @@ fn optional_errors_preserve_left_and_minus_observes_dynamic_domains() {
     }
 }
 #[test]
+fn optional_exists_checks_each_merge_before_fallback() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:p> <urn:y> .";
+    let (data, _) = fixtures::dataset(rdf);
+    for query in [
+        // A disjunction can mask an error on just one compatible pair.
+        "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL { ?y <urn:p> ?z
+            FILTER (EXISTS { ?s <urn:p> ?z } || ?missing > 0) } }",
+        // The body reads both sides of the merge through its own FILTER.
+        "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL { ?y <urn:p> ?z
+            FILTER NOT EXISTS { FILTER (?x = ?z) } } }",
+        // One unbound left occurrence can extend to a binding compatible
+        // with a different left occurrence that must fall back.
+        "SELECT ?s ?y { VALUES ?s { UNDEF <urn:a> } OPTIONAL {
+            VALUES (?s ?y) { (UNDEF <urn:ok>) }
+            FILTER EXISTS { ?s <urn:p> <urn:y> } } }",
+        "SELECT ?s ?y { ?s <urn:absent> ?x OPTIONAL {
+            ?y <urn:p> ?z FILTER NOT EXISTS {} } }",
+        "SELECT ?s ?y { VALUES ?s { <urn:a> } OPTIONAL {
+            VALUES (?s ?y) { (<urn:b> <urn:ok>) } FILTER EXISTS {} } }",
+        "ASK { FILTER EXISTS { OPTIONAL { FILTER NOT EXISTS {} } } }",
+    ] {
+        let plan = lower(query, B).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        fixtures::assert_engine(query, rdf, &trace.result);
+    }
+}
+
+#[test]
+fn optional_exists_polarity_and_correlation_determine_the_program() {
+    let bounds = Bounds {
+        rows_per_table: 32,
+        ..B
+    };
+    let plan = |condition| {
+        let query = format!(
+            "SELECT ?s ?y {{ ?s <urn:p> ?x OPTIONAL {{ ?y <urn:q> ?z FILTER {condition} }} }}"
+        );
+        lower(&query, bounds)
+    };
+    let positive = plan("EXISTS { ?x <urn:r> ?z }").unwrap();
+    let renamed = plan("EXISTS { ?x <urn:other> ?z }").unwrap();
+    let negative = plan("NOT EXISTS { ?x <urn:r> ?z }").unwrap();
+    assert_eq!(positive.hash(), renamed.hash());
+    assert_eq!(generate(&positive).unwrap(), generate(&renamed).unwrap());
+    assert_ne!(positive.hash(), negative.hash());
+    assert_ne!(generate(&positive).unwrap(), generate(&negative).unwrap());
+    // An outer-only filter requires substitution for each candidate. The
+    // resulting expansion exceeds this profile's public plan limit.
+    assert_eq!(
+        plan("EXISTS { FILTER (?x = ?z) }").unwrap_err(),
+        sparq_zk_query::Error::Capacity("plan structure".into())
+    );
+    assert_eq!(
+        plan("(EXISTS {} = true)").unwrap_err(),
+        sparq_zk_query::Error::Unsupported("EXISTS in a value expression".into())
+    );
+}
+
+#[test]
+fn optional_exists_condition_inherits_the_outer_capture() {
+    let rdf = "<urn:a> <urn:p> <urn:x> .";
+    let (data, _) = fixtures::dataset(rdf);
+    // Make the difference between a passing merge and fallback observable.
+    for (value, matches) in [("<urn:x>", true), ("<urn:y>", false)] {
+        for (test, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
+            let query = format!(
+                "ASK {{ VALUES ?outer {{ {value} }} FILTER EXISTS {{
+                    OPTIONAL {{ VALUES ?s {{ <urn:a> }} FILTER {test} {{ ?s <urn:p> ?outer }} }}
+                    FILTER(?s = <urn:a>)
+                }} }}"
+            );
+            let plan = lower(&query, B).unwrap();
+            let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+            assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+            fixtures::assert_engine(&query, rdf, &trace.result);
+        }
+    }
+}
+
+#[test]
+fn optional_exists_refuses_overflow_before_projection_or_slice() {
+    let plan = lower(
+        "SELECT DISTINCT ?x { VALUES ?x { 1 1 1 } OPTIONAL {
+            VALUES ?y { 2 2 } FILTER EXISTS {} } } LIMIT 1",
+        B,
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(&plan, &[], &FixtureEncoder).unwrap_err(),
+        sparq_zk_query::Error::Capacity("operator output".into())
+    );
+}
+
+#[test]
 fn subqueries_project_scope_distinct_and_canonical_slice() {
     let p=lower("SELECT ?x ?y WHERE {{SELECT DISTINCT ?x WHERE {VALUES (?x ?y) {(1 7) (1 8) (2 9)}} LIMIT 1} VALUES ?y {3}}",B).unwrap();
     let trace = evaluate(&p, &[], &FixtureEncoder).unwrap();
@@ -236,6 +330,22 @@ fn optional_slice_outside_exists_must_be_able_to_affect_the_capture() {
 }
 
 #[test]
+fn optional_condition_can_capture_either_input_before_projection() {
+    let sliced = "{ SELECT ?i WHERE { VALUES ?i { <urn:a> <urn:b> } } LIMIT 1 }";
+    let marker = "VALUES ?y { <urn:hit> }";
+    for (left, right) in [(sliced, marker), (marker, sliced)] {
+        let query = format!(
+            "SELECT ?i ?y {{ {left} OPTIONAL {{ {right}
+                FILTER EXISTS {{ SELECT ?x WHERE {{ ?x <urn:p> ?i }} }}
+            }} }}"
+        );
+        assert_observable_slice_refused(&query);
+        // The test no longer reads the sliced binding.
+        lower(&query.replace("<urn:p> ?i", "<urn:p> ?other"), B).unwrap();
+    }
+}
+
+#[test]
 fn captured_aggregate_choices_are_refused_but_counts_remain_available() {
     for (agg, values) in [
         (
@@ -258,6 +368,7 @@ fn captured_aggregate_choices_are_refused_but_counts_remain_available() {
                 "VALUES (?i ?j) { (<urn:issuer> 1) (1 2) } FILTER EXISTS { ?x <urn:p> ?j }",
                 "BIND(?i AS ?j) FILTER NOT EXISTS { ?x <urn:p> ?j }",
                 "BIND(EXISTS { ?x <urn:p> ?i } AS ?ok)",
+                "OPTIONAL { VALUES ?y { 1 } FILTER NOT EXISTS { ?x <urn:p> ?i } } FILTER(?y = 1)",
             ] {
                 let query =
                     format!("PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {{ {input} {body} }}");

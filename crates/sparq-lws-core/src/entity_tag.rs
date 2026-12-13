@@ -47,6 +47,7 @@ impl<'a> TagList<'a> {
 
     /// Whether the list matches `etag` (the server's own, quoted, possibly `W/`). `weak` compares
     /// opaque tags only (RFC 9110 section 8.8.3.2); otherwise both tags must be strong.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub(crate) fn matches(&self, etag: &str, weak: bool) -> bool {
         let (etag_weak, quoted) = match etag.strip_prefix("W/") {
             Some(o) => (true, o),

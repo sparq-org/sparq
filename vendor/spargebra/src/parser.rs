@@ -1075,6 +1075,47 @@ enum Either<L, R> {
 const MAX_RECURSION_DEPTH: usize = 128;
 
 #[cfg(test)]
+mod arithmetic_tests {
+    use super::SparqlParser;
+
+    #[test]
+    fn signed_primaries_are_single_numeric_tokens() {
+        let parse =
+            |expr: &str| SparqlParser::new().parse_query(&format!("ASK {{ FILTER ({expr}) }}"));
+        for sign in ["+", "-"] {
+            for (number, ty) in [("1", "integer"), ("1.00", "decimal"), ("1e0", "double")] {
+                let signed = format!("{sign}{number}");
+                let typed = format!(r#""{signed}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#);
+                assert_eq!(parse(&signed).unwrap(), parse(&typed).unwrap());
+                for gap in [" ", "# split\n"] {
+                    // Only a primary can follow the first unary operator.
+                    assert!(parse(&format!("1 - - {sign}{gap}{number}")).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arithmetic_chains_match_the_left_grouped_tree() {
+        let parse = |expr: &str| {
+            SparqlParser::new()
+                .parse_query(&format!("ASK {{ FILTER ({expr}) }}"))
+                .unwrap()
+        };
+        for (chain, left, right) in [
+            ("5 - 2 - 1", "(5 - 2) - 1", "5 - (2 - 1)"),
+            ("5-2+1", "(5 - 2) + 1", "5 - (2 + 1)"),
+            ("8 / 2 / 2", "(8 / 2) / 2", "8 / (2 / 2)"),
+            ("8/2*2", "(8 / 2) * 2", "8 / (2 * 2)"),
+            ("8 + 2 * 3 - 1", "(8 + (2 * 3)) - 1", "8 + ((2 * 3) - 1)"),
+        ] {
+            assert_eq!(parse(chain), parse(left), "{chain}");
+            assert_ne!(parse(chain), parse(right), "{chain}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod path_sequence_tests {
     use super::*;
 
@@ -1085,6 +1126,62 @@ mod path_sequence_tests {
             pattern = inner;
         }
         pattern
+    }
+
+    #[test]
+    fn positive_numeric_objects_are_not_path_modifiers() {
+        let parse = |pattern: &str| {
+            SparqlParser::new()
+                .with_preserved_path_sequences()
+                .parse_query(&format!("ASK {{ <urn:a> {pattern} }}"))
+                .unwrap()
+        };
+        for (number, datatype) in [
+            ("+1", "integer"),
+            ("+1.00", "decimal"),
+            ("+.5", "decimal"),
+            ("+1e0", "double"),
+            ("+.5e1", "double"),
+        ] {
+            let typed = format!(r#""{number}"^^<http://www.w3.org/2001/XMLSchema#{datatype}>"#);
+            for verb in [
+                "<urn:p> ",
+                "<urn:p>",
+                "<urn:q> ?o ; <urn:p> ",
+                "<urn:p> ?o, ",
+                "<urn:q>/<urn:p> ",
+                "<urn:q>|<urn:p> ",
+                "(<urn:q>|<urn:p>) ",
+                "<urn:p>+ ",
+            ] {
+                let pattern = format!("{verb}{number}");
+                assert_eq!(
+                    parse(&pattern),
+                    parse(&format!("{verb}{typed}")),
+                    "{pattern}"
+                );
+            }
+        }
+
+        for suffix in ["+ 1", "+ ?o", "+ <urn:o>", " + # comment\n1"] {
+            let query = parse(&format!("<urn:p>{suffix}"));
+            let Query::Ask { pattern, .. } = &query else {
+                unreachable!()
+            };
+            assert!(
+                matches!(
+                    without_projection(pattern),
+                    GraphPattern::Path {
+                        path: PropertyPathExpression::OneOrMore(_),
+                        ..
+                    }
+                ),
+                "{suffix}"
+            );
+        }
+        assert_eq!(parse("<urn:p>?1"), parse("<urn:p> $1"));
+        assert_eq!(parse("<urn:p>?.5"), parse("<urn:p>? .5"));
+        assert_eq!(parse("<urn:p>*1"), parse("<urn:p>* 1"));
     }
 
     fn construct_body(query: &Query) -> &GraphPattern {
@@ -2250,7 +2347,8 @@ parser! {
         }
         rule PathElt_op() -> char =
             "*" { '*' } /
-            "+" { '+' } /
+            // Longest match: a digit or .digit starts a positive numeric object.
+            "+" !("."? ['0'..='9']) { '+' } /
             "?" !(['0'..='9'] / PN_CHARS_U()) { '?' } // We mandate that this is not a variable
 
         rule PathEltOrInverse() -> PropertyPathExpression =
@@ -2613,35 +2711,41 @@ parser! {
 
         rule NumericExpression() -> Expression = AdditiveExpression()
 
-        rule AdditiveExpression() -> Expression = a:MultiplicativeExpression() _ o:AdditiveExpression_inner()? { match o {
-            Some(("+", b)) => Expression::Add(Box::new(a), Box::new(b)),
-            Some(("-", b)) => Expression::Subtract(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a,
-        } }
-        rule AdditiveExpression_inner() -> (&'input str, Expression) = s: $("+" / "-") _ e:AdditiveExpression() {
-            (s, e)
-        }
+        // SPARQL [116] and [117] associate to the left within each precedence level.
+        rule AdditiveExpression() -> Expression =
+            first:MultiplicativeExpression() rest:(op:['+' | '-'] _ rhs:MultiplicativeExpression() { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '+' {
+                        Expression::Add(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Subtract(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
-        rule MultiplicativeExpression() -> Expression = a:UnaryExpression() _ o: MultiplicativeExpression_inner()? { match o {
-            Some(("*", b)) => Expression::Multiply(Box::new(a), Box::new(b)),
-            Some(("/", b)) => Expression::Divide(Box::new(a), Box::new(b)),
-            Some(_) => unreachable!(),
-            None => a
-        } }
-        rule MultiplicativeExpression_inner() -> (&'input str, Expression) = s: $("*" / "/") _ e:MultiplicativeExpression() {
-            (s, e)
-        }
+        rule MultiplicativeExpression() -> Expression =
+            first:UnaryExpression() _ rest:(op:['*' | '/'] _ rhs:UnaryExpression() _ { (op, rhs) })* {
+                rest.into_iter().fold(first, |lhs, (op, rhs)| {
+                    if op == '*' {
+                        Expression::Multiply(Box::new(lhs), Box::new(rhs))
+                    } else {
+                        Expression::Divide(Box::new(lhs), Box::new(rhs))
+                    }
+                })
+            }
 
         // [OPUS-4.8] The "!" alternative recurses directly into UnaryExpression
         // (`!!!…`), a stack-growth cycle independent of BrackettedExpression;
         // guarded after the leading "!" so a chain of negations cannot overflow
         // the stack (bead sq-v5dg). leave_recursion runs on success below.
+        // At operand start the longest token includes an adjacent numeric sign.
+        // Infix signs have already been consumed by AdditiveExpression.
         rule UnaryExpression() -> Expression = s: "!" RecursionGuard() _ e:UnaryExpression() {?
             state.leave_recursion();
             #[cfg(feature = "sparql-12")]{Ok(Expression::Not(Box::new(e)))}
             #[cfg(not(feature = "sparql-12"))]{Err("Double negation (!!) is only available in SPARQL 1.2")}
-        } / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
+        } / n:(NumericLiteralPositive() / NumericLiteralNegative()) { n.into() }
+          / s: $("!" / "+" / "-")? _ e:PrimaryExpression() { match s {
             Some("!") => Expression::Not(Box::new(e)),
             Some("+") => Expression::UnaryPlus(Box::new(e)),
             Some("-") => Expression::UnaryMinus(Box::new(e)),
@@ -2982,17 +3086,17 @@ parser! {
 
         rule DOUBLE() = (['0'..='9']+ "." ['0'..='9']* / "." ['0'..='9']+ / ['0'..='9']+) EXPONENT()
 
-        rule INTEGER_POSITIVE() = "+" _ INTEGER()
+        rule INTEGER_POSITIVE() = "+" INTEGER()
 
-        rule DECIMAL_POSITIVE() = "+" _ DECIMAL()
+        rule DECIMAL_POSITIVE() = "+" DECIMAL()
 
-        rule DOUBLE_POSITIVE() = "+" _ DOUBLE()
+        rule DOUBLE_POSITIVE() = "+" DOUBLE()
 
-        rule INTEGER_NEGATIVE() = "-" _ INTEGER()
+        rule INTEGER_NEGATIVE() = "-" INTEGER()
 
-        rule DECIMAL_NEGATIVE() = "-" _ DECIMAL()
+        rule DECIMAL_NEGATIVE() = "-" DECIMAL()
 
-        rule DOUBLE_NEGATIVE() = "-" _ DOUBLE()
+        rule DOUBLE_NEGATIVE() = "-" DOUBLE()
 
         rule EXPONENT() = ['e' | 'E'] ['+' | '-']? ['0'..='9']+
 

@@ -475,11 +475,26 @@ pub(super) fn eval_exists_inner(
     }))
 }
 
-/// Fast numeric evaluation that never materialises a term: a numeric variable
-/// resolves to its value via the dictionary cache, a numeric literal via one
-/// parse, and arithmetic recurses. Returns `None` for anything non-numeric, so
-/// the caller falls back to the full (identity-preserving) `eval_expr` path.
-/// Used only where the value — not the term — matters (comparison / arithmetic).
+// Num::neg promotes an overflowing integer or decimal to double. Decline
+// these images before the tie recheck can negate the original digits. Nearby
+// values sharing an image also take the typed path, which knows their tier.
+// A scaled decimal with an i128::MIN mantissa already misses the cache.
+fn cached_negation(value: f64) -> Option<f64> {
+    (value != i64::MIN as f64 && value != i128::MIN as f64).then_some(-value)
+}
+
+// The arithmetic shortcut widens integers to Dec, losing the distinction
+// between i64::MIN (negation overflows) and the same decimal (it fits).
+fn decimal_negation(d: Dec) -> Option<Dec> {
+    if d.scale == 0 && d.mant == i128::from(i64::MIN) {
+        return None;
+    }
+    Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
+}
+
+/// Fast comparison operand lookup for variables, literals and unary signs.
+/// Callers already route binary arithmetic through exact or typed evaluation.
+/// A cache miss or possible negation overflow also requires the typed path.
 pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<f64> {
     use Expression::*;
     match e {
@@ -501,12 +516,8 @@ pub(super) fn eval_numeric(graph: &Graph, local: &LocalVocab, b: &Bindings, row:
         // (`numeric_cache_f64`), so a datatype-ill-formed literal constant (`"1.5"^^xsd:integer`)
         // is a type error on this fast comparison path exactly as the graph-term side is.
         Literal(l) => numeric_cache_f64(l),
-        Add(a, c) => Some(eval_numeric(graph, local, b, row, a)? + eval_numeric(graph, local, b, row, c)?),
-        Subtract(a, c) => Some(eval_numeric(graph, local, b, row, a)? - eval_numeric(graph, local, b, row, c)?),
-        Multiply(a, c) => Some(eval_numeric(graph, local, b, row, a)? * eval_numeric(graph, local, b, row, c)?),
-        Divide(a, c) => Some(eval_numeric(graph, local, b, row, a)? / eval_numeric(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_numeric(graph, local, b, row, a),
-        UnaryMinus(a) => Some(-eval_numeric(graph, local, b, row, a)?),
+        UnaryMinus(a) => cached_negation(eval_numeric(graph, local, b, row, a)?),
         _ => None,
     }
 }
@@ -694,18 +705,8 @@ pub(super) fn eval_compiled_numeric(graph: &Graph, local: &LocalVocab, row: &[Id
         }
         // sq-6b1lj: datatype-aware, verbatim-validated constant, matching `eval_numeric`.
         Literal(l, _) => numeric_cache_f64(l),
-        Add(a, d) => Some(eval_compiled_numeric(graph, local, row, a)? + eval_compiled_numeric(graph, local, row, d)?),
-        Subtract(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? - eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Multiply(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? * eval_compiled_numeric(graph, local, row, d)?)
-        }
-        Divide(a, d) => {
-            Some(eval_compiled_numeric(graph, local, row, a)? / eval_compiled_numeric(graph, local, row, d)?)
-        }
         UnaryPlus(a) => eval_compiled_numeric(graph, local, row, a),
-        UnaryMinus(a) => Some(-eval_compiled_numeric(graph, local, row, a)?),
+        UnaryMinus(a) => cached_negation(eval_compiled_numeric(graph, local, row, a)?),
         _ => None,
     }
 }
@@ -769,10 +770,7 @@ pub(super) fn eval_compiled_dec(graph: &Graph, local: &LocalVocab, row: &[Id], e
             eval_compiled_dec(graph, local, row, a)?.checked_mul(eval_compiled_dec(graph, local, row, d)?)
         }
         UnaryPlus(a) => eval_compiled_dec(graph, local, row, a),
-        UnaryMinus(a) => {
-            let d = eval_compiled_dec(graph, local, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
+        UnaryMinus(a) => decimal_negation(eval_compiled_dec(graph, local, row, a)?),
         _ => None,
     }
 }
@@ -805,27 +803,12 @@ pub(super) fn eval_compiled_exact_lexical(graph: &Graph, local: &LocalVocab, row
 // Keep existing callers on the substrate's single exact decimal comparator.
 pub(super) use sparq_substrate::numeric::cmp_plain_decimal as cmp_decimal_str;
 
-/// Significant decimal digits in a numeric lexical — used to decide whether the f64
-/// sargable path is precision-safe (<= 15 digits round-trips through f64 unambiguously).
-pub(super) fn sig_digits(s: &str) -> usize {
-    let (_, int, frac) = match split_decimal(s) {
-        Some(p) => p,
-        None => return usize::MAX,
-    };
-    if int.is_empty() {
-        // 0.00123 -> significant digits start at the first non-zero fraction digit.
-        frac.trim_start_matches('0').len()
-    } else {
-        int.len() + frac.len()
-    }
-}
-
 /// `true` if the expression performs arithmetic (`+ - * /`, possibly under a unary sign), so a
 /// comparison over it must not use the untyped f64 fast path: integer/decimal arithmetic is
 /// decided exactly, and float/double arithmetic in its promoted tier by the typed evaluator
-/// (value comparison is monotonic; arithmetic introduces rounding the tier determines). The
-/// unary sign alone is exact in every tier, and numeric functions are not evaluated by the
-/// fast path at all.
+/// (e.g. `"16777217"^^xsd:float + 1` rounds to 16777216 in the float tier).
+/// The cache handles unary signs unless negation could overflow.
+/// Numeric functions are not evaluated by the fast path at all.
 pub(super) fn expr_has_arith(e: &Expression) -> bool {
     use Expression::*;
     match e {
@@ -837,7 +820,7 @@ pub(super) fn expr_has_arith(e: &Expression) -> bool {
 
 /// Evaluates an expression EXACTLY as a fixed-point decimal, for integer/decimal operands
 /// and `+ - *`. `None` for anything not exactly representable this way (division, doubles,
-/// non-numeric operands, overflow) — the caller then uses the f64 path.
+/// non-numeric operands, overflow) — the caller then uses the typed evaluator.
 pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[Id], e: &Expression) -> Option<Dec> {
     use Expression::*;
     match e {
@@ -857,10 +840,7 @@ pub(super) fn eval_dec(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
         Subtract(a, c) => eval_dec(graph, local, b, row, a)?.checked_sub(eval_dec(graph, local, b, row, c)?),
         Multiply(a, c) => eval_dec(graph, local, b, row, a)?.checked_mul(eval_dec(graph, local, b, row, c)?),
         UnaryPlus(a) => eval_dec(graph, local, b, row, a),
-        UnaryMinus(a) => {
-            let d = eval_dec(graph, local, b, row, a)?;
-            Some(Dec { mant: d.mant.checked_neg()?, scale: d.scale })
-        }
+        UnaryMinus(a) => decimal_negation(eval_dec(graph, local, b, row, a)?),
         _ => None,
     }
 }
@@ -889,10 +869,6 @@ pub(super) fn cmp_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &[I
     // Fast path: both sides numeric -> compare f64 directly, no term materialised.
     // Reaching here means BOTH operands are numeric, so a `None` partial_cmp is a
     // NaN value (op:numeric ordering of NaN is false) — NOT a cross-type error.
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // f64 rounding is monotonic — it only ever COLLAPSES distinct values to equal,
@@ -969,10 +945,6 @@ pub(super) fn equal_expr(graph: &Graph, local: &LocalVocab, b: &Bindings, row: &
         }
     }
     // Fast path: both numeric (NaN == NaN is false, matching op:numeric-equal).
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith { None } else { eval_numeric(graph, local, b, row, a).zip(eval_numeric(graph, local, b, row, c)) };
     if let Some((x, y)) = fast {
         // Re-check exactly when f64 says equal (see `cmp_expr`): distinct integers > 2^53
@@ -1340,9 +1312,9 @@ pub(super) fn as_num(v: &Value) -> Option<f64> {
     match v {
         Value::Num(n) => Some(n.f64()),
         Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        // Keep scalar comparisons and caches on the same raw
-        // lexical/facet acceptance path; string constructors preprocess separately.
-        Value::Term(Term::Literal(l)) => numeric_cache_f64(l),
+        // Total ordering still needs an image for uncached decimals and NaN.
+        // CompareTerm::exact_cmp orders exact values that share an image.
+        Value::Term(Term::Literal(l)) => sparq_core::numeric_literal_f64(l.value(), l.datatype().as_str()),
         _ => None,
     }
 }
@@ -1355,15 +1327,10 @@ pub(super) fn is_numeric_dt(l: &Literal) -> bool {
         || dt == xsd::FLOAT.as_str()
 }
 
-/// Returns the raw literal's numeric image within the shared cache lane.
-/// Invalid lexical forms, subtype facets and unsupported representations return None.
+/// Constants and locally interned terms use the same admission rule as stored terms.
 #[inline]
 pub(super) fn numeric_cache_f64(l: &Literal) -> Option<f64> {
-    if is_numeric_dt(l) && Num::of_literal(l).is_some() {
-        sparq_core::numeric_lexical_f64(l.value(), l.datatype().as_str())
-    } else {
-        None
-    }
+    sparq_core::numeric_cache_value(l.value(), l.datatype().as_str())
 }
 
 // sq-vezew (epic sq-qonbz, Phase 4): the engine implements the substrate's
@@ -1500,6 +1467,14 @@ impl CompareTerm for Value {
 #[inline]
 pub(super) fn compare_values(x: &Value, y: &Value) -> Option<Ordering> {
     compare_terms(x, y)
+}
+
+/// Adapts validated numeric window keys to the engine's total numeric order.
+#[cfg(feature = "window-functions")]
+pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
+    let a = Value::Term(Term::Literal(a.clone()));
+    let b = Value::Term(Term::Literal(b.clone()));
+    compare_values(&a, &b).unwrap_or(Ordering::Equal)
 }
 
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
@@ -1925,7 +1900,7 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                     } else { literal.value() };
                     budget::check_temporal(lexical, nn.as_str())?;
                 }
-                if let Some(out) = eval_cast(nn.as_str(), &vals[0]) {
+                if let Some(out) = eval_cast(nn.as_ref(), &vals[0]) {
                     return Ok(out);
                 }
             }
@@ -1954,10 +1929,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             }
             return Err(format!("unsupported SPARQL function: Custom({})", nn.as_str()));
         }
-        // With every default feature on, the arms above are exhaustive (the
-        // `F::Custom` arm is no longer guarded on arity); this arm is reached
-        // only when the feature-gated builtins (regex / digest / native-only
-        // UUID) are compiled out — i.e. the wasm build.
+        // The default native build can exhaust all variants above.
+        // Disabled builtins and variants enabled only in the parser
+        // (e.g. ADJUST via feature unification) fail before requesting
+        // any argument. Scalar programs must preserve that order.
         #[allow(unreachable_patterns)]
         other => return Err(format!("unsupported SPARQL function: {other:?}")),
     })
@@ -2003,10 +1978,6 @@ pub(super) fn cmp_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith {
         None
     } else {
@@ -2126,10 +2097,6 @@ pub(super) fn equal_compiled(
             }
         }
     }
-    // The f64 fast path below evaluates arithmetic UNTYPED (always in f64), but XPath evaluates
-    // it in the promoted tier: `"16777217"^^xsd:float + 1` is a FLOAT and rounds to 16777216.
-    // Arithmetic the exact path above did not decide (a float/double operand) takes the typed
-    // evaluator instead.
     let fast = if arith {
         None
     } else {
@@ -2374,12 +2341,41 @@ pub(super) fn dec_trim(d: Dec) -> String {
     d.lexical()
 }
 
-/// The XSD constructor-cast table. `None` when `target` is not a recognised cast IRI
-/// (the caller reports an unsupported function); `Some(Value::Error)` for a cast that
-/// fails per XPath (invalid source lexical, wrong source type, NaN/INF to exact types).
+/// Unary constructors take precedence over registered extensions. The theta
+/// anti-join uses the same set to distinguish casts from opaque callbacks.
+#[derive(PartialEq, Eq)]
+pub(super) enum XsdCast {
+    String,
+    Boolean,
+    DateTime,
+    Integer,
+    Decimal,
+    Float,
+    Double,
+}
+
+impl XsdCast {
+    pub(super) fn from_iri(iri: oxrdf::NamedNodeRef<'_>) -> Option<Self> {
+        Some(match iri {
+            xsd::STRING => Self::String,
+            xsd::BOOLEAN => Self::Boolean,
+            xsd::DATE_TIME => Self::DateTime,
+            xsd::INTEGER => Self::Integer,
+            xsd::DECIMAL => Self::Decimal,
+            xsd::FLOAT => Self::Float,
+            xsd::DOUBLE => Self::Double,
+            _ => return None,
+        })
+    }
+}
+
+/// The XSD constructor-cast table. `None` leaves the IRI for extension lookup.
+/// A failed cast (invalid lexical, wrong source type or NaN/INF to an exact
+/// type) returns `Some(Value::Error)`.
 /// The result LEXICAL forms follow the conventions of the W3C cast test expected
 /// results (which track the reference implementations), varying by source type.
-pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
+fn eval_cast(iri: oxrdf::NamedNodeRef<'_>, v: &Value) -> Option<Value> {
+    let target = XsdCast::from_iri(iri)?;
     // The source as a STRING lexical only when it is a simple/xsd:string literal
     // (language-tagged literals and non-string types are NOT castable as strings).
     let src_str = || match v {
@@ -2392,7 +2388,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
     let typed = |lex: String, dt: oxrdf::NamedNodeRef<'_>| Value::Term(Term::Literal(Literal::new_typed_literal(lex, dt)));
     // Classify a numeric SOURCE by its tower type (computed value or literal).
     let src_num = || as_numeric(v).filter(|_| !matches!(v, Value::Bool(_)));
-    if target == xsd::STRING.as_str() {
+    if target == XsdCast::String {
         // STR semantics with VALUE canonicalisation for typed sources: booleans print
         // true/false, decimals trim trailing zeros ("0.0" -> "0"), float/double print
         // plain when integral ("0E1" -> "0") — everything else keeps its lexical.
@@ -2416,7 +2412,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             other => value_str(other).map(|s| typed(s, xsd::STRING)).unwrap_or(Value::Error),
         });
     }
-    if target == xsd::BOOLEAN.as_str() {
+    if target == XsdCast::Boolean {
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Bool(b));
         }
@@ -2429,7 +2425,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             _ => Value::Error,
         });
     }
-    if target == xsd::DATE_TIME.as_str() {
+    if target == XsdCast::DateTime {
         return Some(match v {
             Value::Term(Term::Literal(l))
                 if (l.datatype() == xsd::DATE_TIME || l.datatype() == xsd::DATE_TIME_STAMP)
@@ -2443,14 +2439,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             },
         });
     }
-    let is_int = target == xsd::INTEGER.as_str();
-    let is_dec = target == xsd::DECIMAL.as_str();
-    let is_flt = target == xsd::FLOAT.as_str();
-    let is_dbl = target == xsd::DOUBLE.as_str();
-    if !(is_int || is_dec || is_flt || is_dbl) {
-        return None; // not a cast IRI this engine knows
-    }
-    if is_int {
+    if target == XsdCast::Integer {
         // Truncate toward zero; strings must be valid xsd:integer lexicals.
         if let Some(b) = as_bool_val(v) {
             return Some(Value::Num(Num::Int(b as i64)));
@@ -2484,7 +2473,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
             sparq_core::numeric_literal_valid(&s, xsd::INTEGER.as_str()), s.parse::<i64>().ok()))
             .map(|i| Value::Num(Num::Int(i))).unwrap_or(Value::Error));
     }
-    if is_dec {
+    if target == XsdCast::Decimal {
         if let Some(b) = as_bool_val(v) {
             return Some(typed(if b { "1.0" } else { "0.0" }.to_string(), xsd::DECIMAL));
         }
@@ -2515,6 +2504,7 @@ pub(super) fn eval_cast(target: &str, v: &Value) -> Option<Value> {
         );
     }
     // float / double
+    let is_flt = target == XsdCast::Float;
     let dt = if is_flt { xsd::FLOAT } else { xsd::DOUBLE };
     if let Some(b) = as_bool_val(v) {
         return Some(typed(if b { "1.0E0" } else { "0E0" }.to_string(), dt));

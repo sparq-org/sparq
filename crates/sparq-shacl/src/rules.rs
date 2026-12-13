@@ -69,6 +69,7 @@ use oxrdf::{NamedNode, NamedOrBlankNode, Term, Triple};
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
 
+use crate::report::SeverityPolicy;
 pub use crate::node_expr::{eval_node_expression, eval_node_expression_with_scope, Scope};
 pub(crate) use crate::node_expr::{eval_parsed_expr, is_true_result, parse_node_expr, NodeExpr};
 
@@ -309,6 +310,7 @@ fn run_rules(
 
     let mut iterations = 0;
     let mut capped = false;
+    let severity = SeverityPolicy::Shacl10;
     loop {
         iterations += 1;
         // Each pass runs over data ∪ inferred-so-far. Build the augmented graph
@@ -318,18 +320,18 @@ fn run_rules(
             .extend_named(named.iter().map(|(n, g)| (n.clone(), g.fork())))
             .expect("fresh in-memory graphs take in-memory named graphs");
         let view = GraphView::new(&augmented);
-        let pass_new = crate::functions::with_validation(&augmented, shapes, || {
+        let pass_new = crate::functions::with_validation(&augmented, shapes, severity, || {
             let mut pass_new = false;
 
             for (sid, rule) in &ruleset.scheduled {
                 if rule.deactivated {
                     continue;
                 }
-                for focus in focus_nodes(&view, model, *sid) {
-                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus) {
+                for focus in focus_nodes(&view, model, *sid, severity) {
+                    if !conforms_to_all(&augmented, model, &rule.conditions, &focus, severity) {
                         continue;
                     }
-                    for triple in fire_rule(&augmented, &view, model, &focus, rule) {
+                    for triple in fire_rule(&augmented, &view, model, &focus, rule, severity) {
                         if inferred_set.insert(triple.clone()) {
                             inferred.push(triple);
                             pass_new = true;
@@ -518,35 +520,66 @@ fn scoped_working_graph(data: &Graph, scope: &GraphScope) -> (Graph, Vec<(Term, 
     (crate::graph_from_triples(triples), named)
 }
 
-/// True iff `focus` **conforms** to the shape identified by `shape_node` in the
-/// `shapes` graph — i.e. validating `focus` against that shape as a standalone
-/// focus node (ignoring the shape's own targets) yields no results. `false` if
-/// `shape_node` names no parsed shape. This surfaces the `sh:condition` /
-/// `sh:filterShape` conformance primitive for callers (the harness uses it).
+/// Checks standalone focus nodes against `shape_node` using the SHACL 1.0
+/// result policy. Any validation result prevents conformance. Shape evaluation
+/// ignores the shape's own targets and shape-owned `sh:condition`.
 pub fn conforms<'a>(data: &'a Graph, shapes: &Graph, shape_node: &Term) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl10)
+}
+
+/// Checks standalone focus nodes against `shape_node` using SHACL 1.2
+/// conformance. Applies shape-owned `sh:condition` and uses the shapes graph's
+/// `sh:conformanceDisallows` or the default SHACL 1.2 severity set.
+pub fn conforms_shacl12<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+) -> ConformanceCheck<'a> {
+    conforms_with_policy(data, shapes, shape_node, SeverityPolicy::Shacl12)
+}
+
+fn conforms_with_policy<'a>(
+    data: &'a Graph,
+    shapes: &Graph,
+    shape_node: &Term,
+    severity: SeverityPolicy,
+) -> ConformanceCheck<'a> {
     let mut model = ShapesModel::parse(shapes);
     // Register the target shape on demand: an INLINE anonymous filter shape used by
     // a node expression (`[ sh:minInclusive 3 ]` under `shnex:findFirst`/`matchAll`/
     // `nodesMatching`) is not a top-level root, so `by_node` alone would miss it.
     let sid = model.ensure_shape(shapes, shape_node);
-    ConformanceCheck { data, model, sid }
+    ConformanceCheck {
+        data,
+        model,
+        sid,
+        severity,
+    }
 }
 
-/// A reusable conformance check for one shape (the result of [`conforms`]): call
-/// [`ConformanceCheck::holds`] per focus node. Holding the parsed model lets a
-/// caller test many nodes against the same shape without re-parsing.
+/// A reusable conformance check for one shape, built by [`conforms`] or
+/// [`conforms_shacl12`]. Call [`ConformanceCheck::holds`] per focus node to reuse
+/// the parsed shapes model.
 pub struct ConformanceCheck<'a> {
     data: &'a Graph,
     model: ShapesModel,
     sid: Option<usize>,
+    severity: SeverityPolicy,
 }
 
 impl ConformanceCheck<'_> {
-    /// True iff `focus` conforms to the shape (always `false` if the shape was
-    /// not found in the shapes graph).
+    /// True iff `focus` conforms to the shape. A failed evaluation or a literal
+    /// shape identifier returns `false`. For shapes graph admission failures,
+    /// use strict validation, such as [`crate::validate_strict`].
     pub fn holds(&self, focus: &Term) -> bool {
         match self.sid {
-            Some(sid) => crate::eval::conforms_node(self.data, &self.model, sid, focus),
+            Some(sid) => {
+                let severity = self.severity;
+                crate::functions::with_validation(self.data, &self.model.source, severity, || {
+                    crate::eval::conforms_node(self.data, &self.model, sid, focus, severity)
+                })
+                .0
+            }
             None => false,
         }
     }
@@ -559,6 +592,7 @@ fn fire_rule(
     model: &ShapesModel,
     focus: &Term,
     rule: &Rule,
+    severity: SeverityPolicy,
 ) -> Vec<Triple> {
     match &rule.kind {
         RuleKind::Triple {
@@ -567,9 +601,9 @@ fn fire_rule(
             object,
         } => {
             let scope = Scope::default();
-            let subjects = subject.eval(augmented, view, model, focus, &scope);
-            let predicates = predicate.eval(augmented, view, model, focus, &scope);
-            let objects = object.eval(augmented, view, model, focus, &scope);
+            let subjects = subject.eval(augmented, view, model, focus, &scope, severity);
+            let predicates = predicate.eval(augmented, view, model, focus, &scope, severity);
+            let objects = object.eval(augmented, view, model, focus, &scope, severity);
             let mut out = Vec::new();
             // The cartesian product S × P × O; only well-typed RDF triples are
             // emitted (subject IRI/blank, predicate IRI), the rest are dropped.
@@ -603,7 +637,7 @@ fn fire_rule(
                 return Vec::new();
             };
             values
-                .eval(augmented, view, model, focus, &Scope::default())
+                .eval(augmented, view, model, focus, &Scope::default(), severity)
                 .into_iter()
                 .map(|o| Triple {
                     subject: subj.clone(),
@@ -651,7 +685,12 @@ fn build_construct_with_this(construct: &str, focus: &Term) -> Option<String> {
 
 /// The focus nodes of shape `sid` (its target nodes) over `view`. Mirrors the
 /// validator's own target selection so rules and constraints agree on targets.
-pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> Vec<Term> {
+pub(crate) fn focus_nodes(
+    view: &GraphView,
+    model: &ShapesModel,
+    sid: usize,
+    severity: SeverityPolicy,
+) -> Vec<Term> {
     use crate::model::Target;
     let mut out: Vec<Term> = Vec::new();
     for t in &model.shapes[sid].targets {
@@ -671,7 +710,7 @@ pub(crate) fn focus_nodes(view: &GraphView, model: &ShapesModel, sid: usize) -> 
                 for [s, _, o] in view.triples(None, None, None) {
                     for n in [s, o] {
                         if seen.insert(n.clone())
-                            && crate::eval::conforms_node(view.graph(), model, *inner, &n)
+                            && crate::eval::conforms_node(view.graph(), model, *inner, &n, severity)
                         {
                             out.push(n);
                         }
@@ -692,10 +731,11 @@ fn conforms_to_all(
     model: &ShapesModel,
     conditions: &[usize],
     focus: &Term,
+    severity: SeverityPolicy,
 ) -> bool {
     conditions
         .iter()
-        .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus))
+        .all(|&cid| crate::eval::conforms_node(augmented, model, cid, focus, severity))
 }
 
 /// `data` expanded with `extra` triples as a fresh `Graph`. Interns both the data

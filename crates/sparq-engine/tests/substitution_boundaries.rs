@@ -310,6 +310,7 @@ fn exists_subquery_capture_reaches_the_graph_selector_and_path_endpoints() {
         ("ASK { VALUES ?g { <urn:present> } FILTER EXISTS { { SELECT ?x { GRAPH ?g { ?x <urn:p> ?o } } } } }", true),
         ("ASK { VALUES ?g { <urn:absent> } FILTER EXISTS { { SELECT ?x { GRAPH ?g { ?x <urn:p> ?o } } } } }", false),
         ("ASK { VALUES ?x { <urn:absent> } FILTER EXISTS { { SELECT ?y { ?x <urn:p>* ?y } } } }", true),
+        ("ASK { VALUES ?x { <urn:absent> } FILTER EXISTS { { SELECT DISTINCT ?x { ?x <urn:p>* ?y } } } }", true),
     ] {
         assert_eq!(sparq_engine::ask(&graph, query), Ok(expected), "{query}");
     }

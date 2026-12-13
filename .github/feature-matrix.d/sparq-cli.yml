@@ -23,6 +23,11 @@
   features: "serialize-rdf"
   test: true
 
+- name: "sparq-cli (compact-index)"
+  crate: "sparq-cli"
+  features: "compact-index"
+  test: true
+
 # sq-vczh2 (epic sq-2m6zm): the `terse` subcommand (forwards the LEAN
 # `sparq-terse` build). The `cmd_terse` / `terse_expansion_to_json` dispatch + the
 # `tests/terse_cli.rs` integration suite are `#[cfg(feature = "terse")]`, so the default CLI

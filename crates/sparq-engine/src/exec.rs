@@ -59,6 +59,8 @@ use std::cmp::Ordering;
 #[cfg(feature = "value-join")]
 #[path = "eqjoin.rs"]
 mod eqjoin;
+#[cfg(feature = "value-join")]
+pub(crate) use eqjoin::{component_join_plan, literal_seed_plan};
 
 #[path = "numeric_capacity.rs"]
 mod numeric_capacity;
@@ -121,8 +123,8 @@ pub(crate) mod sip;
 //       `=`, `sameTerm`, or a single-variable `?a IN (?b)` membership (sq-3cmr4) — and a
 //       RESIDUAL theta remainder (everything else, e.g. `?yr2 < ?yr`);
 //   (b) for each distinct left correlation tuple, SEEDS the `B` scan sideways with the
-//       outer IRI bound into `?inner`'s position (extending the #1741 SIP machinery to
-//       the anti-join), evaluating a tiny correlated `B'` instead of the cold corpus;
+//       outer term bound into `?inner`'s position (by id for blank nodes and literals
+//       in flat BGPs), evaluating a tiny correlated `B'` instead of the cold corpus;
 //   (c) for each surviving `b ∈ B'` re-checks the FULL residual theta with verbatim
 //       `eval_expr` (3-valued: an error / false does NOT match, so the left row
 //       SURVIVES); the left row is dropped iff some `b` makes the whole condition true.
@@ -413,12 +415,7 @@ impl<'dataset> LocalVocab<'dataset> {
         }
         let id = LOCAL_BASE + self.terms.len() as Id;
         self.nums.push(match &t {
-            // sq-74oy4 / sq-6b1lj: cache the DATATYPE-AWARE f64 (`numeric_cache_f64`)
-            // — the SAME acceptance the graph `numeric_value` cache and the lenient `as_num`
-            // seam use — so a computed (BIND/aggregate) numeric term joins/compares identically
-            // to a graph term. It validates raw RDF lexical bytes verbatim and rejects a per-datatype-
-            // ill-formed lexical (`"1.5"^^xsd:integer`); either folds to the NaN cache-miss
-            // sentinel, deferring `=`/`<`/`>` to the exact evaluator (which type-errors it).
+            // A cache miss sends comparisons to the same exact path as stored terms.
             Term::Literal(l) => numeric_cache_f64(l).unwrap_or(f64::NAN),
             _ => f64::NAN,
         });
@@ -559,10 +556,7 @@ use sjoin::{any_unbound, compatible, merge_rows};
 // hash-join build (native only); the wasm / serial build computes the table without them.
 #[cfg(feature = "parallel")]
 use sjoin::{key_hash, JOIN_PARTS};
-/// Bag equivalence, bounded per-key scans, and real-query reachability for bind-join
-/// grouping. Test-only counters observe the chosen path without depending on hash-map
-/// iteration order; the randomized oracle is independent of either grouping strategy.
-///
+/// Bag equivalence, physical scan counts, and real-query reachability for bind joins.
 #[cfg(test)]
 mod bind_join_run_grouping;
 
@@ -604,6 +598,16 @@ use self::expr::*;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+
+/// Whether a unary call to this IRI is an XSD constructor handled by the
+/// engine before consulting the extension function registry.
+pub fn is_builtin_cast(iri: &str) -> bool {
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
+}
+
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).
 ///
 /// The old arm drew `uuid::Uuid::new_v4()` — an OS-RNG syscall — PER ROW. SPARQL
@@ -856,3 +860,10 @@ mod exact_temporal_sort_cache_tests;
 /// registry back, on normal return and on unwind alike.
 #[cfg(test)]
 mod scoped_registry_tests;
+
+#[cfg(feature = "scalar-program")]
+mod scalar_program;
+#[cfg(feature = "scalar-program")]
+use self::scalar_program::eval_scalar;
+#[cfg(not(feature = "scalar-program"))]
+use self::compiled::eval_compiled as eval_scalar;

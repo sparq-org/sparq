@@ -1,5 +1,8 @@
 // Captured solution terms inside EXISTS.
-use super::{is_local, Bindings, Expression, Graph, GraphPattern, Id, LocalVocab, Term, TermPattern, NO_ID};
+use super::{
+    is_local, Bindings, Expression, Graph, GraphPattern, Id, LocalVocab, Term, TermPattern, NO_ID,
+};
+use crate::algebra_walk::{all_pattern, Visitor};
 use rustc_hash::FxHashMap;
 use spargebra::term::Variable;
 
@@ -18,13 +21,6 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
                 }) {
                     return false;
                 }
-                p.on_in_scope_variable(|v| {
-                    if let Some(term) = captures.get(v) {
-                        structural_capture = true;
-                        non_ground_capture |=
-                            !matches!(term, Term::NamedNode(_) | Term::Literal(_));
-                    }
-                });
             }
             GraphPattern::Minus { left, right } => {
                 minus = true;
@@ -34,15 +30,28 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             GraphPattern::Filter { expr, inner } => {
+                // EXISTS over the unit relation is itself a zero-column test.
+                // Its nested evaluation handles any inherited captures separately.
+                if matches!(expr, Expression::Exists(_))
+                    && matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.is_empty())
+                {
+                    continue;
+                }
                 if !expression_admitted(expr, captures) {
                     return false;
                 }
                 pending.push(inner);
             }
-            // Project, VALUES, Extend and nested EXISTS have separate scope or
-            // variable-only-position problems. Paths and graph switches also
-            // remain outside this first domain repair.
+            // Projection and OPTIONAL are handled by the enclosing substitution rule.
             _ => return false,
+        }
+        if matches!(p, GraphPattern::Bgp { .. }) {
+            p.on_in_scope_variable(|v| {
+                if let Some(term) = captures.get(v) {
+                    structural_capture = true;
+                    non_ground_capture |= !matches!(term, Term::NamedNode(_) | Term::Literal(_));
+                }
+            });
         }
     }
     // Keep undefined blank substitution and unsupported algebra on the existing
@@ -92,17 +101,105 @@ fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) 
 /// Projection can hide a conflict, and OPTIONAL must see compatible candidates
 /// before deciding whether to retain an unmatched left row.
 pub(super) fn has_projection_or_optional(pattern: &GraphPattern) -> bool {
-    use crate::algebra_walk::{all_pattern, Visitor};
-
     // A nested test in e.g. FILTER or BIND shares the enclosing solution.
     // Apply the same rule to operators that produce that solution.
     struct WithoutProjectionOrOptional;
     impl Visitor for WithoutProjectionOrOptional {
         fn pattern(&mut self, p: &GraphPattern) -> bool {
-            !matches!(p, GraphPattern::Project { .. } | GraphPattern::LeftJoin { .. })
+            !matches!(
+                p,
+                GraphPattern::Project { .. } | GraphPattern::LeftJoin { .. }
+            )
         }
     }
     !all_pattern(pattern, &mut WithoutProjectionOrOptional)
+}
+
+/// A DISTINCT relation such as a rewritten topology pattern can be matched
+/// at its boundary only when all captured inputs are exposed, certain columns.
+/// In particular a hidden input or an OPTIONAL needs substitution inside.
+pub(super) fn independent_projected_set(
+    pattern: &GraphPattern,
+    captures: &FxHashMap<Variable, Term>,
+) -> bool {
+    use GraphPattern as G;
+    let G::Distinct { inner } = pattern else {
+        return false;
+    };
+    let G::Project { variables, inner } = inner.as_ref() else {
+        return false;
+    };
+    if !variables.iter().any(|v| captures.contains_key(v)) {
+        return false;
+    }
+    let mut certain = rustc_hash::FxHashSet::default();
+    super::certain_vars(inner, &mut certain);
+    if variables
+        .iter()
+        .any(|v| captures.contains_key(v) && !certain.contains(v))
+    {
+        return false;
+    }
+
+    struct Relation<'a> {
+        variables: &'a [Variable],
+        captures: &'a FxHashMap<Variable, Term>,
+    }
+    impl Visitor for Relation<'_> {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            match p {
+                // A bound endpoint can match itself even outside the graph's node set.
+                G::Path { path, .. } if super::bgp::path_nullable(path) => false,
+                G::Bgp { .. } | G::Values { .. } | G::Path { .. } => {
+                    let mut exposed = true;
+                    p.on_in_scope_variable(|v| {
+                        exposed &= !self.captures.contains_key(v) || self.variables.contains(v);
+                    });
+                    exposed
+                }
+                G::Join { .. } | G::Union { .. } | G::Filter { .. } => true,
+                // A difference of paths tests links on the local endpoint.
+                G::Minus { left, right } => {
+                    matches!(**left, G::Path { .. }) && matches!(**right, G::Path { .. })
+                }
+                _ => false,
+            }
+        }
+
+        fn expression(&mut self, e: &Expression) -> bool {
+            // BOUND tests the relation's own domain. Value reads and nested
+            // tests can depend on a term absent from the projected columns.
+            match e {
+                Expression::Exists(body) => !self
+                    .captures
+                    .keys()
+                    .any(|v| super::antijoin::pattern_has_var(body, v)),
+                Expression::Variable(v) => !self.captures.contains_key(v),
+                _ => true,
+            }
+        }
+    }
+    all_pattern(
+        inner,
+        &mut Relation {
+            variables,
+            captures,
+        },
+    )
+}
+
+/// Evaluate a projected set inside its own scope before restricting its outputs.
+pub(super) fn eval_projected_set(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    pattern: &GraphPattern,
+) -> Result<Bindings, String> {
+    let captures = std::mem::take(&mut local.correlation);
+    local.substitute_exists_domains = false;
+    let result = super::eval_modified(graph, local, pattern);
+    local.substitute_exists_domains = true;
+    local.correlation = captures;
+    result
 }
 
 /// Filters exact captured terms, then removes their solution-domain columns.

@@ -100,6 +100,17 @@ pub const DIFFERENTIAL_QUERIES: &[&str] = &[
     "SELECT ?s WHERE {?s <urn:p> ?x} LIMIT 0",
 ];
 
+/// Compare released RDF rows in sequence for queries with no unresolved ties.
+#[allow(dead_code)]
+pub fn assert_engine_sequence(query: &str, rdf: &str, answer: &sparq_zk_query::answer::Answer) {
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    let expected = sparq_engine::query(&graph, query).unwrap();
+    let sparq_zk_query::answer::Answer::Select { rows, .. } = answer else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(rows, &expected.rows, "{query}");
+}
+
 #[allow(dead_code)]
 pub fn assert_engine(query: &str, rdf: &str, actual: &sparq_zk_query::interp::ResultValue) {
     assert_engine_with_encoder(query, rdf, actual, &FixtureEncoder)
@@ -191,6 +202,38 @@ pub fn assert_engine_on_graph(
             );
         }
     }
+}
+
+/// Change one filter's cardinality independently of the answer and request.
+#[allow(dead_code)]
+pub fn assert_filter_controls(
+    prover: &sparq_zk_compose::driver::ProgramProver,
+    plan: &sparq_zk_query::plan::Plan,
+    trace: &sparq_zk_query::interp::Trace,
+    honest: &str,
+    render: impl Fn(&sparq_zk_query::interp::Trace, u8) -> String,
+) {
+    use sparq_zk_query::{plan::Operator, plan_closed::ClosedOperator};
+    let (filter, node) = plan
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| matches!(n.operator, Operator::Closed(ClosedOperator::Filter { .. })))
+        .max_by_key(|(i, _)| trace.tables[*i].rows.len())
+        .unwrap();
+    let mut changed = trace.clone();
+    let rows = &mut changed.tables[filter].rows;
+    if rows.pop().is_none() {
+        rows.push(vec![Cell::default(); node.output.variables.len()]);
+    }
+    assert_execution_refused(
+        prover,
+        &render(&changed, 7),
+        "altered_filter",
+        "operator length",
+    );
+    assert_result_refused(prover, trace, |changed| render(changed, 7));
+    assert_digest_refused(prover, honest, &render(trace, 8));
 }
 
 #[allow(dead_code)]

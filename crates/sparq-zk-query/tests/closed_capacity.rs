@@ -86,6 +86,28 @@ fn invalid_and_incomplete_bucket_choices_refuse() {
 }
 
 #[test]
+fn optional_exists_requires_a_branch_for_each_left_slot() {
+    let plan = graphs::lower(
+        "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL {
+            ?s <urn:q> ?y FILTER EXISTS { ?s <urn:r> ?x }
+        } }",
+        bounds(4),
+    )
+    .unwrap();
+    let mut rows = vec![4; plan.nodes().len()];
+    with_row_bounds(plan.clone(), bounds(8), &rows).unwrap();
+    // Widening only the left scan would leave its last occurrences unchecked.
+    // Shrinking it would leave captures addressing nonexistent slots.
+    for bound in [8, 2] {
+        rows[0] = bound;
+        assert_eq!(
+            with_row_bounds(plan.clone(), bounds(8), &rows).unwrap_err(),
+            Error::Capacity("OPTIONAL row bucket requires matching capture skeleton".into())
+        );
+    }
+}
+
+#[test]
 fn wide_join_executes_and_rejects_a_consistent_missing_pair() {
     use sparq_zk_query::{
         codegen,

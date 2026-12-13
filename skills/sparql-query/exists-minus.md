@@ -2,7 +2,8 @@
 
 <!-- Scoped shared engine correction; broader correlation is unfinished. -->
 
-For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER and MINUS,
+For EXISTS/NOT EXISTS bodies composed of BGP, Join, UNION, FILTER, MINUS and
+supported projected sets,
 the engine applies captured IRI/literal bindings before MINUS observes the child
 solution domains. It checks exact RDF term identity and removes the captured
 columns. Thus, given `ex:a ex:p 1`, this query retains `ex:a`:
@@ -42,6 +43,18 @@ nested test contains the projection or OPTIONAL. If the outer row leaves a
 variable unbound, an inner match can bind it for a deeper test. The engine can
 stop at the first solution of an independent body and still apply substitution
 in a dependent nested test. EXISTS inside GRAPH uses that active named graph.
+
+A `SELECT DISTINCT` subquery can act as a relation when it exposes its captured
+inputs as always-bound columns, as in the GeoSPARQL topology rewrite. The
+engine evaluates that relation with its own local BOUND tests and applies the
+captures to its endpoints before MINUS. Hidden term reads, OPTIONAL and paths
+that can match zero edges still require substitution before projection. An
+EXISTS filter over the empty BGP supplies a zero-column test and evaluates its
+own correlation.
+
+Outside these cases, the native evaluator retains its compatibility fallback,
+including for MINUS over basic graph patterns with a captured blank node or
+a captured variable in BOUND. The proof evaluator has its own supported profile.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

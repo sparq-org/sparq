@@ -4,12 +4,13 @@
 // Rust guideline compliant 2026-02-21
 //! `sparq-query-protocol` adapter over the issuer-authenticated RDF (V5) relation.
 //!
-//! [`Risc0AuthenticatedRdfV5`] implements [`QueryMethod`] for one exact
-//! descriptor, `urn:sparq:vcq:method:risc0-authenticated-rdf` version 5. It is
-//! built from three verifier-owned inputs, none of which a presentation can
-//! select: an independently approved V5 [`ArtifactPin`], the [`AcceptedGuest`]
-//! loaded under that pin, and an immutable [`Policy`] (the authorization table
-//! plus the V3 evaluation capacities). Proving uses
+//! [`Risc0AuthenticatedRdfV5`] implements [`sparq_query_protocol::QueryMethod`]
+//! for one exact descriptor, `urn:sparq:vcq:method:risc0-authenticated-rdf`
+//! version 5. It is built from three verifier-owned inputs, none of which a
+//! presentation can select: an independently approved V5 [`ArtifactPin`],
+//! the [`AcceptedGuest`] loaded under that pin, and an immutable
+//! [`sparq_proved_evaluator_model::authenticated_rdf::Policy`] (the authorization
+//! table plus the V3 evaluation capacities). Proving uses
 //! [`crate::authenticated_rdf::prove_with_artifact`]; verification uses the
 //! existing checked V5 path (Succinct receipt, dev mode disabled, journal
 //! decoded only after the proof checks, then independent request binding).
@@ -95,17 +96,17 @@
 //! journaled by the guest. The original challenge, audience, validity window,
 //! accepted suites, descriptor (and through it the policy) and query are thus
 //! bound cryptographically. The verifier also checks audience and validity
-//! against its own [`StoredRequest`] and clock. No policy is ever inferred from
-//! a presentation.
+//! against its own [`sparq_query_protocol::StoredRequest`] and clock. No policy
+//! is ever inferred from a presentation.
 //!
 //! # Challenge and bounds
 //!
 //! As in [`crate::vcq`]: the method owns the challenge and consumes the
-//! ORIGINAL [`StoredRequest::challenge`] once, through the shared
-//! [`ChallengeStore`], after the presentation-byte bound, receipt decoding,
-//! Succinct verification, request binding, anchor, provenance, result form and
-//! released-row checks. Replay and store failure are classified from the typed
-//! store outcome.
+//! ORIGINAL [`sparq_query_protocol::StoredRequest::challenge`] once, through the
+//! shared [`sparq_query_protocol::ChallengeStore`], after the presentation-byte
+//! bound, receipt decoding, Succinct verification, request binding, anchor,
+//! provenance, result form and released-row checks. Replay and store failure
+//! are classified from the typed store outcome.
 //!
 //! # Limits
 //!
@@ -113,6 +114,23 @@
 //! holder-declared authority the holder chooses which authenticated credentials
 //! to include, and under verifier-agreed authority completeness is relative to
 //! the agreed commitment only. Salt reuse makes commitments linkable.
+//!
+//! [`Risc0AuthenticatedRdfV5`]: crate::vcq_authenticated::Risc0AuthenticatedRdfV5
+//! [`QUERY_DIALECT`]: crate::vcq_authenticated::QUERY_DIALECT
+//! [`QUERY_FRAGMENT`]: crate::vcq_authenticated::QUERY_FRAGMENT
+//! [`SUITE`]: crate::vcq_authenticated::SUITE
+//! [`MAPPING_PROFILE`]: crate::vcq_authenticated::MAPPING_PROFILE
+//! [`LINKING_PROFILE`]: crate::vcq_authenticated::LINKING_PROFILE
+//! [`RELATION`]: crate::vcq_authenticated::RELATION
+//! [`ANCHOR_CHECK`]: crate::vcq_authenticated::ANCHOR_CHECK
+//! [`parameter_digest`]: crate::vcq_authenticated::parameter_digest
+//! [`policy_digest`]: crate::vcq_authenticated::policy_digest
+//! [`POLICY_DOMAIN`]: crate::vcq_authenticated::POLICY_DOMAIN
+//! [`POLICY_SENTINEL_QUERY`]: crate::vcq_authenticated::POLICY_SENTINEL_QUERY
+//! [`POLICY_SENTINEL_NONCE`]: crate::vcq_authenticated::POLICY_SENTINEL_NONCE
+//! [`derive_nonce`]: crate::vcq_authenticated::derive_nonce
+//! [`NONCE_DOMAIN`]: crate::vcq_authenticated::NONCE_DOMAIN
+//! [`expected_v5_request`]: crate::vcq_authenticated::expected_v5_request
 
 use crate::authenticated_rdf::{
     GRAPH_REFUSAL, check_query_text_profile, prove_with_artifact, verify_checked,

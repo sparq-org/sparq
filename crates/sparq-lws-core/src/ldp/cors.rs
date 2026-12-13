@@ -207,6 +207,7 @@ pub(crate) async fn cors_middleware_with_policy(
 }
 
 /// Preserve completed CORS decisions; apply this policy only to responses without one.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) async fn cors_response_middleware(
     State(policy): State<CorsPolicy>,
     req: Request,

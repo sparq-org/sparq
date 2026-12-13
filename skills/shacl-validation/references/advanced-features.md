@@ -12,6 +12,8 @@ expression infers `(focus, predicate, v)` per evaluated `v`). Rules honour
 `sh:order` (ascending, a rule sees earlier groups' inferences), and
 `sh:deactivated`. The engine **iterates to a fixpoint** (bounded by
 `rules::MAX_ITERATIONS = 100`); the input graph is never mutated.
+Rule conditions and node-expression filters in `apply_rules` use SHACL 1.0
+conformance, where results at any severity prevent a shape from conforming.
 
 `Cargo.toml`: `sparq-shacl = { path = "...", features = ["shacl-af"] }`
 
@@ -131,8 +133,10 @@ facts or the data-plus-inferred closure for validation), the node-expression
 seams `eval_node_expression(data, shapes, expr, focus) -> Option<Vec<Term>>`,
 `eval_node_expression_with_scope(data, shapes, expr, focus, &scope)` and
 `eval_node_expression_result(data, shapes, expr, focus, &scope) -> Result<Vec<Term>, String>`, and
-the conformance primitive `conforms(data, shapes, shape_node) -> ConformanceCheck`
-(call `.holds(node)` per focus). The W3C harness (`tests/w3c_node_expr.rs`)
+the conformance primitives `conforms(data, shapes, shape_node)` for SHACL 1.0
+result semantics and `conforms_shacl12(data, shapes, shape_node)` for SHACL 1.2.
+Both return a `ConformanceCheck` (call `.holds(node)` per focus) with the `shacl-af`
+feature. The W3C harness (`tests/w3c_node_expr.rs`)
 drives the `sht:EvalNodeExpr` suite in both feature states; a companion
 harness (`tests/w3c_node_expr_constraints.rs`) drives the suite's eight `sht:Validate`
 entries (`sh:expression` / `sh:nodeByExpression`) end-to-end (both self-skip when
@@ -196,6 +200,8 @@ SPARQL calls reuse the validation-scoped function registry and dataset.
 `shnex:conformsToShape` requires the evaluated shape argument to be an IRI.
 Named shape definitions can be untyped and selected by a computed IRI; their
 constraints are resolved from the supplied shapes graph before evaluation.
+The object of `sh:condition` is a shape reference. A rule can also be passed to
+`shnex:conformsToShape` if it independently meets the SHACL shape definition.
 Legacy SHACL-AF rule queries also see declared list-parameter expression
 functions, with one function context for each rule pass.
 The fixture-independent guards in `tests/shacl12_node_expr.rs` run in both
@@ -207,7 +213,9 @@ With `shacl-af`, `sparq_shacl::rules12::apply_rules(data, shapes, rule_set)`
 returns `Result<Inference, String>`. `None` selects the default rule set (all
 rules); `Some(&rule_set_iri)` selects that set and its transitive
 `sh:includesRuleSet` members. The existing `apply_rules` and `expand` APIs retain
-SHACL-AF behavior, including its property value rules.
+SHACL-AF behavior, including its property value rules. The SHACL 1.2 executor
+uses the default disallowed severity set or the shapes graph's
+`sh:conformanceDisallows` declaration for conformance checks.
 
 Known follow-up under #7326: reduce the new executor's schedule and snapshot
 bookkeeping overhead. On a matched monotonic workload it is materially slower
@@ -221,7 +229,10 @@ comparison. Each order group reads one snapshot; its results become visible
 to higher orders. Run-once rules execute before iterating rules in each layer,
 with overlapping shape targets deduplicated per rule. Each layer reaches a
 fixpoint before the next layer starts. A rule set's SPARQL rules share one
-`NOW()` value. Only triples absent from the base graph are returned.
+`NOW()` value. In SPARQL rules and rule templates, `GRAPH <urn:graph:base>` sees
+the original asserted triples. The query's default graph also includes the current
+inferences and the layer's derived values. Only triples absent from the base graph
+are returned.
 
 `sh:expectedPredicate` materializes property `sh:values`/`sh:defaultValue`
 triples once at the start of each layer. They remain visible within that layer
