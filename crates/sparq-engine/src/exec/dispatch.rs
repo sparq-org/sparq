@@ -2216,6 +2216,7 @@ pub(super) fn eval_graph_named_pref(
             correlation: local.correlation.clone(),
             dataset: local.dataset,
             substitute_exists_domains: local.substitute_exists_domains,
+            substitute_nested_exists: local.substitute_nested_exists,
             ..LocalVocab::default()
         };
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;

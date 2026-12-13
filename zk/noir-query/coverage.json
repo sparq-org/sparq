@@ -49,7 +49,9 @@
         "aggregate-average-value",
         "aggregate-sample-unambiguous"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-aggregate-capture"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -183,13 +185,16 @@
         "exists-optional-left-capture",
         "exists-hidden-capture-offset",
         "exists-capture-limit-cardinality",
-        "exists-optional-slice-emptiness"
+        "exists-optional-slice-emptiness",
+        "exists-outer-optional-slice-independent"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
         "reject-exists-capture-slice-before-distinct-offset",
         "reject-exists-optional-slice-filtered",
-        "reject-exists-sliced-outer-capture"
+        "reject-exists-sliced-outer-capture",
+        "reject-exists-optional-label-capture",
+        "reject-exists-aggregate-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -329,10 +334,12 @@
         "exists-optional-projected-capture",
         "exists-optional-condition-capture",
         "exists-optional-left-capture",
-        "exists-optional-slice-emptiness"
+        "exists-optional-slice-emptiness",
+        "exists-outer-optional-slice-independent"
       ],
       "rejection_cases": [
-        "reject-exists-optional-slice-filtered"
+        "reject-exists-optional-slice-filtered",
+        "reject-exists-optional-label-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -344,14 +351,16 @@
         "limit-zero",
         "exists-capture-limit-cardinality",
         "not-exists-capture-nested-slice-cardinality",
-        "exists-optional-slice-emptiness"
+        "exists-optional-slice-emptiness",
+        "exists-outer-optional-slice-independent"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
         "reject-not-exists-capture-offset-observed",
         "reject-exists-capture-slice-before-distinct-offset",
         "reject-exists-optional-slice-filtered",
-        "reject-exists-sliced-outer-capture"
+        "reject-exists-sliced-outer-capture",
+        "reject-exists-optional-label-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -485,11 +494,14 @@
         "exists-hidden-capture-offset",
         "exists-capture-limit-cardinality",
         "not-exists-capture-nested-slice-cardinality",
-        "exists-optional-slice-emptiness"
+        "exists-optional-slice-emptiness",
+        "exists-outer-optional-slice-independent"
       ],
       "rejection_cases": [
         "reject-exists-optional-slice-filtered",
-        "reject-exists-sliced-outer-capture"
+        "reject-exists-sliced-outer-capture",
+        "reject-exists-optional-label-capture",
+        "reject-exists-aggregate-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1735,6 +1747,20 @@
       "id": "reject-exists-sliced-outer-capture",
       "status": "refused",
       "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "exists-outer-optional-slice-independent",
+      "status": "passing"
+    },
+    {
+      "id": "reject-exists-optional-label-capture",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-exists-aggregate-capture",
+      "status": "refused",
+      "refusal": "SAMPLE/MIN/MAX with observable bindings in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-optional",

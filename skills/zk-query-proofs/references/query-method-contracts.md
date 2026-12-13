@@ -581,7 +581,15 @@ when the SELECT omits their variables. OPTIONAL evaluates both operands with
 the same capture and keeps an unmatched left row when the right has no
 compatible solution satisfying its condition. Unbound outer cells leave their
 variables free to match. Dependent nested tests inherit the captures on both
-sides of MINUS.
+sides of MINUS, including terms first bound by a local match after an outer
+`UNDEF` or unmatched OPTIONAL.
+
+The planner rejects `SAMPLE/MIN/MAX with observable bindings in EXISTS` when
+these aggregates can supply a capture, including through aliases. SAMPLE can
+select any member. MIN and MAX can tie on distinct RDF terms such as `1` and
+`1.0`. The engine can keep the first term while the circuit uses canonical
+term order. Admission checks the query structure without assuming that private
+inputs have no ties. COUNT can still supply a capture.
 
 Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
 planner can establish that the consumer needs only emptiness or row count, such
@@ -589,6 +597,12 @@ as a slice directly under the boolean test. Admission refuses `LIMIT/OFFSET with
 observable bindings in EXISTS` when a later operation can inspect which rows
 survive. This includes a slice supplying captured bindings to a correlated
 FILTER or BIND, even when the body hides those variables with SELECT.
+On the input side, an OPTIONAL with a right subquery limited to one row
+preserves each left row exactly once. The planner permits that slice when the
+right side supplies none of the required bindings. For example, an issuer
+from the left can feed EXISTS while the right supplies an unrelated label.
+Capturing the label itself still triggers the refusal.
+
 Inside a body, filters, inner joins and variable GRAPH selectors consume
 bindings. When only emptiness matters, either OPTIONAL operand may be sliced
 because every left row survives. A later filter, join or OFFSET can observe

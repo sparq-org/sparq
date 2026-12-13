@@ -200,6 +200,92 @@ fn assert_observable_slice_refused(query: &str) {
 }
 
 #[test]
+fn optional_slice_outside_exists_must_be_able_to_affect_the_capture() {
+    let input = "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }
+        OPTIONAL {
+            { SELECT ?g ?label WHERE { GRAPH ?g { ?s <urn:label> ?label } } LIMIT 1 }
+        }";
+    let ask =
+        |body: &str| format!("PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {{ {input} {body} }}");
+    for body in [
+        "FILTER EXISTS { ?x <urn:p> ?i }",
+        "BIND(?i AS ?v) FILTER NOT EXISTS { ?x <urn:p> ?v }",
+        "BIND(EXISTS { ?x <urn:p> ?i } AS ?ok) FILTER(?ok)",
+    ] {
+        let query = ask(body);
+        lower(&query, B).unwrap_or_else(|e| panic!("{query}: {e}"));
+    }
+    for body in [
+        "FILTER EXISTS { ?x <urn:label> ?label }",
+        "BIND(?label AS ?v) FILTER NOT EXISTS { ?x <urn:label> ?v }",
+        "BIND(EXISTS { ?x <urn:label> ?label } AS ?ok)",
+        "FILTER(?label = \"A\") FILTER EXISTS { ?x <urn:p> ?i }",
+        "VALUES ?label { \"A\" } FILTER EXISTS { ?x <urn:p> ?i }",
+    ] {
+        assert_observable_slice_refused(&ask(body));
+    }
+    // A larger slice can multiply the mandatory row, and a slice on the
+    // left can choose the issuer even with a single unrelated right row.
+    let issuer_test = ask("FILTER EXISTS { ?x <urn:p> ?i }");
+    assert_observable_slice_refused(&issuer_test.replace("LIMIT 1", "LIMIT 2"));
+    assert_observable_slice_refused(
+        "ASK { { SELECT ?i WHERE { ?s <urn:p> ?i } LIMIT 1 }
+         OPTIONAL { { SELECT ?label WHERE { ?s <urn:label> ?label } LIMIT 1 } }
+         FILTER EXISTS { ?x <urn:p> ?i } }",
+    );
+}
+
+#[test]
+fn captured_aggregate_choices_are_refused_but_counts_remain_available() {
+    for (agg, values) in [
+        (
+            "SAMPLE",
+            ["<urn:issuer> <urn:other>", "<urn:other> <urn:issuer>"],
+        ),
+        ("MIN", ["1 1.0", "1.0 1"]),
+        ("MAX", ["1 1.0", "1.0 1"]),
+    ] {
+        for order in values {
+            let input =
+                format!("{{ SELECT ({agg}(?v) AS ?i) WHERE {{ VALUES ?v {{ {order} }} }} }}");
+            for body in [
+                "FILTER EXISTS { { SELECT ?x WHERE { ?x <urn:p> ?i } } }",
+                "FILTER EXISTS { { SELECT ?i WHERE {
+                    GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }
+                    MINUS { ?x <urn:p> ?i }
+                } } }",
+                // A join can also eliminate the row supplying a different capture.
+                "VALUES (?i ?j) { (<urn:issuer> 1) (1 2) } FILTER EXISTS { ?x <urn:p> ?j }",
+                "BIND(?i AS ?j) FILTER NOT EXISTS { ?x <urn:p> ?j }",
+                "BIND(EXISTS { ?x <urn:p> ?i } AS ?ok)",
+            ] {
+                let query =
+                    format!("PREFIX vcq: <https://w3id.org/sparq/vcq#> ASK {{ {input} {body} }}");
+                assert_eq!(
+                    lower(&query, B).err(),
+                    Some(sparq_zk_query::Error::Unsupported(
+                        "SAMPLE/MIN/MAX with observable bindings in EXISTS".into()
+                    )),
+                    "{query}"
+                );
+            }
+        }
+    }
+    for count in ["COUNT(?v)", "COUNT(*)"] {
+        let query = format!(
+            "ASK {{
+            {{ SELECT ({count} AS ?n) (SAMPLE(?v) AS ?unused) WHERE {{ VALUES ?v {{ 1 1.0 }} }} }}
+            FILTER EXISTS {{ {{ SELECT ?x WHERE {{ VALUES (?x ?n) {{ (<urn:a> 2) }} }} }} }}
+        }}"
+        );
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(true));
+        fixtures::assert_engine(&query, "", &trace.result);
+    }
+}
+
+#[test]
 fn optional_slices_preserve_existence_but_can_change_bindings_and_counts() {
     let scan = "?g <urn:p> ?i";
     let labels = "{ SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 }";

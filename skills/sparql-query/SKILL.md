@@ -29,7 +29,8 @@ Result writers preserve those terms.
 
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
 projection and both OPTIONAL operands before matching. Dependent nested tests
-inherit this substitution before MINUS compares solution domains.
+inherit this substitution before MINUS compares solution domains, including
+when a local match binds a variable left unbound by the outer row.
 [Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
 solution-domain correction and the remaining native practical fallbacks.
 

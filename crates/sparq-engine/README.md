@@ -35,8 +35,8 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives and sequences preserve bag counts.
   Reachability retains endpoint sets. Nullable paths preserve constant seeds and variable node domains.
-  EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests.
-  See [substitution and MINUS boundaries](../../skills/sparql-query/exists-minus.md).
+  EXISTS and NOT EXISTS carry captures through projection and OPTIONAL. Nested tests can
+  [capture local matches after `UNDEF`](../../skills/sparql-query/exists-minus.md).
 - **Deterministic builtins** — `isNumeric` validates lexicals/facets independently of finite
   arithmetic capacity; integer/decimal EBV classifies validated digits without floating underflow. Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2,
   while invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original

@@ -37,7 +37,11 @@ operators run. Captured terms remain available to expressions, including
 OPTIONAL conditions, while their substituted columns are absent from the
 solution domain that operators such as MINUS inspect. A dependent nested EXISTS
 or NOT EXISTS inherits this substitution, including when a MINUS operand reads
-a named graph. EXISTS running inside an outer GRAPH uses that active named graph.
+a named graph. This rule also applies to MINUS before a FILTER or BIND whose
+nested test contains the projection or OPTIONAL. If the outer row leaves a
+variable unbound, an inner match can bind it for a deeper test. The engine can
+stop at the first solution of an independent body and still apply substitution
+in a dependent nested test. EXISTS inside GRAPH uses that active named graph.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

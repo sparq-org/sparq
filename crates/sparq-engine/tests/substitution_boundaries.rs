@@ -143,20 +143,33 @@ fn triple_term_path_endpoints_keep_the_cold_evaluator_error() {
     }
 }
 
-#[test]
-fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
-    let graph = Graph::load_dataset(
+fn issuer_dataset() -> Graph {
+    Graph::load_dataset(
         "<urn:g> <urn:verifiedIssuer> <urn:issuer> <urn:issuers> .\n\
          <urn:a> <urn:p> <urn:issuer> .",
         "nquads",
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn assert_ask(graph: &Graph, query: &str, expected: bool) {
+    assert_eq!(sparq_engine::ask(graph, query), Ok(expected), "{query}");
+    let result = sparq_engine::query_json(graph, query).unwrap();
+    let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["boolean"], expected, "{query}");
+}
+
+#[test]
+fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
+    let graph = issuer_dataset();
     let scan = "GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?i }";
     let optional = "GRAPH <urn:issuers> { OPTIONAL { ?g <urn:verifiedIssuer> ?i } }";
+    let minus = "?s <urn:p> ?x MINUS { ?s <urn:p> ?i }";
+    let projected = format!("{{ SELECT ?g WHERE {{ {scan} }} }}");
     let scan_with_filter =
         "GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?issuer } FILTER(?issuer = ?i)";
     for (body, other, issuer) in [
-        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), false, true),
+        (projected.clone(), false, true),
         (
             format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"),
             false,
@@ -205,6 +218,22 @@ fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
             false,
             false,
         ),
+        // Project or OPTIONAL occurs only inside an expression following MINUS.
+        (
+            format!("{minus} FILTER NOT EXISTS {{ {projected} }}"),
+            true,
+            false,
+        ),
+        (
+            format!("{minus} FILTER EXISTS {{ {optional} }}"),
+            true,
+            false,
+        ),
+        (
+            format!("{minus} BIND(NOT EXISTS {{ {projected} }} AS ?ok) FILTER(?ok)"),
+            true,
+            false,
+        ),
         // The nested MINUS shares ?g, so only a compatible issuer can remove it.
         (
             format!(
@@ -229,14 +258,49 @@ fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
             for (exists, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
                 let query =
                     format!("ASK {{ VALUES ?i {{ <{value}> }} FILTER {exists} {{ {body} }} }}");
-                assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
+                assert_ask(&graph, &query, expected);
             }
         }
     }
     let query = format!(
         "ASK {{ VALUES ?i {{ UNDEF }} FILTER EXISTS {{ {{ SELECT ?g WHERE {{ {scan} }} }} }} }}"
     );
-    assert_eq!(sparq_engine::ask(&graph, &query), Ok(true), "{query}");
+    assert_ask(&graph, &query, true);
+}
+
+#[test]
+fn nested_minus_captures_local_bindings_when_outer_cells_are_unbound() {
+    let graph = issuer_dataset();
+    let test = "FILTER EXISTS {
+        GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?i }
+        MINUS { ?a <urn:p> ?i }
+    }";
+    for body in [
+        format!("{{ SELECT ?s WHERE {{ ?s <urn:p> ?i {test} }} }}"),
+        format!("OPTIONAL {{ ?s <urn:p> ?i }} {test}"),
+        // GRAPH switches dictionaries between the projection and nested test.
+        "{ SELECT ?s WHERE { GRAPH <urn:issuers> {
+            ?s <urn:verifiedIssuer> ?i
+            FILTER EXISTS {
+                GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?i }
+                MINUS { ?a <urn:verifiedIssuer> ?i }
+            }
+        } } }"
+            .into(),
+    ] {
+        for (outer, positive, negative) in [
+            ("VALUES ?i { UNDEF }", true, false),
+            ("VALUES ?i { <urn:other> UNDEF }", true, true),
+            ("OPTIONAL { ?s1 <urn:missing> ?i }", true, false),
+            ("VALUES ?i { <urn:other> }", false, true),
+            ("VALUES ?i { <urn:issuer> }", true, false),
+        ] {
+            for (op, expected) in [("EXISTS", positive), ("NOT EXISTS", negative)] {
+                let query = format!("ASK {{ {outer} FILTER {op} {{ {body} }} }}");
+                assert_ask(&graph, &query, expected);
+            }
+        }
+    }
 }
 
 #[test]

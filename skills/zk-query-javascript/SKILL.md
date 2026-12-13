@@ -94,7 +94,9 @@ SELECT ?s WHERE {
 package accepts catalogued plan shapes. For EXISTS and NOT EXISTS, the compiler
 applies captured bindings before subquery projection and on both sides of OPTIONAL.
 Unordered slices inside these bodies require a cardinality-only consumer.
-The compiler also refuses slices that can choose the binding captured by FILTER or BIND.
+The compiler refuses slices and SAMPLE/MIN/MAX that can choose a binding
+captured by FILTER or BIND. A LIMIT 1 on an outer OPTIONAL that supplies only
+unrelated columns can preserve the captured bindings and row count.
 Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults

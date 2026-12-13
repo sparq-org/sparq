@@ -92,22 +92,17 @@ fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) 
 /// Projection can hide a conflict, and OPTIONAL must see compatible candidates
 /// before deciding whether to retain an unmatched left row.
 pub(super) fn has_projection_or_optional(pattern: &GraphPattern) -> bool {
-    use GraphPattern as G;
-    match pattern {
-        G::Project { .. } | G::LeftJoin { .. } => true,
-        G::Join { left, right } | G::Union { left, right } | G::Minus { left, right } => {
-            has_projection_or_optional(left) || has_projection_or_optional(right)
+    use crate::algebra_walk::{all_pattern, Visitor};
+
+    // A nested test in e.g. FILTER or BIND shares the enclosing solution.
+    // Apply the same rule to operators that produce that solution.
+    struct WithoutProjectionOrOptional;
+    impl Visitor for WithoutProjectionOrOptional {
+        fn pattern(&mut self, p: &GraphPattern) -> bool {
+            !matches!(p, GraphPattern::Project { .. } | GraphPattern::LeftJoin { .. })
         }
-        G::Filter { inner, .. }
-        | G::Graph { inner, .. }
-        | G::Extend { inner, .. }
-        | G::OrderBy { inner, .. }
-        | G::Distinct { inner }
-        | G::Reduced { inner }
-        | G::Group { inner, .. }
-        | G::Slice { inner, .. } => has_projection_or_optional(inner),
-        _ => false,
     }
+    !all_pattern(pattern, &mut WithoutProjectionOrOptional)
 }
 
 /// Filters exact captured terms, then removes their solution-domain columns.

@@ -3,7 +3,10 @@
 use super::Builder;
 use crate::{plan::*, Error};
 use spargebra::{
-    algebra::{AggregateExpression, Expression, Function, GraphPattern, OrderExpression},
+    algebra::{
+        AggregateExpression, AggregateFunction as Agg, Expression, Function, GraphPattern,
+        OrderExpression,
+    },
     term::{NamedNodePattern, TermPattern, Variable},
 };
 
@@ -241,20 +244,50 @@ pub(super) fn check_exclusions(g: &GraphPattern) -> Result<(), Error> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PatternUse {
+enum PatternUse<'a> {
     OutsideExists,
-    // An outer operand supplies a binding to an EXISTS expression. This
-    // restricts slices without applying the body's property path rules.
-    Capture,
+    // Columns supplying an EXISTS expression, including through aliases.
+    Capture(&'a [&'a Variable]),
+    // A join, group or graph selector can also observe other input columns.
+    CaptureInput,
     Existence,
     Cardinality,
     Bindings,
 }
 
-impl PatternUse {
+impl PatternUse<'_> {
+    fn captures(self, variable: &Variable) -> bool {
+        match self {
+            Self::Capture(vars) => vars.contains(&variable),
+            Self::CaptureInput => true,
+            _ => false,
+        }
+    }
+
+    // At most one right match preserves left multiplicity. In that case
+    // only a column supplied by the right can change a required binding.
+    fn independent_optional(self, right: &GraphPattern) -> bool {
+        let Self::Capture(vars) = self else {
+            return false;
+        };
+        if !matches!(
+            right,
+            GraphPattern::Slice {
+                length: Some(1),
+                ..
+            }
+        ) {
+            return false;
+        }
+        let mut independent = true;
+        right.on_in_scope_variable(|v| independent &= !vars.contains(&v));
+        independent
+    }
+
     fn read_bindings(self) -> Self {
         match self {
-            Self::OutsideExists | Self::Capture => self,
+            Self::OutsideExists => self,
+            Self::Capture(_) | Self::CaptureInput => Self::CaptureInput,
             _ => Self::Bindings,
         }
     }
@@ -262,7 +295,7 @@ impl PatternUse {
 
 fn check_pattern<'a>(
     g: &'a GraphPattern,
-    usage: PatternUse,
+    usage: PatternUse<'_>,
     reads: &mut Vec<&'a Variable>,
 ) -> Result<(), Error> {
     use GraphPattern as G;
@@ -288,13 +321,15 @@ fn check_pattern<'a>(
         } => {
             // A left join is nonempty exactly when its left input is.
             // Counting its rows (e.g. for OFFSET) can still observe matches.
-            let operand = if usage == PatternUse::Existence {
-                usage
+            let (left_use, right_use) = if usage == PatternUse::Existence {
+                (usage, usage)
+            } else if usage.independent_optional(right) {
+                (usage, PatternUse::OutsideExists)
             } else {
-                usage.read_bindings()
+                (usage.read_bindings(), usage.read_bindings())
             };
-            check_pattern(left, operand, reads)?;
-            check_pattern(right, operand, reads)?;
+            check_pattern(left, left_use, reads)?;
+            check_pattern(right, right_use, reads)?;
             if let Some(e) = expression {
                 check_expression(e, reads)?;
             }
@@ -307,18 +342,33 @@ fn check_pattern<'a>(
         } => {
             let start = reads.len();
             check_expression(expr, reads)?;
-            let mut operand = if matches!(g, G::Filter { .. }) {
+            // Filters can remove a row. An extension only contributes its
+            // inputs if its target is needed or it tests EXISTS itself.
+            let filter = matches!(g, G::Filter { .. });
+            let observe = match usage {
+                PatternUse::OutsideExists => super::closed::has_exists(expr),
+                PatternUse::Capture(_) => {
+                    filter
+                        || matches!(g, G::Extend { variable, .. } if usage.captures(variable))
+                        || super::closed::has_exists(expr)
+                }
+                _ => false,
+            };
+            let mut required = Vec::new();
+            if observe {
+                inner.on_in_scope_variable(|v| {
+                    if usage.captures(v) || reads[start..].contains(&v) {
+                        required.push(v);
+                    }
+                });
+            }
+            let operand = if !required.is_empty() {
+                PatternUse::Capture(&required)
+            } else if filter {
                 usage.read_bindings()
             } else {
                 usage
             };
-            if usage == PatternUse::OutsideExists && super::closed::has_exists(expr) {
-                inner.on_in_scope_variable(|v| {
-                    if reads[start..].contains(&v) {
-                        operand = PatternUse::Capture;
-                    }
-                });
-            }
             check_pattern(inner, operand, reads)?;
         }
         G::OrderBy { inner, expression } => {
@@ -331,9 +381,16 @@ fn check_pattern<'a>(
             inner, aggregates, ..
         } => {
             check_pattern(inner, usage.read_bindings(), reads)?;
-            for (_, agg) in aggregates {
-                if let AggregateExpression::FunctionCall { expr, .. } = agg {
+            for (output, agg) in aggregates {
+                if let AggregateExpression::FunctionCall { name, expr, .. } = agg {
                     check_expression(expr, reads)?;
+                    // SAMPLE and value-equal extrema can choose distinct RDF
+                    // terms under engine input order and canonical encoding order.
+                    if usage.captures(output) && matches!(name, Agg::Sample | Agg::Min | Agg::Max) {
+                        return Err(Error::Unsupported(
+                            "SAMPLE/MIN/MAX with observable bindings in EXISTS".into(),
+                        ));
+                    }
                 }
             }
         }
@@ -361,14 +418,18 @@ fn check_pattern<'a>(
             // and an intervening DISTINCT can make that count depend on bindings.
             let input_usage = match (usage, length) {
                 (PatternUse::OutsideExists, _) => usage,
-                (PatternUse::Capture, Some(0)) => PatternUse::OutsideExists,
+                (PatternUse::Capture(_) | PatternUse::CaptureInput, Some(0)) => {
+                    PatternUse::OutsideExists
+                }
                 (_, Some(0)) => PatternUse::Existence,
                 (PatternUse::Existence, _) if *start > 0 => PatternUse::Cardinality,
                 _ => usage,
             };
             check_pattern(inner, input_usage, reads)?;
-            if matches!(usage, PatternUse::Bindings | PatternUse::Capture)
-                && *length != Some(0)
+            if matches!(
+                usage,
+                PatternUse::Bindings | PatternUse::Capture(_) | PatternUse::CaptureInput
+            ) && *length != Some(0)
                 && (*start != 0 || length.is_some())
             {
                 return Err(Error::Unsupported(
@@ -389,8 +450,10 @@ fn check_pattern<'a>(
         } => {
             check_pattern_term(subject)?;
             check_pattern_term(object)?;
-            if !matches!(usage, PatternUse::OutsideExists | PatternUse::Capture)
-                && !super::paths::is_fixed_bgp(path)
+            if !matches!(
+                usage,
+                PatternUse::OutsideExists | PatternUse::Capture(_) | PatternUse::CaptureInput
+            ) && !super::paths::is_fixed_bgp(path)
             {
                 return Err(Error::Unsupported(
                     "residual property path in EXISTS".into(),

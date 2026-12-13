@@ -414,6 +414,8 @@ pub(super) fn eval_exists_inner(
         ebv_semantics: local.ebv_semantics,
         correlation: local.correlation.clone(),
         dataset: local.dataset,
+        substitute_nested_exists: local.substitute_nested_exists
+            || exists_domain::has_projection_or_optional(inner),
         ..LocalVocab::default()
     };
     for (column, variable) in b.vars.iter().enumerate() {
@@ -429,22 +431,10 @@ pub(super) fn eval_exists_inner(
         .correlation
         .keys()
         .any(|v| antijoin::pattern_has_var(inner, v));
-    // Restrict each operand before projection hides captures or OPTIONAL
-    // decides whether to emit an unmatched left row. A dependent nested
-    // EXISTS inherits that mode so MINUS sees the substituted domains too.
-    if correlated
-        && (local.substitute_exists_domains
-            || exists_domain::has_projection_or_optional(inner)
-            || exists_domain::required(inner, &inner_local.correlation))
-    {
-        inner_local.substitute_exists_domains = true;
-        let result = eval_graph_pattern(graph, &mut inner_local, inner)?;
-        return Ok(!result.rows.is_empty());
-    }
-
     if !correlated {
-        // First-solution stop, reusing the ASK machinery (count pushdown / capped
-        // single-pattern scan). zk-trace stays armed inside via the scope above.
+        // Reuse the ASK first-solution path with tracing still armed. Its
+        // rows can bind a variable left free by UNDEF, so a nested EXISTS
+        // still inherits the substitution rule.
         let sliced = GraphPattern::Slice {
             inner: Box::new(inner.clone()),
             start: 0,
@@ -453,6 +443,14 @@ pub(super) fn eval_exists_inner(
         let b1 = eval_modified(graph, &mut inner_local, &sliced)?;
         budget::check(b1.rows.len())?;
         return Ok(!b1.rows.is_empty());
+    }
+
+    if inner_local.substitute_nested_exists
+        || exists_domain::required(inner, &inner_local.correlation)
+    {
+        inner_local.substitute_exists_domains = true;
+        let result = eval_graph_pattern(graph, &mut inner_local, inner)?;
+        return Ok(!result.rows.is_empty());
     }
 
     let inner_b = eval_graph_pattern(graph, &mut inner_local, inner)?;

@@ -29,7 +29,7 @@ The default graph merges credential claims. `GRAPH ?g` ranges over request-scope
 graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests.
-The planner refuses unordered slices that can select a capture or expose bindings inside the test.
+The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
 
 Property paths use the active graph for every step and zero-length seed. Sequences and alternatives
 preserve route multiplicity. Nonempty negated property sets deduplicate endpoint pairs per direction.

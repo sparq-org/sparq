@@ -1350,40 +1350,60 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
         ?x <urn:p> ?i MINUS {{ GRAPH <{VERIFIED_ISSUERS}> {{ ?c <{VERIFIED_ISSUER}> ?i }} }}
     }}"
     );
-    for (body, value, matches, target) in [
+    let minus_first = format!(
+        "?s <urn:p> ?x MINUS {{ ?s <urn:p> ?i }}
+         FILTER NOT EXISTS {{ {{ SELECT ?g WHERE {{ {scan} }} }} }}"
+    );
+    let local_test = format!("FILTER EXISTS {{ {scan} MINUS {{ ?a <urn:p> ?i }} }}");
+    let local_projection = format!("{{ SELECT ?s WHERE {{ ?s <urn:p> ?i {local_test} }} }}");
+    let local_optional = format!("OPTIONAL {{ ?s <urn:p> ?i }} {local_test}");
+    let labels = format!(
+        "{scan} OPTIONAL {{
+            {{ SELECT ?g ?label WHERE {{ GRAPH ?g {{ ?s <urn:label> ?label }} }} LIMIT 1 }}
+        }}"
+    );
+    let other = "VALUES ?i { <urn:other> }";
+    let issuer = "VALUES ?i { <urn:issuer> }";
+    let unbound = "VALUES ?i { UNDEF }";
+    // ASK with EXISTS and NOT EXISTS can both succeed for a mixed input.
+    let matched = [true, false];
+    let missed = [false, true];
+    for (body, outer, [positive, negative], target) in [
+        (minus_first.clone(), other, matched, Target::Minus),
+        (minus_first, issuer, missed, Target::Minus),
+        (local_projection.clone(), unbound, matched, Target::Minus),
         (
-            format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
-            "urn:other",
-            false,
-            Target::Projection,
+            local_projection,
+            "VALUES ?i { <urn:other> UNDEF }",
+            [true, true],
+            Target::Minus,
         ),
+        (local_optional.clone(), unbound, matched, Target::Minus),
         (
-            format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"),
-            "urn:other",
-            false,
-            Target::Projection,
+            local_optional,
+            "OPTIONAL { ?u <urn:absent> ?i }",
+            matched,
+            Target::Minus,
         ),
-        (
-            format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
-            "urn:issuer",
-            true,
-            Target::Projection,
-        ),
-        (optional, "urn:other", true, Target::Fallback),
+        ("?x <urn:p> ?i".into(), labels.as_str(), matched, Target::Optional),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"), other, missed, Target::Projection),
+        (format!("{{ SELECT ?g WHERE {{ {scan} }} }}"), issuer, matched, Target::Projection),
+        (optional, other, matched, Target::Fallback),
         (
             format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
-            "urn:other",
-            true,
+            other,
+            matched,
             Target::Fallback,
         ),
-        (nested_projection.clone(), "urn:other", true, Target::Minus),
-        (nested_projection, "urn:issuer", false, Target::Minus),
-        (nested_optional.clone(), "urn:issuer", true, Target::Minus),
-        (nested_optional, "urn:other", false, Target::Minus),
+        (nested_projection.clone(), other, matched, Target::Minus),
+        (nested_projection, issuer, missed, Target::Minus),
+        (nested_optional.clone(), issuer, matched, Target::Minus),
+        (nested_optional, other, missed, Target::Minus),
         (
             "?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } }".into(),
-            "urn:issuer",
-            true,
+            issuer,
+            matched,
             Target::Optional,
         ),
     ] {
@@ -1399,8 +1419,8 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             quads_per_credential,
             rows_per_table: 2,
         };
-        for (exists, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
-            let query = format!("ASK {{ VALUES ?i {{ <{value}> }} FILTER {exists} {{ {body} }} }}");
+        for (exists, expected) in [("EXISTS", positive), ("NOT EXISTS", negative)] {
+            let query = format!("ASK {{ {outer} FILTER {exists} {{ {body} }} }}");
             let plan = lower(&query, bounds).unwrap();
             let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
             assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
@@ -1478,7 +1498,6 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     }
     support::complete(gate);
 }
-
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
