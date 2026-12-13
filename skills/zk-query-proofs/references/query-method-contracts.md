@@ -644,12 +644,55 @@ relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
 arithmetic keeps its capacity channel and refuses overflow.
 
-The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
-MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
+Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
+keys. The built-in XSD integer subtypes promote to integer, including in
+`VALUES`. A decimal operand promotes the result to decimal. Private credential
+reads require a supported datatype and lexical length. A complete cell
+matching a verifier-encoded parameter needs no private opening. For example,
+`"1"^^xsd:int` and `"01"^^xsd:int` have the same value but different cells.
+The holder refuses an unsupported private datatype before proving with
+`N0 credential value datatype`.
+
+Unary signs apply only after lexical validation. An invalid numeric operand
+raises a SPARQL expression error, which a surrounding AND or OR can mask.
+Representable float and double operands refuse with `floating-point arithmetic`.
+An unrepresentable key, including a variable bound to NaN, triggers a
+numeric capacity refusal.
+
+A successful numeric result compares unequal to an IRI or blank node in
+either operand order. Ordering these terms produces a type error, as does
+using a resource inside arithmetic. Comparisons with incompatible literals
+such as strings and booleans also produce type errors. Equality against a
+language-tagged literal refuses with `language-tagged arithmetic equality`.
+
+The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
+BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact
+integer/decimal SUM subqueries and grouped HAVING. Inside OPTIONAL, combine
+existence tests with `&&`, `||`, `!` or separate FILTER clauses. The condition
+runs on each compatible merge. A false or erroneous condition rejects that
+merge. Each left occurrence with no passing merge survives once, with any
+right-only variables unbound. For a plain basic graph pattern in the default
+graph, a semi-join can avoid building a capture for every pair of slots.
+Unbound shared variables remain free to match. Scoped subqueries keep the
+active graph for the condition and its EXISTS body. REDUCED uses DISTINCT
+after projection to make duplicate elimination deterministic. Before that
+step, each VALUES occurrence counts separately. When the full expansion
+would exceed the node budget, public VALUES counts can bound the number
+of captures in GRAPH. Oversized plans refuse with `plan structure`.
+Nested ORDER BY refuses with `ORDER BY`.
+
+A signed literal keeps its spelling in BIND. A separate unary plus preserves
+the operand and a separate unary minus computes a numeric RDF term.
+Expression errors leave the target unbound. A Boolean expression binds a
+Boolean. Unsupported value computations such as `BIND(?x + 1 AS ?n)` refuse.
+
+Each candidate table, body and combined output must fit. Keep the unrolled
+left input's row bucket fixed when using
+`with_row_bounds`. An EXISTS used as a value operand remains unsupported.
 For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
 refuses a subquery that uses an outer variable without projecting it. `EXISTS
-capture in OPTIONAL right operand` refuses outer variable references in the
-right operand, including a filter the parser lifts into the join condition.
+capture in OPTIONAL right operand` refuses references to an enclosing EXISTS
+mapping in an OPTIONAL right operand or its lifted condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.

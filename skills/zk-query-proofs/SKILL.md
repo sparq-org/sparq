@@ -91,7 +91,20 @@ canonical SAMPLE and negated property sets on the default graph.
 Default patterns read the credential merge.
 Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
-RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
+RDF integers within the public row bound. The Noir compiler accepts
+`OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
+`NOT EXISTS` variant. The condition sees both the left binding of `?x` and
+the candidate `?y`. It can combine these tests with other supported filters.
+Subqueries under GRAPH keep the active graph. The compiler implements
+REDUCED as DISTINCT. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
+can match that RDF term. Expression errors leave the target unbound.
+For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
+(including XSD integer subtypes in VALUES) or decimals. An IRI or blank
+node compares unequal to a numeric result. Float and double operands refuse.
+A private arithmetic operand must fit the credential read profile unless
+its complete cell equals a public parameter. Matching the numeric value
+alone is insufficient.
+In an enclosing EXISTS or NOT EXISTS, keep outer
 variables used by a subquery in its projection and keep outer references out of
 OPTIONAL right operands. Its subprocess driver
 remains native. The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)

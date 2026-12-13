@@ -2,6 +2,7 @@
 
 use super::Builder;
 use crate::{plan::*, Error};
+use sparq_merkle_suite::keys::key_class;
 use spargebra::{
     algebra::{AggregateExpression, Expression, Function, GraphPattern, OrderExpression},
     term::{NamedNodePattern, TermPattern},
@@ -31,10 +32,15 @@ impl Builder {
     }
     pub(super) fn expression(&mut self, e: &Expression) -> Result<Expr, Error> {
         use Expression as E;
-        if let Some(term) = signed_constant(e) {
-            return Ok(Expr::Term(Slot::Parameter(
-                self.parameter(Parameter::Term(term.into())),
-            )));
+        if let Some(constant) = signed_constant(e) {
+            return Ok(Expr::Term(match constant {
+                SignedConstant::Value(term) => {
+                    Slot::Parameter(self.parameter(Parameter::Term(term.into())))
+                }
+                // No SPARQL variable can have this name. A missing slot is an
+                // expression error in both evaluators, including under NOT.
+                SignedConstant::Invalid => Slot::Variable(self.variable("#invalid-numeric")),
+            }));
         }
         let boxed = |s: &mut Self, e: &E| s.expression(e).map(Box::new);
         Ok(match e {
@@ -66,7 +72,10 @@ impl Builder {
                     .map(|b| match b {
                         E::NamedNode(n) => Some(oxrdf::Term::NamedNode(n.clone())),
                         E::Literal(l) => Some(oxrdf::Term::Literal(l.clone())),
-                        _ => signed_constant(b).map(oxrdf::Term::Literal),
+                        _ => match signed_constant(b)? {
+                            SignedConstant::Value(l) => Some(oxrdf::Term::Literal(l)),
+                            SignedConstant::Invalid => None,
+                        },
                     })
                     .collect::<Option<Vec<_>>>();
                 if let Some(constants) = constants {
@@ -117,9 +126,14 @@ impl Builder {
     }
 }
 
-// The parser represents a signed numeric token as unary syntax. Keep that token
-// in the public constant lane without admitting arithmetic on private values.
-fn signed_constant(e: &Expression) -> Option<oxrdf::Literal> {
+enum SignedConstant {
+    Value(oxrdf::Literal),
+    Invalid,
+}
+
+// Adjacent signs are part of a literal. Fold actual unary operators only
+// on public constants, keeping the lexical form observable through BIND.
+fn signed_constant(e: &Expression) -> Option<SignedConstant> {
     use Expression as E;
     let (negative, child) = match e {
         E::UnaryPlus(e) => (false, e.as_ref()),
@@ -128,7 +142,10 @@ fn signed_constant(e: &Expression) -> Option<oxrdf::Literal> {
     };
     let literal = match child {
         E::Literal(l) => l.clone(),
-        _ => signed_constant(child)?,
+        _ => match signed_constant(child)? {
+            SignedConstant::Value(l) => l,
+            SignedConstant::Invalid => return Some(SignedConstant::Invalid),
+        },
     };
     let local = literal
         .datatype()
@@ -137,19 +154,30 @@ fn signed_constant(e: &Expression) -> Option<oxrdf::Literal> {
     if !matches!(local, "integer" | "decimal" | "float" | "double") {
         return None;
     }
-    let value = literal.value().trim_start_matches('+');
-    let lexical = if negative {
-        value
-            .strip_prefix('-')
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("-{value}"))
-    } else {
-        value.to_owned()
-    };
-    Some(oxrdf::Literal::new_typed_literal(
+    // Validate before changing even one sign. A valid number outside the
+    // key range must still reach the normal capacity check.
+    if sparq_merkle_suite::comparison_key(&literal)[0] == key_class::NONE {
+        return Some(SignedConstant::Invalid);
+    }
+    if !negative {
+        return Some(SignedConstant::Value(literal));
+    }
+    // Use the engine's numeric tower. Refuse a lossy overflow promotion.
+    let number = sparq_substrate::numeric::Num::of_literal(&literal)?.neg();
+    if number.datatype() != literal.datatype() {
+        return None;
+    }
+    let mut lexical = number.lexical();
+    // Computed decimals retain at least their first fractional digit.
+    if local == "decimal" {
+        if let Some(point) = lexical.find('.') {
+            lexical.truncate(lexical.trim_end_matches('0').len().max(point + 2));
+        }
+    }
+    Some(SignedConstant::Value(oxrdf::Literal::new_typed_literal(
         lexical,
         literal.datatype().into_owned(),
-    ))
+    )))
 }
 
 // Inspect excluded functions even when they sit below an operator admitted in a later stage.

@@ -33,11 +33,11 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
 - **SPARQL query** — run [SPARQL 1.1](https://www.w3.org/TR/sparql11-query/) and [1.2](https://www.w3.org/TR/sparql12-query/) over your data (conformance tracked by the CI
   ratchets), plus the *non-standard* `MULTIPLICITY()` aggregate extension — see the SKILL.
 - **Path multiplicity and correlation** — alternatives/sequences preserve bag counts;
-  reachability retains endpoint sets. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
+  reachability retains endpoint sets. In `?s ex:p +1` the sign belongs to the literal. Write `?s ex:p+ 1` for one or more steps to `1`. [Scoped EXISTS/MINUS substitution](../../skills/sparql-query/exists-minus.md) constrains eligible distinct projections before domain subtraction.
   Nullable paths preserve constant seeds and variable node domains. Path substitution admits positive shapes with locally bound FILTERs. [Boundaries and examples](../../skills/sparql-query/SKILL.md).
 - **Correlated anti-joins** with a small set of `sameTerm` keys can use blank node and literal IDs to restrict indexed scans of flat, acyclic basic graph patterns. Row or byte caps preserve the original join plan for these keys. Supported unary XSD casts allow seeding. Conditions with extension callbacks keep these scans unseeded and retain the original `OPTIONAL` when correlations repeat an inner variable. Literal `=` still compares values.
 - **Deterministic builtins** — `isNumeric` checks lexical forms and facets independently of arithmetic capacity. EBV and FILTER/BIND comparisons on integers and decimals distinguish nonzero decimals from zero. Promotion to `xsd:float` or `xsd:double` can round a nonzero decimal to zero.
-  Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2. Invalid arithmetic operands error. Integer casts truncate within `i64`. `SUBSTR` clips the original
+  Invalid numeric/boolean lexicals have false EBV per SPARQL 1.1 §17.2.2. Invalid arithmetic operands error. Arithmetic operators of equal precedence group left to right. At operand start, `+1` preserves its sign in STR and `+ 1` applies unary plus. Integer casts truncate within `i64`. `SUBSTR` clips the original
   one-based interval. Date accessors validate calendars/offsets and normalize next-day midnight; `MIN`/`MAX` retain input terms. Raw numeric/boolean lexical
   forms are checked verbatim; XML whitespace normalization applies to string casts only. [Bounded coverage and numeric limits](../../skills/sparql-query/SKILL.md)
   remain explicit; these corrections do not establish complete builtin conformance.

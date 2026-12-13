@@ -47,7 +47,7 @@ pub fn lower(query: &str, bounds: Bounds) -> Result<Plan, Error> {
             other => other.clone(),
         };
     }
-    if plan.nodes.len() >= 256 {
+    if plan.nodes.len() >= crate::lower::MAX_NODES {
         return Err(Error::Capacity("plan structure".into()));
     }
     plan.nodes.push(crate::plan::Node {

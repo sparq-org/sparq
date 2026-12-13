@@ -17,6 +17,14 @@ permutation-indexed in-memory RDF store). You load RDF into a `Graph`, then call
 `sparq_engine` to run SELECT/ASK/CONSTRUCT/DESCRIBE and SPARQL Update. Results come back either as a
 typed `QueryResult` (rows of `Option<oxrdf::Term>`) or directly as a SPARQL-1.1-JSON string.
 
+Arithmetic groups left to right within each precedence level. For example,
+`8 / 2 * 2` evaluates to 8 and `8 / (2 * 2)` evaluates to 2. Multiplication
+and division bind more tightly than addition and subtraction.
+At the start of an operand, an adjacent sign belongs to the numeric literal.
+`STR(+1)` yields `"+1"` and `STR(+ 1)` yields `"1"`. Whitespace and comments
+may follow an operator. They cannot split a numeric token, so `1 - - -2`
+evaluates to −1 and `1 - - - 2` is a syntax error.
+
 Computed `xsd:decimal` results (arithmetic, SUM/AVG, numeric functions and SECONDS)
 drop trailing fractional zeros beyond the first fractional digit: `2.0 * 3.28084`
 returns `"6.56168"^^xsd:decimal`, `2.50` becomes `2.5`, and `2.0` stays `2.0`.
@@ -428,6 +436,10 @@ guard-discriminating cases; its size is not a count of independently fixed bugs.
 sparq_engine::query(&g,
     "PREFIX ex: <http://ex/> SELECT ?x WHERE { ex:alice ex:knows+ ?x }").unwrap();   // transitive
 ```
+
+For a positive numeric object, `?s ex:p +1` matches the literal
+`"+1"^^xsd:integer`. To follow one or more edges to `1`, write `?s ex:p+ 1`.
+The space after `+` separates the path modifier from the number.
 
 <!-- Shared expression correlation and path bag semantics. -->
 Alternatives preserve duplicate solutions: `ex:p|ex:p` contributes each matching

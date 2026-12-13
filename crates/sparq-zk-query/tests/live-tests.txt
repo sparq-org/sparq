@@ -1,5 +1,6 @@
 # Native query tests use the shared toolchain gate and runtime ledger.
 live tests/coverage.rs::corpus_cases_execute_with_engine_expected_result_and_altered_witness_controls
+live tests/coverage.rs::optional_exists_package_witness_controls
 live tests/coverage.rs::property_path_corpus_executes_with_altered_witness_controls
 live tests/execution.rs::generated_n0_shapes_execute_with_exact_table_controls
 live tests/execution.rs::generated_program_executes_trace_and_refuses_changed_rows_and_results
@@ -7,6 +8,7 @@ live tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout
 live tests/execution.rs::seeded_engine_interpreter_and_circuit_differential
 live tests/proofs.rs::released_checks_complete_the_native_proof
 live tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance
+live tests/proofs.rs::optional_exists_proves_matches_and_fallback_together
 live tests/proofs.rs::holder_keeps_interpreter_capacity_details_local
 live tests/proofs.rs::minimum_row_bucket_retains_the_exact_native_key
 live tests/proofs.rs::revealed_signatures_verify_natively_for_catalogued_and_validity_shapes
@@ -19,7 +21,10 @@ live tests/proofs.rs::shape_cache_reuses_constants_and_invalidates_library_revis
 live tests/authentication.rs::suite_program_checks_authentication_membership_keys_and_credential_limits
 live tests/authentication.rs::suite_constant_scan_preserves_literal_identity
 live tests/authentication.rs::read_site_keys_bind_complete_consumer_inputs_and_lexical_openings
+live tests/authentication.rs::scoped_positive_object_witnesses
+live tests/authentication.rs::optional_graph_and_binding_witnesses
 live tests/authentication.rs::mixed_arithmetic_predicate_executes_with_authenticated_reads
+live tests/authentication.rs::closed_arithmetic_executes_exact_public_subtype_read
 live tests/authentication.rs::request_values_use_exact_verifier_encoded_keys_without_private_openings
 live src/lower/expr_tests.rs::noir_samples_match_host_mirror
 live tests/execution.rs::constant_membership_length_is_data_and_inactive_values_cannot_match
@@ -36,6 +41,7 @@ live tests/authentication.rs::canonical_envelope_executes_complete_private_evide
 live tests/authentication.rs::canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs
 live tests/authentication.rs::canonical_status_depth_binds_the_snapshot_and_padding
 live tests/authentication.rs::converted_credential_view_cannot_be_witnessed_or_constructed
+live tests/closed_arithmetic.rs::closed_arithmetic_witness_controls
 live tests/closed_capacity.rs::wide_join_executes_and_rejects_a_consistent_missing_pair
 live tests/closed_execution.rs::host_group_and_order_witnesses_execute_and_reject_altered_cells
 live tests/closed_operators.rs::generated_closed_circuits_execute_and_reject_altered_tables_and_results

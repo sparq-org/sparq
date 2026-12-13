@@ -488,6 +488,63 @@ fn revealed_signatures_verify_natively_for_catalogued_and_validity_shapes() {
 
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
+fn optional_exists_proves_matches_and_fallback_together() {
+    let Some(gate) = support::gate(
+        "optional_exists_proves_matches_and_fallback_together",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    let query = "SELECT ?s ?y { ?s <urn:p> ?x OPTIONAL { ?y <urn:p> ?z
+        FILTER EXISTS { ?s <urn:p> ?z } FILTER NOT EXISTS { ?y <urn:p> 2 }
+    } }";
+    let bounds = Bounds {
+        rows_per_table: 2,
+        ..B
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let zk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk");
+    let compiler = Compiler::new(temp.path(), zk)
+        .unwrap()
+        .with_crs_path(std::env::temp_dir().join("sparq_noir_query_crs"));
+    let prepared = compiler.prepare(query, bounds).unwrap();
+    let mut buckets = BucketPolicy::default();
+    buckets.allow_plan(&prepared.plan);
+    let compiler = compiler.with_bucket_policy(buckets);
+    let request = authenticated_request(
+        stored(&prepared, query, 7, "urn:verifier", None),
+        bounds,
+        prepared.verification_key,
+    )
+    .unwrap();
+    let data = fixture();
+    let source = &data[0].credential.document;
+    let (_, terms) = fixture_support::dataset(source);
+    let proof = compiler
+        .prove(&request, &data, &terms, &FixtureEncoder, [3; 32], || NOW)
+        .unwrap();
+    let result = compiler
+        .verify(
+            &request,
+            &proof,
+            &FixtureEncoder,
+            &id("urn:verifier"),
+            &Store::default(),
+            || NOW,
+        )
+        .unwrap();
+    fixture_support::assert_engine(query, source, &result.encode(&FixtureEncoder).unwrap());
+    let Answer::Select { rows, .. } = result else {
+        panic!("expected SELECT");
+    };
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&vec![Some(iri("urn:a")), Some(iri("urn:a"))]));
+    assert!(rows.contains(&vec![Some(iri("urn:b")), None]));
+    support::complete(gate);
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
 fn native_proof_reconstructs_inputs_and_consumes_only_after_acceptance() {
     let Some(gate) = support::gate(
         "native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
