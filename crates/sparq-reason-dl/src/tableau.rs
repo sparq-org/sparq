@@ -2,8 +2,8 @@
 //!
 //! 🤖 SPARQ agent. Bead sq-pbz04.4.3 (epic sq-pbz04.4, design record
 //! `research/owl2-direct-semantics-scoping.md` §3). A completion-forest tableau with GCI
-//! internalisation, the `⊓`/`⊔`/`∃`/`∀`/GCI completion rules matched modulo the role
-//! hierarchy, ancestor **subset blocking**, and chronological backtracking over
+//! absorption and internalisation, completion rules matched modulo the role
+//! hierarchy, ancestor **subset blocking**, and dependency-directed backjumping over
 //! `⊔`-branches. The termination / soundness / completeness argument is reproduced in
 //! full below (§3–§5), following Baader & Sattler, *An Overview of Tableau Algorithms
 //! for Description Logics*, Studia Logica 69(1):5–40, 2001.
@@ -29,8 +29,10 @@
 //!
 //! # 2. The procedure
 //!
-//! **Preprocessing.** Every TBox axiom is desugared to GCIs as above and each GCI
-//! `Cᵢ ⊑ Dᵢ` is **internalised** into the universal constraint
+//! **Preprocessing.** Desugar the TBox as above. **Absorb** each `A ⊑ D` with a
+//! named class on the left by recording `nnf(D)` on the atom `A`. Each direction
+//! of an equivalence is considered separately. Every other GCI `Cᵢ ⊑ Dᵢ` becomes
+//! the **internalised** universal constraint
 //! `Uᵢ = nnf(¬Cᵢ) ⊔ nnf(Dᵢ)` (negation normal form via [`crate::nnf`]; NNF is an
 //! equivalence-preserving rewrite). ABox class assertions are NNF'd and seeded into the
 //! labels of their individuals' **root nodes**; ABox role assertions become edges
@@ -47,20 +49,20 @@
 //! closure):
 //!
 //! - **GCI-rule:** if `Uᵢ ∉ L(x)` for some internalised constraint: add `Uᵢ` to `L(x)`.
+//! - **Unfolding** adds every missing conclusion recorded on each `A ∈ L(x)`.
 //! - **⊓-rule:** if `(C₁ ⊓ … ⊓ Cₙ) ∈ L(x)` and some `Cᵢ ∉ L(x)`: add every `Cᵢ`.
 //! - **∀-rule:** if `∀R.C ∈ L(x)`, there is an edge `x –S→ y` with `S ⊑* R`, and
 //!   `C ∉ L(y)`: add `C` to `L(y)`.
 //! - **⊔-rule:** if `(C₁ ⊔ … ⊔ Cₙ) ∈ L(x)` and no `Cᵢ ∈ L(x)`: **choose** some `Cᵢ`
-//!   and add it (the only nondeterministic rule; explored by chronological
-//!   backtracking, disjuncts left to right).
+//!   and add it. Try disjuncts left to right, backjumping on clashes (§4).
 //! - **∃-rule:** if `∃R.C ∈ L(x)`, `x` is **not blocked** (below), and there is no edge
 //!   `x –S→ y` with `S ⊑* R` and `C ∈ L(y)`: create a fresh tree successor `y` of `x`
 //!   with edge label `R` and `L(y) = {C}`.
 //!
-//! A **clash** is `⊥ ∈ L(x)` or `{A, ¬A} ⊆ L(x)` for a named class `A` (in NNF these
-//! are the only inconsistent local patterns); a clash anywhere abandons the branch. A
-//! branch with no applicable rule is **quiescent** and yields `Satisfiable`; when every
-//! branch clashes the input is `Unsatisfiable`.
+//! A **clash** is `⊥ ∈ L(x)` (including an empty structural union) or
+//! `{A, ¬A} ⊆ L(x)` for a named class `A`. A clash anywhere abandons the branch.
+//! A clash independent of all live choices yields `Unsatisfiable`. A clash-free
+//! branch with no applicable rule is **quiescent** and yields `Satisfiable`.
 //!
 //! **Blocking (ancestor subset blocking).** A node `y` is *blocked* iff some non-root
 //! node `v` on the tree path from `y`'s root down to `y` (including `y` itself) has an
@@ -82,14 +84,15 @@
 //! role hierarchies change nothing because blocking is label-based only)
 //!
 //! 1. **Finite closure.** Let `sub(O)` be the subexpression closure
-//!    ([`crate::nnf::subexpression_closure`]) of the preprocessed input: all `Uᵢ`, the
+//!    ([`crate::nnf::subexpression_closure`]) of both NNF sides of absorbed GCIs, all `Uᵢ`, the
 //!    NNF of every ABox-asserted concept, and (for class satisfiability) `nnf(C)`.
 //!    `sub(O)` is finite and linear in the input size (NNF does not duplicate
 //!    subterms). Every label is always a subset of `sub(O)`: the seeds are members, and
 //!    each rule adds only ⊓/⊔-members or ∃/∀-fillers of concepts already in some label
-//!    (all subexpressions), or a `Uᵢ` (a seed). The implementation enforces this
-//!    structurally — the closure is interned before expansion and the rules move only
-//!    indices. Hence at most `2^|sub(O)|` distinct labels exist.
+//!    (all subexpressions), a recorded conclusion or a `Uᵢ` (both seeds). The closure
+//!    is interned before expansion and the rules move only indices. Blocking
+//!    compares only concept keys. Dependencies never distinguish
+//!    labels, so at most `2^|sub(O)|` distinct labels exist.
 //! 2. **Monotone rules.** Within one branch, rules only add concepts to labels or add
 //!    nodes and edges; nothing is ever removed (backtracking abandons a branch and
 //!    resumes from a snapshot of an earlier choice point — it never shrinks a label
@@ -111,9 +114,9 @@
 //!    Finitely many roots + bounded depth (3) + bounded out-degree ⇒ each branch's
 //!    forest is finite; with (2), each branch performs finitely many rule applications.
 //!    The ⊔-search tree is finitely branching (disjunction width) with depth bounded by
-//!    the per-branch application count, so chronological backtracking visits finitely
-//!    many branches. The procedure terminates on **every** input — independently of the
-//!    budgets, which bound *work*, not termination. ∎
+//!    the per-branch application count. Each retry restores a snapshot with strictly
+//!    fewer alternatives remaining. Backjumping only skips subtrees. The procedure
+//!    terminates on **every** input independently of the work budgets. ∎
 //!
 //! # 4. Soundness (an `Unsatisfiable` verdict is true)
 //!
@@ -125,16 +128,46 @@
 //! satisfiable because Direct-Semantics domains are non-empty; the class-satisfiability
 //! root encodes `O ∪ {C(a_fresh)}` as in §2. Every deterministic rule preserves forest
 //! satisfiability: GCI- and ⊓-additions are entailed at `π(x)` (`I ⊨ Cᵢ ⊑ Dᵢ` makes
-//! `Uᵢ` hold everywhere); a ∀-addition holds at `π(y)` because
+//! `Uᵢ` hold everywhere). Unfolding preserves truth because `π(x) ∈ A^I` and
+//! `I ⊨ A ⊑ D` imply `π(x) ∈ D^I`. A ∀-addition holds at `π(y)` because
 //! `(π(x), π(y)) ∈ S^I ⊆ R^I` (`I` satisfies the role inclusions, hence their
 //! composition `⊑*`); the ∃-rule extends `π` by mapping the fresh node to a witness of
 //! `π(x) ∈ (∃R.C)^I`. For the ⊔-rule, some disjunct holds at `π(x)`, so **at least one
 //! branch** preserves satisfiability. Because `π` covers blocked nodes too (§2: rules
 //! keep firing there, and each addition is entailed at the node's `π`-image), a
 //! satisfiable forest can never exhibit a clash *anywhere* — so abandoning a branch on
-//! any clash is safe. `Unsatisfiable` is returned only when the exhaustive,
-//! terminating (§3) search has clashed on every branch; by preservation the initial
-//! forest — hence the input — has no model. ∎
+//! any clash is safe.
+//!
+//! ## Why backjumping is sound even when blocking changes
+//!
+//! Fix any model of the input including the optional class root. In the proof,
+//! give each generated node a term `w_E(t)` for its parent's term `t` and the
+//! generating existential `E = ∃R.C`. Interpret `w_E` by choosing an R-witness
+//! in C whenever E holds, and an arbitrary domain element otherwise. This
+//! extends every such model. A decision at stack level `i` assumes that its
+//! chosen disjunct holds at the term of the node in that snapshot.
+//!
+//! **Invariant.** Each fact holds in every such expansion satisfying just the
+//! decisions in its dependency set. Roots, root assertions and ABox edges have empty
+//! support. A generated node, its edge and filler inherit E's support, by the
+//! witness definition. Each `Uᵢ` inherits the node's support. Unfolding and ⊓
+//! copy their premise's support. Both ∀ and ∀₊ (§5a) take the union of the
+//! restriction's and the edge's supports. Any one derivation suffices for a
+//! duplicate. Blocking and the absence of an existing successor only decide
+//! when to expand. Even if different choices suppress the expansion entirely,
+//! the term still denotes a suitable witness whenever the supported E holds.
+//! Thus no claim of replaying the same forest or preserving subset tests is needed.
+//!
+//! A choice starts with support for the disjunction of the remaining arms.
+//! Trying a non-final arm adds its fresh level to that support. A clash refutes
+//! the union of the two literal supports, or just the support of ⊥. If the
+//! deepest implicated level is `i`, every later choice may be discarded. Under
+//! the other clash assumptions the tried disjunct at `i` is false. Union those
+//! assumptions with the saved support for the disjunction, which therefore
+//! entails the remaining arms' disjunction. In particular the last arm follows
+//! without another decision. Restoring the snapshot removes all facts mentioning
+//! discarded levels before their indices are reused. An empty clash support
+//! contradicts every expansion, so the input has no model. ∎
 //!
 //! # 5. Completeness (a `Satisfiable` verdict is true)
 //!
@@ -164,7 +197,11 @@
 //!   needs the absence of inverse roles — see below.**
 //!
 //! The GCI-rule keeps every `Uᵢ` in every label, so by the above every element of `Δ`
-//! satisfies every internalised GCI; role inclusions hold by the `⊑*`-closure in the
+//! satisfies every internalised GCI. For an absorbed `A ⊑ D`, each `n ∈ A^I` has
+//! `A ∈ L(n)` by definition, hence `nnf(D) ∈ L(n)` by quiescence and `n ∈ D^I` by
+//! the same induction. This works even for cyclic triggers. Backjumping changes
+//! only which branches are visited. Every accepting branch still passes the full
+//! quiescence check. Role inclusions hold by the `⊑*`-closure in the
 //! edge construction; ABox assertions hold at the (never redirected) roots. So
 //! `I ⊨ O`, and for class satisfiability the fresh root witnesses `C^I ≠ ∅`. ∎
 //!
@@ -285,7 +322,7 @@
 //! backtracking). Exhaustion returns [`UnknownReason::ResourceBudget`] — **never a
 //! verdict**. Wall-clock budgets are banned by design (design record §3: conformance
 //! floors must be reproducible). All scan orders are fixed (nodes and edges in creation
-//! order, label concepts in interning order, universal constraints in axiom order,
+//! order, label concepts in interning order, universals and each atom's GCIs in axiom order,
 //! disjuncts left to right), so for a given [`crate::model::Ontology`] value and
 //! [`Budget`] the outcome — including *which* budget trips — is identical on every run.
 //!
@@ -316,7 +353,8 @@
 //!   and Role Hierarchies*. J. Logic & Computation 9(3):385–410, 1999. (Why inverses
 //!   force stronger blocking; role hierarchies in the rules.)
 //! - Baader, Calvanese, McGuinness, Nardi, Patel-Schneider (eds.): *The Description
-//!   Logic Handbook*, 2nd ed., ch. 2–3. (ALC complexity, blocking taxonomy.)
+//!   Logic Handbook*, 2nd ed., ch. 2–3 and 9. (ALC complexity, blocking and search.)
+//! - `research/alch-backjumping.md` (absorption and the dependency proof for §4).
 //! - W3C OWL 2 Direct Semantics (non-empty domains):
 //!   `<https://www.w3.org/TR/owl2-direct-semantics/>`.
 //! - In-repo: `research/owl2-direct-semantics-scoping.md` §3 (the spec this module
@@ -327,7 +365,9 @@ use crate::model::{Axiom, ClassExpression, Ontology};
 use crate::nnf::{is_nnf, nnf, nnf_complement, subexpression_closure};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
-use std::collections::BTreeSet;
+use std::collections::{btree_map::Entry, BTreeMap};
+
+type Dep = crate::dependency::Dep<usize>;
 
 // -------------------------------------------------------------------------------------------
 // Public API
@@ -491,10 +531,11 @@ type ConceptId = u32;
 /// completion rules never re-examine expression trees (and can never mint a concept
 /// outside the pre-interned closure — termination step 1).
 enum Shape {
-    /// A named class. (The class's dict id is not stored: the completion rules treat
-    /// atoms opaquely by interned id; the expression itself remains retrievable as the
-    /// interning key.)
-    Atom,
+    /// A named class and the conclusions of its absorbed GCIs, in axiom order.
+    Atom {
+        conclusions: Vec<ConceptId>,
+        complement: Option<ConceptId>,
+    },
     /// ⊤.
     Top,
     /// ⊥ — its presence in any label is a clash.
@@ -519,8 +560,6 @@ struct System {
     shapes: Vec<Shape>,
     /// Expression → id (structural dedup).
     ids: FxHashMap<ClassExpression, ConceptId>,
-    /// `A ↔ ¬A` pairs (both directions); a label holding both members is a clash.
-    complements: FxHashMap<ConceptId, ConceptId>,
     /// Internalised GCI constraints `Uᵢ`, deduplicated, in axiom order.
     universals: Vec<ConceptId>,
     /// Strict super-roles per role (transitive closure of `rdfs:subPropertyOf`);
@@ -538,13 +577,26 @@ struct System {
 }
 
 impl System {
+    /// Only the closure cross-check and the ∀₊ worklist need the expression
+    /// trees after interning. Otherwise the concept table alone suffices.
+    fn seed(&mut self, ce: ClassExpression, seeds: &mut Vec<ClassExpression>) -> ConceptId {
+        let cid = self.intern(&ce);
+        if cfg!(debug_assertions) || cfg!(feature = "dl_transitive") {
+            seeds.push(ce);
+        }
+        cid
+    }
+
     /// Intern an NNF class expression, recursively interning its subexpressions.
     fn intern(&mut self, ce: &ClassExpression) -> ConceptId {
         if let Some(&id) = self.ids.get(ce) {
             return id;
         }
         let shape = match ce {
-            ClassExpression::Class(_) => Shape::Atom,
+            ClassExpression::Class(_) => Shape::Atom {
+                conclusions: Vec::new(),
+                complement: None,
+            },
             ClassExpression::Thing => Shape::Top,
             ClassExpression::Nothing => Shape::Bottom,
             ClassExpression::ObjectIntersectionOf(members) => {
@@ -569,8 +621,10 @@ impl System {
         };
         let id = self.shapes.len() as ConceptId;
         if let Shape::NegAtom(atom) = &shape {
-            self.complements.insert(*atom, id);
-            self.complements.insert(id, *atom);
+            let Shape::Atom { complement, .. } = &mut self.shapes[*atom as usize] else {
+                unreachable!("NNF only negates atoms")
+            };
+            *complement = Some(id);
         }
         self.shapes.push(shape);
         self.ids.insert(ce.clone(), id);
@@ -593,9 +647,12 @@ impl System {
 
 /// One forest node: a label (interned concepts, ordered by interning index for
 /// deterministic iteration) and an optional tree parent (`None` = root).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Node {
-    label: BTreeSet<ConceptId>,
+    label: BTreeMap<ConceptId, Dep>,
+    /// Roots and ABox edges are unconditional. A tree node and its sole
+    /// incoming edge both depend on the existential that generated it.
+    origin: Dep,
     parent: Option<usize>,
 }
 
@@ -608,19 +665,20 @@ struct Forest {
 }
 
 impl Forest {
-    /// Insert `cid` into `L(n)`; returns `true` on a CLASH (⊥ added, or the complement
-    /// of `cid` already present). No-op (and no clash) if already present.
-    fn add(&mut self, n: usize, cid: ConceptId, sys: &System) -> bool {
-        if !self.nodes[n].label.insert(cid) {
-            return false;
+    /// Keep the first justification. A clash needs both sides of a complementary pair.
+    fn add(&mut self, n: usize, cid: ConceptId, dep: Dep, sys: &System) -> Option<Dep> {
+        let label = &mut self.nodes[n].label;
+        let complement = match sys.shapes[cid as usize] {
+            Shape::Bottom => return Some(dep),
+            Shape::Atom { complement, .. } => complement,
+            Shape::NegAtom(atom) => Some(atom),
+            _ => None,
+        };
+        if let Some(other) = complement.and_then(|c| label.get(&c)) {
+            return Some(dep.union(other));
         }
-        if matches!(sys.shapes[cid as usize], Shape::Bottom) {
-            return true;
-        }
-        if let Some(comp) = sys.complements.get(&cid) {
-            return self.nodes[n].label.contains(comp);
-        }
-        false
+        label.entry(cid).or_insert(dep);
+        None
     }
 
     /// Ancestor subset blocking, evaluated on the CURRENT labels (module docs §2): `y`
@@ -634,7 +692,10 @@ impl Forest {
             };
             let mut x = Some(parent);
             while let Some(xi) = x {
-                if self.nodes[v].label.is_subset(&self.nodes[xi].label) {
+                // Only concepts participate in blocking, never their justifications.
+                let label = &self.nodes[v].label;
+                let ancestor = &self.nodes[xi].label;
+                if label.len() <= ancestor.len() && label.keys().all(|c| ancestor.contains_key(c)) {
                     return true;
                 }
                 x = self.nodes[xi].parent;
@@ -647,11 +708,6 @@ impl Forest {
 // -------------------------------------------------------------------------------------------
 // Preprocessing (module docs §2)
 // -------------------------------------------------------------------------------------------
-
-/// Internalise a GCI `sub ⊑ sup` as the NNF universal constraint `nnf(¬sub) ⊔ nnf(sup)`.
-fn internalise(sub: &ClassExpression, sup: &ClassExpression) -> ClassExpression {
-    ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), nnf(sup)])
-}
 
 /// Build the constraint system and initial forest from a structural ontology, plus an
 /// optional extra fresh root for class satisfiability. Returns `(system, forest,
@@ -693,42 +749,46 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
         sys.super_roles.insert(start, reach);
     }
 
-    // TBox internalisation + ABox seeding, in axiom order (deterministic).
-    let mut push_universal =
-        |sys: &mut System, seeds: &mut Vec<ClassExpression>, u: ClassExpression| {
-            let cid = sys.intern(&u);
-            seeds.push(u);
+    // Absorb named antecedents after desugaring, including each direction of ≡.
+    let mut add_gci = |sys: &mut System,
+                       seeds: &mut Vec<ClassExpression>,
+                       sub: &ClassExpression,
+                       sup: &ClassExpression| {
+        let rhs = nnf(sup);
+        if let ClassExpression::Class(_) = sub {
+            let atom = sys.seed(sub.clone(), seeds);
+            let consequence = sys.seed(rhs, seeds);
+            let Shape::Atom { conclusions, .. } = &mut sys.shapes[atom as usize] else {
+                unreachable!("named antecedent interns as an atom")
+            };
+            conclusions.push(consequence);
+        } else {
+            let u = ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), rhs]);
+            let cid = sys.seed(u, seeds);
             if universal_set.insert(cid) {
                 sys.universals.push(cid);
             }
-        };
+        }
+    };
     fn root_of(forest: &mut Forest, roots: &mut FxHashMap<Id, usize>, ind: Id) -> usize {
         *roots.entry(ind).or_insert_with(|| {
-            forest.nodes.push(Node {
-                label: BTreeSet::new(),
-                parent: None,
-            });
+            forest.nodes.push(Node::default());
             forest.nodes.len() - 1
         })
     }
     for axiom in onto.axioms() {
         match axiom {
             Axiom::SubClassOf { sub, sup } => {
-                push_universal(&mut sys, &mut seeds, internalise(sub, sup));
+                add_gci(&mut sys, &mut seeds, sub, sup);
             }
             Axiom::EquivalentClasses(left, right) => {
-                push_universal(&mut sys, &mut seeds, internalise(left, right));
-                push_universal(&mut sys, &mut seeds, internalise(right, left));
+                add_gci(&mut sys, &mut seeds, left, right);
+                add_gci(&mut sys, &mut seeds, right, left);
             }
             Axiom::DisjointClasses(left, right) => {
                 // left ⊓ right ⊑ ⊥ (design record §3 desugaring).
-                let both =
-                    ClassExpression::ObjectIntersectionOf(vec![left.clone(), right.clone()]);
-                push_universal(
-                    &mut sys,
-                    &mut seeds,
-                    internalise(&both, &ClassExpression::Nothing),
-                );
+                let both = ClassExpression::ObjectIntersectionOf(vec![left.clone(), right.clone()]);
+                add_gci(&mut sys, &mut seeds, &both, &ClassExpression::Nothing);
             }
             Axiom::SubObjectPropertyOf { .. } => {} // handled above
             #[cfg(feature = "dl_transitive")]
@@ -736,23 +796,17 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
             Axiom::ObjectPropertyDomain { property, domain } => {
                 // ∃R.⊤ ⊑ domain.
                 let some_top = ClassExpression::some(property.named(), ClassExpression::Thing);
-                push_universal(&mut sys, &mut seeds, internalise(&some_top, domain));
+                add_gci(&mut sys, &mut seeds, &some_top, domain);
             }
             Axiom::ObjectPropertyRange { property, range } => {
                 // ⊤ ⊑ ∀R.range.
                 let all_range = ClassExpression::only(property.named(), range.clone());
-                push_universal(
-                    &mut sys,
-                    &mut seeds,
-                    internalise(&ClassExpression::Thing, &all_range),
-                );
+                add_gci(&mut sys, &mut seeds, &ClassExpression::Thing, &all_range);
             }
             Axiom::ClassAssertion { class, individual } => {
                 let n = root_of(&mut forest, &mut roots, *individual);
-                let seeded = nnf(class);
-                let cid = sys.intern(&seeded);
-                seeds.push(seeded);
-                if forest.add(n, cid, &sys) {
+                let cid = sys.seed(nnf(class), &mut seeds);
+                if forest.add(n, cid, Dep::default(), &sys).is_some() {
                     seed_clash = true;
                 }
             }
@@ -770,22 +824,14 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
 
     // Class-satisfiability root, then the non-empty-domain root (module docs §2).
     if let Some(class) = extra {
-        forest.nodes.push(Node {
-            label: BTreeSet::new(),
-            parent: None,
-        });
+        forest.nodes.push(Node::default());
         let n = forest.nodes.len() - 1;
-        let seeded = nnf(class);
-        let cid = sys.intern(&seeded);
-        seeds.push(seeded);
-        if forest.add(n, cid, &sys) {
+        let cid = sys.seed(nnf(class), &mut seeds);
+        if forest.add(n, cid, Dep::default(), &sys).is_some() {
             seed_clash = true;
         }
     } else if forest.nodes.is_empty() {
-        forest.nodes.push(Node {
-            label: BTreeSet::new(),
-            parent: None,
-        });
+        forest.nodes.push(Node::default());
     }
 
     // sq-zfwzq (opt-in `dl_transitive`): pre-intern the ∀₊-closure `sub⁺(O)` and
@@ -841,7 +887,10 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
 
     // §3 step 1, enforced structurally: the interner now holds EXACTLY the (NNF)
     // subexpression closure of the seeds, and expansion below moves only indices.
-    debug_assert!(seeds.iter().all(is_nnf), "preprocessing must emit NNF seeds");
+    debug_assert!(
+        seeds.iter().all(is_nnf),
+        "preprocessing must emit NNF seeds"
+    );
     debug_assert_eq!(
         subexpression_closure(&seeds).len(),
         sys.shapes.len(),
@@ -881,49 +930,62 @@ impl Search {
 }
 
 /// What one saturation pass over a branch ended in.
-enum Step {
+enum Step<'a> {
     /// No rule applicable: quiescent, clash-free — Satisfiable (module docs §5).
     Quiescent,
     /// A clash: this branch is dead (module docs §4).
-    Clash,
+    Clash(Dep),
     /// A ⊔-rule needs a choice: branch over `disjuncts` at `node`.
-    Choice { node: usize, disjuncts: Vec<ConceptId> },
+    Choice {
+        node: usize,
+        disjuncts: &'a [ConceptId],
+        dep: Dep,
+    },
 }
 
 /// Apply deterministic rules (GCI, ⊓, ∀) to fixpoint, then surface the first ⊔-choice,
 /// else apply the first unblocked ∃ and repeat, else report quiescence. Scan orders are
 /// fixed for determinism (module docs §6).
-fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, ExhaustedBudget> {
+fn saturate<'a>(
+    f: &mut Forest,
+    sys: &'a System,
+    s: &mut Search,
+) -> Result<Step<'a>, ExhaustedBudget> {
+    // Reuse scratch space for rules that can change the label being scanned.
+    let mut ids = Vec::new();
     loop {
         // Deterministic rules to fixpoint.
         let mut changed = true;
         while changed {
             changed = false;
-            // GCI-rule: every internalised constraint into every node's label.
-            for n in 0..f.nodes.len() {
+            // An internalised GCI is always a disjunction. Only its arms can clash.
+            for node in &mut f.nodes {
                 for &u in &sys.universals {
-                    if !f.nodes[n].label.contains(&u) {
+                    if let Entry::Vacant(slot) = node.label.entry(u) {
                         s.count_rule()?;
-                        if f.add(n, u, sys) {
-                            return Ok(Step::Clash);
-                        }
+                        slot.insert(node.origin.clone());
                         changed = true;
                     }
                 }
             }
-            // ⊓-rule.
+            // Conjuncts and absorbed conclusions follow from one label entry.
             for n in 0..f.nodes.len() {
-                let ids: Vec<ConceptId> = f.nodes[n].label.iter().copied().collect();
-                for cid in ids {
-                    if let Shape::And(members) = &sys.shapes[cid as usize] {
-                        for &m in members {
-                            if !f.nodes[n].label.contains(&m) {
-                                s.count_rule()?;
-                                if f.add(n, m, sys) {
-                                    return Ok(Step::Clash);
-                                }
-                                changed = true;
+                ids.clear();
+                ids.extend(f.nodes[n].label.keys().copied());
+                for &cid in &ids {
+                    let members = match &sys.shapes[cid as usize] {
+                        Shape::And(members) => members,
+                        Shape::Atom { conclusions, .. } => conclusions,
+                        _ => continue,
+                    };
+                    for &m in members {
+                        if !f.nodes[n].label.contains_key(&m) {
+                            s.count_rule()?;
+                            let dep = f.nodes[n].label[&cid].clone();
+                            if let Some(clash) = f.add(n, m, dep, sys) {
+                                return Ok(Step::Clash(clash));
                             }
+                            changed = true;
                         }
                     }
                 }
@@ -932,37 +994,28 @@ fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, Exhaus
             // (module docs §2: the subset test must never see a stale label).
             for ei in 0..f.edges.len() {
                 let (src, role, tgt) = f.edges[ei];
-                let ids: Vec<ConceptId> = f.nodes[src].label.iter().copied().collect();
-                for cid in ids {
-                    if let Shape::ForAll(r, filler) = &sys.shapes[cid as usize] {
-                        let (r, filler) = (*r, *filler);
-                        if sys.is_subrole(role, r) && !f.nodes[tgt].label.contains(&filler) {
+                ids.clear();
+                ids.extend(f.nodes[src].label.keys().copied());
+                for &cid in &ids {
+                    let Shape::ForAll(r, filler) = sys.shapes[cid as usize] else {
+                        continue;
+                    };
+                    let consequences = std::iter::once((r, filler));
+                    // ∀₊ has precisely the same premises as ∀, with a different
+                    // role test and conclusion precomputed in §5a.
+                    #[cfg(feature = "dl_transitive")]
+                    let consequences = consequences
+                        .chain(sys.forall_plus.get(&cid).into_iter().flatten().copied());
+                    for (required, conclusion) in consequences {
+                        if sys.is_subrole(role, required)
+                            && !f.nodes[tgt].label.contains_key(&conclusion)
+                        {
                             s.count_rule()?;
-                            if f.add(tgt, filler, sys) {
-                                return Ok(Step::Clash);
+                            let dep = f.nodes[src].label[&cid].union(&f.nodes[tgt].origin);
+                            if let Some(clash) = f.add(tgt, conclusion, dep, sys) {
+                                return Ok(Step::Clash(clash));
                             }
                             changed = true;
-                        }
-                        // sq-zfwzq ∀₊-rule (module docs §5a, opt-in
-                        // `dl_transitive`): for `∀R.C ∈ L(src)` and a transitive `T` with
-                        // `S ⊑* T ⊑* R` (the `T ⊑* R` half is pre-baked into the table
-                        // entry), add `∀T.C` to `L(tgt)` — the Horrocks–Sattler propagation
-                        // that carries ∀-constraints along transitive chains. Like the plain
-                        // ∀-rule it fires into blocked nodes (the subset test must never see
-                        // a stale label), and each addition is counted against the budget.
-                        #[cfg(feature = "dl_transitive")]
-                        if let Some(entries) = sys.forall_plus.get(&cid) {
-                            for &(t, all_tc) in entries {
-                                if sys.is_subrole(role, t)
-                                    && !f.nodes[tgt].label.contains(&all_tc)
-                                {
-                                    s.count_rule()?;
-                                    if f.add(tgt, all_tc, sys) {
-                                        return Ok(Step::Clash);
-                                    }
-                                    changed = true;
-                                }
-                            }
                         }
                     }
                 }
@@ -970,12 +1023,16 @@ fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, Exhaus
         }
         // ⊔-rule: first unresolved disjunction in scan order.
         for (n, node) in f.nodes.iter().enumerate() {
-            for &cid in &node.label {
+            for (&cid, dep) in &node.label {
                 if let Shape::Or(members) = &sys.shapes[cid as usize] {
-                    if !members.iter().any(|m| node.label.contains(m)) {
+                    if members.is_empty() {
+                        return Ok(Step::Clash(dep.clone()));
+                    }
+                    if !members.iter().any(|m| node.label.contains_key(m)) {
                         return Ok(Step::Choice {
                             node: n,
-                            disjuncts: members.clone(),
+                            disjuncts: members,
+                            dep: dep.clone(),
                         });
                     }
                 }
@@ -985,12 +1042,13 @@ fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, Exhaus
         // blocking gates; blocking evaluated on current labels, right now).
         let mut expanded = false;
         'nodes: for n in 0..f.nodes.len() {
-            let ids: Vec<ConceptId> = f.nodes[n].label.iter().copied().collect();
-            for cid in ids {
+            for (&cid, dep) in &f.nodes[n].label {
                 if let Shape::Exists(r, filler) = &sys.shapes[cid as usize] {
                     let (r, filler) = (*r, *filler);
                     let satisfied = f.edges.iter().any(|&(src, erole, tgt)| {
-                        src == n && sys.is_subrole(erole, r) && f.nodes[tgt].label.contains(&filler)
+                        src == n
+                            && sys.is_subrole(erole, r)
+                            && f.nodes[tgt].label.contains_key(&filler)
                     });
                     if satisfied || f.is_blocked(n) {
                         continue;
@@ -998,13 +1056,15 @@ fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, Exhaus
                     s.count_rule()?;
                     s.count_node()?;
                     let fresh = f.nodes.len();
+                    let origin = dep.clone();
                     f.nodes.push(Node {
-                        label: BTreeSet::new(),
+                        origin: origin.clone(),
+                        label: BTreeMap::new(),
                         parent: Some(n),
                     });
                     f.edges.push((n, r, fresh));
-                    if f.add(fresh, filler, sys) {
-                        return Ok(Step::Clash);
+                    if let Some(clash) = f.add(fresh, filler, origin, sys) {
+                        return Ok(Step::Clash(clash));
                     }
                     expanded = true;
                     break 'nodes;
@@ -1018,43 +1078,16 @@ fn saturate(f: &mut Forest, sys: &System, s: &mut Search) -> Result<Step, Exhaus
     }
 }
 
-/// A ⊔ choice point: the forest as it was when the choice arose, plus which disjuncts
-/// remain to try.
-struct ChoicePoint {
+/// A suspended disjunction. Its last alternative is forced by the disjunction
+/// and the refutations of all earlier alternatives (module docs §4).
+struct ChoicePoint<'a> {
     forest: Forest,
     node: usize,
-    disjuncts: Vec<ConceptId>,
-    next: usize,
+    remaining: &'a [ConceptId],
+    dep: Dep,
 }
 
-/// Chronological backtracking: take the next untried disjunct from the top-most live
-/// choice point, applying it to a copy of that point's forest. `None` = all branches
-/// exhausted (Unsatisfiable). Disjunct trials count as rule applications.
-fn next_branch(
-    stack: &mut Vec<ChoicePoint>,
-    sys: &System,
-    s: &mut Search,
-) -> Result<Option<Forest>, ExhaustedBudget> {
-    while let Some(ch) = stack.last_mut() {
-        if ch.next >= ch.disjuncts.len() {
-            stack.pop();
-            continue;
-        }
-        let d = ch.disjuncts[ch.next];
-        ch.next += 1;
-        let node = ch.node;
-        s.count_rule()?;
-        let mut f = ch.forest.clone();
-        if !f.add(node, d, sys) {
-            return Ok(Some(f));
-        }
-        // This disjunct clashes immediately; the loop tries the next one.
-    }
-    Ok(None)
-}
-
-/// Drive the search to a verdict (module docs §2/§6).
-fn run(sys: &System, mut forest: Forest, budget: Budget) -> Verdict {
+fn run(sys: &System, forest: Forest, budget: Budget) -> Verdict {
     if forest.nodes.len() > budget.max_nodes {
         return Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes));
     }
@@ -1063,29 +1096,55 @@ fn run(sys: &System, mut forest: Forest, budget: Budget) -> Verdict {
         nodes_created: forest.nodes.len(),
         rules_applied: 0,
     };
+    search(sys, forest, &mut s)
+        .unwrap_or_else(|b| Verdict::Unknown(UnknownReason::ResourceBudget(b)))
+}
+
+fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, ExhaustedBudget> {
     let mut stack: Vec<ChoicePoint> = Vec::new();
+    let mut step = saturate(&mut forest, sys, s)?;
     loop {
-        let step = match saturate(&mut forest, sys, &mut s) {
-            Ok(step) => step,
-            Err(b) => return Verdict::Unknown(UnknownReason::ResourceBudget(b)),
-        };
-        match step {
-            Step::Quiescent => return Verdict::Satisfiable,
-            Step::Choice { node, disjuncts } => {
-                stack.push(ChoicePoint {
-                    forest: forest.clone(),
-                    node,
-                    disjuncts,
-                    next: 0,
-                });
+        let mut choice = match step {
+            Step::Quiescent => return Ok(Verdict::Satisfiable),
+            Step::Choice {
+                node,
+                disjuncts,
+                dep,
+            } => ChoicePoint {
+                forest,
+                node,
+                remaining: disjuncts,
+                dep,
+            },
+            Step::Clash(clash) => {
+                let Some(&level) = clash.items().last() else {
+                    return Ok(Verdict::Unsatisfiable);
+                };
+                // Later choices cannot repair this clash. Discharge the failed
+                // assumption but keep every earlier premise of its refutation.
+                stack.truncate(level + 1);
+                let mut choice = stack.pop().expect("clash refers to a live choice");
+                choice.dep = choice.dep.union(&clash.without(level));
+                choice
             }
-            Step::Clash => {}
-        }
-        match next_branch(&mut stack, sys, &mut s) {
-            Ok(Some(f)) => forest = f,
-            Ok(None) => return Verdict::Unsatisfiable,
-            Err(b) => return Verdict::Unknown(UnknownReason::ResourceBudget(b)),
-        }
+        };
+        let node = choice.node;
+        let (&disjunct, rest) = choice.remaining.split_first().expect("nonempty choice");
+        s.count_rule()?;
+        let dep = if rest.is_empty() {
+            forest = choice.forest;
+            choice.dep
+        } else {
+            let dep = choice.dep.union(&Dep::single(stack.len()));
+            forest = choice.forest.clone();
+            choice.remaining = rest;
+            stack.push(choice);
+            dep
+        };
+        step = match forest.add(node, disjunct, dep, sys) {
+            Some(clash) => Step::Clash(clash),
+            None => saturate(&mut forest, sys, s)?,
+        };
     }
 }
 

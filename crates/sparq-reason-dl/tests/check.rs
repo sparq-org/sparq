@@ -58,10 +58,7 @@ fn check(body: &str) -> (ConsistencyVerdict, Branch) {
 /// of the fall-through: an abstaining tableau returns the owner's outcome UNCHANGED).
 fn check_starved(body: &str) -> (ConsistencyVerdict, Branch) {
     let (mut dict, triples) = parse(body);
-    let starved = DirectChecker::with_budget(Budget {
-        max_nodes: 1,
-        max_rule_applications: 0,
-    });
+    let starved = DirectChecker::with_budget(STARVED);
     let out = starved.consistency(&mut dict, &triples);
     (out.verdict, out.branch)
 }
@@ -994,10 +991,11 @@ fn entailment_premise_side_bnode_unaffected_skolemisation_stays() {
 // not to model a realistic budget.
 // -------------------------------------------------------------------------------------------
 
-/// A budget so small every refutation below exhausts it (the fallback's trigger condition).
+/// With absorption a TBox can quiesce without firing a single rule. Deny
+/// even the initial root so both fallback probes still exercise their guards.
 const STARVED: Budget = Budget {
-    max_nodes: 1,
-    max_rule_applications: 1,
+    max_nodes: 0,
+    max_rule_applications: 0,
 };
 
 fn entail_starved(premise: &str, conclusion: &str) -> (EntailmentVerdict, Branch) {

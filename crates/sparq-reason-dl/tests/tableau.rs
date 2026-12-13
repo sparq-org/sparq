@@ -235,6 +235,29 @@ mod transitive {
         );
     }
 
+    #[test]
+    fn transitive_propagation_preserves_the_choice_at_the_root() {
+        // Only ∀₊ can carry the chosen restriction to the grandchild.
+        // The alternative at IA repairs the clash, either choice at IB is irrelevant.
+        let o = onto(vec![
+            transitive(R),
+            is_a(IA, or(vec![CE::only(R, not(named(B))), named(A)])),
+            is_a(IA, CE::some(R, CE::some(R, named(B)))),
+            is_a(IB, or(vec![named(C), named(D)])),
+        ]);
+        // Two roots, then one chain per IA alternative.
+        let mut budget = Budget {
+            max_nodes: 5,
+            ..Budget::default()
+        };
+        assert_eq!(
+            consistency(&o, budget),
+            Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+        );
+        budget.max_nodes = 6;
+        assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+    }
+
     /// ∀₊ THROUGH the role hierarchy (the `S ⊑* T ⊑* R` side conditions, hand-derived):
     /// `S ⊑ T ⊑ R`, `Trans(T)`, `a : ∀R.B`, `S(a,b)`, `T(b,c)`. Semantically
     /// `(a,b) ∈ S ⊆ T` and `(b,c) ∈ T`, so `Trans(T)` gives `(a,c) ∈ T ⊆ R`, forcing
@@ -284,8 +307,8 @@ mod transitive {
 
     /// ACCEPTANCE (termination stress): a SATISFIABLE cyclic transitive-role concept must
     /// BLOCK-AND-HALT with a definitive verdict — not loop, and not exhaust the budget.
-    /// `A ⊑ ∃R.A`, `A ⊑ ∀R.A`, `Trans(R)`: every fresh successor carries `{A, ∃R.A, ∀R.A,
-    /// the GCI internalisations}` — the ∀₊-rule re-propagates `∀R.A` down the chain, the
+    /// `A ⊑ ∃R.A`, `A ⊑ ∀R.A`, `Trans(R)`: every fresh successor carries
+    /// `{A, ∃R.A, ∀R.A}` — the ∀₊-rule re-propagates `∀R.A` down the chain, the
     /// labels equalise, and ancestor subset blocking gates the ∃-rule. A budget-shaped
     /// Unknown here would mean the ∀₊-closure broke the §5a termination argument.
     #[test]
@@ -370,6 +393,117 @@ fn strict_superset_of_ancestor_must_not_block() {
 // -------------------------------------------------------------------------------------------
 // (b) sat/unsat pairs — ⊔-branching with backtracking
 // -------------------------------------------------------------------------------------------
+
+#[test]
+fn named_gcis_fire_only_on_positive_membership() {
+    let o = onto(vec![
+        Axiom::EquivalentClasses(named(A), named(B)),
+        subclass(named(B), named(C)),
+        subclass(named(B), not(named(C))),
+    ]);
+    // No positive seed, so even the non-empty-domain root needs no rules.
+    let mut budget = Budget {
+        max_nodes: 1,
+        max_rule_applications: 0,
+    };
+    assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+    assert_eq!(
+        class_satisfiability(&not(named(A)), &o, budget),
+        Verdict::Satisfiable
+    );
+    // A implies B, then B implies both C and ¬C. The reverse inclusion
+    // adds nothing because A is already present.
+    budget.max_rule_applications = 2;
+    assert_eq!(
+        class_satisfiability(&named(A), &o, budget),
+        Verdict::Unknown(UnknownReason::ResourceBudget(
+            ExhaustedBudget::RuleApplications
+        ))
+    );
+    budget.max_rule_applications = 3;
+    assert_eq!(
+        class_satisfiability(&named(A), &o, budget),
+        Verdict::Unsatisfiable
+    );
+}
+
+#[test]
+fn complex_gcis_with_independent_successors_fit_default_budget() {
+    // #4725. Take the complete R relation on two elements, only one in B.
+    // Every node then has both a B successor and a non-B successor.
+    let o = onto(vec![
+        subclass(CE::some(R, CE::Thing), not(CE::only(R, named(B)))),
+        subclass(CE::only(R, named(A)), CE::some(R, CE::Thing)),
+        subclass(
+            or(vec![CE::only(R, CE::Thing), named(A)]),
+            CE::some(R, named(B)),
+        ),
+    ]);
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+}
+
+#[test]
+fn backjump_keeps_the_generating_edge_and_skips_an_unrelated_root() {
+    // The ∀ is unconditional. Its ⊥ conclusion depends on the choice
+    // that generated the S edge. Changing IB cannot repair that choice.
+    for bottom in [CE::Nothing, or(vec![])] {
+        let o = onto(vec![
+            subrole(S, R),
+            is_a(IA, or(vec![CE::some(S, CE::Thing), named(A)])),
+            is_a(IA, CE::only(R, bottom)),
+            is_a(IB, or(vec![named(B), named(C)])),
+        ]);
+        let mut budget = Budget {
+            max_nodes: 2,
+            ..Budget::default()
+        };
+        assert_eq!(
+            consistency(&o, budget),
+            Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+        );
+        // Two roots and just the one failed witness, even across backtracking.
+        budget.max_nodes = 3;
+        assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+    }
+}
+
+#[test]
+fn forced_last_disjunct_remembers_the_first_refutation() {
+    // Only the first of the child's three clashes depends on IA's choice.
+    // Losing that support on the way to D would report Unsatisfiable.
+    let o = onto(vec![
+        is_a(IA, or(vec![CE::only(R, not(named(B))), named(A)])),
+        is_a(IA, CE::only(R, not(named(C)))),
+        is_a(IA, CE::only(R, not(named(D)))),
+        is_a(IA, CE::some(R, or(vec![named(B), named(C), named(D)]))),
+        is_a(IB, or(vec![named(B), named(C)])),
+    ]);
+    // Each IA alternative gets one witness. Replaying IB would need another.
+    let budget = Budget {
+        max_nodes: 4,
+        ..Budget::default()
+    };
+    assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+}
+
+#[test]
+fn retry_can_make_the_child_blocked() {
+    // The root chooses ¬B and hence C. Its A-child first chooses B, which breaks
+    // the subset and leads to a clash. On retry C restores the subset
+    // even though the root and child derived C for different reasons.
+    let o = onto(vec![
+        is_a(IA, or(vec![not(named(B)), named(D)])),
+        subclass(named(B), CE::some(S, CE::Nothing)),
+        subclass(named(A), or(vec![named(B), named(C)])),
+        subclass(named(A), CE::some(R, named(A))),
+        is_a(IA, named(A)),
+    ]);
+    let budget = Budget {
+        max_nodes: 3,
+        max_rule_applications: 12,
+    };
+    assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+}
 
 /// ACCEPTANCE (b): `A ⊑ B ⊔ C` — asserting `a : A ⊓ ¬B ⊓ ¬C` kills BOTH branches
 /// (unsat); dropping the `¬C` conjunct leaves the second branch alive (sat).

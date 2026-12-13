@@ -695,9 +695,10 @@ consistency / class-satisfiability core. `tableau::consistency(&Ontology, Budget
 `tableau::consistency_from_extraction(&Result<Ontology, ExtractError>, Budget)` is the
 fail-closed RDF-level entry: ANY extraction failure yields `Unknown(OutOfFragment)` BEFORE the
 tableau starts (the checker never reasons over a partially-understood graph). The engine is a
-completion-forest tableau with GCI internalisation, `⊓`/`⊔`/`∃`/`∀`/GCI rules matched modulo
-the `rdfs:subPropertyOf` closure, **ancestor subset blocking** (sufficient precisely because
-ALCH has no inverse roles), and chronological backtracking over `⊔`-branches. The full
+completion-forest tableau. It unfolds `A ⊑ D` on positive label membership for named `A`
+and internalises other GCIs. Rules match modulo the `rdfs:subPropertyOf` closure.
+It uses **ancestor subset blocking** and jumps back to the latest choice implicated
+in a clash. Absorption and backjumping can change which queries fit a given budget. The full
 termination / soundness / completeness argument — citing Baader–Sattler 2001, including why
 subset blocking would be insufficient with inverses — is reproduced in the `tableau` module
 docs (§3–§5). Budgets are **deterministic counts only** (`Budget { max_nodes,

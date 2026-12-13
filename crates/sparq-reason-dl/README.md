@@ -74,9 +74,10 @@ semantic reasoning.
 **ALCH tableau (L3, bead sq-pbz04.4.3):** `tableau::consistency(&Ontology, Budget)` and
 `tableau::class_satisfiability(&ClassExpression, &Ontology, Budget)` decide
 consistency / class satisfiability for the ALCH fragment via a completion-forest tableau —
-GCI internalisation, rules matched modulo the `subPropertyOf` closure, **ancestor subset
-blocking** (sufficient precisely because ALCH has no inverse roles), backtracking over
-⊔-branches. `tableau::consistency_from_extraction` is the fail-closed RDF-level entry. Verdicts
+named-class GCI absorption, internalisation of other GCIs, rules matched modulo the
+`subPropertyOf` closure, **ancestor subset blocking** and
+[dependency-directed backjumping](../../research/alch-backjumping.md).
+`tableau::consistency_from_extraction` is the fail-closed RDF-level entry. Verdicts
 are tri-state (`Satisfiable` / `Unsatisfiable` / `Unknown`); budgets are deterministic COUNTS
 (`max_nodes` / `max_rule_applications` — wall-clock banned). The termination + soundness +
 completeness argument (Baader–Sattler 2001) is reproduced in the `tableau` module docs. `nnf`
