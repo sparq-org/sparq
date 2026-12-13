@@ -162,11 +162,12 @@
 //! entails the remaining arms' disjunction. In particular the last arm follows
 //! without another decision. A snapshot records the ends of the node, edge
 //! and label addition lists. Nodes and edges only append, and a label keeps
-//! its first proof. Only nonempty supports need a separate entry keyed by
-//! concept id. Undoing each new concept and its support together and truncating
-//! the forest therefore restores the exact facts and proofs at the choice,
-//! before discarded levels are reused. An empty clash support
-//! contradicts every expansion, so the input has no model. ∎
+//! its first proof. Facts share immutable, interned supports. For a label
+//! empty at the choice, clearing the whole label undoes exactly its additions.
+//! A nested choice sees that label as nonempty and logs individual additions.
+//! Undoing in reverse order restores all facts and proofs before discarding
+//! the suffix of the support table and reusing decision levels. An empty
+//! clash support contradicts every expansion, so the input has no model. ∎
 //!
 //! # 5. Completeness (a `Satisfiable` verdict is true)
 //!
@@ -644,18 +645,9 @@ impl System {
 #[derive(Default)]
 struct Node {
     label: Vec<ConceptId>,
-    /// One-based so that the optional parent and proof table each use one word.
     parent: Option<NonZeroUsize>,
-    deps: Option<Box<Dependencies>>,
-}
-
-/// Allocated only for nodes with decision-dependent facts.
-#[derive(Default)]
-struct Dependencies {
-    /// Roots and ABox edges are unconditional. A tree node and its sole
-    /// incoming edge both depend on the existential that generated it.
-    origin: Dep,
-    concepts: FxHashMap<ConceptId, Dep>,
+    /// One-based index into the forest's sparse proof records.
+    deps: Option<NonZeroUsize>,
 }
 
 impl Node {
@@ -671,43 +663,83 @@ impl Node {
         self.position(cid).is_ok()
     }
 
-    fn origin(&self) -> Dep {
-        self.deps
-            .as_ref()
-            .map(|d| d.origin.clone())
-            .unwrap_or_default()
-    }
-
-    fn support(&self, cid: ConceptId) -> Dep {
-        self.deps
-            .as_ref()
-            .and_then(|d| d.concepts.get(&cid))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn insert(&mut self, i: usize, cid: ConceptId, dep: Dep) {
+    fn insert(&mut self, i: usize, cid: ConceptId) {
         if self.label.capacity() == 0 {
             // A singleton assertion or existential filler needs just one slot.
             self.label = vec![cid];
         } else {
             self.label.insert(i, cid);
         }
-        if !dep.is_empty() {
-            self.deps.get_or_insert_default().concepts.insert(cid, dep);
+    }
+}
+
+/// A one-based handle. Zero denotes the unconditional proof without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Support(usize);
+
+impl Support {
+    const EMPTY: Self = Self(0);
+}
+
+#[derive(Default)]
+struct Supports {
+    ids: FxHashMap<Dep, Support>,
+    sets: Vec<Dep>,
+}
+
+impl Supports {
+    fn intern(&mut self, dep: Dep) -> Support {
+        if dep.is_empty() {
+            return Support::EMPTY;
+        }
+        *self.ids.entry(dep).or_insert_with_key(|key| {
+            self.sets.push(key.clone());
+            Support(self.sets.len())
+        })
+    }
+
+    fn get(&self, id: Support) -> Dep {
+        if id == Support::EMPTY {
+            Dep::default()
+        } else {
+            self.sets[id.0 - 1].clone()
         }
     }
 
-    fn remove(&mut self, cid: ConceptId) {
-        let i = self.position(cid).expect("trailed concept");
-        self.label.remove(i);
-        if let Some(deps) = &mut self.deps {
-            deps.concepts.remove(&cid);
-            if deps.concepts.is_empty() && deps.origin.is_empty() {
-                self.deps = None;
-            }
+    fn union(&mut self, a: Support, b: Support) -> Support {
+        if b == Support::EMPTY || a == b {
+            a
+        } else if a == Support::EMPTY {
+            b
+        } else {
+            self.intern(self.get(a).union(&self.get(b)))
         }
     }
+
+    fn truncate(&mut self, len: usize) {
+        for key in self.sets.drain(len..) {
+            self.ids.remove(&key);
+        }
+    }
+}
+
+/// The first fact supplies the common support. On generated nodes this is
+/// always the existential filler and thus also the incoming edge's support.
+struct Dependencies {
+    common: Support,
+    exceptions: Vec<(ConceptId, Support)>,
+    /// Trail length after logging a clear for this label, or zero.
+    clear_at: usize,
+}
+
+/// Lengths of append-only storage at the start of a trial.
+#[derive(Clone, Copy, Default)]
+struct Snapshot {
+    nodes: usize,
+    edges: usize,
+    trail: usize,
+    proofs: usize,
+    supports: usize,
 }
 
 /// The completion forest of one search branch: nodes in creation order, plus ALL edges
@@ -716,40 +748,116 @@ impl Node {
 struct Forest {
     nodes: Vec<Node>,
     edges: Vec<(usize, Id, usize)>,
-    /// Only nodes present at the latest live choice need individual undo entries.
-    saved_nodes: usize,
-    trail: Vec<(usize, ConceptId)>,
+    supports: Supports,
+    proofs: Vec<Dependencies>,
+    saved: Snapshot,
+    /// None clears a label that was empty at the last choice.
+    trail: Vec<(usize, Option<ConceptId>)>,
 }
 
 impl Forest {
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            nodes: self.nodes.len(),
+            edges: self.edges.len(),
+            trail: self.trail.len(),
+            proofs: self.proofs.len(),
+            supports: self.supports.sets.len(),
+        }
+    }
+
+    fn dependencies(&self, n: usize) -> Option<&Dependencies> {
+        self.nodes[n].deps.map(|d| &self.proofs[d.get() - 1])
+    }
+
+    fn origin(&self, n: usize) -> Support {
+        if self.nodes[n].parent.is_none() {
+            return Support::EMPTY;
+        }
+        self.dependencies(n).map_or(Support::EMPTY, |d| d.common)
+    }
+
+    fn support(&self, n: usize, cid: ConceptId) -> Support {
+        let Some(deps) = self.dependencies(n) else {
+            return Support::EMPTY;
+        };
+        deps.exceptions
+            .iter()
+            .find(|&&(c, _)| c == cid)
+            .map_or(deps.common, |&(_, dep)| dep)
+    }
+
     /// Keep the first justification. A clash needs both sides of a complementary pair.
-    fn add(&mut self, n: usize, cid: ConceptId, dep: Dep, sys: &System) -> Option<Dep> {
-        let node = &mut self.nodes[n];
+    fn add(&mut self, n: usize, cid: ConceptId, dep: Support, sys: &System) -> Option<Dep> {
         let complement = match sys.shapes[cid as usize] {
-            Shape::Bottom => return Some(dep),
+            Shape::Bottom => return Some(self.supports.get(dep)),
             Shape::Atom(complement) => complement,
             Shape::NegAtom(atom) => Some(atom),
             _ => None,
         };
-        if let Some(c) = complement.filter(|&c| node.contains(c)) {
-            return Some(dep.union(&node.support(c)));
+        if let Some(c) = complement.filter(|&c| self.nodes[n].contains(c)) {
+            return Some(
+                self.supports
+                    .get(dep)
+                    .union(&self.supports.get(self.support(n, c))),
+            );
         }
+        let node = &mut self.nodes[n];
         let i = node.position(cid).err()?;
-        node.insert(i, cid, dep);
-        if n < self.saved_nodes {
-            self.trail.push((n, cid));
+        let empty = node.label.is_empty();
+        node.insert(i, cid);
+        if node.deps.is_none() && dep == Support::EMPTY && n >= self.saved.nodes {
+            return None;
+        }
+        let index = node.deps.get_or_insert_with(|| {
+            self.proofs.push(Dependencies {
+                common: if empty { dep } else { Support::EMPTY },
+                exceptions: Vec::new(),
+                clear_at: 0,
+            });
+            NonZeroUsize::new(self.proofs.len()).unwrap()
+        });
+        let deps = &mut self.proofs[index.get() - 1];
+        if dep != deps.common {
+            deps.exceptions.push((cid, dep));
+        }
+        // A clear logged since this snapshot already covers the whole label.
+        // A clear before it belongs to an outer choice and must survive a retry.
+        if n < self.saved.nodes && deps.clear_at <= self.saved.trail {
+            self.trail.push((n, (!empty).then_some(cid)));
+            if empty {
+                deps.clear_at = self.trail.len();
+            }
         }
         None
     }
 
-    fn restore(&mut self, choice: &ChoicePoint<'_>) {
-        // A jump can skip several choices, including ones on later nodes.
-        // Undo their entries while those nodes are still addressable.
-        for (n, cid) in self.trail.drain(choice.trail_len..) {
-            self.nodes[n].remove(cid);
+    fn restore(&mut self, saved: Snapshot) {
+        // Undo nested additions before clearing a formerly empty label.
+        for (n, cid) in self.trail.drain(saved.trail..).rev() {
+            let node = &mut self.nodes[n];
+            if let Some(c) = cid {
+                node.label
+                    .remove(node.position(c).expect("trailed concept"));
+                // Exceptions append in insertion order. If this whole record
+                // postdates the snapshot it may already have been detached.
+                if let Some(index) = node.deps {
+                    let deps = &mut self.proofs[index.get() - 1];
+                    if deps.exceptions.last().is_some_and(|&(id, _)| id == c) {
+                        deps.exceptions.pop();
+                    }
+                }
+            } else {
+                node.label.clear();
+            }
+            if node.deps.is_some_and(|d| d.get() > saved.proofs) {
+                node.deps = None;
+            }
         }
-        self.nodes.truncate(choice.node_count);
-        self.edges.truncate(choice.edge_count);
+        self.nodes.truncate(saved.nodes);
+        self.edges.truncate(saved.edges);
+        self.proofs.truncate(saved.proofs);
+        self.supports.truncate(saved.supports);
     }
 
     /// Ancestor subset blocking, evaluated on the CURRENT labels (module docs §2): `y`
@@ -866,7 +974,7 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
             Axiom::ClassAssertion { class, individual } => {
                 let n = root_of(&mut forest, &mut roots, *individual);
                 let cid = sys.seed(nnf(class), &mut seeds);
-                if forest.add(n, cid, Dep::default(), &sys).is_some() {
+                if forest.add(n, cid, Support::EMPTY, &sys).is_some() {
                     seed_clash = true;
                 }
             }
@@ -887,7 +995,7 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
         forest.nodes.push(Node::default());
         let n = forest.nodes.len() - 1;
         let cid = sys.seed(nnf(class), &mut seeds);
-        if forest.add(n, cid, Dep::default(), &sys).is_some() {
+        if forest.add(n, cid, Support::EMPTY, &sys).is_some() {
             seed_clash = true;
         }
     } else if forest.nodes.is_empty() {
@@ -1019,13 +1127,14 @@ fn saturate<'a>(
     loop {
         // Saved nodes already carry every GCI. New nodes are discarded on
         // rollback, so these insertions need no undo entries. Only the arms
-        // of an internalised GCI (a disjunction) can clash.
+        // of an internalised GCI (a disjunction) can clash. The GCI inherits
+        // the common support of the node's filler (empty for roots).
         if !sys.universals.is_empty() {
-            for node in &mut f.nodes[f.saved_nodes..] {
+            for node in &mut f.nodes[f.saved.nodes..] {
                 for &u in &sys.universals {
                     if let Err(i) = node.position(u) {
                         s.count_rule()?;
-                        node.insert(i, u, node.origin());
+                        node.insert(i, u);
                     }
                 }
             }
@@ -1053,9 +1162,9 @@ fn saturate<'a>(
                                 node.label.reserve_exact(
                                     members.len().min(sys.shapes.len() - node.label.len()),
                                 );
-                                node.support(cid)
+                                f.support(n, cid)
                             });
-                            if let Some(clash) = f.add(n, m, dep.clone(), sys) {
+                            if let Some(clash) = f.add(n, m, *dep, sys) {
                                 return Ok(Step::Clash(clash));
                             }
                             changed = true;
@@ -1082,7 +1191,7 @@ fn saturate<'a>(
                     for (required, conclusion) in consequences {
                         if sys.is_subrole(role, required) && !f.nodes[tgt].contains(conclusion) {
                             s.count_rule()?;
-                            let dep = f.nodes[src].support(cid).union(&f.nodes[tgt].origin());
+                            let dep = f.supports.union(f.support(src, cid), f.origin(tgt));
                             if let Some(clash) = f.add(tgt, conclusion, dep, sys) {
                                 return Ok(Step::Clash(clash));
                             }
@@ -1097,13 +1206,13 @@ fn saturate<'a>(
             for &cid in &node.label {
                 if let Shape::Or(arms) = &sys.shapes[cid as usize] {
                     if arms.is_empty() {
-                        return Ok(Step::Clash(node.support(cid)));
+                        return Ok(Step::Clash(f.supports.get(f.support(n, cid))));
                     }
                     if !arms.iter().any(|m| node.contains(*m)) {
                         return Ok(Step::Choice {
                             node: n,
                             disjuncts: arms,
-                            dep: node.support(cid),
+                            dep: f.supports.get(f.support(n, cid)),
                         });
                     }
                 }
@@ -1125,14 +1234,11 @@ fn saturate<'a>(
                     s.count_rule()?;
                     s.count_node()?;
                     let fresh = f.nodes.len();
-                    let origin = f.nodes[n].support(cid);
-                    let mut child = Node {
+                    let origin = f.support(n, cid);
+                    let child = Node {
                         parent: NonZeroUsize::new(n + 1),
                         ..Node::default()
                     };
-                    if !origin.is_empty() {
-                        child.deps.get_or_insert_default().origin = origin.clone();
-                    }
                     f.nodes.push(child);
                     f.edges.push((n, r, fresh));
                     if let Some(clash) = f.add(fresh, filler, origin, sys) {
@@ -1153,16 +1259,14 @@ fn saturate<'a>(
 /// A suspended disjunction. Its last alternative is forced by the disjunction
 /// and the refutations of all earlier alternatives (module docs §4).
 struct ChoicePoint<'a> {
-    node_count: usize,
-    edge_count: usize,
-    trail_len: usize,
+    snapshot: Snapshot,
     node: usize,
     disjuncts: &'a [ConceptId],
     next: usize,
     dep: Dep,
 }
 
-fn run(sys: &System, forest: Forest, budget: Budget) -> Verdict {
+fn run(sys: &System, mut forest: Forest, budget: Budget) -> Verdict {
     if forest.nodes.len() > budget.max_nodes {
         return Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes));
     }
@@ -1171,13 +1275,13 @@ fn run(sys: &System, forest: Forest, budget: Budget) -> Verdict {
         nodes_created: forest.nodes.len(),
         rules_applied: 0,
     };
-    search(sys, forest, &mut s)
+    search(sys, &mut forest, &mut s)
         .unwrap_or_else(|b| Verdict::Unknown(UnknownReason::ResourceBudget(b)))
 }
 
-fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, ExhaustedBudget> {
+fn search(sys: &System, forest: &mut Forest, s: &mut Search) -> Result<Verdict, ExhaustedBudget> {
     let mut stack: Vec<ChoicePoint> = Vec::new();
-    let mut step = saturate(&mut forest, sys, s)?;
+    let mut step = saturate(forest, sys, s)?;
     loop {
         let mut choice = match step {
             Step::Quiescent => return Ok(Verdict::Satisfiable),
@@ -1186,9 +1290,7 @@ fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, E
                 disjuncts,
                 dep,
             } => ChoicePoint {
-                node_count: forest.nodes.len(),
-                edge_count: forest.edges.len(),
-                trail_len: forest.trail.len(),
+                snapshot: forest.snapshot(),
                 node,
                 disjuncts,
                 next: 0,
@@ -1202,7 +1304,7 @@ fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, E
                 // assumption but keep every earlier premise of its refutation.
                 stack.truncate(level + 1);
                 let mut choice = stack.pop().expect("clash refers to a live choice");
-                forest.restore(&choice);
+                forest.restore(choice.snapshot);
                 choice.dep = choice.dep.union(&clash.without(level));
                 choice
             }
@@ -1218,10 +1320,11 @@ fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, E
             stack.push(choice);
             dep
         };
-        forest.saved_nodes = stack.last().map_or(0, |c| c.node_count);
+        forest.saved = stack.last().map_or_else(Snapshot::default, |c| c.snapshot);
+        let dep = forest.supports.intern(dep);
         step = match forest.add(node, disjunct, dep, sys) {
             Some(clash) => Step::Clash(clash),
-            None => saturate(&mut forest, sys, s)?,
+            None => saturate(forest, sys, s)?,
         };
     }
 }
@@ -1308,20 +1411,22 @@ mod tests {
         assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
     }
 
-    #[test]
-    fn propagated_conjunctions_need_only_the_expanded_concept_ids() {
-        let members = (1..=8).map(CE::Class).collect();
-        let mut o = onto(vec![assert_class(
-            CE::only(100, CE::ObjectIntersectionOf(members)),
-            500,
-        )]);
-        for target in 1000..2000 {
+    fn with_targets(classes: Vec<CE>, count: Id) -> Ontology {
+        let mut o = onto(classes.into_iter().map(|c| assert_class(c, 500)).collect());
+        for target in 1000..1000 + count {
             o.axioms.push(Axiom::ObjectPropertyAssertion {
                 property: crate::model::ObjectPropertyExpression::ObjectProperty(100),
                 source: 500,
                 target,
             });
         }
+        o
+    }
+
+    #[test]
+    fn propagated_conjunctions_need_only_the_expanded_concept_ids() {
+        let members = (1..=8).map(CE::Class).collect();
+        let o = with_targets(vec![CE::only(100, CE::ObjectIntersectionOf(members))], 1000);
         let (sys, mut forest, mut search) = start_search(&o);
         assert!(matches!(
             saturate(&mut forest, &sys, &mut search),
@@ -1340,6 +1445,110 @@ mod tests {
     }
 
     #[test]
+    fn chosen_restriction_shares_one_support_and_one_undo_per_empty_target() {
+        let conjunction = CE::ObjectIntersectionOf((1..=8).map(CE::Class).collect());
+        for (filler, width) in [(CE::Class(A), 1), (conjunction, 9)] {
+            let union =
+                CE::ObjectUnionOf(vec![CE::only(100, filler), CE::only(100, CE::Class(90))]);
+            let o = with_targets(vec![union], 1000);
+            let (sys, mut f, mut s) = start_search(&o);
+            let before = f.snapshot();
+            assert_eq!(search(&sys, &mut f, &mut s), Ok(Verdict::Satisfiable));
+            let shared = f.support(1, f.nodes[1].label[0]);
+            assert_eq!(f.supports.get(shared).items(), &[0]);
+            assert_eq!(f.supports.sets, [Dep::single(0)]);
+            assert_eq!(f.trail.len(), 1 + 1000);
+            for n in 1..f.nodes.len() {
+                let node = &f.nodes[n];
+                assert_eq!(node.label.len(), width);
+                assert!(node.label.iter().all(|&c| f.support(n, c) == shared));
+                assert_eq!(f.dependencies(n).unwrap().exceptions.capacity(), 0);
+            }
+            f.restore(before);
+            assert!(f.nodes[1..]
+                .iter()
+                .all(|n| n.label.is_empty() && n.deps.is_none()));
+            assert!(f.supports.sets.is_empty() && f.supports.ids.is_empty());
+
+            let exact = Budget {
+                max_nodes: 1001,
+                max_rule_applications: 1 + 1000 * width,
+            };
+            assert_eq!(consistency(&o, exact), Verdict::Satisfiable);
+            let mut short = exact;
+            short.max_nodes -= 1;
+            assert_eq!(
+                consistency(&o, short),
+                Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+            );
+            short = exact;
+            short.max_rule_applications -= 1;
+            assert_eq!(
+                consistency(&o, short),
+                Verdict::Unknown(UnknownReason::ResourceBudget(
+                    ExhaustedBudget::RuleApplications
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn inner_retry_preserves_the_outer_label_and_replaces_the_exception() {
+        // A comes from the outer choice. B arrives before ¬A clashes, then
+        // the forced arm derives B again under only the outer assumption.
+        let only = |c| CE::only(100, c);
+        let outer = CE::ObjectUnionOf(vec![only(CE::Class(A)), CE::Thing]);
+        let both = CE::ObjectIntersectionOf(vec![
+            CE::Class(B),
+            CE::ObjectComplementOf(Box::new(CE::Class(A))),
+        ]);
+        let inner = CE::ObjectUnionOf(vec![only(both), only(CE::Class(B))]);
+        let o = with_targets(vec![outer, inner], 1);
+        let (sys, mut f, mut s) = start_search(&o);
+        let before = f.snapshot();
+        assert_eq!(search(&sys, &mut f, &mut s), Ok(Verdict::Satisfiable));
+        assert_eq!(s.rules_applied, 8); // Includes the failed restriction and both conjuncts.
+        assert_eq!(f.nodes[1].label.len(), 2);
+        assert!(f.dependencies(1).unwrap().exceptions.is_empty());
+        for &cid in &f.nodes[1].label {
+            assert!(matches!(sys.shapes[cid as usize], Shape::Atom(_)));
+            assert_eq!(f.supports.get(f.support(1, cid)).items(), &[0]);
+        }
+        assert_eq!(f.trail.len(), 3); // Two arms at the source, one clear at the target.
+        f.restore(before);
+        assert!(f.nodes[1].label.is_empty());
+    }
+
+    #[test]
+    fn restrictions_share_support_but_only_generated_edges_contribute_to_it() {
+        // The first choice supplies A on either kind of target. Only the
+        // generated edge depends on it when propagating B and C.
+        let trial = |c| CE::ObjectUnionOf(vec![c, CE::Thing]);
+        let second = trial(CE::ObjectIntersectionOf(vec![
+            CE::only(100, CE::Class(B)),
+            CE::only(100, CE::Class(3)),
+        ]));
+        let asserted = with_targets(vec![trial(CE::only(100, CE::Class(A))), second.clone()], 1);
+        let generated = onto(vec![
+            assert_class(trial(CE::some(100, CE::Class(A))), 500),
+            assert_class(second, 500),
+            // An unconditional restriction still needs the edge's support.
+            assert_class(CE::only(100, CE::Class(4)), 500),
+        ]);
+        for (o, expected, count) in [(asserted, &[1][..], 3), (generated, &[0, 1][..], 4)] {
+            let (sys, mut f, mut s) = start_search(&o);
+            assert_eq!(search(&sys, &mut f, &mut s), Ok(Verdict::Satisfiable));
+            assert_eq!(f.nodes[1].label.len(), count);
+            let proofs = f.dependencies(1).unwrap();
+            assert_eq!(f.supports.get(proofs.common).items(), &[0]);
+            assert_eq!(proofs.exceptions.len(), 2);
+            let union = proofs.exceptions[0].1;
+            assert_eq!(f.supports.get(union).items(), expected);
+            assert_eq!(proofs.exceptions[1].1, union);
+        }
+    }
+
+    #[test]
     fn retry_removes_the_old_support_before_reusing_a_concept() {
         // The first arm derives B before clashing with A. The forced arm
         // derives B again, this time without the discarded decision.
@@ -1354,36 +1563,24 @@ mod tests {
         ]);
         let (sys, mut forest, mut search) = start_search(&o);
         let Step::Choice {
-            node,
-            disjuncts,
-            dep,
+            node, disjuncts, ..
         } = saturate(&mut forest, &sys, &mut search).unwrap()
         else {
             panic!("expected the asserted union");
         };
-        let choice = ChoicePoint {
-            node_count: 1,
-            edge_count: 0,
-            trail_len: 0,
-            node,
-            disjuncts,
-            next: 1,
-            dep,
-        };
-        forest.saved_nodes = 1;
-        assert!(forest
-            .add(node, disjuncts[0], Dep::single(0), &sys)
-            .is_none());
+        forest.saved = forest.snapshot();
+        let first = forest.supports.intern(Dep::single(0));
+        assert!(forest.add(node, disjuncts[0], first, &sys).is_none());
         assert!(
             matches!(saturate(&mut forest, &sys, &mut search), Ok(Step::Clash(d)) if d == Dep::single(0))
         );
         // Only the chosen arm and B depend on the trial.
-        assert_eq!(forest.nodes[node].deps.as_ref().unwrap().concepts.len(), 2);
-        forest.restore(&choice);
+        assert_eq!(forest.proofs[0].exceptions.len(), 2);
+        forest.restore(forest.saved);
         assert!(forest.nodes[node].deps.is_none());
-        forest.saved_nodes = 0;
+        forest.saved = Snapshot::default();
         assert!(forest
-            .add(node, disjuncts[1], Dep::default(), &sys)
+            .add(node, disjuncts[1], Support::EMPTY, &sys)
             .is_none());
         assert!(
             matches!(saturate(&mut forest, &sys, &mut search), Ok(Step::Clash(d)) if d.is_empty())

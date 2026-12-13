@@ -164,29 +164,63 @@ fn bench_independent_abox(c: &mut Criterion) {
     group.finish();
 }
 
-// A single universal expands the same unconditional label at each target.
-fn bench_propagated_conjunction(c: &mut Criterion) {
-    let mut group = c.benchmark_group("tableau_propagated_conjunction");
-    for (targets, width) in [(1000, 8), (8000, 4), (8000, 8)] {
-        let mut ontology = Ontology::new();
-        let members = (1..=width).map(CE::Class).collect();
+// The same asserted edges carry unconditional facts, one chosen restriction,
+// or two restrictions with independent supports.
+fn propagation(targets: Id, width: Id, choices: Id) -> Ontology {
+    let mut ontology = Ontology::new();
+    let filler = if width == 1 {
+        CE::Class(CLASS_A)
+    } else {
+        CE::ObjectIntersectionOf((1..=width).map(CE::Class).collect())
+    };
+    let restriction = CE::only(ROLE, filler);
+    let either = |first, other| CE::ObjectUnionOf(vec![first, CE::only(ROLE, CE::Class(other))]);
+    ontology.axioms.push(Axiom::ClassAssertion {
+        class: if choices == 0 {
+            restriction
+        } else {
+            either(restriction, 90)
+        },
+        individual: 500,
+    });
+    if choices == 2 {
         ontology.axioms.push(Axiom::ClassAssertion {
-            class: CE::only(ROLE, CE::ObjectIntersectionOf(members)),
+            class: either(CE::only(ROLE, CE::Class(91)), 92),
             individual: 500,
         });
-        for target in 1000..1000 + targets {
-            ontology.axioms.push(Axiom::ObjectPropertyAssertion {
-                property: ObjectPropertyExpression::ObjectProperty(ROLE),
-                source: 500,
-                target,
-            });
-        }
+    }
+    for target in 1000..1000 + targets {
+        ontology.axioms.push(Axiom::ObjectPropertyAssertion {
+            property: ObjectPropertyExpression::ObjectProperty(ROLE),
+            source: 500,
+            target,
+        });
+    }
+    ontology
+}
+
+fn bench_propagated_conjunction(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tableau_propagated_conjunction");
+    for (choices, width, targets) in [
+        (0, 8, 1000),
+        (0, 4, 8000),
+        (0, 8, 8000),
+        (1, 1, 1000),
+        (1, 1, 8000),
+        (1, 8, 1000),
+        (1, 8, 8000),
+        (2, 8, 1000),
+        (2, 8, 8000),
+    ] {
+        let ontology = propagation(targets, width, choices);
         let run = || consistency(black_box(&ontology), Budget::default());
         assert_eq!(run(), Verdict::Satisfiable);
-        group.bench_function(
-            BenchmarkId::new(format!("{width}_conjuncts"), targets),
-            |b| b.iter(run),
-        );
+        let name = match choices {
+            0 => format!("{width}_conjuncts"),
+            1 => format!("choice_{width}"),
+            _ => format!("mixed_{width}"),
+        };
+        group.bench_function(BenchmarkId::new(name, targets), |b| b.iter(run));
     }
     group.finish();
 }

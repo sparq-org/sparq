@@ -82,24 +82,32 @@ snapshot and discharging the failed assumption.
 
 A label is a sorted vector of concept ids. A singleton assertion initially
 needs one slot. When expanding a conjunction, reserve space for its members
-on the first missing conjunct. A separate table keyed by concept id holds
-only nonempty supports. Its absence means every fact at the node is
-unconditional. Inserting an id never changes the keys of existing proofs.
-Once the closure is interned the expression trees can be released, since
-expansion uses only the concept ids and their shapes.
+on the first missing conjunct. The forest interns each distinct nonempty
+set of decision levels once. Rules copy its index when propagating a fact
+and use zero for unconditional facts. The first fact supplies the label's
+common support. Only facts with a different support need a separate
+concept-id entry. On a generated node the filler arrives first, so the
+common support also justifies the incoming edge and every internalised
+GCI. A root's existence and its asserted edges remain unconditional even
+if the first concept propagated into its empty label depends on a choice.
 
-Independent ABox choices can all remain live until acceptance. Each
-choice records the node count, edge count and position in an undo log.
-New nodes and edges append to the forest. A concept added to a node
-present at the latest live choice goes into the log exactly once, on
-first insertion. All such nodes already carry every internalised GCI
-because deterministic saturation precedes each choice.
+A choice saves the lengths of the node, edge, proof and support tables and
+the undo log. Every existing node already carries every internalised GCI
+because deterministic saturation precedes each choice. A node added later
+needs no undo entries until a subsequent choice saves it.
 
-On a jump, remove the logged ids and their supports since the target choice, then drop
-the appended nodes and edges. This also undoes changes made under skipped
-choices. A node added after the most recent choice needs no log entries
-until a later choice saves it. Every earlier snapshot discards that node
-entirely. The work counters remain cumulative.
+For a saved node with an empty label, the first insertion logs a single
+clear. Every later insertion into that label belongs to the same rollback
+as long as the clear lies after the current snapshot. A nested choice
+moves the boundary past the clear, so it logs each newly added concept
+individually. This is also how all other nonempty labels are handled.
+
+On a jump, undo entries in reverse order. Individual removals pop any
+matching support exception, since exceptions append in insertion order.
+A clear discards the entire label and its proof record. Drop the appended
+nodes, edges and proof records, then remove the new support sets from
+both the table and its index. The clash retains its own reference to the
+decision levels for resolving the next arm. Work counters remain cumulative.
 
 ## Bounds and checks
 

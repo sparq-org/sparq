@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 /// The branch points a fact depends on, sorted ascending.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Dep<L>(Option<Rc<[L]>>);
 
 impl<L: Copy + Ord> Dep<L> {
