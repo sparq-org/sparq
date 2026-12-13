@@ -1,0 +1,5 @@
+{
+  "pr": 7481,
+  "date": "2026-12-12",
+  "reason": "The always-compiled capped BGP executor now reuses greedy join steps and bounded RHS hash indexes with per-key posting lists across ASK and LIMIT seed blocks."
+}

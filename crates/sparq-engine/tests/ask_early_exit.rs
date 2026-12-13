@@ -44,7 +44,10 @@
 //! complete multiset).
 
 use sparq_core::Graph;
-use sparq_engine::{ask, ask_with_budget, query, query_with_budget, QueryBudget};
+use sparq_engine::{
+    ask, ask_with_budget, query, query_prepared_with_budget_detailed, query_with_budget, sip_testing,
+    BudgetExceeded, EvaluationCapacity, PreparedQuery, QueryBudget, QueryFailure,
+};
 
 const PFX: &str = "PREFIX : <http://ex/>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
 
@@ -136,7 +139,7 @@ fn ask_union_skips_expensive_right_branch() {
 }
 
 /// Capped-OPTIONAL revert-witness: the over-budget LEFT side is capped at its
-/// first seed block; the (cheap, full) right side never drops a left row.
+/// first seed block. The right side never drops a left row.
 #[test]
 fn ask_optional_caps_expensive_left() {
     let g = budget_witness_graph();
@@ -145,6 +148,696 @@ fn ask_optional_caps_expensive_left() {
     // capped path (fail-closed full evaluation, which correctly trips the budget).
     let body = format!("{{ {EXPENSIVE_JOIN} }} OPTIONAL {{ ?s :name ?n }}");
     assert_budget_witness(&g, &witness_budget(), &body, true);
+}
+
+/// The right join alone exceeds the budget. The OPTIONAL condition also
+/// prevents ASK's exact-count shortcut from answering before the capped arm.
+#[test]
+fn ask_optional_seeds_expensive_right() {
+    let g = budget_witness_graph();
+    let body = format!("?s :name ?n OPTIONAL {{ {EXPENSIVE_JOIN} }}");
+    let budget = witness_budget();
+    assert_budget_witness(&g, &budget, &body, true);
+    let q = format!("{PFX}SELECT ?s ?x ?y WHERE {{ {body} }} LIMIT 3 OFFSET 2");
+    sip_testing::reset_stats();
+    let result = query_with_budget(&g, &q, &budget).unwrap();
+    // Four matches per key. Two keys cover the slice, so skip the others.
+    assert_eq!(sip_testing::stats(), (true, 8, 2));
+    assert_eq!(result.rows.len(), 3);
+    assert!(result.rows.iter().all(|r| r.iter().all(Option::is_some)));
+    // A missing anchor needs no right scan, even with an OPTIONAL condition.
+    let missing = body.replace(":name", ":absent");
+    assert_budget_witness(&g, &budget, &missing, false);
+}
+
+/// Even one key can have more matches than the budget. All matches qualify
+/// here, so the bound scan can stop at the requested slice.
+#[test]
+fn limit_optional_caps_one_large_group() {
+    let mut ttl = String::from(":anchor :name :a ; :wanted 499 .\n");
+    for i in 0..500 {
+        ttl.push_str(&format!(":a :p {i} .\n"));
+    }
+    let g = load(&ttl);
+    let budget = QueryBudget {
+        max_rows: Some(10),
+        ..Default::default()
+    };
+    let q = format!("{PFX}SELECT ?x WHERE {{ :anchor :name ?s OPTIONAL {{ ?s :p ?x }} }}");
+    assert!(query_with_budget(&g, &q, &budget)
+        .unwrap_err()
+        .contains("budget"));
+    let rows = query_with_budget(&g, &format!("{q} LIMIT 3 OFFSET 2"), &budget)
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r[0].is_some()));
+    assert_eq!(
+        rows.iter().collect::<std::collections::HashSet<_>>().len(),
+        3
+    );
+
+    // Either a condition or a second shared column makes an early
+    // cutoff unsafe. Only the last object passes these joins.
+    for rhs in ["?s :p ?x FILTER(?x = ?n)", "?s ?x ?n"] {
+        let q = format!(
+            "{PFX}SELECT ?x WHERE {{ :anchor :name ?s ; :wanted ?n . OPTIONAL {{ {rhs} }} }}"
+        );
+        let full = query(&g, &q).unwrap();
+        assert!(full.rows[0][0].is_some());
+        sip_testing::reset_stats();
+        let limited = query(&g, &format!("{q} LIMIT 1")).unwrap();
+        assert_eq!(sip_testing::stats(), (true, 500, 1), "{q}");
+        assert_eq!(limited.rows, full.rows, "{q}");
+    }
+}
+
+#[test]
+fn capped_optional_probe_keeps_late_matches() {
+    let mut ttl = String::from(":a :ok 11 .\n");
+    for i in 0..100 {
+        ttl.push_str(&format!(":a :name {i} .\n"));
+    }
+    for i in 0..12 {
+        ttl.push_str(&format!(":a :r {i} .\n"));
+    }
+    // Only the last OPTIONAL match survives the enclosing join. Restarting
+    // from the full name scan after a one-row probe exceeds the budget.
+    for extra in ["", ":b :r 0,1,2,3,4,5,6,7,8,9,10,11,12 ."] {
+        // With the extra rows a full right scan would also exceed the budget.
+        let g = load(&format!("{ttl}{extra}"));
+        for tail in [
+            "VALUES ?v { 11 }",
+            ":a :ok ?v",
+            "BIND(?v AS ?w) VALUES ?w { 11 }",
+        ] {
+            let body = format!("?s :name ?n OPTIONAL {{ ?s :r ?v }} {tail}");
+            assert_optional_first(&g, &body, 24, "v", oxrdf::Literal::from(11).into());
+        }
+    }
+}
+
+#[test]
+fn capped_optional_seeds_small_scan_that_exceeds_byte_budget() {
+    // The two-column scan is small in rows, but only the seeded scan
+    // and the single three-column solution fit in the byte budget.
+    let g = load(":a :name 1 ; :r 2 . :b :r 3,4 .");
+    let budget = QueryBudget {
+        max_bytes: Some(3 * std::mem::size_of::<sparq_core::dict::Id>()),
+        ..Default::default()
+    };
+    for tail in ["", "VALUES ?v { 2 }"] {
+        let body = format!("?s :name ?n OPTIONAL {{ ?s :r ?v }} {tail}");
+        let q = format!("{PFX}SELECT ?v WHERE {{ {body} }} LIMIT 1");
+        let result = query_with_budget(&g, &q, &budget).unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![Some(oxrdf::Literal::from(2).into())]]
+        );
+    }
+}
+
+#[test]
+fn capped_optional_stops_after_slice_on_unseeded_right() {
+    // Each key alone can fill the slice. Both complete scans fit the
+    // budget, but materializing every match for the first key does not.
+    let g = load(":a :name 1,2,3 ; :r 4,5,6 . :b :name 1,2,3 ; :r 4,5,6 .");
+    let budget = QueryBudget {
+        max_rows: Some(6),
+        ..Default::default()
+    };
+    for rhs in ["?s :r ?v", "SELECT ?s ?v WHERE { ?s :r ?v }"] {
+        let q = format!("{PFX}SELECT * {{ ?s :name ?n OPTIONAL {{ {rhs} }} }} LIMIT 6");
+        sip_testing::reset_stats();
+        let result = query_with_budget(&g, &q, &budget).unwrap();
+        assert!(!sip_testing::stats().0);
+        assert_eq!(result.rows.len(), 6);
+        assert!(result.rows.iter().flatten().all(Option::is_some));
+    }
+}
+
+#[test]
+fn capped_optional_probe_keeps_left_block_on_fallback() {
+    let mut ttl = String::from(":b :r 1 .\n");
+    for i in 0..3000 {
+        ttl.push_str(&format!(":s{i} :name 1,2 ; :tag 2,3 .\n"));
+    }
+    let g = load(&ttl);
+    // The first block contains a match for VALUES, but its first row
+    // doesn't. The OPTIONAL has no matching key, even with SIP enabled.
+    let body = "?s :name ?n . ?s :tag ?t OPTIONAL { ?s :r ?v } VALUES ?n { 2 }";
+    for enabled in [true, false] {
+        let prev = sip_testing::set_enabled(enabled);
+        assert_optional_first(&g, body, 9_500, "n", oxrdf::Literal::from(2).into());
+        sip_testing::set_enabled(prev);
+    }
+}
+
+#[test]
+fn capped_optional_joins_friends_before_crossing_tags() {
+    let mut ttl = String::from(":root :chosen :a . :f39 :approved true .\n");
+    for i in 0..20 {
+        ttl.push_str(&format!(":a :tag {i} . :b :tag {i} .\n"));
+    }
+    for i in 0..40 {
+        ttl.push_str(&format!(":a :friend :f{i} .\n"));
+    }
+    for i in 0..29 {
+        ttl.push_str(&format!(":other{i} :approved true .\n"));
+    }
+    let g = load(&ttl);
+    // Substituting :a disconnects the tags. Crossing them with approvals
+    // before joining friends would exceed the budget.
+    for rhs in [
+        "?s :tag ?t . ?s :friend ?f . ?f :approved true",
+        "{ ?s :tag ?t } { ?s :friend ?f . ?f :approved true }",
+        "{ ?s :tag ?t . ?s :friend ?f . ?f :approved true FILTER(?t >= 0) } UNION { ?s :missing ?f }",
+    ] {
+        let body = format!(":root :chosen ?s OPTIONAL {{ {rhs} }}");
+        let approved = oxrdf::NamedNode::new("http://ex/f39").unwrap();
+        assert_optional_first(&g, &body, 100, "f", approved.into());
+    }
+}
+
+fn assert_optional_first(g: &Graph, body: &str, max_rows: usize, var: &str, expected: oxrdf::Term) {
+    let budget = QueryBudget {
+        max_rows: Some(max_rows),
+        ..Default::default()
+    };
+    let answer = ask_with_budget(g, &format!("{PFX}ASK {{ {body} }}"), &budget);
+    let q = format!("{PFX}SELECT * WHERE {{ {body} }} LIMIT 1");
+    let result = query_with_budget(g, &q, &budget);
+    assert_eq!(answer, Ok(true), "{body}, LIMIT returned {result:?}");
+    let result = result.unwrap();
+    let col = result.vars.iter().position(|v| v.as_str() == var).unwrap();
+    assert_eq!(result.rows.len(), 1, "{q}");
+    assert_eq!(result.rows[0][col], Some(expected), "{q}");
+}
+
+#[test]
+fn capped_optional_preserves_exists_capture() {
+    let g = load(":b :name 1 ; :p 2 .");
+    // The FILTER reads the outer ?s even though the left scan finds only :b.
+    let select = |slice: &str| {
+        let q = format!(
+            "{PFX}SELECT ?s {{
+                VALUES ?s {{ :a :b }}
+                FILTER EXISTS {{
+                    VALUES ?v {{ 2 }}
+                    MINUS {{
+                        SELECT ?s ?v WHERE {{
+                            ?s :name ?x
+                            OPTIONAL {{
+                                {{ ?s :p ?v FILTER(sameTerm(?s, :b)) }}
+                                ?s :name ?name
+                            }}
+                        }} {slice}
+                    }}
+                }}
+            }}"
+        );
+        query(&g, &q).unwrap().rows
+    };
+    let full = select("");
+    let a = oxrdf::NamedNode::new("http://ex/a").unwrap();
+    assert_eq!(full, vec![vec![Some(oxrdf::Term::NamedNode(a))]]);
+    assert_eq!(select("LIMIT 5"), full);
+}
+
+fn optional_results(
+    g: &Graph,
+    body: &str,
+    limit: usize,
+    budget: &QueryBudget,
+) -> [Result<sparq_engine::QueryResult, QueryFailure>; 2] {
+    [
+        format!("ASK {{ {body} }}"),
+        format!("SELECT * {{ {body} }} LIMIT {limit}"),
+    ]
+    .map(|text| {
+        let q = PreparedQuery::parse(&format!("{PFX}{text}")).unwrap();
+        query_prepared_with_budget_detailed(g, &q, budget)
+    })
+}
+
+fn assert_optional_failure(
+    g: &Graph,
+    body: &str,
+    limit: usize,
+    budget: &QueryBudget,
+    cause: QueryFailure,
+) {
+    let results = optional_results(g, body, limit, budget);
+    for result in &results {
+        assert_eq!(result.as_ref().unwrap_err(), &cause, "{body}: {results:?}");
+    }
+}
+
+fn assert_unsupported(g: &Graph, body: &str, limit: usize, name: &str) {
+    let cause = QueryFailure::Evaluation(format!("unsupported SPARQL function: {name}"));
+    assert_optional_failure(g, body, limit, &QueryBudget::default(), cause);
+}
+
+#[test]
+fn capped_optional_preserves_late_condition_errors() {
+    let g = load(":a :name 1 ; :r 1,2 ; :tag 1,2 .");
+    for enabled in [true, false] {
+        let prev = sip_testing::set_enabled(enabled);
+        for body in [
+            "?s :name ?n OPTIONAL { ?s :r ?v FILTER(?v = 1 || :isValid(?v)) }",
+            // The second left row is in the same block as the first.
+            "?s :name ?n ; :tag ?t OPTIONAL { ?s :r ?v FILTER(?t = 1 || :isValid(?v)) }",
+            // The outer condition needs the second row of the inner OPTIONAL.
+            "?s :name ?n OPTIONAL { ?s :r ?v }
+             OPTIONAL { ?s :name ?m FILTER(?v = 1 || :isValid(?v)) }",
+        ] {
+            assert_unsupported(&g, body, 1, "Custom(http://ex/isValid)");
+        }
+        sip_testing::set_enabled(prev);
+    }
+}
+
+#[test]
+fn capped_optional_preserves_late_bind_errors() {
+    // Cross the single-scan threshold as well as exercising the small scan.
+    for extra in ["", ":b :r 1,2,3,4,5,6,7 ."] {
+        let g = load(&format!(":a :name 1 ; :r 1,2 . {extra}"));
+        let body =
+            "?s :name ?n OPTIONAL { ?s :r ?v } BIND(IF(?v = 1, true, :isValid(?v)) AS ?keep)";
+        assert_unsupported(&g, body, 1, "Custom(http://ex/isValid)");
+    }
+}
+
+#[cfg(feature = "service-local")]
+#[test]
+fn capped_optional_preserves_late_service_errors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let g = load(":a :name 1 ; :r 1,2 .");
+    let mut services = sparq_engine::LocalServiceRegistry::new();
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    services.register("http://ex/lookup", move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+        Err("catalog unavailable".into())
+    });
+    let body = "?s :name ?n OPTIONAL { ?s :r ?v FILTER(?v = 1 ||
+        EXISTS { SERVICE :lookup { ?sku :version ?v } }) }";
+    let budget = QueryBudget::default();
+    sparq_engine::with_local_services(&services, || {
+        assert_optional_failure(
+            &g,
+            body,
+            1,
+            &budget,
+            QueryFailure::Evaluation("catalog unavailable".into()),
+        );
+        let silent = body.replace("SERVICE", "SERVICE SILENT");
+        calls.store(0, Ordering::Relaxed);
+        for result in optional_results(&g, &silent, 1, &budget) {
+            assert_eq!(result.unwrap().rows.len(), 1);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    });
+}
+
+#[test]
+fn capped_optional_checks_builtin_availability_on_other_keys() {
+    let g = load(":root :chosen :a . :b :name 'yes' . :a :category :thing .");
+    for (expr, function, available) in [
+        ("REGEX(STR(?n), 'yes')", "Regex", cfg!(feature = "regex")),
+        (
+            "STRLEN(REPLACE(STR(?n), 'y', 'Y')) > 0",
+            "Replace",
+            cfg!(feature = "regex"),
+        ),
+        (
+            "STRLEN(SHA256(STR(?n))) > 0",
+            "Sha256",
+            cfg!(feature = "digest"),
+        ),
+    ] {
+        let body = format!(
+            ":root :chosen ?s OPTIONAL {{
+            {{ ?s :name ?n FILTER({expr}) }} UNION {{ ?s :category ?v }}
+        }}"
+        );
+        // The LIMIT exceeds the full bag. Only seeding could hide an error on :b.
+        if available {
+            sip_testing::reset_stats();
+            for result in optional_results(&g, &body, 10, &QueryBudget::default()) {
+                assert_eq!(result.unwrap().rows.len(), 1);
+            }
+            assert!(sip_testing::stats().0, "{body}");
+        } else {
+            assert_unsupported(&g, &body, 10, function);
+        }
+    }
+}
+
+fn assert_optional_left_budget(budget: QueryBudget, cause: BudgetExceeded) {
+    let g = load(
+        ":a :name 1,2 ; :tag 3,4 .
+        :doc :title 'title'@en ; :supported 'en','fr','de','it','es','nl' .",
+    );
+    // The last VALUES batch grows the left block from 18 to 24 rows of four IDs.
+    let body = "?s :name ?n ; :tag ?t . VALUES ?lang { 'en' 'fr' 'de' 'it' 'es' 'nl' }
+        OPTIONAL { :doc :title ?v FILTER(LANG(?v) = ?lang) }";
+    for enabled in [true, false] {
+        let prev = sip_testing::set_enabled(enabled);
+        assert_optional_failure(&g, body, 1, &budget, QueryFailure::Budget(cause));
+        sip_testing::set_enabled(prev);
+    }
+}
+
+#[test]
+fn capped_optional_charges_left_rows_before_truncation() {
+    assert_optional_left_budget(
+        QueryBudget {
+            max_rows: Some(18),
+            ..Default::default()
+        },
+        BudgetExceeded::Rows,
+    );
+}
+
+#[test]
+fn capped_optional_charges_left_bytes_before_truncation() {
+    // The larger limit isolates the width check from a single-ID row estimate.
+    for ids in [18, 24 * 4 - 1] {
+        assert_optional_left_budget(
+            QueryBudget {
+                max_bytes: Some(ids * std::mem::size_of::<sparq_core::dict::Id>()),
+                ..Default::default()
+            },
+            BudgetExceeded::Bytes,
+        );
+    }
+}
+
+#[test]
+fn capped_optional_skips_key_groups_for_unseeded_scan_under_budget() {
+    let g = load(":root :chosen :a . :a :name 1 ; :tag 2 . :doc :title 3 .");
+    // The title scan cannot use ?s. The remaining scans are independent
+    // after substitution, so the component check alone would allow SIP.
+    let body = ":root :chosen ?s OPTIONAL { ?s :name ?n ; :tag ?t . :doc :title ?v }";
+    let full = query(&g, &format!("{PFX}SELECT * {{ {body} }}")).unwrap();
+    assert_eq!(full.rows.len(), 1);
+    for (max_rows, seeded) in [(Some(4), false), (None, true)] {
+        let budget = QueryBudget {
+            max_rows,
+            ..Default::default()
+        };
+        sip_testing::reset_stats();
+        let [ask, select] = optional_results(&g, body, 1, &budget);
+        assert_eq!(ask.unwrap().rows.len(), 1);
+        assert_eq!(select.unwrap().rows, full.rows);
+        assert_eq!(sip_testing::stats().0, seeded);
+    }
+}
+
+#[test]
+fn capped_optional_keeps_selective_chain_under_budget() {
+    let mut ttl = String::from(":root :chosen :a . :t0_0 :approved true .\n");
+    for i in 0..20 {
+        ttl.push_str(&format!(":a :friend :f{i} . :b :friend :other{i} .\n"));
+        for j in 0..20 {
+            ttl.push_str(&format!(":f{i} :likes :t{i}_{j} .\n"));
+        }
+    }
+    for i in 0..29 {
+        ttl.push_str(&format!(":unrelated{i} :approved true .\n"));
+    }
+    let g = load(&ttl);
+    // Binding ?s makes friends cheaper than approvals. Starting there expands
+    // all likes before the one selective item can restrict the join.
+    for rhs in [
+        "?s :friend ?f . ?f :likes ?t . ?t :approved true",
+        "{ ?s :friend ?f } { ?f :likes ?t . ?t :approved true }",
+        // UNION bypasses the plain BGP check. Its first branch still
+        // needs the original order, even under a nested FILTER.
+        "{ ?s :friend ?f . ?f :likes ?t . ?t :approved true FILTER(isIRI(?f)) }
+         UNION { ?s :missing ?t }",
+    ] {
+        let body = format!(":root :chosen ?s OPTIONAL {{ {rhs} }}");
+        for budget in [
+            QueryBudget {
+                max_rows: Some(100),
+                ..Default::default()
+            },
+            QueryBudget {
+                max_bytes: Some(200 * std::mem::size_of::<sparq_core::dict::Id>()),
+                ..Default::default()
+            },
+        ] {
+            #[cfg(feature = "dp-planner")]
+            let [ask, select] =
+                sparq_engine::without_dp_planner(|| optional_results(&g, &body, 1, &budget));
+            #[cfg(not(feature = "dp-planner"))]
+            let [ask, select] = optional_results(&g, &body, 1, &budget);
+            assert_eq!(ask.unwrap().rows.len(), 1);
+            let result = select.unwrap();
+            assert_eq!(result.rows.len(), 1);
+            for (var, iri) in [("f", "http://ex/f0"), ("t", "http://ex/t0_0")] {
+                let col = result.vars.iter().position(|v| v.as_str() == var).unwrap();
+                assert_eq!(
+                    result.rows[0][col],
+                    Some(oxrdf::NamedNode::new(iri).unwrap().into())
+                );
+            }
+        }
+    }
+}
+
+fn assert_optional_capacity(g: &Graph, body: &str, budget: QueryBudget, cause: EvaluationCapacity) {
+    assert_optional_failure(g, body, 2, &budget, QueryFailure::Capacity(cause));
+}
+
+#[test]
+fn capped_optional_checks_numeric_capacity_on_other_keys() {
+    let g = load(":c :tag :a . :a :p 2 . :b :p 9223372036854775807 .");
+    assert_optional_capacity(
+        &g,
+        ":c :tag ?s OPTIONAL { { ?s :p ?v FILTER(?v + 1 > 0) } UNION { ?s :nothing ?z } }",
+        QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        },
+        EvaluationCapacity::NumericRepresentation,
+    );
+}
+
+#[test]
+fn capped_optional_checks_temporal_capacity_on_other_keys() {
+    let g = load(
+        r#"@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+           :c :tag :a . :a :p "2000-01-01"^^xsd:date . :b :p "3000-01-01"^^xsd:date ."#,
+    );
+    assert_optional_capacity(
+        &g,
+        ":c :tag ?s OPTIONAL { { ?s :p ?v FILTER(YEAR(?v) > 0) } UNION { ?s :nothing ?z } }",
+        QueryBudget {
+            temporal_year_range: Some((1900, 2100)),
+            ..Default::default()
+        },
+        EvaluationCapacity::TemporalYear,
+    );
+}
+
+#[test]
+fn capped_optional_checks_condition_before_trimming_left_block() {
+    // The left join chain returns a whole block. The condition on its last
+    // row must still run even when earlier matches already fill the slice.
+    let g = load(
+        ":a :name 1 ; :tag 1 ; :p 2 . :b :name 2 ; :tag 2 ; :p 3 .
+         :c :name 3 ; :tag 3 ; :p 9223372036854775807 .",
+    );
+    assert_optional_capacity(
+        &g,
+        "?s :name ?n ; :tag ?t OPTIONAL { ?s :p ?v FILTER(?v + 1 > 0) }",
+        QueryBudget {
+            strict_numeric_capacity: true,
+            ..Default::default()
+        },
+        EvaluationCapacity::NumericRepresentation,
+    );
+}
+
+// Both child scans fit. The joined prefix has three columns, even
+// though projection and slicing leave just one cell in the result.
+fn assert_optional_group_budget(offset: usize, budget: QueryBudget, cause: BudgetExceeded) {
+    let g = load(":a :name 1 ; :p 1,2,3,4,5 . :b :name 2 ; :p 1,2,3,4,5 . :c :p 1,2,3,4,5,6,7 .");
+    let cap = offset + 1;
+    let exact = QueryBudget {
+        max_rows: Some(cap),
+        max_bytes: Some(cap * 3 * std::mem::size_of::<sparq_core::dict::Id>()),
+        ..Default::default()
+    };
+    // The condition forces a complete scan for each key. The join must
+    // still stop partway through the second group at the exact budget.
+    for condition in ["", "FILTER(?x > 0)"] {
+        let q = PreparedQuery::parse(&format!(
+            "{PFX}SELECT ?x WHERE {{ ?s :name ?n OPTIONAL {{ ?s :p ?x {condition} }} }} LIMIT 1 OFFSET {offset}"
+        )).unwrap();
+        assert_eq!(
+            query_prepared_with_budget_detailed(&g, &q, &budget).unwrap_err(),
+            QueryFailure::Budget(cause)
+        );
+        let result = query_prepared_with_budget_detailed(&g, &q, &exact).unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert!(result.rows[0][0].is_some());
+    }
+}
+
+#[test]
+fn capped_optional_charges_accumulated_rows() {
+    let budget = QueryBudget {
+        max_rows: Some(5),
+        ..Default::default()
+    };
+    assert_optional_group_budget(7, budget, BudgetExceeded::Rows);
+}
+
+#[test]
+fn capped_optional_charges_accumulated_bytes() {
+    for (offset, ids) in [(7, 5 * 3), (4, 5 * 3 - 1)] {
+        let budget = QueryBudget {
+            max_bytes: Some(ids * std::mem::size_of::<sparq_core::dict::Id>()),
+            ..Default::default()
+        };
+        assert_optional_group_budget(offset, budget, BudgetExceeded::Bytes);
+    }
+}
+
+#[test]
+fn capped_optional_stops_within_repeated_key() {
+    let mut ttl = String::from(":a :name 0,1,2,3,4,5,6,7,8,9 .\n");
+    for i in 0..81 {
+        ttl.push_str(&format!(":a :r {i} .\n"));
+    }
+    let g = load(&ttl);
+    let q = format!("{PFX}SELECT ?n ?x WHERE {{ ?s :name ?n OPTIONAL {{ ?s :r ?x }} }} LIMIT 10");
+    let budget = QueryBudget {
+        max_rows: Some(81),
+        ..Default::default()
+    };
+    sip_testing::reset_stats();
+    let rows = query_with_budget(&g, &q, &budget).unwrap().rows;
+    assert_eq!(sip_testing::stats(), (true, 10, 1));
+    assert_eq!(rows.len(), 10);
+    assert!(rows.iter().all(|row| row.iter().all(Option::is_some)));
+    assert_eq!(
+        rows.iter().collect::<std::collections::HashSet<_>>().len(),
+        10
+    );
+}
+
+#[test]
+fn capped_optional_stops_within_residual_keys() {
+    // One residual literal key uses sort-merge, two use the hash table.
+    // Only matches satisfying the OPTIONAL condition fill the cap.
+    let mut ttl = String::from(":a :name 0,1,2,3,4,5,6,7,8,9 ; :key 0,1 .");
+    for i in 0..20 {
+        ttl.push_str(&format!(":a :r {i} .\n"));
+    }
+    let g = load(&ttl);
+    for (keys, count) in [("?k", 40), ("?k, ?m", 80)] {
+        let q = format!(
+            "{PFX}SELECT ?n ?x WHERE {{
+                ?s :name ?n BIND(IF(?n < 5, 0, 1) AS ?k) BIND(0 AS ?m)
+                OPTIONAL {{ ?s :key {keys} ; :r ?x FILTER(?x >= 10) }}
+            }} LIMIT 10"
+        );
+        let budget = QueryBudget {
+            max_rows: Some(count),
+            ..Default::default()
+        };
+        sip_testing::reset_stats();
+        let rows = query_with_budget(&g, &q, &budget).unwrap().rows;
+        assert_eq!(sip_testing::stats(), (true, count, 1));
+        let values: std::collections::HashSet<_> = rows.iter().map(|row| row[1].clone()).collect();
+        assert_eq!(rows.len(), 10);
+        assert_eq!(
+            values,
+            (10..20)
+                .map(|v| Some(oxrdf::Term::Literal(v.into())))
+                .collect()
+        );
+    }
+}
+
+/// If a UNION branch omits the join key, its rows match every left
+/// key. Check that SIP declines this case and accepts a control where
+/// both branches bind the key.
+#[test]
+fn capped_optional_declines_uncertain_key() {
+    let g = load(":a :name 1 ; :p 2 . :b :name 3 . :c :q 4 .");
+    for (branch, fired, count) in [("?s :q ?y", true, 2), ("?t :q ?y", false, 3)] {
+        let q = format!(
+            "{PFX}SELECT ?s ?x ?y WHERE {{ ?s :name ?n OPTIONAL {{ {{ ?s :p ?x }} UNION {{ {branch} }} }} }}"
+        );
+        let full = query(&g, &q).unwrap();
+        assert_eq!(full.rows.len(), count);
+        sip_testing::reset_stats();
+        let limited = query(&g, &format!("{q} LIMIT 10")).unwrap();
+        assert_eq!(sip_testing::stats().0, fired, "{q}");
+        assert_eq!(limited.rows, full.rows, "{q}");
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(48))]
+
+    // Repeated left keys, duplicate right rows, a residual shared literal,
+    // and a condition that can reject every match for just one left row.
+    #[test]
+    fn capped_optional_matches_uncapped_bag(
+        edges in proptest::collection::vec((0..6u8, 0..4u8, 0..6u8), 0..40),
+        limit in 1..15usize,
+        offset in 0..8usize,
+    ) {
+        let mut ttl = String::from(":s0 :left 0, 1 . :s1 :left 2 . :s0 :right 0 . :s0 :value 2 .\n");
+        for (s, k, v) in edges {
+            ttl.push_str(&format!(":s{s} :left {k} ; :right {v} ; :value {v} .\n"));
+        }
+        // Keep the single-pattern scan above the bind-join crossover.
+        for i in 0..200 {
+            ttl.push_str(&format!(":other{i} :value 0 .\n"));
+        }
+        let g = load(&ttl);
+        for (rhs, correlated) in [
+            ("?s :value ?v", true),
+            ("{ ?s :value ?v } UNION { ?s :value ?v } FILTER(?v > ?k)", true),
+            ("?s :right ?k . ?s :value ?v", true),
+            // After seeding, respectively independent scans, one connected
+            // component, and a scan disconnected from a remaining join.
+            ("?s :right ?k . ?s :value ?v . ?s :left ?n", true),
+            ("?s :right ?k . ?t :right ?k . ?t :value ?v", true),
+            ("?s :right ?k . ?t :right ?k . ?s :value ?v", false),
+            (":s0 :value ?v", false),
+            ("?s :absent ?v", false),
+        ] {
+            let q = format!("{PFX}SELECT ?s ?k ?v WHERE {{ ?s :left ?k OPTIONAL {{ {rhs} }} }}");
+            let prev = sip_testing::set_enabled(false);
+            let full = query(&g, &q).unwrap();
+            sip_testing::set_enabled(prev);
+            // With no ordering, a slice can choose any sub-bag of the
+            // correct size. Removing each occurrence checks multiplicity.
+            for (n, start) in [(limit, offset), (full.rows.len() + 1, 0)] {
+                sip_testing::reset_stats();
+                let got = query(&g, &format!("{q} LIMIT {n} OFFSET {start}")).unwrap();
+                assert_eq!(sip_testing::stats().0, correlated, "{q}");
+                assert_eq!(got.vars, full.vars);
+                assert_eq!(got.rows.len(), n.min(full.rows.len().saturating_sub(start)));
+                let mut remaining = full.rows.clone();
+                for row in got.rows {
+                    let pos = remaining.iter().position(|r| *r == row)
+                        .unwrap_or_else(|| panic!("excess row {row:?} for {q}"));
+                    remaining.swap_remove(pos);
+                }
+            }
+        }
+    }
 }
 
 // ---- late residual FILTER ------------------------------------------------------

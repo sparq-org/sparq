@@ -140,6 +140,32 @@ fn local_bound_and_unbound_union_columns_keep_their_domains() {
 }
 
 #[test]
+fn captured_distinct_projection_is_restricted_at_its_scope_boundary() {
+    assert_eq!(
+        rows(
+            "SELECT ?s { VALUES (?s ?hidden) {(ex:a ex:b) (ex:b ex:b)}
+              FILTER EXISTS {
+                {SELECT DISTINCT ?s {?s ex:score 10 FILTER(!BOUND(?hidden))}}
+                MINUS {?s ex:score 10}
+              }
+            }"
+        ),
+        iris(&["a"])
+    );
+    assert_eq!(
+        rows(
+            "SELECT ?s {VALUES ?s {ex:fresh ex:other}
+              FILTER EXISTS {
+                {SELECT DISTINCT ?s {VALUES ?s {ex:fresh}}}
+                MINUS {?s ex:score 10}
+              }
+            }"
+        ),
+        iris(&["fresh"])
+    );
+}
+
+#[test]
 fn undefined_capture_shapes_retain_native_practical_behavior() {
     // These are native compatibility controls, not Recommendation expectations.
     let graph = Graph::load_str("_:a <http://example.org/score> 10 .", "turtle").unwrap();
@@ -147,6 +173,17 @@ fn undefined_capture_shapes_retain_native_practical_behavior() {
     assert!(query(&graph, text).unwrap().rows.is_empty());
     assert!(rows("SELECT ?s {VALUES ?s {ex:a} FILTER EXISTS {?s ex:score ?m FILTER(BOUND(?s)) MINUS {?s ex:score ?z}}}").is_empty());
     assert!(rows("SELECT ?s {VALUES ?s {ex:a} FILTER EXISTS { {SELECT ?s ?m {?s ex:score ?m}} MINUS {?s ex:score ?z}}}").is_empty());
+    assert_eq!(
+        rows(
+            "SELECT ?s {VALUES ?s {ex:a}
+              FILTER EXISTS {
+                {SELECT DISTINCT ?s {VALUES ?s {UNDEF}}}
+                MINUS {?s ex:score ?z}
+              }
+            }"
+        ),
+        iris(&["a"])
+    );
 }
 
 #[test]

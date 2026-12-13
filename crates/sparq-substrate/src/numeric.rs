@@ -2395,20 +2395,10 @@ mod tests {
         }
     }
 
-    /// (sq-9781x / sq-74oy4 / sq-6b1lj) TRUE cross-seam differential: the sparq-core
-    /// numeric-value CACHE acceptance (`sparq_core::numeric_cache_value` — the EXACT acceptance
-    /// `numerics_of`/`numeric_of`/`dictspill` compute, NOT a re-implementation, so this is not
-    /// circular) vs the datatype-AWARE evaluator `as_numeric` (`Num::of_literal`, which decides
-    /// `values_equal`). As of sq-6b1lj the cache is DATATYPE-AWARE, so the two seams AGREE for
-    /// every case: a lexical ill-formed FOR its datatype (`"1.5"^^xsd:integer`,
-    /// `"1E2"^^xsd:decimal`, an i128-overflow decimal) MISSES the cache exactly as `of_literal`
-    /// type-errors it. This test now pins that agreement: any NEW divergence — the cache
-    /// admitting a lexical `of_literal` rejects, or rejecting one it accepts — fails here.
+    /// Compare the core conversion with the arithmetic tower. The cache has
+    /// stricter admission rules for NaN and decimals without a safe round trip.
     #[test]
     fn cache_f64_seam_vs_as_numeric_differential() {
-        // (lexical, datatype). Post sq-6b1lj the cache acceptance ⟺ `Num::of_literal` acceptance
-        // (modulo the genuine-NaN-double sentinel, which both treat as a cache miss), so EVERY
-        // case must AGREE — the divergence surface is closed.
         let cases: &[(&str, oxrdf::NamedNodeRef<'_>)] = &[
             // ---- both accept (well-formed for datatype), same f64 image ----
             ("42", xsd::INTEGER),
@@ -2443,36 +2433,19 @@ mod tests {
             ("9999999999999999999999999999999999999999", xsd::INTEGER),
             // 39-digit integer that FITS i128 (i128::MAX ~1.7e38): both ACCEPT (large int).
             ("123456789012345678901234567890123456789", xsd::INTEGER),
+            ("-170141183460469231731687303715884105728", xsd::INTEGER),
+            ("170141183460469231731687303715884105728", xsd::INTEGER),
         ];
         for (lex, dt) in cases {
-            // CACHE seam: the ACTUAL cache acceptance (public wrapper over the fn `numerics_of`/
-            // `numeric_of`/`dictspill` call). NaN-double folds to `None` (cache-miss sentinel).
-            let cache_hit = sparq_core::numeric_cache_value(lex, dt.as_str()).is_some();
-            // EVALUATOR seam: datatype-aware acceptance (NaN-double excluded symmetrically —
-            // it is "accepted" as a term but is the cache's not-cached sentinel).
-            let eval_accepts = matches!(as_numeric(&typed(lex, *dt)), Some(n) if !n.f64().is_nan());
-            assert_eq!(
-                cache_hit, eval_accepts,
-                "cache seam vs as_numeric MUST agree for {:?}^^{:?}: cache_hit={} eval_accepts={}. \
-                 The datatype-aware cache (sq-6b1lj) means cache acceptance ⟺ of_literal acceptance; \
-                 a mismatch is a regression of that invariant.",
-                lex, dt.as_str(), cache_hit, eval_accepts
-            );
-            // Where BOTH accept, the f64 images MUST be VALUE-equal (the cache stores that f64).
-            // Compared by `==` not bits: `"-0"^^xsd:integer` caches `parse_xsd_f64("-0") = -0.0`
-            // while `of_literal` yields `Int(0).f64() = +0.0` — the SAME value (`-0.0 == 0.0`),
-            // and every consumer canonicalises signed zero (the `JKey::Num` path folds `-0.0`
-            // into `+0.0`) or compares by value. That signed-zero bit-difference is the only
-            // permitted one; any real value drift still fails here.
-            if cache_hit && eval_accepts {
-                let cache_f64 = sparq_core::numeric_cache_value(lex, dt.as_str()).unwrap();
-                let eval_f64 = as_numeric(&typed(lex, *dt)).unwrap().f64();
-                assert!(
-                    cache_f64 == eval_f64 || (cache_f64 == 0.0 && eval_f64 == 0.0),
-                    "f64 image mismatch for {:?}^^{:?}: cache={} eval={}",
-                    lex, dt.as_str(), cache_f64, eval_f64
-                );
-            }
+            let expected = as_numeric(&typed(lex, *dt)).map(Num::f64);
+            assert_eq!(sparq_core::numeric_literal_f64(lex, dt.as_str()), expected, "{lex}^^{dt}");
+            assert_eq!(sparq_core::numeric_cache_value(lex, dt.as_str()), expected, "{lex}^^{dt}");
+        }
+        for lexical in ["1.000000000000000001", "-1.70141183460469231731687303715884105728"] {
+            let expected = as_numeric(&typed(lexical, xsd::DECIMAL)).unwrap().f64();
+            let dt = xsd::DECIMAL.as_str();
+            assert_eq!(sparq_core::numeric_literal_f64(lexical, dt), Some(expected));
+            assert_eq!(sparq_core::numeric_cache_value(lexical, dt), None);
         }
     }
 

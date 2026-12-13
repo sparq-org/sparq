@@ -120,10 +120,17 @@ fn log_entries_are_synced_before_first_append_returns() {
             _ => {
                 root.compact().unwrap();
                 drop(root);
-                if replacement == "fresh" {
-                    for slot in [path.clone(), path.join("named/0")] {
-                        for log in ["wal.log", "txn.log"] {
-                            std::fs::remove_file(slot.join(log)).unwrap();
+                for slot in [path.clone(), path.join("named/0")] {
+                    for log in ["wal.log", "txn.log"] {
+                        let log = slot.join(log);
+                        if replacement == "fresh" {
+                            if let Err(e) = std::fs::remove_file(log) {
+                                assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+                            }
+                        } else {
+                            // Packed children open their logs lazily. Exercise
+                            // reopening when empty log entries already exist too.
+                            std::fs::write(log, []).unwrap();
                         }
                     }
                 }
@@ -1045,11 +1052,14 @@ fn wal_truncation_error_freezes_root_and_children() {
         let tmp = tempdir().unwrap();
         let path = tmp.path().join("store");
         let mut root = store(&path, children);
+        // Migrate any full child first so the next compaction only truncates logs.
+        root.compact().unwrap();
         let target = if child {
             path.join("named/0")
         } else {
             path.clone()
         };
+        std::fs::write(target.join("wal.log"), []).unwrap();
         fault::fail_when(move |step, p| step == "wal-truncate" && p == target);
         assert!(root.compact().is_err());
         assert_eq!(fault::disarm(), 1);

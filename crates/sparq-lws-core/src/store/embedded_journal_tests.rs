@@ -21,15 +21,16 @@ struct Directory(std::path::PathBuf);
 
 impl Directory {
     fn empty() -> Self {
+        Self::saved(&Graph::load_str("", "ntriples").unwrap())
+    }
+
+    fn saved(graph: &Graph) -> Self {
         let dir = Self(std::env::temp_dir().join(format!(
             "lws-journal-{}-{}",
             std::process::id(),
             next_nonce()
         )));
-        Graph::load_str("", "ntriples")
-            .unwrap()
-            .save(&dir.0)
-            .unwrap();
+        graph.save(&dir.0).unwrap();
         dir
     }
 
@@ -1207,6 +1208,37 @@ fn lws_builder_effects_match_full_forks() {
 }
 
 #[tokio::test]
+async fn durable_child_creation_does_not_fork_the_container() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    client.put_meta(PARENT, meta("container")).await.unwrap();
+    let sibling = "https://pod.example/c/sibling";
+    client.create_child(PARENT, sibling, meta("sibling")).await.unwrap();
+    client
+        .dispatch(|_| {
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    client.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    client
+        .dispatch(|_| {
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(client);
+    let reopened = dir.open();
+    assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("child"));
+    assert_eq!(reopened.get_meta(sibling).await.unwrap(), meta("sibling"));
+    let mut children = reopened.list_children(PARENT).await.unwrap();
+    children.sort_unstable();
+    assert_eq!(children, [CHILD, sibling]);
+}
+
+#[tokio::test]
 async fn durable_single_resource_commit_forks_only_named_slots() {
     let dir = Directory(std::env::temp_dir().join(format!(
         "lws-scoped-fork-{}-{}",
@@ -1369,6 +1401,168 @@ async fn resource_removal_preserves_unrelated_graph_files() {
     }
 }
 
+// The global listing queries the RDF records independently of the actor's name index.
+async fn assert_version_index(c: &EmbeddedSparqClient) {
+    let indexed = c
+        .actor
+        .call(|g| Ok(g.version_members.clone()))
+        .await
+        .unwrap();
+    let all = c.versions(None).await.unwrap();
+    assert_eq!(indexed, all.into_iter().map(|entry| entry.member).collect());
+}
+
+// A saved dataset can contain multiple graph slots for one member IRI.
+fn duplicate_version_snapshot() -> (Directory, String) {
+    let member = format!("{}shared", crate::store::history::version_dir(CHILD));
+    let name = oxrdf::NamedNode::new(&member).unwrap();
+    let mut snapshot = Graph::new();
+    for order in 1..=2 {
+        let record = format!(
+            r#"@prefix pss: <urn:pss:index#> .
+               pss:record pss:original "{CHILD}" ; pss:commitOrder "{order}" ;
+                   pss:contentType "text/plain" ; pss:blobKey "key-{order}" ; pss:etag "tag-{order}" ."#
+        );
+        let graph = Graph::load_str(&record, "turtle").unwrap();
+        snapshot.add_named(name.clone().into(), graph).unwrap();
+    }
+    (Directory::saved(&snapshot), member)
+}
+
+#[tokio::test]
+async fn pruning_duplicate_version_keeps_survivor_until_permanent_delete() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    let (dir, _) = duplicate_version_snapshot();
+    let c = dir.open();
+    c.put_meta(CHILD, meta("key-3")).await.unwrap();
+    let pruned = c
+        .replace_meta_retaining(
+            CHILD,
+            meta("live"),
+            &format!("{}new", version_dir(CHILD)),
+            VersionFields {
+                original: CHILD.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned, ["key-1"]);
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(entries, c.versions(None).await.unwrap());
+
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_eq!(retired.live_key.as_deref(), Some("live"));
+    assert_eq!(retired.version_keys, ["key-2", "key-3"]);
+    assert!(c.versions(None).await.unwrap().is_empty());
+    assert_version_index(&c).await;
+    drop(c);
+
+    let reopened = dir.open();
+    assert!(!reopened.exists(CHILD).await.unwrap());
+    assert!(reopened.versions(Some(CHILD)).await.unwrap().is_empty());
+    assert!(reopened.versions(None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_duplicate_version_directly_refreshes_the_member_name() {
+    for expiry in [true, false] {
+        let (dir, member) = duplicate_version_snapshot();
+        let c = dir.open();
+        if expiry {
+            c.delete_meta(&member).await.unwrap();
+        } else {
+            let retired = c.delete_resource_retiring(&member, None).await.unwrap();
+            assert_eq!(retired.live_key.as_deref(), Some("key-1"));
+        }
+        let entries = c.versions(Some(CHILD)).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].meta.blob_key, "key-2");
+        assert_eq!(entries, c.versions(None).await.unwrap());
+
+        let last = c.delete_resource_retiring(&member, None).await.unwrap();
+        assert_eq!(last.live_key.as_deref(), Some("key-2"));
+        assert!(c.versions(None).await.unwrap().is_empty());
+        assert_version_index(&c).await;
+    }
+}
+
+#[tokio::test]
+async fn versioned_put_queries_only_the_target_container() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    async fn put(c: &EmbeddedSparqClient, iri: &str, state: usize) -> Vec<String> {
+        c.replace_meta_retaining(
+            iri,
+            meta(&format!("{iri}-{state}")),
+            &format!("{}{}", version_dir(iri), 10 - state),
+            VersionFields {
+                original: iri.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn assert_selection(c: &EmbeddedSparqClient, members: usize) {
+        use history_ops::{CANDIDATE_NAMES, RECORD_GRAPHS};
+
+        let (names, graphs) = c
+            .actor
+            .call(|_| Ok((CANDIDATE_NAMES.take(), RECORD_GRAPHS.take())))
+            .await
+            .unwrap();
+        assert_eq!(graphs, members);
+        assert!(
+            (members..=members + 1).contains(&names),
+            "examined {names} names for a directory of size {members}"
+        );
+    }
+
+    let dir = Directory::empty();
+    let c = dir.open();
+    for i in 0..12 {
+        let iri = format!("{CHILD}-{i}");
+        for state in 0..3 {
+            put(&c, &iri, state).await;
+        }
+    }
+    put(&c, CHILD, 0).await;
+    put(&c, CHILD, 1).await;
+    drop(c);
+
+    // Include records loaded from the journal and newly inserted and pruned members.
+    let c = dir.open();
+    assert!(put(&c, CHILD, 2).await.is_empty());
+    assert_selection(&c, 1).await;
+    for state in 3..=5 {
+        assert_eq!(
+            put(&c, CHILD, state).await,
+            [format!("{CHILD}-{}", state - 3)]
+        );
+        assert_selection(&c, 2).await;
+    }
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_selection(&c, 2).await;
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [4, 5]);
+    assert!(c.versions(Some(PARENT)).await.unwrap().is_empty());
+    assert_selection(&c, 0).await;
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_selection(&c, 2).await;
+    assert_eq!(
+        retired.version_keys,
+        [format!("{CHILD}-3"), format!("{CHILD}-4")]
+    );
+    let unrelated = c.versions(None).await.unwrap();
+    assert_eq!(unrelated.len(), 24);
+    assert_version_index(&c).await;
+    // Expiry drops individual members through delete_meta.
+    c.delete_meta(&unrelated[0].member).await.unwrap();
+    assert_version_index(&c).await;
+}
+
 #[tokio::test]
 async fn history_primitives_recover_whole_transactions() {
     use crate::store::history::{version_dir, TrashFields, VersionFields, TRASH};
@@ -1456,6 +1650,11 @@ async fn history_primitives_recover_whole_transactions() {
                 _ => unreachable!(),
             };
             assert_eq!(result.is_ok(), failure.is_none());
+            if failure != Some(true) {
+                // A rejected commit leaves the actor usable. Check before reopening
+                // so a rebuild cannot hide an uncommitted change to the index.
+                assert_version_index(&c).await;
+            }
             drop(c);
             let recovered = dir.open();
             let restored_target = if operation.starts_with("restore") {

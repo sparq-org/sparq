@@ -72,15 +72,15 @@ The `geof::*` / `geof::lex::*` plain-Rust API and the R-tree `GeoIndex`
 - **CRS handling** — CRS84 (default) / EPSG:4326 (axis-order normalised); other CRS IRIs
   carried verbatim (relations valid within one CRS); opt-in CRS84 reprojection (pure-Rust
   proj4rs): a curated EPSG table (`reproject`) or the full EPSG registry (`epsg_full`).
-- **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment runs through
-  the GENERIC `sparq-reason` closure (no geo-specific reasoner). The OGC query-rewrite
-  extension (`/conf/query-rewrite-extension`) — topology PROPERTY forms like
-  `?f geo:sfWithin ?region` — is the **opt-in `geosparql_rewrite` feature** (OFF by
-  default): a dedicated [`geosparql_rewrite`](src/rewrite.rs) entry point expands them to
-  a default-geometry resolution + matching `geof:` FILTER. The standard `sparq_engine`
-  entry points stay W3C-conformant and untouched (a `geo:sfWithin` triple matches only
-  asserted triples there), so default SPARQL semantics never change. A conformance
-  ratchet pins the measured property-form pass count (`ogc_query_rewrite_ratchet`).
+- **RDFS/OWL entailment + query rewrite** — GeoSPARQL ontology entailment uses the
+  generic `sparq-reason` closure. The **opt-in `geosparql_rewrite` feature** enables
+  topology patterns such as `?f geo:sfWithin ?region` to match asserted and derived
+  triples once each. [The rewrite](src/rewrite.rs) reads WKT or GML directly or via
+  `geo:hasDefaultGeometry` or `geo:defaultGeometry`, with `geo:hasGeometry` as a fallback
+  when neither default is linked. RCC8 functions require two area operands to
+  return true, while asserted RCC8 triples match independently of geometry.
+  Bindings precede expansion. Standard engine queries match ordinary RDF triples.
+  The `ogc_query_rewrite_ratchet` test pins property-form behavior.
 - **R-tree `GeoIndex`** — packed-STR `rstar` build over all graphs, with antimeridian-safe windows,
   incremental `apply_delta`, and opt-in prepared exact region scans via `topology_index` — which also certifies exact constant-region `sfWithin`/`sfContains` sets to the engine (`candidates_exact`), letting it skip the residual DE-9IM FILTER for indexed rows (sq-lk3aw.4).
 - **Constant-geometry parse + prepared-relate caching** — geometry arguments resolve

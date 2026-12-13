@@ -230,6 +230,10 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+Journal checkpoints can upgrade the index's named-graph manifest. With the outside
+lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
+Keep a pre-upgrade backup or save a fresh index image with the current build before
+running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
 
 ### How to run the P0-9 measurement
 
@@ -253,11 +257,16 @@ removed data root. Default features supply `embedded-sparq` and `blob-fs`; no
 additional features are needed. The ignored test is manual and has no CI entry.
 Measured binary resources are root siblings. The JSON summary reports sequential
 PUT latency (nearest-rank percentiles, including the complete response), recursive regular-file
-count under the actual `index/` after SIGKILL, and replacement-process spawn to
-`/readyz`. Restart includes index recovery with a warm OS page cache, excludes
-post-readiness byte checks, and has a generous failure timeout. Setup is untimed;
-first, middle and last resource bytes are checked after restart. Repeat invocations
-for independent samples and retain JSON and machine details outside the repository.
+count under the actual `index/`, and replacement-process spawn to
+`/readyz`. The harness measures restart after SIGKILL and again after SIGTERM compacts
+the populated index. Both restart timings include index recovery with a warm OS page cache.
+Setup, shutdown and verification are untimed. The harness checks every created resource's
+containment under the fixture's root IRI and checks the first, middle and last resource
+bodies after each restart. The largest tier also restores a clean full index, measures
+its restart before and after graceful shutdown migrates its layout, and checks the
+same bodies and containment. The additional results are in `restored_full_image`.
+Repeat invocations for independent samples and retain JSON and machine details
+outside the repository.
 Check the process descriptor limit for large runs. A failed create aborts rather than reporting partial percentiles.
 
 ### Object-store blob plane
@@ -804,9 +813,11 @@ Solid collaboration room access composes an attached ODRL gate; live compaction,
 replay-byte reservations, snapshot cutoffs, bounded awareness clock tombstones,
 and socket upgrade Origin checks follow the collaboration contract. Compaction
 backs off without progress; reload preserves concurrent appends while peers continue
-editing. Failed update creates reconcile by envelope key against the room listing
-before retrying, so an already stored batch can clear and allow compaction. Folded
-resources reported missing by an authorized deletion count as already deleted.
+editing. After an update write reports an error, the relay checks the log
+and rereads known files missing from the listing. Each retry refreshes the
+timestamp. A bounded history of envelope keys lets a later listing confirm a
+replayable write for that revision even when another copy would exceed the flush limit.
+Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.

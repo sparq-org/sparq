@@ -37,6 +37,7 @@ INDEXED_SCAN_CONTRACTS = (
     "indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection",
 )
 ROWS_CONTRACTS = (
+    "scan_ground_ask_requires_a_live_empty_mapping",
     "identity_named_view_excludes_default_assertions_and_inactive_rows",
     "rows_plain_string_numeric_class_is_not_a_numeric_value",
     "rows_plain_string_range_class_still_compares_identity",
@@ -175,6 +176,7 @@ def steps(root: Path, profile: str) -> list[tuple[list[str], Path]]:
     core = root / "zk/noir-query/core"
     smoke = root / "zk/noir-query/fixtures/generated_smoke"
     common = [
+        (["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], root),
         (["node", "zk/noir-query/compiler-agreement/check.mjs", "--self-test"], root),
         (["nargo", "check"], core),
         (["python3", "scripts/check-noir-dependency-aliases.py"], root),

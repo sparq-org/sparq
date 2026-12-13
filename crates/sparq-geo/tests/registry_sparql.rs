@@ -323,12 +323,16 @@ fn rcc8_family_through_sparql() {
     const ADJACENT: &str = "POLYGON((4 0, 6 0, 6 2, 4 2, 4 0))";
     const FAR: &str = "POLYGON((9 9, 10 9, 10 10, 9 10, 9 9))";
     const OVERLAP: &str = "POLYGON((3 3, 6 3, 6 6, 3 6, 3 3))";
+    const LINE: &str = "LINESTRING(5 5, 6 6)";
 
     for (name, a, b, want) in [
         ("rcc8eq", BIG, BIG, true),
         ("rcc8eq", BIG, SMALL, false),
         ("rcc8dc", BIG, FAR, true),
         ("rcc8dc", BIG, ADJACENT, false), // touching is ec, not dc
+        ("rcc8dc", BIG, LINE, false),
+        ("rcc8dc", LINE, BIG, false),
+        ("rcc8eq", LINE, LINE, false),
         ("rcc8ec", BIG, ADJACENT, true),
         ("rcc8ec", BIG, OVERLAP, false),
         ("rcc8po", BIG, OVERLAP, true),
