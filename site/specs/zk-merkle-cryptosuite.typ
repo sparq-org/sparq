@@ -23,7 +23,10 @@
   without canonicalizing it and reuse a checked key for typed comparisons.
   The suite family defines `eddsa-sha256-merkle-2026` for hash-accelerated zkVMs,
   its salted-leaf successor `eddsa-sha256-merkle-salted-2026`,
-  `schnorr-poseidon2-merkle-2026` for arithmetic circuits, and the post-quantum
+  `schnorr-poseidon2-merkle-2026` for arithmetic circuits, its indexed revision
+  `schnorr-poseidon2-merkle-pos-2026`, which additionally signs a tree over the
+  same quads sorted by an index key so that a proof can open a contiguous run of
+  leaves instead of recomputing every quad, and the post-quantum
   `mldsa44-sha256-merkle-2026`.
 ]
 
@@ -65,6 +68,8 @@ in RFC 2119 #cite("RFC2119") when, and only when, they appear in capitals.
     [Opt-in native issuance and verification in `sparq-merkle-suite`],
   [`schnorr-poseidon2-merkle-2026`], [Poseidon2 over BN254], [Schnorr over Baby Jubjub],
     [Native issuance and verification, Noir credential opening and the authenticated Noir query method],
+  [`schnorr-poseidon2-merkle-pos-2026`], [Poseidon2 over BN254], [Schnorr over Baby Jubjub],
+    [Native issuance and verification, and path or sorted-range opening in the Noir query method],
   [`mldsa44-sha256-merkle-2026`], [SHA-256], [ML-DSA-44 #cite("FIPS204")],
     [Specified here; not yet implemented],
 )
@@ -434,6 +439,159 @@ tracked with the next guest re-freeze under issue #7391.
 The previous Poseidon2 draft used truncated SHA term hashes and unsalted leaves;
 this revision replaces both before fixing the implemented member's vectors.]
 
+= The indexed Poseidon2 member
+
+`schnorr-poseidon2-merkle-pos-2026` adds signed index trees to the Poseidon2
+member, so a proof can open the quads a query reads instead of recomputing every
+signed quad. It is research grade and externally unaudited.
+`schnorr-poseidon2-merkle-2026` is unchanged, keeps its own identifier, message
+domain and tree profile, and a verifier that does not accept the indexed
+identifier is never offered an indexed credential. Everything the Poseidon2
+member specifies for terms, keys, quad hashes, leaf salting, padding, the proof
+configuration, metadata and the two signature modes applies unchanged here.
+
+== Issuance conditions
+
+An indexed credential MUST place every quad in the default graph, MUST carry
+exactly one `VerifiableCredential` root with exactly one `cred:issuer` IRI, MUST
+NOT use the reserved `vcq:verifiedIssuer` predicate, and MUST NOT contain a
+literal object whose comparison-key class is `0x7F` or `0x02`. A value of class
+`0x7F` has no side of an interval at all. A value of class `0x02` has a side,
+but it sorts outside every exact class while the query language still compares
+it against them, so an interval over an exact class could pass over it.
+Issuance MUST refuse each of these, rather than place the quad arbitrarily.
+Issuance MUST also refuse a repeated index key, which cannot arise while two
+distinct terms have distinct identities.
+
+== Index order
+
+The #dfn[index key] of a quad `(s, p, o, g)` under the P-O-S order is
+
+```
+(identity(p), key(o), identity(o), identity(s), identity(g))
+```
+
+compared lexicographically, each component as an unsigned 32-byte big-endian
+field integer. `identity` is the key-independent RDF identity
+`P(kind(t), B(term_domain, enc'(t)))` of the Poseidon2 member and `key(o)` is the
+complete comparison key, zero for a non-literal object. The key determines the
+quad, so two distinct quads of one credential never share an index key; issuance
+MUST refuse a repeated key rather than break the tie.
+
+Because the object's comparison key precedes its identity, the quads sharing a
+predicate are grouped by value, and because the key's first byte is its class,
+one comparison class occupies a contiguous span inside that group.
+
+== Index trees and the signed message
+
+The issuer builds the quad-hash-ordered tree of the Poseidon2 member and, over
+the same quad hashes placed in index-key order, one #dfn[index tree], salting
+each leaf with its zero-based position in that order and padding to the next
+power of two as before. Let `root` be the quad-hash-order root, `pos` the P-O-S
+index root and `issuer` the framed digest `B(term_domain, enc'(i))` of the single
+`cred:issuer` IRI. The signed message is
+
+```
+P(message_domain, suite, salt, n, P(root, pos, issuer), c1, c0, metadata)
+```
+
+with `suite = B(suite_domain, "schnorr-poseidon2-merkle-pos-2026")` and `c1`,
+`c0`, `metadata` and `n` exactly as in the Poseidon2 member. One signature
+therefore binds both roots, the exact quad count and the issuer's identity. A
+proof that never recomputes the quads can still authorize the issuer, because
+`issuer` is inside the signed message and is checked against the verifier's
+issuer set.
+
+Positions in an index tree are private. Leaves stay salted, so an opened path
+reveals nothing about its siblings to the verifier.
+
+== Opening conditions
+
+Either opening is admitted only for a plan whose optional envelope consumers are
+empty, so that issuer authorization — which is always enforced, and which an
+indexed opening takes from the signed issuer digest — is the only policy the
+proof carries. A plan with a holder-binding, status, validity or freshness
+consumer, or with a closed-graph operator, keeps the Poseidon2 member's full
+recomputation. The choice is never a silent downgrade: it is in the plan hash.
+
+== Presence opening
+
+For a plan whose answer is witnessed by the quads it names, the witness supplies,
+for each opened quad, its position in an index tree and the Merkle path to the
+signed index root. The circuit checks each path and places the opened quads into
+the scan input. The plan form MUST be `ASK`, and the circuit MUST additionally
+assert that the released answer is true: a partial scan input can only lose
+answers, so an asserted true `ASK` over a subset of the signed quads is an `ASK`
+that is true over all of them.
+
+That argument needs the plan to be monotone in the scan input, so the plan MUST
+contain no negation, no aggregate and no other closed-world operator. The
+remaining operators — unit, scan, values, join, filter, projection and
+distinctness — are each monotone, and a filter expression is a predicate on one
+row, so a plan built from them answers `true` on a superset whenever it answers
+`true` on a subset. `LIMIT` and `OFFSET` are excluded as well. Non-emptiness
+survives both of them, so that exclusion is conservative rather than necessary;
+it keeps the admitted language to the operators whose monotonicity is stated
+here.
+
+== Sorted-range opening
+
+For a triple pattern whose bound positions are a prefix of an index order,
+optionally with a conjunction of one-sided comparisons on the next position
+inside one comparison class, the witness supplies the start position of the
+matching run, its leaves with their paths, and the two bracketing leaves at
+`start - 1` and `start + len`, each with its path. The circuit checks:
+
++ every path reaches the signed index root, with the fold taken over the signed
+  count `n`, and every unused sibling of the compiled depth is zero;
++ `start + len <= n`, and the run's positions are exactly `start .. start + len`;
++ the leaf before the run exists and compares strictly below the pattern when
+  `start > 0`, and otherwise the run starts at the tree's first leaf;
++ the leaf after the run exists and compares strictly above the pattern when
+  `start + len < n`, and otherwise the run ends at the signed count;
++ every opened run leaf compares equal to the pattern, where "compares" means the
+  three-way comparison of the leaf's index key against the pattern's bound
+  positions and interval; wherever that comparison reads a comparison key, the
+  key is the one recomputed in-circuit from the opened lexical bytes, never the
+  one the issuer supplied;
++ the index keys of two adjacent opened leaves rise strictly. This comparison
+  reads the same object cell as the one above: the key recomputed from the
+  opened lexical bytes where the pattern compares object values, and otherwise
+  the key the leaf carries, which the quad hash commits and the path check
+  binds to the signed root. A pattern that compares no object value is decided
+  by term identity alone, so no key enters its run condition.
+
+The opened run is then exactly the set of signed quads the comparison places
+inside the pattern. That set contains every signed quad matching the pattern,
+because a position the comparison does not constrain is one the comparison
+ignores, so the scan input is a complete scan table over the credential, exactly
+as a full opening's is. An empty run proves absence, and exact `SELECT` and joins
+over such scans stay exact.
+
+The strict-ascent check decides no question about a value, so it is not a
+value-consuming gadget in the sense of the lexical comparison-key checks above:
+it uses the key as an ordinal to witness that the opened leaves are distinct and
+in the issuer's order. Contiguity itself does not rest on it. Each opened leaf
+proves its own position against the signed root, and the positions are asserted
+to be exactly `start - 1 .. start + len + 1`, so a leaf cannot be presented twice
+whatever its key says.
+
+A verifier relies on the issuer for the index tree being sorted by the index key
+over the whole signed set, as it relies on the issuer for the signed count `n`;
+the identifier in the signed message is what states that order. The circuit's own
+checks establish that the opened leaves are genuine leaves of the signed tree, at
+consecutive positions, strictly ascending, inside the pattern, and bracketed
+either by genuine leaves outside it or by the signed ends.
+
+== Plan selection and capacity
+
+The choice between a sorted-range opening, a presence opening and the Poseidon2
+member's full recomputation belongs to the verifier's plan, is part of the plan
+hash, and is therefore visible to the verifier before it accepts a proof. The
+holder never chooses it. The opened-run capacity per scan and credential is a
+public bound of the request. A run longer than that capacity has no proof and
+MUST be reported as a named capacity refusal, never truncated.
+
 = Security and privacy considerations
 
 #table(
@@ -466,6 +624,13 @@ this revision replaces both before fixing the implemented member's vectors.]
   disclosed only where a proof discloses a leaf.
 - *Completeness.* A signature covers one credential. A holder can still choose
   which credentials to present unless the verifier fixes them in advance.
+- *Index trees.* An indexed presentation adds one more root and the issuer's
+  identity to the same signed message, and its openings keep positions, paths and
+  siblings private. What a verifier can conclude from a sorted-range opening
+  rests on the issuer having built the tree in the order the identifier names,
+  as the quad count already rests on the issuer; the circuit establishes the rest
+  of the argument. A holder presenting an indexed credential discloses, through the plan
+  hash, which scans were opened this way and with what run capacity.
 
 = Test vectors
 

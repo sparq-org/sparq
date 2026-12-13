@@ -11,20 +11,23 @@ existing `sparq_zk::sig::SecretKey` and a fresh private field salt. Its canonica
 proof configuration must name `schnorr-poseidon2-merkle-2026` with
 `https://w3id.org/security#cryptosuite`.
 
-Enable the default-off `sha256-salted` feature and use
-`sha256_salted::{issue, verify}` for the native Ed25519/SHA-256 successor.
-Its proof configuration names `eddsa-sha256-merkle-salted-2026` under the
-same predicate with an `xsd:string` or `sec:cryptosuiteString` literal.
-Omit `https://w3id.org/security#proofValue` from the proof configuration.
-Supply a fresh, uniformly random 32-byte salt at issuance
-and treat the resulting `signature || salt` bytes as private credential
-material. The successor checks the 96-byte proof value and canonical Ed25519
-public key encoding before canonicalizing either input. Issuance and verification
-use [RDFC-1.0 Appendix A serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads)
-and bound each input by bytes, parsed quads and canonicalization work.
-Verification also caps the document's physical line count.
-The limits are listed in the
-[Merkle credentials skill](../../skills/merkle-credentials/SKILL.md).
+`indexed::{issue, verify}` is the indexed revision `schnorr-poseidon2-merkle-pos-2026`:
+the same member plus one signed tree over the same quads sorted by the P-O-S index
+key, so a proof can open a contiguous run of leaves. `indexed::Index` gives the
+holder that tree's positions, root and paths. Issuance refuses a named graph, a
+missing or repeated credential root or issuer IRI, the reserved verified-issuer
+predicate, and an object literal the index order cannot bracket.
+
+Enable the default-off `sha256-salted` feature and use `sha256_salted::{issue, verify}` for the
+native Ed25519/SHA-256 successor. Its proof configuration names `eddsa-sha256-merkle-salted-2026`
+under the same predicate with an `xsd:string` or `sec:cryptosuiteString` literal. Omit
+`https://w3id.org/security#proofValue` from the proof configuration. Supply a fresh, uniformly
+random 32-byte salt at issuance and treat the resulting `signature || salt` bytes as private
+credential material. The successor checks the 96-byte proof value and canonical Ed25519 public key
+encoding before canonicalizing either input. Issuance and verification use [RDFC-1.0 Appendix A
+serialization](https://www.w3.org/TR/rdf-canon/#canonical-quads) and bound each input by bytes,
+parsed quads and canonicalization work. Verification also caps the document's physical line count.
+The limits are listed in the [Merkle credentials skill](../../skills/merkle-credentials/SKILL.md).
 
 Run `cargo test -p sparq-merkle-suite` for native compatibility and constant pins.
 Run `cargo test -p sparq-merkle-suite --features sha256-salted --test sha_salted`
@@ -68,14 +71,13 @@ parameters and released terms use identity, with credential scope for blank node
 
 ## ✨ Features
 
-Poseidon2 and the SHA successor validate built-in integer subtypes, preserve the
-existing key payloads, and support timezone-free `xsd:date`. Valid timezoned dates
-retain the unrepresentable class because a calendar-day ordinal cannot preserve timezone offsets and the
-engine's partial order when timezone presence differs. Unrepresentable and no-key classes
-never establish an order. Equal string prefixes also establish no order.
-`comparison_key` returns the Poseidon2 key. The SHA successor enforces the
-XSD timezone syntax for dates and date-times. Poseidon2 retains its original
-timezone encoding.
+Poseidon2 and the SHA successor validate built-in integer subtypes, preserve the existing key
+payloads, and support timezone-free `xsd:date`. Valid timezoned dates retain the unrepresentable
+class because a calendar-day ordinal cannot preserve timezone offsets and the engine's partial
+order when timezone presence differs. Unrepresentable and no-key classes never establish an order.
+Equal string prefixes also establish no order. `comparison_key` returns the Poseidon2 key. The SHA
+successor enforces the XSD timezone syntax for dates and date-times. Poseidon2 retains its
+original timezone encoding.
 
 The Poseidon2 member uses length-bound byte packing, strict private quad-hash
 ordering, index-derived leaf salts, minimal binary trees with zero padding, and

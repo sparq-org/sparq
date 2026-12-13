@@ -1,14 +1,14 @@
 //! Indexed suite wiring. All position, interval and authentication checks
 //! live in the indexed gadget module.
 use super::*;
-use crate::indexed::Access;
+use crate::indexed::{depth, Access};
 
-pub(super) fn declare(source:&mut String, access:&Access, c:usize,n:u32) {
+pub(super) fn declare(source:&mut String, access:&Access, c:usize,n:u32,resource:u32,lexical:u32) {
     let run=access.run.unwrap();
     writeln!(source,"    header_{c}: core::indexed::Header,").unwrap();
     for scan in &access.scans {
         let i=scan.node;
-        let leaf=format!("core::indexed::Leaf<64,65,{}>",n.ilog2());
+        let leaf=format!("core::indexed::Leaf<{resource},{lexical},{}>",depth(n));
         writeln!(source,"    entries_{i}_{c}: [{leaf}; {run}],\n    length_{i}_{c}: u32,").unwrap();
         if !access.presence {
             writeln!(source,"    start_{i}_{c}: u32,\n    before_{i}_{c}: {leaf},\n    after_{i}_{c}: {leaf},").unwrap();
@@ -17,6 +17,8 @@ pub(super) fn declare(source:&mut String, access:&Access, c:usize,n:u32) {
 }
 
 pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(u32)->String) {
+    let opening=plan.opening_profile().limits();
+    let (resource,lexical)=(opening.resource,opening.object);
     let run=access.run.unwrap();
     let capacities=plan.credential_quad_capacities();
     let total=plan.capacity.credentials*run;
@@ -44,13 +46,13 @@ pub(super) fn open(source:&mut String, plan:&Plan, access:&Access, term:impl Fn(
             writeln!(source,"    let query_{i}=core::indexed::Query {{pattern:{pattern},lo:{lo},hi:{hi},include_lo:{include_lo},include_hi:{include_hi}}};").unwrap();
         }
         for (c,n) in capacities.iter().enumerate() {
-            let depth=n.ilog2();
+            let bits=depth(*n);
             let args=format!("{data},entries_{i}_{c},length_{i}_{c},credential_proof_{c}.salt,counts[{c}],header_{c}.pos,{c}");
             data=format!("scan_{i}_{c}");
             if access.presence {
                 writeln!(source,"    let {data}=core::indexed::presence({args});").unwrap();
             } else {
-                writeln!(source,"    let {data}=core::indexed::range::<64,65,{depth},{run},{total},{key}>({args},start_{i}_{c},before_{i}_{c},after_{i}_{c},query_{i});").unwrap();
+                writeln!(source,"    let {data}=core::indexed::range::<{resource},{lexical},{bits},{run},{total},{key}>({args},start_{i}_{c},before_{i}_{c},after_{i}_{c},query_{i});").unwrap();
             }
         }
         writeln!(source,"    let dataset_{i}={data};").unwrap();

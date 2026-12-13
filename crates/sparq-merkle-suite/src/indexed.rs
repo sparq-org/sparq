@@ -7,6 +7,12 @@ use sparq_zk::{poseidon2, sig};
 
 pub const NAME: &str = "schnorr-poseidon2-merkle-pos-2026";
 
+/// Field identifier of this member, under the shared suite-identifier domain.
+/// The Noir mirror is pinned as `INDEXED_SUITE_ID`.
+pub fn suite_id() -> Fr {
+    p::hash_bytes(p::SUITE_DOMAIN, NAME.as_bytes())
+}
+
 pub fn issue(
     document: &str,
     config: &str,
@@ -89,8 +95,13 @@ impl Index {
             let cells = p::quad_cells(q, 0)?;
             let [s, pred, o, g] = &cells;
             // Value intervals require a single complete class. Never move an
-            // out-of-domain value to the other side of an interval.
-            if o.key_class == key_class::UNREPRESENTABLE {
+            // out-of-domain value to the other side of an interval. A value of
+            // the unrepresentable class has no side at all, and a value of the
+            // floating-point class sorts outside the exact classes while the
+            // query language still compares it against them, so an interval
+            // over an exact class could pass over it. Refuse both at issuance
+            // rather than let an opening skip a row.
+            if o.key_class == key_class::UNREPRESENTABLE || o.key_class == key_class::DOUBLE {
                 return Err(Error("indexed comparison capacity"));
             }
             let order =
@@ -142,7 +153,7 @@ impl Index {
     ) -> Fr {
         let roots = poseidon2::hash(&[root, self.root(), self.issuer]);
         p::message_for_suite(
-            p::hash_bytes(p::SUITE_DOMAIN, NAME.as_bytes()),
+            suite_id(),
             salt,
             count,
             roots,

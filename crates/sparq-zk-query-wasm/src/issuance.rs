@@ -119,13 +119,12 @@ pub(crate) fn issue(input: &str, deterministic: bool) -> Result<Credential> {
         if input.seed_hex.is_some() {
             return Err("ordinary issuance does not accept a seed".into());
         }
-        if indexed {
-            let mut seed = [0; 32];
-            getrandom_latest::fill(&mut seed).map_err(err)?;
-            indexed::issue_deterministic(&input.graph_n_quads, &configuration, &key, &seed)
+        let issue = if indexed {
+            sparq_merkle_suite::random::issue_indexed
         } else {
-            sparq_merkle_suite::random::issue(&input.graph_n_quads, &configuration, &key)
-        }.map_err(err)?
+            sparq_merkle_suite::random::issue
+        };
+        issue(&input.graph_n_quads, &configuration, &key).map_err(err)?
     };
     Ok(Credential {
         graph_n_quads: credential.document,

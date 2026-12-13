@@ -290,6 +290,34 @@ Verification derives its plan and result encoding from the stored request and RD
 answer and consumes the original challenge last. Toolchain pins and verifier
 target are independent of the cache location.
 
+`capacity::OpeningProfile::Indexed { run, presence }` selects the indexed
+credential suite `schnorr-poseidon2-merkle-pos-2026` (see the
+[merkle-credentials skill](../merkle-credentials/SKILL.md)) and opens a plan's
+scans against its signed index tree instead of recomputing every signed quad.
+`Plan::opens_scans_by_index` reports whether the selected profile actually does
+that for a given plan, the plan hash commits the choice and the
+`bounds.openedRun` request parameter publishes `run`, the opened-run capacity per
+scan and credential. There are two openings. A **sorted-range** opening applies
+to a triple pattern whose bound positions are a prefix of the P-O-S index order,
+optionally with a conjunction of one-sided comparisons on the next position
+inside one comparison class; the witness supplies the contiguous run of matching
+leaves plus the two bracketing neighbours, and the circuit checks each path
+against the signed index root, that the positions are consecutive, that the
+bracketing leaves fall outside the pattern or that the run touches position 0 or
+the signed count, that every run leaf falls inside it, and that adjacent opened
+index keys rise strictly. The run is then the complete scan table, so an empty
+run proves absence and exact `SELECT` and joins stay exact. A **presence**
+opening supplies paths alone; it is admitted only for a positive `ASK` with no
+`LIMIT`/`OFFSET`, and the circuit additionally asserts the released answer is
+true. Either opening requires a plan with no closed-graph operator and no
+optional envelope consumer beyond issuer authorization, which is always enforced:
+a plan with a holder, status, validity or freshness consumer keeps the
+Poseidon2 member's full recomputation, as does anything else outside these
+shapes. A run longer than `run` is a named
+capacity refusal, never a truncation. What these openings establish, and the
+issuer-side ordering a verifier still relies on, are set out in the
+[cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
+
 Generate a supplied-cell operator program directly from the lowered plan with
 `codegen::generate_operator_fixture(&plan)`. Use `Request::new_operator_fixture`
 when a test needs an unauthenticated fixture request. Authenticated proofs require

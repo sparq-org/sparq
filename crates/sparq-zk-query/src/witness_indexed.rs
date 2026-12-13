@@ -1,6 +1,6 @@
 //! Private paths and authenticated scan inputs, in the same order as the hints.
 use super::*;
-use crate::{credential::{Credential,SuiteEncoder}, indexed::{Access, Scan}};
+use crate::{credential::{Credential,SuiteEncoder}, indexed::{depth, Access, Scan}};
 use serde_json::json;
 use sparq_merkle_suite::indexed::Index;
 use sparq_zk::field::field_to_hex;
@@ -23,7 +23,7 @@ pub(super) fn render(out:&mut String,plan:&Plan,access:&Access,c:usize,credentia
     } else {json!({"root":"0","pos":"0","issuer":"0"})};
     writeln!(out,"header_{c} = {}",json_toml(&header)).unwrap();
     let params=crate::interp::parameter_cells(plan.parameters(),&SuiteEncoder)?;
-    let depth=plan.credential_quad_capacities()[c].ilog2() as usize;
+    let siblings_len=depth(plan.credential_quad_capacities()[c]) as usize;
     let size=plan.opening_profile().limits().object as usize;
     let quads=credential.map(Credential::quads).transpose()?.unwrap_or_default();
     let rows=cells.map_or(&[][..],|s|s.quads.as_slice());
@@ -38,7 +38,7 @@ pub(super) fn render(out:&mut String,plan:&Plan,access:&Access,c:usize,credentia
             position=p;
             quad=Some(&quads[order[p]]);
         }
-        siblings.resize(depth,"0".into());
+        siblings.resize(siblings_len,"0".into());
         Ok(json!({"raw":quad_opening(quad,size)?,"position":position,"siblings":siblings}))
     };
     for scan in &access.scans {

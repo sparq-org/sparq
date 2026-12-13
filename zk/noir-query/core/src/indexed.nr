@@ -1,7 +1,7 @@
 //! Research grade, externally unaudited. The issuer attests that both trees
 //! contain the same default-graph VC, sorted as specified, with one issuer.
 use poseidon::poseidon2::Poseidon2;
-use crate::suite_constants::{MESSAGE_DOMAIN, SUITE_DOMAIN, NODE_DOMAIN};
+use crate::suite_constants::{MESSAGE_DOMAIN, INDEXED_SUITE_ID, NODE_DOMAIN};
 use crate::ops_core_profile::{QuadOpening, normalize, method};
 use crate::ops_core_suite::{BoundedCredentialProof, OpenedCredential, verify_mode};
 use crate::envelope::{PublicPolicy, HolderEvidence, Membership, from_suite_cell};
@@ -18,10 +18,10 @@ pub struct Header {
 }
 
 fn message<let N:u32>(header: Header, proof: BoundedCredentialProof<N>, count:u32, metadata:Field) -> Field {
-    // Hash the suite name with the same length-bound byte framing as the issuer.
-    let id = Poseidon2::hash([SUITE_DOMAIN,33,0x7363686e6f72722d706f736569646f6e322d6d65726b6c652d706f732d3230,0x3236],4);
+    // INDEXED_SUITE_ID is the issuer's length-bound framing of the member name,
+    // pinned against the Rust source by crates/sparq-merkle-suite/tests/noir_pin.rs.
     let roots = Poseidon2::hash([header.root, header.pos, header.issuer],3);
-    Poseidon2::hash([MESSAGE_DOMAIN,id,proof.salt,count as Field,roots,
+    Poseidon2::hash([MESSAGE_DOMAIN,INDEXED_SUITE_ID,proof.salt,count as Field,roots,
         proof.config[0] as Field,proof.config[1] as Field,metadata],8)
 }
 
@@ -169,6 +169,32 @@ fn compare(row:[TermCell;3],query:Query) -> i8 {
     cmp
 }
 
+// The issuer sorts an index tree by this key over the whole signed set, so two
+// adjacent opened leaves must rise strictly. Ties are impossible because the key
+// determines the quad and a credential is a set. The graph is the default graph
+// in every leaf of this member, so it is not part of the key.
+fn index_key(row:[TermCell;3]) -> [Field;4] { [row[1].enc,row[2].key,row[2].enc,row[0].enc] }
+
+fn ascending(previous:[TermCell;3],next:[TermCell;3]) {
+    let a=index_key(previous);
+    let b=index_key(next);
+    let mut less=false;
+    let mut equal=true;
+    for i in 0..4 {
+        less=less|(equal&field_lt(a[i],b[i]));
+        equal=equal&(a[i]==b[i]);
+    }
+    assert(less,"indexed leaf order");
+}
+
+// The opened run is contiguous only when the pattern constrains a prefix of the
+// index order, and an interval is an interval only inside one comparison class.
+fn prefix(query:Query) {
+    assert(query.pattern[1].bound,"indexed order prefix");
+    assert(!(query.lo.bound & query.hi.bound) | (query.lo.key_class==query.hi.key_class),
+        "indexed interval class");
+}
+
 fn adjacent(actual:u32,expected:u32) {
     assert(actual==expected,"indexed adjacency");
 }
@@ -183,24 +209,35 @@ pub fn range<let R:u32,let L:u32,let D:u32,let K:u32,let T:u32,let KEY:u32>(
     mut data:Dataset<T>,entries:[Leaf<R,L,D>;K],len:u32,
     salt:Field,count:u32,root:Field,slot:u32,start:u32,
     before:Leaf<R,L,D>,after:Leaf<R,L,D>,query:Query) -> Dataset<T> {
+    prefix(query);
     capacity(len,K,count>0);
     boundary(start,len,count);
+    let mut previous=[crate::table::unbound();3];
+    let mut opened=false;
     if start>0 {
         adjacent(before.position,start-1);
-        side(compare(open::<R,L,D,KEY>(before,salt,count,root,slot),query),-1);
+        let row=open::<R,L,D,KEY>(before,salt,count,root,slot);
+        side(compare(row,query),-1);
+        previous=row;
+        opened=true;
     }
     for i in 0..K {
         if i<len {
             adjacent(entries[i].position,start+i);
             let row=open::<R,L,D,KEY>(entries[i],salt,count,root,slot);
             side(compare(row,query),0);
+            if opened { ascending(previous,row); }
+            previous=row;
+            opened=true;
             data.rows[slot*K+i]=row;
             data.active[slot*K+i]=true;
         }
     }
     if start+len<count {
         adjacent(after.position,start+len);
-        side(compare(open::<R,L,D,KEY>(after,salt,count,root,slot),query),1);
+        let row=open::<R,L,D,KEY>(after,salt,count,root,slot);
+        side(compare(row,query),1);
+        if opened { ascending(previous,row); }
     }
     data
 }
@@ -253,6 +290,47 @@ fn predicate_order(value:Field) -> i8 {
     let query=Query{pattern:[empty,p,empty],lo:empty,hi:empty,include_lo:false,include_hi:false};
     p.enc=value;
     compare([empty,p,empty],query)
+}
+fn leaf_row(predicate:Field,key:Field,identity:Field,subject:Field) -> [TermCell;3] {
+    let mut s=crate::table::unbound();s.bound=true;s.kind=1;s.enc=subject;
+    let mut p=crate::table::unbound();p.bound=true;p.kind=1;p.enc=predicate;
+    let mut o=crate::table::unbound();o.bound=true;o.kind=3;o.key=key;o.enc=identity;
+    [s,p,o]
+}
+#[test]
+fn adjacent_leaves_rise_on_each_key_component() {
+    ascending(leaf_row(1,9,9,9),leaf_row(2,0,0,0));
+    ascending(leaf_row(1,1,9,9),leaf_row(1,2,0,0));
+    ascending(leaf_row(1,1,1,9),leaf_row(1,1,2,0));
+    ascending(leaf_row(1,1,1,1),leaf_row(1,1,1,2));
+}
+#[test(should_fail_with="indexed leaf order")]
+fn repeated_opened_leaf() { ascending(leaf_row(1,1,1,1),leaf_row(1,1,1,1)); }
+#[test(should_fail_with="indexed leaf order")]
+fn descending_opened_leaves() { ascending(leaf_row(1,1,1,2),leaf_row(1,1,1,1)); }
+#[test(should_fail_with="indexed leaf order")]
+fn descending_payload_under_an_equal_prefix() { ascending(leaf_row(1,2,0,0),leaf_row(1,1,9,9)); }
+fn interval_query(lo:TermCell,hi:TermCell) -> Query {
+    let mut p=crate::table::unbound();p.bound=true;p.kind=1;p.enc=10;
+    Query{pattern:[crate::table::unbound(),p,crate::table::unbound()],lo,hi,include_lo:true,include_hi:true}
+}
+fn interval_bound(class:u8,key:Field) -> TermCell {
+    let mut cell=crate::table::unbound();cell.bound=true;cell.kind=3;cell.key_class=class;cell.key=key;
+    cell
+}
+#[test]
+fn one_class_interval_is_admitted() {
+    prefix(interval_query(interval_bound(4,1),interval_bound(4,9)));
+    prefix(interval_query(interval_bound(4,1),crate::table::unbound()));
+}
+#[test(should_fail_with="indexed interval class")]
+fn mixed_class_interval() {
+    prefix(interval_query(interval_bound(4,1),interval_bound(5,9)));
+}
+#[test(should_fail_with="indexed order prefix")]
+fn unbound_order_prefix() {
+    let empty=crate::table::unbound();
+    prefix(Query{pattern:[empty,empty,empty],lo:empty,hi:empty,include_lo:false,include_hi:false});
 }
 #[test(should_fail_with="indexed range side")]
 fn inside_neighbour() { side(predicate_order(10),1); }

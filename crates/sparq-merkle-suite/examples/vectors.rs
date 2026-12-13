@@ -108,6 +108,10 @@ fn main() {
     );
     println!("SUITE_ID={}", field_to_hex(&p::suite_id()));
     println!(
+        "INDEXED_SUITE_ID={}",
+        field_to_hex(&sparq_merkle_suite::indexed::suite_id())
+    );
+    println!(
         "LANG_EMPTY={}",
         field_to_hex(&p::hash_bytes(p::LANGUAGE_DOMAIN, b""))
     );

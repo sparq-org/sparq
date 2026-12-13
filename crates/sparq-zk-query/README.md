@@ -9,6 +9,10 @@ The key reveals capacities and query structure. Private counts cannot select ano
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
+`OpeningProfile::Indexed { run, presence }` selects the indexed suite instead: each admitted scan opens either a sorted range
+(a contiguous run of index-tree leaves with its two bracketing neighbours, which proves absence and keeps scans exact) or,
+for a positive ASK alone, presence by Merkle path. `Plan::opens_scans_by_index` reports the choice, the plan hash commits
+it, and `run` is the public opened-run capacity per scan and credential; a longer run is a named capacity refusal.
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
@@ -30,22 +34,19 @@ request-scoped named graph. The reserved named graph
 `<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
 assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
 
-Property paths use the active graph for every step and zero-length seed.
-Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
-Nonempty negated property sets deduplicate endpoint pairs per direction and follow SCAN's payload rule. `+`, `*` and `?` return distinct pairs.
-Zero-length matches use subjects and objects of the active graph or an explicit endpoint term.
-The complete reachability table must fit even when the released answer is smaller.
-See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
+Property paths use the active graph for every step and zero-length seed. Sequences and alternatives preserve route multiplicity. Sequence
+midpoints are local to the join. Nonempty negated property sets deduplicate endpoint pairs per direction and follow SCAN's payload rule.
+`+`, `*` and `?` return distinct pairs. Zero-length matches use subjects and objects of the active graph or an explicit endpoint term. The
+complete reachability table must fit even when the released answer is smaller. See the [property path
+profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 
-Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks
-path length before bounded padding. The public accepted-snapshot set depth is separate.
+Status paths carry actual bit-tree depth; active paths constrain unused siblings to zero. Admission checks path length before bounded padding. The public accepted-snapshot set depth is separate.
 
 ## 🚀 Host contracts
 
-Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects
-serde_json's insertion-order map backend for canonicalization regression tests;
-run it with `cargo test -p sparq-zk-query --features ordered-json`.
-`SPARQ_NOIR_QUERY_SEED` optionally seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
+Run `cargo test -p sparq-zk-query`. The default-off `ordered-json` feature selects serde_json's insertion-order map backend for
+canonicalization regression tests; run it with `cargo test -p sparq-zk-query --features ordered-json`. `SPARQ_NOIR_QUERY_SEED` optionally
+seeds the interpreter differential test; unset, it replays fixed regression seeds. It affects test inputs only.
 
 `method::Compiler` provides `prepare`, `prove` and `verify`. Choose an artifact root outside a Nargo workspace;
 `with_crs_path` selects a writable CRS cache. Driver, pin guard and challenge-store contracts are shared.
@@ -66,11 +67,9 @@ Existing constructors use listed issuers. For a digest-pinned list or open discl
 Both parties validate detached bytes with `with_issuer_evidence`. Open requires `Compiler::verify_with_issuer_decision` over all signing keys. See [issuer policy](../../skills/zk-query-proofs/references/query-method-contracts.md#issuer-policy).
 Generate supplied-cell programs from a lowered plan with `codegen::generate_operator_fixture(&plan)`.
 
-The request digest is SHA-256 over RDFC canonical N-Quads of this method's request.
-The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request digest, salted input commitment, signature
-mode, request bounds, constant cells, index parameters, canonical result, envelope
-policy group, ordered credential quad bounds, revealed count/messages/keys and
-statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
+The request digest is SHA-256 over RDFC canonical N-Quads of this method's request. The typed protocol encoding is a named method parameter within that RDF. Public inputs, in order, are request
+digest, salted input commitment, signature mode, request bounds, constant cells, index parameters, canonical result, envelope policy group, ordered credential quad bounds, revealed count/messages/keys
+and statement binding. The envelope group carries issuer root/depth, holder flags and issuer list,
 status flags and snapshot root/depth, validity flag/time, and freshness flag/earliest creation.
 `statement::Layout` generates declarations, reconstructs canonical big endian field
 words, and audits the locally compiled ABI. Cells flatten as bound, kind, encoding,

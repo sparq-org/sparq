@@ -206,6 +206,10 @@ fn every_noir_constant_equals_its_rust_source() {
             .enc,
     );
     expected.insert("SUITE_ID".to_owned(), p::suite_id());
+    expected.insert(
+        "INDEXED_SUITE_ID".to_owned(),
+        sparq_merkle_suite::indexed::suite_id(),
+    );
     assert_eq!(actual, expected);
     let tags = [
         p::TERM_DOMAIN,

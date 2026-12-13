@@ -94,6 +94,42 @@ components whose UTF-8 byte length exceeds `u32::MAX`.
 configuration digest. Keep the unsalted quad digests and derived salts private.
 Guest adoption is tracked by [#7391](https://github.com/sparq-org/sparq/issues/7391).
 
+## The indexed member
+
+`indexed::{issue, issue_deterministic, verify, signed_message, matches, suite_id}`
+is the indexed revision `schnorr-poseidon2-merkle-pos-2026`
+(`indexed::NAME`). It is the Poseidon2 member plus one signed **index tree** over
+the same quad hashes, placed in P-O-S index-key order:
+
+```
+(identity(p), key(o), identity(o), identity(s), identity(g))
+```
+
+compared as unsigned 32-byte big-endian field integers. Leaf salting, padding and
+node hashing are the Poseidon2 member's. The signed message replaces the single
+root with `P(root, index_root, issuer_digest)`, so one signature binds both roots,
+the exact quad count and the single `cred:issuer` IRI's framed digest. The Noir
+mirror of `indexed::suite_id()` is the pinned `INDEXED_SUITE_ID`.
+
+Issuance refuses, by design and not by capacity, a quad outside the default
+graph, a missing or repeated `VerifiableCredential` root, a missing or repeated
+`cred:issuer` IRI, the reserved `vcq:verifiedIssuer` predicate, and an object
+literal of the unrepresentable or floating-point comparison class. The first has
+no side of an interval; the second sorts outside every exact class while the
+query language still compares it against them, so an interval over an exact
+class could pass over it. A repeated index key is refused too, though it cannot
+arise while two distinct terms have distinct identities.
+
+`indexed::Index::build(&document, salt)` is private holder material. `root()` is
+the index root, `issuer_digest()` the signed issuer digest, `offsets()` maps each
+index position to its offset in the credential's quad-hash-ordered document, and
+`path(position)` returns that leaf's siblings. Positions and paths stay in the
+witness; leaves remain salted, so an opened path tells the verifier nothing about
+its siblings. The query method's openings over these trees, and what they do and
+do not establish, are in the
+[zk-query-proofs skill](../zk-query-proofs/SKILL.md) and the
+[cryptosuite specification](../../site/specs/zk-merkle-cryptosuite.typ).
+
 ## Comparison keys
 
 `comparison_key(&literal)` returns the Poseidon2 class byte followed by its payload.

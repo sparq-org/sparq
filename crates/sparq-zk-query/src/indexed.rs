@@ -23,6 +23,13 @@ pub(crate) struct Access {
     pub scans:Vec<Scan>,
 }
 
+/// Sibling count for one credential's index trees. The tree is the minimal tree
+/// for the exact signed count, so the compiled depth must cover the capacity's
+/// next power of two, not its floor logarithm.
+pub(crate) fn depth(capacity:u32)->u32 {
+    capacity.max(1).next_power_of_two().ilog2()
+}
+
 impl Access {
     pub fn validate(&self) -> Result<(),Error> {
         if self.run.is_some_and(|n| !(1..=64).contains(&n)) {
@@ -160,5 +167,108 @@ impl Access {
             return Err(Error::Capacity("opened run".into()));
         }
         Ok(offsets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interp::Word;
+
+    fn word(n:u8)->Word {let mut w=[0;32];w[31]=n;w}
+    fn cell(enc:u8,key_class:u8,key:u8)->Cell {
+        Cell{bound:true,kind:if key_class==0 {1} else {3},enc:word(enc),key_class,key:word(key),
+            ..Default::default()}
+    }
+    fn scan(pattern:[Slot;3],interval:Interval)->Scan {Scan{node:0,pattern,interval}}
+
+    #[test]
+    fn depth_covers_the_next_power_of_two_not_its_floor() {
+        assert_eq!([0,1,2,3,4,5,8,9].map(depth),[0,0,1,2,2,3,3,4]);
+    }
+
+    #[test]
+    fn validate_names_the_run_capacity_and_the_positive_ask() {
+        assert!(Access::default().validate().is_ok());
+        let run=|n|Access{run:Some(n),presence:false,scans:vec![]}.validate();
+        assert!(matches!(run(0),Err(Error::Capacity(name)) if name=="opened run"));
+        assert!(matches!(run(65),Err(Error::Capacity(_))));
+        assert!(run(64).is_ok());
+        let presence=Access{run:Some(1),presence:true,scans:vec![]};
+        assert!(matches!(presence.validate(),Err(Error::Unsupported(_))));
+    }
+
+    #[test]
+    fn the_encoding_separates_every_committed_choice() {
+        let interval=Interval{lower:Some((3,true)),upper:None};
+        let variants=[
+            Access::default(),
+            Access{run:Some(1),presence:false,scans:vec![]},
+            Access{run:Some(2),presence:false,scans:vec![]},
+            Access{run:Some(1),presence:true,scans:vec![]},
+            Access{run:Some(1),presence:false,scans:vec![scan([Slot::Variable(0),Slot::Parameter(1),Slot::Variable(2)],Interval::default())]},
+            Access{run:Some(1),presence:false,scans:vec![scan([Slot::Variable(0),Slot::Parameter(1),Slot::Variable(2)],interval)]},
+        ];
+        let encodings=variants.map(|a|{let mut bytes=vec![];a.encode(&mut bytes);bytes});
+        for (i,a) in encodings.iter().enumerate() {
+            for b in &encodings[i+1..] {assert_ne!(a,b);}
+        }
+    }
+
+    #[test]
+    fn compare_follows_the_predicate_object_subject_index_order() {
+        let params=[None,Some(cell(5,0,0)),Some(cell(9,1,4)),Some(cell(0,1,2)),Some(cell(0,1,6))];
+        let row=|subject,object:Cell|[cell(subject,0,0),cell(5,0,0),object,Cell::default()];
+        // A bound predicate alone: every quad with that predicate is in the run.
+        let predicate_only=scan([Slot::Variable(0),Slot::Parameter(1),Slot::Variable(2)],Interval::default());
+        assert!(predicate_only.compare(&row(1,cell(9,1,4)),&params).is_eq());
+        assert!(predicate_only.compare(&[cell(1,0,0),cell(4,0,0),cell(9,1,4),Cell::default()],&params).is_lt());
+        assert!(predicate_only.compare(&[cell(1,0,0),cell(6,0,0),cell(9,1,4),Cell::default()],&params).is_gt());
+        // A bound object breaks equal comparison keys with the RDF identity.
+        let exact=scan([Slot::Variable(0),Slot::Parameter(1),Slot::Parameter(2)],Interval::default());
+        assert!(exact.compare(&row(1,cell(9,1,4)),&params).is_eq());
+        assert!(exact.compare(&row(1,cell(8,1,4)),&params).is_lt());
+        assert!(exact.compare(&row(1,cell(9,1,3)),&params).is_lt());
+        assert!(exact.compare(&row(1,cell(9,1,5)),&params).is_gt());
+        // A closed interval on the next position, inside one comparison class.
+        let closed=scan([Slot::Variable(0),Slot::Parameter(1),Slot::Variable(2)],
+            Interval{lower:Some((3,true)),upper:Some((4,false))});
+        assert!(closed.compare(&row(1,cell(9,1,2)),&params).is_eq());
+        assert!(closed.compare(&row(1,cell(9,1,1)),&params).is_lt());
+        assert!(closed.compare(&row(1,cell(9,1,6)),&params).is_gt());
+        assert!(closed.compare(&row(1,cell(9,0,0)),&params).is_lt());
+        // A bound subject is the last key component, under a bound object.
+        let whole=scan([Slot::Parameter(1),Slot::Parameter(1),Slot::Parameter(2)],Interval::default());
+        assert!(whole.compare(&row(5,cell(9,1,4)),&params).is_eq());
+        assert!(whole.compare(&row(4,cell(9,1,4)),&params).is_lt());
+        assert!(whole.compare(&row(6,cell(9,1,4)),&params).is_gt());
+    }
+
+    #[test]
+    fn only_one_class_and_one_bound_per_side_becomes_an_interval() {
+        let literal=|text:&str|Parameter::Term(oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+            text,oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#integer"))));
+        let date=Parameter::Term(oxrdf::Term::Literal(oxrdf::Literal::new_typed_literal(
+            "2026-01-01",oxrdf::NamedNode::new_unchecked("http://www.w3.org/2001/XMLSchema#date"))));
+        let text=Parameter::Term(oxrdf::Term::Literal(oxrdf::Literal::new_simple_literal("a")));
+        let parameters=[literal("2"),literal("4"),date,text];
+        let variable=|v|Box::new(Expr::Term(Slot::Variable(v)));
+        let parameter=|p|Box::new(Expr::Term(Slot::Parameter(p)));
+        let compare=|op,v,p|Expr::Compare(op,variable(v),parameter(p));
+        let interval=|expr|filter_interval(&expr,0,&parameters)
+            .map(|i|(i.lower.is_some(),i.upper.is_some()));
+        assert_eq!(interval(compare(Compare::GreaterOrEqual,0,0)),Some((true,false)));
+        assert_eq!(interval(Expr::And(Box::new(compare(Compare::GreaterOrEqual,0,0)),
+            Box::new(compare(Compare::Less,0,1)))),Some((true,true)));
+        // Another variable, another class, a repeated side, equality, or any
+        // other shape keeps the whole predicate prefix instead.
+        assert_eq!(interval(compare(Compare::Less,1,1)),None);
+        assert_eq!(interval(Expr::And(Box::new(compare(Compare::GreaterOrEqual,0,0)),
+            Box::new(compare(Compare::Less,0,2)))),None);
+        assert_eq!(interval(Expr::And(Box::new(compare(Compare::Less,0,0)),
+            Box::new(compare(Compare::Less,0,1)))),None);
+        assert_eq!(interval(compare(Compare::Equal,0,0)),None);
+        assert_eq!(interval(compare(Compare::Less,0,3)),None);
+        assert_eq!(interval(Expr::Not(variable(0))),None);
     }
 }

@@ -130,7 +130,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     if authenticated {
         for (c, n) in plan.credential_quad_capacities().into_iter().enumerate() {
             if indexed {
-                indexed::declare(&mut source,&access,c,n);
+                indexed::declare(&mut source,&access,c,n,resource,lexical);
             }
             if !partial {
                 writeln!(source,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],").unwrap();
