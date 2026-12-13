@@ -1156,8 +1156,10 @@ SPARQL Update `USING` identity behavior.
   binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
   the next creator join. The IRI must occur as a constant object in the group.
   Capped ASK and LIMIT joins preserve the seed scan and the order of later
-  scans. They apply the exclusion only after the seed. The full FILTER
-  still runs on survivors. Captured bindings, strict numeric or temporal
+  scans. They apply the exclusion only after the seed. With a row or byte
+  budget they leave it entirely to the FILTER because changing hash input
+  sizes can change which key reaches OPTIONAL first. The full FILTER still
+  runs on survivors. Captured bindings, strict numeric or temporal
   capacity checks and proof recording disable this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation
   (bead `sq-7d3dj.30.4`; research/sp2bench-complex-shape-deficit.md §2.3). For `SELECT DISTINCT ?p`
@@ -1298,10 +1300,12 @@ SPARQL Update `USING` identity behavior.
   budgets. With `id-filter-fastpath`, an unbudgeted group can also use greedy
   index probes when the excluded IRI anchors a selective self-join and
   the estimated input to each successive join is small enough to probe the
-  next predicate range on one shared key. The executor checks the actual row
-  count before each probe. If it exceeds the estimate rounded up to a whole
-  row, DPccp can reorder the full group with the same exclusion and enumeration
-  budget.
+  next predicate range on one shared key. Before each nonfinal probe appends
+  a run of matching rows, the executor checks that the output will fit its
+  estimate rounded up to a whole row. On overflow it discards the partial
+  output and retries the full group with the same exclusion and DPccp
+  enumeration budget. If enumeration declines, the greedy probe runs again
+  without the estimate. The final probe emits all matches.
   Cyclic groups use Leapfrog Triejoin.
   DPhyp and interesting orders in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature

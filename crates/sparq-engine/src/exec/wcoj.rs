@@ -646,18 +646,6 @@ fn sort_bind_rows(rows: &mut [Row], rk: usize) {
 /// The pattern must have distinct variables.
 pub(super) fn bind_join(
     graph: &Graph,
-    result: Bindings,
-    id_pat: &IdPattern,
-    pos_vars: &[Option<Variable>; 3],
-    rk: usize,
-    pp: usize,
-    filt: Option<(usize, ScanCmp)>,
-) -> Result<Bindings, String> {
-    bind_join_from((graph, graph.store()), result, id_pat, pos_vars, rk, pp, filt)
-}
-
-pub(super) fn bind_join_from(
-    (graph, store): (&Graph, &sparq_core::store::TripleStore),
     mut result: Bindings,
     id_pat: &IdPattern,
     pos_vars: &[Option<Variable>; 3],
@@ -665,22 +653,44 @@ pub(super) fn bind_join_from(
     pp: usize,
     filt: Option<(usize, ScanCmp)>,
 ) -> Result<Bindings, String> {
+    try_bind_join_from(
+        (graph, graph.store()),
+        &mut result,
+        id_pat,
+        pos_vars,
+        (rk, pp),
+        filt,
+        #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+        usize::MAX,
+    )?;
+    Ok(result)
+}
+
+/// On success replace the driver with the joined rows. If the speculative
+/// output would exceed its estimate, drop the partial output and return
+/// false with the driver intact (possibly sorted) for a greedy retry.
+pub(super) fn try_bind_join_from(
+    (graph, store): (&Graph, &sparq_core::store::TripleStore),
+    result: &mut Bindings,
+    id_pat: &IdPattern,
+    pos_vars: &[Option<Variable>; 3],
+    (rk, pp): (usize, usize),
+    filt: Option<(usize, ScanCmp)>,
+    #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+    output_limit: usize,
+) -> Result<bool, String> {
     // The pattern's NEW variable columns (every variable position except the join one;
     // the only shared variable is the join variable, so the rest are new).
     let new_positions: SmallVec<[usize; 2]> = (0..3)
         .filter(|&p| p != pp && pos_vars[p].is_some())
         .collect();
-    let mut out_vars = result.vars;
-    for &p in &new_positions {
-        out_vars.push(pos_vars[p].clone().unwrap());
-    }
 
     // Stale metadata must never split a key across runs. The input is owned,
     // so sorting it in place needs neither per-key postings nor a row index.
     let presorted = result
         .sorted_by
         .as_ref()
-        .is_some_and(|sv| out_vars.get(rk) == Some(sv))
+        .is_some_and(|sv| result.vars.get(rk) == Some(sv))
         && result.rows.is_sorted_by_key(|row| row[rk]);
     if !presorted {
         sort_bind_rows(&mut result.rows, rk);
@@ -739,22 +749,35 @@ pub(super) fn bind_join_from(
                     continue;
                 }
             }
+            // A single match emits the entire run, even for repeated keys.
+            #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+            if run.len() > output_limit - out_rows.len() {
+                result.sorted_by = Some(result.vars[rk].clone());
+                return Ok(false);
+            }
             #[cfg(feature = "zk")]
             if crate::zk::enabled() {
                 zk_matched.push(pspo);
             }
             let new_vals: SmallVec<[Id; 4]> = new_positions.iter().map(|&p| pspo[p]).collect();
             sjoin::bind_combine_rows(run, &new_vals, &mut out_rows);
+            #[cfg(all(test, feature = "dp-planner", feature = "id-filter-fastpath"))]
+            bind_join_run_grouping::observe_bind_rows(out_rows.len());
         }
     }
     // The last run has no following poll. Charge the full intermediate
     // before a residual filter or another join can shrink it.
-    budget::check_with_width(out_rows.len(), out_vars.len())?;
+    budget::check_with_width(out_rows.len(), result.vars.len() + new_positions.len())?;
     #[cfg(feature = "zk")]
     if crate::zk::enabled() {
         crate::zk::record_scan_ids(graph, id_pat, pos_vars, &zk_matched, true);
     }
-    Ok(Bindings::unsorted(out_vars, out_rows))
+    for &p in &new_positions {
+        result.vars.push(pos_vars[p].clone().unwrap());
+    }
+    result.rows = out_rows;
+    result.sorted_by = None;
+    Ok(true)
 }
 
 

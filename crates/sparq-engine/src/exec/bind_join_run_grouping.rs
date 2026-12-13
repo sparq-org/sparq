@@ -807,6 +807,8 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 thread_local! {
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     #[cfg(feature = "id-filter-fastpath")]
+    static MAX_BIND_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(feature = "id-filter-fastpath")]
     static MAX_JOIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -826,10 +828,65 @@ pub(super) fn observe_join_rows(rows: usize) {
 }
 
 #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+pub(super) fn observe_bind_rows(rows: usize) {
+    MAX_BIND_ROWS.set(MAX_BIND_ROWS.get().max(rows));
+    observe_join_rows(rows);
+}
+
+#[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+#[test]
+fn repeated_key_stops_the_probe_before_expanding_the_run() {
+    // Every document shares Ada. The first probe produces one row per
+    // document, then every match for Ada would append another entire run.
+    const N: usize = 64;
+    let mut ttl = String::from("@prefix : <http://ex/> . :d0 :award :prize .\n");
+    for i in 0..N {
+        ttl.push_str(&format!(":d{i} :creator :hub, :ada .\n"));
+    }
+    for i in 0..20 * N {
+        ttl.push_str(&format!(":u{i} :award :prize ; :creator :a{i} .\n"));
+    }
+    let query = "PREFIX : <http://ex/> SELECT ?d ?doc WHERE {
+        ?d :creator :hub . ?d :creator ?person .
+        ?doc :creator ?person . ?doc :award ?award . FILTER(?person != :hub)
+    }";
+    let doc = |i| Some(Term::from(NamedNode::new(format!("http://ex/d{i}")).unwrap()));
+    let expected: FxHashSet<_> = (0..N).map(|i| vec![doc(i), doc(0)]).collect();
+    for load in [Graph::load_str, Graph::load_str_compressed] {
+        let g = load(&ttl, "turtle").unwrap();
+        let run = || {
+            let rows = crate::query(&g, query).unwrap().rows;
+            assert_eq!(rows.len(), N);
+            assert_eq!(rows.into_iter().collect::<FxHashSet<_>>(), expected);
+        };
+        MAX_BIND_ROWS.take();
+        MAX_JOIN_ROWS.take();
+        DP_JOINS.take();
+        crate::with_dp_planner(run);
+        assert_eq!(MAX_BIND_ROWS.take(), N, "stop before appending a second run");
+        assert!(MAX_JOIN_ROWS.take() <= 20 * N + 2);
+        assert_eq!(DP_JOINS.take(), (0, 3));
+
+        // If DP cannot enumerate a plan, finish the unrestricted greedy
+        // join with the same input, including the previously rejected run.
+        crate::with_dp_planner_budget(1, run);
+        assert_eq!(DP_JOINS.take(), (0, 0));
+        assert_eq!(MAX_BIND_ROWS.take(), N * N);
+
+        // Without the award pattern the full expansion is the answer.
+        let final_probe = query.replace("?doc :award ?award .", "");
+        let rows = crate::with_dp_planner(|| crate::query(&g, &final_probe).unwrap().rows);
+        assert_eq!(rows.len(), N * N);
+        assert_eq!(DP_JOINS.take(), (0, 0));
+        assert_eq!(MAX_BIND_ROWS.take(), N * N);
+    }
+}
+
+#[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
 #[test]
 fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
     // Only two creators on the large paper have names. The unrelated
-    // single-author papers hide its fanout from predicate-wide statistics.
+    // papers hide its fanout from predicate-wide statistics.
     const N: usize = 128;
     let mut ttl = String::from(
         "@prefix : <http://ex/> .
@@ -844,48 +901,62 @@ fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
     for i in 0..12 {
         ttl.push_str(&format!(":other{i} foaf:name 'Other' .\n"));
     }
-    let arm = "PREFIX : <http://ex/> PREFIX dc: <http://purl.org/dc/elements/1.1/>
-        PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?name WHERE {
+    let prefixes = "PREFIX : <http://ex/> PREFIX dc: <http://purl.org/dc/elements/1.1/>
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/>
+        PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+        PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    let arm = format!("{prefixes} SELECT ?name WHERE {{
         ?d dc:creator :hub . ?d dc:creator ?author . ?d2 dc:creator ?author .
         ?d2 dc:creator ?other . ?other foaf:name ?name . FILTER(?author != :hub)
-    }";
-    let q08 = include_str!("../../../../bench/sp2b/queries/q08.rq");
-    let q12b = include_str!("../../../../bench/sp2b/queries/q12b.rq");
-    fn check(query: &str, background: usize, run: impl FnOnce()) {
+    }}");
+    let body = include_str!("../../tests/fixtures/q08-body.rq");
+    let q08 = format!("{prefixes} SELECT DISTINCT ?name WHERE {{ {body} }}");
+    let q12b = format!("{prefixes} ASK {{ {body} }}");
+    fn check(query: &str, background_pairs: usize, run: impl FnOnce()) {
+        MAX_BIND_ROWS.take();
         MAX_JOIN_ROWS.take();
         DP_JOINS.take();
         crate::with_dp_planner(run);
-        // Observe both the tentative probes and DP, including the root.
+        // Compact indexes can pair the unrelated creators in the DP tree.
+        // The tentative probes must still stop before that expansion.
+        assert!(MAX_BIND_ROWS.take() <= 2 * N, "{query}");
         let peak = MAX_JOIN_ROWS.take();
         assert!(
-            (2 * N..=2 * N + background).contains(&peak),
-            "{query}, background={background}, peak={peak}"
+            (2 * N..=2 * N + background_pairs).contains(&peak),
+            "{query}, background_pairs={background_pairs}, peak={peak}"
         );
         assert!(DP_JOINS.take().1 >= 4, "{query} must use DP for the long arm");
     }
     let core_len = ttl.len();
-    for background in [0, 3 * N, 12 * N] {
+    // In the last case the first two probes fit their estimates but
+    // every copy of the same paper would expand against all its creators.
+    for (anchors, papers, width) in [(1, 0, 1), (1, 3 * N, 1), (1, 12 * N, 1), (N / 2, 12 * N, 2)] {
         ttl.truncate(core_len);
-        for i in 0..background {
-            ttl.push_str(&format!(":paper{i} dc:creator :u{i} . :u{i} foaf:name 'Other' .\n"));
+        for i in 1..anchors {
+            ttl.push_str(&format!(":anchor{i} dc:creator :hub .\n"));
+        }
+        let background_pairs = papers * width * width;
+        for i in 0..papers * width {
+            let paper = i / width;
+            ttl.push_str(&format!(":paper{paper} dc:creator :u{i} . :u{i} foaf:name 'Other' .\n"));
         }
         for load in [Graph::load_str, Graph::load_str_compressed] {
             let g = load(&ttl, "turtle").unwrap();
-            check("arm", background, || {
-                let rows = crate::query(&g, arm).unwrap().rows;
+            check("arm", background_pairs, || {
+                let rows = crate::query(&g, &arm).unwrap().rows;
                 assert_eq!(rows.len(), 2 * N);
                 for name in ["Ada", "Paul Erdoes"] {
                     let cell = Some(Literal::from(name).into());
                     assert_eq!(rows.iter().filter(|r| r[0] == cell).count(), N);
                 }
             });
-            check("q08", background, || {
+            check("q08", background_pairs, || {
                 assert_eq!(
-                    crate::query(&g, q08).unwrap().rows,
+                    crate::query(&g, &q08).unwrap().rows,
                     [vec![Some(Literal::from("Ada").into())]]
                 );
             });
-            check("q12b", background, || assert!(crate::ask(&g, q12b).unwrap()));
+            check("q12b", background_pairs, || assert!(crate::ask(&g, &q12b).unwrap()));
         }
     }
 }

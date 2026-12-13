@@ -443,17 +443,34 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             let jv = &connecting[0];
             let rk = result.col(jv).unwrap();
             let pp = var_pos(i, jv).unwrap();
-            result = bind_join_from(
-                (graph, store_for(i)),
-                result,
-                &prepared[i].id_pat,
-                &prepared[i].pos_vars,
-                rk,
-                pp,
-                pfilter(i),
-            )?;
-            #[cfg(all(test, feature = "dp-planner", feature = "id-filter-fastpath"))]
-            bind_join_run_grouping::observe_join_rows(result.rows.len());
+            // Only intermediate results need a bound. The last probe must
+            // emit the complete bag even when its estimate is too small.
+            loop {
+                #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+                let limit = if remaining != 0 && deferred_dp.is_some() {
+                    new_card.ceil() as usize
+                } else {
+                    usize::MAX
+                };
+                if try_bind_join_from(
+                    (graph, store_for(i)),
+                    &mut result,
+                    &prepared[i].id_pat,
+                    &prepared[i].pos_vars,
+                    (rk, pp),
+                    pfilter(i),
+                    #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+                    limit,
+                )? {
+                    break;
+                }
+                // The partial output has been dropped. If enumeration
+                // declines, retry this step once without the estimate.
+                #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+                if let Some(bindings) = deferred_dp.take().and_then(run_dp) {
+                    return bindings.map(Some);
+                }
+            }
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;

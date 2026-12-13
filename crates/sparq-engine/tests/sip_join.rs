@@ -91,26 +91,7 @@ fn q08_dataset() -> Graph {
     load(&ttl)
 }
 
-const Q08_BODY: &str = "\
-  ?erdoes rdf:type foaf:Person .
-  ?erdoes foaf:name \"Paul Erdoes\"^^xsd:string .
-  {
-    ?document dc:creator ?erdoes .
-    ?document dc:creator ?author .
-    ?document2 dc:creator ?author .
-    ?document2 dc:creator ?author2 .
-    ?author2 foaf:name ?name
-    FILTER (?author != ?erdoes &&
-            ?document2 != ?document &&
-            ?author2 != ?erdoes &&
-            ?author2 != ?author)
-  } UNION {
-    ?document dc:creator ?erdoes .
-    ?document dc:creator ?author .
-    ?author foaf:name ?name
-    FILTER (?author != ?erdoes)
-  }
-";
+const Q08_BODY: &str = include_str!("fixtures/q08-body.rq");
 
 #[test]
 fn q08_shape_equivalence() {

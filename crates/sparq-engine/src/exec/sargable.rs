@@ -318,8 +318,10 @@ pub(crate) fn split_sargable<'a>(
         return (vec![None; patterns.len()], filters.to_vec());
     }
     // Captured variables can take precedence over a scanned binding.
+    // In a capped group even removing one row can swap the hash probe
+    // side and send a different first key to a budgeted OPTIONAL.
     #[cfg(feature = "id-filter-fastpath")]
-    if !_correlated {
+    if !_correlated && (_capped_seed.is_none() || !budget::working_set_limited()) {
         if let Some((var, id)) = excluded_join_iri(graph, patterns, filters) {
             let mut scans: Vec<_> = patterns
                 .iter()

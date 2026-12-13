@@ -460,47 +460,62 @@ mod excluded_seed {
     }
 
     #[test]
-    fn capped_optional_keeps_rhs_order_under_row_budget() {
+    fn capped_optional_keeps_rhs_order_under_working_set_limits() {
         // With PSO, :k2 has the lower id but :x1 comes first in subject
         // order. Compact indexes only have POS, so put :k1 first there
         // and check the requested order even when the store declines it.
         use sparq_core::store::{Perm, BUILT};
         let pso = BUILT.contains(&Perm::Pso);
-        let mut ttl = String::from(
-            "@prefix : <http://ex/> .
-             :x1 :a :hub . :x2 :a :hub . :k2 a :Key .
-             :x1 :p :k1 . :x2 :p :k2 . :y1 :q :k1 . :y2 :q :k2 .
-             :k1 a :Key ; :payload 1 .",
-        );
-        if !pso {
-            ttl = ttl.replace(":k2 a :Key .", ":k1 a :Key . :k2 a :Key .");
-        }
-        for i in 1..=20 {
-            ttl.push_str(&format!("\n:k2 :payload {i} ."));
-        }
+        let keys = if pso { ":k2 a :Key ." } else { ":k1 a :Key . :k2 a :Key ." };
         let left = "{ ?x :a :hub . ?x :p ?v . ?y :q ?v . FILTER(?v != :hub) }";
         let body = format!("{{ {left} OPTIONAL {{ ?v :payload ?z . ?v a :Key }} }}");
         let select = format!("PREFIX : <http://ex/> SELECT ?v ?z WHERE {body} LIMIT 1");
         let ask = format!("PREFIX : <http://ex/> ASK {body}");
-        let budget = crate::QueryBudget {
-            max_rows: Some(16),
-            ..Default::default()
-        };
-        for load in [Graph::load_str, Graph::load_str_compressed] {
-            let g = load(&ttl, "turtle").unwrap();
-            let (result, steps) = trace(|| crate::query_with_budget(&g, &select, &budget).unwrap());
-            assert_eq!(steps[0].requested, Some(0));
-            assert_eq!(
-                result.rows,
-                [vec![
-                    Some(oxrdf::NamedNode::new("http://ex/k1").unwrap().into()),
-                    Some(oxrdf::Literal::from(1).into())
-                ]]
+        // Removing the extra :hub row ties the hash inputs and switches
+        // the probe to :q, whose first subject points to the expensive key.
+        for triples in [
+            ":x1 :p :k1 . :x2 :p :k2 . :y1 :q :k1 . :y2 :q :k2 .",
+            ":x1 :p :k1, :hub . :x2 :p :k2 . :y2 :q :k2 . :y1 :q :k1 .",
+        ] {
+            let mut ttl = format!(
+                "@prefix : <http://ex/> .
+                 :x1 :a :hub . :x2 :a :hub . {keys}
+                 {triples}
+                 :k1 a :Key ; :payload 1 ."
             );
-            assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
-            let plan = crate::explain(&g, &select).unwrap();
-            assert_eq!(plan.contains("merge join on ?x"), pso, "{plan}");
-            assert!(plan.contains("filter ?v != IRI id"), "{plan}");
+            for i in 1..=20 {
+                ttl.push_str(&format!("\n:k2 :payload {i} ."));
+            }
+            for load in [Graph::load_str, Graph::load_str_compressed] {
+                let g = load(&ttl, "turtle").unwrap();
+                // Without a budget either key can be first. The exclusion
+                // must still leave the merge column available.
+                let (_, steps) = trace(|| crate::query(&g, &select).unwrap());
+                assert_eq!(steps[0].requested, Some(0));
+                for budget in [
+                    crate::QueryBudget {
+                        max_rows: Some(16),
+                        ..Default::default()
+                    },
+                    crate::QueryBudget {
+                        max_bytes: Some(16 * budget::BYTES_PER_ID),
+                        ..Default::default()
+                    },
+                ] {
+                    let result = crate::query_with_budget(&g, &select, &budget).unwrap();
+                    assert_eq!(
+                        result.rows,
+                        [vec![
+                            Some(oxrdf::NamedNode::new("http://ex/k1").unwrap().into()),
+                            Some(oxrdf::Literal::from(1).into())
+                        ]]
+                    );
+                    assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
+                }
+                let plan = crate::explain(&g, &select).unwrap();
+                assert_eq!(plan.contains("merge join on ?x"), pso, "{plan}");
+                assert!(plan.contains("filter ?v != IRI id"), "{plan}");
+            }
         }
     }
 
