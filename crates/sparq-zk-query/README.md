@@ -4,8 +4,7 @@ Research grade, externally unaudited, unpublished and opt-in. The default compil
 
 ## ✨ Compiler contracts
 
-Public request bounds choose the smallest fitting credential, quad and table buckets.
-The key reveals capacities and query structure. Private counts cannot select another bucket. An exceeded bound stops proof preparation.
+Public bounds select the smallest fitting credential, quad and table buckets. The key reveals capacities and query structure. Private counts cannot change buckets. Overflow stops proof preparation.
 Separate public quad limits choose the ordered credential-slot buckets. `OpeningProfile` selects compact
 `Solid` bounds, `LongObjects` for holder Multikey lexicals, or `Extended` for larger resource identifiers.
 The request stores selected opening bounds and optional envelope consumers. The plan hash commits both.
@@ -20,24 +19,16 @@ Joins consume one output occurrence per compatible pair. FILTER checks its compl
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
-OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
-keeps all passing merges or falls back once. BIND preserves signed numeric terms and leaves errors unbound. Expressions distinguish values, SPARQL errors and capacity refusals.
+OPTIONAL with EXISTS or NOT EXISTS keeps every passing merge or falls back once. BIND preserves signed numeric terms and leaves errors unbound.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Identity uses RDF term encoding.
-Equality uses numeric promotion where available and compares both text and language tag for language strings.
-Distinct literals from disjoint supported families compare false in filters, membership and released bindings.
-Unequal opaque literals produce an expression error. The engine still reports errors for some plain-string
-comparisons with numbers, dates or booleans.
+Equality promotes compatible numbers and compares language strings by text and tag. Disjoint supported families compare false in FILTER, IN and released expressions.
+Unequal opaque literals raise an expression error. The engine still reports errors for some plain-string comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
-Supply credentials in holder order. Both compilers reject repeated signed messages
-with `Error::DuplicateCredential` before assigning graphs. Both circuits check every
-active pair, and the verifier checks revealed messages independently. Distinct
-issuances can carry the same RDF claims.
-
-The default graph contains only the merged credential claims. Each credential also gets a
-request-scoped named graph. The reserved named graph
-`<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`
-assertions. `GRAPH ?g` ranges over the credential graphs and the reserved graph.
+Present credentials in holder order. Both compilers reject repeated signed messages with `Error::DuplicateCredential`.
+The circuits check each active pair and the verifier checks revealed messages. Distinct issuances may contain identical claims.
+The default graph merges claims. Each credential gets a request-scoped named graph. `GRAPH ?g` also includes
+`<https://w3id.org/sparq/vcq#verifiedIssuers>`, which holds the derived `vcq:verifiedIssuer` assertions.
 
 Property paths use the active graph for every step and zero-length seed.
 Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
