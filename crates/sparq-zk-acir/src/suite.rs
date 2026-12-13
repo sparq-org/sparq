@@ -336,6 +336,8 @@ pub(crate) fn dataset(
             object_enc: issuer_enc,
         });
     }
+    c.section.set("credential distinctness");
+    crypto::distinct_messages(c, &messages, &used);
     c.section.set("commitment");
     crypto::commitment(
         c,

@@ -25,6 +25,11 @@ keeps all passing merges or falls back once. BIND preserves signed numeric terms
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Identity uses RDF term encoding.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
+Supply credentials in holder order. Both compilers reject repeated signed messages
+with `Error::DuplicateCredential` before assigning graphs. Both circuits check every
+active pair, and the verifier checks revealed messages independently. Distinct
+issuances can carry the same RDF claims.
+
 The default graph contains only the merged credential claims. Each credential also gets a
 request-scoped named graph. The reserved named graph
 `<https://w3id.org/sparq/vcq#verifiedIssuers>` holds the method-derived `vcq:verifiedIssuer`

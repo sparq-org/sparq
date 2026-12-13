@@ -301,13 +301,27 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
     }
 }
 #[test]
-fn duplicate_credentials_have_distinct_graphs_and_position_is_not_queryable() {
+fn distinct_messages_with_identical_claims_have_distinct_graphs() {
     let credential = signed(
         triple("<urn:s>", &ex("massGrams"), &int(1)),
         "urn:issuer",
         10,
     );
-    let data = graphs::canonical_credentials(vec![credential.clone(), credential]).unwrap();
+    let duplicate = vec![credential.clone(), credential.clone()];
+    assert_eq!(
+        graphs::canonical_credentials(duplicate.clone()).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    assert_eq!(
+        graphs::cells(&duplicate).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    let second = signed(
+        triple("<urn:s>", &ex("massGrams"), &int(1)),
+        "urn:issuer",
+        11,
+    );
+    let data = graphs::canonical_credentials(vec![credential, second]).unwrap();
     let query = format!("SELECT ?g {{GRAPH ?g {{?s {} ?x}}}}", ex("massGrams"));
     let p = graphs::lower(
         &query,

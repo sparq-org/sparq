@@ -617,10 +617,10 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` returns `Result`; propagate metadata-validation errors
-before assigning fixture ranks. Its graph evaluation requires canonical credential
-order and refuses an unsorted fixture. The canonical native method preserves the
-ordered slots selected by its request.
+`canonical_credentials` sorts by signed message and rejects equal messages.
+Fixture evaluation requires strictly increasing message order. The authenticated
+method preserves holder order and checks every active pair in both signature
+modes. Distinct issuances may carry the same RDF claims.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell

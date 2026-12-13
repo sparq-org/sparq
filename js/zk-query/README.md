@@ -48,6 +48,8 @@ query proving, it must include a credential root typed as VerifiableCredential
 and its issuer IRI. The proof configuration must name its verification-method
 IRI. Both must match an authorized trust member; arbitrary signed graphs without
 these properties receive a named refusal.
+Pass credentials in presentation order. Repeating a signed message raises
+`CREDENTIAL_NOT_ADMITTED_ERROR` in either signature mode.
 The default graph is the merge of credential claims. The method derives
 `vcq:verifiedIssuer` assertions from the authenticated trust members and places them
 in `<https://w3id.org/sparq/vcq#verifiedIssuers>`. `GRAPH ?g` ranges over the

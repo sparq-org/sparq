@@ -397,6 +397,20 @@ pub fn assemble_dataset(
     })
 }
 
+/// Keep holder order. The signed message identifies a credential independently
+/// of its signature, membership path and presentation-local graph label.
+pub(crate) fn distinct_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    let mut messages = Vec::with_capacity(credentials.len());
+    for credential in credentials {
+        let message = suite::field_bytes(credential.signed_message()?);
+        if messages.contains(&message) {
+            return Err(Error::DuplicateCredential);
+        }
+        messages.push(message);
+    }
+    Ok(messages)
+}
+
 /// Assemble graph views from signed credentials and verifier-selected trust members.
 /// This host helper checks issuer identity, verification method and signing key.
 /// Other envelope conditions belong to their respective policy consumers.
@@ -411,6 +425,7 @@ pub fn assemble_issuer_dataset(
         .map(trust_member_digest)
         .collect::<Result<Vec<_>, _>>()?;
     canonical_set_root(&members)?;
+    distinct_messages(credentials)?;
     let mut opened = Vec::with_capacity(credentials.len());
     let mut issuers = Vec::with_capacity(credentials.len());
     for (index, credential) in credentials.iter().enumerate() {
@@ -423,14 +438,24 @@ pub fn assemble_issuer_dataset(
     assemble_dataset(&opened, &issuers, request_digest)
 }
 
-/// Salted commitment to the ordered, authenticated suite messages.
+/// Salted commitment to the ordered suite messages. This low-level encoding
+/// does not admit credentials or assign graphs.
 pub fn dataset_commitment(credentials: &[Credential], salt: Word) -> Result<Word, Error> {
-    let mut bytes = DATASET_DOMAIN.to_vec();
-    bytes.extend(salt);
-    for credential in credentials {
-        bytes.extend(suite::field_bytes(credential.signed_message()?));
+    let messages = credentials
+        .iter()
+        .map(|c| c.signed_message().map(suite::field_bytes))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(commit_messages(&messages, salt))
+}
+
+pub(crate) fn commit_messages(messages: &[Word], salt: Word) -> Word {
+    let mut hash = Sha256::new();
+    hash.update(DATASET_DOMAIN);
+    hash.update(salt);
+    for message in messages {
+        hash.update(message);
     }
-    Ok(Sha256::digest(bytes).into())
+    hash.finalize().into()
 }
 
 pub(crate) fn field(word: Word) -> Result<Fr, Error> {

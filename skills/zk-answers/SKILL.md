@@ -67,7 +67,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
-  Put the existing compiler's suite credentials in `Wallet::circuit`.
+  Put the compiler's suite credentials in `Wallet::circuit` in presentation order.
+  A repeated signed message yields `Rejection::Credential`.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   direct bridge use, pass `&sd::EcdsaSd2023` to

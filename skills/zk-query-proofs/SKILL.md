@@ -70,6 +70,8 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
+Present credentials in holder order with pairwise distinct signed messages.
+Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.

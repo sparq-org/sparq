@@ -313,6 +313,10 @@ impl Compiler {
         freshness(request, now())?;
         evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
+        if credentials.len() > plan.bounds().credentials as usize {
+            return Err(Error::Capacity("credential dataset".into()));
+        }
+        let messages = crate::credential::distinct_messages(credentials)?;
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;
@@ -338,7 +342,7 @@ impl Compiler {
             }
         })?;
         let result = Answer::release(&trace.result, &plan, &vocabulary, encoder)?;
-        let input_commitment = crate::credential::dataset_commitment(credentials, salt)?;
+        let input_commitment = crate::credential::commit_messages(&messages, salt);
         agreement(request, input_commitment)?;
         let mut presentation = Presentation {
             request_digest: request.digest(),
