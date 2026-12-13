@@ -35,7 +35,7 @@ const COMPACT: &[Perm] = &[Perm::Spo, Perm::Pos, Perm::Osp];
 /// POS→P*/PO*, OSP→O*/OS*) at half the memory, at the cost of some merge joins (and
 /// some lazy-count fast paths) falling back to hashing / sorting.
 // Compact set on wasm ALWAYS (memory-bound target), or on native opt-in via the
-// `compact-index` feature (for testing). Keyed on `target_arch` — NOT just a feature —
+// `compact-index` feature. Keyed on `target_arch` — NOT just a feature —
 // so the wasm choice does not leak to the native build via Cargo feature unification.
 #[cfg(not(any(target_arch = "wasm32", feature = "compact-index")))]
 pub const BUILT: &[Perm] = &[Perm::Spo, Perm::Sop, Perm::Pso, Perm::Pos, Perm::Osp, Perm::Ops];
@@ -612,11 +612,8 @@ impl TripleStore {
     ///   the trade does not exist and derived wins outright.
     /// * With three permutations AND enough threads to give every permutation its own core,
     ///   concurrent-N runs all three in parallel while the derived chain SPO->OSP->POS is
-    ///   strictly serial, so derived LOSES. This is a knowing, documented regression in a
-    ///   configuration that ships nowhere — `compact-index` is wasm-only in production
-    ///   (`BUILT` keys it on `target_arch`, and the wasm build has no threads) and is
-    ///   native-opt-in "for testing"; the one native consumer is the `bench/memtier` research
-    ///   spike. It is NOT worth a second build path here; see the follow-up issue.
+    ///   strictly serial. The native `compact-index` profile accepts that potential
+    ///   build-time cost to reduce the number of resident indexes.
     ///
     /// The above is the STRUCTURAL argument, and the direction of the six-permutation trade —
     /// including whether concurrent-N eventually catches up at a high enough thread count — is
@@ -799,7 +796,7 @@ impl TripleStore {
         self.save_pred_stats(dir)
     }
 
-    /// Copies the unchanged indexes into a staged base without decoding them.
+    /// Copies available indexes into a staged base without decoding them.
     #[cfg(feature = "mmap")]
     pub(crate) fn copy_base_permutations(
         &self,
@@ -807,11 +804,13 @@ impl TripleStore {
         staged: &std::path::Path,
     ) -> std::io::Result<()> {
         debug_assert!(self.overlay.is_none());
-        for i in 0..Perm::ALL.len() {
+        for (i, perm) in Perm::ALL.into_iter().enumerate() {
             let name = format!("perm{i}.bin");
-            let mut source = std::fs::File::open(base.join(&name))?;
-            let mut target = crate::FreshFile::create(&staged.join(name))?;
-            std::io::copy(&mut source, &mut target)?;
+            let mut target = crate::FreshFile::create(&staged.join(&name))?;
+            if self.has_perm(perm) {
+                let mut source = std::fs::File::open(base.join(name))?;
+                std::io::copy(&mut source, &mut target)?;
+            }
             target.commit()?;
         }
         self.save_pred_stats(staged)

@@ -452,7 +452,7 @@ fn cmd_scaling(args: &[String]) {
 
     println!("subsystem\tthreads\tbest_ms\tspeedup\tefficiency");
 
-    // LOAD subsystem — re-load the file inside each pool size (parse + dict-merge + 6 perms).
+    // LOAD subsystem — re-load the file inside each pool size (parse + dict-merge + indexes).
     {
         let mut t_base = 0.0f64;
         for (i, &n) in threads.iter().enumerate() {
@@ -529,7 +529,7 @@ fn cmd_scaling(args: &[String]) {
 ///   parse  — decompress + parse + count only (constant memory, unbounded): the
 ///            raw front-end ceiling.
 ///   intern — + dictionary interning (memory grows with distinct terms); capped.
-///   full   — + collect triples and build the six permutation indexes; capped.
+///   full   — + collect triples and build the permutation indexes; capped.
 /// Reports triples/s and extrapolates to full Wikidata truthy (~8.0B triples).
 fn cmd_ingest(args: &[String]) {
     let path = match args.get(2) {
@@ -632,7 +632,10 @@ fn cmd_ingest(args: &[String]) {
     }
     println!("decompress+parse : {parse_secs:.1}s");
     if mode == "full" {
-        println!("index build      : {build_secs:.1}s (6 permutations)");
+        println!(
+            "index build      : {build_secs:.1}s ({} permutations)",
+            sparq_core::store::BUILT.len()
+        );
     }
     println!("total            : {total:.1}s");
     println!("throughput       : {:.2} M triples/s", rate / 1e6);
@@ -1774,7 +1777,7 @@ mod open_reader_tests {
 }
 
 /// (sq-7d3dj.32.2.1) The in-RAM store profile selected by `SPARQ_STORE_PROFILE`.
-/// `Raw` is the default six-permutation layout; `Compressed` re-encodes into the
+/// `Raw` keeps the compiled index set uncompressed. `Compressed` re-encodes into the
 /// block-compressed in-RAM mode (`Graph::into_compressed`). Read once per load from the env.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StoreProfile {
@@ -1927,7 +1930,7 @@ fn load(path: &str, format: &str) -> sparq_core::Graph {
 /// DETERMINISTIC memory-composition breakdown as `name<TAB>value` lines on stdout, plus the
 /// process RSS counters. This is the at-scale extension of the CI `store_bytes_per_triple`
 /// metric (scripts/ci-bench.sh greps the same `heap_bytes()` self-accounting off the load
-/// summary line): here the total is DECOMPOSED into its components — dictionary vs the six
+/// summary line): here the total is DECOMPOSED into its components — dictionary vs the
 /// permutation indexes vs the numeric/temporal caches — so a bytes-per-triple figure comes
 /// with its explanation, and the kernel's `VmRSS`/`VmHWM` (post-load resident + peak during
 /// load, Linux `/proc/self/status`; 0 elsewhere) sit next to the self-accounted heap so
@@ -1974,6 +1977,7 @@ fn cmd_memstat(args: &[String]) {
         "raw"
     };
     println!("mode\t{mode}");
+    println!("permutations\t{}", sparq_core::store::BUILT.len());
     println!("triples\t{}", g.len());
     println!("dict_terms\t{}", g.dict().len());
     println!("load_s\t{:.3}", load_s);

@@ -2981,21 +2981,7 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        // Compute per-predicate stats once (a one-time POS/PSO scan) and persist them so
-        // query-open never re-scans those indexes — keeping out-of-core open fast + small.
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
-        std::fs::remove_dir_all(&tmp).ok();
-        // Sync the completed root, including the final statistics cache.
-        fsync_files_in(dir).map_err(|e| e.to_string())?;
-        Ok(())
+        finish_external_build(dir, scratch).map_err(|e| e.to_string())
     }
 
     /// (sq-5atq) EXTERNAL-MEMORY build for a DATASET WITH NAMED GRAPHS — the
@@ -3387,19 +3373,7 @@ impl Graph {
             compress_perm_file_in_place(&spo_path)?;
         }
 
-        // Empty files for the unbuilt permutations so `open` finds all six slots.
-        for i in 0..6 {
-            let p = dir.join(format!("perm{i}.bin"));
-            if !p.exists() {
-                write_fresh(&p, &[]).map_err(|e| e.to_string())?;
-            }
-        }
-        let store = TripleStore::open(dir, None).map_err(|e| e.to_string())?;
-        store.save_pred_stats(dir).map_err(|e| e.to_string())?;
-        std::fs::remove_dir_all(&tmp).ok();
-        // Sync the completed default-only image, including its statistics cache.
-        fsync_files_in(dir).map_err(|e| e.to_string())?;
-        Ok(())
+        finish_external_build(dir, scratch).map_err(|e| e.to_string())
     }
 
     /// The cached image of a term id, or `None` on a [`numeric_cache_value`] miss.
@@ -5727,6 +5701,19 @@ impl Drop for ScratchDir {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.path).ok();
     }
+}
+
+/// Complete all six slots before reopening the indexes for predicate statistics.
+#[cfg(feature = "mmap")]
+fn finish_external_build(dir: &std::path::Path, scratch: ScratchDir) -> std::io::Result<()> {
+    for (i, perm) in store::Perm::ALL.iter().enumerate() {
+        if !store::BUILT.contains(perm) {
+            write_fresh(&dir.join(format!("perm{i}.bin")), &[])?;
+        }
+    }
+    TripleStore::open(dir, None)?.save_pred_stats(dir)?;
+    drop(scratch);
+    fsync_files_in(dir)
 }
 
 /// The lock on `dir` to hold while a build writes it ([`dir_lock`]), and its resolved path.
