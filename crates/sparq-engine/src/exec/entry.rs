@@ -92,7 +92,7 @@ fn select_bindings(
             }
         }
     }
-    eval_modified(graph, local, pattern)
+    eval_query_root(graph, local, pattern)
 }
 
 #[cfg(feature = "dp-planner")]
@@ -594,10 +594,9 @@ pub(crate) fn ask_plan(pattern: &GraphPattern) -> GraphPattern {
 /// ASK evaluation: `true` iff `pattern` has at least one solution. ASK observes only
 /// solution EXISTENCE, so the plan is first simplified shape-locally (`ask_simplify`:
 /// ORDER BY / DISTINCT stripped where provably emptiness-neutral) and then wrapped in
-/// a `LIMIT 1` slice so the capped paths — the early-terminating single-pattern scan
-/// AND the block-driven conjunctive join chain plus the capped UNION / OPTIONAL /
-/// Join arms of `try_capped` — stop at the first complete solution instead of
-/// materialising the full result. Shapes without a capped path evaluate normally
+/// a `LIMIT 1` slice. Standalone cyclic BGPs stop at the first complete
+/// solution. Scans, binary joins, UNION and OPTIONAL can also stop early
+/// through `try_capped`. Shapes without a capped path evaluate normally
 /// (the row count is irrelevant — only emptiness is observed).
 /// (sq-7d3dj.30.8)
 pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
@@ -609,7 +608,7 @@ pub fn eval_ask(graph: &Graph, pattern: &GraphPattern) -> Result<bool, String> {
     }
     let sliced = GraphPattern::Slice { inner: Box::new(simplified), start: 0, length: Some(1) };
     let mut local = LocalVocab::for_dataset(graph);
-    let b = eval_modified(graph, &mut local, &sliced)?;
+    let b = eval_query_root(graph, &mut local, &sliced)?;
     budget::check(b.rows.len())?;
     Ok(!b.rows.is_empty())
 }
