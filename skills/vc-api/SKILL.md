@@ -50,6 +50,9 @@ credential verifier's default proof check. A supplied holder must match the
 terminal presentation proof's `did:key` controller; holder omission is supported.
 Unsupported proof kinds and unsigned documents are errors.
 
+Issuance and verification use RDFC-1.0 Appendix A for signature input,
+including the escapes for U+FFFE and U+FFFF in literal values.
+
 Proofs may be an object or a nonempty set. `previousProof` is a string or
 nonempty list of proof IDs in that set. Dependencies verify first; terminal
 credential proofs must use the issuer's key, while referenced proofs may use

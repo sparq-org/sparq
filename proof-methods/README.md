@@ -3,7 +3,7 @@
 This detached Cargo workspace keeps experimental proof methods and comparisons
 outside the root workspace, default engine build and wasm bundle.
 [`answers`](answers/README.md) binds the verifier's multi-method request and
-compares full disclosure, ECDSA selective disclosure and
+compares Ed25519 and P-256 full disclosure, ECDSA and BBS selective disclosure and
 [zkRDF](../crates/sparq-zkrdf/README.md) with the existing circuit and zkVM. It is a
 research-grade, unaudited local profile of the
 [answer specification](../site/specs/zksparql-answers.typ).

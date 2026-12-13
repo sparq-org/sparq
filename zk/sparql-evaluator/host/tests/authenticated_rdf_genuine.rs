@@ -414,7 +414,7 @@ fn binding_controls(
         r.policy.authorization[0].verification_method = fixture::OTHER_VM.into();
     });
     edit("key_table_other_key", &|r| {
-        r.policy.authorization[0].public_key = fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        r.policy.authorization[0].public_key = fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     });
     match case.authority {
         Authority::Agreed => {

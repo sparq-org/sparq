@@ -1,6 +1,6 @@
 ---
 name: verifiable-credentials
-description: Verify and sign RDF graphs with W3C Data Integrity (eddsa-rdfc-2022 — standard Ed25519 over RDFC-1.0 + SHA-256) and resolve did:key/did:web to a verification key, with the opt-in sparq-vc crate. Use when you trust the SIGNER's key but need tamper-evidence / non-repudiation over an RDF answer (audit trails, data marketplaces, journalistic provenance, agent-to-agent exchange) — the standards-interop, vetted-crypto complement to the in-circuit ZK estate (sparq-zk). Covers sign/verify (sign_graph/verify_graph), ProofConfig binding, DidKeyResolver, and the pluggable did:web DidDocumentFetcher.
+description: Verify and sign RDF graphs with W3C Data Integrity (eddsa-rdfc-2022 — standard Ed25519 over RDFC-1.0 + SHA-256) and verify ecdsa-rdfc-2019 with SEC1 issuer keys or resolve did:key/did:web to an Ed25519 verification key, with the opt-in sparq-vc crate. Use when you trust the SIGNER's key but need tamper-evidence / non-repudiation over an RDF answer (audit trails, data marketplaces, journalistic provenance, agent-to-agent exchange) — the standards-interop, vetted-crypto complement to the in-circuit ZK estate (sparq-zk). Covers sign/verify (sign_graph/verify_graph), ProofConfig binding, DidKeyResolver, and the pluggable did:web DidDocumentFetcher.
 license: MIT
 metadata:
   version: "0.1.0"
@@ -23,8 +23,8 @@ whose Schnorr-over-Baby-JubJub signatures are deliberately non-interoperable.
 > non-repudiation only** — **NOT** confidentiality, **NOT** zero-knowledge, **NOT**
 > selective disclosure. It proves *who signed* and *that nothing changed*, and reveals
 > the full signed content to the verifier. This surface makes **no privacy claim**.
-> Unlinkable / selective-disclosure presentation is the ZK estate's job (or a later
-> `bbs-2023` phase). `did:key` is self-certifying (the DID *is* the key) — a stable
+> The [answer methods](../zk-answers/SKILL.md) handle selective disclosure
+> with `ecdsa-sd-2023` and baseline `bbs-2023`. `did:key` is self-certifying (the DID *is* the key) — a stable
 > identifier, not a trust anchor; `did:web`'s root of trust is whoever controls the host.
 
 ## Prerequisites
@@ -71,6 +71,41 @@ let verified = verify(&triples, &proof, &DidKeyResolver).unwrap();
 assert_eq!(verified.verification_method, cfg.verification_method);
 ```
 
+## Verify an ECDSA credential
+
+For [`ecdsa-rdfc-2019`](https://www.w3.org/TR/vc-di-ecdsa/), resolve and authorize
+the SEC1 public key for the named verification method independently. The key
+selects P-256 with SHA-256 or P-384 with SHA-384. Both compressed and
+uncompressed points are supported. Supply the base58btc multibase proof value
+over the fixed-width `r || s` signature. Keep Ed25519 DID resolution separate.
+
+```rust
+use sparq_vc::{DataIntegrityProof, ECDSA_RDFC_2019, PROOF_TYPE, ProofConfig, verify_ecdsa};
+
+let proof = DataIntegrityProof {
+    proof_type: PROOF_TYPE.into(),
+    cryptosuite: ECDSA_RDFC_2019.into(),
+    config: ProofConfig::new(method).with_created(created),
+    proof_value,
+};
+let verified = verify_ecdsa(&triples, &proof, &issuer_key)?;
+```
+
+Map the actual proof type, suite and options exactly. Check expected options
+and issuer authorization as for Ed25519. `ProofConfig::to_triples(suite)`
+validates the options and builds their unsigned RDF. For bridges which already
+validated and hashed both graphs, `verify_ecdsa_hash_data` accepts SEC1 bytes,
+configuration hash followed by document hash, and the raw signature.
+Use `rdfc_hash_data::<sha2::Sha384>(&triples, &config_triples)?` for P-384
+or `Sha256` for P-256. The digest selects both RDFC blank-node labeling and
+the hashes over canonical bytes. `ecdsa::p256_key` accepts raw compressed
+or uncompressed SEC1. For Multikey payloads and the answer methods, use
+`ecdsa::compressed_p256_key` (prefix `02` or `03`) before `ecdsa::verify_p256`.
+
+For both Ed25519 and ECDSA, `rdfc_hash_data` applies RDFC-1.0 Appendix A
+to the document and proof configuration, including blank-node hashing.
+Re-sign proofs that used unescaped U+FFFE or U+FFFF in literal values.
+
 ## Signing a stored graph / store
 
 `sign_graph` / `verify_graph` take a `sparq_core::Graph` directly (materialize a named
@@ -93,7 +128,7 @@ canonical RDF encoding) and `sign` the triples.
 
 ## What binds, and what fails closed
 
-The signature covers `SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` (proof
+For Ed25519 and P-256 the signature covers `SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` (proof
 config first, per the spec). Consequences you can rely on:
 
 - **Isomorphism-stable.** A blank-node relabelling or triple reorder of the same graph
@@ -123,8 +158,8 @@ config first, per the spec). Consequences you can rely on:
 
 ## Scope (v1, honest)
 
-- **Cryptosuite:** `eddsa-rdfc-2022` only. `bbs-2023` (selective disclosure) is out of
-  scope — it is the ZK estate's selective-disclosure story.
+- **Suites** include Ed25519 signing and verification and ECDSA verification.
+  Selective disclosure belongs to the detached answer methods.
 - **Inputs are RDF datasets.** `sparq-vc` operates over the RDF-dataset form of a
   credential + its proof config (exactly what RDFC-1.0 canonicalizes). Transforming a
   JSON-LD credential to RDF (context expansion) is the caller's job — e.g. via the
@@ -171,6 +206,8 @@ signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptio
   invalid values): year `0000` (leap) and negative years, `24:00:00` with a zero
   fraction, any number of fraction digits, optional timezone within `±14:00`, real
   calendar dates. Signed exactly as written — never normalized, no whitespace trimming.
+  Use `sparq_vc::validate_created(value)?` for the same check on an expanded
+  `dcterms:created` literal after checking its `xsd:dateTime` datatype.
   The Data Integrity core's `dateTimeStamp` (timezone-required) profile is **not** enforced.
 
 ```rust
@@ -189,7 +226,7 @@ expect, nor credential status. Check those yourself on `VerifiedProof::config`.
 
 ## See also
 
-- [`zk-answers`](../zk-answers/SKILL.md) — compare full Ed25519 disclosure with a detached P-256 `ecdsa-sd-2023` profile. Research grade and externally unaudited.
+- [`zk-answers`](../zk-answers/SKILL.md) — compare Ed25519 and ECDSA full disclosure with `ecdsa-sd-2023` and baseline `bbs-2023`. Research grade and externally unaudited.
 - [`zk-query-proofs`](../zk-query-proofs/SKILL.md) — the zero-knowledge / selective-disclosure complement (in-circuit, `nargo`/`bb`).
 - [`rdf-canon`](../rdf-canon/SKILL.md) — the RDFC-1.0 canonical unit the proof binds to.
 - [`prov-lineage`](../prov-lineage/SKILL.md) — W3C PROV-O lineage for derived graphs.
