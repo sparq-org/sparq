@@ -15,7 +15,7 @@ pub(super) fn project_bindings(b: Bindings, vars: &[Variable]) -> Bindings {
         .map(|row| cols.iter().map(|c| c.map(|i| row[i]).unwrap_or(NO_ID)).collect())
         .collect();
     let sorted_by = b.sorted_by.filter(|sv| vars.contains(sv));
-    Bindings { vars: vars.to_vec(), rows, sorted_by }
+    Bindings::new(vars.to_vec(), rows, sorted_by)
 }
 
 pub(super) fn distinct_bindings(b: &mut Bindings) {
@@ -475,7 +475,8 @@ pub(super) fn order_bindings(
         Ok(sort_cell_val(eval_compiled(graph, local, b, row, e)?))
     };
     // The sort key (vector of (descending, SortCell)) for one row.
-    let key_of = |row: &Row| -> Result<Vec<(bool, SortCell)>, String> {
+    let key_of = |i: usize, row: &Row| -> Result<Vec<(bool, SortCell)>, String> {
+        let _row = RowIndex::enter(i);
         let mut key = Vec::with_capacity(compiled_order.len());
         for (desc, ce) in &compiled_order {
             key.push((*desc, cell_of(row, ce)?));
@@ -543,14 +544,14 @@ pub(super) fn order_bindings(
                         #[cfg(not(target_arch = "wasm32"))]
                         let _qn = query_now::worker_install(qn);
                         let _qb = query_base_worker_install(&qb);
-                        Ok((key_of(row)?, i))
+                        Ok((key_of(i, row)?, i))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             } else {
                 b.rows
                     .iter()
                     .enumerate()
-                    .map(|(i, row)| Ok((key_of(row)?, i)))
+                    .map(|(i, row)| Ok((key_of(i, row)?, i)))
                     .collect::<Result<Vec<_>, String>>()?
             };
             #[cfg(not(feature = "parallel"))]
@@ -558,7 +559,7 @@ pub(super) fn order_bindings(
                 .rows
                 .iter()
                 .enumerate()
-                .map(|(i, row)| Ok((key_of(row)?, i)))
+                .map(|(i, row)| Ok((key_of(i, row)?, i)))
                 .collect::<Result<_, String>>()?;
 
             // Strict total-order comparator: sort key first (descending as flagged),
@@ -615,7 +616,8 @@ pub(super) fn order_bindings(
         let qb = query_base_snapshot(); // keep BASE visible to IRI()/URI() on workers
         b.rows
             .par_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(i, row)| {
                 let _fns = functions::worker_install(&fns);
                 let _vw = view::worker_install(&vw);
                 let _spx = spatial::worker_install(&spx);
@@ -624,15 +626,15 @@ pub(super) fn order_bindings(
                 #[cfg(not(target_arch = "wasm32"))]
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
-                Ok((key_of(row)?, row.clone()))
+                Ok((key_of(i, row)?, row.clone()))
             })
             .collect::<Result<_, String>>()?
     } else {
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?
+        b.rows.iter().enumerate().map(|(i, row)| Ok((key_of(i, row)?, row.clone()))).collect::<Result<_, String>>()?
     };
     #[cfg(not(feature = "parallel"))]
     let mut keyed: Vec<(Vec<(bool, SortCell)>, Row)> =
-        b.rows.iter().map(|row| Ok((key_of(row)?, row.clone()))).collect::<Result<_, String>>()?;
+        b.rows.iter().enumerate().map(|(i, row)| Ok((key_of(i, row)?, row.clone()))).collect::<Result<_, String>>()?;
 
     let cmp = |a: &(Vec<(bool, SortCell)>, Row), c: &(Vec<(bool, SortCell)>, Row)| {
         for ((desc, av), (_, cv)) in a.0.iter().zip(c.0.iter()) {

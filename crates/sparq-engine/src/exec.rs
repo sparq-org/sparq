@@ -506,6 +506,21 @@ struct Bindings {
     vars: Vec<Variable>,
     rows: Vec<Row>,
     sorted_by: Option<Variable>,
+    /// Consecutive BINDs extend the same solutions. A new set of bindings
+    /// gets its own namespace even if it reuses an earlier row allocation.
+    bnode_scope: std::sync::OnceLock<BnodeScope>,
+}
+
+struct BnodeScope {
+    id: u64,
+    // Only needed when a FILTER compacts rows after BNODE(str) has run.
+    original_rows: Box<[usize]>,
+}
+
+impl BnodeScope {
+    fn row(&self, index: usize) -> usize {
+        self.original_rows.get(index).copied().unwrap_or(index)
+    }
 }
 
 impl Bindings {
@@ -513,7 +528,18 @@ impl Bindings {
         self.vars.iter().position(|x| x == v)
     }
     fn unsorted(vars: Vec<Variable>, rows: Vec<Row>) -> Self {
-        Bindings { vars, rows, sorted_by: None }
+        Self::new(vars, rows, None)
+    }
+    fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
+        Self { vars, rows, sorted_by, bnode_scope: Default::default() }
+    }
+    fn bnode_solution(&self, index: usize) -> (u64, usize) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scope = self.bnode_scope.get_or_init(|| BnodeScope {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            original_rows: Box::default(),
+        });
+        (scope.id, scope.row(index))
     }
 }
 

@@ -107,7 +107,7 @@ fn eval_modifiers(
                     if let Some(n) = try_count(graph, inner) {
                         let id = value_to_id(graph, local, &Value::Num(Num::Int(n as i64)));
                         let row: Row = std::iter::once(id).collect();
-                        return Ok(Bindings { vars: vec![av.clone()], rows: vec![row], sorted_by: None });
+                        return Ok(Bindings::unsorted(vec![av.clone()], vec![row]));
                     }
                 }
             }
@@ -609,7 +609,7 @@ pub(super) fn try_topk_orderby_indexed(
     if other_pats.iter().any(|op| op.prepared.is_none()) {
         return Ok(None);
     }
-    let mut result = Bindings { vars: out_vars, rows: collected, sorted_by: None };
+    let mut result = Bindings::unsorted(out_vars, collected);
     let use_topk = result.rows.len() > row_budget;
     order_bindings(graph, local, &mut result, expression, if use_topk { Some(row_budget) } else { None })?;
     Ok(Some(result))
@@ -697,7 +697,7 @@ pub(super) fn try_distinct_pushdown(
 
     distinct_pushdown::record(out_ids.len(), total_scanned);
     let rows: Vec<Row> = out_ids.iter().map(|&id| std::iter::once(id).collect()).collect();
-    Ok(Some(Bindings { vars: vec![pvar.clone()], rows, sorted_by: None }))
+    Ok(Some(Bindings::unsorted(vec![pvar.clone()], rows)))
 }
 
 /// Flattens a (possibly nested) `UNION` into its branch patterns; a non-union pattern is
@@ -1813,11 +1813,11 @@ pub(super) fn eval_bgp_binary_capped(
         };
         // One seed slice through the whole chain. A contiguous slice of a sorted
         // scan stays sorted, so merge-join eligibility is preserved.
-        let mut result = Bindings {
-            vars: seed_all.vars.clone(),
-            rows: seed_all.rows[start..end].to_vec(),
-            sorted_by: seed_all.sorted_by.clone(),
-        };
+        let mut result = Bindings::new(
+            seed_all.vars.clone(),
+            seed_all.rows[start..end].to_vec(),
+            seed_all.sorted_by.clone(),
+        );
         for step in 1..prepared.len() {
             if step == order.len() {
                 let prev = order[step - 1];

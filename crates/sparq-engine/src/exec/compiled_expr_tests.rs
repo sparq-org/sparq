@@ -40,6 +40,22 @@ fn one_row_graph() -> Graph {
 }
 
 #[test]
+fn bnode_string_distinguishes_solutions_reusing_a_row_buffer() {
+    let graph = Graph::new();
+    let mut local = LocalVocab::for_dataset(&graph);
+    let expr = Expression::FunctionCall(Function::BNode, vec![str_expr("x")]);
+    let var = Variable::new("node").unwrap();
+    let mut mint = |rows| {
+        let input = Bindings::unsorted(vec![], rows);
+        extend_bindings(&graph, &mut local, input, &var, &expr).unwrap().rows
+    };
+    let mut rows = mint(vec![Row::new()]);
+    let first = rows[0].pop().unwrap();
+    // Pass the very same allocation to a new set of solutions.
+    assert_ne!(first, mint(rows)[0][0]);
+}
+
+#[test]
 fn bnode_string_avoids_named_graph_terms_and_graph_names() {
     let name = Term::NamedNode(oxrdf::NamedNode::new("urn:active").unwrap());
     let b = Bindings::unsorted(vec![], vec![Row::new()]);

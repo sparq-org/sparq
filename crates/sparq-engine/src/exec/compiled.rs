@@ -1514,6 +1514,7 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
     graph: &Graph,
     local: &LocalVocab,
+    b: &Bindings,
     f: &spargebra::algebra::Function,
     nargs: usize,
     ev: E,
@@ -1751,10 +1752,10 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))
             } else {
-                // Equal arguments within one solution share a blank node (see ROW_SCOPE).
+                // Equal arguments within one solution share a blank node.
                 match string_literal(&ev(0)?) {
                     Some(s) => {
-                        let (scope, idx) = ROW_SCOPE.get();
+                        let (scope, idx) = b.bnode_solution(ROW_INDEX.get());
                         fresh_bnode(
                             occupied,
                             format_args!("{BNODE_PREFIX}{scope:x}r{idx}h{:016x}", fx64(&s)),
@@ -1983,7 +1984,7 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(graph, local, f, args.len(), |i| {
+    eval_function_inner(graph, local, b, f, args.len(), |i| {
         eval_expr(graph, local, b, row, &args[i])
     })
 }
@@ -2281,7 +2282,7 @@ pub(super) fn eval_compiled(
             }
             Ok(if errored { Value::Error } else { Value::Bool(false) })
         }
-        FunctionCall(f, args) => eval_function_inner(graph, local, f, args.len(), |i| {
+        FunctionCall(f, args) => eval_function_inner(graph, local, b, f, args.len(), |i| {
             eval_compiled(graph, local, b, row, &args[i])
         }),
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
@@ -2645,13 +2646,23 @@ pub(super) fn resolve_iri(s: &str) -> Option<oxrdf::NamedNode> {
 }
 
 thread_local! {
-    /// The identity of the solution row an expression is being evaluated for:
-    /// (bindings identity — the rows buffer address —, row index). Set by the per-row
-    /// evaluation loops (BIND / FILTER); BNODE(str) derives its label from it, so equal
-    /// arguments within one solution share a blank node while distinct solutions get
-    /// distinct ones. The buffer address is stable across consecutive Extends over the
-    /// same Bindings (the SELECT-expression case the per-solution rule exists for).
-    pub(super) static ROW_SCOPE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static ROW_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The row within the current bindings. Nested expressions (e.g. EXISTS)
+/// and work stolen by a Rayon worker must restore the enclosing row.
+pub(super) struct RowIndex(usize);
+
+impl RowIndex {
+    pub(super) fn enter(index: usize) -> Self {
+        Self(ROW_INDEX.replace(index))
+    }
+}
+
+impl Drop for RowIndex {
+    fn drop(&mut self) {
+        ROW_INDEX.set(self.0);
+    }
 }
 
 /// The query execution's `NOW()` instant as an `xsd:dateTime` lexical (civil-from-days

@@ -3,7 +3,7 @@ use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparq_core::Graph;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The installed view, plus the "inside GRAPH" suspend flag:
@@ -84,13 +84,15 @@ impl State {
 #[cfg(test)]
 thread_local! {
     static NAMED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DICT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) const BNODE_PREFIX: &str = "fnb";
 
 #[derive(Default)]
 struct NamedIndex {
-    probed: AtomicBool,
+    scan_cost: OnceLock<usize>,
+    probes: AtomicUsize,
     labels: OnceLock<FxHashSet<Box<str>>>,
 }
 
@@ -126,14 +128,35 @@ impl<'a> BlankNodes<'a> {
         if !self.view.default_empty && self.dataset.id_of(node).is_some() {
             return true;
         }
-        let probe = || self.named().any(|(name, g)| name == node || g.id_of(node).is_some());
+        let matches = |(name, g): &(Term, Graph)| name == node || g.id_of(node).is_some();
         let Some(index) = &self.index else {
-            return probe();
+            return self.named().any(matches);
         };
-        // A single candidate should never force a scan of large dictionaries.
-        // Only the choice of first probe is relaxed. OnceLock publishes the index.
-        if index.labels.get().is_none() && !index.probed.swap(true, Ordering::Relaxed) {
-            return probe();
+        // A free candidate visits the entire catalog. Use the first such
+        // pass to estimate the cost of indexing the visible dictionaries.
+        // Races affect only the estimate. OnceLock publishes the index once.
+        let cost = index.scan_cost.get();
+        if index.labels.get().is_none()
+            && cost.is_none_or(|&entries| index.probes.load(Ordering::Relaxed) < entries)
+        {
+            let mut entries = 0usize;
+            let mut probes = 0;
+            let found = self.named().any(|pair| {
+                probes += 1;
+                if cost.is_none() {
+                    entries = entries.saturating_add(pair.1.dict().len());
+                }
+                matches(pair)
+            });
+            if !found {
+                // A complete pass also checks visibility for omitted graphs.
+                probes = self.dataset.named().len();
+                if cost.is_none() {
+                    let _ = index.scan_cost.set(entries);
+                }
+            }
+            index.probes.fetch_add(probes, Ordering::Relaxed);
+            return found;
         }
         let labels = index.labels.get_or_init(|| {
             let mut labels = FxHashSet::default();
@@ -149,6 +172,8 @@ impl<'a> BlankNodes<'a> {
                     reserve(b.as_str());
                 }
                 for (_, part) in graph.dict().iter() {
+                    #[cfg(test)]
+                    DICT_VISITS.set(DICT_VISITS.get() + 1);
                     if let sparq_core::dict::TermParts::Blank(label) = part {
                         reserve(label);
                     }
@@ -229,6 +254,24 @@ mod tests {
     }
 
     #[test]
+    fn bnode_pair_avoids_scanning_large_named_dictionaries() {
+        let mut data = String::new();
+        for g in 0..9 {
+            for i in 0..1024 {
+                data.push_str(&format!("<urn:s{i}> <urn:p> <urn:t> <urn:g{g}> .\n"));
+            }
+        }
+        let dataset = Graph::load_dataset(&data, "nquads").unwrap();
+        DICT_VISITS.set(0);
+        let result = crate::query(&dataset, "SELECT (BNODE() AS ?a) (BNODE() AS ?b) WHERE {}").unwrap();
+        assert_eq!(result.len(), 1);
+        let row = &result.rows[0];
+        assert!(row.iter().all(|t| t.as_ref().unwrap().is_blank_node()));
+        assert_ne!(row[0], row[1]);
+        assert_eq!(DICT_VISITS.get(), 0);
+    }
+
+    #[test]
     fn bnode_catalog_visits_are_shared_across_graph_scopes() {
         let data: String = (0..64)
             .map(|i| format!("<urn:s> <urn:p> <urn:v> <urn:g{i}> .\n"))
@@ -243,13 +286,17 @@ mod tests {
              }",
         ] {
             NAMED_VISITS.set(0);
+            DICT_VISITS.set(0);
             let result = crate::query(&dataset, text).unwrap();
             assert_eq!(result.len(), 64);
             for row in result.rows {
                 assert!(row[1].as_ref().unwrap().is_blank_node());
             }
-            // One direct probe and one index build for the whole query.
-            assert_eq!(NAMED_VISITS.get(), 2 * dataset.named().len(), "{text}");
+            // Equal-sized graphs with no collisions. Direct probes cover
+            // the entry count, then one index build serves the whole query.
+            let entries: usize = dataset.named().iter().map(|(_, g)| g.dict().len()).sum();
+            assert_eq!(NAMED_VISITS.get(), entries + dataset.named().len(), "{text}");
+            assert_eq!(DICT_VISITS.get(), entries, "{text}");
         }
     }
 }
