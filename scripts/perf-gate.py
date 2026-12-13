@@ -117,8 +117,10 @@ import json
 import os
 import sys
 
+from lib import ratchet
+
 # Default committed ratchet location (source-of-record floor per deterministic metric).
-DEFAULT_BASELINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bench", "perf-baseline.json")
+DEFAULT_BASELINE = ratchet.baseline_path("perf-baseline.json")
 
 # Fallback per-metric config if a baseline file is absent (first bootstrap). The floor=None means
 # "no floor yet — establish it from the current run" (cannot regress against nothing).
@@ -162,9 +164,7 @@ def load_baseline(path):
     """
     if not path or not os.path.exists(path):
         return {k: dict(v) for k, v in DEFAULT_METRICS.items()}
-    with open(path) as fh:
-        obj = json.load(fh)
-    metrics = obj.get("metrics", {})
+    metrics = ratchet.load(path).get("metrics", {})
     out = {}
     for name, cfg in metrics.items():
         out[name] = {
@@ -183,8 +183,7 @@ def write_baseline(path, baseline, preserve_comment_from=None):
     comment = None
     if preserve_comment_from and os.path.exists(preserve_comment_from):
         try:
-            with open(preserve_comment_from) as fh:
-                comment = json.load(fh).get("_comment")
+            comment = ratchet.load(preserve_comment_from).get("_comment")
         except (OSError, ValueError):
             comment = None
     obj = {}
@@ -198,9 +197,7 @@ def write_baseline(path, baseline, preserve_comment_from=None):
         }
         for name, cfg in baseline.items()
     }
-    with open(path, "w") as fh:
-        json.dump(obj, fh, indent=2)
-        fh.write("\n")
+    ratchet.write(path, obj)
 
 
 def _round_floor(v):
@@ -212,8 +209,7 @@ def _round_floor(v):
 
 def load_current(path, metric_names):
     """Current run: github-action-benchmark customSmallerIsBetter JSON = list of {name,unit,value}."""
-    with open(path) as fh:
-        data = json.load(fh)
+    data = ratchet.load(path)
     return {b["name"]: float(b["value"]) for b in data if b["name"] in metric_names}
 
 
@@ -337,15 +333,16 @@ def evaluate(current, baseline, allow=frozenset()):
     """
     regressions = []
     lines = []
+    missing = ratchet.missing_rows(baseline, current)
     for name in sorted(baseline):
         cfg = baseline[name]
         thr = cfg["threshold"]
         floor = cfg["floor"]
         mode = cfg["mode"]
-        cur = current.get(name)
-        if cur is None:
+        if name in missing:
             lines.append(f"  - {name}: SKIP (not in current run)")
             continue
+        cur = current[name]
         if floor is None:
             lines.append(f"  - {name}: SKIP (no floor yet — establishes floor = {cur:g})")
             continue
@@ -782,10 +779,6 @@ def self_test():
     #     timing band-trip is reported but never re-measured away — proving the demotion, not the squeeze,
     #     is what unblocks the merge. stdout is captured so the assertions can check the WARNING text.
     # --------------------------------------------------------------------------------------------
-    import io
-    import tempfile
-    from contextlib import redirect_stdout
-
     def _run_main(metrics_cfg, current_metrics):
         """Write a baseline + current-results JSON to temp files and run main() (no remeasure).
         Returns (exit_code, captured_stdout).
@@ -796,22 +789,14 @@ def self_test():
         false pass/fail). We temporarily clear PERF_GATE_ALLOW for the duration of the main() call —
         equivalent to an explicit empty allow-list — and restore the original env afterwards, so the
         self-test exercises the gate's intrinsic exit-code contract regardless of the caller's shell."""
-        with tempfile.TemporaryDirectory() as td:
-            base_path = os.path.join(td, "baseline.json")
-            cur_path = os.path.join(td, "current.json")
-            with open(base_path, "w") as fh:
-                json.dump({"metrics": metrics_cfg}, fh)
-            with open(cur_path, "w") as fh:
-                json.dump([{"name": n, "unit": "x", "value": v} for n, v in current_metrics.items()], fh)
-            buf = io.StringIO()
+        results = [{"name": n, "unit": "x", "value": v} for n, v in current_metrics.items()]
+        with ratchet.fixtures({"metrics": metrics_cfg}, results) as (base_path, cur_path):
             saved_allow = os.environ.pop("PERF_GATE_ALLOW", None)
             try:
-                with redirect_stdout(buf):
-                    rc = main(["perf-gate.py", cur_path, base_path])
+                return ratchet.capture(main, ["perf-gate.py", cur_path, base_path])
             finally:
                 if saved_allow is not None:
                     os.environ["PERF_GATE_ALLOW"] = saved_allow
-            return rc, buf.getvalue()
 
     cfg_mixed = {
         "store_bytes_per_triple": {"floor": 92, "threshold": 0.02, "mode": "auto"},
@@ -981,7 +966,8 @@ def main(argv):
         )
 
     if det_regs:
-        print("\nperf-gate: HARD FAIL — DETERMINISTIC perf regression(s) above the best-ever ratchet floor:")
+        ratchet.error("\nperf-gate: HARD FAIL — DETERMINISTIC perf regression(s) above the best-ever "
+                      "ratchet floor:", github=False)
         for name, floor, cur, delta, thr in det_regs:
             print(f"  * {name} [DETERMINISTIC]: floor {floor:g} -> {cur:g} ({delta:+.2f}%, threshold +{thr*100:.0f}%)")
         print(

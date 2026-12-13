@@ -19,10 +19,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -665,12 +668,164 @@ class MainSmokeTest(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
+# File-based imports need the same sibling-module path as direct script execution.
+with patch.object(sys, "path", [str(REPO_ROOT / "scripts"), *sys.path]):
+    from lib import ratchet
+
+    coverage = _load("coverage_gate", "coverage-gate.py")
+    mutants = _load("mutants_gate", "mutants-gate.py")
+    presence = _load("coverage_presence", "coverage-presence.py")
+    unsafe = _load("unsafe_gate", "unsafe-gate.py")
+    perf_gate = _load("perf_gate", "perf-gate.py")
+
+
+class RatchetGateTest(unittest.TestCase):
+    """Exercise the adapters with private baselines and synthetic measurements."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.crate = self.root / "crates" / "sample"
+        self.crate.mkdir(parents=True)
+        (self.crate / "Cargo.toml").touch()
+        self.source = self.crate / "lib.rs"
+        self.base = str(self.root / "baseline.json")
+        # These fixtures never need git, the alarm probe or a re-measure command.
+        runner = patch("subprocess.run", side_effect=AssertionError("unexpected subprocess"))
+        runner.start()
+        self.addCleanup(runner.stop)
+
+    def run_cli(self, gate, *args, expected=0):
+        argv = [gate.__file__, *args]
+        # A local copy of the writer could pass the byte checks and drift later.
+        with patch.object(sys, "argv", argv), patch.object(ratchet, "write", wraps=ratchet.write) as write:
+            if gate in (unsafe, perf_gate):
+                code, output = ratchet.capture(gate.main, argv)
+            else:
+                code, output = ratchet.capture(gate.main)
+        self.assertEqual(code, expected, output)
+        if code == 0 and ("--seed" in args or "--update-baseline" in args):
+            self.assertEqual(write.call_count, 1)
+            self.assertEqual(write.call_args.args[0], self.base)
+        else:
+            write.assert_not_called()
+        return output
+
+    def test_presence_seed_and_loss_of_integration_directory_or_crate(self):
+        with patch.object(presence, "CRATES_DIR", str(self.crate.parent)):
+            self.source.write_text("#[test]\n#[tokio::test]\n#[rstest]\n")
+            (self.crate / "tests").mkdir()
+            args = ("--file", self.base)
+            self.run_cli(presence, "--seed", *args)
+            self.assertEqual(json.loads(Path(self.base).read_text())["crates"]["sample"],
+                             {"min_tests": 3, "had_integration_dir": True})
+            self.source.write_text("#[test]\n")
+            self.run_cli(presence, "--seed", *args)
+            output = self.run_cli(presence, "--check", *args, expected=1)
+            self.assertEqual(output, "  FAIL sample: 1 tests < floor 3 (tests removed?)\n"
+                             "::error::test-presence gate: 1 crate(s) regressed\n"
+                             "\npresence gate: 0 ok / 1 fail\n")
+            self.run_cli(presence, "--seed", "--allow-lower", *args)
+            self.run_cli(presence, "--check", *args)
+            (self.crate / "tests").rmdir()
+            self.assertIn("lost its tests/ integration dir",
+                          self.run_cli(presence, "--check", *args, expected=1))
+            (self.crate / "Cargo.toml").unlink()
+            self.assertIn("crate DISAPPEARED", self.run_cli(presence, "--check", *args, expected=1))
+
+    def test_presence_reseed_keeps_integer_counts_on_ties(self):
+        with patch.object(presence, "CRATES_DIR", str(self.crate.parent)):
+            self.source.write_text("#[test]\n")
+            Path(self.base).write_text('{"crates":{"sample":{"min_tests":1.0}}}')
+            self.run_cli(presence, "--seed", "--file", self.base)
+            count = json.loads(Path(self.base).read_text())["crates"]["sample"]["min_tests"]
+            self.assertIs(type(count), int)
+            self.assertEqual(count, 1)
+            Path(self.base).write_text('{"crates":{"sample":{"min_tests":null}}}')
+            with self.assertRaises(TypeError):
+                presence.seed(self.base, allow_lower=False)
+
+    def test_unsafe_sparse_snapshot_and_reviewed_reseed(self):
+        with patch.multiple(unsafe, REPO_ROOT=str(self.root), SCAN_ROOT=str(self.crate.parent)):
+            self.source.write_text("// unsafe {}\n")
+            self.run_cli(unsafe, "--seed", self.base)
+            self.source.write_text("unsafe fn first() {}\n")
+            self.assertIn("NEW (FAIL)", self.run_cli(unsafe, "--check", self.base, expected=1))
+            self.run_cli(unsafe, "--seed", self.base)
+            self.run_cli(unsafe, "--check", self.base)
+            self.source.write_text("unsafe fn first() {}\nunsafe fn second() {}\n")
+            output = self.run_cli(unsafe, "--check", self.base, expected=1)
+            self.assertIn("RISE (FAIL)", output)
+            self.assertIn("::error::unsafe-count ratchet REGRESSED:", output)
+            self.source.write_text("")
+            self.assertIn("sample: 0 < snapshot 1", self.run_cli(unsafe, "--check", self.base))
+
+    def test_partial_run_still_reads_every_bound(self):
+        Path(self.base).write_text('{"crates":{"absent":{}}}')
+        summary = self.root / "summary.json"
+        summary.write_text('{"crates":{}}')
+        with self.assertRaisesRegex(KeyError, "floor"):
+            coverage.check(summary, self.base, require_all=False)
+        with self.assertRaisesRegex(KeyError, "ceiling"):
+            mutants.check([], self.base, require_all=False)
+
+    def test_coverage_tiers_and_dropped_base_row(self):
+        summary = self.root / "summary.json"
+        summary.write_text(json.dumps({"tier": "nightly", "crates": {"sparq-core": {
+            "measured": True, "lines_pct": 84.9, "features": ["conformance-merge"]}}}))
+        original = {"crates": {"sparq-core": {"floor": 80, "nightly_floor": 85}, "other": 0}}
+        Path(self.base).write_text(json.dumps(original))
+        args = ("--floor", self.base)
+        self.run_cli(coverage, "--seed", *args, str(summary))
+        entry = json.loads(Path(self.base).read_text())["crates"]["sparq-core"]
+        self.assertEqual((entry["floor"], entry["nightly_floor"]), (80, 85))
+        self.assertIn("84.90% < floor 85", self.run_cli(coverage, "--check", *args,
+                                                       str(summary), expected=1))
+        self.run_cli(coverage, "--seed", "--allow-lower", *args, str(summary))
+        self.run_cli(coverage, "--check", *args, str(summary))
+        old = self.root / "old.json"
+        old.write_text(json.dumps(original))
+        output = self.run_cli(coverage, "--check-monotonic", *args, "--base-file", str(old), expected=1)
+        self.assertIn("LOWERED  sparq-core.nightly_floor floor 85 -> 82", output)
+        self.assertIn("DROPPED  other", output)
+
+    def test_mutant_partial_run_carries_unmeasured_ceilings(self):
+        outcomes = self.crate / "outcomes.json"
+        outcomes.write_text('{"missed": 2, "caught": 0, "timeout": 0, "unviable": 0}')
+        (self.crate / "mutants.json").write_text("[{}, {}]")
+        Path(self.base).write_text('{"crates": {"other": 0, "sample": {"ceiling": 1}}}')
+        args = ("--baseline", self.base, str(outcomes))
+        self.run_cli(mutants, "--seed", *args)
+        self.assertIn("surviving   2 >  ceiling 1", self.run_cli(mutants, "--check", *args, expected=1))
+        self.run_cli(mutants, "--seed", "--allow-higher", *args)
+        self.assertIn("surviving   2 <= ceiling 4", self.run_cli(mutants, "--check", *args))
+        output = self.run_cli(mutants, "--check", "--require-all", *args, expected=1)
+        self.assertIn("::error::1 baseline crate(s) absent from this run (--require-all): other\n", output)
+
+    @patch.dict(os.environ, PERF_GATE_ALLOW="")
+    def test_perf_keeps_skipped_metrics_and_comment_on_update(self):
+        Path(self.base).write_text('{"_comment": ["keep"], "metrics": '
+                                   '{"sample": {"floor": 5}, "absent": {"floor": 7}}}')
+        current = self.root / "current.json"
+        current.write_text('[{"name":"sample","value":6}]')
+        output = self.run_cli(perf_gate, str(current), self.base, expected=2)
+        self.assertIn("absent: SKIP (not in current run)", output)
+        self.assertIn("perf-gate: HARD FAIL", output)
+        self.assertNotIn("::error::", output)
+        current.write_text('[{"name":"sample","value":4}]')
+        args = ("--update-baseline", str(current), self.base)
+        self.run_cli(perf_gate, *args)
+        doc = json.loads(Path(self.base).read_text())
+        self.assertEqual(doc["_comment"], ["keep"])
+        self.assertEqual(doc["metrics"]["absent"]["floor"], 7)
+        self.assertEqual(doc["metrics"]["sample"]["floor"], 4)
+        self.run_cli(perf_gate, *args, expected=3)
+
+
 # --------------------------------------------------------------------------- #
 # comp_store_bytes_per_triple ratchet enforcement (sq-7d3dj.32.2.5)
 # --------------------------------------------------------------------------- #
-perf_gate = _load("perf_gate", "perf-gate.py")
-
-
 class CompStoreRatchetTest(unittest.TestCase):
     """Mutation tests for the comp_store_bytes_per_triple ratchet.
 

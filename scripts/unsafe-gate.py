@@ -55,13 +55,14 @@
 #   --self-test          Run fixtures and require the real register to pass.
 #
 # Exit 0 = pass, 1 = ratchet / register mismatch, 2 = usage / input error.
-import json
 import os
 import re
 import sys
 
+from lib import ratchet
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_SNAPSHOT = os.path.join(REPO_ROOT, "bench", "unsafe-snapshot.json")
+DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path("unsafe-snapshot.json"))
 DEFAULT_REGISTER = os.path.join(REPO_ROOT, "compliance", "memsafety", "unsafe-register.md")
 SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 
@@ -158,12 +159,6 @@ def per_crate_counts():
     return counts
 
 
-def load_snapshot(path):
-    with open(path) as fh:
-        doc = json.load(fh)
-    return doc.get("crates", {})
-
-
 def cmd_list():
     n = 0
     for _crate, rel, ln, txt in sorted(enumerate_sites()):
@@ -189,9 +184,7 @@ def cmd_seed(path):
         "total": sum(counts.values()),
         "crates": dict(sorted(counts.items())),
     }
-    with open(path, "w") as fh:
-        json.dump(doc, fh, indent=2)
-        fh.write("\n")
+    ratchet.write(path, doc)
     print(f"seeded {path}: total={doc['total']} across {len(counts)} crate(s)")
     for c, n in doc["crates"].items():
         print(f"  {c}: {n}")
@@ -200,12 +193,13 @@ def cmd_seed(path):
 
 def cmd_check(path):
     if not os.path.exists(path):
-        print(f"::error::unsafe snapshot not found: {path} (run --seed)", file=sys.stderr)
+        ratchet.error(f"unsafe snapshot not found: {path} (run --seed)", file=sys.stderr)
         return 2
-    snap = load_snapshot(path)
+    snap = ratchet.load(path).get("crates", {})
     live = per_crate_counts()
     regressed = []
     below = []
+    # The scan is sparse. A missing crate has no remaining unsafe sites.
     crates = sorted(set(snap) | set(live))
     print(f"{'crate':24} {'snapshot':>9} {'live':>6}")
     for c in crates:
@@ -216,10 +210,10 @@ def cmd_check(path):
         if s is None and v > 0:
             regressed.append(f"{c}: not in snapshot but has {v} unsafe site(s) — re-seed + register them")
             flag = "  NEW (FAIL)"
-        elif s is not None and v > s:
+        elif s is not None and ratchet.CEILING.regressed(v, s):
             regressed.append(f"{c}: {v} unsafe site(s) > snapshot {s} (+{v - s}) — add register rows + re-seed")
             flag = "  RISE (FAIL)"
-        elif s is not None and v < s:
+        elif s is not None and ratchet.CEILING.improved(v, s):
             below.append(f"{c}: {v} < snapshot {s} (re-seed to tighten)")
             flag = "  below"
         print(f"{c:24} {s_disp:>9} {v:>6}{flag}")
@@ -227,7 +221,8 @@ def cmd_check(path):
     for b in below:
         print(f"note: {b}")
     if regressed:
-        print("\n::error::unsafe-count ratchet REGRESSED:", file=sys.stderr)
+        print(file=sys.stderr)
+        ratchet.error("unsafe-count ratchet REGRESSED:", file=sys.stderr)
         for r in regressed:
             print(f"  - {r}", file=sys.stderr)
         print(
@@ -338,12 +333,12 @@ def cmd_verify_register(path):
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
     except (OSError, UnicodeError) as error:
-        print(f"::error::cannot read unsafe register {path}: {error}", file=sys.stderr)
+        ratchet.error(f"cannot read unsafe register {path}: {error}", file=sys.stderr)
         return 2
     sites = list(enumerate_sites())
     problems = register_mismatches(source, sites)
     if problems:
-        print(f"::error::unsafe-register: {len(problems)} mismatch(es) in {path}:", file=sys.stderr)
+        ratchet.error(f"unsafe-register: {len(problems)} mismatch(es) in {path}:", file=sys.stderr)
         for problem in problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
@@ -353,8 +348,6 @@ def cmd_verify_register(path):
 
 def self_test():
     """Build-free fixtures exercise the CLI, then check the real register too."""
-    import contextlib
-    import io
     import tempfile
     import textwrap
     from unittest.mock import patch
@@ -460,10 +453,7 @@ def self_test():
                 else:
                     with open(register, "w", encoding="utf-8") as fh:
                         fh.write(source)
-                output = io.StringIO()
-                with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                    rc = main(["unsafe-gate.py", "--verify-register", register])
-                diagnostic = output.getvalue()
+                rc, diagnostic = ratchet.capture(main, ["unsafe-gate.py", "--verify-register", register])
                 ok = (rc == expected and all(message in diagnostic for message in messages)
                       and diagnostic.count("  - ") == problem_count)
                 print(f"[self-test] {'OK' if ok else 'FAIL'} {label} (exit {rc}, expected {expected})")
@@ -474,15 +464,13 @@ def self_test():
             # negative assertion must fail if cmd_verify_register stops checking.
             with open(register, "w", encoding="utf-8") as fh:
                 fh.write(baseline.replace("src/lib.rs:3`", "src/lib.rs:30`"))
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
-                rc = cmd_verify_register(register)
+            rc, diagnostic = ratchet.capture(cmd_verify_register, register)
             ok = (rc == 1 and "no live unsafe site at crates/sparq-fixture/src/lib.rs:30"
-                  in output.getvalue() and output.getvalue().count("  - ") == 2)
+                  in diagnostic and diagnostic.count("  - ") == 2)
             print(f"[self-test] {'OK' if ok else 'FAIL'} direct-verifier-stale-line")
             if not ok:
                 failures += 1
-                print(output.getvalue())
+                print(diagnostic)
     # No expected-failure exception or crate allow-list: this must go green when
     # the real register is reconciled, and red on any subsequent source drift.
     rc = main(["unsafe-gate.py", "--verify-register"])
