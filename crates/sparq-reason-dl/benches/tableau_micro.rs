@@ -11,7 +11,7 @@ use sparq_core::dict::Id;
 use sparq_reason_dl::model::ClassExpression as CE;
 use sparq_reason_dl::nnf;
 use sparq_reason_dl::tableau::{class_satisfiability, consistency, Budget, Verdict};
-use sparq_reason_dl::{Axiom, Ontology};
+use sparq_reason_dl::{Axiom, ObjectPropertyExpression, Ontology};
 use std::hint::black_box;
 
 const CLASS_A: Id = 1;
@@ -164,9 +164,37 @@ fn bench_independent_abox(c: &mut Criterion) {
     group.finish();
 }
 
+// A single universal expands the same unconditional label at each target.
+fn bench_propagated_conjunction(c: &mut Criterion) {
+    let mut group = c.benchmark_group("tableau_propagated_conjunction");
+    for (targets, width) in [(1000, 8), (8000, 4), (8000, 8)] {
+        let mut ontology = Ontology::new();
+        let members = (1..=width).map(CE::Class).collect();
+        ontology.axioms.push(Axiom::ClassAssertion {
+            class: CE::only(ROLE, CE::ObjectIntersectionOf(members)),
+            individual: 500,
+        });
+        for target in 1000..1000 + targets {
+            ontology.axioms.push(Axiom::ObjectPropertyAssertion {
+                property: ObjectPropertyExpression::ObjectProperty(ROLE),
+                source: 500,
+                target,
+            });
+        }
+        let run = || consistency(black_box(&ontology), Budget::default());
+        assert_eq!(run(), Verdict::Satisfiable);
+        group.bench_function(
+            BenchmarkId::new(format!("{width}_conjuncts"), targets),
+            |b| b.iter(run),
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     tableau_benches,
     bench_tableau_checks,
-    bench_independent_abox
+    bench_independent_abox,
+    bench_propagated_conjunction
 );
 criterion_main!(tableau_benches);

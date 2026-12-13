@@ -162,7 +162,8 @@
 //! entails the remaining arms' disjunction. In particular the last arm follows
 //! without another decision. A snapshot records the ends of the node, edge
 //! and label addition lists. Nodes and edges only append, and a label keeps
-//! its first proof. Undoing each new entry on surviving nodes and truncating
+//! its first proof. Only nonempty supports need a separate entry keyed by
+//! concept id. Undoing each new concept and its support together and truncating
 //! the forest therefore restores the exact facts and proofs at the choice,
 //! before discarded levels are reused. An empty clash support
 //! contradicts every expansion, so the input has no model. ∎
@@ -360,6 +361,7 @@ use crate::nnf::{is_nnf, nnf, nnf_complement, subexpression_closure};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparq_core::dict::Id;
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 
 type Dep = crate::dependency::Dep<usize>;
 
@@ -641,24 +643,70 @@ impl System {
 /// deterministic iteration) and an optional tree parent (`None` = root).
 #[derive(Default)]
 struct Node {
-    label: Vec<(ConceptId, Dep)>,
+    label: Vec<ConceptId>,
+    /// One-based so that the optional parent and proof table each use one word.
+    parent: Option<NonZeroUsize>,
+    deps: Option<Box<Dependencies>>,
+}
+
+/// Allocated only for nodes with decision-dependent facts.
+#[derive(Default)]
+struct Dependencies {
     /// Roots and ABox edges are unconditional. A tree node and its sole
     /// incoming edge both depend on the existential that generated it.
     origin: Dep,
-    parent: Option<usize>,
+    concepts: FxHashMap<ConceptId, Dep>,
 }
 
 impl Node {
+    fn parent(&self) -> Option<usize> {
+        self.parent.map(|p| p.get() - 1)
+    }
+
     fn position(&self, cid: ConceptId) -> Result<usize, usize> {
-        self.label.binary_search_by_key(&cid, |&(id, _)| id)
+        self.label.binary_search(&cid)
     }
 
     fn contains(&self, cid: ConceptId) -> bool {
         self.position(cid).is_ok()
     }
 
-    fn support(&self, cid: ConceptId) -> &Dep {
-        &self.label[self.position(cid).expect("concept in label")].1
+    fn origin(&self) -> Dep {
+        self.deps
+            .as_ref()
+            .map(|d| d.origin.clone())
+            .unwrap_or_default()
+    }
+
+    fn support(&self, cid: ConceptId) -> Dep {
+        self.deps
+            .as_ref()
+            .and_then(|d| d.concepts.get(&cid))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn insert(&mut self, i: usize, cid: ConceptId, dep: Dep) {
+        if self.label.capacity() == 0 {
+            // A singleton assertion or existential filler needs just one slot.
+            self.label = vec![cid];
+        } else {
+            self.label.insert(i, cid);
+        }
+        if !dep.is_empty() {
+            self.deps.get_or_insert_default().concepts.insert(cid, dep);
+        }
+    }
+
+    fn remove(&mut self, cid: ConceptId) {
+        let i = self.position(cid).expect("trailed concept");
+        self.label.remove(i);
+        if let Some(deps) = &mut self.deps {
+            deps.concepts.remove(&cid);
+            if deps.concepts.is_empty() && deps.origin.is_empty() {
+                self.deps = None;
+            }
+        }
     }
 }
 
@@ -683,17 +731,11 @@ impl Forest {
             Shape::NegAtom(atom) => Some(atom),
             _ => None,
         };
-        if let Some(i) = complement.and_then(|c| node.position(c).ok()) {
-            return Some(dep.union(&node.label[i].1));
+        if let Some(c) = complement.filter(|&c| node.contains(c)) {
+            return Some(dep.union(&node.support(c)));
         }
-        if node.label.is_empty() {
-            // Allocate just one slot for a singleton assertion or existential filler.
-            node.label = vec![(cid, dep)];
-        } else if let Err(i) = node.position(cid) {
-            node.label.insert(i, (cid, dep));
-        } else {
-            return None;
-        }
+        let i = node.position(cid).err()?;
+        node.insert(i, cid, dep);
         if n < self.saved_nodes {
             self.trail.push((n, cid));
         }
@@ -704,9 +746,7 @@ impl Forest {
         // A jump can skip several choices, including ones on later nodes.
         // Undo their entries while those nodes are still addressable.
         for (n, cid) in self.trail.drain(choice.trail_len..) {
-            let node = &mut self.nodes[n];
-            let i = node.position(cid).expect("trailed concept");
-            node.label.remove(i);
+            self.nodes[n].remove(cid);
         }
         self.nodes.truncate(choice.node_count);
         self.edges.truncate(choice.edge_count);
@@ -718,7 +758,7 @@ impl Forest {
     fn is_blocked(&self, y: usize) -> bool {
         let mut v = y;
         loop {
-            let Some(parent) = self.nodes[v].parent else {
+            let Some(parent) = self.nodes[v].parent() else {
                 return false; // reached the root: no more non-root nodes on the path
             };
             let mut x = Some(parent);
@@ -727,11 +767,11 @@ impl Forest {
                 let label = &self.nodes[v].label;
                 let ancestor = &self.nodes[xi];
                 if label.len() <= ancestor.label.len()
-                    && label.iter().all(|&(c, _)| ancestor.contains(c))
+                    && label.iter().all(|&c| ancestor.contains(c))
                 {
                     return true;
                 }
-                x = self.nodes[xi].parent;
+                x = self.nodes[xi].parent();
             }
             v = parent;
         }
@@ -985,7 +1025,7 @@ fn saturate<'a>(
                 for &u in &sys.universals {
                     if let Err(i) = node.position(u) {
                         s.count_rule()?;
-                        node.label.insert(i, (u, node.origin.clone()));
+                        node.insert(i, u, node.origin());
                     }
                 }
             }
@@ -997,16 +1037,25 @@ fn saturate<'a>(
             // ⊓-rule.
             for n in 0..f.nodes.len() {
                 ids.clear();
-                ids.extend(f.nodes[n].label.iter().map(|&(id, _)| id));
+                ids.extend_from_slice(&f.nodes[n].label);
                 for &cid in &ids {
                     let Shape::And(members) = &sys.shapes[cid as usize] else {
                         continue;
                     };
+                    let mut support = None;
                     for &m in members {
                         if !f.nodes[n].contains(m) {
                             s.count_rule()?;
-                            let dep = f.nodes[n].support(cid).clone();
-                            if let Some(clash) = f.add(n, m, dep, sys) {
+                            // Reserve once, on the first missing conjunct. A later
+                            // pass over a saturated label must not grow it again.
+                            let dep = support.get_or_insert_with(|| {
+                                let node = &mut f.nodes[n];
+                                node.label.reserve_exact(
+                                    members.len().min(sys.shapes.len() - node.label.len()),
+                                );
+                                node.support(cid)
+                            });
+                            if let Some(clash) = f.add(n, m, dep.clone(), sys) {
                                 return Ok(Step::Clash(clash));
                             }
                             changed = true;
@@ -1019,7 +1068,7 @@ fn saturate<'a>(
             for ei in 0..f.edges.len() {
                 let (src, role, tgt) = f.edges[ei];
                 ids.clear();
-                ids.extend(f.nodes[src].label.iter().map(|&(id, _)| id));
+                ids.extend_from_slice(&f.nodes[src].label);
                 for &cid in &ids {
                     let Shape::ForAll(r, filler) = sys.shapes[cid as usize] else {
                         continue;
@@ -1033,7 +1082,7 @@ fn saturate<'a>(
                     for (required, conclusion) in consequences {
                         if sys.is_subrole(role, required) && !f.nodes[tgt].contains(conclusion) {
                             s.count_rule()?;
-                            let dep = f.nodes[src].support(cid).union(&f.nodes[tgt].origin);
+                            let dep = f.nodes[src].support(cid).union(&f.nodes[tgt].origin());
                             if let Some(clash) = f.add(tgt, conclusion, dep, sys) {
                                 return Ok(Step::Clash(clash));
                             }
@@ -1045,16 +1094,16 @@ fn saturate<'a>(
         }
         // ⊔-rule: first unresolved disjunction in scan order.
         for (n, node) in f.nodes.iter().enumerate() {
-            for &(cid, ref dep) in &node.label {
+            for &cid in &node.label {
                 if let Shape::Or(arms) = &sys.shapes[cid as usize] {
                     if arms.is_empty() {
-                        return Ok(Step::Clash(dep.clone()));
+                        return Ok(Step::Clash(node.support(cid)));
                     }
                     if !arms.iter().any(|m| node.contains(*m)) {
                         return Ok(Step::Choice {
                             node: n,
                             disjuncts: arms,
-                            dep: dep.clone(),
+                            dep: node.support(cid),
                         });
                     }
                 }
@@ -1064,7 +1113,7 @@ fn saturate<'a>(
         // blocking gates; blocking evaluated on current labels, right now).
         let mut expanded = false;
         'nodes: for n in 0..f.nodes.len() {
-            for &(cid, ref dep) in &f.nodes[n].label {
+            for &cid in &f.nodes[n].label {
                 if let Shape::Exists(r, filler) = &sys.shapes[cid as usize] {
                     let (r, filler) = (*r, *filler);
                     let satisfied = f.edges.iter().any(|&(src, erole, tgt)| {
@@ -1076,12 +1125,15 @@ fn saturate<'a>(
                     s.count_rule()?;
                     s.count_node()?;
                     let fresh = f.nodes.len();
-                    let origin = dep.clone();
-                    f.nodes.push(Node {
-                        origin: origin.clone(),
-                        label: Vec::new(),
-                        parent: Some(n),
-                    });
+                    let origin = f.nodes[n].support(cid);
+                    let mut child = Node {
+                        parent: NonZeroUsize::new(n + 1),
+                        ..Node::default()
+                    };
+                    if !origin.is_empty() {
+                        child.deps.get_or_insert_default().origin = origin.clone();
+                    }
+                    f.nodes.push(child);
                     f.edges.push((n, r, fresh));
                     if let Some(clash) = f.add(fresh, filler, origin, sys) {
                         return Ok(Step::Clash(clash));
@@ -1198,6 +1250,17 @@ mod tests {
         Ontology { axioms }
     }
 
+    fn start_search(o: &Ontology) -> (System, Forest, Search) {
+        let (sys, forest, clash) = preprocess(o, None);
+        assert!(!clash);
+        let search = Search {
+            budget: Budget::default(),
+            nodes_created: forest.nodes.len(),
+            rules_applied: 0,
+        };
+        (sys, forest, search)
+    }
+
     #[test]
     fn verdict_predicates() {
         assert!(Verdict::Satisfiable.is_satisfiable());
@@ -1236,12 +1299,95 @@ mod tests {
         for node in &forest.nodes {
             assert_eq!(node.label.len(), 1);
             assert_eq!(node.label.capacity(), node.label.len());
-            assert!(node.label[0].1.is_empty());
+            assert!(node.deps.is_none());
         }
 
         // Reusing a root must still detect a clash with its first assertion.
         let negative = CE::ObjectComplementOf(Box::new(CE::Class(A)));
         o.axioms.push(assert_class(negative, 8999));
+        assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+    }
+
+    #[test]
+    fn propagated_conjunctions_need_only_the_expanded_concept_ids() {
+        let members = (1..=8).map(CE::Class).collect();
+        let mut o = onto(vec![assert_class(
+            CE::only(100, CE::ObjectIntersectionOf(members)),
+            500,
+        )]);
+        for target in 1000..2000 {
+            o.axioms.push(Axiom::ObjectPropertyAssertion {
+                property: crate::model::ObjectPropertyExpression::ObjectProperty(100),
+                source: 500,
+                target,
+            });
+        }
+        let (sys, mut forest, mut search) = start_search(&o);
+        assert!(matches!(
+            saturate(&mut forest, &sys, &mut search),
+            Ok(Step::Quiescent)
+        ));
+        assert_eq!(forest.nodes.len(), 1001);
+        assert_eq!(search.rules_applied, 1000 * 9);
+        for node in &forest.nodes[1..] {
+            assert_eq!(node.label.len(), 9);
+            assert_eq!(node.label.capacity(), node.label.len());
+            assert_eq!(size_of_val(&node.label[0]), size_of::<ConceptId>());
+            assert!(node.deps.is_none());
+        }
+        // Keep the node itself within the original label and parent layout.
+        assert!(size_of::<Node>() <= size_of::<(Vec<ConceptId>, Option<usize>)>());
+    }
+
+    #[test]
+    fn retry_removes_the_old_support_before_reusing_a_concept() {
+        // The first arm derives B before clashing with A. The forced arm
+        // derives B again, this time without the discarded decision.
+        let not = |id| CE::ObjectComplementOf(Box::new(CE::Class(id)));
+        let union = CE::ObjectUnionOf(vec![
+            CE::ObjectIntersectionOf(vec![CE::Class(B), not(A)]),
+            CE::ObjectIntersectionOf(vec![CE::Class(B), not(B)]),
+        ]);
+        let o = onto(vec![
+            assert_class(CE::Class(A), 100),
+            assert_class(union, 100),
+        ]);
+        let (sys, mut forest, mut search) = start_search(&o);
+        let Step::Choice {
+            node,
+            disjuncts,
+            dep,
+        } = saturate(&mut forest, &sys, &mut search).unwrap()
+        else {
+            panic!("expected the asserted union");
+        };
+        let choice = ChoicePoint {
+            node_count: 1,
+            edge_count: 0,
+            trail_len: 0,
+            node,
+            disjuncts,
+            next: 1,
+            dep,
+        };
+        forest.saved_nodes = 1;
+        assert!(forest
+            .add(node, disjuncts[0], Dep::single(0), &sys)
+            .is_none());
+        assert!(
+            matches!(saturate(&mut forest, &sys, &mut search), Ok(Step::Clash(d)) if d == Dep::single(0))
+        );
+        // Only the chosen arm and B depend on the trial.
+        assert_eq!(forest.nodes[node].deps.as_ref().unwrap().concepts.len(), 2);
+        forest.restore(&choice);
+        assert!(forest.nodes[node].deps.is_none());
+        forest.saved_nodes = 0;
+        assert!(forest
+            .add(node, disjuncts[1], Dep::default(), &sys)
+            .is_none());
+        assert!(
+            matches!(saturate(&mut forest, &sys, &mut search), Ok(Step::Clash(d)) if d.is_empty())
+        );
         assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
     }
 

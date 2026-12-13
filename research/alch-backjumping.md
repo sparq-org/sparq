@@ -80,11 +80,13 @@ snapshot and discharging the failed assumption.
 
 ## Restoring a branch
 
-A label is a vector of concept and support pairs sorted by concept id.
-A singleton assertion initially needs only one slot. Binary search gives
-the same scan and membership semantics as an ordered map. Once the
-closure is interned the expression trees can be released, since expansion
-uses only the concept ids and their shapes.
+A label is a sorted vector of concept ids. A singleton assertion initially
+needs one slot. When expanding a conjunction, reserve space for its members
+on the first missing conjunct. A separate table keyed by concept id holds
+only nonempty supports. Its absence means every fact at the node is
+unconditional. Inserting an id never changes the keys of existing proofs.
+Once the closure is interned the expression trees can be released, since
+expansion uses only the concept ids and their shapes.
 
 Independent ABox choices can all remain live until acceptance. Each
 choice records the node count, edge count and position in an undo log.
@@ -93,7 +95,7 @@ present at the latest live choice goes into the log exactly once, on
 first insertion. All such nodes already carry every internalised GCI
 because deterministic saturation precedes each choice.
 
-On a jump, remove the logged entries since the target choice, then drop
+On a jump, remove the logged ids and their supports since the target choice, then drop
 the appended nodes and edges. This also undoes changes made under skipped
 choices. A node added after the most recent choice needs no log entries
 until a later choice saves it. Every earlier snapshot discards that node
