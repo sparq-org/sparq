@@ -416,6 +416,7 @@ fn take_work() -> [usize; 7] {
 #[cfg(feature = "id-filter-fastpath")]
 mod excluded_seed {
     use super::*;
+    use sparq_core::store::{Perm, BUILT};
 
     const GROUP: &str = "{ ?s :p ?v . ?x :q ?v . ?x :a :hub . FILTER(?v != :hub) }";
 
@@ -459,12 +460,116 @@ mod excluded_seed {
         }
     }
 
+    fn optional_budgets() -> [crate::QueryBudget; 2] {
+        [
+            crate::QueryBudget {
+                max_rows: Some(16),
+                ..Default::default()
+            },
+            crate::QueryBudget {
+                max_bytes: Some(16 * budget::BYTES_PER_ID),
+                ..Default::default()
+            },
+        ]
+    }
+
+    const CITATIONS: &str = "{ ?x :cites :hub . ?x :cites ?v . ?y :lists ?v . FILTER(?v != :hub) }";
+
+    fn citation_graphs(n: usize) -> [Graph; 2] {
+        // With PSO the citations and lists enumerate keys in opposite orders.
+        // Removing the two :hub rows ties the hash inputs, so the list
+        // drives the probe and sends the expensive :k2 to OPTIONAL first.
+        // With only POS, give :k1 the lower id to keep it first on the
+        // original plan, as in the direct working-set case below.
+        let keys = if BUILT.contains(&Perm::Pso) {
+            ":k2 a :Paper . :x1 :cites :k1 ."
+        } else {
+            ":x1 :cites :k1 . :k2 a :Paper ."
+        };
+        let mut ttl = format!(
+            "@prefix : <http://ex/> .
+             :x1 :cites :hub . :x2 :cites :hub . {keys}
+             :x2 :cites :k2 . :y2 :lists :k2 . :y1 :lists :k1 .
+             :k1 a :Paper ; :author :u1 ; :ref :r1 . :k3 :related :hub .",
+        );
+        for i in 1..=n {
+            ttl.push_str(&format!("\n:k2 :ref :r{i} ; :author :u{i} ."));
+        }
+        [
+            Graph::load_str(&ttl, "turtle").unwrap(),
+            Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+        ]
+    }
+
+    fn iri(name: &str) -> Term {
+        oxrdf::NamedNode::new(format!("http://ex/{name}"))
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn capped_optional_preserves_distinct_union_arm_under_working_set_limits() {
+        // DISTINCT needs full evaluation even though OPTIONAL consumes a prefix.
+        for mut g in citation_graphs(20) {
+            g.add_named(iri("g"), g.fork()).unwrap();
+            // Without UNION, DISTINCT declines the cap for the entire
+            // OPTIONAL. Neither input then supplies a prefix.
+            let full = format!(
+                "PREFIX : <http://ex/> SELECT ?v ?z WHERE {{
+                    {{ SELECT DISTINCT ?v WHERE {CITATIONS} }}
+                    OPTIONAL {{ ?v :ref ?z . ?v a :Paper }}
+                }} LIMIT 1"
+            );
+            let plan = crate::explain(&g, &full).unwrap();
+            assert_eq!(plan.matches("filter ?v != IRI id").count(), 2, "{plan}");
+            for left in [
+                format!("{{ SELECT DISTINCT ?v WHERE {CITATIONS} }} UNION {{ ?v :related :hub }}"),
+                // The other arm also falls back, switching graph dictionaries.
+                format!("{{ ?v :missing :hub }} UNION {{ GRAPH :g {CITATIONS} }}"),
+            ] {
+                let body = format!("{{ {left} OPTIONAL {{ ?v :ref ?z . ?v a :Paper }} }}");
+                let select = format!("PREFIX : <http://ex/> SELECT ?v ?z WHERE {body} LIMIT 1");
+                let ask = format!("PREFIX : <http://ex/> ASK {body}");
+                let check = || {
+                    for budget in optional_budgets() {
+                        let result = crate::query_with_budget(&g, &select, &budget).unwrap();
+                        assert_eq!(result.rows, [vec![Some(iri("k1")), Some(iri("r1"))]]);
+                        assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
+                    }
+                };
+                check();
+                #[cfg(feature = "dp-planner")]
+                crate::without_dp_planner(check);
+                let plan = crate::explain(&g, &select).unwrap();
+                assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
+            }
+        }
+    }
+
+    #[test]
+    fn capped_optional_avoids_expanding_later_product_without_budget() {
+        let body = format!("{{ {CITATIONS} OPTIONAL {{ ?v :ref ?z . ?v :author ?a }} }}");
+        let select = format!("PREFIX : <http://ex/> SELECT ?v ?z ?a WHERE {body} LIMIT 1");
+        let ask = format!("PREFIX : <http://ex/> ASK {body}");
+        for g in citation_graphs(512) {
+            crate::sip_testing::reset_stats();
+            assert!(crate::ask(&g, &ask).unwrap());
+            assert_eq!(crate::sip_testing::stats(), (true, 1, 1));
+            crate::sip_testing::reset_stats();
+            let result = crate::query(&g, &select).unwrap();
+            assert_eq!(crate::sip_testing::stats(), (true, 1, 1));
+            assert_eq!(
+                result.rows,
+                [vec![Some(iri("k1")), Some(iri("r1")), Some(iri("u1"))]]
+            );
+        }
+    }
+
     #[test]
     fn capped_optional_keeps_rhs_order_under_working_set_limits() {
         // With PSO, :k2 has the lower id but :x1 comes first in subject
         // order. Compact indexes only have POS, so put :k1 first there
         // and check the requested order even when the store declines it.
-        use sparq_core::store::{Perm, BUILT};
         let pso = BUILT.contains(&Perm::Pso);
         let keys = if pso { ":k2 a :Key ." } else { ":k1 a :Key . :k2 a :Key ." };
         let left = "{ ?x :a :hub . ?x :p ?v . ?y :q ?v . FILTER(?v != :hub) }";
@@ -488,33 +593,20 @@ mod excluded_seed {
             }
             for load in [Graph::load_str, Graph::load_str_compressed] {
                 let g = load(&ttl, "turtle").unwrap();
-                // Without a budget either key can be first. The exclusion
-                // must still leave the merge column available.
+                // Keep the merge column available regardless of the budget.
                 let (_, steps) = trace(|| crate::query(&g, &select).unwrap());
                 assert_eq!(steps[0].requested, Some(0));
-                for budget in [
-                    crate::QueryBudget {
-                        max_rows: Some(16),
-                        ..Default::default()
-                    },
-                    crate::QueryBudget {
-                        max_bytes: Some(16 * budget::BYTES_PER_ID),
-                        ..Default::default()
-                    },
-                ] {
+                for budget in optional_budgets() {
                     let result = crate::query_with_budget(&g, &select, &budget).unwrap();
                     assert_eq!(
                         result.rows,
-                        [vec![
-                            Some(oxrdf::NamedNode::new("http://ex/k1").unwrap().into()),
-                            Some(oxrdf::Literal::from(1).into())
-                        ]]
+                        [vec![Some(iri("k1")), Some(oxrdf::Literal::from(1).into())]]
                     );
                     assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
                 }
                 let plan = crate::explain(&g, &select).unwrap();
                 assert_eq!(plan.contains("merge join on ?x"), pso, "{plan}");
-                assert!(plan.contains("filter ?v != IRI id"), "{plan}");
+                assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
             }
         }
     }

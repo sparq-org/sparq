@@ -430,12 +430,7 @@ pub(super) fn eval_exists_inner(
     // SPARQL 1.1 §18.6 substitutes every bound outer variable,
     // including variables used only in FILTER expressions. A separate local
     // vocabulary preserves actual term identity across graph/local ID spaces.
-    let mut inner_local = LocalVocab {
-        ebv_semantics: local.ebv_semantics,
-        correlation: local.correlation.clone(),
-        dataset: local.dataset,
-        ..LocalVocab::default()
-    };
+    let mut inner_local = local.nested();
     for (column, variable) in b.vars.iter().enumerate() {
         if let Some(term) = term_of(graph, local, row[column]) {
             inner_local

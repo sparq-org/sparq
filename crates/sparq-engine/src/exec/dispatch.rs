@@ -1525,7 +1525,17 @@ fn try_capped(
         GraphPattern::LeftJoin { left, right, expression } => {
             // A condition also observes the matches of OPTIONALs on its left.
             let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
-            let mut l = match try_capped(graph, local, left, cap, usage)? {
+            // Pruning a hash input can switch the probe side and send a
+            // much more expensive key to OPTIONAL first. Preserve the left
+            // inputs even in UNION arms that fall back to full evaluation.
+            #[cfg(feature = "id-filter-fastpath")]
+            let outer = std::mem::replace(&mut local.capped_optional_left, true);
+            let prefix = try_capped(graph, local, left, cap, usage);
+            #[cfg(feature = "id-filter-fastpath")]
+            {
+                local.capped_optional_left = outer;
+            }
+            let mut l = match prefix? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1721,7 +1731,7 @@ pub(super) fn eval_bgp_binary_capped(
     }
     let seed = goo_seed(&prepared);
     let (pat_filters, residual) =
-        split_sargable(graph, patterns, filters, !local.correlation.is_empty(), Some(seed));
+        split_sargable(graph, patterns, filters, local.keep_iri_residual(), Some(seed));
     let pfilter = |i: usize| pat_filters.get(i).copied().flatten();
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
     let seed_all = scan_to_bindings(
@@ -2420,12 +2430,7 @@ pub(super) fn eval_graph_named_pref(
         // default (wasm) build is byte-identical.
         #[cfg(feature = "zk")]
         let _zk = crate::zk::graph_scope(gname);
-        let mut sub_local = LocalVocab {
-            ebv_semantics: local.ebv_semantics,
-            correlation: local.correlation.clone(),
-            dataset: local.dataset,
-            ..LocalVocab::default()
-        };
+        let mut sub_local = local.nested();
         let b = eval_graph_pattern(sub, &mut sub_local, inner)?;
         let rows: Vec<Row> = b
             .rows
@@ -2892,7 +2897,7 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) =
-            split_sargable(graph, patterns, &filters, !local.correlation.is_empty(), None);
+            split_sargable(graph, patterns, &filters, local.keep_iri_residual(), None);
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]

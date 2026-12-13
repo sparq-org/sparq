@@ -1156,9 +1156,12 @@ SPARQL Update `USING` identity behavior.
   binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
   the next creator join. The IRI must occur as a constant object in the group.
   Capped ASK and LIMIT joins preserve the seed scan and the order of later
-  scans. They apply the exclusion only after the seed. With a row or byte
-  budget they leave it entirely to the FILTER because changing hash input
-  sizes can change which key reaches OPTIONAL first. The full FILTER still
+  scans. They apply the exclusion only after the seed and leave it entirely
+  to the FILTER with a row or byte budget. A capped OPTIONAL keeps the
+  exclusion in the FILTER throughout its left input, even without a budget.
+  This includes a DISTINCT subquery evaluated in full inside a UNION.
+  Changing hash input sizes can switch the first key sent to OPTIONAL and
+  force the right side to expand many more matches. The full FILTER still
   runs on survivors. Captured bindings, strict numeric or temporal
   capacity checks and proof recording disable this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation

@@ -59,7 +59,7 @@ pub fn explain(graph: &Graph, sparql: &str) -> Result<String, String> {
         "Cardinalities are index-range estimates; join strategies marked (predicted) depend on actual row counts at run time."
     );
     let _ = writeln!(out, "Plan:");
-    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))?;
+    render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, ScanScope::root(q))?;
     Ok(out)
 }
 
@@ -87,7 +87,7 @@ pub fn explain_analyze_with_budget(graph: &Graph, sparql: &str, budget: &QueryBu
     let _ = writeln!(out, "Plan:");
     // Replay budget-dependent declines without charging planning to execution.
     exec::budget::with_budget(budget, || {
-        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, matches!(q, Query::Ask { .. }))
+        render_pattern(PlanGraphs::new(graph), &pattern, &mut out, 1, ScanScope::root(q))
     })?;
     let semantics = prepared.resolve_ebv_semantics(budget.ebv_semantics)?;
     // Execute under the budget with the operator trace installed.
@@ -199,19 +199,47 @@ pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
     }
 }
 
+/// A full evaluation (e.g. DISTINCT inside UNION) ends the local cap
+/// but its output can still supply the first keys to a capped OPTIONAL.
+#[derive(Clone, Copy)]
+struct ScanScope {
+    capped: bool,
+    capped_optional_left: bool,
+}
+
+impl ScanScope {
+    fn root(q: &Query) -> Self {
+        Self { capped: matches!(q, Query::Ask { .. }), capped_optional_left: false }
+    }
+}
+
+/// A join declines the cap if its left input needs full evaluation.
+/// UNION can supply a prefix even when both arms need all their rows.
+fn can_supply_prefix(p: &GraphPattern) -> bool {
+    use GraphPattern::*;
+    match p {
+        Project { inner, .. } | Reduced { inner } | Extend { inner, .. } => can_supply_prefix(inner),
+        Join { left, .. } | LeftJoin { left, .. } => can_supply_prefix(left),
+        Union { .. } => true,
+        _ => exec::is_conjunctive(p),
+    }
+}
+
 /// Renders an operator subtree. Conjunctive subtrees (BGP / Join-of-BGPs /
 /// flattenable FILTERs — exactly the shapes `eval_graph_pattern` routes to the
 /// BGP planner) are rendered as one planned BGP node; everything else mirrors
 /// the evaluator's operator dispatch.
-fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d: usize, scope: ScanScope) -> Result<(), String> {
     if exec::is_conjunctive(p) {
         let Some(graph) = graphs.active else {
             let _ = writeln!(out, "{}BGP (graph-specific scans deferred until execution) {p}", indent(d));
             return Ok(());
         };
-        return render_conjunctive(graph, p, out, d, capped);
+        return render_conjunctive(graph, p, out, d, scope);
     }
-    let (first, second) = capped_inputs(p, capped);
+    let (first, second) = capped_inputs(p, scope.capped);
+    let first = ScanScope { capped: first, ..scope };
+    let second = ScanScope { capped: second, ..scope };
     let mut line = |s: String| {
         let _ = writeln!(out, "{}{}", indent(d), s);
     };
@@ -231,7 +259,11 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
                 Some(e) => line(format!("LeftJoin / OPTIONAL (filter: {e})")),
                 None => line("LeftJoin / OPTIONAL".into()),
             }
-            render_pattern(graphs, left, out, d + 1, first)?;
+            let mut input = first;
+            if cfg!(feature = "id-filter-fastpath") && first.capped && can_supply_prefix(left) {
+                input.capped_optional_left = true;
+            }
+            render_pattern(graphs, left, out, d + 1, input)?;
             render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::Union { left, right } => {
@@ -312,17 +344,17 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
 /// Renders a conjunctive subtree as the planned BGP: filter-pushdown split, the
 /// binary-vs-WCOJ dispatch, and (for binary plans) the replayed GOO join order
 /// with estimates and per-step strategy.
-fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, capped: bool) -> Result<(), String> {
+fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usize, scope: ScanScope) -> Result<(), String> {
     let mut patterns: Vec<TriplePattern> = Vec::new();
     let mut filters = Vec::new();
     exec::flatten_conjunction(p, &mut patterns, &mut filters);
 
     #[cfg(feature = "value-join")]
-    if !capped {
+    if !scope.capped {
         if let Some(plan) = exec::component_join_plan(&patterns, &filters) {
             let _ = writeln!(out, "{}BGP [component value join]", indent(d));
             for component in plan.components {
-                render_flat(graph, &component.patterns, &component.filters, out, d + 1, false)?;
+                render_flat(graph, &component.patterns, &component.filters, out, d + 1, scope)?;
             }
             for f in plan.residual {
                 let _ = writeln!(out, "{}post-join Filter {f}", indent(d + 1));
@@ -330,7 +362,7 @@ fn render_conjunctive(graph: &Graph, p: &GraphPattern, out: &mut String, d: usiz
             return Ok(());
         }
     }
-    render_flat(graph, &patterns, &filters, out, d, capped)
+    render_flat(graph, &patterns, &filters, out, d, scope)
 }
 
 fn render_flat(
@@ -339,7 +371,7 @@ fn render_flat(
     filters: &[Expression],
     out: &mut String,
     d: usize,
-    capped: bool,
+    scope: ScanScope,
 ) -> Result<(), String> {
     if patterns.is_empty() {
         let _ = writeln!(out, "{}BGP (empty — unit solution)", indent(d));
@@ -395,8 +427,8 @@ fn render_flat(
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let capped_seed = capped.then(|| exec::goo_seed(&prepared));
-    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, false, capped_seed);
+    let capped_seed = scope.capped.then(|| exec::goo_seed(&prepared));
+    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, scope.capped_optional_left, capped_seed);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",
@@ -411,7 +443,7 @@ fn render_flat(
     fallback(out);
     #[cfg(feature = "value-join")]
     {
-        let plan = if capped {
+        let plan = if scope.capped {
             None
         } else {
             exec::literal_seed_plan(graph, patterns, &pat_filters, &residual)?

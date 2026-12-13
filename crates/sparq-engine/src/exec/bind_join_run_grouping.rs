@@ -157,18 +157,17 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
 
 #[cfg(feature = "id-filter-fastpath")]
 #[test]
-fn excluded_iri_never_drives_a_bind_probe() {
+fn excluded_iri_skips_bind_probes_outside_capped_optional_inputs() {
     let mut ttl = String::from(
         "@prefix ex: <http://ex/> . ex:d ex:p ex:hub, 7 . ex:kept ex:q 7 . ex:self ex:q ex:hub .",
     );
     for i in 0..64 {
         ttl.push_str(&format!("\nex:d{i} ex:p ex:a{i} ; ex:q ex:noise ."));
     }
-    let run = |g: &Graph, filter: &str, slice: &str, expected_exclusions: usize| {
-        let q = format!(
-            "PREFIX ex: <http://ex/> SELECT ?x WHERE {{
-             ?d ex:p ex:hub . ?d ex:p ?v . ?x ex:q ?v . FILTER({filter}) }} {slice}"
-        );
+    let group =
+        |filter: &str| format!("{{ ?d ex:p ex:hub . ?d ex:p ?v . ?x ex:q ?v . FILTER({filter}) }}");
+    let run = |g: &Graph, body: &str, slice: &str, expected_exclusions: usize| {
+        let q = format!("PREFIX ex: <http://ex/> SELECT ?x WHERE {{ {body} }} {slice}");
         let plan = crate::explain(g, &q).unwrap();
         let exclusions = plan.matches("filter ?v != IRI id").count();
         assert_eq!(exclusions, expected_exclusions, "{plan}");
@@ -187,15 +186,23 @@ fn excluded_iri_never_drives_a_bind_probe() {
         Graph::load_str(&ttl, "turtle").unwrap(),
         Graph::load_str_compressed(&ttl, "turtle").unwrap(),
     ] {
+        let arm = group("?v != ex:hub");
         for slice in ["", "LIMIT 1"] {
-            assert_eq!(run(&g, "?v != ex:hub", slice, 2), ["<http://ex/kept>"]);
+            assert_eq!(run(&g, &arm, slice, 2), ["<http://ex/kept>"]);
             // One lookup for the document, then only the integer drives a lookup.
             assert_eq!(take_observed().1, 2);
         }
         assert_eq!(
-            run(&g, "?v != ex:hub || ?x = ex:self", "", 0),
+            run(&g, &group("?v != ex:hub || ?x = ex:self"), "", 0),
             ["<http://ex/kept>", "<http://ex/self>"]
         );
+        // Both arms run. Only the OPTIONAL input must probe the hub.
+        let union = format!("{{ {arm} OPTIONAL {{ ?x ex:missing ?z }} }} UNION {arm}");
+        assert_eq!(
+            run(&g, &union, "LIMIT 2", 2),
+            ["<http://ex/kept>", "<http://ex/kept>"]
+        );
+        assert_eq!(take_observed().1, 3 + 2);
     }
 }
 

@@ -303,7 +303,7 @@ pub(crate) fn split_sargable<'a>(
     graph: &Graph,
     patterns: &[TriplePattern],
     filters: &'a [Expression],
-    _correlated: bool,
+    _keep_iri_residual: bool,
     _capped_seed: Option<usize>,
 ) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
     // zk-trace: a sargable FILTER pushed into the scan would make the scan
@@ -317,11 +317,9 @@ pub(crate) fn split_sargable<'a>(
     if crate::zk::enabled() {
         return (vec![None; patterns.len()], filters.to_vec());
     }
-    // Captured variables can take precedence over a scanned binding.
-    // In a capped group even removing one row can swap the hash probe
-    // side and send a different first key to a budgeted OPTIONAL.
+    // Also preserve capped groups with working-set limits outside OPTIONAL.
     #[cfg(feature = "id-filter-fastpath")]
-    if !_correlated && (_capped_seed.is_none() || !budget::working_set_limited()) {
+    if !_keep_iri_residual && (_capped_seed.is_none() || !budget::working_set_limited()) {
         if let Some((var, id)) = excluded_join_iri(graph, patterns, filters) {
             let mut scans: Vec<_> = patterns
                 .iter()

@@ -390,6 +390,9 @@ pub struct LocalVocab<'dataset> {
     dataset: Option<&'dataset Graph>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
+    /// A capped OPTIONAL will select its probe keys from this subtree.
+    #[cfg(feature = "id-filter-fastpath")]
+    capped_optional_left: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
@@ -400,6 +403,28 @@ impl<'dataset> LocalVocab<'dataset> {
     fn for_dataset(dataset: &'dataset Graph) -> Self {
         Self { dataset: Some(dataset), ..Self::for_query() }
     }
+
+    /// GRAPH and EXISTS need fresh term IDs within the same evaluation.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            correlation: self.correlation.clone(),
+            dataset: self.dataset,
+            #[cfg(feature = "id-filter-fastpath")]
+            capped_optional_left: self.capped_optional_left,
+            ..Self::default()
+        }
+    }
+
+    fn keep_iri_residual(&self) -> bool {
+        #[cfg(feature = "id-filter-fastpath")]
+        if self.capped_optional_left {
+            return true;
+        }
+        // Captured variables can take precedence over a scanned binding.
+        !self.correlation.is_empty()
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
