@@ -29,10 +29,10 @@ let map = sparq_canon::issued_identifiers(&[q]).unwrap();  // issuer map
 
 ## ✨ Features
 
-- **Dataset API** — [`canonicalize`]/`canonicalize_quads` return canonical
-  N-Quads; `digest_quads_with::<D>` returns its exact digest bytes; and
-  `issued_identifiers`/`issue_quads` return the blank-node issuer map. The other
-  `*_with::<D: Digest>` functions select a non-default RDFC-1.0 hash profile.
+- **Dataset API** — `canonicalize`/`canonicalize_quads` return canonical N-Quads and
+  `digest_quads_with::<D>` hashes those bytes. `issued_identifiers`/`issue_quads` return the blank-node map.
+- **Data Integrity** — `canonicalize_quads_appendix_a_with::<D>(&quads, Some(&limits))`
+  uses Appendix A for blank-node hashing and output. Pass `None` for the default RDFC work limit.
 - **Single-graph API** — `canonicalize_triples` / `canonicalize_graph_content`
   return a `CanonicalGraph` (sorted canonical N-Quads lines + re-parsed canonical triples) — what the ZK
   per-graph commitment pipeline consumes (`leaf_index = line index`).

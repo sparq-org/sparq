@@ -29,6 +29,11 @@ See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
 
 ## ✨ Features
 
+- Use `validate_created(value)` to check a proof timestamp against the same
+  XSD 1.1 calendar and lexical rules as `ProofConfig::validate`. The original
+  spelling is signed.
+- Both RDFC suites use Appendix A for blank-node hashing and signature input.
+  Re-sign proofs that used unescaped U+FFFE or U+FFFF in literals.
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.
 - A passing `verify` shows integrity under the resolved key — **not** issuer key authorization, freshness, credential status, confidentiality or selective disclosure. Those checks are the caller's.
 - **Proof options are validated first:** `sign`, `verify` and the graph wrappers reject a non-absolute `verificationMethod`, an unsupported `proofPurpose` or an invalid `xsd:dateTime` `created` with `VcError::InvalidProofOption` before canonicalizing, signing or resolving a DID (`ProofConfig::validate`).

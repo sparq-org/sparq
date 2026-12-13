@@ -60,6 +60,9 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `Wallet::ecdsa` and pin the compressed SEC1 bytes with `Key::P256Rdfc`.
   Offer `FullDisclosureEcdsa` or configure the receipt or replay adapter with
   `.with_suite(VmSuite::EcdsaRdfc2019)`. The verifier pins the suite per key.
+- Both RDFC signers apply Appendix A for blank-node hashing and signature input.
+  Reissue credentials signed with unescaped U+FFFE or U+FFFF literals. Existing
+  salted commitments still use the original V5 encoding.
 - For the V5 Merkle suite, use `VmSuite::EddsaSha256Merkle2026`,
   `Key::Ed25519Merkle` and `Wallet::merkle`. Issue with
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.

@@ -102,6 +102,10 @@ the hashes over canonical bytes. `ecdsa::p256_key` accepts raw compressed
 or uncompressed SEC1. For Multikey payloads and the answer methods, use
 `ecdsa::compressed_p256_key` (prefix `02` or `03`) before `ecdsa::verify_p256`.
 
+For both Ed25519 and ECDSA, `rdfc_hash_data` applies RDFC-1.0 Appendix A
+to the document and proof configuration, including blank-node hashing.
+Re-sign proofs that used unescaped U+FFFE or U+FFFF in literal values.
+
 ## Signing a stored graph / store
 
 `sign_graph` / `verify_graph` take a `sparq_core::Graph` directly (materialize a named
@@ -202,6 +206,8 @@ signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptio
   invalid values): year `0000` (leap) and negative years, `24:00:00` with a zero
   fraction, any number of fraction digits, optional timezone within `±14:00`, real
   calendar dates. Signed exactly as written — never normalized, no whitespace trimming.
+  Use `sparq_vc::validate_created(value)?` for the same check on an expanded
+  `dcterms:created` literal after checking its `xsd:dateTime` datatype.
   The Data Integrity core's `dateTimeStamp` (timezone-required) profile is **not** enforced.
 
 ```rust

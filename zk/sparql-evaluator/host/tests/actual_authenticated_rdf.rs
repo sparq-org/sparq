@@ -342,6 +342,7 @@ fn actual_exact_guest_rejects_v5_input_and_still_accepts_v3() {
 #[test]
 #[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
 fn actual_authrdf_guest_binds_open_signing_keys() {
+    use sha2::{Digest, Sha256};
     use sparq_proved_evaluator::authenticated_rdf::OpenIssuerRequest;
 
     let mut witness = fixture::witness(fixture::ASK_ISSUER, DatasetAuthority::HolderDeclared, NONCE);
@@ -375,6 +376,30 @@ fn actual_authrdf_guest_binds_open_signing_keys() {
     let mut changed = disclosed;
     changed[0].verification_method = fixture::OTHER_VM.into();
     assert!(auth::bind_journal(&journal, &request.guest_request(&changed).unwrap()).is_err());
+
+    // Check the revealed message itself against independently escaped N-Quads.
+    witness.request.authority = DatasetAuthority::HolderDeclared;
+    witness.dataset.credentials[0]
+        .document
+        .push_str("_:x <urn:p> \"\u{fffe}\u{ffff}\" .\n");
+    let canonical = format!(
+        "{}_:c14n0 <urn:p> \"\\uFFFE\\uFFFF\" .\n",
+        fixture::W3C_DOCUMENT
+    );
+    let expected = [
+        Sha256::digest(fixture::W3C_PROOF),
+        Sha256::digest(canonical),
+    ]
+    .concat();
+    let journal: auth::Journal = accepted(
+        &bytes(&words(&witness)),
+        embedded_authrdf_artifact(),
+        "Appendix A",
+    )
+    .decode()
+    .unwrap();
+    assert_eq!(journal.signed_messages[0].message, expected);
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
 }
 
 #[test]

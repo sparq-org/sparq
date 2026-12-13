@@ -1121,3 +1121,37 @@ fn phases_are_reported_in_order_and_do_not_change_the_journal() {
     auth::evaluate_observed(&revealed, &mut |phase| phases.push(phase)).unwrap();
     assert_eq!(phases, [Request, ProofConfig, Document, Mapping, Query, Journal]);
 }
+
+#[test]
+fn appendix_a_signatures_preserve_the_v5_commitment() {
+    let input = document(
+        "urn:vc:test",
+        ISSUER_A,
+        concat!(
+            "_:x <urn:p> \"\u{fffe}\" .\n",
+            "_:y <urn:p> \"\u{ffff}\" .\n",
+            "_:z <urn:p> \"1\" .\n",
+        ),
+    );
+    let canonical = document(
+        "urn:vc:test",
+        ISSUER_A,
+        concat!(
+            "_:c14n0 <urn:p> \"1\" .\n",
+            "_:c14n1 <urn:p> \"\\uFFFE\" .\n",
+            "_:c14n2 <urn:p> \"\\uFFFF\" .\n",
+        ),
+    );
+    let mut credential = sign(&input, &config(VM_A), 1);
+    let old_signature = credential.signature.clone();
+    let proof = sparq_canon::canonicalize_nquads(&credential.proof_config).unwrap();
+    let data = [Sha256::digest(proof), Sha256::digest(canonical)].concat();
+    credential.signature = key(1).sign(&data).to_bytes().to_vec();
+    // Commitment captured on d93f5926b with the same RDF, policy and salt.
+    assert_eq!(
+        authenticate(vec![credential.clone()]).unwrap(),
+        hex("8c1d2ad07aca4923deda265a009f123420427424fbeb49cfec10194815e2d781")
+    );
+    credential.signature = old_signature;
+    assert!(authenticate(vec![credential]).is_err());
+}

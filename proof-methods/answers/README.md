@@ -93,7 +93,9 @@ with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
-shares V5's salted commitment. Selective disclosure commits to the sorted hashes
+shares V5's salted commitment. Both RDFC issuers use Appendix A for signature
+input, including literal escapes for U+FFFE and U+FFFF. Commitments keep the
+original V5 encoding. Selective disclosure commits to the sorted hashes
 of **disclosed** documents with a fresh salt. The circuit retains its own commitment.
 
 The [W3C ECDSA selective suite](https://www.w3.org/TR/vc-di-ecdsa/#test-vectors)

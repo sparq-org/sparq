@@ -23,7 +23,7 @@
 //! 2. parse both inputs, admitting only the default graph and rejecting triple
 //!    terms and directional literals, then canonicalize each with bounded
 //!    RDFC-1.0/SHA-256;
-//! 3. read every check from the exact canonical bytes: one proof node with exactly
+//! 3. check the canonical RDF for one proof node with exactly
 //!    `rdf:type sec:DataIntegrityProof`, a `sec:cryptosuite` literal typed
 //!    `sec:cryptosuiteString`, one IRI `sec:verificationMethod`,
 //!    `sec:proofPurpose sec:assertionMethod` and at most one `dcterms:created`
@@ -74,7 +74,9 @@
 //!
 //! [`dataset_commitment`] is SHA-256 over a version-5 domain tag, the policy
 //! digest, the salt, a `u32` credential count and, per sorted credential, the
-//! 32-byte canonical document and proof-configuration hashes that were signed.
+//! 32-byte document and configuration hashes in the original V5 encoding.
+//! Data Integrity signatures use Appendix A on the same RDF. The two encodings
+//! can differ when literals contain U+FFFE or U+FFFF.
 //! The policy digest frames the suite and mapping profile tags, every fixed bound,
 //! the serialized V3 policy and the table, sorted by verification method. A
 //! commitment under one policy therefore cannot stand for another. Salt reuse is
@@ -101,7 +103,9 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use oxrdf::{BlankNode, NamedNode, NamedOrBlankNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sparq_canon::{CanonicalizationLimits, canonicalize_quads_bounded_with};
+use sparq_canon::{
+    CanonicalizationLimits, canonicalize_quads_appendix_a_with, canonicalize_quads_bounded_with,
+};
 use std::fmt::{self, Write};
 
 /// Wire version, distinct from V1–V3 and from historical V4 work.
@@ -851,9 +855,42 @@ fn parse(text: &str, max_quads: usize) -> Result<Vec<Quad>, Rejected> {
     Ok(quads)
 }
 
-fn canonical(quads: &[Quad]) -> Result<String, Rejected> {
-    canonicalize_quads_bounded_with::<Sha256>(quads, &RDFC_LIMITS)
-        .map_err(|_| Rejected("bounded RDFC-1.0 canonicalization rejected"))
+struct CanonicalInput {
+    quads: Vec<Quad>,
+    commitment_hash: [u8; 32],
+    signature_hash: [u8; 32],
+}
+
+fn canonical(text: &str, limit: usize, suite: Cryptosuite) -> Result<CanonicalInput, Rejected> {
+    let input = parse(text, limit)?;
+    let rejected = |_| Rejected("bounded RDFC-1.0 canonicalization rejected");
+    let legacy =
+        || canonicalize_quads_bounded_with::<Sha256>(&input, &RDFC_LIMITS).map_err(rejected);
+    let rdfc = suite != Cryptosuite::EddsaSha256Merkle2026;
+    let signed = if rdfc {
+        canonicalize_quads_appendix_a_with::<Sha256>(&input, Some(&RDFC_LIMITS))
+            .map_err(rejected)?
+    } else {
+        legacy()?
+    };
+    let signature_hash = Sha256::digest(&signed).into();
+    // Only these literal characters differ between the two renderers. They
+    // can also change blank-node labels, so rebuild the original V5 mapping
+    // from the same input quads when the encodings can differ.
+    let (stored, commitment_hash) = if rdfc && input.iter().any(
+        |q| matches!(&q.object, Term::Literal(l) if l.value().contains(['\u{fffe}', '\u{ffff}'])),
+    ) {
+        let stored = legacy()?;
+        let hash = Sha256::digest(&stored).into();
+        (stored, hash)
+    } else {
+        (signed, signature_hash)
+    };
+    Ok(CanonicalInput {
+        quads: parse(&stored, limit)?,
+        commitment_hash,
+        signature_hash,
+    })
 }
 
 fn signed_bytes(config_hash: &[u8; 32], document_hash: &[u8; 32]) -> [u8; 64] {
@@ -870,18 +907,20 @@ fn verify(
     mode: SignatureMode,
     observe: &mut dyn FnMut(Phase),
 ) -> Result<Verified, Rejected> {
-    let config = canonical(&parse(&credential.proof_config, MAX_PROOF_CONFIG_QUADS)?)?;
-    let method = proof_method(&parse(&config, MAX_PROOF_CONFIG_QUADS)?, suite)?;
+    let config = canonical(&credential.proof_config, MAX_PROOF_CONFIG_QUADS, suite)?;
+    let method = proof_method(&config.quads, suite)?;
     let (entry, key) = lookup(table, &method)?;
-    let config_hash: [u8; 32] = Sha256::digest(config.as_bytes()).into();
     observe(Phase::ProofConfig);
     let (quads, document_hash, identity, message) = match suite {
         Cryptosuite::EddsaRdfc2022 | Cryptosuite::EcdsaRdfc2019 => {
-            let document = canonical(&parse(&credential.document, MAX_DOCUMENT_QUADS)?)?;
-            // Every later check reads the exact canonical bytes that are hashed and signed.
-            let quads = parse(&document, MAX_DOCUMENT_QUADS)?;
-            let document_hash: [u8; 32] = Sha256::digest(document.as_bytes()).into();
-            (quads, document_hash, document_hash, signed_bytes(&config_hash, &document_hash).to_vec())
+            let document = canonical(&credential.document, MAX_DOCUMENT_QUADS, suite)?;
+            let message = signed_bytes(&config.signature_hash, &document.signature_hash);
+            (
+                document.quads,
+                document.commitment_hash,
+                document.commitment_hash,
+                message.to_vec(),
+            )
         }
         Cryptosuite::EddsaSha256Merkle2026 => {
             // No canonicalization: the signed object is the leaf set itself.
@@ -897,7 +936,8 @@ fn verify(
             let salt: [u8; merkle::SALT_BYTES] = credential.signature[salt_at..]
                 .try_into()
                 .map_err(|_| Rejected("Merkle tree salt must be 32 bytes"))?;
-            let message = merkle::signed_message(&salt, leaves.len() as u32, &root, &config_hash);
+            let message =
+                merkle::signed_message(&salt, leaves.len() as u32, &root, &config.signature_hash);
             let mut identity = Sha256::new();
             identity.update((leaves.len() as u32).to_be_bytes());
             identity.update(root);
@@ -913,7 +953,7 @@ fn verify(
     Ok(Verified {
         document_hash,
         identity,
-        config_hash,
+        config_hash: config.commitment_hash,
         quads,
         method,
         message,

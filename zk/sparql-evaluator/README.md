@@ -384,7 +384,9 @@ key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
 now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
 or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
 `ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
-signature. Both RDFC suites authenticate the canonical configuration and document.
+signature. Both RDFC suites use Appendix A for blank-node hashing and signature
+input. Reissue signatures made with unescaped U+FFFE or U+FFFF in literals.
+The V5 commitment and query mapping retain their original encoding.
 The issuer must match the method's table entry.
 The model internally builds the V3 default-graph union, scoping blank nodes per
 credential. `VerifierAgreed` and `HolderDeclared` authority bind distinct
@@ -448,7 +450,7 @@ extra byte of a compressed P-256 point.
 The `answer_receipt` example behind `authenticated-rdf` connects this host to
 [the shared answer interface](../../proof-methods/answers/README.md) through
 local standard input and output. It requires an independently approved image ID
-and uses `RISC0_SERVER_PATH` for proving. The P-256 guest has a new image ID.
+and uses `RISC0_SERVER_PATH` for proving. The V5 guest has a new image ID.
 With the pinned toolchain, export to a fresh directory from the repository root.
 
 ```sh

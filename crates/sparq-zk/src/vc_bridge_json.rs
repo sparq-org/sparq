@@ -207,7 +207,8 @@ pub fn parse_vc_json(
 /// same fail-closed RDF-native verification the bridge has always done, reached
 /// from a JSON envelope instead of from triples. In particular the
 /// `ecdsa-rdfc-2019` curve profile (P-256/SHA-256 vs P-384/SHA-384) is still
-/// resolved from `issuer_pk`, not from anything in the JSON.
+/// resolved from `issuer_pk`. After expansion, an optional `dcterms:created`
+/// must be a single valid `xsd:dateTime`. Its signed spelling is preserved.
 ///
 /// `issuer_pk` is the **already-resolved** verification key (Ed25519 32B; ECDSA
 /// SEC1). Check [`VcEnvelope::verification_method`] on the returned envelope names
@@ -517,6 +518,38 @@ mod tests {
             verify_vc_json(&vc, &[], &p256_pk),
             Err(VcBridgeError::MalformedSignature)
         ));
+    }
+
+    #[test]
+    fn signed_leap_days_match_library_validation_in_rdf_and_json_ld() {
+        use crate::vc_bridge::verify_source_proof;
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+        let sk = SigningKey::from_slice(&[11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let suite = VcCryptosuite::EcdsaRdfc2019;
+        for (date, valid) in [
+            ("2024-02-29T23:36:38Z", true),
+            ("2024-02-29T23:36:38.00+00:00", true),
+            ("2023-02-29T23:36:38Z", false),
+        ] {
+            let json = |value: &str| {
+                vc_json(CONTEXT, suite.token(), value).replace("2023-02-24T23:36:38Z", date)
+            };
+            let parsed = parse_vc_json(&json("z1"), &[]).unwrap();
+            let cfg = &parsed.proof_config;
+            assert!(cfg.iter().any(
+                |t| t.predicate.as_str() == "http://purl.org/dc/terms/created"
+                    && matches!(&t.object, oxrdf::Term::Literal(l) if l.value() == date)
+            ));
+            let data = hash_data_from_triples(&parsed.credential, cfg).unwrap();
+            let sig: Signature = sk.sign(&data);
+            let sig = sig.to_bytes();
+            sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &data, &sig).unwrap();
+            let rdf = verify_source_proof(&parsed.credential, cfg, suite, pk.as_bytes(), &sig);
+            let envelope = verify_vc_json(&json(&multibase_z(&sig)), &[], pk.as_bytes());
+            assert_eq!((rdf.is_ok(), envelope.is_ok()), (valid, valid), "{date}");
+        }
     }
 
     #[test]

@@ -88,9 +88,11 @@ Per credential, inside the pinned V5 guest and within fixed bounds, the relation
   and at most one `created` in a restricted whole-second UTC profile, never compared with a clock.
 - The method must be in the verifier's table, and the document's single issuer must equal that
   entry's pinned issuer.
-- It verifies strict Ed25519 over `SHA-256(canonical config) || SHA-256(canonical document)`.
+- It verifies strict Ed25519 over `SHA-256(canonical config) || SHA-256(canonical document)`
+  using RDFC-1.0 Appendix A for blank-node hashing and literal escaping.
 
-It then unions the hashed canonical documents into one default graph with per-credential
+The commitment and query mapping retain the original V5 encoding. The model
+unions the canonical documents into one default graph with per-credential
 blank-node scopes and evaluates the V3 query over that union.
 
 This is a bounded canonical RDF profile, **not** a Data Integrity processor. It does no

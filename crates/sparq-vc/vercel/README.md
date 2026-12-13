@@ -2,7 +2,8 @@
 
 The default-off `sparq-vc/vc-api` feature provides a native test service and
 in-process axum router. It signs credentials with Data Integrity
-`eddsa-rdfc-2022`, using Ed25519, SHA-256, and standard RDFC-1.0. The native
+`eddsa-rdfc-2022`, using Ed25519, SHA-256 and RDFC-1.0 Appendix A for
+blank-node hashing and canonical output. The native
 JSON-LD expansion runs through `sparq-jsonld`; its expanded output reaches
 `oxjsonld` for conversion to RDF. Language direction uses the JSON-LD 1.1
 `i18n-datatype` mapping.

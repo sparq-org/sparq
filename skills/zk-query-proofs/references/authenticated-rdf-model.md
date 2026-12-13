@@ -42,7 +42,9 @@ encoding of a whole witness; the model's own checks never read it.
 
 For each credential, the model parses both N-Quads inputs. It admits only the
 default graph and rejects triple terms and directional literals. The RDFC suites
-canonicalize both inputs with bounded RDFC-1.0/SHA-256. The Merkle suite
+canonicalize both inputs with bounded RDFC-1.0/SHA-256. Signature input uses
+Appendix A, which escapes U+FFFE and U+FFFF in literals during blank-node
+hashing and serialization. The Merkle suite
 canonicalizes the proof configuration and checks the document in leaf order.
 
 - **Proof configuration.** One proof node carries exactly:
@@ -85,8 +87,11 @@ a version-5 domain:
   the serialized V3 policy and the method-sorted table;
 - the salt;
 - a `u32` credential count;
-- per sorted credential, the 32-byte canonical document and proof-configuration
-  hashes that were signed.
+- per sorted credential, the 32-byte document hash (the salted message for
+  Merkle) followed by the 32-byte proof-configuration hash.
+
+The commitment and query mapping retain the original V5 encoding even when
+Appendix A changes a label or literal escape in the RDFC signature input.
 
 A commitment accepted under one policy cannot anchor another. Salt reuse is
 publicly linkable.

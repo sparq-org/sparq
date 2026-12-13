@@ -39,14 +39,10 @@
 //!   `rdfc` suites `eddsa-rdfc-2022` (Ed25519) + `ecdsa-rdfc-2019` (ECDSA, **both**
 //!   published profiles — P-256/SHA-256 and P-384/SHA-384), then re-commit +
 //!   record provenance.
-//! - **NOT in scope:** `bbs-2023` / `ecdsa-sd-2023` selective disclosure (the
-//!   natural per-leaf match, but a real BBS verifier is not in-repo). Those suites
-//!   are still rejected by every function in THIS module; they are handled by the
-//!   DELEGATING seam [`crate::vc_bridge_sd`] (sq-u5y1f, design §5.3), which asserts
-//!   no selective-disclosure soundness of its own. Also NOT in scope: **in-circuit**
-//!   VC-proof verification (explicitly excluded — would be an overclaim). The host
-//!   **does not fetch** the issuer key from a `did:`/URL — the caller supplies the
-//!   resolved key bytes.
+//! - [`crate::vc_bridge_sd`] delegates selective disclosure to the verifier
+//!   configured by the caller. The detached `sparq-zk-answers` crate supplies
+//!   externally unaudited `sd::Bbs2023` and `sd::EcdsaSd2023` adapters.
+//!   Verification is off circuit. The caller supplies resolved issuer key bytes.
 //! - **This module is RDF-native**: it operates over the credential's RDF graph —
 //!   its canonical N-Quads, the form the DI suites hash. Turning a JSON-LD VC
 //!   document into that RDF is the ADDITIVE, layered-on-top job of
@@ -209,12 +205,9 @@ pub enum VcBridgeError {
     /// the bridge performs NO network access, so an unlisted context URL is
     /// refused (by name, in this message) rather than fetched.
     JsonLdExpansion(String),
-    /// sq-u5y1f — a **selective-disclosure** suite (`bbs-2023` /
-    /// `ecdsa-sd-2023`) was presented to [`crate::vc_bridge_sd`] but no host
-    /// verifier able to check it was supplied (none at all, or one whose
-    /// [`crate::vc_bridge_sd::SelectiveDisclosureVerifier::supports`] said no).
-    /// sparq implements NO selective-disclosure verifier, so this is the DEFAULT
-    /// outcome for those suites. Carries the offending token.
+    /// No verifier supporting this suite was configured for this call.
+    /// The default [`crate::vc_bridge_sd::UnavailableSdVerifier`] rejects both
+    /// selective-disclosure suites. Carries the requested suite token.
     SelectiveDisclosureUnavailable(String),
     /// sq-u5y1f — the host-supplied selective-disclosure verifier
     /// REJECTED the derived proof. Carries that verifier's verbatim reason; the
@@ -255,8 +248,7 @@ impl std::fmt::Display for VcBridgeError {
             }
             VcBridgeError::SelectiveDisclosureUnavailable(t) => write!(
                 f,
-                "no selective-disclosure verifier available for cryptosuite {}; sparq implements \
-                 none and delegates it (supply one via SelectiveDisclosureVerifier)",
+                "no selective-disclosure verifier configured for {} on this call",
                 t
             ),
             VcBridgeError::SelectiveDisclosureRejected(why) => write!(
@@ -359,12 +351,24 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
     }
     let single = |predicate: &str| {
         let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
-        let object = &values.next()?.object;
-        values.next().is_none().then_some(object)
+        let object = values.next().map(|t| &t.object);
+        if values.next().is_some() {
+            return Err(VcBridgeError::VerificationFailed);
+        }
+        Ok(object)
     };
+    if let Some(created) = single("http://purl.org/dc/terms/created")? {
+        let Term::Literal(value) = created else {
+            return Err(VcBridgeError::VerificationFailed);
+        };
+        if value.datatype() != oxrdf::vocab::xsd::DATE_TIME {
+            return Err(VcBridgeError::VerificationFailed);
+        }
+        sparq_vc::validate_created(value.value()).map_err(|_| VcBridgeError::VerificationFailed)?;
+    }
     match (
-        single(rdf::TYPE.as_str()),
-        single("https://w3id.org/security#cryptosuite"),
+        single(rdf::TYPE.as_str())?,
+        single("https://w3id.org/security#cryptosuite")?,
     ) {
         (Some(Term::NamedNode(kind)), Some(Term::Literal(token)))
             if kind.as_str() == "https://w3id.org/security#DataIntegrityProof"
@@ -386,7 +390,8 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
 ///   excluded, per the DI transform; the caller separates them).
 /// - `proof_config` — the proof's triples WITHOUT `proofValue` (the proof
 ///   options the suite canonicalises). Supply a single DataIntegrityProof node
-///   with one typed `sec:cryptosuite` matching `suite`.
+///   with one typed `sec:cryptosuite` matching `suite`. An optional
+///   `dcterms:created` must be one valid `xsd:dateTime`, hashed verbatim.
 /// - `suite` — the W3C cryptosuite.
 /// - `issuer_pk` — the resolved issuer verification key bytes (Ed25519 32B; ECDSA
 ///   SEC1 — P-256 33B/65B or P-384 49B/97B). The host does NOT dereference a
@@ -769,6 +774,21 @@ mod tests {
         };
         check_rejected(proof_config(VcCryptosuite::EddsaRdfc2022));
         let cfg = proof_config(suite);
+        let mut dated = sparq_vc::ProofConfig::new("urn:key")
+            .with_created("2024-02-29T23:36:38Z")
+            .to_triples(suite.token())
+            .unwrap();
+        let created = dated
+            .iter()
+            .position(|t| t.predicate.as_str() == "http://purl.org/dc/terms/created")
+            .unwrap();
+        let mut duplicate = dated.clone();
+        duplicate.push(dated[created].clone());
+        check_rejected(duplicate);
+        dated[created].object = NamedNode::new("urn:date").unwrap().into();
+        check_rejected(dated.clone());
+        dated[created].object = Literal::new_simple_literal("2024-02-29T23:36:38Z").into();
+        check_rejected(dated);
         for pred in [
             oxrdf::vocab::rdf::TYPE.as_str(),
             "https://w3id.org/security#cryptosuite",

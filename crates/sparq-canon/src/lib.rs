@@ -89,8 +89,8 @@ use std::collections::HashMap;
 
 mod bounded;
 pub use bounded::{
-    canonicalize_nquads_bounded, canonicalize_quads_bounded_with, issue_quads_bounded_ordered_with,
-    issue_quads_bounded_with, CanonicalizationLimits,
+    canonicalize_nquads_bounded, canonicalize_quads_appendix_a_with, canonicalize_quads_bounded_with,
+    issue_quads_bounded_ordered_with, issue_quads_bounded_with, CanonicalizationLimits,
 };
 
 // ---------------------------------------------------------------------------

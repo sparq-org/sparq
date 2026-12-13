@@ -530,7 +530,7 @@ fn hash_data(triples: &[Triple], checked: &CheckedProofConfig<'_>) -> Result<Vec
 }
 
 /// Compute Data Integrity `hashData` over two default graphs, proof config first.
-/// The same digest assigns RDFC-1.0 blank-node labels and hashes the resulting
+/// RDFC-1.0 Appendix A serialization applies to blank-node hashing and final
 /// N-Quads. Use SHA-384 for P-384 and SHA-256 for P-256 and Ed25519.
 pub fn rdfc_hash_data<D: Digest>(
     credential: &[Triple],
@@ -546,7 +546,7 @@ pub fn rdfc_hash_data<D: Digest>(
             .cloned()
             .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
             .collect();
-        sparq_canon::canonicalize_quads_with::<D>(&quads)
+        sparq_canon::canonicalize_quads_appendix_a_with::<D>(&quads, None)
     };
     Ok(hash_data_from_canonical::<D>(
         &canonical(proof_config)?,

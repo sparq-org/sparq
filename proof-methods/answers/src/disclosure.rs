@@ -46,7 +46,11 @@ pub fn sign_ed25519(
     )
     .into_vec()
     .map_err(|_| Rejection::Credential)?;
-    split(doc, method, sparq_vc::CRYPTOSUITE, |_, _| signature)
+    split(
+        doc,
+        &configuration(method, sparq_vc::CRYPTOSUITE, None)?,
+        signature,
+    )
 }
 
 /// Issue a P-256 ecdsa-rdfc-2019 credential for full disclosure or the V5 guest.
@@ -56,35 +60,24 @@ pub fn sign_p256(
     key: &p256::ecdsa::SigningKey,
 ) -> Outcome<SignedCredential> {
     use p256::ecdsa::{Signature, signature::Signer};
-    split(doc, method, sparq_vc::ECDSA_RDFC_2019, |cfg, doc| {
-        let data = [
-            Sha256::digest(cfg).as_slice(),
-            Sha256::digest(doc).as_slice(),
-        ]
-        .concat();
-        let sig: Signature = key.sign(&data);
-        sig.to_bytes().to_vec()
-    })
+    let config = configuration(method, sparq_vc::ECDSA_RDFC_2019, None)?;
+    let data =
+        sparq_vc::rdfc_hash_data::<Sha256>(doc, &config).map_err(|_| Rejection::Credential)?;
+    let sig: Signature = key.sign(&data);
+    split(doc, &config, sig.to_bytes().to_vec())
 }
 
-fn split(
-    doc: &[Triple],
-    method: &str,
-    suite: &str,
-    sign: impl FnOnce(&str, &str) -> Vec<u8>,
-) -> Outcome<SignedCredential> {
-    let config = configuration(method, suite, None)?;
+// Preserve the existing transport and commitment representation. The signer
+// has already built the suite's hashData from the original RDF.
+fn split(doc: &[Triple], config: &[Triple], signature: Vec<u8>) -> Outcome<SignedCredential> {
     let canonical = |graph: &[Triple]| {
         sparq_canon::canonicalize_triples(graph)
             .map(|g| g.to_nquads())
             .map_err(|_| Rejection::Credential)
     };
-    let document = canonical(doc)?;
-    let proof_config = canonical(&config)?;
-    let signature = sign(&proof_config, &document);
     Ok(SignedCredential {
-        document,
-        proof_config,
+        document: canonical(doc)?,
+        proof_config: canonical(config)?,
         signature,
     })
 }
