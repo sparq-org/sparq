@@ -785,8 +785,7 @@ impl EmbeddedSparqClient {
             .then(|| sparql::select_meta(child))
             .transpose()?;
         let nonce = next_nonce();
-        let create_u =
-            sparql::update_create_child_meta(container, child, &meta, &nonce, None, false)?;
+        let create_u = sparql::update_create_child_meta(container, child, &meta, &nonce, None)?;
         self.dispatch(move |graph| {
             // Container must exist (else 404). Checked inside the same job as the insert, so no
             // concurrent delete can race between this check and the insert.
@@ -1281,7 +1280,7 @@ impl SparqClient for EmbeddedSparqClient {
         let parent_q = sparql::ask_exists(container)?;
         let child_q = sparql::ask_exists(child)?;
         let update =
-            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None, false)?;
+            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None)?;
         self.dispatch(move |graph| {
             if !sparq_engine::ask(graph, &parent_q)
                 .map_err(|e| engine_err("create_child_if_absent/parent", e))?

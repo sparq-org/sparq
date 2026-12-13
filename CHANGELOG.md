@@ -24,15 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **sparq-lws-core:** an insert that races a fold retries once with the same
-  insert blob when the new key preserves the snapshot's validators. A failed
-  fold switch briefly defers another attempt on that snapshot. Insert-only PATCH
-  without Read uses atomic child creation and appends if another writer wins.
-
 - **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
   paths. Short walks use balanced constant-graph branches; longer walks retain
   the VALUES plan. Embedded reads retain one actor snapshot; both clients retain
   metadata validation and candidate order.
+
+- **sparq-lws-core:** an insert that races a fold retries once with the same blob
+  when the index records the original key as the current key's direct fold
+  predecessor. Other inserts can change the validators before or after the fold.
+  A failed fold switch briefly defers another attempt on that snapshot. Insert-only
+  PATCH without Read uses atomic child creation and appends if another writer wins.
 
 - **sparq-lws-core:** metadata writes, resource deletes, containment removals and
   append/fold publication use fenced HTTP updates. Resource deletion detaches its

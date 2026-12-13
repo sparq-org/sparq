@@ -562,8 +562,7 @@ impl HttpSparqClient {
             child,
             &meta,
             &nonce,
-            Some(epoch),
-            only_if_absent,
+            Some((epoch, only_if_absent)),
         )?;
         // The nonce confirms this operation even when a later update changes containment.
         let fenced = self

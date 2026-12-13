@@ -768,7 +768,6 @@ pub fn update_create_child(
         nonce,
         None,
         0,
-        false,
     )
 }
 
@@ -795,21 +794,21 @@ pub fn update_create_child_fenced(
         etag,
         modified,
         nonce,
-        Some(epoch),
+        Some((epoch, false)),
         0,
-        false,
     )
 }
 
 /// Build a child transaction from a complete stored metadata snapshot.
+/// HTTP supplies `(writer_epoch, only_if_absent)`. Embedded jobs check
+/// absence in the actor and need neither a fence nor an outcome receipt.
 #[cfg(any(feature = "http-sparq", feature = "embedded-sparq"))]
 pub(crate) fn update_create_child_meta(
     container: &str,
     child: &str,
     meta: &super::ResourceMeta,
     nonce: &str,
-    epoch: Option<u64>,
-    only_if_absent: bool,
+    http_guard: Option<(u64, bool)>,
 ) -> Result<String, BuildError> {
     let modified = meta
         .last_modified
@@ -822,9 +821,8 @@ pub(crate) fn update_create_child_meta(
         &meta.etag,
         modified.as_deref(),
         nonce,
-        epoch,
+        http_guard,
         meta.append_seq,
-        only_if_absent,
     )
 }
 
@@ -837,10 +835,13 @@ fn create_child_guarded(
     etag: &str,
     modified: Option<&str>,
     nonce: &str,
-    epoch: Option<u64>,
+    http_guard: Option<(u64, bool)>,
     append_seq: u64,
-    only_if_absent: bool,
 ) -> Result<String, BuildError> {
+    let (epoch, only_if_absent) = match http_guard {
+        Some((epoch, only_if_absent)) => (Some(epoch), only_if_absent),
+        None => (None, false),
+    };
     let cg = iri(child)?;
     let crec = iri_const(&s_record());
     let pct = iri_const(&p_content_type());
@@ -2506,7 +2507,7 @@ mod tests {
                 last_modified: None,
                 append_seq: 0,
             };
-            update_create_child_meta(parent, child, &meta, nonce, Some(epoch), true).unwrap()
+            update_create_child_meta(parent, child, &meta, nonce, Some((epoch, true))).unwrap()
         };
 
         run(&mut graph, &create("orphan", "absent-parent", 0));
