@@ -273,7 +273,10 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
             Self::Solid(s) => s.store.read(file).await,
             Self::Lws(w) => w.upgrade().ok_or(Fault::Store)?.store.read(file).await,
         }
-        .map_err(|_| Fault::Store)?;
+        .map_err(|err| match err {
+            crate::error::ServerError::NotFound => Fault::NotFound,
+            _ => Fault::Store,
+        })?;
         let limit = match self {
             Self::Solid(s) => s.crdt_limits.document_bytes,
             Self::Lws(w) => {
@@ -380,7 +383,7 @@ impl<S: Store + 'static> RoomStore for Backend<S> {
                                 Fault::NotFound
                             }
                             _ => Fault::Store,
-                        })
+                        });
                     }
                 }
             }
@@ -755,4 +758,17 @@ async fn serve<S: Store + 'static>(state: Arc<CrdtState<S>>, query: Join, mut so
         // Drive the queued close reply to completion before releasing the transport.
         let _ = tokio::time::timeout(Duration::from_secs(2), socket.recv()).await;
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn room_read_reports_confirmed_absence() {
+    use crate::store::{CompositeStore, InMemoryBlobStore, InMemorySparqClient};
+
+    let store = CompositeStore::new(InMemorySparqClient::new(), InMemoryBlobStore::new());
+    let backend = Backend::Solid(Arc::new(LdpState::new(store, "https://pod.example")));
+    assert_eq!(
+        backend.read("https://pod.example/room/missing").await,
+        Err(Fault::NotFound)
+    );
 }

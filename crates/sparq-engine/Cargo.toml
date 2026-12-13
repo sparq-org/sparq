@@ -174,17 +174,14 @@ window-functions = []
 # Pulls in ZERO new dependencies (sparq-core is already a direct dep) and contains no
 # `unsafe` — the kernels are plain index loops the compiler auto-vectorises.
 vectorized = []
+# Flat, column-resolved programs for scalar FILTER and BIND. No dependencies.
+scalar-program = []
 # [OPUS-4.8] (sq-iywur) Opt-in DP join-order enumerator (`dp` module): a connected-
 # subgraph-complement-pair (DPccp; Moerkotte & Neumann, VLDB 2006) dynamic program that
 # finds a Cout-optimal BUSHY join tree for a BGP, with a greedy-GOO fallback ABOVE a
-# connected-subgraph-count budget (and on disconnected BGPs) to bound planning blow-up.
-# `with_dp_planner` / `with_dp_planner_budget` install it per-thread, exactly like
-# `with_cs_table`. The default planner stays greedy GOO. ORDER-ONLY: a BGP is a
-# commutative/associative natural join, so every tree yields the SAME bindings — the DP
-# only changes join order, never the answer (asserted by tests/dp_planner_differential.rs
-# in BOTH feature states). OPT-IN and OFF by default: when off, zero DP code compiles and
-# the default native + wasm builds are byte-identical. Pulls in ZERO new dependencies
-# (rustc-hash is already a direct dep) and contains no `unsafe`.
+# connected-subgraph budget and on disconnected BGPs. When compiled, DP is
+# active by default. Plain single-key BGPs can use ordered scans, bind joins
+# and optional bitmap prefilters. No additional dependencies.
 dp-planner = []
 # [FABLE-5] (sq-7d3dj.30.14) Membership-cluster PRE-MATERIALISATION for the greedy BGP
 # planner (SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). When a BGP has the
@@ -361,10 +358,11 @@ algebra-rewrite = []
 # the `numeric_value` cache's f64 for numerics, value for strings/lang-tagged/booleans),
 # value-comparable temporals and triple terms pair through the EXACT evaluator, and the
 # original FILTER is re-applied verbatim over the joined rows as the exact recheck (key
-# collisions eliminated by the same sq-lr2ii machinery that runs today). Anything not
-# provably eligible — non-total filter expressions (function calls), quoted-triple patterns,
-# an armed budget or zk trace, no cross-component equality conjunct — DECLINES to the
-# verbatim path. OPT-IN and OFF by default: when off, zero of this code compiles and the
+# collisions eliminated by the same sq-lr2ii machinery that runs today). Only the component
+# hash join requires a cross-component equality. Separately, a mandatory residual literal
+# equality can seed indexed scans of one or two patterns. Both paths decline non-total
+# filters (function calls), triple-term patterns and an armed budget or zk trace.
+# OPT-IN and OFF by default: when off, zero of this code compiles and the
 # conjunctive path is byte-identical. No new dependencies, no `unsafe`.
 value-join = []
 # [GPT-5.6] (sq-lsp7k.3.1) Programmatic full-path enumeration over one predicate.
@@ -497,7 +495,8 @@ rayon.workspace = true
 # `algebra-rewrite` pass. `spargebra` is already a normal dependency (above), so this adds
 # ZERO new crate to the lock/graph; it only makes the type visible to the integration-test
 # crate. Normal library code never uses this entry.
-spargebra.workspace = true
+# Exercise a parser-only function (ADJUST) in scalar program fallback tests.
+spargebra = { workspace = true, features = ["sep-0002"] }
 # The cs-planner q-error gate builds its characteristic-set tables through the
 # dict-id accessor (dev-only; the library never depends on introspection).
 sparq-introspect = { path = "../sparq-introspect", version = "0.1.8" }

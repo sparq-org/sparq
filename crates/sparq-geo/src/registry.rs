@@ -558,10 +558,15 @@ pub fn geof_registry() -> FunctionRegistry {
         ("rcc8ntppi", MatrixPred::Any(geof::RCC8_NTPPI_PATTERNS)),
     ];
     for (name, pred) in relations {
+        let areas_only = name.starts_with("rcc8");
         reg.register(format!("{GEOF_NS}{name}"), move |args: &[Term]| {
             arity(name, args, 2)?;
             let a = relate_arg(name, args, 0)?;
             let b = relate_arg(name, args, 1)?;
+            if areas_only && !geof::rcc8_applies(&a.geom, &b.geom) {
+                geof::ensure_compatible(&a.geom, &b.geom).map_err(|e| e.to_string())?;
+                return Ok(Term::Literal(Literal::from(false)));
+            }
             let v = pred.eval(&de9im_matrix(&a, &b)?);
             Ok(Term::Literal(Literal::from(v)))
         });

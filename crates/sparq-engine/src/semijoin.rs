@@ -54,6 +54,11 @@ pub(crate) enum KeyFilter {
     Set(rustc_hash::FxHashSet<Id>),
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl KeyFilter {
     /// Builds a membership filter over the DISTINCT values in `keys` (the left side's
     /// join column). Returns `None` when there is nothing to gain — an empty key set
@@ -79,6 +84,8 @@ impl KeyFilter {
         if set.is_empty() {
             return None;
         }
+        #[cfg(test)]
+        BUILDS.set(BUILDS.get() + 1);
         // The id range the bitmap would have to span (inclusive). `max >= min` holds
         // because the set is non-empty.
         let span = (max as u64) - (min as u64) + 1;

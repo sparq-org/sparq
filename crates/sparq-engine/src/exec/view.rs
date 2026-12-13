@@ -1,6 +1,7 @@
 use crate::{DatasetView, DefaultGraphMode};
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
+use sparq_core::Graph;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -71,6 +72,16 @@ pub(crate) fn enter_graph() -> GraphScope {
 #[inline]
 pub(crate) fn allows(name: &Term) -> bool {
     ACTIVE.with(|a| a.borrow().named.as_ref().is_none_or(|s| s.contains(name)))
+}
+
+/// Resolve a fixed GRAPH target against the query's catalog in both
+/// execution and EXPLAIN. A graph outside the view behaves as absent.
+pub(crate) fn named_graph<'a>(dataset: &'a Graph, name: &Term) -> Option<&'a Graph> {
+    if allows(name) {
+        dataset.named_graph(name)
+    } else {
+        None
+    }
 }
 
 /// `true` when the view's default graph is EMPTY at the current scope —

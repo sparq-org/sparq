@@ -95,7 +95,7 @@ pub const META_SUFFIX: &str = ".meta";
 pub struct LwsConfig {
     #[cfg(feature = "crdt-sync")]
     pub crdt_limits: sparq_lws_ysync::Limits,
-    /// The public origin, without a trailing slash: `https://storage.example`.
+    /// The public storage base without a trailing slash, for example `https://storage.example/alice`.
     pub base_url: String,
     /// Browser origin policy shared with the outer overload response layer.
     pub cors: crate::ldp::cors::CorsPolicy,
@@ -487,7 +487,7 @@ impl LwsConfig {
         format!("{}/", self.base_url)
     }
 
-    /// The authorization server's issuer identifier: the origin, no trailing slash.
+    /// The authorization server's issuer identifier, equal to the public storage base.
     pub fn issuer(&self) -> &str {
         &self.base_url
     }
@@ -525,7 +525,7 @@ impl LwsConfig {
         }
     }
 
-    /// The absolute URI of a server path.
+    /// Append a storage-relative request path (starting with `/`) to the public storage base.
     pub fn absolute(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
     }
@@ -2556,7 +2556,7 @@ pub(crate) fn encode_meta(meta: &ResourceMeta) -> Result<Vec<u8>, crate::error::
     Ok(body)
 }
 
-/// Build the LWS router over `store`.
+/// Build the LWS router over `store`. Resource and service paths are relative to the storage root.
 pub async fn router<S: Store + 'static>(store: S, cfg: LwsConfig) -> Result<Router, String> {
     router_with_catalog(store, cfg, crate::describe::ServiceCatalog::default()).await
 }

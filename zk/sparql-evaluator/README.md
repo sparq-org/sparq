@@ -418,6 +418,30 @@ job the remainder. The research registry lists it as
 [V5 guest reference](../../skills/zk-query-proofs/references/authenticated-rdf-guest.md)
 for digests, identities and audit records.
 
+The research-grade, externally unaudited low-level V5 host supports listed
+keys (default) and open issuers only. For open use
+`authenticated_rdf::OpenIssuerRequest` with query, authority, evaluation
+bounds, cryptosuite and original nonce. The holder supplies one `AuthorizedKey`
+per distinct used verification method. Both parties call
+`guest_request(&disclosed)` to derive the revealed V5 request with a
+domain-separated nonce. A verifier-agreed commitment must already bind
+this table and revealed mode. Move the signatures out of the witness before
+calling `prove_with_artifact`. Send the table alongside the `AnswerPresentation`
+with detached signatures in journal order.
+Use `open.verify_with_artifact(&answer, &disclosed, &mut nonces, &guest, accept)`.
+After checking the receipt, table and signatures the verifier calls `accept`
+with each used entry in journal order. Only acceptance consumes the original
+nonce. Every issuer key is public. Trust-list references are unsupported.
+The separate VCQ adapter below accepts only listed keys.
+
+## Local answer comparison
+
+The `answer_receipt` example behind `authenticated-rdf` connects this host to
+[the shared answer interface](../../proof-methods/answers/README.md) through
+local standard input and output. It requires an independently approved image ID
+and uses `RISC0_SERVER_PATH` for proving. The guest and receipt format are unchanged.
+This comparison is research grade and externally unaudited.
+
 ## vcq adapter for authenticated RDF (V5)
 
 zkp-14.6 adds the optional `vcq-authenticated` host feature (off by
