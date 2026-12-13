@@ -47,7 +47,8 @@
       "positive_cases": [
         "aggregate-min-max",
         "aggregate-average-value",
-        "aggregate-sample-unambiguous"
+        "aggregate-sample-unambiguous",
+        "exists-joined-group-key"
       ],
       "rejection_cases": [
         "reject-exists-aggregate-capture"
@@ -189,7 +190,9 @@
         "exists-outer-optional-slice-independent",
         "optional-exists-empty",
         "optional-exists-merged-conjunct",
-        "optional-exists-empty-right"
+        "optional-exists-empty-right",
+        "exists-hidden-capture-reduced-offset",
+        "exists-joined-group-key"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
@@ -197,7 +200,8 @@
         "reject-exists-optional-slice-filtered",
         "reject-exists-sliced-outer-capture",
         "reject-exists-optional-label-capture",
-        "reject-exists-aggregate-capture"
+        "reject-exists-aggregate-capture",
+        "reject-exists-optional-condition-sliced-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -255,7 +259,8 @@
       "positive_cases": [
         "issuer-claim-join",
         "join-shared-variable",
-        "repeated-variable-no-match"
+        "repeated-variable-no-match",
+        "exists-joined-group-key"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -352,7 +357,8 @@
       ],
       "rejection_cases": [
         "reject-exists-optional-slice-filtered",
-        "reject-exists-optional-label-capture"
+        "reject-exists-optional-label-capture",
+        "reject-exists-optional-condition-sliced-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -366,7 +372,8 @@
         "not-exists-capture-nested-slice-cardinality",
         "exists-optional-slice-emptiness",
         "exists-outer-optional-slice-independent",
-        "ordered-unbound-first"
+        "ordered-unbound-first",
+        "exists-hidden-capture-reduced-offset"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
@@ -374,7 +381,8 @@
         "reject-exists-capture-slice-before-distinct-offset",
         "reject-exists-optional-slice-filtered",
         "reject-exists-sliced-outer-capture",
-        "reject-exists-optional-label-capture"
+        "reject-exists-optional-label-capture",
+        "reject-exists-optional-condition-sliced-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -476,7 +484,8 @@
       "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
       "status": "partial_fixture_coverage",
       "positive_cases": [
-        "reduced-unique-input"
+        "reduced-unique-input",
+        "exists-hidden-capture-reduced-offset"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -511,13 +520,16 @@
         "exists-capture-limit-cardinality",
         "not-exists-capture-nested-slice-cardinality",
         "exists-optional-slice-emptiness",
-        "exists-outer-optional-slice-independent"
+        "exists-outer-optional-slice-independent",
+        "exists-hidden-capture-reduced-offset",
+        "exists-joined-group-key"
       ],
       "rejection_cases": [
         "reject-exists-optional-slice-filtered",
         "reject-exists-sliced-outer-capture",
         "reject-exists-optional-label-capture",
-        "reject-exists-aggregate-capture"
+        "reject-exists-aggregate-capture",
+        "reject-exists-optional-condition-sliced-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -1806,6 +1818,19 @@
       "id": "reject-exists-aggregate-capture",
       "status": "refused",
       "refusal": "SAMPLE/MIN/MAX with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "exists-hidden-capture-reduced-offset",
+      "status": "passing"
+    },
+    {
+      "id": "exists-joined-group-key",
+      "status": "passing"
+    },
+    {
+      "id": "reject-exists-optional-condition-sliced-capture",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     },
     {
       "id": "reject-exists-optional",

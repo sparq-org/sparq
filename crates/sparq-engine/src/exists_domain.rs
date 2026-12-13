@@ -121,6 +121,7 @@ pub(super) fn has_projection_or_optional(pattern: &GraphPattern) -> bool {
 pub(super) fn independent_projected_set(
     pattern: &GraphPattern,
     captures: &FxHashMap<Variable, Term>,
+    minus_operand: bool,
 ) -> bool {
     use GraphPattern as G;
     let G::Distinct { inner } = pattern else {
@@ -144,6 +145,7 @@ pub(super) fn independent_projected_set(
     struct Relation<'a> {
         variables: &'a [Variable],
         captures: &'a FxHashMap<Variable, Term>,
+        minus_operand: bool,
     }
     impl Visitor for Relation<'_> {
         fn pattern(&mut self, p: &GraphPattern) -> bool {
@@ -167,14 +169,15 @@ pub(super) fn independent_projected_set(
         }
 
         fn expression(&mut self, e: &Expression) -> bool {
-            // BOUND tests the relation's own domain. Value reads and nested
-            // tests can depend on a term absent from the projected columns.
+            // Only a projected relation directly compared by MINUS tests its
+            // own domain. Elsewhere BOUND can read a hidden outer binding.
             match e {
                 Expression::Exists(body) => !self
                     .captures
                     .keys()
                     .any(|v| super::antijoin::pattern_has_var(body, v)),
-                Expression::Variable(v) => !self.captures.contains_key(v),
+                Expression::Bound(_) if self.minus_operand => true,
+                Expression::Variable(v) | Expression::Bound(v) => !self.captures.contains_key(v),
                 _ => true,
             }
         }
@@ -184,6 +187,7 @@ pub(super) fn independent_projected_set(
         &mut Relation {
             variables,
             captures,
+            minus_operand,
         },
     )
 }

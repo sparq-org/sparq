@@ -336,6 +336,40 @@
     }
   },
   {
+    "id": "exists-hidden-capture-reduced-offset",
+    "features": ["exists", "subqueries", "order_slice", "reduced"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#modReduced",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { { SELECT REDUCED ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "exists-joined-group-key",
+    "features": ["exists", "subqueries", "aggregates", "joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#aggregates",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:score> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n<urn:a> <urn:trusted> <urn:issuer> .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } { SELECT ?i (MAX(?score) AS ?best) WHERE { ?s <urn:p> ?i ; <urn:score> ?score } GROUP BY ?i } FILTER EXISTS { ?x <urn:trusted> ?i } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "reject-exists-optional-condition-sliced-capture",
+    "features": ["exists", "optional_correlation", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .",
+    "query": "ASK { VALUES ?s { <urn:a> } OPTIONAL { { SELECT ?i ?ok WHERE { VALUES ?i { <urn:issuer> <urn:other> } BIND(true AS ?ok) } LIMIT 1 } FILTER EXISTS { { SELECT ?x WHERE { ?x <urn:p> ?i } } } } BIND(EXISTS { ?s <urn:p> ?v } AS ?known) FILTER(?ok && ?known) }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
     "id": "issuer-claim-join",
     "features": ["joins"],
     "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",

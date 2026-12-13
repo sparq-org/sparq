@@ -2652,7 +2652,13 @@ pub(super) fn eval_graph_named_pref(
 /// the evaluator — the only cost on the normal path is one thread-local flag read
 /// per *operator* (the same class of check `budget::check` already does here).
 pub(super) fn eval_graph_pattern(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
-    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p))
+    eval_graph_pattern_in_scope(graph, local, p, false)
+}
+
+fn eval_graph_pattern_in_scope(
+    graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
+) -> Result<Bindings, String> {
+    eval_operator(graph, p, &[], || eval_graph_pattern_inner(graph, local, p, minus_operand))
 }
 
 /// Keep ordinary and id-seeded scans under the same trace and output budget.
@@ -2744,11 +2750,13 @@ pub(crate) fn trace_label(p: &GraphPattern, _allow_components: bool) -> String {
 }
 
 
-pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+fn eval_graph_pattern_inner(
+    graph: &Graph, local: &mut LocalVocab, p: &GraphPattern, minus_operand: bool,
+) -> Result<Bindings, String> {
     if !local.substitute_exists_domains {
         return eval_graph_pattern_unsubstituted(graph, local, p);
     }
-    let bindings = if exists_domain::independent_projected_set(p, &local.correlation) {
+    let bindings = if exists_domain::independent_projected_set(p, &local.correlation, minus_operand) {
         exists_domain::eval_projected_set(graph, local, p)?
     } else {
         eval_graph_pattern_unsubstituted(graph, local, p)?
@@ -2901,8 +2909,8 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         GraphPattern::Minus { left, right } => {
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Minus);
-            let l = eval_graph_pattern(graph, local, left)?;
-            let r = eval_graph_pattern(graph, local, right)?;
+            let l = eval_graph_pattern_in_scope(graph, local, left, true)?;
+            let r = eval_graph_pattern_in_scope(graph, local, right, true)?;
             Ok(minus_bindings(l, r))
         }
         GraphPattern::Values { variables, bindings } => Ok(values_bindings(graph, local, variables, bindings)),

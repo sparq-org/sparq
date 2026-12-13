@@ -674,9 +674,10 @@ merge. Each left occurrence with no passing merge survives once, with any
 right-only variables unbound. For a plain basic graph pattern in the default
 graph, a semi-join can avoid building a capture for every pair of slots.
 Unbound shared variables remain free to match. Scoped subqueries keep the
-active graph for the condition and its EXISTS body. REDUCED uses DISTINCT
-after projection to make duplicate elimination deterministic. Before that
-step, each VALUES occurrence counts separately. When the full expansion
+active graph for the condition and its EXISTS body. A terminal SELECT REDUCED
+uses DISTINCT at release. Below other operators REDUCED keeps all projected
+occurrences, so OFFSET and COUNT see the same multiplicity as in the engine.
+DISTINCT removes duplicates before those consumers. When the full expansion
 would exceed the node budget, public VALUES counts can bound the number
 of captures in GRAPH. Oversized plans refuse with `plan structure`.
 Nested ORDER BY refuses with `ORDER BY`.
@@ -703,7 +704,10 @@ these aggregates can supply a capture, including through aliases. SAMPLE can
 select any member. MIN and MAX can tie on distinct RDF terms such as `1` and
 `1.0`. The engine can keep the first term while the circuit uses canonical
 term order. Admission checks the query structure without assuming that private
-inputs have no ties. COUNT can still supply a capture.
+inputs have no ties. COUNT can still supply a capture. A join can use the
+group key and return a separate MAX when only the key feeds EXISTS. Using
+the aggregate as a shared join key, a filter input or a capture makes the
+choice observable.
 
 Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
 planner can establish that the consumer needs only emptiness or row count, such
@@ -712,6 +716,7 @@ observable bindings in EXISTS` when a later operation can inspect which rows
 survive. This includes a slice supplying captured bindings to a correlated
 FILTER, BIND or OPTIONAL condition, even when the body hides those variables
 with SELECT. An EXISTS condition in OPTIONAL can capture either input.
+Its reads count alongside captures needed by later expressions.
 On the input side, an OPTIONAL with a right subquery limited to one row
 preserves each left row exactly once. The planner permits that slice when the
 right side supplies none of the required bindings. For example, an issuer

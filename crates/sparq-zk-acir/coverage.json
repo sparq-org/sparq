@@ -1274,6 +1274,21 @@
       "id": "corpus-reject-exists-aggregate-capture",
       "status": "refused",
       "reason": "SAMPLE/MIN/MAX with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-hidden-capture-reduced-offset",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-exists-joined-group-key",
+      "status": "refused",
+      "reason": "ACIR closed operator is not yet supported by the query method"
+    },
+    {
+      "id": "corpus-reject-exists-optional-condition-sliced-capture",
+      "status": "refused",
+      "reason": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     }
   ]
 }

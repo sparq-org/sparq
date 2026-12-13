@@ -95,8 +95,9 @@ RDF integers within the public row bound. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
 `NOT EXISTS` variant. The condition sees both the left binding of `?x` and
 the candidate `?y`. It can combine these tests with other supported filters.
-Subqueries under GRAPH keep the active graph. The compiler implements
-REDUCED as DISTINCT. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
+Subqueries under GRAPH keep the active graph. REDUCED retains duplicates
+in subqueries and before LIMIT or OFFSET. A terminal SELECT REDUCED
+releases unique rows. `BIND(- 1 AS ?n)` binds the integer −1, so EXISTS
 can match that RDF term. Expression errors leave the target unbound.
 For arithmetic comparisons such as `?n + 1 != ?y`, use exact integers
 (including XSD integer subtypes in VALUES) or decimals. An IRI or blank
@@ -109,9 +110,10 @@ In EXISTS and NOT EXISTS, captured bindings constrain subquery inputs before
 projection and both sides of OPTIONAL before matching. Dependent nested
 tests also capture locally bound terms.
 The planner refuses unordered slices and SAMPLE/MIN/MAX that can choose a
-capture for FILTER, BIND or an OPTIONAL condition. COUNT remains available.
-An outer OPTIONAL may use LIMIT 1 for an unrelated label. Inside the body,
-a sliced OPTIONAL is allowed when only emptiness matters.
+capture for FILTER, BIND or an OPTIONAL condition. A group key can feed
+a join and a capture while an unrelated MAX appears in the result. COUNT
+remains available. An outer OPTIONAL may use LIMIT 1 for an unrelated label.
+Inside the body, a sliced OPTIONAL is allowed when only emptiness matters.
 The subprocess driver remains native.
 The [closed graph fixture adapter](references/query-method-contracts.md#closed-graph-fixtures)
 documents canonical fixture ordering, per-table bounds and the current integration

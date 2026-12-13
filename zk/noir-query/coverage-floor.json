@@ -19,6 +19,8 @@
     "exists-filter-only-outer-variable",
     "exists-hidden-capture",
     "exists-hidden-capture-offset",
+    "exists-hidden-capture-reduced-offset",
+    "exists-joined-group-key",
     "exists-minus-disjoint-domain-after-substitution",
     "exists-mixed-arithmetic-boolean",
     "exists-optional-capture",

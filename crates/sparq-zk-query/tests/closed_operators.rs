@@ -346,6 +346,93 @@ fn optional_condition_can_capture_either_input_before_projection() {
 }
 
 #[test]
+fn optional_condition_and_later_bind_need_different_captures() {
+    for values in ["<urn:issuer> <urn:other>", "<urn:other> <urn:issuer>"] {
+        for test in ["EXISTS", "NOT EXISTS"] {
+            let query = format!(
+                "ASK {{
+                    VALUES ?s {{ <urn:a> }}
+                    OPTIONAL {{
+                        {{ SELECT ?i ?ok WHERE {{
+                            VALUES ?i {{ {values} }} BIND(true AS ?ok)
+                        }} LIMIT 1 }}
+                        FILTER {test} {{ {{ SELECT ?x WHERE {{ ?x <urn:p> ?i }} }} }}
+                    }}
+                    BIND(EXISTS {{ ?s <urn:p> ?v }} AS ?known)
+                    FILTER(?ok && ?known)
+                }}"
+            );
+            assert_observable_slice_refused(&query);
+            // The lifted condition must count even without a later read of ?ok.
+            let without_filter = query.replace("FILTER(?ok && ?known)", "");
+            assert_observable_slice_refused(&without_filter);
+            // Only the mandatory subject supplies either test now.
+            lower(&without_filter.replace("?x <urn:p> ?i", "?s <urn:p> ?x"), B).unwrap();
+        }
+    }
+}
+
+#[test]
+fn reduced_subqueries_preserve_duplicates_for_offset_and_count() {
+    let rdf = "<urn:a> <urn:p> <urn:issuer> .";
+    let (data, _) = fixtures::dataset(rdf);
+    let graph = sparq_core::Graph::load_str(rdf, "ntriples").unwrap();
+    for (modifier, duplicates) in [("REDUCED", true), ("DISTINCT", false), ("", true)] {
+        let projected =
+            format!("SELECT {modifier} ?g WHERE {{ ?g <urn:p> ?i VALUES ?x {{ 1 2 }} }}");
+        for (test, expected) in [("EXISTS", duplicates), ("NOT EXISTS", !duplicates)] {
+            for query in [
+                format!(
+                    "ASK {{ VALUES ?i {{ <urn:issuer> }} FILTER {test} {{
+                    {{ {projected} OFFSET 1 }}
+                }} }}"
+                ),
+                format!(
+                    "ASK {{ {{ SELECT (COUNT(*) AS ?n) WHERE {{ {{ {projected} }} }} }}
+                    FILTER {test} {{ VALUES ?n {{ 2 }} }}
+                }}"
+                ),
+            ] {
+                let plan = lower(&query, B).unwrap();
+                let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+                assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+                assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
+                fixtures::assert_engine(&query, rdf, &trace.result);
+            }
+        }
+    }
+}
+
+#[test]
+fn reduced_select_keeps_set_equality_only_at_release() {
+    let body = "?g WHERE { VALUES (?g ?x) { (1 1) (1 2) } }";
+    for (scope, count, terminal) in [
+        (format!("SELECT REDUCED {body}"), 1, true),
+        (
+            format!("SELECT ?g WHERE {{ {{ SELECT REDUCED {body} }} }}"),
+            2,
+            false,
+        ),
+        (format!("SELECT REDUCED {body} OFFSET 1"), 1, false),
+    ] {
+        let plan = lower(&scope, B).unwrap();
+        let plain = lower(&scope.replace("REDUCED", ""), B).unwrap();
+        let trace = evaluate(&plan, &[], &FixtureEncoder).unwrap();
+        let ResultValue::Select { rows, .. } = trace.result else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(rows.len(), count, "{scope}");
+        assert_eq!(plan.released_set(), terminal, "{scope}");
+        if terminal {
+            assert_ne!(plan.hash(), plain.hash());
+        } else {
+            assert_eq!(plan.canonical_bytes(), plain.canonical_bytes(), "{scope}");
+            assert_eq!(generate(&plan).unwrap(), generate(&plain).unwrap());
+        }
+    }
+}
+
+#[test]
 fn captured_aggregate_choices_are_refused_but_counts_remain_available() {
     for (agg, values) in [
         (
@@ -366,6 +453,7 @@ fn captured_aggregate_choices_are_refused_but_counts_remain_available() {
                 } } }",
                 // A join can also eliminate the row supplying a different capture.
                 "VALUES (?i ?j) { (<urn:issuer> 1) (1 2) } FILTER EXISTS { ?x <urn:p> ?j }",
+                "VALUES ?j { 1 } BIND(EXISTS { ?x <urn:p> ?j } AS ?ok) FILTER(?ok && ?i = 1)",
                 "BIND(?i AS ?j) FILTER NOT EXISTS { ?x <urn:p> ?j }",
                 "BIND(EXISTS { ?x <urn:p> ?i } AS ?ok)",
                 "OPTIONAL { VALUES ?y { 1 } FILTER NOT EXISTS { ?x <urn:p> ?i } } FILTER(?y = 1)",

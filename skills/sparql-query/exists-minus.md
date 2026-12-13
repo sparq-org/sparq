@@ -46,11 +46,13 @@ in a dependent nested test. EXISTS inside GRAPH uses that active named graph.
 
 A `SELECT DISTINCT` subquery can act as a relation when it exposes its captured
 inputs as always-bound columns, as in the GeoSPARQL topology rewrite. The
-engine evaluates that relation with its own local BOUND tests and applies the
-captures to its endpoints before MINUS. Hidden term reads, OPTIONAL and paths
-that can match zero edges still require substitution before projection. An
-EXISTS filter over the empty BGP supplies a zero-column test and evaluates its
-own correlation.
+engine evaluates an eligible relation used directly as a MINUS operand with
+its own local BOUND tests and applies the captures to its endpoints before
+subtraction. In ordinary EXISTS projections, BOUND can read a hidden outer
+variable even under DISTINCT, with or without OFFSET 0. Hidden term reads,
+OPTIONAL and paths that can match zero edges require substitution before
+projection. An EXISTS filter over the empty BGP supplies a zero-column test
+and evaluates its own correlation.
 
 Outside these cases, the native evaluator retains its compatibility fallback,
 including for MINUS over basic graph patterns with a captured blank node or

@@ -15,7 +15,7 @@ bound-check selection, the generation mode and expression constant datatype clas
 Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
 `target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
 source payload. Default scans mask the reserved issuer slots. Closed graph scans match
-graph terms. Subqueries keep the active graph and implement REDUCED as DISTINCT. Joins consume one output occurrence per compatible pair. FILTER checks its
+graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release. Joins consume one output occurrence per compatible pair. FILTER checks its
 complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
@@ -29,7 +29,7 @@ The default graph merges credential claims. `GRAPH ?g` ranges over request-scope
 graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests.
-The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
+The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
 
 Property paths use the active graph for every step and zero-length seed. Sequences and alternatives
 preserve route multiplicity. Nonempty negated property sets deduplicate endpoint pairs per direction.

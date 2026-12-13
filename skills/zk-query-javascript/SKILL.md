@@ -104,7 +104,9 @@ Unordered slices inside these bodies require a cardinality-only consumer.
 The compiler refuses slices and SAMPLE/MIN/MAX that can choose a binding
 captured by FILTER, BIND or an OPTIONAL condition. A LIMIT 1 on an outer
 OPTIONAL that supplies only unrelated columns can preserve the captured
-bindings and row count.
+bindings and row count. The compiler checks the condition and later captures
+together. A join on a captured group key can return an unrelated MAX.
+REDUCED keeps duplicate rows in subqueries and before LIMIT or OFFSET.
 Optional `credentialQuadBounds` sets ordered slot limits. Request validity uses
 `notBefore` and `notAfter` in Unix seconds, defaulting to creation and an hour
 later. `maxResultSize` defaults to the table bound; `maxPresentationBytes` defaults

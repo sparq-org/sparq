@@ -92,9 +92,6 @@ pub(super) fn try_theta_antijoin(
     if !theta_antijoin::enabled() {
         return Ok(None);
     }
-    if !local.correlation.is_empty() {
-        return Ok(None);
-    }
     // Shape: outer filter is exactly `!bound(?nb)` over a `LeftJoin` WITH a condition.
     let Some(nb) = as_not_bound_var(filter_expr) else { return Ok(None) };
     let GraphPattern::LeftJoin { left, right, expression: Some(cond) } = inner else {

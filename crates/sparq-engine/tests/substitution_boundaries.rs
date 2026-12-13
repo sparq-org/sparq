@@ -160,6 +160,26 @@ fn assert_ask(graph: &Graph, query: &str, expected: bool) {
 }
 
 #[test]
+fn distinct_exists_preserves_hidden_bound_reads_with_or_without_a_slice() {
+    let graph = issuer_dataset();
+    for (value, bound) in [("<urn:issuer>", true), ("UNDEF", false)] {
+        for modifier in ["DISTINCT", ""] {
+            for slice in ["", "OFFSET 0", "LIMIT 1"] {
+                for (test, expected) in [("EXISTS", bound), ("NOT EXISTS", !bound)] {
+                    let query = format!(
+                        "ASK {{ VALUES (?s ?i) {{ (<urn:a> {value}) }}
+                         FILTER {test} {{ {{ SELECT {modifier} ?s WHERE {{
+                             ?s <urn:p> ?x FILTER(BOUND(?i))
+                         }} {slice} }} }} }}"
+                    );
+                    assert_ask(&graph, &query, expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
     let graph = issuer_dataset();
     let scan = "GRAPH <urn:issuers> { ?g <urn:verifiedIssuer> ?i }";

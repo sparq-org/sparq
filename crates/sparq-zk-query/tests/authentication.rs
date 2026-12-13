@@ -915,6 +915,67 @@ fn bind_cases() -> [(String, &'static str, bool); 3] {
     ]
 }
 
+const SCORES: &str = r#"<urn:a> <urn:p> <urn:issuer> .
+<urn:a> <urn:score> "4"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<urn:a> <urn:trusted> <urn:issuer> ."#;
+const ISSUER_GROUP: &str = "{ SELECT ?i (MAX(?score) AS ?best) WHERE {
+    ?s <urn:p> ?i ; <urn:score> ?score
+} GROUP BY ?i }";
+
+#[test]
+fn joined_group_key_can_supply_a_capture_without_the_aggregate() {
+    use sparq_zk_query::{credential::assemble_issuer_dataset, interp::evaluate_dataset};
+    let data = [authenticated::canonical_sign(SCORES, 0)];
+    let graph = issuer_graph(&data[0].credential.document);
+    let policy = authenticated::canonical_policy();
+    let dataset = assemble_issuer_dataset(&data, &policy.trust_members, [7; 32]).unwrap();
+    let bounds = Bounds {
+        credentials: 1,
+        quads_per_credential: 8,
+        rows_per_table: 2,
+    };
+    let scan = "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }";
+    for join in [
+        format!("{scan} {ISSUER_GROUP}"),
+        format!("{ISSUER_GROUP} {scan}"),
+    ] {
+        let query = |form, condition| {
+            format!(
+                "PREFIX vcq: <https://w3id.org/sparq/vcq#>
+                {form} WHERE {{ {condition} {join} FILTER EXISTS {{ ?x <urn:trusted> ?i }} }}"
+            )
+        };
+        for form in ["SELECT ?i ?best", "ASK"] {
+            let query = query(form, "");
+            let plan = lower(&query, bounds).unwrap();
+            let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
+            fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
+            if form == "ASK" {
+                assert_eq!(sparq_engine::ask(&graph, &query), Ok(true));
+            } else {
+                let rows = sparq_engine::query(&graph, &query).unwrap().rows;
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].as_ref().unwrap().to_string(), "<urn:issuer>");
+                assert_eq!(rows[0][1], Some(oxrdf::Literal::from(4).into()));
+            }
+        }
+        for condition in [
+            "VALUES ?best { 4 }",
+            "FILTER(?best = 4)",
+            "FILTER EXISTS { ?x <urn:score> ?best }",
+        ] {
+            let query = query("ASK", condition);
+            assert_eq!(
+                lower(&query, bounds).err(),
+                Some(sparq_zk_query::Error::Unsupported(
+                    "SAMPLE/MIN/MAX with observable bindings in EXISTS".into()
+                )),
+                "{query}"
+            );
+        }
+    }
+}
+
 #[test]
 fn optional_subqueries_keep_the_active_graph() {
     for (query, source, expected) in graph_cases() {
@@ -1556,6 +1617,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     #[derive(Clone, Copy)]
     enum Target {
         Projection,
+        Group,
         Fallback,
         Minus,
         Optional,
@@ -1563,6 +1625,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     let policy = authenticated::canonical_policy();
     let claim = "<urn:a> <urn:p> <urn:issuer> .";
     let plain = [authenticated::canonical_sign(claim, 0)];
+    let scored = [authenticated::canonical_sign(SCORES, 0)];
     let labelled = [authenticated::canonical_sign(
         &format!("{claim}\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" ."),
         0,
@@ -1596,6 +1659,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             {{ SELECT ?g ?label WHERE {{ GRAPH ?g {{ ?s <urn:label> ?label }} }} LIMIT 1 }}
         }}"
     );
+    let joined_group = format!("{scan} {ISSUER_GROUP}");
     let other = "VALUES ?i { <urn:other> }";
     let issuer = "VALUES ?i { <urn:issuer> }";
     let unbound = "VALUES ?i { UNDEF }";
@@ -1603,6 +1667,18 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     let matched = [true, false];
     let missed = [false, true];
     for (body, outer, [positive, negative], target) in [
+        (
+            "?x <urn:trusted> ?i".into(),
+            joined_group.as_str(),
+            matched,
+            Target::Group,
+        ),
+        (
+            "{ SELECT REDUCED ?g WHERE { ?g <urn:p> ?i VALUES ?x { 1 2 } } OFFSET 1 }".into(),
+            issuer,
+            matched,
+            Target::Projection,
+        ),
         (minus_first.clone(), other, matched, Target::Minus),
         (minus_first, issuer, missed, Target::Minus),
         (local_projection.clone(), unbound, matched, Target::Minus),
@@ -1646,6 +1722,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
     ] {
         let (data, quads_per_credential) = match target {
             Target::Optional => (&labelled, 8),
+            Target::Group => (&scored, 8),
             _ => (&plain, 4),
         };
         let graph = issuer_graph(&data[0].credential.document);
@@ -1692,6 +1769,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
                 .enumerate()
                 .find(|(_, node)| match (target, &node.operator) {
                     (Target::Projection, Operator::Project(_))
+                    | (Target::Group, Operator::Closed(ClosedOperator::Group { .. }))
                     | (Target::Minus, Operator::Closed(ClosedOperator::Minus { .. })) => true,
                     (
                         Target::Fallback | Target::Optional,

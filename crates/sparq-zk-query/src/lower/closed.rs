@@ -559,8 +559,8 @@ impl Builder {
                 }
             }
             G::Join { .. } => self.closed_join(pattern, context, graph),
-            // Match the unscoped choice of full duplicate elimination for REDUCED.
-            G::Distinct { inner } | G::Reduced { inner } if context.is_some() => {
+            G::Reduced { inner } => self.closed_in(inner, context, graph),
+            G::Distinct { inner } if context.is_some() => {
                 let a = self.closed_in(inner, context, graph)?;
                 self.push(Operator::Distinct(a), self.schema(a))
             }

@@ -276,7 +276,7 @@ enum PatternUse<'a> {
     OutsideExists,
     // Columns supplying an EXISTS expression, including through aliases.
     Capture(&'a [&'a Variable]),
-    // A join, group or graph selector can also observe other input columns.
+    // A group or graph selector can also observe other input columns.
     CaptureInput,
     Existence,
     Cardinality,
@@ -306,26 +306,6 @@ impl PatternUse<'_> {
         required
     }
 
-    // At most one right match preserves left multiplicity. In that case
-    // only a column supplied by the right can change a required binding.
-    fn independent_optional(self, right: &GraphPattern) -> bool {
-        let Self::Capture(vars) = self else {
-            return false;
-        };
-        if !matches!(
-            right,
-            GraphPattern::Slice {
-                length: Some(1),
-                ..
-            }
-        ) {
-            return false;
-        }
-        let mut independent = true;
-        right.on_in_scope_variable(|v| independent &= !vars.contains(&v));
-        independent
-    }
-
     fn read_bindings(self) -> Self {
         match self {
             Self::OutsideExists => self,
@@ -333,6 +313,21 @@ impl PatternUse<'_> {
             _ => Self::Bindings,
         }
     }
+}
+
+// FILTER is evaluated after the BINDs in its group. Its own reads can
+// affect the answer even when the EXISTS test was assigned to a variable.
+fn binds_exists(mut input: &GraphPattern) -> bool {
+    while let GraphPattern::Extend {
+        inner, expression, ..
+    } = input
+    {
+        if super::closed::has_exists(expression) {
+            return true;
+        }
+        input = inner;
+    }
+    false
 }
 
 fn check_pattern<'a>(
@@ -348,7 +343,7 @@ fn check_pattern<'a>(
     }
     match g {
         G::Service { .. } => return Err(Error::Excluded("SERVICE".into())),
-        G::Join { left, right } | G::Minus { left, right } | G::Lateral { left, right } => {
+        G::Lateral { left, right } => {
             check_pattern(left, usage.read_bindings(), reads)?;
             check_pattern(right, usage.read_bindings(), reads)?;
         }
@@ -356,41 +351,71 @@ fn check_pattern<'a>(
             check_pattern(left, usage, reads)?;
             check_pattern(right, usage, reads)?;
         }
-        G::LeftJoin {
-            left,
-            right,
-            expression,
-        } => {
-            if let Some(e) = expression {
-                let start = reads.len();
+        G::Join { left, right } | G::Minus { left, right } | G::LeftJoin { left, right, .. } => {
+            let start = reads.len();
+            let optional = matches!(g, G::LeftJoin { .. });
+            let mut condition_captures = false;
+            if let G::LeftJoin {
+                expression: Some(e),
+                ..
+            } = g
+            {
                 check_expression(e, reads)?;
-                // A FILTER lifted into the condition captures the merged row.
-                // Track just the columns each operand can supply.
-                if usage == PatternUse::OutsideExists && super::closed::has_exists(e) {
-                    let inputs =
-                        [left, right].map(|p| (p, usage.required_columns(p, &reads[start..])));
-                    for (input, columns) in inputs {
-                        let operand = if columns.is_empty() {
-                            usage
-                        } else {
-                            PatternUse::Capture(&columns)
-                        };
-                        check_pattern(input, operand, reads)?;
-                    }
-                    return Ok(());
-                }
+                condition_captures = super::closed::has_exists(e);
             }
-            // A left join is nonempty exactly when its left input is.
-            // Counting its rows (e.g. for OFFSET) can still observe matches.
-            let (left_use, right_use) = if usage == PatternUse::Existence {
-                (usage, usage)
-            } else if usage.independent_optional(right) {
-                (usage, PatternUse::OutsideExists)
+            if matches!(usage, PatternUse::Capture(_))
+                || (usage == PatternUse::OutsideExists && condition_captures)
+            {
+                // A lifted condition sees the merged row. Combine its reads
+                // with later captures before deciding whether LIMIT 1 is inert.
+                let [mut left_columns, mut right_columns] =
+                    [left, right].map(|p| usage.required_columns(p, &reads[start..]));
+                // At most one right match preserves each left occurrence.
+                let independent = optional
+                    && right_columns.is_empty()
+                    && matches!(
+                        **right,
+                        G::Slice {
+                            length: Some(1),
+                            ..
+                        }
+                    );
+                if !independent {
+                    // Only shared columns can change compatibility. Unrelated
+                    // aggregate outputs do not determine which rows match.
+                    let mut left_vars = Vec::new();
+                    left.on_in_scope_variable(|v| left_vars.push(v));
+                    right.on_in_scope_variable(|v| {
+                        if left_vars.contains(&v) {
+                            left_columns.push(v);
+                            right_columns.push(v);
+                        }
+                    });
+                }
+                for (input, columns, unrelated) in [
+                    (left, left_columns, false),
+                    (right, right_columns, independent),
+                ] {
+                    let operand = if unrelated
+                        || (usage == PatternUse::OutsideExists && columns.is_empty())
+                    {
+                        PatternUse::OutsideExists
+                    } else {
+                        PatternUse::Capture(&columns)
+                    };
+                    check_pattern(input, operand, reads)?;
+                }
             } else {
-                (usage.read_bindings(), usage.read_bindings())
-            };
-            check_pattern(left, left_use, reads)?;
-            check_pattern(right, right_use, reads)?;
+                // A left join is nonempty exactly when its left input is.
+                // Counting its rows (e.g. for OFFSET) can still observe matches.
+                let operand = if optional && usage == PatternUse::Existence {
+                    usage
+                } else {
+                    usage.read_bindings()
+                };
+                check_pattern(left, operand, reads)?;
+                check_pattern(right, operand, reads)?;
+            }
         }
         G::Filter { inner, expr }
         | G::Extend {
@@ -404,7 +429,9 @@ fn check_pattern<'a>(
             // inputs if its target is needed or it tests EXISTS itself.
             let filter = matches!(g, G::Filter { .. });
             let observe = match usage {
-                PatternUse::OutsideExists => super::closed::has_exists(expr),
+                PatternUse::OutsideExists => {
+                    super::closed::has_exists(expr) || (filter && binds_exists(inner))
+                }
                 PatternUse::Capture(_) => {
                     filter
                         || matches!(g, G::Extend { variable, .. } if usage.captures(variable))
@@ -457,7 +484,7 @@ fn check_pattern<'a>(
             // The graph name must be compatible with the child's binding.
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
-        G::Distinct { inner } | G::Reduced { inner } if usage == PatternUse::Cardinality => {
+        G::Distinct { inner } if usage == PatternUse::Cardinality => {
             check_pattern(inner, usage.read_bindings(), reads)?;
         }
         G::Graph { inner, .. }
