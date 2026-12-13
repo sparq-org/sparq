@@ -46,7 +46,11 @@ let g = Graph::from_parts(dict, triples);
   `rdf:langString`) with **correct typed value-space equality** (`"1"^^xsd:integer` =
   `"1.0"^^xsd:decimal`, never f64). Fail-closed: unmapped datatypes/facet-invalid literals
   rejected; `xsd:time`, durations, XML datatypes deferred.
-- **Notation3** — user-supplied `{ … } => { … }` rules with EYE-validated builtins. The exact
+- **Notation3** — user-supplied `{ … } => { … }` rules with EYE-validated builtins.
+  A premise-local `@forAll` requires an independent universal from the current document
+  or closure. Use `reason_n3_terms` for data containing universal facts. A quantified
+  implication can also match an asserted rule. Inline containment patterns match their
+  own universals by identity. The exact
   `math:` add/subtract/multiply/negate/abs core is the SHARED `sparq-substrate::numeric` `Dec`
   tower, so the N3 chainer and the SPARQL engine never diverge on exact-decimal arithmetic; the
   EYE-specific edges (quotient scale/type rule, divisor-sign remainder, integer-quotient,
@@ -102,9 +106,10 @@ let g = Graph::from_parts(dict, triples);
 - **Compiled rules** (opt-in `compiled-rules`) — `n3::compiled`: lower N3 rule text ONCE to
   an id-level IR (constants pre-interned into the caller's `Dict`) and run the semi-naive
   fixpoint DIRECTLY over `[Id; 3]` facts on the shared substrate join kernels — no per-call
-  text round-trip. Scoped to the access-control subset (`log:notIncludes`/`log:uri`/`log:(not)equalTo`,
-  `string:` concat/encodeForUri/scrape/notGreaterThan, plus RDF 1.2 `<< s p o >>` triple terms
-  in premises, matched by component-indexed id unpacking); everything else is a loud compile error.
+  text round-trip. Supports store-scoped `log:includes` and `log:notIncludes`, `log:uri`,
+  `log:(not)equalTo`, `string:` concat/encodeForUri/scrape/notGreaterThan, and RDF 1.2 triple
+  terms (`<< s p o >>` in premises, matched by component-indexed id unpacking). The compiler
+  also checks a single quantified implication with a ground head against the rule document.
   Closure set-equality vs `reason_n3` is pinned by `tests/compiled_equivalence.rs`. Off by default.
 
 ## 📚 Learn more

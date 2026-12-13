@@ -754,6 +754,8 @@ fn formula_key(ts: &[[Term; 3]]) -> u64 {
 /// has handed out.
 struct BwCtx<'a> {
     rules: &'a [Rule],
+    /// Asserted forward rules, visible only to quantified implication patterns.
+    implications: Vec<[Term; 3]>,
     base: String,
     resolver: Option<&'a Resolver>,
     visited: VisitedDocs,
@@ -854,6 +856,7 @@ impl<'a> BwCtx<'a> {
         };
         BwCtx {
             rules,
+            implications: Vec::new(),
             base: String::new(),
             resolver: None,
             visited,
@@ -1003,8 +1006,9 @@ pub struct ProofStep {
 ///
 /// # Errors
 ///
-/// Returns an error for `@forAll` in a rule's own premise or a scoped body pattern,
-/// as well as parse failures, negation cycles and incomplete negation reads.
+/// Returns an error for unsupported quantifier placements, parse failures,
+/// negation cycles, incomplete negation reads or terms without a dictionary
+/// representation. Use [`reason_n3_terms`] for a closure with universal facts.
 pub fn reason_n3(dict: &mut Dict, src: &str) -> Result<Vec<[Id; 3]>, String> {
     reason_n3_in(dict, src, NegationCycles::Reject, &Truncation::top_level())
 }
@@ -1212,8 +1216,9 @@ pub fn reason_n3_pass_all(src: &str, vars: RuleVars) -> Result<String, String> {
 /// than return an empty answer that reads like "the query matched nothing").
 ///
 /// A premise's own `@forAll` uses the forward firing's independence check and
-/// stored-predicate placement limits. Backward rules in either document keep such
-/// a premise unsupported, with the same quantified-antecedent error.
+/// placement limits. Only rules in the data document supply evidence for a
+/// quantified implication. Backward rules in either document keep such a
+/// premise unsupported, with the same quantified-antecedent error.
 pub fn reason_n3_query_terms(data: &str, query: &str) -> Result<Vec<[Term; 3]>, String> {
     query_terms_in(data, query, Truncation::top_level())
 }
@@ -1272,6 +1277,8 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
     // ... and one runtime-parse allocator, fresh against both documents: a text the query
     // parses never spells a blank of the data closure.
     let shared = run_shared::RunShared::for_sources(&[&data_parsed, &query_parsed]);
+    // Query rules project answers. Only the data document supplies evidence.
+    let implications = implication_evidence(&data_parsed.rules, &query_parsed.rules);
     let facts = run_closure(
         data_parsed,
         None,
@@ -1283,6 +1290,7 @@ fn query_terms_in(data: &str, query: &str, cuts: Truncation) -> Result<Vec<[Term
     )?
     .read_further(&truncated);
     let mut bw = BwCtx::new(&backward, truncated, shared);
+    bw.implications = implications;
     bw.base = base;
     // A query's premise evaluation numbers the QUERY's rules, the closure above numbered the
     // data document's, and both ran at nesting depth zero: the odd scope keeps the two sets
@@ -2136,6 +2144,19 @@ fn run_closure_in(
             .flat_map(|r| r.premise.iter().chain(&r.conclusion).flatten());
         bounded::given_terms(truncated, facts0.iter().flatten().chain(rule_terms));
     }
+    // Quote before scheduling or renaming the executable rules. A conclusion's
+    // binder stays local in the statement even when firing promotes it.
+    let implications = implication_evidence(&rules, &rules);
+    if let Some(suffix) = own_universals.strip_prefix(LIFTED_UNIVERSAL) {
+        let asserted = format!("{CLOSURE_CONCLUSION_UNIVERSAL}{suffix}");
+        for r in &mut rules {
+            rename_var_prefix(
+                &mut r.conclusion,
+                serialize::CONCLUSION_UNIVERSAL,
+                &asserted,
+            );
+        }
+    }
     // Premises evaluate left-to-right with no coroutining — reorder each
     // premise so a builtin runs only after the atoms that produce its inputs
     // (cwm evaluates builtins "when ready"; concat.n3 test13f writes the
@@ -2150,6 +2171,7 @@ fn run_closure_in(
     let strata = strata::stratify(&rules, &backward_rules, cycles)?;
     let mut facts = FactIndex::from_iter(facts0);
     let mut bw = BwCtx::new(&backward_rules, truncated.clone(), visited);
+    bw.implications = implications;
     bw.cycles = cycles;
     bw.base = base;
     bw.resolver = resolver;
@@ -3062,9 +3084,9 @@ fn match_premise_admitted(
             let is_not = matches!(op, ScopeOp::NotIncludes);
             let mut next = Vec::new();
             for b in bindings {
-                // A pattern reached through a variable was not visible to
-                // [`validate_rule_quantifiers`]: a quantified formula bound to it is refused
-                // the same way, failing the run.
+                // A pattern reached through a variable was invisible to
+                // [`validate_rule_quantifiers`]. Only inline patterns have a
+                // statically known binder scope, so keep this runtime check.
                 if quantified_arrival(Some(&pat[2]), &pat[2], &b) {
                     bw.nested_error.borrow_mut().get_or_insert_with(|| QUANTIFIED_ANTECEDENT.into());
                     continue;
@@ -3444,6 +3466,13 @@ fn match_premise_admitted(
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
+            // A rule statement is evidence for a quantified implication, but
+            // never an ordinary fact (in particular, never a wildcard answer).
+            let rules = if !bw.implications.is_empty() && quantified_implication(pat) {
+                &bw.implications[..]
+            } else {
+                &[]
+            };
             for b in &bindings {
                 let run = &bw.truncated;
                 let (Some(s_a), Some(p_a), Some(o_a)) = (
@@ -3477,7 +3506,7 @@ fn match_premise_admitted(
                     }
                 }
                 let cands = facts.candidates(&s_a, &p_a, &o_a);
-                for fact in &cands {
+                for fact in cands.iter().chain(rules) {
                     if let Some(nb) = unify(pat, &keys, fact, b, &bw.truncated) {
                         // Each row is charged before it is kept ([`bounded::JoinWork`]).
                         if !bw.work.charge(1, run) {
@@ -4412,7 +4441,7 @@ fn unify(
 /// Is `v` a quoted formula's own `@forAll` universal (GH #6754)? Such a variable is bound
 /// inside its formula, so matching treats it as a constant (copies of one closed formula
 /// carry the same name) and no rule substitution ever reaches it.
-fn quoted_universal(v: &str) -> bool {
+pub(crate) fn quoted_universal(v: &str) -> bool {
     v.starts_with(serialize::FORMULA_UNIVERSAL)
 }
 
@@ -4655,20 +4684,10 @@ fn aggregation_clauses(op: CollectOp, subject: &Term) -> &[Term] {
     }
 }
 
-/// The one walk behind every antecedent-quantifier check (GH #6754): does an EXECUTABLE
-/// formula — a rule premise, an aggregation clause, a containment pattern, at any nesting
-/// depth — bind a universal that occurs anywhere below it? Matching such a formula would
-/// need quantified (wildcard) matching, which no engine does soundly.
-///
-/// `levels` holds the formula levels from the walk's root to the current one, innermost
-/// last: whether each is executed (`true`) or a value. A position is executable only
-/// where the matcher runs it: the object pattern of `log:includes` / `notIncludes` /
-/// `supports`, the clause of `( template clause list ) log:collectAllIn`, and both clauses
-/// of `log:forAllIn` — each inside an executable conjunction. Everything else (an
-/// aggregation template, a scope, an ordinary quoted formula term, and every atom of a
-/// value) is a value, matched by identity, so its own universals are allowed while those
-/// of an enclosing executable formula are not. A universal whose binder lies past the
-/// root, or a malformed one, counts as quantified (fail-closed).
+/// Check unsupported quantifiers at every formula depth. A true level rejects
+/// universals bound there, even when mentioned in a value several levels below.
+/// Quoted values and inline containment patterns keep their own binders rigid.
+/// Containment still executes its atoms, so we must check any nested clauses.
 struct QuantifierWalk {
     levels: Vec<bool>,
     /// Whether the rule's own premise universals (`__up.`) are matched by the forward
@@ -4693,7 +4712,12 @@ impl QuantifierWalk {
     fn conjunction(&mut self, atoms: &[[Term; 3]]) -> bool {
         atoms.iter().any(|[s, p, o]| {
             if scope_op(p).is_some() {
-                self.term(s, false) || self.term(p, false) || self.term(o, true)
+                self.term(s, false)
+                    || self.term(p, false)
+                    || match o {
+                        Term::Formula(pattern) => self.clause(pattern, false),
+                        _ => self.term(o, false),
+                    }
             } else if let Some(op) = collect_op(p) {
                 let subject = match s {
                     Term::List(ms) => {
@@ -4709,17 +4733,21 @@ impl QuantifierWalk {
         })
     }
 
+    fn clause(&mut self, atoms: &[[Term; 3]], reject_own: bool) -> bool {
+        self.levels.push(reject_own);
+        let found = self.conjunction(atoms);
+        self.levels.pop();
+        found
+    }
+
     /// `t` at the current level: a formula in an executable position is a clause.
     fn term(&mut self, t: &Term, executable: bool) -> bool {
         match t {
-            Term::Var(v) => self.bound_by_executable(v),
+            Term::Var(v) => self.unsupported_binder(v),
+            Term::Formula(ts) if executable => self.clause(ts, true),
             Term::Formula(ts) => {
-                self.levels.push(executable);
-                let found = if executable {
-                    self.conjunction(ts)
-                } else {
-                    ts.iter().flatten().any(|m| self.term(m, false))
-                };
+                self.levels.push(false);
+                let found = ts.iter().flatten().any(|m| self.term(m, false));
                 self.levels.pop();
                 found
             }
@@ -4729,8 +4757,8 @@ impl QuantifierWalk {
         }
     }
 
-    /// Whether the universal `v` names is bound by an executable level.
-    fn bound_by_executable(&self, v: &str) -> bool {
+    /// Reject a binder at an unsupported level or outside the walk.
+    fn unsupported_binder(&self, v: &str) -> bool {
         if v.starts_with(serialize::PREMISE_UNIVERSAL) {
             // only a rule premise binds one, and it is executable
             return !self.premise_matched;
@@ -4809,11 +4837,33 @@ pub(crate) fn premise_universals(premise: &[[Term; 3]]) -> Option<Box<[String]>>
     (!out.is_empty()).then(|| out.into_boxed_slice())
 }
 
+/// A nested rule whose two sides are in the scope of a premise binder.
+/// Its variables must match across the whole implication in one substitution.
+fn quantified_implication([s, p, o]: &[Term; 3]) -> bool {
+    matches!(p, Term::Iri(i) if i == parser::LOG_IMPLIES)
+        && matches!((s, o), (Term::Formula(_), Term::Formula(_)))
+        && (mentions_var(s, &premise_universal) || mentions_var(o, &premise_universal))
+}
+
+/// Recover the asserted implications only for runs that ask for them. Undo
+/// rule-side scoping so a candidate's own premise and conclusion binders
+/// remain rigid inside their respective formulas.
+fn implication_evidence(rules: &[Rule], consumers: &[Rule]) -> Vec<[Term; 3]> {
+    if !consumers
+        .iter()
+        .any(|r| r.premise.iter().any(quantified_implication))
+    {
+        return Vec::new();
+    }
+    rules.iter().map(implication_statement).collect()
+}
+
 /// Whether every mention of the premise's own universals (GH #6882) is one the forward
 /// matcher proves only from stored facts: the subject or object, or inside a list or a
 /// quoted triple there, of an atom whose predicate is an IRI of no builtin, list or scope
 /// relation. Then a binding of the universal comes from unifying it with a stored term,
-/// which [`independent_firing`] checks. A universal anywhere else (a builtin operand, a
+/// which [`independent_firing`] checks. A [`quantified_implication`] also matches the
+/// document's asserted rules as statements. A universal anywhere else (a builtin operand, a
 /// scoped or aggregated clause, a quoted formula, a variable predicate, `rdf:first` /
 /// `rdf:rest`) would be evaluated as a term rather than matched, so the rule is refused.
 /// Vacuously true for a premise with none.
@@ -4844,7 +4894,8 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
         return false;
     }
     premise.iter().all(|atom| {
-        if !atom.iter().any(|t| mentions_var(t, &premise_universal)) {
+        if quantified_implication(atom) || !atom.iter().any(|t| mentions_var(t, &premise_universal))
+        {
             return true;
         }
         matches!(&atom[1], Term::Iri(_))
@@ -4860,8 +4911,8 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
 /// against hold for every value of the store universal it bound, so the binding must
 /// send each premise universal to:
 ///
-/// * a universal OF THIS RUN's store (`own`: the document's `__ua.` universals at top
-///   level, a closure run's own `__ul.<k>.` ones inside [`formula_closure`]). A ground
+/// * a universal of this run's store (document `@forAll` and implicit quickvars at
+///   top level, only the lifted formula's own universals inside a closure). A ground
 ///   term proves only its own instance, and an enclosing formula's universal is a free
 ///   parameter of the closed formula, not a universal of its statements;
 /// * a DIFFERENT store universal for each premise universal (injective);
@@ -4875,10 +4926,14 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
 /// The check reads the complete binding, so the order the atoms were matched in does not
 /// matter.
 fn independent_firing(b: &Binding, universals: &[String], own: &str) -> bool {
+    // Quickvars quantify the outermost document. Every generated name,
+    // including a rewritten premise blank, contains a dot, which they cannot.
+    let local =
+        |v: &str| v.starts_with(own) || (own == serialize::UNIVERSAL_VAR && !v.contains('.'));
     let mut targets: Vec<&str> = Vec::with_capacity(universals.len());
     for u in universals {
         match b.get(u) {
-            Some(Term::Var(t)) if t.starts_with(own) && !targets.contains(&t.as_str()) => {
+            Some(Term::Var(t)) if local(t) && !targets.contains(&t.as_str()) => {
                 targets.push(t);
             }
             _ => return false,
@@ -4886,7 +4941,10 @@ fn independent_firing(b: &Binding, universals: &[String], own: &str) -> bool {
     }
     fn depends(t: &Term, targets: &[&str]) -> bool {
         match t {
-            Term::Var(v) => targets.contains(&v.as_str()),
+            // A parsed rule can encode a shared existential as a premise blank.
+            Term::Var(v) => {
+                v.starts_with(serialize::PREMISE_BLANK_VAR) || targets.contains(&v.as_str())
+            }
             Term::Blank(_) => true,
             Term::List(ms) => ms.iter().any(|m| depends(m, targets)),
             Term::Triple(tr) => tr.iter().any(|m| depends(m, targets)),
@@ -6056,24 +6114,31 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
     }
 }
 
+fn quote(ts: Vec<[Term; 3]>) -> Term {
+    if ts.is_empty() {
+        // The empty formula is the literal true.
+        Term::Lit("true".into(), parser::XSD_BOOLEAN.into(), None)
+    } else {
+        Term::Formula(ts)
+    }
+}
+
+fn implication_statement(rule: &Rule) -> [Term; 3] {
+    let r = parser::unscope_rule(rule);
+    [
+        quote(r.premise),
+        Term::Iri(parser::LOG_IMPLIES.into()),
+        quote(r.conclusion),
+    ]
+}
+
 /// A parsed document's statements with rules re-encoded into their surface
 /// triple form (log:semantics / log:parsedAsN3 result formulae). The document's universals
 /// are already the result formula's own: [`bounded::parse_n3_term`] parses its top level as
 /// a formula scope, and [`parser::unscope_rule`] gives each rule side back its own.
 fn reencode_statements(parsed: parser::Parsed) -> Vec<[Term; 3]> {
-    // the rules' formulas MOVE back into statements: no copy of a parsed formula
-    let quote = |ts: Vec<[Term; 3]>| -> Term {
-        if ts.is_empty() {
-            // the empty formula IS the literal true
-            Term::Lit("true".into(), parser::XSD_BOOLEAN.into(), None)
-        } else {
-            Term::Formula(ts)
-        }
-    };
     let mut ts = parsed.facts;
-    for r in parsed.rules.iter().map(parser::unscope_rule) {
-        ts.push([quote(r.premise), Term::Iri(parser::LOG_IMPLIES.into()), quote(r.conclusion)]);
-    }
+    ts.extend(parsed.rules.iter().map(implication_statement));
     for r in parsed.backward_rules.iter().map(parser::unscope_rule) {
         ts.push([
             quote(r.conclusion),
@@ -6182,7 +6247,6 @@ fn with_formula_closure<R>(
     // them back named for their place in the result formula.
     let depth = bw.visited.borrow().docs.len();
     let lift = format!("{LIFTED_UNIVERSAL}{depth}.");
-    let asserted = format!("{CLOSURE_CONCLUSION_UNIVERSAL}{depth}.");
     let mut lifted = ts.to_vec();
     parser::own_universals_to(&mut lifted, &lift);
     for row in lifted {
@@ -6190,7 +6254,6 @@ fn with_formula_closure<R>(
             (Term::Formula(p), Term::Iri(i), Term::Formula(c)) if i == parser::LOG_IMPLIES => {
                 let mut r = Rule { premise: p.clone(), conclusion: c.clone() };
                 parser::scope_rule(&mut r);
-                rename_var_prefix(&mut r.conclusion, serialize::CONCLUSION_UNIVERSAL, &asserted);
                 rules.push(r);
             }
             (Term::Formula(c), Term::Iri(i), Term::Formula(p)) if i == parser::LOG_IMPLIED_BY => {

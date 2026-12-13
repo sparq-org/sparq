@@ -27,11 +27,13 @@
 //!
 //! # Honest scope — a SUBSET of N3, not the full engine
 //!
-//! Exactly the constructs the sparq-solid access-control corpus
-//! (`rules/{common,wac,acp-a,acp-b,acp-c}.n3` + the sq-zgbso.1 ODRL spike rules) uses:
+//! This subset covers the sparq-solid access-control corpus
+//! (`rules/{common,wac,acp-a,acp-b,acp-c}.n3` + the sq-zgbso.1 ODRL spike rules).
 //!
 //! * plain triple-pattern join atoms (variables allowed in any position, including
-//!   predicate);
+//!   predicate). A premise-local universal cannot match a ground id. A single
+//!   quantified implication with a ground head can match the fixed rule set
+//!   at compile time.
 //! * **RDF 1.2 / RDF-star quoted triples** (`<< s p o >>` / `<<( s p o )>>`) in any
 //!   PREMISE position and as a ground constant anywhere. A ground quoted triple is an
 //!   ordinary symbol-table constant — [`Dict`] content-addresses a triple term by its
@@ -45,14 +47,15 @@
 //!   has: RDF 1.2 gives a triple term an IRI-or-blank subject and an IRI predicate, so a
 //!   pattern quoting a nested triple in SUBJECT position (which the term-level engine
 //!   does match) is a loud compile error here rather than a rule that never fires;
-//! * **store-scoped `log:notIncludes`** — negation as failure against the current fact
-//!   store, with the engine's no-retraction semantics. [`compile`] stratifies the rule
+//! * **store-scoped `log:includes` and `log:notIncludes`** over plain patterns.
+//!   The former binds variables and the latter checks for absence. A pattern's own
+//!   universal is rigid and cannot match a ground id. [`compile`] stratifies the rule
 //!   set exactly as [`crate::reason_n3`] does (a rule negating a predicate the set
 //!   derives runs after the deriving rules' fixpoint, see [`CompiledRuleSet::n_strata`];
 //!   a rule set that negates through a dependency cycle is a [`compile`] error). The
 //!   subject must denote the store on every evaluation, as the text engine reads it: an
 //!   IRI, a literal other than `true`, or a variable / blank node the rule uses only as a
-//!   `log:notIncludes` subject. `{}` (the empty formula, which parses as `true`), a
+//!   containment subject. `{}` (the empty formula, which parses as `true`), a
 //!   formula, and a subject a premise atom can bind are [`compile`] errors;
 //! * `log:uri` (both directions), `log:equalTo` / `log:notEqualTo`;
 //! * `string:concatenation` (with the engine's typed-literal value coercion),
@@ -60,7 +63,7 @@
 //!   (LEXICAL comparison, exactly like the text engine).
 //!
 //! Everything else is a **loud [`compile`] error**, never a silent divergence: backward
-//! (`<=`) rules, conclusion existentials (blank nodes), `log:includes`/`log:supports`,
+//! (`<=`) rules, conclusion existentials (blank nodes), `log:supports`,
 //! list builtins/generators, `math:`/`time:` builtins, the remaining `string:` builtins,
 //! formula- or list-valued facts, and rules whose builtin inputs no premise can bind.
 //! Two quoted-triple shapes are deliberately out too, each for a stated reason:
@@ -136,6 +139,8 @@ struct PatternStep {
     new_writes: Vec<(usize, usize)>,
     /// Per-position constant (symbol index) — a candidate pre-filter.
     consts: [Option<u32>; 3],
+    /// A rigid formula binder has no dictionary id.
+    impossible: bool,
 }
 
 /// One component position of a [`Step::UnpackTriple`]: bind the component id into a
@@ -302,9 +307,9 @@ pub struct BoundRuleSet<'a> {
 /// Returns `Err` on a parse failure or on any unsupported construct (backward rules,
 /// unsupported builtins, conclusion existentials, unresolvable builtin inputs,
 /// formula-/list-valued facts, unbound conclusion variables, or an `@forAll` in a rule
-/// premise or scoped body pattern that no engine matches soundly). A rule premise's own
-/// `@forAll` that the text engine matches compiles as a rule that never fires: only a
-/// universal of the store proves it, and a compiled store holds ground ids only.
+/// premise or scoped body pattern that no engine matches soundly). Ground ids cannot
+/// prove a premise's own `@forAll`. A single quantified implication with a ground
+/// conclusion can be proved by an asserted rule at compile time.
 ///
 /// # Examples
 ///
@@ -330,7 +335,8 @@ pub fn compile_with_cycles(
     src: &str,
     cycles: super::NegationCycles,
 ) -> Result<CompiledRuleSet, String> {
-    let parsed = super::bounded::parse_n3(src, "", &super::bounded::Truncation::top_level())?;
+    let run = Truncation::top_level();
+    let parsed = super::bounded::parse_n3(src, "", &run)?;
     super::validate_rule_quantifiers(&parsed)?;
     if !parsed.backward_rules.is_empty() {
         return Err("compiled-rules: backward (`<=`) rules are not in the compiled subset (goal-directed resolution stays with the text engine)".into());
@@ -339,8 +345,9 @@ pub fn compile_with_cycles(
     for f in &parsed.facts {
         c.lower_fact(f)?;
     }
+    let implications = super::implication_evidence(&parsed.rules, &parsed.rules);
     for r in &parsed.rules {
-        c.lower_rule(r)?;
+        c.lower_rule(r, &implications, &run)?;
     }
     // A rule set that negates through a dependency cycle is refused, as the text engine
     // refuses the document.
@@ -355,9 +362,9 @@ pub fn compile_with_cycles(
     })
 }
 
-/// Whether a `log:notIncludes` subject denotes the current store on every evaluation, as
-/// the compiled anti-join assumes: an IRI, a literal other than `true` (which is how `{}`
-/// parses), or a variable / blank node that `rule` uses only as a `log:notIncludes`
+/// Whether a containment subject denotes the current store on every evaluation:
+/// an IRI, a literal other than `true` (which is how `{}` parses),
+/// or a variable / blank node that `rule` uses only as a containment
 /// subject, so no premise atom can bind it to a formula or to `true`.
 fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
     fn count(t: &Term, target: &Term) -> usize {
@@ -375,15 +382,11 @@ fn store_scope_subject(subject: &Term, rule: &super::model::Rule) -> bool {
         Term::Iri(_) => true,
         Term::Lit(v, _, _) => v != "true",
         Term::Var(_) | Term::Blank(_) => {
-            // Every occurrence is as the subject of a top-level `log:notIncludes` (which
-            // binds nothing), e.g. one `?S` shared by several negations.
+            // Containment never binds its subject, even when several tests share it.
             let as_scope = rule
                 .premise
                 .iter()
-                .filter(|a| {
-                    &a[0] == subject
-                        && matches!(super::scope_op(&a[1]), Some(super::ScopeOp::NotIncludes))
-                })
+                .filter(|a| &a[0] == subject && super::scope_op(&a[1]).is_some())
                 .count();
             let uses: usize = rule
                 .premise
@@ -708,11 +711,18 @@ impl Compiler {
         let mut key_cols = Vec::new();
         let mut new_writes = Vec::new();
         let mut consts = [None, None, None];
+        let mut impossible = false;
         let mut quoted: Vec<(u32, &[Term; 3])> = Vec::new();
         // Wildcard/local bound-tracking for a negation body lives in `ctx.bound` too:
         // the caller snapshots and restores it around the whole body.
         let mut naf = naf;
         for (i, t) in atom.iter().enumerate() {
+            // Rigid at any depth. Do not allocate a wildcard for a binder,
+            // or invent an id that could collide with a caller's data.
+            if super::mentions_var(t, &super::quoted_universal) {
+                impossible = true;
+                continue;
+            }
             match t {
                 Term::Var(v) => {
                     let slot = match &mut naf {
@@ -777,6 +787,7 @@ impl Compiler {
             key_cols,
             new_writes,
             consts,
+            impossible,
         })
     }
 
@@ -846,11 +857,62 @@ impl Compiler {
         Ok(())
     }
 
+    /// Unpack triple terms immediately after the join that binds their ids.
+    fn lower_join(
+        &mut self,
+        atom: &[Term; 3],
+        ctx: &mut RuleCtx,
+        steps: &mut Vec<Step>,
+        join_steps: &mut Vec<usize>,
+    ) -> Result<(), String> {
+        join_steps.push(steps.len());
+        let mut pending = Vec::new();
+        steps.push(Step::Pattern(self.lower_pattern(
+            atom,
+            ctx,
+            None,
+            &mut pending,
+        )?));
+        steps.append(&mut pending);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn lower_rule(&mut self, rule: &super::model::Rule) -> Result<(), String> {
-        // The engine's OWN premise ordering (builtins after their producers), so the
-        // compiled evaluation order matches the text engine's exactly.
-        let premise = super::order_premise(&rule.premise);
+    fn lower_rule(
+        &mut self,
+        rule: &super::model::Rule,
+        implications: &[[Term; 3]],
+        run: &Truncation,
+    ) -> Result<(), String> {
+        let mut premise = super::order_premise(&rule.premise);
+        // Ground ids cannot prove a universal. A premise consisting of a
+        // quantified implication, however, depends only on the fixed rule
+        // set. Decide it once using the text engine's matcher. The usual
+        // conclusion check below requires a ground head for this case.
+        let never_fires = match super::premise_universals(&premise) {
+            None => false,
+            Some(us) if premise.iter().any(super::quantified_implication) => {
+                let [atom] = premise.as_slice() else {
+                    return Err(
+                        "compiled-rules: a quantified implication must be the entire premise"
+                            .into(),
+                    );
+                };
+                let keys = super::atom_keys(atom);
+                let empty = super::Binding::new();
+                let proved = implications.iter().any(|fact| {
+                    super::unify(atom, &keys, fact, &empty, run).is_some_and(|b| {
+                        super::independent_firing(&b, &us, super::serialize::UNIVERSAL_VAR)
+                    })
+                });
+                if let Some(reason) = run.get() {
+                    return Err(format!("compiled-rules: {reason}"));
+                }
+                premise.clear();
+                !proved
+            }
+            Some(_) => true,
+        };
         let mut ctx = RuleCtx::default();
         let mut steps: Vec<Step> = Vec::new();
         let mut join_steps: Vec<usize> = Vec::new();
@@ -860,33 +922,39 @@ impl Compiler {
             let p = &atom[1];
             // Classify in the SAME precedence order as the text engine's premise loop.
             if let Some(op) = super::scope_op(p) {
-                if !matches!(op, super::ScopeOp::NotIncludes) {
-                    return Err(
-                        "compiled-rules: log:includes / log:supports are not in the compiled subset (only store-scoped log:notIncludes)".into(),
-                    );
-                }
-                if matches!(atom[0], Term::Formula(_) | Term::List(_)) {
-                    return Err(
-                        "compiled-rules: a formula-scoped log:notIncludes subject is not in the compiled subset (formula values have no id representation)".into(),
-                    );
-                }
-                // The anti-join always reads the STORE. The text engine reads the store only
-                // when the subject is not a formula and not the literal `true` (`{}`, the
-                // empty formula) at evaluation time. Admit exactly the subjects that are
-                // never either: an IRI, a literal other than `true`, or a variable / blank
-                // node the rule uses only in this position (so nothing can bind it).
+                let name = match op {
+                    super::ScopeOp::Includes => "log:includes",
+                    super::ScopeOp::NotIncludes => "log:notIncludes",
+                    super::ScopeOp::Supports => {
+                        return Err(
+                            "compiled-rules: log:supports is not in the compiled subset".into()
+                        );
+                    }
+                };
                 if !store_scope_subject(&atom[0], rule) {
                     return Err(format!(
-                        "compiled-rules: log:notIncludes subject {:?} is not in the compiled subset (only an IRI, a literal other than `true`, or a variable used only as a log:notIncludes subject always denotes the current store; `{{}}` is the empty formula)",
+                        "compiled-rules: {name} subject {:?} is not in the compiled subset (only an IRI, a literal other than `true`, or a variable used only as a containment subject always denotes the current store; `{{}}` is the empty formula)",
                         atom[0]
                     ));
                 }
                 let Term::Formula(inner) = &atom[2] else {
-                    return Err(
-                        "compiled-rules: the log:notIncludes object must be a quoted { … } formula"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "compiled-rules: the {name} object must be a quoted {{ … }} formula"
+                    ));
                 };
+                if !inner.iter().all(super::is_join_atom) {
+                    return Err(format!(
+                        "compiled-rules: only plain triple patterns are supported inside {name}"
+                    ));
+                }
+                needs_full = true;
+                if matches!(op, super::ScopeOp::Includes) {
+                    // Positive containment exports its bindings to later steps.
+                    for ia in inner {
+                        self.lower_join(ia, &mut ctx, &mut steps, &mut join_steps)?;
+                    }
+                    continue;
+                }
                 // Lower the body against a SNAPSHOT of the outer bound set: wildcards
                 // become fresh slots bound only within the body, and the outer bound
                 // set is restored afterwards (match bindings never leak — engine parity).
@@ -898,11 +966,6 @@ impl Compiler {
                 // one shape that would want a deferred step, so this stays empty.
                 let mut naf_pending: Vec<Step> = Vec::new();
                 for ia in inner {
-                    if !super::is_join_atom(ia) {
-                        return Err(
-                            "compiled-rules: only plain triple patterns are supported inside log:notIncludes (no builtins / nested formulae)".into(),
-                        );
-                    }
                     pats.push(self.lower_pattern(
                         ia,
                         &mut ctx,
@@ -916,7 +979,6 @@ impl Compiler {
                 );
                 ctx.bound = outer_bound;
                 steps.push(Step::NotIncludes { pats, wildcards });
-                needs_full = true;
                 continue;
             }
             if super::collect_op(p).is_some() {
@@ -1055,14 +1117,7 @@ impl Compiler {
                 }
                 continue;
             }
-            // A plain join atom. Any quoted-triple position defers a component-unpack
-            // step, which must run immediately AFTER this pattern's join (the semi-naive
-            // delta position stays the `Step::Pattern` index recorded above).
-            join_steps.push(steps.len());
-            let mut pending: Vec<Step> = Vec::new();
-            let ps = self.lower_pattern(atom, &mut ctx, None, &mut pending)?;
-            steps.push(Step::Pattern(ps));
-            steps.append(&mut pending);
+            self.lower_join(atom, &mut ctx, &mut steps, &mut join_steps)?;
         }
 
         // Conclusions: every variable must be bound by the (positive part of the)
@@ -1098,11 +1153,8 @@ impl Compiler {
             conclusion.push(row);
         }
 
-        // A premise's own universal (GH #6882) is proved only by a store universal, and a
-        // compiled store holds ground ids only (a document fact or conclusion with a
-        // universal is refused above), so the rule never fires: it keeps its place, and
-        // its stratum, as a rule with no premise steps and no conclusion.
-        if super::premise_universals(&rule.premise).is_some() {
+        // Keep a non-firing rule's index and stratum.
+        if never_fires {
             self.rules.push(CompiledRule {
                 steps: Vec::new(),
                 conclusion: Vec::new(),
@@ -1494,6 +1546,9 @@ impl BoundRuleSet<'_> {
         store: &FactStore,
         delta: Option<&[[Id; 3]]>,
     ) -> Vec<Row> {
+        if p.impossible {
+            return Vec::new();
+        }
         let pc = p.consts[1].map(|ix| self.syms[ix as usize]);
         let sc = p.consts[0].map(|ix| self.syms[ix as usize]);
         let oc = p.consts[2].map(|ix| self.syms[ix as usize]);
@@ -2457,9 +2512,9 @@ mod tests {
         )
         .unwrap_err()
         .contains("list generator"));
-        // log:includes (only notIncludes is scoped-supported).
+        // Only the store can be searched by compiled containment.
         assert!(compile(
-            "@prefix : <http://ex/> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n{ ?S log:includes { :a :b :c } . } => { :s :ok true } ."
+            "@prefix : <http://ex/> . @prefix log: <http://www.w3.org/2000/10/swap/log#> .\n{ { :a :b :c } log:includes { :a :b :c } . } => { :s :ok true } ."
         )
         .unwrap_err()
         .contains("log:includes"));

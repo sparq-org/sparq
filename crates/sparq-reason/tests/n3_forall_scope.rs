@@ -40,7 +40,7 @@ fn vars(t: &Term, out: &mut Vec<String>) {
 const QUANTIFIER_ERROR: &str = "N3: universally quantified antecedents are unsupported (@forAll in a rule premise or scoped body pattern)";
 
 /// Rules whose premise declares its own universal where no engine matches it soundly: a
-/// builtin operand, a quoted formula, a variable predicate, a list relation, a backward
+/// builtin operand, a quoted value, a variable predicate, a list relation, a backward
 /// rule, or a document with backward rules (GH #6882 supports the rest).
 fn premise_cases() -> Vec<String> {
     [
@@ -58,28 +58,23 @@ fn premise_cases() -> Vec<String> {
     ].iter().map(|src| format!("@prefix : <{EX}>. {src}")).collect()
 }
 
-fn scope_cases() -> Vec<String> {
-    ["notIncludes", "includes", "supports"].iter().flat_map(|op| {
-        [
-            format!("{{ ?scope log:{op} {{ @forAll :x. :x :p :b }} }} => {{ :hit :by :rule }}."),
-            // A pattern's own universal mentioned inside a nested formula of the pattern.
-            format!("{{ ?scope log:{op} {{ @forAll :x. :a :says {{ :x :p :b }} }} }} => {{ :hit :by :rule }}."),
-            // A quantified pattern nested in an aggregation clause.
-            format!("{{ ( :t {{ ?s log:{op} {{ @forAll :x. :x :p :b }} }} ?l ) log:collectAllIn ?scope }} => {{ :hit :by :rule }}."),
-        ]
-    }).chain([
-        "{ ( ?x { @forAll :x. :x :p :b } ?list ) log:collectAllIn ?scope } => { :hit :by :rule }.".into(),
-        "{ ( { @forAll :x. :x :p :b } { :a :p :b } ) log:forAllIn ?scope } => { :hit :by :rule }.".into(),
-        "{ ( { :a :p :b } { @forAll :x. :x :p :b } ) log:forAllIn ?scope } => { :hit :by :rule }.".into(),
+fn aggregation_cases() -> Vec<String> {
+    [
+        // A containment's own binder is rigid, but it cannot discharge a
+        // universal declared by the surrounding aggregation clause.
+        "{ ( :t { @forAll :x. ?s log:includes { :x :p :b } } ?l ) log:collectAllIn ?scope } => { :hit :by :rule }.",
+        "{ ( ?x { @forAll :x. :x :p :b } ?list ) log:collectAllIn ?scope } => { :hit :by :rule }.",
+        "{ ( { @forAll :x. :x :p :b } { :a :p :b } ) log:forAllIn ?scope } => { :hit :by :rule }.",
+        "{ ( { :a :p :b } { @forAll :x. :x :p :b } ) log:forAllIn ?scope } => { :hit :by :rule }.",
         // A quantified CLAUSE of an aggregation nested in another aggregation's clause.
         "{ ( ?inner { ( :t { @forAll :x. :x :p :b } ?inner ) log:collectAllIn ?scope } ?outer ) \
-           log:collectAllIn ?scope } => { :hit :by :rule }.".into(),
+           log:collectAllIn ?scope } => { :hit :by :rule }.",
         "{ ( { ( { @forAll :x. :x :p :b } { :a :p :b } ) log:forAllIn ?scope } { :a :p :b } ) \
-           log:forAllIn ?scope } => { :hit :by :rule }.".into(),
+           log:forAllIn ?scope } => { :hit :by :rule }.",
         // A clause's own universal mentioned in a template nested in it: the clause binds it.
         "{ ( ?inner { @forAll :x. :x :p :b. ( { :x :q :b } { :a :p :b } ?inner ) log:collectAllIn ?scope } ?outer ) \
-           log:collectAllIn ?scope } => { :hit :by :rule }.".into(),
-    ]).map(|src| format!("@prefix : <{EX}>. {src}")).collect()
+           log:collectAllIn ?scope } => { :hit :by :rule }.",
+    ].map(|src| format!("@prefix : <{EX}>. {src}")).into()
 }
 
 #[test]
@@ -90,8 +85,8 @@ fn naive_rejects_unsupported_premise_universals() {
 }
 
 #[test]
-fn naive_rejects_forall_in_scope_patterns() {
-    for src in scope_cases() {
+fn naive_rejects_forall_in_aggregation_clauses() {
+    for src in aggregation_cases() {
         assert_eq!(reason_n3_terms(&src, None).err().expect("rejected"), QUANTIFIER_ERROR, "{src}");
     }
 }
@@ -106,8 +101,8 @@ fn compiled_rejects_unsupported_premise_universals() {
 
 #[cfg(feature = "compiled-rules")]
 #[test]
-fn compiled_rejects_forall_in_scope_patterns() {
-    for src in scope_cases() {
+fn compiled_rejects_forall_in_aggregation_clauses() {
+    for src in aggregation_cases() {
         assert_eq!(sparq_reason::n3::compiled::compile(&src).unwrap_err(), QUANTIFIER_ERROR, "{src}");
     }
 }
@@ -121,8 +116,8 @@ fn incremental_rejects_unsupported_premise_universals() {
 }
 
 #[test]
-fn incremental_rejects_forall_in_scope_patterns() {
-    for src in scope_cases() {
+fn incremental_rejects_forall_in_aggregation_clauses() {
+    for src in aggregation_cases() {
         let err = sparq_reason::MaterializedN3Graph::new(&src, &[]).err().expect("rejected");
         assert_eq!(err, QUANTIFIER_ERROR, "{src}");
     }
@@ -143,13 +138,20 @@ fn query_parity(data: &str, premise: &str, expected: bool) {
         vec![]
     };
     assert_eq!(answers, want, "data: {data}; query: {query}");
-    let forward = reason_n3_terms(&format!("{data}\n{query}"), None).expect("forward reasons");
+    let src = format!("{data}\n{query}");
+    let forward = reason_n3_terms(&src, None).expect("forward reasons");
     let projected: Vec<_> = forward
         .facts
         .into_iter()
         .filter(|f| f[0] == iri("hit"))
         .collect();
     assert_eq!(answers, projected, "query/forward parity");
+    let graph = sparq_reason::MaterializedN3Graph::new(&src, &[]).expect("incremental reasons");
+    assert_eq!(
+        graph.contains(&[iri("hit"), iri("by"), iri("rule")]),
+        expected,
+        "{src}"
+    );
 }
 
 #[test]
@@ -162,6 +164,7 @@ fn query_ground_fact_does_not_prove_a_universal() {
 fn query_stored_universal_proves_a_universal() {
     for (data, premise) in [
         ("@forAll :z. :z :p :b.", "@forAll :x. :x :p :b"),
+        ("?z :p :b.", "@forAll :x. :x :p :b"),
         ("@forAll :z. :a :p :z.", "@forAll :x. :a :p :x"),
         (
             "@forAll :z. :z :p :b. :z :q :r.",
@@ -212,11 +215,13 @@ fn query_alias_does_not_prove_an_independent_universal() {
 fn query_binding_must_not_hold_the_universal_at_any_depth() {
     for value in ["( ( :z ) )", "{ :a :q ( :z ) }", "<<( :a :q ( :z ) )>>"] {
         let data = format!("@forAll :z. :z :p :b. :a :q {value}.");
+        let implicit = data.replace("@forAll :z.", "").replace(":z", "?z");
         for premise in [
             "@forAll :x. :x :p :b. :a :q ?v",
             "@forAll :x. :a :q ?v. :x :p :b",
         ] {
             query_parity(&data, premise, false);
+            query_parity(&implicit, premise, false);
         }
     }
 }
@@ -262,7 +267,7 @@ fn query_nested_closure_requires_its_own_universal() {
 
 #[test]
 fn query_refuses_unsupported_quantifier_placements() {
-    for query in premise_cases().into_iter().chain(scope_cases()) {
+    for query in premise_cases().into_iter().chain(aggregation_cases()) {
         let result = sparq_reason::reason_n3_query_terms("", &query);
         assert_eq!(result.err().as_deref(), Some(QUANTIFIER_ERROR), "{query}");
     }
@@ -297,36 +302,78 @@ fn query_refuses_its_own_backward_rules_with_premise_universals() {
     assert_eq!(result.err().as_deref(), Some(QUANTIFIER_ERROR));
 }
 
-#[test]
-fn query_w3c_simple_for_all_premise() {
-    // Verbatim w3c/N3 input at 23ccf3d56b25cb60a68878a04aae0d52493080f0,
-    // kept locally in fixtures/quantification (no manifest entry). Its
-    // document universal proves the query's own universal, as in the forward test.
-    let src = include_str!("fixtures/quantification/simple_forAll_premise.n3");
-    let query =
-        "@prefix : <http://example.org#>. { @forAll :y. :y :p :o } => { :test :was :successful }.";
-    let result = sparq_reason::reason_n3_query_terms(src, query);
-    assert!(result.is_ok(), "{result:?}");
-    let ex = |s: &str| Term::Iri(format!("http://example.org#{s}"));
-    let want = vec![[ex("test"), ex("was"), ex("successful")]];
-    assert_eq!(result.unwrap(), want);
-    assert!(reason_n3_terms(src, None).unwrap().facts.contains(&want[0]));
+// These verbatim W3C inputs at 23ccf3d56b25cb60a68878a04aae0d52493080f0
+// have no manifest entry. Run their final rule separately as a query too.
+fn w3c_query(src: &str, want: &[[Term; 3]]) {
+    let (data, query) = src.rsplit_once("\n\n").unwrap();
+    let query = format!("@prefix : <http://example.org#>. {query}");
+    assert_eq!(
+        sparq_reason::reason_n3_query_terms(data, &query).unwrap(),
+        want
+    );
+    assert!(sparq_reason::reason_n3_query_terms("", &query)
+        .unwrap()
+        .is_empty());
+}
+
+fn w3c_success() -> [Term; 3] {
+    ["test", "was", "successful"].map(|s| Term::Iri(format!("http://example.org#{s}")))
 }
 
 #[test]
-fn query_w3c_nested_universals_stay_refused() {
-    // These unmanifested W3C premises hold a universal inside a formula encoding
-    // a rule. That placement remains unsupported in both forward and query paths;
-    // neither input is grounds for silently reporting an empty answer.
-    for src in [
-        include_str!("fixtures/quantification/nested_universal.n3"),
-        include_str!("fixtures/quantification/nested_universal_with_existential.n3"),
+fn w3c_simple_for_all_premise() {
+    let src = include_str!("fixtures/quantification/simple_forAll_premise.n3");
+    let want = [w3c_success()];
+    w3c_query(src, &want);
+    assert_eq!(reason_n3_terms(src, None).unwrap().derived, want);
+    let graph = sparq_reason::MaterializedN3Graph::new(src, &[]).unwrap();
+    assert!(graph.contains(&want[0]));
+}
+
+#[cfg(feature = "compiled-rules")]
+fn check_compiled_implication(src: &str, ns: &str, marker: [&str; 3], expected: bool) {
+    use sparq_reason::n3::compiled::{compile, eval};
+    let rules = compile(src).unwrap();
+    assert_eq!(rules.n_facts(), 0);
+    assert_eq!(rules.n_rules(), 2);
+    let mut dict = sparq_core::dict::Dict::new();
+    let got = eval(&mut dict, &[], &rules).unwrap();
+    let ids = marker.map(|v| dict.intern_iri(&format!("{ns}{v}")));
+    assert_eq!(got, if expected { vec![ids] } else { vec![] }, "{src}");
+}
+
+#[test]
+fn w3c_nested_universals() {
+    for (src, want) in [
+        (
+            include_str!("fixtures/quantification/nested_universal.n3"),
+            vec![w3c_success()],
+        ),
+        (
+            include_str!("fixtures/quantification/nested_universal_with_existential.n3"),
+            vec![],
+        ),
     ] {
-        let result = sparq_reason::reason_n3_query_terms("", src);
-        assert_eq!(result.err().as_deref(), Some(QUANTIFIER_ERROR));
+        // EYE v11.23.2 fires both rules. A shared existential cannot
+        // establish the universal implication required by the second input.
+        w3c_query(src, &want);
+        let result = reason_n3_terms(src, None).unwrap();
+        assert_eq!(result.facts, want, "{src}");
+        assert_eq!(result.derived, want, "{src}");
+        let graph = sparq_reason::MaterializedN3Graph::new(src, &[]).unwrap();
+        assert_eq!(graph.closure(), want, "{src}");
+        #[cfg(feature = "compiled-rules")]
+        check_compiled_implication(
+            src,
+            "http://example.org#",
+            ["test", "was", "successful"],
+            !want.is_empty(),
+        );
+        let echoed = reason_n3_pass_all(src, RuleVars::N3).unwrap();
         assert_eq!(
-            reason_n3_terms(src, None).err().as_deref(),
-            Some(QUANTIFIER_ERROR)
+            reason_n3_terms(&echoed, None).unwrap().facts,
+            want,
+            "{echoed}"
         );
     }
 }
@@ -360,17 +407,6 @@ fn a_stored_universal_proves_a_premise_universal() {
     let facts = closure("@forAll :z. :z :p :b. { @forAll :x. :x :p :b } => { ?__up_x :q :b. ?__uf0_x :q :b. :hit :by :rule }.");
     assert!(has(&facts, "hit", "by", "rule"), "{facts:?}");
     assert!(!facts.iter().any(|f| f[1] == iri("q")), "{facts:?}");
-}
-
-/// The W3C N3 test `tests/N3Tests/quantification/simple_forAll_premise.n3` (in no
-/// manifest), verbatim.
-#[test]
-fn w3c_simple_for_all_premise() {
-    let src = "@prefix : <http://example.org#>.\n\n@prefix : <http://example.org#>.\n\n\
-               @forAll :x. :x :p :o.\n\n{@forAll :y. :y :p :o }=>{:test :was :successful}. \n";
-    let facts = reason_n3_terms(src, None).expect("reasons").facts;
-    let ex = |l: &str| Term::Iri(format!("http://example.org#{l}"));
-    assert!(facts.contains(&[ex("test"), ex("was"), ex("successful")]), "{facts:?}");
 }
 
 #[test]
@@ -499,14 +535,154 @@ fn an_outer_universal_does_not_prove_a_closure_s_premise_universal() {
     assert!(has(&closure(src), "closure", "fired", "yes"));
 }
 
-/// The W3C `nested_universal*.n3` premises quote a RULE (`{ @forAll :x. { :x :p :o } =>
-/// { … } }`), which matches only a rule stored as a fact; this engine keeps a document's
-/// rules out of its facts, and a premise universal inside a quoted formula is refused.
 #[test]
-fn a_premise_universal_in_a_quoted_rule_is_refused() {
-    let src = "@prefix : <http://example.org#>.\n{?x :p :o}=>{?x :p2 :o2}.\n\
-               {@forAll :x. {:x :p :o}=>{:x :p2 :o2}  }=>{:test :was :successful}.";
-    assert_eq!(reason_n3_terms(src, None).err().expect("rejected"), QUANTIFIER_ERROR);
+fn quantified_implications_require_independent_variables_across_both_sides() {
+    let data = "{ ?z :p :b } => { ?z :q :b }.";
+    for (premise, expected) in [
+        ("@forAll :x. { :x :p :b } => { :x :q :b }", true),
+        ("@forAll :x. { ?v :p :b } => { :x :q :b }", false),
+        ("@forAll :x. { :x :p :b } => { ?v :q :b }", false),
+        ("@forAll :x, :y. { :x :p :b } => { :y :q :b }", false),
+        ("@forAll :x. { :x :p :b } => { :x :q :c }", false),
+    ] {
+        query_parity(data, premise, expected);
+        #[cfg(feature = "compiled-rules")]
+        {
+            let src = format!("@prefix : <{EX}>. {data} {{ {premise} }} => {{ :hit :by :rule }}.");
+            check_compiled_implication(&src, EX, ["hit", "by", "rule"], expected);
+        }
+    }
+    for (data, expected) in [
+        ("@forAll :z. { :z :p :b } => { :z :q :b }.", true),
+        ("{ :a :p :b } => { :a :q :b }.", false),
+        (
+            "{ @forAll :z. :z :p :b } => { @forAll :z. :z :q :b }.",
+            false,
+        ),
+        ("{ ?z :p :b } => { ?w :q :b }.", false),
+    ] {
+        query_parity(data, "@forAll :x. { :x :p :b } => { :x :q :b }", expected);
+    }
+}
+
+#[test]
+fn an_implication_witness_cannot_escape_its_scope() {
+    query_parity(
+        "@forSome :w. { ?z :p :w } => { ?z :q :w }.",
+        "@forAll :x. { :x :p ?v } => { :x :q ?v }",
+        false,
+    );
+}
+
+#[test]
+fn a_quoted_rule_keeps_its_conclusion_binder_in_a_closure() {
+    for (object, expected) in [(":x :q ?v", false), ("@forAll :inner. :x :q :inner", true)] {
+        let body = format!(
+            "{{ @forAll :z. {{ :z :p :b }} => {{ @forAll :inner. :z :q :inner }}. \
+             {{ @forAll :x. {{ :x :p :b }} => {{ {object} }} }} => {{ :hit :by :rule }} }}"
+        );
+        assert_eq!(fires_in_closure(&body), expected, "{body}");
+    }
+}
+
+#[test]
+fn a_closure_requires_its_own_universal_for_facts_and_implications() {
+    // EYE v11.23.2 misses even the formula-local fact here. Our closure
+    // treats a declaration on that formula as local evidence.
+    for statement in [":z :p :b", "{ :z :p :b } => { :z :q :b }"] {
+        let premise = statement.replace(":z", ":x");
+        let body = format!("{statement}. {{ @forAll :x. {premise} }} => {{ :hit :by :rule }}");
+        for (data, expected) in [
+            (format!("@forAll :z. :k :is {{ {body} }}."), false),
+            (format!(":k :is {{ {} }}.", body.replace(":z", "?z")), false),
+            (format!(":k :is {{ @forAll :z. {body} }}."), true),
+        ] {
+            for query in [
+                ":k :is ?f. ?f log:supports { :hit :by :rule }",
+                ":k :is ?f. ?f log:conclusion ?g. ?g log:includes { :hit :by :rule }",
+            ] {
+                query_parity(&data, query, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn rule_evidence_does_not_enter_ordinary_joins() {
+    let data = "{ ?z :p :b } => { ?z :q :b }. \
+                { @forAll :x. { :x :p :b } => { :x :q :b } } => { :test :was :successful }.";
+    query_parity(data, "?s log:implies ?o", false);
+    let src = format!("@prefix : <{EX}>. {data} {{ ?s ?p ?o }} => {{ :saw :predicate ?p }}.");
+    let facts = reason_n3_terms(&src, None).unwrap().facts;
+    assert!(has(&facts, "saw", "predicate", "was"));
+    assert!(!facts.contains(&[
+        iri("saw"),
+        iri("predicate"),
+        Term::Iri(parser::LOG_IMPLIES.into())
+    ]));
+}
+
+#[test]
+fn inline_containment_universals_match_only_the_same_binder() {
+    for (scope, identical) in [
+        ("{ :c :p :b }", false),
+        ("{ @forAll :z. :z :p :b }", false),
+        ("{ @forAll :x. :x :p :b }", true),
+    ] {
+        for op in ["includes", "notIncludes", "supports"] {
+            let premise = format!("{scope} log:{op} {{ @forAll :x. :x :p :b }}");
+            query_parity("", &premise, identical != (op == "notIncludes"));
+        }
+    }
+    query_parity(
+        "",
+        "{ @forAll :x. :a :says { :x :p :b } } log:includes { @forAll :x. :a :says { :x :p :b } }",
+        true,
+    );
+}
+
+const RIGID_GUARD: &str =
+    "{ ?s :kind :item. ?scope log:notIncludes { @forAll :x. :x :p ?s } } => { ?s :ok :yes }.";
+
+#[test]
+fn incremental_rigid_guard_survives_insert_and_delete() {
+    use sparq_reason::{MaterializedN3Graph, N3Mode};
+    let src = format!("@prefix : <{EX}>. :a :kind :item. {RIGID_GUARD}");
+    let mut g = MaterializedN3Graph::new(&src, &[]).unwrap();
+    let marker = [iri("a"), iri("ok"), iri("yes")];
+    let instance = [iri("c"), iri("p"), iri("a")];
+    assert_eq!(g.mode(), N3Mode::Counting);
+    assert!(g.contains(&marker));
+    g.insert(std::slice::from_ref(&instance));
+    assert!(g.contains(&marker));
+    assert_eq!(g.mode(), N3Mode::Counting);
+    g.delete(&[instance]);
+    assert!(g.contains(&marker));
+    for op in ["includes", "notIncludes"] {
+        let premise = format!("?scope log:{op} {{ @forAll :x. :x :p :a }}");
+        query_parity(":c :p :a.", &premise, op == "notIncludes");
+    }
+}
+
+#[cfg(feature = "compiled-rules")]
+#[test]
+fn compiled_containment_keeps_formula_universals_rigid() {
+    use sparq_reason::n3::compiled::{compile, eval, intern_facts};
+    let src = format!(
+        "@prefix : <{EX}>. {RIGID_GUARD}
+         {{ ?s :kind :item. ?scope log:includes {{ @forAll :x. :x :p ?s }} }} => {{ ?s :bad :yes }}.
+         {{ ?s :kind :item. ?scope log:includes {{ ?v :p ?s }} }} => {{ ?s :saw ?v }}."
+    );
+    let rules = compile(&src).unwrap();
+    let mut dict = sparq_core::dict::Dict::new();
+    let data = format!("@prefix : <{EX}>. :a :kind :item. :c :p :a.");
+    let facts = intern_facts(&mut dict, &data).unwrap();
+    let got = eval(&mut dict, &facts, &rules).unwrap();
+    let mut ids = |t: [&str; 3]| t.map(|v| dict.intern_iri(&format!("{EX}{v}")));
+    assert!(got.contains(&ids(["a", "ok", "yes"])));
+    assert!(got.contains(&ids(["a", "saw", "c"])));
+    assert!(!got.contains(&ids(["a", "bad", "yes"])));
+    assert_eq!(got.len(), 4);
 }
 
 #[cfg(feature = "compiled-rules")]
@@ -755,7 +931,7 @@ fn a_quantified_template_or_bound_value_is_collected() {
 }
 
 /// A `log:includes` / `log:notIncludes` pattern reached through a variable: a quantified
-/// formula bound to it is refused when the builtin is evaluated, as a written one is.
+/// formula arriving this way is still refused when the builtin is evaluated.
 fn bound_pattern_cases(pattern: &str) -> Vec<String> {
     ["includes", "notIncludes"]
         .iter()
