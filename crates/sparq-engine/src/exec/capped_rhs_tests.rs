@@ -451,7 +451,7 @@ mod excluded_seed {
             let result = crate::query_with_budget(&g, &select, &budget).unwrap();
             assert_eq!(result.rows, [vec![Some(oxrdf::Literal::from(1).into())]]);
             let plan = crate::explain(&g, &select).unwrap();
-            assert_eq!(plan.matches("filter ?v != IRI id").count(), 1, "{plan}");
+            assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
             // Asking for another answer must still reach and charge the next block.
             let next = select.replace("LIMIT 1", "LIMIT 2");
             assert!(crate::query_with_budget(&g, &next, &budget)
@@ -508,6 +508,22 @@ mod excluded_seed {
     }
 
     #[test]
+    fn budget_preserves_join_inputs_without_a_slice_or_optional() {
+        let select = format!("PREFIX : <http://ex/> SELECT DISTINCT ?v WHERE {CITATIONS}");
+        let cancel = crate::QueryBudget::cancelled_by(Default::default());
+        for g in citation_graphs(20) {
+            let plan = crate::explain(&g, &select).unwrap();
+            assert_eq!(plan.matches("filter ?v != IRI id").count(), 2, "{plan}");
+            for budget in optional_budgets().into_iter().chain([cancel.clone()]) {
+                let result = crate::query_with_budget(&g, &select, &budget).unwrap();
+                assert_eq!(result.rows, [vec![Some(iri("k1"))], vec![Some(iri("k2"))]]);
+                let plan = crate::explain_analyze_with_budget(&g, &select, &budget).unwrap();
+                assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
+            }
+        }
+    }
+
+    #[test]
     fn capped_optional_preserves_distinct_union_arm_under_working_set_limits() {
         // DISTINCT needs full evaluation even though OPTIONAL consumes a prefix.
         for mut g in citation_graphs(20) {
@@ -521,7 +537,7 @@ mod excluded_seed {
                 }} LIMIT 1"
             );
             let plan = crate::explain(&g, &full).unwrap();
-            assert_eq!(plan.matches("filter ?v != IRI id").count(), 2, "{plan}");
+            assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
             for left in [
                 format!("{{ SELECT DISTINCT ?v WHERE {CITATIONS} }} UNION {{ ?v :related :hub }}"),
                 // The other arm also falls back, switching graph dictionaries.
@@ -531,10 +547,17 @@ mod excluded_seed {
                 let select = format!("PREFIX : <http://ex/> SELECT ?v ?z WHERE {body} LIMIT 1");
                 let ask = format!("PREFIX : <http://ex/> ASK {body}");
                 let check = || {
-                    for budget in optional_budgets() {
+                    let budgets = optional_budgets()
+                        .into_iter()
+                        .chain([crate::QueryBudget::unlimited()]);
+                    for budget in budgets {
+                        crate::sip_testing::reset_stats();
                         let result = crate::query_with_budget(&g, &select, &budget).unwrap();
                         assert_eq!(result.rows, [vec![Some(iri("k1")), Some(iri("r1"))]]);
+                        assert_eq!(crate::sip_testing::stats().1, 1);
+                        crate::sip_testing::reset_stats();
                         assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
+                        assert_eq!(crate::sip_testing::stats().1, 1);
                     }
                 };
                 check();

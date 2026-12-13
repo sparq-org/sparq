@@ -36,7 +36,11 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             Ok(b)
         }
         GraphPattern::Reduced { inner } => eval_modified(graph, local, inner),
-        GraphPattern::Slice { inner, start, length } => {
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => local.with_conservative_scans(|local| {
             // LIMIT early-termination: a bare LIMIT (no ORDER BY / DISTINCT /
             // aggregation above it, which all need the full result) can stop after
             // start+length rows instead of materialising the whole relation — a
@@ -66,7 +70,7 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             let mut b = eval_modified(graph, local, inner)?;
             slice_bindings(&mut b, *start, *length);
             Ok(b)
-        }
+        }),
         GraphPattern::OrderBy { inner, expression } => {
             let mut b = eval_modified(graph, local, inner)?;
             order_bindings(graph, local, &mut b, expression, None)?;
@@ -1455,7 +1459,7 @@ fn try_capped(
                 return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, false, None);
+                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, true);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1525,17 +1529,7 @@ fn try_capped(
         GraphPattern::LeftJoin { left, right, expression } => {
             // A condition also observes the matches of OPTIONALs on its left.
             let usage = expression.as_ref().map_or(usage, |e| usage.through_expression(e));
-            // Pruning a hash input can switch the probe side and send a
-            // much more expensive key to OPTIONAL first. Preserve the left
-            // inputs even in UNION arms that fall back to full evaluation.
-            #[cfg(feature = "id-filter-fastpath")]
-            let outer = std::mem::replace(&mut local.capped_optional_left, true);
-            let prefix = try_capped(graph, local, left, cap, usage);
-            #[cfg(feature = "id-filter-fastpath")]
-            {
-                local.capped_optional_left = outer;
-            }
-            let mut l = match prefix? {
+            let mut l = match try_capped(graph, local, left, cap, usage)? {
                 Some(b) => b,
                 None => return Ok(None),
             };
@@ -1731,7 +1725,7 @@ pub(super) fn eval_bgp_binary_capped(
     }
     let seed = goo_seed(&prepared);
     let (pat_filters, residual) =
-        split_sargable(graph, patterns, filters, local.keep_iri_residual(), Some(seed));
+        split_sargable(graph, patterns, filters, local.keep_iri_residual());
     let pfilter = |i: usize| pat_filters.get(i).copied().flatten();
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
     let seed_all = scan_to_bindings(
@@ -2473,7 +2467,13 @@ pub(super) fn eval_graph_named_pref(
                     #[cfg(feature = "zk")]
                     let _zk = crate::zk::graph_scope(&target);
                     let empty = Graph::new();
-                    let mut el = LocalVocab { ebv_semantics: local.ebv_semantics, dataset: local.dataset, ..LocalVocab::default() };
+                    let mut el = LocalVocab {
+                        ebv_semantics: local.ebv_semantics,
+                        dataset: local.dataset,
+                        #[cfg(feature = "id-filter-fastpath")]
+                        conservative_scans: local.conservative_scans,
+                        ..LocalVocab::default()
+                    };
                     let mut b = eval_graph_pattern(&empty, &mut el, inner)?;
                     b.rows.clear();
                     Ok(b)
@@ -2690,6 +2690,14 @@ pub(super) fn eval_graph_pattern_inner(graph: &Graph, local: &mut LocalVocab, p:
     Ok(exists_domain::restrict(graph, local, bindings))
 }
 
+pub(super) fn eval_optional_left(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    left: &GraphPattern,
+) -> Result<Bindings, String> {
+    local.with_conservative_scans(|local| eval_graph_pattern(graph, local, left))
+}
+
 pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
     budget::check(0)?; // coarse cooperative cancellation: once per operator entry
     if is_conjunctive(p) {
@@ -2802,7 +2810,7 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
             // NOT recorded as a FilterObligation (see zk module docs).
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Optional);
-            let l = eval_graph_pattern(graph, local, left)?;
+            let l = eval_optional_left(graph, local, left)?;
             // Bind-join pushdown for `… OPTIONAL { SERVICE { … } }`: the SERVICE may
             // only be the RIGHT (preserved) side of a left join — pushing the left's
             // bound join vars restricts the remote relation, then the SAME
@@ -2829,7 +2837,8 @@ pub(super) fn eval_graph_pattern_unsubstituted(graph: &Graph, local: &mut LocalV
         GraphPattern::Minus { left, right } => {
             #[cfg(feature = "zk")]
             let _zk = crate::zk::op_scope(crate::zk::Op::Minus);
-            let l = eval_graph_pattern(graph, local, left)?;
+            // The algebra rewrite can turn OPTIONAL + !BOUND into MINUS.
+            let l = eval_optional_left(graph, local, left)?;
             let r = eval_graph_pattern(graph, local, right)?;
             Ok(minus_bindings(l, r))
         }
@@ -2897,7 +2906,7 @@ pub(super) fn eval_flat_conjunctive(
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
         let (pat_filters, residual) =
-            split_sargable(graph, patterns, &filters, local.keep_iri_residual(), None);
+            split_sargable(graph, patterns, &filters, local.keep_iri_residual());
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]

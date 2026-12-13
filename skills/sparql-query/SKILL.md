@@ -1155,15 +1155,16 @@ SPARQL Update `USING` identity behavior.
   reject an excluded IRI on scans of a shared variable. For example, after SIP
   binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
   the next creator join. The IRI must occur as a constant object in the group.
-  Capped ASK and LIMIT joins preserve the seed scan and the order of later
-  scans. They apply the exclusion only after the seed and leave it entirely
-  to the FILTER with a row or byte budget. A capped OPTIONAL keeps the
-  exclusion in the FILTER throughout its left input, even without a budget.
-  This includes a DISTINCT subquery evaluated in full inside a UNION.
-  Changing hash input sizes can switch the first key sent to OPTIONAL and
-  force the right side to expand many more matches. The full FILTER still
-  runs on survivors. Captured bindings, strict numeric or temporal
-  capacity checks and proof recording disable this pushdown.
+  The executor leaves the inequality entirely in the FILTER under ASK,
+  LIMIT, OFFSET or any active query budget, and throughout the left input
+  of OPTIONAL. This includes subqueries evaluated in full, either UNION
+  arm, and groups inside FILTER, BIND or GRAPH. MINUS uses the same rule
+  for its left side because the algebra rewrite can turn an OPTIONAL with
+  `FILTER(!BOUND(...))` into MINUS. Changing hash input sizes can switch
+  the first key sent to OPTIONAL and force the right side to expand many
+  more matches. Unrestricted siblings remain eligible. The full FILTER
+  still checks survivors. Captured bindings and proof recording disable
+  this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation
   (bead `sq-7d3dj.30.4`; research/sp2bench-complex-shape-deficit.md §2.3). For `SELECT DISTINCT ?p`
   over a BGP / **UNION** of BGPs where `?p` is the **single** projected variable, the executor
@@ -1300,8 +1301,8 @@ SPARQL Update `USING` identity behavior.
   and tracing also keep their existing plans. A declined optimization leaves
   the original generic DP executor available. DP falls back to greedy GOO
   for fewer than three patterns, disconnected groups or exhausted enumeration
-  budgets. With `id-filter-fastpath`, an unbudgeted group can also use greedy
-  index probes when the excluded IRI anchors a selective self-join and
+  budgets. With `id-filter-fastpath`, a group eligible for early IRI
+  exclusion can use greedy index probes when that IRI anchors a self-join and
   the estimated input to each successive join is small enough to probe the
   next predicate range on one shared key. Before each nonfinal probe appends
   a run of matching rows, the executor checks that the output will fit its

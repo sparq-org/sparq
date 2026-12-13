@@ -304,7 +304,6 @@ pub(crate) fn split_sargable<'a>(
     patterns: &[TriplePattern],
     filters: &'a [Expression],
     _keep_iri_residual: bool,
-    _capped_seed: Option<usize>,
 ) -> (Vec<Option<(usize, ScanCmp<'a>)>>, Vec<Expression>) {
     // zk-trace: a sargable FILTER pushed into the scan would make the scan
     // record only the POST-filter rows (the rows that PASSED), losing the
@@ -317,19 +316,13 @@ pub(crate) fn split_sargable<'a>(
     if crate::zk::enabled() {
         return (vec![None; patterns.len()], filters.to_vec());
     }
-    // Also preserve capped groups with working-set limits outside OPTIONAL.
     #[cfg(feature = "id-filter-fastpath")]
-    if !_keep_iri_residual && (_capped_seed.is_none() || !budget::working_set_limited()) {
+    if !_keep_iri_residual {
         if let Some((var, id)) = excluded_join_iri(graph, patterns, filters) {
-            let mut scans: Vec<_> = patterns
+            let scans = patterns
                 .iter()
                 .map(|tp| pattern_var_pos(tp, var).map(|pos| (pos, ScanCmp::NotIri(id))))
                 .collect();
-            // Filtering or reordering the seed can pull later keys into an
-            // earlier ASK/LIMIT block. A downstream scan also binds this key.
-            if let Some(seed) = _capped_seed {
-                scans[seed] = None;
-            }
             return (scans, filters.to_vec());
         }
     }
@@ -391,8 +384,7 @@ fn excluded_join_iri<'a>(
         (E::Variable(v), E::NamedNode(n)) | (E::NamedNode(n), E::Variable(v)) => (v, n),
         _ => return None,
     };
-    if budget::evaluation_capacity_active()
-        || patterns.iter().any(has_quoted_triple_term)
+    if patterns.iter().any(has_quoted_triple_term)
         || !patterns
             .iter()
             .any(|p| matches!(&p.object, TermPattern::NamedNode(n) if n == iri))

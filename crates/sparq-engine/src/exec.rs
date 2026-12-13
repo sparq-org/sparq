@@ -390,14 +390,20 @@ pub struct LocalVocab<'dataset> {
     dataset: Option<&'dataset Graph>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
-    /// A capped OPTIONAL will select its probe keys from this subtree.
+    /// Preserve join inputs under a query budget, a slice or the left
+    /// side of OPTIONAL, even when a descendant needs all its rows.
     #[cfg(feature = "id-filter-fastpath")]
-    capped_optional_left: bool,
+    conservative_scans: bool,
 }
 
 impl<'dataset> LocalVocab<'dataset> {
     fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            #[cfg(feature = "id-filter-fastpath")]
+            conservative_scans: budget::active(),
+            ..Self::default()
+        }
     }
 
     fn for_dataset(dataset: &'dataset Graph) -> Self {
@@ -411,14 +417,27 @@ impl<'dataset> LocalVocab<'dataset> {
             correlation: self.correlation.clone(),
             dataset: self.dataset,
             #[cfg(feature = "id-filter-fastpath")]
-            capped_optional_left: self.capped_optional_left,
+            conservative_scans: self.conservative_scans,
             ..Self::default()
         }
     }
 
+    /// Pruning even one row can swap the hash probe side and change
+    /// which key OPTIONAL expands first. Restore the parent for siblings.
+    fn with_conservative_scans<T>(&mut self, eval: impl FnOnce(&mut Self) -> T) -> T {
+        #[cfg(feature = "id-filter-fastpath")]
+        let outer = std::mem::replace(&mut self.conservative_scans, true);
+        let result = eval(self);
+        #[cfg(feature = "id-filter-fastpath")]
+        {
+            self.conservative_scans = outer;
+        }
+        result
+    }
+
     fn keep_iri_residual(&self) -> bool {
         #[cfg(feature = "id-filter-fastpath")]
-        if self.capped_optional_left {
+        if self.conservative_scans {
             return true;
         }
         // Captured variables can take precedence over a scanned binding.

@@ -157,7 +157,7 @@ fn sparql_seed_scan_uses_available_order_and_filter_scan_requires_sorting() {
 
 #[cfg(feature = "id-filter-fastpath")]
 #[test]
-fn excluded_iri_skips_bind_probes_outside_capped_optional_inputs() {
+fn excluded_iri_skips_bind_probes_only_in_unrestricted_groups() {
     let mut ttl = String::from(
         "@prefix ex: <http://ex/> . ex:d ex:p ex:hub, 7 . ex:kept ex:q 7 . ex:self ex:q ex:hub .",
     );
@@ -187,22 +187,55 @@ fn excluded_iri_skips_bind_probes_outside_capped_optional_inputs() {
         Graph::load_str_compressed(&ttl, "turtle").unwrap(),
     ] {
         let arm = group("?v != ex:hub");
-        for slice in ["", "LIMIT 1"] {
-            assert_eq!(run(&g, &arm, slice, 2), ["<http://ex/kept>"]);
-            // One lookup for the document, then only the integer drives a lookup.
-            assert_eq!(take_observed().1, 2);
-        }
+        // One lookup for the document, then only the integer drives a lookup.
+        assert_eq!(run(&g, &arm, "", 2), ["<http://ex/kept>"]);
+        assert_eq!(take_observed().1, 2);
         assert_eq!(
             run(&g, &group("?v != ex:hub || ?x = ex:self"), "", 0),
             ["<http://ex/kept>", "<http://ex/self>"]
         );
-        // Both arms run. Only the OPTIONAL input must probe the hub.
-        let union = format!("{{ {arm} OPTIONAL {{ ?x ex:missing ?z }} }} UNION {arm}");
-        assert_eq!(
-            run(&g, &union, "LIMIT 2", 2),
-            ["<http://ex/kept>", "<http://ex/kept>"]
-        );
-        assert_eq!(take_observed().1, 3 + 2);
+
+        // Count actual lookups even when the planner would prefer DP.
+        // Conservative scans probe both the hub and the integer.
+        let check = || {
+            let wrapped = format!(
+                "{{ SELECT DISTINCT ?x WHERE {{ {arm} BIND(?x AS ?y) FILTER(BOUND(?y)) }} }}
+                 UNION {{ ?x ex:missing ?v }}"
+            );
+            // Exercise the conditional anti-join and the OPTIONAL that
+            // algebra rewriting can replace with MINUS.
+            for right in ["?z ex:missing ?w FILTER(sameTerm(?w, ?x))", "?x ex:missing ?z"] {
+                let anti = format!("{arm} OPTIONAL {{ {right} }} FILTER(!BOUND(?z))");
+                assert_eq!(run(&g, &anti, "", 0), ["<http://ex/kept>"]);
+                assert_eq!(take_observed().1, 3);
+            }
+            // Leaving the first arm must restore the outer scope. Only
+            // the unsliced UNION can exclude the hub in its second arm.
+            let check_sibling = |first: &str| {
+                let union = format!("{{ {first} }} UNION {arm}");
+                let pair = ["<http://ex/kept>", "<http://ex/kept>"];
+                assert_eq!(run(&g, &union, "", 2), pair);
+                assert_eq!(take_observed().1, 3 + 2);
+                assert_eq!(run(&g, &union, "LIMIT 2", 0), pair);
+                assert_eq!(take_observed().1, 3 + 3);
+            };
+            check_sibling(&format!("SELECT ?x WHERE {arm} ORDER BY ?x LIMIT 1"));
+            for left in [&arm, &wrapped] {
+                assert_eq!(run(&g, left, "LIMIT 1", 0), ["<http://ex/kept>"]);
+                assert_eq!(take_observed().1, 3);
+                let ask = format!("PREFIX ex: <http://ex/> ASK {{ {left} }}");
+                assert!(crate::ask(&g, &ask).unwrap());
+                assert_eq!(take_observed().1, 3);
+                let plan = crate::explain(&g, &ask).unwrap();
+                assert!(!plan.contains("filter ?v != IRI id"), "{plan}");
+
+                check_sibling(&format!("{left} OPTIONAL {{ ?x ex:missing ?z }}"));
+            }
+        };
+        #[cfg(feature = "dp-planner")]
+        crate::without_dp_planner(check);
+        #[cfg(not(feature = "dp-planner"))]
+        check();
     }
 }
 
@@ -919,6 +952,9 @@ fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
     let body = include_str!("../../tests/fixtures/q08-body.rq");
     let q08 = format!("{prefixes} SELECT DISTINCT ?name WHERE {{ {body} }}");
     let q12b = format!("{prefixes} ASK {{ {body} }}");
+    // On this IRI-only fixture sameTerm is equivalent and always residual.
+    let residual_ask = q12b.replace("?author != ?erdoes", "!sameTerm(?author, ?erdoes)");
+    assert_ne!(q12b, residual_ask);
     fn check(query: &str, background_pairs: usize, run: impl FnOnce()) {
         MAX_BIND_ROWS.take();
         MAX_JOIN_ROWS.take();
@@ -963,7 +999,16 @@ fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
                     [vec![Some(Literal::from("Ada").into())]]
                 );
             });
-            check("q12b", background_pairs, || assert!(crate::ask(&g, &q12b).unwrap()));
+            // ASK must keep both arms on the original DP plan. The hub
+            // rows survive until the residual FILTER.
+            let ask_peak = |query: &str| {
+                MAX_JOIN_ROWS.take();
+                assert!(crate::with_dp_planner(|| crate::ask(&g, query).unwrap()));
+                assert_eq!(MAX_BIND_ROWS.take(), 0);
+                assert_eq!(DP_JOINS.take(), (0, 6));
+                MAX_JOIN_ROWS.take()
+            };
+            assert_eq!(ask_peak(&q12b), ask_peak(&residual_ask));
         }
     }
 }

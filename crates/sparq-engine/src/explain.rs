@@ -199,29 +199,21 @@ pub(crate) fn capped_inputs(p: &GraphPattern, capped: bool) -> (bool, bool) {
     }
 }
 
-/// A full evaluation (e.g. DISTINCT inside UNION) ends the local cap
-/// but its output can still supply the first keys to a capped OPTIONAL.
+/// Full evaluation can end the local cap without lifting an ancestor's
+/// restriction on early IRI exclusion.
 #[derive(Clone, Copy)]
 struct ScanScope {
     capped: bool,
-    capped_optional_left: bool,
+    conservative: bool,
 }
 
 impl ScanScope {
     fn root(q: &Query) -> Self {
-        Self { capped: matches!(q, Query::Ask { .. }), capped_optional_left: false }
-    }
-}
-
-/// A join declines the cap if its left input needs full evaluation.
-/// UNION can supply a prefix even when both arms need all their rows.
-fn can_supply_prefix(p: &GraphPattern) -> bool {
-    use GraphPattern::*;
-    match p {
-        Project { inner, .. } | Reduced { inner } | Extend { inner, .. } => can_supply_prefix(inner),
-        Join { left, .. } | LeftJoin { left, .. } => can_supply_prefix(left),
-        Union { .. } => true,
-        _ => exec::is_conjunctive(p),
+        let ask = matches!(q, Query::Ask { .. });
+        Self {
+            capped: ask,
+            conservative: ask || exec::budget::active(),
+        }
     }
 }
 
@@ -238,7 +230,16 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
         return render_conjunctive(graph, p, out, d, scope);
     }
     let (first, second) = capped_inputs(p, scope.capped);
-    let first = ScanScope { capped: first, ..scope };
+    let first = ScanScope {
+        capped: first,
+        conservative: scope.conservative
+            || matches!(
+                p,
+                GraphPattern::LeftJoin { .. }
+                    | GraphPattern::Minus { .. }
+                    | GraphPattern::Slice { .. }
+            ),
+    };
     let second = ScanScope { capped: second, ..scope };
     let mut line = |s: String| {
         let _ = writeln!(out, "{}{}", indent(d), s);
@@ -259,11 +260,7 @@ fn render_pattern(graphs: PlanGraphs<'_>, p: &GraphPattern, out: &mut String, d:
                 Some(e) => line(format!("LeftJoin / OPTIONAL (filter: {e})")),
                 None => line("LeftJoin / OPTIONAL".into()),
             }
-            let mut input = first;
-            if cfg!(feature = "id-filter-fastpath") && first.capped && can_supply_prefix(left) {
-                input.capped_optional_left = true;
-            }
-            render_pattern(graphs, left, out, d + 1, input)?;
+            render_pattern(graphs, left, out, d + 1, first)?;
             render_pattern(graphs, right, out, d + 1, second)
         }
         GraphPattern::Union { left, right } => {
@@ -427,8 +424,8 @@ fn render_flat(
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let capped_seed = scope.capped.then(|| exec::goo_seed(&prepared));
-    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, scope.capped_optional_left, capped_seed);
+    let (pat_filters, residual) =
+        exec::split_sargable(graph, patterns, filters, scope.conservative);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",

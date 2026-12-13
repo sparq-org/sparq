@@ -152,7 +152,7 @@ pub(super) fn try_theta_antijoin(
     }
 
     // Evaluate the mandatory left side once.
-    let left_b = eval_graph_pattern(graph, local, left)?;
+    let left_b = eval_optional_left(graph, local, left)?;
 
     // Output layout, computed STATICALLY (never evaluate `B` cold — that is exactly
     // what this path avoids): the LeftJoin's variables = left's vars, then each

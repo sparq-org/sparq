@@ -223,7 +223,7 @@ pub(super) fn single_pattern_scan_json_emit(
         return None;
     }
     // Only pushed-down numeric or temporal comparisons can run inside the scan.
-    let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, false, None);
+    let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, true);
     if !residual.is_empty() {
         return None;
     }

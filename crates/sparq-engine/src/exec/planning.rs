@@ -24,8 +24,7 @@ impl Prepared {
     }
 
     /// Only range predicates need their column first. An IRI exclusion
-    /// works in any order. Preserve the ordinary merge or hash scan order,
-    /// since a capped parent can consume just the first few matches.
+    /// works in any order, so preserve the ordinary merge or hash order.
     pub(crate) fn rhs_sort_col(
         &self,
         filter: Option<(usize, ScanCmp)>,
@@ -137,7 +136,7 @@ fn estimate_flat(
     }
     #[cfg(feature = "value-join")]
     if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
-        let (pat_filters, residual) = split_sargable(graph, patterns, _filters, false, None);
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters, true);
         if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
             if let Some(label) = _dry_label {
                 plan.describe(graph, label);

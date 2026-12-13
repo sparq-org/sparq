@@ -170,9 +170,9 @@ fn q12b_shape_ask() {
 
 #[cfg(feature = "id-filter-fastpath")]
 #[test]
-fn exclude_anchor_before_coauthor_fanout() {
-    // All source documents share the anchor. Joining through it would
-    // exceed the budget even though only a few paths can survive.
+fn budgeted_coauthor_join_keeps_the_anchor_until_the_filter() {
+    // All source documents share the anchor. The original join exceeds
+    // the working-set limit even though only a few paths survive.
     let mut ttl = String::from(
         r#"ex:p a foaf:Person ; foaf:name "Paul Erdoes" .
            _:a foaf:name "Ada" .
@@ -194,7 +194,7 @@ fn exclude_anchor_before_coauthor_fanout() {
         Q08_BODY.replace("?author != ?erdoes", "?erdoes != ?author"),
     ] {
         let q = format!("{PFX}SELECT ?name WHERE {{ {body} }}");
-        let result = sparq_engine::query_with_budget(&g, &q, &budget).unwrap();
+        let result = query(&g, &q).unwrap();
         let mut names: Vec<_> = result
             .rows
             .iter()
@@ -202,8 +202,14 @@ fn exclude_anchor_before_coauthor_fanout() {
             .collect();
         names.sort();
         assert_eq!(names, [r#""Ada""#, r#""Ada""#, r#""Bob""#, r#""Bob""#]);
-        let ask = format!("{PFX}ASK {{ {body} }}");
-        assert!(sparq_engine::ask_with_budget(&g, &ask, &budget).unwrap());
+        let ask_query = format!("{PFX}ASK {{ {body} }}");
+        assert!(ask(&g, &ask_query).unwrap());
+        for error in [
+            sparq_engine::query_with_budget(&g, &q, &budget).unwrap_err(),
+            sparq_engine::ask_with_budget(&g, &ask_query, &budget).unwrap_err(),
+        ] {
+            assert_eq!(error, "query budget exceeded (max-rows)");
+        }
     }
 }
 
