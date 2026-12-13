@@ -54,6 +54,8 @@ and includes the signed scope when coverage was validated.
 The package's [public-input layout](../../js/zk-query/README.md#public-input-layout)
 is generated from the query crate's declarations and audited ABI; its drift test
 fails when the documentation diverges.
+The `layout` host operation checks the same coverage document limits before
+planning. It audits the artifact layout without verifying the credential.
 
 See the [package API](../../js/zk-query/README.md) and
 [usage skill](../../skills/zk-query-javascript/SKILL.md).

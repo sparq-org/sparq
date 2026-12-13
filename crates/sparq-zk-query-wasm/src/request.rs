@@ -99,10 +99,15 @@ pub(crate) struct Policy {
     pub opening_profile: Option<String>,
 }
 impl Policy {
-    pub fn normalize(&self) -> Result<Self> {
+    pub fn check_coverage_size(&self) -> Result<()> {
         if let Some(coverage) = &self.coverage {
             coverage.check_document_size()?;
         }
+        Ok(())
+    }
+
+    pub fn normalize(&self) -> Result<Self> {
+        self.check_coverage_size()?;
         let mut p = self.clone();
         if p.signature_mode == Some(SignatureModeWire::Hidden) {
             p.signature_mode = None;

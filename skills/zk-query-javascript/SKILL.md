@@ -111,8 +111,9 @@ The interval ends at or before `asOf`. The request must be created in
 `[asOf, expiresAt)`, and its validity window must fit within that interval.
 When `notAfter` is omitted, its default is capped at `expiresAt`.
 The profile accepts one to 64 distinct claim types and up to 64 KiB each for the
-signed claims document and proof configuration. Request admission and stored
-request reconstruction reject excess bytes with `coverage document size`.
+signed claims document and proof configuration. Request admission, stored
+request reconstruction and the `layout` host operation reject excess bytes
+with `coverage document size`.
 The coverage authority and credential use 64-digit Schnorr public keys and a
 128-digit signature, with an optional `0x` prefix on each.
 
@@ -134,6 +135,8 @@ Set bits, unaccepted or missing lists and missing or unrequested holder keys
 refuse before proving; out-of-window, too-old or foreign-holder credentials refuse
 at witness execution. Without envelope fields, `prove({ request, credentials })`
 needs no extra evidence. Request-window instants stay in Unix seconds.
+
+## Verifying
 
 Replay protection lives in the caller's synchronous, atomic, durable
 `consume(nonce)` store. Return `fresh` or `alreadyConsumed`; throw on failure.

@@ -34,12 +34,16 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 #[test]
-fn stored_request_operations_refuse_oversized_coverage_without_a_second_buffer() {
+fn host_operations_refuse_oversized_coverage_without_a_second_buffer() {
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../js/zk-query/test/fixtures/authenticated.json"
     ))
     .unwrap();
     let mut request = fixture["request"].clone();
+    let artifact: Value = serde_json::from_str(include_str!(
+        "../../../js/zk-query/test/fixtures/layout-abi.json"
+    ))
+    .unwrap();
     request["policy"]["coverage"] = json!({
         "authority": {"issuer": "urn:authority", "verificationMethod": "urn:key", "publicKey": "invalid"},
         "scope": {"registry": "urn:registry", "subject": "urn:subject", "claimTypes": ["urn:claim"],
@@ -49,21 +53,35 @@ fn stored_request_operations_refuse_oversized_coverage_without_a_second_buffer()
     });
     for field in ["graphNQuads", "proofConfigNQuads"] {
         let mut request = request.clone();
+        let layout = |query: &Value, policy: &Value| {
+            json!({"query": query, "policy": policy, "artifact": artifact}).to_string()
+        };
+        request["policy"]["coverage"]["credential"][field] = json!("a".repeat(DOCUMENT_BYTES - 1));
+        host_call("layout", &layout(&request["query"], &request["policy"])).unwrap();
+
         // Use an unescaped JSON string so the parser can read it without escape scratch space.
         request["policy"]["coverage"]["credential"][field] = json!("a".repeat(DOCUMENT_BYTES));
-        let input = json!({"request": request, "credentials": false, "clock": 1}).to_string();
-        for operation in ["holder", "auditArtifact", "prepareProof"] {
+        let check = |operation: &str, input: &str| {
             DOCUMENT_ALLOCATIONS.store(0, Ordering::Relaxed);
-            let refusal = host_call(operation, &input).unwrap_err();
+            let refusal = host_call(operation, input).unwrap_err();
             let allocations = DOCUMENT_ALLOCATIONS.load(Ordering::Relaxed);
             assert_eq!(
-                refusal,
-                "invalid query-method input: coverage document size"
+                refusal, "invalid query-method input: coverage document size",
+                "{operation} must apply Policy::check_coverage_size to {field}"
             );
             assert!(
                 allocations <= 1,
                 "{operation} for {field} allocated {allocations} document-sized buffers"
             );
+        };
+        check("layout", &layout(&request["query"], &request["policy"]));
+        check(
+            "layout",
+            &layout(&json!("invalid query"), &request["policy"]),
+        );
+        let input = json!({"request": request, "credentials": false, "clock": 1}).to_string();
+        for operation in ["holder", "auditArtifact", "prepareProof"] {
+            check(operation, &input);
         }
     }
 }

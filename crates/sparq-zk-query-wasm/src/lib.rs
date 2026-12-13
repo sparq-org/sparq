@@ -56,13 +56,18 @@ pub fn host_call(operation: &str, input: &str) -> std::result::Result<String, St
         "plan" => request::plan_info(input)?,
         "testOperatorFixture" => fixtures::operator(input)?,
         "layout" => {
-            let input: Value = codec::parse(input)?;
-            let policy: request::Policy =
-                serde_json::from_value(input["policy"].clone()).map_err(err)?;
-            let plan = policy.plan(input["query"].as_str().ok_or("layout query required")?)?;
+            #[derive(serde::Deserialize)]
+            struct LayoutInput {
+                query: String,
+                policy: request::Policy,
+                artifact: Value,
+            }
+            let input: LayoutInput = codec::parse(input)?;
+            input.policy.check_coverage_size()?;
+            let plan = input.policy.plan(&input.query)?;
             let layout = sparq_zk_query::statement::Layout::new(&plan);
             layout
-                .audit_authenticated_artifact(&input["artifact"])
+                .audit_authenticated_artifact(&input.artifact)
                 .map_err(err)?;
             value!({"declarations":layout.declarations_authenticated()})
         }
