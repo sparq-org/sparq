@@ -807,7 +807,7 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 thread_local! {
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     #[cfg(feature = "id-filter-fastpath")]
-    pub(super) static MAX_DP_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MAX_JOIN_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "dp-planner")]
@@ -821,32 +821,72 @@ pub(super) fn observe_dp_join(indexed: bool) {
 }
 
 #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+pub(super) fn observe_join_rows(rows: usize) {
+    MAX_JOIN_ROWS.set(MAX_JOIN_ROWS.get().max(rows));
+}
+
+#[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
 #[test]
 fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
-    // The long q08/q12b arm after substitution. Only two creators have
-    // names. Expanding all creator pairs before joining names is quadratic.
+    // Only two creators on the large paper have names. The unrelated
+    // single-author papers hide its fanout from predicate-wide statistics.
+    const N: usize = 128;
     let mut ttl = String::from(
-        "@prefix : <http://ex/> . :d :creator :hub . :hub :name 'Hub' . :a0 :name 'Ada' .\n",
+        "@prefix : <http://ex/> .
+         @prefix dc: <http://purl.org/dc/elements/1.1/> .
+         @prefix foaf: <http://xmlns.com/foaf/0.1/> .
+         :d dc:creator :hub . :hub a foaf:Person ; foaf:name 'Paul Erdoes' .
+         :a0 foaf:name 'Ada' .\n",
     );
-    for i in 0..128 {
-        ttl.push_str(&format!(":d :creator :a{i} .\n"));
+    for i in 0..N {
+        ttl.push_str(&format!(":d dc:creator :a{i} .\n"));
     }
     for i in 0..12 {
-        ttl.push_str(&format!(":other{i} :name 'Other' .\n"));
+        ttl.push_str(&format!(":other{i} foaf:name 'Other' .\n"));
     }
-    let query = "PREFIX : <http://ex/> SELECT ?name WHERE {
-        ?d :creator :hub . ?d :creator ?author . ?d2 :creator ?author .
-        ?d2 :creator ?other . ?other :name ?name . FILTER(?author != :hub)
+    let arm = "PREFIX : <http://ex/> PREFIX dc: <http://purl.org/dc/elements/1.1/>
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> SELECT ?name WHERE {
+        ?d dc:creator :hub . ?d dc:creator ?author . ?d2 dc:creator ?author .
+        ?d2 dc:creator ?other . ?other foaf:name ?name . FILTER(?author != :hub)
     }";
-    for g in [
-        Graph::load_str(&ttl, "turtle").unwrap(),
-        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
-    ] {
-        MAX_DP_ROWS.take();
-        let result = crate::with_dp_planner(|| crate::query(&g, query)).unwrap();
-        assert_eq!(result.len(), 256);
-        // Includes the root join. Zero means the executor bypassed DP.
-        assert_eq!(MAX_DP_ROWS.take(), 256);
+    let q08 = include_str!("../../../../bench/sp2b/queries/q08.rq");
+    let q12b = include_str!("../../../../bench/sp2b/queries/q12b.rq");
+    fn check(query: &str, background: usize, run: impl FnOnce()) {
+        MAX_JOIN_ROWS.take();
+        DP_JOINS.take();
+        crate::with_dp_planner(run);
+        // Observe both the tentative probes and DP, including the root.
+        let peak = MAX_JOIN_ROWS.take();
+        assert!(
+            (2 * N..=2 * N + background).contains(&peak),
+            "{query}, background={background}, peak={peak}"
+        );
+        assert!(DP_JOINS.take().1 >= 4, "{query} must use DP for the long arm");
+    }
+    let core_len = ttl.len();
+    for background in [0, 3 * N, 12 * N] {
+        ttl.truncate(core_len);
+        for i in 0..background {
+            ttl.push_str(&format!(":paper{i} dc:creator :u{i} . :u{i} foaf:name 'Other' .\n"));
+        }
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let g = load(&ttl, "turtle").unwrap();
+            check("arm", background, || {
+                let rows = crate::query(&g, arm).unwrap().rows;
+                assert_eq!(rows.len(), 2 * N);
+                for name in ["Ada", "Paul Erdoes"] {
+                    let cell = Some(Literal::from(name).into());
+                    assert_eq!(rows.iter().filter(|r| r[0] == cell).count(), N);
+                }
+            });
+            check("q08", background, || {
+                assert_eq!(
+                    crate::query(&g, q08).unwrap().rows,
+                    [vec![Some(Literal::from("Ada").into())]]
+                );
+            });
+            check("q12b", background, || assert!(crate::ask(&g, q12b).unwrap()));
+        }
     }
 }
 

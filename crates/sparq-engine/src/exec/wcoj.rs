@@ -389,17 +389,22 @@ pub(super) fn scan_to_bindings_from(
     #[cfg(feature = "semijoin-bitmap")] prefilter: Option<(usize, &crate::semijoin::KeyFilter)>,
 ) -> Bindings {
     let mut vars: Vec<Variable> = Vec::new();
-    let mut var_positions: Vec<Vec<usize>> = Vec::new();
+    // Separate projection from equality checks once per scan. Most scans
+    // have no repeated variables and need only gather the selected ids.
+    let mut positions = [0; 3];
+    let mut repeats: SmallVec<[(usize, usize); 2]> = SmallVec::new();
     for (pos, v) in pos_vars.iter().enumerate() {
         if let Some(v) = v {
             if let Some(idx) = vars.iter().position(|x| x == v) {
-                var_positions[idx].push(pos);
+                repeats.push((positions[idx], pos));
             } else {
+                positions[vars.len()] = pos;
                 vars.push(v.clone());
-                var_positions.push(vec![pos]);
             }
         }
     }
+    let repeats = repeats.as_slice();
+    let [a, b, c] = positions;
     #[cfg(all(test, feature = "value-join"))]
     eqjoin::observe_scan(*id_pat);
     let scan = match sort_col {
@@ -432,15 +437,12 @@ pub(super) fn scan_to_bindings_from(
                 return None;
             }
         }
-        let mut out = Row::with_capacity(vars.len());
-        for positions in &var_positions {
-            let v0 = spo[positions[0]];
-            if positions.iter().any(|&p| spo[p] != v0) {
-                return None;
-            }
-            out.push(v0);
+        if repeats.iter().any(|&(a, b)| spo[a] != spo[b]) {
+            return None;
         }
-        Some(out)
+        // A triple always fits in an inline Row. Only its first vars.len()
+        // slots are observable, so fill the buffer without a slice copy.
+        Some(Row::from_buf_and_len([spo[a], spo[b], spo[c], 0], vars.len()))
     };
 
     // zk-trace hook (feature `zk`, armed recorder only): record the matched

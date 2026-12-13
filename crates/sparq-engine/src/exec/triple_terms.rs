@@ -309,10 +309,16 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
     // tree yields the SAME rows as greedy (differentially tested); the default build
     // (feature off) is byte-identical — this whole block compiles away.
     #[cfg(feature = "dp-planner")]
-    if let Some(cfg) = (!MIXED).then(crate::dp::active).flatten() {
-        if let Some(bindings) = eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select) {
-            return bindings.map(Some);
-        }
+    let run_dp = |cfg| eval_bgp_dp(graph, &prepared, pat_filters, cfg, _plain_select);
+    #[cfg(feature = "dp-planner")]
+    let mut dp = (!MIXED).then(crate::dp::active).flatten();
+    #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+    let mut deferred_dp = dp.take_if(|_| {
+        !pat_filters.is_empty() && prefer_selective_probes(graph, &prepared, pat_filters)
+    });
+    #[cfg(feature = "dp-planner")]
+    if let Some(bindings) = dp.take().and_then(run_dp) {
+        return bindings.map(Some);
     }
 
     // (sq-7d3dj.30.14) Membership-cluster pre-materialisation (opt-in
@@ -405,6 +411,16 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         }
         #[cfg(all(test, feature = "value-join"))]
         eqjoin::observe_intermediate(result.rows.len());
+        // A single prolific key can invalidate the whole bind chain even
+        // when the next probe alone still looks cheap. Reconsider the full
+        // group before expanding an input larger than the plan allowed.
+        #[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+        if let Some(bindings) = deferred_dp
+            .take_if(|_| result.rows.len() > cur_card.ceil() as usize)
+            .and_then(run_dp)
+        {
+            return bindings.map(Some);
+        }
         // Pick the connected candidate with the smallest estimated output.
         remaining -= 1;
         let (i, new_card, _connected) = goo_pick(graph, &prepared, &done, &var_ndv, cur_card, &cs_ctx);
@@ -436,6 +452,8 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
                 pp,
                 pfilter(i),
             )?;
+            #[cfg(all(test, feature = "dp-planner", feature = "id-filter-fastpath"))]
+            bind_join_run_grouping::observe_join_rows(result.rows.len());
             record_pattern_ndv(graph, &prepared, i, cur_card, &mut var_ndv, &cs_ctx);
             if result.rows.is_empty() {
                 break;
@@ -443,11 +461,10 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
             continue;
         }
 
-        // Execute: a pushed-down filter forces the scan into its own column order
-        // (and filters inline); otherwise sort by the join variable for a merge.
+        // Range filters request their column, otherwise prefer a merge.
         let filt = pfilter(i);
         let merge_var = result.sorted_by.clone().filter(|sv| var_pos(i, sv).is_some());
-        let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().map(|jv| var_pos(i, jv).unwrap()));
+        let scan_sort = prepared[i].rhs_sort_col(filt, merge_var.as_ref());
 
         // (sq-gr8mb / §A3) Semi-join prefilter: build a membership filter over
         // ONE connecting variable's ids from the already-materialised `result`, and pass
@@ -529,6 +546,8 @@ pub(super) fn eval_flat_binary_inner<const MIXED: bool>(
         } else {
             result = cross_product(result, rhs);
         }
+        #[cfg(all(test, feature = "dp-planner", feature = "id-filter-fastpath"))]
+        bind_join_run_grouping::observe_join_rows(result.rows.len());
         // The last probe can grow the join past its limit without another
         // loop poll. Charge it before a later step or FILTER discards rows.
         budget::check_with_width(result.rows.len(), result.vars.len())?;

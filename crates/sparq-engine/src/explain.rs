@@ -527,7 +527,7 @@ fn render_binary_order(
             );
         } else {
             let merge_var = sorted_by.clone().filter(|sv| pr.var_pos(sv).is_some());
-            let scan_sort = filt.map(|(c, _)| c).or_else(|| merge_var.as_ref().and_then(|jv| pr.var_pos(jv)));
+            let scan_sort = pr.rhs_sort_col(filt, merge_var.as_ref());
             let rhs_sorted = predicted_sort_var(pr, scan_sort);
             if let Some(jv) = merge_var.filter(|jv| rhs_sorted.as_ref() == Some(jv)) {
                 strategy = format!(

@@ -460,6 +460,51 @@ mod excluded_seed {
     }
 
     #[test]
+    fn capped_optional_keeps_rhs_order_under_row_budget() {
+        // With PSO, :k2 has the lower id but :x1 comes first in subject
+        // order. Compact indexes only have POS, so put :k1 first there
+        // and check the requested order even when the store declines it.
+        use sparq_core::store::{Perm, BUILT};
+        let pso = BUILT.contains(&Perm::Pso);
+        let mut ttl = String::from(
+            "@prefix : <http://ex/> .
+             :x1 :a :hub . :x2 :a :hub . :k2 a :Key .
+             :x1 :p :k1 . :x2 :p :k2 . :y1 :q :k1 . :y2 :q :k2 .
+             :k1 a :Key ; :payload 1 .",
+        );
+        if !pso {
+            ttl = ttl.replace(":k2 a :Key .", ":k1 a :Key . :k2 a :Key .");
+        }
+        for i in 1..=20 {
+            ttl.push_str(&format!("\n:k2 :payload {i} ."));
+        }
+        let left = "{ ?x :a :hub . ?x :p ?v . ?y :q ?v . FILTER(?v != :hub) }";
+        let body = format!("{{ {left} OPTIONAL {{ ?v :payload ?z . ?v a :Key }} }}");
+        let select = format!("PREFIX : <http://ex/> SELECT ?v ?z WHERE {body} LIMIT 1");
+        let ask = format!("PREFIX : <http://ex/> ASK {body}");
+        let budget = crate::QueryBudget {
+            max_rows: Some(16),
+            ..Default::default()
+        };
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let g = load(&ttl, "turtle").unwrap();
+            let (result, steps) = trace(|| crate::query_with_budget(&g, &select, &budget).unwrap());
+            assert_eq!(steps[0].requested, Some(0));
+            assert_eq!(
+                result.rows,
+                [vec![
+                    Some(oxrdf::NamedNode::new("http://ex/k1").unwrap().into()),
+                    Some(oxrdf::Literal::from(1).into())
+                ]]
+            );
+            assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
+            let plan = crate::explain(&g, &select).unwrap();
+            assert_eq!(plan.contains("merge join on ?x"), pso, "{plan}");
+            assert!(plan.contains("filter ?v != IRI id"), "{plan}");
+        }
+    }
+
+    #[test]
     fn capped_outer_bind_never_sees_later_keys() {
         let query = format!(
             "PREFIX : <http://ex/> SELECT ?v ?ok WHERE {{

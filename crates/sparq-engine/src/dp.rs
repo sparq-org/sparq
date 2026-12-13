@@ -152,7 +152,9 @@ pub(crate) fn active() -> Option<DpConfig> {
 /// Eligible connected BGPs use DPccp within that budget. With `id-filter-fastpath`,
 /// an excluded IRI anchoring a selective self-join can still lead to greedy GOO
 /// when no query budget is active and every step is estimated to favor an index
-/// bind join. The chosen join order preserves the result multiset.
+/// bind join. If a probe produces more rows than estimated, DPccp can reorder
+/// the full group before the next probe, retaining the scan filters. The chosen
+/// join order preserves the result multiset.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
 /// compatibility and explicit scoped-override semantics.

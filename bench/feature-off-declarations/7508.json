@@ -1,5 +1,5 @@
 {
   "pr": 7508,
   "date": "2026-12-12",
-  "reason": "The shared scan and bind join loops now borrow scan predicates. Filter splitting and its callers also changed in the default WebAssembly build. IRI exclusion and the selective self-join planner remain feature gated."
+  "reason": "Named graph columns now come from the inner scope. Shared code also changes scan projection and order, filter splitting and single-scan JSON eligibility. IRI exclusion and the selective self-join planner remain feature gated."
 }

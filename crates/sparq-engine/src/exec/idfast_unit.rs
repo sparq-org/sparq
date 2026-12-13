@@ -462,6 +462,37 @@ fn differential_unequal_literal_ids_take_exact_path() {
 }
 
 #[test]
+fn empty_named_graph_join_keeps_later_graph_bindings() {
+    // The first graph can stop at the exclusion, before it scans ?name.
+    let mut first = String::from("@prefix : <http://ex/> . :d :p :hub . :hub :name 'Paul' .");
+    for i in 0..10 {
+        first.push_str(&format!("\n:doc{i} :p :u{i} . :u{i} :name 'Other' ."));
+    }
+    let second = "@prefix : <http://ex/> . :d :p :hub, :ada . :ada :name 'Ada' .";
+    let group = "GRAPH ?g { ?d :p :hub . ?d :p ?v . ?v :name ?name . FILTER(?v != :hub) }";
+    let select = format!("PREFIX : <http://ex/> SELECT ?g ?name WHERE {{ {group} }}");
+    let ask = format!("PREFIX : <http://ex/> ASK {{ {group} FILTER(BOUND(?name)) }}");
+    for load in [Graph::load_str, Graph::load_str_compressed] {
+        for reverse in [false, true] {
+            let mut named = [("first", first.as_str()), ("second", second)];
+            if reverse {
+                named.reverse();
+            }
+            let mut g = Graph::new();
+            for (name, ttl) in named {
+                let graph_name = nn(&format!("http://ex/{name}"));
+                g.add_named(graph_name.into(), load(ttl, "turtle").unwrap()).unwrap();
+            }
+            assert_eq!(
+                crate::query(&g, &select).unwrap().rows,
+                [vec![Some(nn("http://ex/second").into()), Some(Literal::from("Ada").into())]]
+            );
+            assert!(crate::ask(&g, &ask).unwrap());
+        }
+    }
+}
+
+#[test]
 fn differential_end_to_end_q08_shape() {
     // A q08-like UNION-branch FILTER over IRI subject vars, run through the PUBLIC query
     // entry point (which installs the static analysis + fast path). The answer must be

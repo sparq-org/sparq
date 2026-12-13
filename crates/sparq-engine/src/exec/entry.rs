@@ -206,12 +206,19 @@ pub(super) fn single_pattern_scan_json_emit(
         GraphPattern::Project { inner, variables } => (Some(variables), inner),
         other => (None, other),
     };
+    // A plain join cannot stream through a single scan. Leave its patterns
+    // with the join planner instead of cloning them to split scan filters.
+    if matches!(inner, GraphPattern::Bgp { patterns } if patterns.len() != 1) {
+        return None;
+    }
     if !is_conjunctive(inner) {
         return None;
     }
     let mut patterns = Vec::new();
     let mut filters = Vec::new();
     flatten_conjunction(inner, &mut patterns, &mut filters);
+    #[cfg(test)]
+    lazy_scan_tests::COPIED_PATTERNS.set(patterns.len());
     if patterns.len() != 1 {
         return None;
     }
@@ -780,6 +787,7 @@ mod lazy_scan_tests {
         // Count input batches and rows handed to the serializer, including
         // rows that a pushed-down predicate will subsequently discard.
         pub(super) static INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+        pub(super) static COPIED_PATTERNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     const DUMP: &str = "SELECT ?s ?p ?o WHERE { ?s ?p ?o }";
@@ -793,6 +801,25 @@ mod lazy_scan_tests {
         })
         .unwrap();
         (body, INPUT.get().0)
+    }
+
+    #[test]
+    fn plain_json_join_skips_scan_planning_and_checks_both_repeats() {
+        let ttl = "@prefix : <http://ex/> .
+            :s :s :s ; :name 'S' . :a :a :b ; :name 'A' .
+            :z :p :z ; :name 'Z' . :d :p :p ; :name 'D' .";
+        let q = "PREFIX : <http://ex/> SELECT ?name WHERE { ?x ?x ?x . ?x :name ?name }";
+        for load in [Graph::load_str, Graph::load_str_compressed] {
+            let graph = load(ttl, "turtle").unwrap();
+            COPIED_PATTERNS.take();
+            stream(&graph, DUMP);
+            assert_eq!(COPIED_PATTERNS.take(), 1);
+            let (body, batches) = stream(&graph, q);
+            assert_eq!((COPIED_PATTERNS.take(), batches), (0, 0));
+            let expected = query(&graph, q).unwrap();
+            assert_eq!(expected.rows, [vec![Some(Literal::from("S").into())]]);
+            assert_eq!(body, crate::json::to_sparql_json(&expected));
+        }
     }
 
     #[test]

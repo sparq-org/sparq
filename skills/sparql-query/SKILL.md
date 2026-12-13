@@ -1155,10 +1155,10 @@ SPARQL Update `USING` identity behavior.
   reject an excluded IRI on scans of a shared variable. For example, after SIP
   binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
   the next creator join. The IRI must occur as a constant object in the group.
-  Capped ASK and LIMIT joins preserve the original seed scan and apply the
-  exclusion on later scans. The full FILTER still runs on survivors. Captured
-  bindings, strict numeric or temporal capacity checks and proof recording
-  disable this pushdown.
+  Capped ASK and LIMIT joins preserve the seed scan and the order of later
+  scans. They apply the exclusion only after the seed. The full FILTER
+  still runs on survivors. Captured bindings, strict numeric or temporal
+  capacity checks and proof recording disable this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation
   (bead `sq-7d3dj.30.4`; research/sp2bench-complex-shape-deficit.md §2.3). For `SELECT DISTINCT ?p`
   over a BGP / **UNION** of BGPs where `?p` is the **single** projected variable, the executor
@@ -1298,7 +1298,11 @@ SPARQL Update `USING` identity behavior.
   budgets. With `id-filter-fastpath`, an unbudgeted group can also use greedy
   index probes when the excluded IRI anchors a selective self-join and
   the estimated input to each successive join is small enough to probe the
-  next predicate range on one shared key. Cyclic groups use Leapfrog Triejoin.
+  next predicate range on one shared key. The executor checks the actual row
+  count before each probe. If it exceeds the estimate rounded up to a whole
+  row, DPccp can reorder the full group with the same exclusion and enumeration
+  budget.
+  Cyclic groups use Leapfrog Triejoin.
   DPhyp and interesting orders in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It

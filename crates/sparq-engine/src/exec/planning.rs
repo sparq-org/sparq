@@ -23,6 +23,20 @@ impl Prepared {
         rows.saturating_mul(8) < self.est
     }
 
+    /// Only range predicates need their column first. An IRI exclusion
+    /// works in any order. Preserve the ordinary merge or hash scan order,
+    /// since a capped parent can consume just the first few matches.
+    pub(crate) fn rhs_sort_col(
+        &self,
+        filter: Option<(usize, ScanCmp)>,
+        merge: Option<&Variable>,
+    ) -> Option<usize> {
+        match filter {
+            Some((pos, ScanCmp::Num(_) | ScanCmp::Temp(..))) => Some(pos),
+            _ => merge.and_then(|v| self.var_pos(v)),
+        }
+    }
+
     /// Canonical position (0=s, 1=p, 2=o) of `v` in this pattern, if present.
     #[inline]
     pub(crate) fn var_pos(&self, v: &Variable) -> Option<usize> {
@@ -385,6 +399,39 @@ pub(super) fn pattern_var_ndv(graph: &Graph, id_pat: &IdPattern, pos: usize, est
 // DPccp chooses the same tree for both executors. Only an unrestricted
 // top-level projection over a plain BGP can opt into indexed execution.
 
+/// The DP cost model can price a selective self-join like a full scan.
+/// Try greedy probes only if the excluded IRI anchors that self-join and
+/// each estimated input fits the bind threshold. Execution checks actual
+/// input sizes against these same estimates.
+#[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+pub(super) fn prefer_selective_probes(
+    graph: &Graph,
+    prepared: &[Prepared],
+    pat_filters: &[Option<(usize, ScanCmp)>],
+) -> bool {
+    let Some((_, ScanCmp::NotIri(id))) = pat_filters.iter().flatten().next() else {
+        return false;
+    };
+    if budget::active() || !(2..=crate::dp::MAX_PATTERNS).contains(&prepared.len()) {
+        return false;
+    }
+    let seed = goo_seed(prepared);
+    let anchor = &prepared[seed];
+    matches!(anchor.id_pat, [None, Some(_), Some(obj)] if obj == *id)
+        && prepared.iter().zip(pat_filters).any(|(p, filter)| {
+            matches!(filter, Some((2, ScanCmp::NotIri(_))))
+                && p.pos_vars[0] == anchor.pos_vars[0]
+                && p.id_pat[1] == anchor.id_pat[1]
+        })
+        && greedy_estimate(graph, prepared, seed, |p, rows, bound| {
+            let [Some(s), None, Some(o)] = &p.pos_vars else {
+                return false;
+            };
+            bound.contains_key(s) != bound.contains_key(o) && p.prefer_bind(rows.ceil() as usize)
+        })
+        .is_some()
+}
+
 /// Plans and evaluates a BGP with the DP enumerator, or returns `None` to fall back
 /// to greedy GOO (see `crate::dp::plan` for the fall-back conditions). The prepared
 /// patterns are assumed already satisfiable (the caller short-circuits an
@@ -400,33 +447,6 @@ pub(super) fn eval_bgp_dp(
     let n = prepared.len();
     if !(2..=crate::dp::MAX_PATTERNS).contains(&n) {
         return None;
-    }
-    // The DP cost model uses the smaller distinct count at a split.
-    // A selective anchor can then look as costly as a full join. If the
-    // only selective scan seeds a self-join (?s p <iri>, ?s p ?key),
-    // allow greedy only while each estimated intermediate is small
-    // enough to probe the next index on a single shared variable.
-    #[cfg(feature = "id-filter-fastpath")]
-    if let Some((_, ScanCmp::NotIri(id))) = pat_filters.iter().flatten().next() {
-        let seed = goo_seed(prepared);
-        let anchor = &prepared[seed];
-        if !budget::active()
-            && matches!(anchor.id_pat, [None, Some(_), Some(obj)] if obj == *id)
-            && prepared.iter().zip(pat_filters).any(|(p, filter)| {
-                matches!(filter, Some((2, ScanCmp::NotIri(_))))
-                    && p.pos_vars[0] == anchor.pos_vars[0]
-                    && p.id_pat[1] == anchor.id_pat[1]
-            })
-            && greedy_estimate(graph, prepared, seed, |p, rows, bound| {
-                let [Some(s), None, Some(o)] = &p.pos_vars else {
-                    return false;
-                };
-                bound.contains_key(s) != bound.contains_key(o) && p.prefer_bind(rows.ceil() as usize)
-            })
-            .is_some()
-        {
-            return None;
-        }
     }
     // Dense-index every variable; record its pattern bitmask and per-pattern
     // distinct-value estimate (the join-selectivity input the greedy planner uses).
@@ -627,8 +647,7 @@ pub(super) fn eval_join_tree(
             let right = eval_join_tree(graph, prepared, r, pat_filters);
             let result = join_bindings(left, right);
             #[cfg(all(test, feature = "id-filter-fastpath"))]
-            bind_join_run_grouping::MAX_DP_ROWS
-                .with(|max| max.set(max.get().max(result.rows.len())));
+            bind_join_run_grouping::observe_join_rows(result.rows.len());
             result
         }
     }
