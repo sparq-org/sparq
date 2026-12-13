@@ -2658,8 +2658,8 @@ impl PodStore {
     /// [`PodStore::materialize_odrl_permission_conditional`]: persist each ODRL
     /// **prohibition** covering the request's action and target as an unconditional ACP
     /// **deny** (`auth:effect auth:Deny` on `auth:Public`) that does not depend on who
-    /// triggered materialization. Until #6743 re-checks the party per request, a
-    /// party-scoped prohibition denies every session on the target. The deny
+    /// triggered materialization. Use [`PodStore::attach_odrl_policy`] instead
+    /// to check the party and constraints on each request. The stored deny
     /// **overrides** any allow for the same target and mode (deny-overrides). See
     /// [`odrl_bridge::materialize_prohibition_conditional`] for the full rationale.
     #[cfg(feature = "odrl-bridge")]
@@ -2836,12 +2836,10 @@ impl PodStore {
     /// (issue #6743), with the session's agent as party and its clock as request time.
     /// Every authorizing entry point (the reads, views and queries,
     /// [`PodStore::wac_allow`], [`PodStore::decide`], [`PodStore::decide_batch`],
-    /// [`PodStore::decide_create`] and every update) then grants `Read` where an attached
-    /// permission permits `odrl:read` through `decide`, on a graph that exists and that
-    /// the last static materialization covered, where the static decision is
-    /// authoritative and does not explicitly deny it, and refuses a mode some attached
-    /// prohibition applies to. See [`odrl_enforce`] for the action-to-mode mapping and the graphs it
-    /// never touches.
+    /// [`PodStore::decide_create`] and every update) checks applicable prohibitions.
+    /// Permissions can grant `Read`, `Write` and `Append` on eligible existing graphs
+    /// through `sparq_policy::decide`. See [`odrl_enforce`] for the action-to-mode mapping
+    /// and eligibility rules.
     ///
     /// The policy is trusted input from the embedding application, like the
     /// [`AccessProvenance`] and [`VerifiedCredentials`] channels: nothing a session writes
@@ -2856,11 +2854,20 @@ impl PodStore {
         self.odrl.attach(policy)
     }
 
-    /// Record `asset odrl:partOf collection` as evidence on every request the attached
-    /// policies evaluate, so a rule targeting the collection covers the asset.
+    /// Record trusted `asset odrl:partOf collection` evidence for attached policies.
+    /// A rule targeting the collection then covers the asset until the application
+    /// calls [`PodStore::remove_odrl_asset_membership`] or [`PodStore::detach_odrl_policies`].
     #[cfg(feature = "odrl-bridge")]
     pub fn add_odrl_asset_membership(&mut self, asset: impl Into<String>, collection: impl Into<String>) {
         self.odrl.add_asset_membership(asset.into(), collection.into());
+    }
+
+    /// Withdraw the `asset odrl:partOf collection` evidence recorded by
+    /// [`PodStore::add_odrl_asset_membership`]. The next request uses the remaining
+    /// memberships and the same attached policies. An absent edge is a no-op.
+    #[cfg(feature = "odrl-bridge")]
+    pub fn remove_odrl_asset_membership(&mut self, asset: &str, collection: &str) {
+        self.odrl.remove_asset_membership(asset, collection);
     }
 
     /// Detach every attached ODRL policy and its membership evidence.
