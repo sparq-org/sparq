@@ -27,12 +27,11 @@
 //!    chosen so that whenever the engine's own evaluator ([`equal_expr`]) would
 //!    return TRUE for a pair, the two keys are EQUAL. Per term class:
 //!    IRIs / blank nodes / unknown-datatype / ill-formed literals can only be
-//!    `=`-TRUE via term identity → keyed by dictionary id. Plain literals and
-//!    explicit `xsd:string` literals with the same value share a dictionary id,
-//!    which serves as their join key. Keyable numeric operands use canonicalised
-//!    `f64` bits (`-0.0` folded into `+0.0`), even for decimals excluded from
-//!    the comparison cache. Language-tagged literals use (lowercased tag, value)
-//!    and well-formed `xsd:boolean` literals use their parsed value. Rows
+//!    `=`-TRUE via term identity → keyed by dictionary id. Keyable numeric
+//!    operands use the same rounded image, even for decimals excluded from
+//!    the comparison cache. We key on canonicalised `f64` bits (`-0.0` folded into
+//!    `+0.0`); `xsd:string` by string value; language-tagged literals by
+//!    (lowercased tag, value); well-formed `xsd:boolean` by parsed value. Rows
 //!    with no provable key — local-vocab ids, RDF 1.2 triple terms,
 //!    value-comparable temporals (`xsd:dateTime`/`dateTimeStamp`/`date`, where
 //!    different lexicals can denote one instant), floats, NaN, invalid numeric
@@ -98,7 +97,6 @@ thread_local! {
 thread_local! {
     static SCANS: std::cell::RefCell<Option<Vec<IdPattern>>> = const { std::cell::RefCell::new(None) };
     static PEAK_ROWS: Cell<usize> = const { Cell::new(0) };
-    static LITERAL_KEY_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -392,12 +390,15 @@ fn expr_vars(e: &Expression, out: &mut FxHashSet<Variable>) {
 enum JKey {
     /// No provable key: pair via the exact evaluator against every opposite row.
     Hard,
-    /// Term identity is the only TRUE route (IRI, blank node, string, unknown/ill-formed
+    /// Term identity is the only TRUE route (IRI, blank node, unknown/ill-formed
     /// literal classes): the dictionary id.
     Term(Id),
     /// Canonicalised floating image for candidate selection. The residual
     /// FILTER rechecks numeric equality, including decimal collisions.
     Num(u64),
+    /// `xsd:string` (plain literals included — RDF 1.1 gives them this datatype):
+    /// the string VALUE, robust to any dictionary-level spelling split.
+    Str(String),
     /// Language-tagged literal: (lowercased tag, value) — tags compare
     /// case-insensitively.
     LangLit(String, String),
@@ -442,13 +443,6 @@ fn key_of(graph: &Graph, id: Id) -> JKey {
     match graph.dict().term_parts(id) {
         dict::TermParts::Iri { .. } | dict::TermParts::Blank(_) => JKey::Term(id),
         dict::TermParts::Triple(_) => JKey::Hard,
-        // Both components use this dictionary. Plain and explicit xsd:string
-        // literals intern to the same id, so skip per-row literal conversion.
-        dict::TermParts::Lit {
-            datatype,
-            lang: None,
-            ..
-        } if datatype == xsd::STRING.as_str() => JKey::Term(id),
         dict::TermParts::Lit { value, datatype, lang } => {
             literal_key(id, value, datatype, lang.map(|tag| dict::split_lang_dir(tag).0))
         }
@@ -462,11 +456,11 @@ fn numeric_key(value: f64) -> JKey {
 /// Shared by stored and constant literals after numeric and temporal handling.
 /// The evaluator compares the language tag independently of the base direction.
 fn literal_key(id: Id, value: &str, datatype: &str, lang: Option<&str>) -> JKey {
-    #[cfg(test)]
-    LITERAL_KEY_CALLS.set(LITERAL_KEY_CALLS.get() + 1);
-
     if let Some(tag) = lang {
         return JKey::LangLit(tag.to_ascii_lowercase(), value.to_string());
+    }
+    if datatype == xsd::STRING.as_str() {
+        return JKey::Str(value.to_string());
     }
     if datatype == xsd::BOOLEAN.as_str() {
         return match value {
@@ -601,7 +595,8 @@ pub(crate) fn literal_seed_plan<'a>(
         .lookup_lit(lit.value(), dt.as_str(), lit.language());
     match constant_key(id, lit) {
         JKey::Hard => return Ok(None),
-        JKey::Term(_) => plan.ids.push(id),
+        // Plain and explicit xsd:string share a dictionary representation.
+        JKey::Term(_) | JKey::Str(_) => plan.ids.push(id),
         JKey::Bool(b) => {
             for value in if b { ["true", "1"] } else { ["false", "0"] } {
                 plan.ids
@@ -692,7 +687,7 @@ pub(super) fn try_literal_seed(
 }
 
 /// Hash-joins two variable-disjoint relations on `left.?lv = right.?rv` under SPARQL
-/// VALUE-equality semantics: keyable rows go through a [`JKey`] hash table;
+/// VALUE-equality semantics: keyable rows go through an id-free [`JKey`] hash table;
 /// [`JKey::Hard`] rows are paired by the exact evaluator against every opposite row
 /// (today's semantics for exactly those rows). Emits `left ++ right` rows; the
 /// caller's residual FILTER pass performs the exact recheck on every emitted pair.
@@ -1781,28 +1776,11 @@ mod tests {
         // -0.0 folds into +0.0. Small integers like "0" are INLINE ids (never in the
         // dictionary): `numeric_value` decodes them directly, and the keys agree.
         assert_eq!(key_of(&g, id_of("-0.0")), key_of(&g, dict::INLINE_BASE));
-        // Stored strings and literal scan seeds reuse the same interned key.
-        let string = id_of("\"str\"");
-        LITERAL_KEY_CALLS.set(0);
-        assert_eq!(key_of(&g, string), JKey::Term(string));
-        assert_eq!(
-            LITERAL_KEY_CALLS.get(),
-            0,
-            "stored strings skip literal_key"
-        );
-        assert_eq!(
-            constant_key(string, &Literal::new_simple_literal("str")),
-            JKey::Term(string)
-        );
+        // Strings key by value, language-tagged by (lowercased tag, value).
+        assert_eq!(key_of(&g, id_of("\"str\"")), JKey::Str("str".to_string()));
         assert_eq!(key_of(&g, id_of("\"tag\"")), JKey::LangLit("en".to_string(), "tag".to_string()));
         // Well-formed booleans key by value: "true" and "1" agree.
-        LITERAL_KEY_CALLS.set(0);
         assert_eq!(key_of(&g, id_of("\"true\"")), JKey::Bool(true));
-        assert_eq!(
-            LITERAL_KEY_CALLS.get(),
-            1,
-            "stored booleans use literal_key"
-        );
         assert_eq!(key_of(&g, id_of("\"1\"^^<http://www.w3.org/2001/XMLSchema#boolean>")), JKey::Bool(true));
         // Value-comparable temporals are the Hard class.
         assert_eq!(key_of(&g, id_of("2020-01-01T00:00:00Z")), JKey::Hard);
