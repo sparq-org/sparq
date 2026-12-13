@@ -27,6 +27,7 @@
 //! (`owl:onProperties`), RDF 1.2 triple terms, and `owl:imports` targets (recorded, never
 //! dereferenced). Those are refused or reported, never guessed.
 
+use super::datatypes::DatatypeMap;
 use super::dl_profile::canonical_range;
 use super::model::{
     Annotation, AnnotationSubject, AnnotationTarget, AnnotationValue, Axiom, AxiomRecord,
@@ -110,7 +111,19 @@ type Result<T> = std::result::Result<T, ExtractError>;
 /// Returns an [`ExtractError`] naming the first triple or structure the mapping could not
 /// read; nothing is returned for a graph understood only in part.
 pub fn extract(dict: &Dict, triples: &[[Id; 3]]) -> Result<Ontology> {
-    let mut x = Extractor::new(dict, triples)?;
+    extract_with_datatype_map(dict, triples, DatatypeMap::Owl2)
+}
+
+/// As [`extract`], recognising datatypes of the selected map when inferring RDF entity kinds.
+///
+/// # Errors
+/// As [`extract`].
+pub fn extract_with_datatype_map(
+    dict: &Dict,
+    triples: &[[Id; 3]],
+    map: DatatypeMap,
+) -> Result<Ontology> {
+    let mut x = Extractor::new(dict, triples, map)?;
     x.declarations()?;
     x.infer_property_kinds()?;
     x.axioms()?;
@@ -127,6 +140,7 @@ enum PropKind {
 
 struct Extractor<'a> {
     dict: &'a Dict,
+    map: DatatypeMap,
     v: Vocab,
     /// Distinct triples, in first-occurrence order.
     triples: Vec<[Id; 3]>,
@@ -173,7 +187,7 @@ struct Extractor<'a> {
 }
 
 impl<'a> Extractor<'a> {
-    fn new(dict: &'a Dict, input: &[[Id; 3]]) -> Result<Extractor<'a>> {
+    fn new(dict: &'a Dict, input: &[[Id; 3]], map: DatatypeMap) -> Result<Extractor<'a>> {
         let v = Vocab::intern(dict);
         let mut seen: FxHashMap<[Id; 3], usize> = FxHashMap::default();
         let mut triples = Vec::new();
@@ -201,6 +215,7 @@ impl<'a> Extractor<'a> {
         let n = triples.len();
         let mut x = Extractor {
             dict,
+            map,
             v,
             triples,
             original,
@@ -330,7 +345,7 @@ impl<'a> Extractor<'a> {
     }
 
     fn is_builtin_datatype(&self, id: Id) -> bool {
-        iri_of(self.dict, id).is_some_and(|iri| super::datatypes::is_datatype_map_iri(&iri))
+        iri_of(self.dict, id).is_some_and(|iri| self.map.builtin(&iri).is_some())
     }
 
     fn is_known_datatype(&self, id: Id) -> bool {

@@ -62,7 +62,11 @@ impl Score {
         );
         assert!(!manifests.is_empty(), "No manifest in {}", file.display());
         for manifest in manifests {
-            for include in view.objects(&manifest, &format!("{MF}include")) {
+            let includes = view.objects(&manifest, &format!("{MF}include"));
+            for include in includes
+                .into_iter()
+                .flat_map(|term| view.list_strict(&term).unwrap_or_else(|| vec![term]))
+            {
                 let next = path(&include).expect("local include");
                 let subgroup = if next.file_name().is_some_and(|n| n == "manifest.ttl")
                     && next.parent() != file.parent()
@@ -114,13 +118,7 @@ impl Score {
             }
         }
     }
-    pub fn finish(
-        &self,
-        expected_total: usize,
-        pass_floor: usize,
-        fail_ceiling: usize,
-        skip_ceiling: usize,
-    ) {
+    pub fn report(&self) -> [usize; 3] {
         let mut total = [0; 3];
         for (group, counts) in &self.counts {
             println!(
@@ -135,24 +133,29 @@ impl Score {
             "TOTAL: pass={} fail={} skip={}",
             total[0], total[1], total[2]
         );
-        assert_eq!(
-            total.iter().sum::<usize>(),
-            expected_total,
-            "Manifest census changed"
-        );
-        println!("CENSUS_COMPLETE {expected_total}");
-        assert!(
-            total[0] >= pass_floor,
-            "Pass count below floor {pass_floor}"
-        );
-        assert!(
-            total[1] <= fail_ceiling,
-            "Failure count above ceiling {fail_ceiling}"
-        );
-        assert!(
-            total[2] <= skip_ceiling,
-            "Skip count above ceiling {skip_ceiling}"
-        );
+        total
+    }
+
+    /// CI supplies the expected total, pass floor, failure ceiling and skip ceiling.
+    /// EARL mode reports the census of the selected manifest.
+    pub fn finish(&self, ratchet: Option<[usize; 4]>) {
+        let count = Self::check_census(self.report(), ratchet);
+        if ratchet.is_none() {
+            println!("CENSUS_COMPLETE {count}");
+        }
+    }
+
+    pub fn check_census(total: [usize; 3], ratchet: Option<[usize; 4]>) -> usize {
+        let count = total.iter().sum::<usize>();
+        if let Some([expected_total, pass_floor, fail_ceiling, skip_ceiling]) = ratchet {
+            assert_eq!(count, expected_total, "Manifest census changed");
+            assert!(total[0] >= pass_floor, "Pass count below floor {pass_floor}");
+            assert!(total[1] <= fail_ceiling, "Failure count above ceiling {fail_ceiling}");
+            assert!(total[2] <= skip_ceiling, "Skip count above ceiling {skip_ceiling}");
+        } else {
+            assert!(count > 0, "Empty report census");
+        }
+        count
     }
 }
 pub fn triples(graph: &Graph) -> Vec<Triple> {

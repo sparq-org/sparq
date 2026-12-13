@@ -18,7 +18,7 @@
 
 use crate::{vocab, GeoError};
 use geo::MapCoords;
-use geo_types::{Coord, Geometry};
+use geo_types::{Coord, Geometry, GeometryCollection};
 use wkt::{ToWkt, TryFromWkt};
 
 /// The coordinate reference system of a wktLiteral.
@@ -80,11 +80,16 @@ pub(crate) fn swap_xy(g: Geometry<f64>) -> Geometry<f64> {
 /// Parses a `geo:wktLiteral` LEXICAL FORM (the literal's string value, without
 /// the `^^geo:wktLiteral` datatype): an optional `<CRS-IRI>` prefix, then WKT.
 ///
+/// An empty or whitespace-only lexical form is an empty geometry collection
+/// in CRS84 (GeoSPARQL Requirement 13).
 /// Empty geometries parse to geo-types' empty representations (`POINT EMPTY`
 /// becomes an empty `MultiPoint` — geo-types has no empty point); they have no
 /// bounding box and are skipped by the [`GeoIndex`](crate::GeoIndex).
 pub fn parse_wkt_literal(lex: &str) -> Result<GeoGeometry, GeoError> {
     let s = lex.trim_start();
+    if s.is_empty() {
+        return Ok(GeoGeometry::empty());
+    }
     let (crs, body) = if let Some(rest) = s.strip_prefix('<') {
         let end = rest
             .find('>')
@@ -125,6 +130,10 @@ impl GeoGeometry {
     /// A geometry in the default CRS84.
     pub fn new(geometry: Geometry<f64>) -> GeoGeometry {
         GeoGeometry { crs: Crs::Crs84, geometry }
+    }
+
+    pub(crate) fn empty() -> Self {
+        Self::new(Geometry::GeometryCollection(GeometryCollection(Vec::new())))
     }
 
     /// Serialises back to the wktLiteral lexical form. CRS84 (the default) is

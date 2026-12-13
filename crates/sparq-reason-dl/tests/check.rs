@@ -16,7 +16,7 @@ use sparq_core::Graph;
 use sparq_reason_dl::check::{
     Branch, ConsistencyVerdict, DirectChecker, EntailmentVerdict, UnknownReason,
 };
-use sparq_reason_dl::tableau::Budget;
+use sparq_reason_dl::tableau::{Budget, ExhaustedBudget};
 
 const PRE: &str = r#"
     @prefix : <http://ex/> .
@@ -52,16 +52,23 @@ fn check(body: &str) -> (ConsistencyVerdict, Branch) {
     (out.verdict, out.branch)
 }
 
+// Exercise root and rule exhaustion independently.
+const NO_ROOTS: Budget = Budget {
+    max_nodes: 0,
+    max_rule_applications: 0,
+};
+const NO_RULES: Budget = Budget {
+    max_nodes: 1,
+    max_rule_applications: 0,
+};
+
 /// Same dispatch, but with a tableau budget so starved that the sq-pbz04.4.8 fall-through
 /// can never supply a verdict — so what comes back is exactly the OWNING profile branch's
 /// own outcome. This is how the guard tests below keep asserting the guard itself (rule 2
 /// of the fall-through: an abstaining tableau returns the owner's outcome UNCHANGED).
 fn check_starved(body: &str) -> (ConsistencyVerdict, Branch) {
     let (mut dict, triples) = parse(body);
-    let starved = DirectChecker::with_budget(Budget {
-        max_nodes: 1,
-        max_rule_applications: 0,
-    });
+    let starved = DirectChecker::with_budget(NO_ROOTS);
     let out = starved.consistency(&mut dict, &triples);
     (out.verdict, out.branch)
 }
@@ -531,20 +538,166 @@ fn alch_branch_consistent_and_inconsistent() {
 }
 
 #[test]
+fn alch_backjumps_across_independent_successors() {
+    // #4725, in the reported axiom order.
+    let premise = r#"
+        [ owl:onProperty :r ; owl:someValuesFrom owl:Thing ] rdfs:subClassOf
+            [ owl:complementOf [ owl:onProperty :r ; owl:allValuesFrom :C2 ] ] .
+        [ owl:onProperty :r ; owl:allValuesFrom :C1 ] rdfs:subClassOf
+            [ owl:onProperty :r ; owl:someValuesFrom owl:Thing ] .
+        [ owl:unionOf ( [ owl:onProperty :r ; owl:allValuesFrom owl:Thing ] :C1 ) ]
+            rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :C2 ] .
+    "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
+fn alch_negative_superclass_and_disjointness_allow_an_edgeless_model() {
+    let premise = r#"
+        [ owl:onProperty :r ; owl:someValuesFrom :B ]
+            rdfs:subClassOf [ owl:complementOf :B ] .
+        :B owl:disjointWith :A .
+        [ owl:onProperty :s ; owl:someValuesFrom :C ]
+            owl:equivalentClass [ owl:onProperty :r ; owl:someValuesFrom :B ] .
+        [ owl:complementOf :B ] rdfs:subClassOf [ owl:intersectionOf (
+            :C [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :s ; owl:someValuesFrom :A ] ]
+        ) ] .
+        [ owl:onProperty :s ; owl:someValuesFrom :C ] rdfs:subClassOf
+            [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :s ; owl:allValuesFrom :A ] ] .
+    "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!("{premise} :a a :B, [ owl:onProperty :r ; owl:someValuesFrom :B ] .");
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
+fn alch_domain_allows_the_witness_free_arm() {
+    let successors = (1..=4)
+        .map(|i| {
+            format!(
+                "[ owl:onProperty :s ; owl:someValuesFrom [ owl:intersectionOf ( :X :P{i} ) ] ]"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let premise = format!(
+        ":X rdfs:subClassOf [ owl:unionOf ( {successors} ) ] .\n\
+         :s a owl:ObjectProperty ; rdfs:domain [ owl:complementOf :Y ] .\n\
+         :Z rdfs:subClassOf [ owl:unionOf ( :X :Y ) ] . :a a :Z ."
+    );
+    let bounded = |depth: usize| {
+        let bound = (0..depth).fold("owl:Nothing".to_owned(), |inner, _| {
+            format!("[ owl:onProperty :s ; owl:allValuesFrom {inner} ]")
+        });
+        format!("{premise} :a a {bound} .")
+    };
+    assert_eq!(
+        check(&bounded(7)),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!("{} :a a [ owl:complementOf :Y ] .", bounded(3));
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
+fn alch_negated_superclass_applies_only_to_members() {
+    let premise = r#"
+        :Y rdfs:subClassOf [ owl:intersectionOf (
+            [ owl:onProperty :s ; owl:allValuesFrom :Y ]
+            [ owl:onProperty :r ; owl:someValuesFrom :X ]
+        ) ] .
+        [ owl:onProperty :s ; owl:someValuesFrom [ owl:complementOf :X ] ]
+            rdfs:subClassOf [ owl:complementOf :Y ] .
+        [ owl:onProperty :s ; owl:allValuesFrom :Z ]
+            rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :Y ] .
+        [ owl:onProperty :s ; owl:someValuesFrom :X ]
+            owl:equivalentClass [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :r ; owl:someValuesFrom :Y ] ] .
+    "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!(
+        "{premise} :s a owl:ObjectProperty . :a a :Y ; :s :b . :b a [ owl:complementOf :X ] ."
+    );
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+fn assert_alch_witness_only_when_forced(premise: &str, assertion: &str) {
+    let checker = DirectChecker::with_budget(Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    });
+    let one_root = |body| {
+        let (mut dict, triples) = parse(body);
+        let out = checker.consistency(&mut dict, &triples);
+        assert_eq!(out.branch, Branch::AlchTableau);
+        out.verdict
+    };
+    assert_eq!(one_root(premise), ConsistencyVerdict::Consistent);
+    let forced = format!("{premise} {assertion}");
+    assert_eq!(
+        one_root(&forced),
+        ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    assert_eq!(check(&forced).0, ConsistencyVerdict::Consistent);
+}
+
+#[test]
+fn alch_covering_equivalence_can_be_satisfied_at_the_root() {
+    let premise = r#"
+        :X rdfs:subClassOf [ owl:intersectionOf (
+            [ owl:onProperty :s ; owl:someValuesFrom :P ]
+            [ owl:onProperty :s ; owl:someValuesFrom :Q ]
+        ) ] .
+        :Z owl:equivalentClass [ owl:unionOf ( :X :Y ) ] .
+        :a a :Z .
+    "#;
+    assert_alch_witness_only_when_forced(premise, ":a a [ owl:complementOf :Y ] .");
+}
+
+#[test]
+fn alch_intersection_only_requires_witnesses_when_forced() {
+    let premise = r#"
+        :T rdfs:subClassOf [ owl:unionOf ( :A :B ) ] .
+        :A rdfs:subClassOf :T .
+        [ owl:intersectionOf ( :B :T ) ] rdfs:subClassOf [ owl:intersectionOf (
+            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :C ]
+            [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ]
+        ) ] .
+        :a a :T .
+    "#;
+    assert_alch_witness_only_when_forced(premise, ":a a :B .");
+}
+
+#[test]
 fn alch_budget_exhaustion_abstains() {
     let (mut dict, triples) = parse("[ owl:complementOf :A ] rdfs:subClassOf :B .");
-    let starved = DirectChecker::with_budget(Budget {
-        max_nodes: 1,
-        max_rule_applications: 0,
-    });
+    let starved = DirectChecker::with_budget(NO_RULES);
     let out = starved.consistency(&mut dict, &triples);
-    assert!(
-        matches!(
-            out.verdict,
-            ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(_))
-        ),
-        "expected ResourceBudget, got {:?}",
-        out.verdict
+    assert_eq!(
+        out.verdict,
+        ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(
+            ExhaustedBudget::RuleApplications
+        ))
     );
     assert_eq!(out.branch, Branch::AlchTableau);
 }
@@ -579,6 +732,47 @@ fn entailment_subclass_transitivity() {
     let (v, b) = entail(premise, ":C rdfs:subClassOf :A .");
     assert_eq!(v, EntailmentVerdict::NotEntailed);
     assert_eq!(b, Branch::AlchTableau);
+}
+
+#[test]
+fn entailment_through_unions_with_a_shared_superclass() {
+    // Both arms imply Gᵢ₊₁ directly or through an intermediate Hᵢ.
+    let check_chain = |inclusion: fn(usize, usize) -> String| {
+        let mut premise = String::new();
+        for i in (0..16).rev() {
+            let next = i + 1;
+            let x = inclusion(i, next);
+            premise.push_str(&format!(
+                "{x}\n:Y{i} rdfs:subClassOf :G{next} .\n\
+                 :G{i} rdfs:subClassOf [ owl:unionOf ( :X{i} :Y{i} ) ] .\n"
+            ));
+        }
+        let query = ":G0 rdfs:subClassOf :G16 .";
+        assert_eq!(
+            entail(&premise, query),
+            (EntailmentVerdict::Entailed, Branch::AlchTableau)
+        );
+        assert_eq!(
+            entail(&premise, ":G0 rdfs:subClassOf :G17 .").0,
+            EntailmentVerdict::NotEntailed
+        );
+        // Y8 can now witness G8 without forcing G9.
+        let gap = premise.replace(":Y8 rdfs:subClassOf :G9 .", "");
+        assert_eq!(
+            entail(&gap, query),
+            (EntailmentVerdict::NotEntailed, Branch::AlchTableau)
+        );
+    };
+    check_chain(|i, next| format!(":X{i} rdfs:subClassOf :G{next} ."));
+    check_chain(|i, next| {
+        format!(":H{i} rdfs:subClassOf :G{next} . :X{i} rdfs:subClassOf :H{i} .")
+    });
+    check_chain(|i, next| {
+        format!(
+            "[ owl:complementOf :G{next} ] rdfs:subClassOf [ owl:complementOf :H{i} ] .\n\
+             :X{i} rdfs:subClassOf :H{i} ."
+        )
+    });
 }
 
 #[test]
@@ -989,21 +1183,23 @@ fn entailment_premise_side_bnode_unaffected_skolemisation_stays() {
 // premise can exhaust it where the RL materializer decides in one pass. These tests pin BOTH
 // halves of the contract: the fallback RECOVERS a verdict the tableau abandoned, and it stays
 // fail-closed (keeping the honest `ResourceBudget` reason) whenever no profile branch can own
-// the question or a branch guard abstains. `STARVED` is a budget small enough that the tableau
-// cannot finish ANY of these refutations — the point is to reach the fallback deterministically,
-// not to model a realistic budget.
+// the question or a branch guard abstains. Each refutation needs one root and at least one
+// rule application, so we can exhaust each budget independently.
 // -------------------------------------------------------------------------------------------
 
-/// A budget so small every refutation below exhausts it (the fallback's trigger condition).
-const STARVED: Budget = Budget {
-    max_nodes: 1,
-    max_rule_applications: 1,
-};
-
-fn entail_starved(premise: &str, conclusion: &str) -> (EntailmentVerdict, Branch) {
-    let (mut dict, prem, concl) = parse_two(premise, conclusion);
-    let out = DirectChecker::with_budget(STARVED).entailment(&mut dict, &prem, &concl);
-    (out.verdict, out.branch)
+fn entail_starved(
+    premise: &str,
+    conclusion: &str,
+) -> [(ExhaustedBudget, EntailmentVerdict, Branch); 2] {
+    [
+        (NO_ROOTS, ExhaustedBudget::Nodes),
+        (NO_RULES, ExhaustedBudget::RuleApplications),
+    ]
+    .map(|(budget, reason)| {
+        let (mut dict, prem, concl) = parse_two(premise, conclusion);
+        let out = DirectChecker::with_budget(budget).entailment(&mut dict, &prem, &concl);
+        (reason, out.verdict, out.branch)
+    })
 }
 
 #[test]
@@ -1015,13 +1211,18 @@ fn entailment_budget_fallback_rl_recovers_entailed() {
     // is attributed to the branch that broke the tie, not to the tableau that gave up.
     let premise = ":A rdfs:subClassOf :B . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert_eq!(
-        v,
-        EntailmentVerdict::Entailed,
-        "the RL fallback must recover the verdict the starved tableau abandoned"
-    );
-    assert_eq!(b, Branch::RlMaterialization, "traceability: the fallback branch owns it");
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Entailed,
+            "RL recovery after {reason:?}"
+        );
+        assert_eq!(
+            b,
+            Branch::RlMaterialization,
+            "traceability: the fallback branch owns it"
+        );
+    }
     // Control: with the DEFAULT budget the tableau decides it itself and nothing is attributed
     // to a profile branch — the fallback is reached only through budget exhaustion.
     let (v_default, b_default) = entail(premise, conclusion);
@@ -1037,16 +1238,20 @@ fn entailment_budget_fallback_rl_recovers_not_entailed() {
     // entailed, recovered from a starved tableau.
     let premise = ":A rdfs:subClassOf :C .";
     let conclusion = ":A owl:disjointWith :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert_eq!(
-        v,
-        EntailmentVerdict::NotEntailed,
-        "the RL fallback must recover the negative verdict too"
-    );
-    assert_eq!(b, Branch::RlMaterialization);
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::NotEntailed,
+            "RL recovery after {reason:?}"
+        );
+        assert_eq!(b, Branch::RlMaterialization);
+    }
     // Same answer as the complete tableau at the default budget — the fallback agrees with the
     // branch it is standing in for, it does not invent a different verdict.
-    assert_eq!(entail(premise, conclusion).0, EntailmentVerdict::NotEntailed);
+    assert_eq!(
+        entail(premise, conclusion).0,
+        EntailmentVerdict::NotEntailed
+    );
 }
 
 #[test]
@@ -1057,13 +1262,17 @@ fn entailment_budget_fallback_keeps_resource_budget_when_out_of_profile() {
     // — a starved tableau is never rescued by a guess.
     let premise = "[ owl:complementOf :B ] rdfs:subClassOf :C . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(_))),
-        "out-of-profile refutation must keep the ResourceBudget abstention, got {:?}",
-        v
-    );
-    assert_eq!(b, Branch::AlchTableau, "the abstention is still the tableau's");
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(reason))
+        );
+        assert_eq!(
+            b,
+            Branch::AlchTableau,
+            "the abstention is still the tableau's"
+        );
+    }
 }
 
 #[test]
@@ -1075,14 +1284,14 @@ fn entailment_budget_fallback_respects_the_rl_divergence_guard() {
     // This is the guard discipline of the consistency branches applying unchanged.
     let premise = ":A rdfs:subClassOf :C . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(_))),
-        "the RL divergence guard must block a `Consistent`-derived NotEntailed, got {:?}",
-        v
-    );
-    assert!(!v.is_not_entailed());
-    assert_eq!(b, Branch::AlchTableau);
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(reason))
+        );
+        assert!(!v.is_not_entailed());
+        assert_eq!(b, Branch::AlchTableau);
+    }
     // The COMPLETE tableau does decide it (negatively) at the default budget — proof that the
     // abstention above is the guard being conservative, not the answer being unknowable.
     assert_eq!(entail(premise, conclusion).0, EntailmentVerdict::NotEntailed);

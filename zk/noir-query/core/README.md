@@ -18,6 +18,11 @@ by the constructors, not ABI witness types.
 Their private empty-storage marker makes opaque cells invalid as ABI witnesses.
 Construct them in constrained code; do not obtain them from hints.
 
+For terminal DISTINCT and REDUCED, `ops_core::released_set` checks both
+inclusions after converting blanks to release-local labels. The verifier
+checks uniqueness, order and any computed columns before acceptance.
+Internal DISTINCT still checks duplicate elimination in the circuit.
+
 Scan, join, DISTINCT, sameTerm, parameters and released terms use
 `TermCell::identity()`; blank nodes additionally compare credential scope.
 `enc()` stays for commitments; value consumers keep full key checks. The identity

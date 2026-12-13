@@ -29,9 +29,8 @@
 //                --query sort --parties 5 --scale 8 --json     # sq-bdbv
 //
 // The four cells: `aggregate` + `join` are single-round (deal → local op → open);
-// `shuffle` (AS-Waksman switches) + `sort` (Batcher compare-exchanges) are
-// MULTI-round — one `Swap` per network gate — so their `rounds` count is the
-// network's gate count, the per-switch/per-comparison wall-clock the bead asks for.
+// `shuffle` sends one message per AS-Waksman switch. `sort` sends one message
+// per Batcher comparator layer. Each message counts as one logical round.
 //
 // (Building the example wires the sibling `mpc_party` binary the driver spawns.)
 
@@ -218,8 +217,8 @@ fn run(
         }
         QueryClass::ObliviousSort => {
             let col: Vec<u64> = (0..scale as u64).map(|i| scale as u64 - i).collect();
-            let (opened, gates) = coord.sort(&mut dealer, &col)?;
-            (opened.iter().copied().sum(), gates)
+            let (opened, rounds) = coord.sort(&mut dealer, &col)?;
+            (opened.iter().copied().sum(), rounds)
         }
         QueryClass::HiddenBoundedPath => {
             // Unreachable from the CLI (no string maps to it); the analytic cost is

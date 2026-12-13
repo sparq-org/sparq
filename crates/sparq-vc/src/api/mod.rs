@@ -239,6 +239,7 @@ impl Service {
             .as_array()
             .map_or_else(|| vec![&proofs], |a| a.iter().collect());
         let plan = proofs::Plan::new(&proofs, purpose)?;
+        let domain = options.get("domain").map(model::domains).transpose()?;
         for index in plan.order {
             let proof = proofs[index];
             let vm = string(proof, "verificationMethod")?;
@@ -251,13 +252,18 @@ impl Service {
                     )?;
                 }
             }
-            for field in ["domain", "challenge"] {
-                if let Some(value) = options.get(field) {
-                    require(
-                        proof.get(field) == Some(value),
-                        "proof does not match requested options",
-                    )?;
-                }
+            if let Some(expected) = &domain {
+                let actual = proof.get("domain").map(model::domains).transpose()?;
+                require(
+                    actual.as_ref() == Some(expected),
+                    "proof does not match requested options",
+                )?;
+            }
+            if let Some(challenge) = options.get("challenge") {
+                require(
+                    proof.get("challenge") == Some(challenge),
+                    "proof does not match requested options",
+                )?;
             }
             let key = DidKeyResolver
                 .resolve_str(vm)
@@ -541,6 +547,8 @@ fn options(request: &Value, issue: bool, purpose: &str) -> Result<Value, ApiErro
                 !issue && value == &json!(["proof"]),
                 "only the proof check is supported",
             )?;
+        } else if field == "domain" {
+            model::domains(value)?;
         } else {
             require(value.is_string(), "option must be a string")?;
             match field.as_str() {
@@ -599,10 +607,13 @@ fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
         "unsupported proofPurpose",
     )?;
     let mut config = crate::ProofConfig::new(string(proof, "verificationMethod")?);
-    for field in ["created", "domain", "challenge"] {
+    for field in ["created", "challenge"] {
         if proof.get(field).is_some() {
             string(proof, field)?;
         }
+    }
+    if let Some(domain) = proof.get("domain") {
+        model::domains(domain)?;
     }
     config.created = proof
         .get("created")

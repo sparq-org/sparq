@@ -24,6 +24,11 @@
   features: "compact-index"
   test: true
 
+- name: "sparq-core (compact-index, mmap, dict-spill)"
+  crate: "sparq-core"
+  features: "compact-index,mmap,dict-spill"
+  test: true
+
 - name: "sparq-core (mmap, dict-spill)"
   crate: "sparq-core"
   features: "mmap,dict-spill"

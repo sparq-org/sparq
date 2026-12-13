@@ -101,7 +101,7 @@ pub(crate) fn prepare(input: &str, on_capacity: impl FnOnce(&str)) -> Result<Val
         request_digest: request.digest(),
         input_commitment: commitment,
         signature_mode: request.signature_mode().word(),
-        result: presentation.result.encode(&SuiteEncoder).map_err(err)?,
+        result: presentation.result.encode_for_plan(&plan).map_err(err)?,
     };
     let envelope = request.envelope_inputs().map_err(err)?;
     let public = Layout::new(&plan)

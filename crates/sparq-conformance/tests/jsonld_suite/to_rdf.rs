@@ -51,29 +51,13 @@ fn run(root: &Path, ingest: bool) -> Score {
         {
             parse_jsonld_dataset(&text, &base)
         } else {
-            let mut options = sparq_jsonld::JsonLdOptions::default();
-            options.base = Some(base);
-            options.rdf_direction = match e
-                .options
-                .get("rdfDirection")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some("i18n-datatype") => sparq_jsonld::RdfDirection::I18nDatatype,
-                Some("compound-literal") => sparq_jsonld::RdfDirection::CompoundLiteral,
-                _ => sparq_jsonld::RdfDirection::None,
-            };
-            if let Some(context) = &e.expand_context_path {
-                let parsed = std::fs::read_to_string(root.join(context))
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| sparq_jsonld::Json::parse(&text).map_err(|e| e.to_string()));
-                match parsed {
-                    Ok(context) => options.expand_context = Some(context),
-                    Err(why) => {
-                        s.fail(&e.id, format!("expandContext: {why}"));
-                        continue;
-                    }
+            let options = match native_options(root, e) {
+                Ok(options) => options,
+                Err(why) => {
+                    s.fail(&e.id, why);
+                    continue;
                 }
-            }
+            };
             let loader = super::remote::ManifestLoader::new(root, e);
             let outcome = sparq_jsonld::Json::parse(&text)
                 .map_err(|e| {
@@ -149,62 +133,47 @@ fn run(root: &Path, ingest: bool) -> Score {
     s
 }
 
+pub(super) fn native_options(
+    root: &Path,
+    e: &Entry,
+) -> Result<sparq_jsonld::JsonLdOptions, String> {
+    let mut options = sparq_jsonld::JsonLdOptions::default();
+    options.base = Some(doc_base(e));
+    options.rdf_direction = match e
+        .options
+        .get("rdfDirection")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("i18n-datatype") => sparq_jsonld::RdfDirection::I18nDatatype,
+        Some("compound-literal") => sparq_jsonld::RdfDirection::CompoundLiteral,
+        _ => sparq_jsonld::RdfDirection::None,
+    };
+    if let Some(context) = &e.expand_context_path {
+        let text = std::fs::read_to_string(root.join(context))
+            .map_err(|e| format!("expandContext: {e}"))?;
+        options.expand_context =
+            Some(sparq_jsonld::Json::parse(&text).map_err(|e| format!("expandContext: {e}"))?);
+    }
+    Ok(options)
+}
+
 /// Convert the native RDF model to the canonical dataset used by the W3C oracle.
 pub fn native_dataset(
     input: &sparq_jsonld::Json,
     options: &sparq_jsonld::JsonLdOptions,
     loader: &dyn sparq_jsonld::DocumentLoader,
 ) -> Result<oxrdf::Dataset, sparq_jsonld::JsonLdError> {
-    use sparq_jsonld::from_rdf::RdfTerm;
-    fn term(t: RdfTerm) -> oxrdf::Term {
-        match t {
-            RdfTerm::Iri(iri) => oxrdf::NamedNode::new_unchecked(iri).into(),
-            RdfTerm::BlankNode(id) => oxrdf::BlankNode::new_unchecked(id).into(),
-            RdfTerm::Literal {
-                lexical,
-                datatype,
-                language,
-            } => {
-                if let Some(lang) = language {
-                    oxrdf::Literal::new_language_tagged_literal_unchecked(lexical, lang).into()
-                } else if let Some(datatype) = datatype {
-                    oxrdf::Literal::new_typed_literal(
-                        lexical,
-                        oxrdf::NamedNode::new_unchecked(datatype),
-                    )
-                    .into()
-                } else {
-                    oxrdf::Literal::new_simple_literal(lexical).into()
-                }
-            }
-        }
-    }
     let quads = sparq_jsonld::to_rdf::to_rdf(input, options, loader)?;
     let mut dataset = oxrdf::Dataset::new();
     for q in quads {
-        let subject = match term(q.subject) {
-            oxrdf::Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-            oxrdf::Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-            _ => unreachable!(),
-        };
-        let oxrdf::Term::NamedNode(predicate) = term(q.predicate) else {
-            return Err(sparq_jsonld::JsonLdError::with_detail(
-                sparq_jsonld::JsonLdErrorCode::LoadingDocumentFailed,
-                "generalized RDF has no oxrdf dataset representation",
-            ));
-        };
-        let graph = match q.graph.map(term) {
-            None => oxrdf::GraphName::DefaultGraph,
-            Some(oxrdf::Term::NamedNode(n)) => oxrdf::GraphName::NamedNode(n),
-            Some(oxrdf::Term::BlankNode(b)) => oxrdf::GraphName::BlankNode(b),
-            _ => unreachable!(),
-        };
-        let quad = oxrdf::Quad::new(subject, predicate, term(q.object), graph);
-        dataset.insert(&quad);
+        dataset.insert(&quad::as_ox_quad(q)?);
     }
     dataset.canonicalize(oxrdf::dataset::CanonicalizationAlgorithm::Unstable);
     Ok(dataset)
 }
+
+#[path = "quad.rs"]
+pub(super) mod quad;
 
 #[test]
 fn ingest_uses_shipping_parser_and_counts_every_entry() {

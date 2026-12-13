@@ -257,6 +257,18 @@ pub trait SparqClient: Send + Sync {
         let _ = (iri, parent, trash_member, fields);
         Err(SparqError::Unsupported)
     }
+    /// Exchange a whole LWS tree and its history in one commit. A purge also
+    /// marks every unreferenced key for recovery in that commit and returns
+    /// the retired keys for immediate reclamation.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        let _ = (tree, op);
+        Err(SparqError::Unsupported)
+    }
     /// Atomically restore to an absent target below an existing parent.
     async fn restore_from_trash(
         &self,
@@ -442,6 +454,19 @@ pub trait SparqClient: Send + Sync {
         meta: ResourceMeta,
     ) -> Result<(), SparqError>;
 
+    /// Commit a new child record and containment together only if the parent exists
+    /// and the child is absent. A missing parent returns [`SparqError::NotFound`].
+    /// An existing parent with an occupied child returns `false`. The default refuses.
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        let _ = (container, child, meta);
+        Err(SparqError::Unsupported)
+    }
+
     /// Commit a child record and containment together, reporting the replaced record when supported.
     ///
     /// The default calls `create_child` and returns `None` without reading the previous record.
@@ -477,7 +502,9 @@ pub trait SparqClient: Send + Sync {
 
     /// Replace an exactly matching appended snapshot with already-stored merged
     /// bytes. Retain its validators and type, switch the key and clear the chain
-    /// in one index step. A changed or missing target returns `false`.
+    /// in one index step. Record the previous key for
+    /// [`fold_successor`](Self::fold_successor) in the same step.
+    /// A changed or missing target returns `false`.
     /// The default refuses without changing anything.
     async fn fold_appends(
         &self,
@@ -487,6 +514,18 @@ pub trait SparqClient: Send + Sync {
     ) -> Result<bool, SparqError> {
         let _ = (iri, expected, blob_key);
         Err(SparqError::Unsupported)
+    }
+
+    /// Return the current blob key if a fold at this IRI directly replaced
+    /// `previous_key`. Inserts preserve this record, and replacement or deletion
+    /// clears it. The default reports no known successor.
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        let _ = (iri, previous_key);
+        Ok(None)
     }
 
     /// Publish already-stored insert bytes together with a fresh sequence and
@@ -766,6 +805,7 @@ fn is_append_directory(iri: &str) -> bool {
 #[derive(Default)]
 struct Index {
     meta: Meta,
+    fold_predecessors: HashMap<String, String>,
     versions: HashMap<String, VersionEntry>,
     trash: HashMap<String, TrashEntry>,
     version_order: u64,
@@ -779,6 +819,24 @@ struct Index {
 }
 
 impl Index {
+    fn replace_meta(&mut self, iri: &str, meta: ResourceMeta) -> Option<ResourceMeta> {
+        self.fold_predecessors.remove(iri);
+        self.meta.insert(iri.to_owned(), meta)
+    }
+
+    fn remove_meta(&mut self, iri: &str) -> Option<ResourceMeta> {
+        self.fold_predecessors.remove(iri);
+        self.meta.remove(iri)
+    }
+
+    fn begin_reclaim(&mut self, key: &str) -> bool {
+        if self.meta.values().any(|m| m.blob_key == key) {
+            return false;
+        }
+        self.reclaiming.insert(key.to_owned());
+        true
+    }
+
     fn rekey_versions(&mut self, from: &str, to: &str) {
         let prefix = super::history::version_dir(from);
         let entries: Vec<_> = self
@@ -787,18 +845,23 @@ impl Index {
             .filter(|v| v.member.starts_with(&prefix))
             .cloned()
             .collect();
-        for mut entry in entries {
-            self.remove_history(&entry.member);
-            entry.member = super::history::rekey_member(&entry.member, to);
-            entry.original = to.to_string();
-            if let Some(at) = entry.meta.last_modified {
-                self.version_times
-                    .insert((at, entry.order, entry.member.clone()));
-            }
-            self.meta.insert(entry.member.clone(), entry.meta.clone());
-            self.versions.insert(entry.member.clone(), entry);
+        for entry in entries {
+            self.rekey_version(entry, to);
         }
     }
+
+    fn rekey_version(&mut self, mut entry: VersionEntry, to: &str) {
+        self.remove_history(&entry.member);
+        entry.member = super::history::rekey_member(&entry.member, to);
+        entry.original = to.to_string();
+        if let Some(at) = entry.meta.last_modified {
+            self.version_times
+                .insert((at, entry.order, entry.member.clone()));
+        }
+        self.replace_meta(&entry.member, entry.meta.clone());
+        self.versions.insert(entry.member.clone(), entry);
+    }
+
     fn remove_history(&mut self, member: &str) {
         if let Some(v) = self.versions.remove(member) {
             if let Some(at) = v.meta.last_modified {
@@ -810,11 +873,41 @@ impl Index {
             self.trash_times
                 .remove(&(t.fields.trashed_at, member.to_string()));
         }
-        self.meta.remove(member);
+        self.remove_meta(member);
     }
 }
 
 impl InMemorySparqClient {
+    fn commit_child(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+        only_if_absent: bool,
+    ) -> Result<Option<ResourceMeta>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        // Keep both existence checks, the record, and containment under the same lock.
+        if !guard.meta.contains_key(container) {
+            return Err(SparqError::NotFound);
+        }
+        if only_if_absent {
+            if let Some(previous) = guard.meta.get(child) {
+                return Ok(Some(previous.clone()));
+            }
+        }
+        self.admit_resource(&guard, child)?;
+        let previous = guard.replace_meta(child, meta);
+        let entry = guard.children.entry(container.to_string()).or_default();
+        if !entry.iter().any(|c| c == child) {
+            entry.push(child.to_string());
+        }
+        Ok(previous)
+    }
+
     /// Build with the bounded default limits.
     pub fn new() -> Self {
         Self::default()
@@ -914,7 +1007,7 @@ impl InMemorySparqClient {
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
         self.admit_resource(&guard, iri)?;
-        guard.meta.insert(iri.to_string(), meta);
+        guard.replace_meta(iri, meta);
         Ok(())
     }
 }
@@ -965,7 +1058,7 @@ impl SparqClient for InMemorySparqClient {
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
         self.admit_resource(&guard, iri)?;
-        Ok(guard.meta.insert(iri.to_string(), meta))
+        Ok(guard.replace_meta(iri, meta))
     }
 
     async fn replace_meta_retaining(
@@ -1001,7 +1094,7 @@ impl SparqClient for InMemorySparqClient {
             }
             // No retained slot exists to exchange at a full index: keep only the new live state.
             if drop_count > versions.len() {
-                index.meta.insert(iri.to_string(), new_meta);
+                index.replace_meta(iri, new_meta);
                 return Ok(vec![meta.blob_key]);
             }
             for old in versions.into_iter().take(drop_count) {
@@ -1020,10 +1113,10 @@ impl SparqClient for InMemorySparqClient {
                     .version_times
                     .insert((at, v.order, member.to_string()));
             }
-            index.meta.insert(member.to_string(), v.meta.clone());
+            index.replace_meta(member, v.meta.clone());
             index.versions.insert(member.to_string(), v);
         }
-        index.meta.insert(iri.to_string(), new_meta);
+        index.replace_meta(iri, new_meta);
         Ok(pruned_keys)
     }
     async fn move_to_trash(
@@ -1038,13 +1131,13 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        let meta = index.meta.remove(iri).ok_or(SparqError::NotFound)?;
+        let meta = index.remove_meta(iri).ok_or(SparqError::NotFound)?;
         index.rekey_versions(iri, member);
         index.children.remove(iri);
         if let Some(children) = parent.and_then(|p| index.children.get_mut(p)) {
             children.retain(|c| c != iri);
         }
-        index.meta.insert(member.to_string(), meta.clone());
+        index.replace_meta(member, meta.clone());
         index
             .trash_times
             .insert((fields.trashed_at, member.to_string()));
@@ -1058,6 +1151,68 @@ impl SparqClient for InMemorySparqClient {
         );
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &super::history::Subtree,
+        op: super::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        use super::history::SubtreeOp;
+        let mut index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        let plan = tree.plan(
+            op,
+            index.trash.get(tree.member()),
+            |key| Ok(index.meta.get(key).cloned()),
+            |key| Ok(index.children.get(key).cloned().unwrap_or_default()),
+            index.versions.values(),
+        )?;
+        // Nothing fallible after validation. Each destination consumes exactly
+        // the ordinary content slot its source releases, even at the ceiling.
+        let mut retired = Vec::new();
+        for (from, to, meta) in plan.records {
+            index.remove_history(&from);
+            index.children.remove(&from);
+            if op == SubtreeOp::Purge {
+                retired.push(meta.blob_key);
+            } else {
+                index.replace_meta(&to, meta);
+            }
+        }
+        for (entry, to) in plan.versions {
+            if op == SubtreeOp::Purge {
+                index.remove_history(&entry.member);
+                retired.push(entry.meta.blob_key);
+            } else {
+                index.rekey_version(entry, &to);
+            }
+        }
+        if let Some(parent_meta) = plan.parent {
+            index.replace_meta(&tree.parent, parent_meta);
+            for (parent, child) in plan.edges {
+                index.children.entry(parent).or_default().push(child);
+            }
+            let root = &tree.entry.fields.original;
+            let siblings = index.children.entry(tree.parent.clone()).or_default();
+            if op == SubtreeOp::Trash {
+                siblings.retain(|iri| iri != root);
+                index
+                    .trash_times
+                    .insert((tree.entry.fields.trashed_at, tree.member().into()));
+                index.trash.insert(tree.member().into(), tree.entry.clone());
+            } else {
+                siblings.push(root.clone());
+            }
+        }
+        // Check surviving references (including holds) after all removals,
+        // while the purge still owns the index lock.
+        for key in &retired {
+            index.begin_reclaim(key);
+        }
+        Ok(retired)
+    }
     async fn restore_from_trash(
         &self,
         member: &str,
@@ -1069,7 +1224,10 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if index.meta.contains_key(target) || !index.meta.contains_key(parent) {
+        if member.ends_with('/')
+            || index.meta.contains_key(target)
+            || !index.meta.contains_key(parent)
+        {
             return Err(SparqError::Backend(
                 "Conflict: restore target or parent".into(),
             ));
@@ -1079,8 +1237,8 @@ impl SparqClient for InMemorySparqClient {
         index
             .trash_times
             .remove(&(t.fields.trashed_at, member.to_string()));
-        index.meta.remove(member);
-        index.meta.insert(target.to_string(), t.meta);
+        index.remove_meta(member);
+        index.replace_meta(target, t.meta);
         let children = index.children.entry(parent.to_string()).or_default();
         if !children.iter().any(|c| c == target) {
             children.push(target.to_string());
@@ -1186,9 +1344,7 @@ impl SparqClient for InMemorySparqClient {
         let raised = stored.map_or(value, |t| t.max(value));
         if stored != Some(raised) {
             self.admit_resource(&guard, iri)?;
-            guard
-                .meta
-                .insert(iri.to_string(), marker_meta(&raised.to_string()));
+            guard.replace_meta(iri, marker_meta(&raised.to_string()));
         }
         Ok(raised)
     }
@@ -1217,7 +1373,27 @@ impl SparqClient for InMemorySparqClient {
             trash.meta = meta.clone();
         }
         index.meta.insert(iri.to_owned(), meta);
+        index
+            .fold_predecessors
+            .insert(iri.to_owned(), expected.blob_key.clone());
         Ok(true)
+    }
+
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let index = self
+            .inner
+            .lock()
+            .map_err(|_| SparqError::Backend("poisoned".into()))?;
+        Ok(index
+            .meta
+            .get(iri)
+            .filter(|_| index.fold_predecessors.get(iri).map(String::as_str) == Some(previous_key))
+            .map(|meta| meta.blob_key.clone()))
     }
 
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
@@ -1296,10 +1472,9 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if guard.meta.values().any(|m| m.blob_key == blob_key) {
+        if !guard.begin_reclaim(blob_key) {
             return Ok((false, false));
         }
-        guard.reclaiming.insert(blob_key.to_string());
         Ok((true, guard.meta.contains_key(&super::append_dir(blob_key))))
     }
 
@@ -1308,11 +1483,7 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if guard.meta.values().any(|m| m.blob_key == blob_key) {
-            return Ok(false);
-        }
-        guard.reclaiming.insert(blob_key.to_string());
-        Ok(true)
+        Ok(guard.begin_reclaim(blob_key))
     }
 
     async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {
@@ -1371,7 +1542,6 @@ impl SparqClient for InMemorySparqClient {
         }
         let key = guard.meta.get(iri).map(|meta| meta.blob_key.clone());
         guard.remove_history(iri);
-        guard.meta.remove(iri);
         guard.children.remove(iri);
         if let Some(parent) = parent {
             if let Some(children) = guard.children.get_mut(parent) {
@@ -1411,7 +1581,7 @@ impl SparqClient for InMemorySparqClient {
         }
         // Empty + present ⇒ drop the record AND its (empty) containment entry together — parity with
         // the live `DROP SILENT GRAPH`, so a re-created container at the same IRI inherits no stale set.
-        guard.meta.remove(iri);
+        guard.remove_meta(iri);
         guard.children.remove(iri);
         // ...and detach the parent edge in the SAME atomic step (folded in, per Finding 2), so there is
         // no window in which the container graph is gone but the parent still `ldp:contains` it.
@@ -1438,24 +1608,17 @@ impl SparqClient for InMemorySparqClient {
         child: &str,
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
-        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
-        let mut guard = self
-            .inner
-            .lock()
-            .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        // ONE atomic step under the single lock: verify the container exists, then commit BOTH the
-        // child's metadata AND the containment edge together. No window separates them, so there is
-        // nothing for a concurrent creator (or a failed-request compensation) to observe half-built.
-        if !guard.meta.contains_key(container) {
-            return Err(SparqError::NotFound);
-        }
-        self.admit_resource(&guard, child)?;
-        let previous = guard.meta.insert(child.to_string(), meta);
-        let entry = guard.children.entry(container.to_string()).or_default();
-        if !entry.iter().any(|c| c == child) {
-            entry.push(child.to_string());
-        }
-        Ok(previous)
+        self.commit_child(container, child, meta, false)
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        self.commit_child(container, child, meta, true)
+            .map(|previous| previous.is_none())
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
