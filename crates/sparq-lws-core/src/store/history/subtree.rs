@@ -168,6 +168,7 @@ impl Subtree {
         }
         let root = &self.entry.fields.original;
         let mut plan = Plan::default();
+        let changed_at = crate::clock::now();
         if !purge {
             let mut parent = meta(&self.parent)?.ok_or_else(conflict)?;
             if children(&self.parent)?.contains(root) != trash {
@@ -175,7 +176,7 @@ impl Subtree {
             }
             // The listing changed even if the process stops before the LWS
             // sidecar touch, or quota leaves no space for that write.
-            parent.last_modified = Some(crate::clock::now());
+            parent.last_modified = Some(changed_at);
             plan.parent = Some(parent);
         }
         let mut expected = HashMap::<&str, HashSet<&str>>::new();
@@ -203,8 +204,13 @@ impl Subtree {
                     return Err(conflict());
                 }
             }
-            plan.records
-                .push((from.clone(), to.clone(), node.meta.clone()));
+            let mut record = node.meta.clone();
+            if op == SubtreeOp::Restore {
+                // Each URL becomes live again and may have served other content
+                // in the meantime. Keep the content tag and retained dates.
+                record.last_modified = Some(changed_at);
+            }
+            plan.records.push((from.clone(), to.clone(), record));
             if let Some(sidecar) = &node.sidecar {
                 plan.records
                     .push((meta_key(from), meta_key(to), sidecar.clone()));

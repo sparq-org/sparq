@@ -1984,7 +1984,11 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
             .await
             .unwrap();
     }
+    let original_date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(123);
     for name in [PARENT, CHILD] {
+        let mut record = store.sparq.get_meta(name).await.unwrap();
+        record.last_modified = Some(original_date);
+        store.sparq.put_meta(name, record).await.unwrap();
         store
             .write(
                 &meta_key(name),
@@ -2086,6 +2090,20 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
                 (tree.member(), private.as_str())
             };
             assert_eq!(store.sparq.list_children(parent).await.unwrap(), [child]);
+            if op == SubtreeOp::Restore {
+                let committed = store
+                    .sparq
+                    .get_meta(ROOT)
+                    .await
+                    .unwrap()
+                    .last_modified
+                    .unwrap();
+                assert!(committed > original_date);
+                for name in [parent, child] {
+                    let date = store.sparq.get_meta(name).await.unwrap().last_modified;
+                    assert_eq!(date, Some(if fail { original_date } else { committed }));
+                }
+            }
             assert_eq!(store.read(child).await.unwrap().body, "last");
             assert_eq!(store.read(&meta_key(child)).await.unwrap().body, CHILD);
             assert_eq!(store.read(&meta_key(parent)).await.unwrap().body, PARENT);

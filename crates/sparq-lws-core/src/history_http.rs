@@ -2,7 +2,7 @@
 use crate::{
     error::{ServerError, ServerResult},
     store::{
-        history::{self, TrashEntry, VersionEntry},
+        history::{self, TrashEntry, VersionEntry, HISTORY_SWEEP_TIMEOUT},
         sparql, Store,
     },
 };
@@ -717,7 +717,6 @@ pub(crate) async fn lws_handler<S: Store + 'static>(
 }
 
 const HISTORY_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-const HISTORY_SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const HISTORY_SWEEP_BATCH: usize = 64;
 
 /// Add the version-history link only on enabled data resources.

@@ -327,3 +327,85 @@ async fn interrupted_purge_memory() {
 async fn interrupted_purge_embedded() {
     interrupted_purge(|| crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
 }
+
+async fn slow_reclaim<S: SparqClient + Clone + 'static>(index: S) {
+    let (state, counters) = fixture(index.clone()).await;
+    let entry = trash(&state).await;
+    // Stop at the purge commit, leaving every blob awaiting deletion.
+    let tree = history::Subtree::retained(&state.store, entry)
+        .await
+        .unwrap();
+    index
+        .change_subtree(&tree, history::SubtreeOp::Purge)
+        .await
+        .unwrap();
+    let mut pending = index.reclaiming().await.unwrap();
+    pending.sort_unstable();
+    let slow = &pending[0];
+    let sweep = |limit| state.store.sweep_history(crate::clock::now(), limit);
+    for attempt in 0..3 {
+        let other = format!("{BASE}/other");
+        state
+            .store
+            .write(&other, Bytes::from_static(b"other"), "text/plain")
+            .await
+            .unwrap();
+        let member = state
+            .store
+            .trash_resource(
+                &other,
+                None,
+                history::TrashFields {
+                    original: other.clone(),
+                    trashed_at: std::time::UNIX_EPOCH,
+                    deleted_by: None,
+                    deleter_could_read: false,
+                },
+            )
+            .await
+            .unwrap();
+        let (entered, _resume) = counters.pause_next("blob.delete", slow);
+        let mut pass = std::pin::pin!(timeout(HISTORY_SWEEP_TIMEOUT, sweep(HISTORY_SWEEP_BATCH)));
+        tokio::select! {
+            result = &mut pass => panic!("missed pending key: {result:?}"),
+            result = entered => result.unwrap(),
+        }
+        assert!(state.store.trash_entry(&member).await.unwrap().is_none());
+        // Leave this delete blocked past the retry budget, within the worker deadline.
+        tokio::time::pause();
+        tokio::time::advance(HISTORY_SWEEP_TIMEOUT / 2).await;
+        let result = pass.await;
+        tokio::time::resume();
+        assert_eq!(result.expect("worker deadline").unwrap(), 1);
+        let remaining = index.reclaiming().await.unwrap();
+        if attempt == 0 {
+            // The first key used up the entire cleanup budget.
+            assert_eq!(remaining.len(), pending.len());
+            // With room for only one retry, start after the stalled key.
+            let (entered, _resume) = counters.pause_next("blob.delete", slow);
+            tokio::select! {
+                _ = entered => panic!("retried the slow key ahead of its neighbours"),
+                result = sweep(1) => assert_eq!(result.unwrap(), 0),
+            }
+            let remaining = index.reclaiming().await.unwrap();
+            assert_eq!(remaining.len(), pending.len() - 1);
+            assert!(remaining.contains(slow));
+            assert!(!remaining.contains(&pending[1]));
+        } else {
+            assert_eq!(remaining, std::slice::from_ref(slow));
+        }
+    }
+    assert_eq!(sweep(HISTORY_SWEEP_BATCH).await.unwrap(), 0);
+    assert!(index.reclaiming().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn slow_reclaim_memory() {
+    slow_reclaim(InMemorySparqClient::new()).await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn slow_reclaim_embedded() {
+    slow_reclaim(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+}

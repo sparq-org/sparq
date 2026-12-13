@@ -11,6 +11,9 @@ pub use subtree::{Subtree, SubtreeOp};
 pub const VERSIONS: &str = "urn:x-sparq-lws:versions/";
 pub const TRASH: &str = "urn:x-sparq-lws:trash/";
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const HISTORY_SWEEP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Retention settings shared by the store and the protocol adapters. Disabled by default.
 #[derive(Clone, Debug)]
 pub struct HistoryConfig {

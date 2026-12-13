@@ -1795,7 +1795,18 @@ async fn subtree_lifecycle<S: SparqClient + 'static>(index: S) {
     assert_eq!(headers["location"], format!("{BASE}/tree/"));
     assert!(h.trash_list().await.is_empty());
     assert_eq!(h.call("GET", leaf, &[], "").await.2, "second");
-    assert_eq!(h.call("GET", &linkset, &[], "").await.2, original);
+    // The server-managed modification date follows the restored live state.
+    let listing = h.call("GET", "/tree/nested/", &[], "").await.2;
+    let listing: Value = serde_json::from_slice(&listing).unwrap();
+    let modified = &listing["items"][0]["modified"];
+    assert!(modified.is_string());
+    let mut expected: Value = serde_json::from_slice(&original).unwrap();
+    expected["linkset"][0]["self"][0]["modified"] = json!([modified]);
+    let restored = h.call("GET", &linkset, &[], "").await.2;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&restored).unwrap(),
+        expected
+    );
     assert_eq!(h.versions_list(leaf).await, before);
     assert_eq!(
         h.call("GET", before[0].0.strip_prefix(BASE).unwrap(), &[], "")
@@ -1858,6 +1869,88 @@ async fn subtree_lifecycle_memory() {
 #[tokio::test]
 async fn subtree_lifecycle_embedded() {
     subtree_lifecycle(sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+}
+
+async fn subtree_restore_dates<S: SparqClient + Clone + 'static>(index: S) {
+    use std::time::{Duration, UNIX_EPOCH};
+    let h = Harness::new(true, index.clone(), true).await;
+    let container = "<https://www.w3.org/ns/lws#Container>; rel=\"type\"";
+    let text = ("content-type", "text/plain");
+    let note = "/tree/note";
+    let iri = format!("{BASE}{note}");
+    let create_and_trash = async |body: &str, seconds| {
+        assert_eq!(
+            h.call("POST", "/", &[("link", container), ("slug", "tree")], "")
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            h.call("POST", "/tree/", &[text, ("slug", "note")], body)
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        // Separate the two lifetimes at HTTP date precision without sleeping.
+        let mut meta = index.get_meta(&iri).await.unwrap();
+        meta.last_modified = Some(UNIX_EPOCH + Duration::from_secs(seconds));
+        index.put_meta(&iri, meta).await.unwrap();
+        let (status, headers, bytes) = h.call("GET", note, &[], "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, body);
+        assert_eq!(
+            h.call("DELETE", "/tree/", &[("depth", "infinity")], "")
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        headers
+    };
+    let first = create_and_trash("first", 1000).await;
+    let restore = json!({"restore": h.trash_list().await[0]}).to_string();
+    let replacement = create_and_trash("replacement", 2000).await;
+    assert_eq!(
+        h.call(
+            "POST",
+            h.trash(),
+            &[("content-type", "application/json")],
+            &restore
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    let since = replacement["last-modified"].to_str().unwrap();
+    let (status, headers, body) = h
+        .call("GET", note, &[("if-modified-since", since)], "")
+        .await;
+    let (put, _, _) = h
+        .call(
+            "PUT",
+            note,
+            &[text, ("if-unmodified-since", since)],
+            "stale",
+        )
+        .await;
+    assert_eq!(
+        (status, put),
+        (StatusCode::OK, StatusCode::PRECONDITION_FAILED)
+    );
+    assert_eq!(body, "first");
+    assert_eq!(headers["etag"], first["etag"]);
+    assert_ne!(headers["last-modified"], since);
+    assert_eq!(h.call("GET", note, &[], "").await.2, "first");
+}
+
+#[tokio::test]
+async fn subtree_restore_dates_memory() {
+    subtree_restore_dates(InMemorySparqClient::new()).await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn subtree_restore_dates_embedded() {
+    subtree_restore_dates(sparq_lws_core::store::EmbeddedSparqClient::in_memory().unwrap()).await;
 }
 
 async fn subtree_permissions_and_update<S: SparqClient + 'static>(index: S) {
@@ -2007,7 +2100,10 @@ async fn subtree_container_names<S: SparqClient + 'static>(index: S) {
     let h = Harness::new(true, index, true).await;
     let depth = ("depth", "infinity");
     let json = ("content-type", "application/json");
-    for (folder, nested) in [("dir.acl", "dir.acr"), ("dir.acr", "dir.acl")] {
+    for (folder, nested, excluded) in [
+        ("dir.acl", "dir.acr", "data.acl"),
+        ("dir.acr", "dir.acl", "data.acr"),
+    ] {
         let root = format!("/{folder}/");
         let dir = format!("{root}{nested}/");
         for (path, name) in [("/", folder), (root.as_str(), nested)] {
@@ -2039,9 +2135,35 @@ async fn subtree_container_names<S: SparqClient + 'static>(index: S) {
             h.call("POST", h.trash(), &[json], &restore).await.0,
             StatusCode::CREATED
         );
+        // The same suffix on a data document prevents the entire move.
+        let child = format!("{dir}{excluded}");
+        assert_eq!(
+            h.call(
+                "POST",
+                &dir,
+                &[("slug", excluded), ("content-type", "text/plain")],
+                "data"
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        let before = h.trash_list().await;
+        assert_eq!(
+            h.call("DELETE", &root, &[depth], "").await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(h.trash_list().await, before);
+        assert_eq!(h.call("GET", &root, &[], "").await.0, StatusCode::OK);
+        assert_eq!(h.call("GET", &dir, &[], "").await.0, StatusCode::OK);
+        assert_eq!(h.call("GET", &child, &[], "").await.2, "data");
         assert_eq!(
             h.call("GET", &format!("{dir}note"), &[], "").await.2,
             "note"
+        );
+        assert_eq!(
+            h.call("DELETE", &child, &[], "").await.0,
+            StatusCode::NO_CONTENT
         );
         assert_eq!(
             h.call("DELETE", &root, &[depth], "").await.0,

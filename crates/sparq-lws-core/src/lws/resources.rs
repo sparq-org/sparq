@@ -7700,12 +7700,12 @@ mod tests {
         assert!(st.store.exists(&sub).await.unwrap());
     }
 
-    async fn subtree_delayed_touch<S: crate::store::SparqClient + 'static>(index: S) {
+    async fn subtree_delayed_touch<S: crate::store::SparqClient + Clone + 'static>(index: S) {
         use crate::lws::{route, LwsConfig};
         use crate::store::{history::HistoryConfig, BackendCounters, CountingBlobStore};
         let counters = BackendCounters::new();
         let blob = CountingBlobStore::new(InMemoryBlobStore::new(), counters.clone());
-        let store = CompositeStore::new(index, blob)
+        let store = CompositeStore::new(index.clone(), blob)
             .with_history(HistoryConfig {
                 trash: true,
                 ..Default::default()
@@ -7723,6 +7723,20 @@ mod tests {
             assert_eq!(route(&st, req).await.status(), StatusCode::CREATED);
         }
         let tree = st.cfg.absolute("/tree/");
+        // Backdate both sources of the listing date and all listed members.
+        for suffix in ["", "note", "other"] {
+            let iri = format!("{tree}{suffix}");
+            let mut meta = index.get_meta(&iri).await.unwrap();
+            meta.last_modified = Some(UNIX_EPOCH + Duration::from_secs(1000));
+            index.put_meta(&iri, meta).await.unwrap();
+        }
+        let mut sidecar = st.resource_meta(&tree).await.unwrap();
+        sidecar.modified_ms = Some(1_000_000);
+        st.put_resource_meta(&tree, &sidecar).await.unwrap();
+        let cached = route(&st, request("GET", "/tree/", &[], "")).await;
+        let since = hdr(&cached, "last-modified");
+        assert_eq!(since, http_date(1000));
+        assert_eq!(json_of(cached).await["totalItems"], 2);
         let key = meta_key(&format!("{tree}note"));
         let blob = st.store.meta(&key).await.unwrap().unwrap().blob_key;
         let (entered, resume) = counters.pause_next("blob.delete", &blob);
@@ -7773,6 +7787,16 @@ mod tests {
             sibling
         );
         assert!(!st.store.exists(&format!("{tree}note")).await.unwrap());
+        let get = request("GET", "/tree/", &[("if-modified-since", &since)], "");
+        let listing = route(&st, get).await;
+        assert_eq!(listing.status(), StatusCode::OK);
+        let modified = index.get_meta(&tree).await.unwrap().last_modified.unwrap();
+        assert!(to_secs(epoch_ms(modified)) > 1000);
+        assert_eq!(
+            hdr(&listing, "last-modified"),
+            http_date(to_secs(epoch_ms(modified)))
+        );
+        assert_eq!(json_of(listing).await["totalItems"], 1);
     }
 
     #[tokio::test]

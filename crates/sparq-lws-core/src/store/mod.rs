@@ -57,6 +57,10 @@ use oxrdf::NamedNode;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     held: std::sync::atomic::AtomicBool,
+    /// Last reclaim attempted by the history worker, shared by all handles
+    /// to this backend. Only the pending markers need to survive a restart.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaim_cursor: std::sync::Mutex<String>,
     #[cfg(test)]
     released: tokio::sync::Notify,
 }
@@ -1145,6 +1149,39 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         }
     }
 
+    /// Retry a separate batch after expiry. Advance before waiting so even a
+    /// cancelled pass gives the next pending key a turn. The index retains a
+    /// claim until the blob and any append records are gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn retry_reclaims(&self, mut keys: Vec<String>, limit: usize) {
+        use tokio::time::{timeout_at, Instant};
+
+        let budget = history::HISTORY_SWEEP_TIMEOUT / 4;
+        let deadline = Instant::now() + budget;
+        // Neither index promises a stable order, and successful keys disappear.
+        keys.sort_unstable();
+        let cursor = || {
+            self.lifecycle
+                .reclaim_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let start = {
+            let last = cursor();
+            keys.partition_point(|key| *key <= *last)
+        };
+        keys.rotate_left(start);
+        for key in keys.iter().take(limit) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            cursor().clone_from(key);
+            let until = deadline.min(now + budget / 2);
+            let _ = timeout_at(until, self.reclaim_blob(key)).await;
+        }
+    }
+
     // A settled failure cannot publish another reference later. The index's reclaim
     // guard preserves a record that committed before an error reply, and any holds.
     // An unsettled commit may still publish the key, so its bytes must remain.
@@ -1497,10 +1534,6 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         self.delete(member, None).await
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
-        // A disconnected purge or timed-out pass may already have removed
-        // the last trash entry. Retry its claims even on an empty pass.
-        let pending = self.sparq.reclaiming().await.map_err(map_sparq)?;
-        self.reclaim_blobs(pending).await;
         let versions_before = now
             .checked_sub(self.history.versions_retention)
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -1525,6 +1558,13 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             }
             removed += 1;
         }
+        // A disconnected purge can leave claims even on an empty pass.
+        // Never make normal expiry wait behind a previous pass's cleanup.
+        let pending = self.sparq.reclaiming().await.map_err(map_sparq)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retry_reclaims(pending, limit).await;
+        #[cfg(target_arch = "wasm32")]
+        self.reclaim_blobs(pending).await;
         Ok(removed)
     }
 
