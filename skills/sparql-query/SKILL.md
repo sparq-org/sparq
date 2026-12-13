@@ -1197,9 +1197,13 @@ SPARQL Update `USING` identity behavior.
   only triples with object `<urn:target>` contribute to the set. The same rule applies to
   `<urn:source> ?p ?person` and to literal objects.
   Each pushdown caches sets by anchor, join positions and probe pattern, so UNION branches
-  with different constants get separate sets. For B keys and P distinct graph predicates,
-  the cache holds at most B × P predicate ids and B entries. It is dropped after the pushdown.
-  Non-predicate projections, pending updates and missing index orders use exact evaluation.
+  with different constants get separate sets. The evaluating thread retains a bounded number
+  of recent sets and snapshots of pending updates. Inserts add matching predicates. Deletes
+  trigger exact checks of affected blocks, including when a person leaves the anchor.
+  Changes to anchor membership also update incidence for existing edges. A cold cache,
+  a large overlay, or a new base after compaction or reopen rebuilds from live indexes.
+  No incidence data is written to disk. Non-predicate projections and missing index
+  orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is

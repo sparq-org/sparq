@@ -312,6 +312,18 @@ pub fn new() -> Graph                 // also: Graph::default()
 pub fn rebuild_filtered(self, retain: impl FnMut(Id) -> bool) -> (Dict, Vec<Id>)
 ```
 
+With the default-off `sparq-core/overlay-diff` feature, take
+`let before = g.store().overlay_snapshot();` before an update and
+`let after = g.store().overlay_snapshot();` afterwards.
+`after.changed_triples(&before)` returns `Some(iterator)` over canonical SPO triples
+whose presence changed, including retracted inserts and restored base rows.
+Check `g.store().contains(triple)` to determine current membership.
+Snapshots copy the net changes and hold no graph lock. Comparisons use dictionary
+IDs. Forks sharing a base can assign the same new ID to different terms, so
+resolve terms in each fork separately when comparing RDF values. On `None`
+(a different base, including after a rebuild or reopen), recompute derived data
+from the current graph.
+
 `sparq_core::Graph` — single-triple mutation from `oxrdf` terms (the ergonomic one-triple
 case over `apply_delta`; each position takes anything that converts into a `Term`:
 `NamedNode` / `Literal` / `BlankNode` / a `Term`). Set-valued (re-insert / absent-remove is a

@@ -71,6 +71,11 @@
   features: "spqcprm2,mmap"
   test: true
 
+- name: "sparq-core (overlay-diff)"
+  crate: "sparq-core"
+  features: "overlay-diff"
+  test: true
+
 # #4246: explicitly exercise the experimental deletion cache;
 # ordinary/core defaults remain feature-off. Includes ownership/invalidation tests.
 - name: "sparq-core (overlay-deleted-projections)"

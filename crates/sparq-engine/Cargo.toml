@@ -63,11 +63,9 @@ spqcprm2 = ["sparq-core/spqcprm2"]
 # scan over the anchor's id window), so a candidate P absent from that set is pruned by an
 # O(1) membership test instead of the block scan. RESULT-IDENTICAL: the set is exact, so it
 # only ever prunes a PROVABLY-EMPTY existence check; a P in the set still takes the exact
-# scan. Conservatively DECLINES on a graph with a pending update overlay (the derived set is
-# built against the base index only — incremental maintenance is out of scope). OPT-IN and
-# OFF by default: the default native build and the wasm bundle carry zero incidence code and
-# pull in ZERO new dependencies. [FABLE-5]
-cs-anchor-incidence = []
+# scan. Repair cached sets from net overlay changes and rebuild on a new base.
+# OFF by default, with no new dependencies.
+cs-anchor-incidence = ["sparq-core/overlay-diff"]
 # [FABLE-5] (sq-lk3aw.4) EXACT-candidate spatial pushdown: adds the
 # `SpatialProvider::candidates_exact` certification seam (`SpatialExactQuery`) and
 # teaches the spatial FILTER pushdown to (a) recognise the previously-unpushable

@@ -365,6 +365,11 @@ impl Overlay {
     }
 }
 
+#[cfg(feature = "overlay-diff")]
+mod overlay_diff;
+#[cfg(feature = "overlay-diff")]
+pub use overlay_diff::OverlaySnapshot;
+
 pub struct TripleStore {
     // Each permutation in its column order, sorted (so binary search on a bound prefix
     // is a plain lexicographic comparison of the leading columns) — owned or mmap'd.

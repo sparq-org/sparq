@@ -552,7 +552,7 @@ fn block_scan_anchor_driven_side_equivalence() {
 // pruned by an O(1) membership test instead of the clip+gallop block scan. The load-bearing
 // invariant is DISTINCT result-SET equivalence between the incidence-pruned path and the exact
 // block scan; these tests differentially verify that within one feature-ON binary via the
-// runtime toggle, plus the answer-safety corners (overlay invalidation, conditioned probes).
+// runtime toggle, plus the answer-safety corners (overlay maintenance, conditioned probes).
 #[cfg(feature = "cs-anchor-incidence")]
 mod incidence {
     use super::*;
@@ -714,50 +714,37 @@ mod incidence {
         }
     }
 
-    /// Answer-safety under a PENDING UPDATE overlay: after an INSERT that adds a NEW
-    /// predicate relating a person (one the base incidence set never saw), the incidence path
-    /// must DECLINE (base-index set could be stale) and fall back to the exact scan, so the new
-    /// predicate is correctly INCLUDED — identical to the exact path. The anchor is > 256 so the
-    /// BLOCK-SCAN path (where incidence lives) runs; the NON-VACUITY of the decline is asserted
-    /// by first confirming the SAME fixture builds a set on the base graph (no overlay).
     #[test]
-    fn overlay_invalidates_incidence() {
+    fn overlay_repairs_incidence_on_insert_and_last_delete() {
         let q = format!("SELECT DISTINCT ?predicate WHERE {{\n{Q09_BODY}\n}}");
-        // Base graph (no overlay), > 256 persons → block-scan path. Confirm the incidence set
-        // IS built here, so the later decline is genuinely caused by the overlay, not the shape.
-        let base = q09_dataset(300, 900);
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&base, &q);
-        let (base_built, _) = anchor_incidence_testing::stats();
-        assert!(base_built, "control: the incidence set must build on the base graph (no overlay)");
-
-        // Apply a SPARQL INSERT: a NEW predicate (ex:befriends) relating one person to another —
-        // a predicate the base-index incidence set never saw, so a stale base prune would
-        // WRONGLY drop it.
         let mut g = q09_dataset(300, 900);
-        sparq_engine::update_in_place(
-            &mut g,
-            "PREFIX ex: <http://example.org/>\n\
-             INSERT DATA { ex:p0 ex:befriends ex:p1 . }",
-        )
-        .expect("insert");
-        assert!(g.store().has_overlay(), "the INSERT must produce a delta overlay");
-
-        let (off, on) = incidence_on_off(&g, &q);
-        assert_eq!(off, on, "incidence path differs from exact under an update overlay");
-        let got: Vec<String> = on.iter().map(|r| r[0].clone().unwrap()).collect();
-        assert!(
-            got.contains(&"<http://example.org/befriends>".to_string()),
-            "the newly-inserted person-relating predicate must appear in the answer"
-        );
-
-        // The incidence prune must have DECLINED (no set built) because of the overlay.
-        anchor_incidence_testing::set_enabled(true);
-        anchor_incidence_testing::reset_stats();
-        let _ = table(&g, &q);
-        let (built, _) = anchor_incidence_testing::stats();
-        assert!(!built, "incidence must decline (not build a set) on a graph with an overlay");
+        // Leave a non-member witness so a stale positive would still cause
+        // an exact block scan. Check the pruning diagnostics as well as rows.
+        let change = |g: &mut Graph, verb: &str, triple: &str| {
+            sparq_engine::update_in_place(g, &format!("{PFX}{verb} DATA {{ {triple} }}")).unwrap();
+        };
+        change(&mut g, "INSERT", "ex:d0 ex:befriends ex:d1");
+        let check = |g: &Graph, present: bool| {
+            assert!(g.store().has_overlay());
+            anchor_incidence_testing::reset_stats();
+            let (exact, pruned) = incidence_on_off(g, &q);
+            assert_eq!(pruned, exact);
+            assert_eq!(
+                pruned.contains(&vec![Some("<http://example.org/befriends>".into())]),
+                present
+            );
+            let (built, skipped) = anchor_incidence_testing::stats();
+            assert!(built && skipped > 0);
+            skipped
+        };
+        let initial = check(&g, false);
+        change(&mut g, "INSERT", "ex:p0 ex:befriends ex:p1");
+        assert!(check(&g, true) < initial);
+        change(&mut g, "INSERT", "ex:p2 ex:befriends ex:p3");
+        change(&mut g, "DELETE", "ex:p0 ex:befriends ex:p1");
+        assert!(check(&g, true) < initial);
+        change(&mut g, "DELETE", "ex:p2 ex:befriends ex:p3");
+        assert_eq!(check(&g, false), initial);
     }
 
     /// Large enough to use the block scan. Each no-hit predicate touches an anchor member
@@ -829,8 +816,6 @@ mod incidence {
         let full_index = BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop);
         if full_index {
             assert!(exact_fired, "both runs must complete the block scan");
-        }
-        if full_index && !g.store().has_overlay() {
             assert!(built, "conditioned incidence must build");
             assert!(
                 skipped > 0,
@@ -906,7 +891,7 @@ mod incidence {
         let body = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
         assert_conditioned(&g, body, &["incomingHit"]);
         // Even a compact index has SPO for the exact scan. An overlay must
-        // expose both changes in that same subject range without using incidence.
+        // expose both changes in that same subject range.
         assert!(distinct_pushdown_testing::stats().0);
         sparq_engine::update_in_place(
             &mut g,
@@ -919,6 +904,38 @@ mod incidence {
         assert!(g.store().has_overlay());
         assert_conditioned(&g, body, &["incomingMiss"]);
         assert!(distinct_pushdown_testing::stats().0);
+    }
+
+    #[test]
+    fn changing_anchor_membership_repairs_existing_edges_in_both_directions() {
+        let mut g = conditioned_dataset();
+        let out = "?person rdf:type foaf:Person . ?person ?predicate ex:target";
+        let incoming = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        let check = |g: &Graph, active: bool| {
+            if active {
+                assert_conditioned(g, out, &["miss", "never"]);
+                assert_conditioned(g, incoming, &["incomingMiss", "incomingNever"]);
+            } else {
+                assert_conditioned(g, out, &["hit"]);
+                assert_conditioned(g, incoming, &["incomingHit"]);
+            }
+        };
+        check(&g, false);
+        let frozen = g.snapshot();
+        for (old, new) in [("p0", "outsider"), ("outsider", "p0")] {
+            sparq_engine::update_in_place(
+                &mut g,
+                &format!(
+                    "{PFX}DELETE DATA {{ ex:{old} a foaf:Person }}; \
+                     INSERT DATA {{ ex:{new} a foaf:Person }}"
+                ),
+            )
+            .unwrap();
+            check(&g, new == "outsider");
+            check(&frozen, false);
+            check(&g, new == "outsider");
+        }
+        assert!(!g.store().has_overlay());
     }
 
     #[test]

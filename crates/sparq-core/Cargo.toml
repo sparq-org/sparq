@@ -33,6 +33,8 @@ compact-index = []
 # Experimental lazy tombstone projections. OFF by default: cold
 # reads sort and allocate; forks copy retained projections. See the crate README.
 overlay-deleted-projections = []
+# Read-only comparison of net updates against the same immutable base.
+overlay-diff = []
 # Out-of-core querying: persist the indexes and memory-map them (native only).
 mmap = ["dep:memmap2", "dep:fs4", "dep:same-file", "dep:winapi-util", "dep:windows-sys"]
 # sq-wihld (survey §A1): OPT-IN per-block Bloom filters on the high-NDV

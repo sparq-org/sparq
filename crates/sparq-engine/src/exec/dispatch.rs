@@ -669,7 +669,7 @@ pub(super) fn try_distinct_pushdown(
     // (sq-jnb1e) Opt-in predicate-incidence cache: shared across branches so the two
     // q09 semijoins (subject- and object-join) each build their incidence set at most once.
     #[cfg(feature = "cs-anchor-incidence")]
-    let mut incidence_cache: IncidenceCache = FxHashMap::default();
+    let mut incidence_cache = IncidenceCache::default();
 
     for branch in &branches {
         match branch_distinct_values(
@@ -1072,12 +1072,8 @@ pub(super) fn cached_anchor_ids(
     Some(set)
 }
 
-/// Anchor pattern and join position, probe join position and optional bound id.
-/// For a predicate projection the probe join position determines the remaining
-/// subject or object slot, so the last two fields distinguish both position and id.
 #[cfg(feature = "cs-anchor-incidence")]
-pub(super) type IncidenceCache =
-    FxHashMap<(IdPattern, usize, usize, Option<Id>), Option<FxHashSet<Id>>>;
+use anchor_incidence::IncidenceCache;
 
 /// (sq-jnb1e) The set of predicates that relate ANY anchor member at the probe's
 /// canonical join position `probe_jpos` (0=subject or 2=object) — a characteristic-set-style
@@ -1086,16 +1082,13 @@ pub(super) type IncidenceCache =
 /// form a contiguous range. Checking actual anchor membership within it gives exactly
 /// `{ predicate(t) : t matches probe_ip and t[probe_jpos] ∈ anchor }`.
 ///
-/// SOUNDNESS. This set is EXACT on the base index: a predicate P is in it iff a matching triple
+/// SOUNDNESS. This set is EXACT on the merged index: a predicate P is in it iff a matching triple
 /// uses P with an anchor member at `probe_jpos`, i.e. iff the (anchor ⋈ probe-on-P) branch is
 /// non-empty. So `P ∉ set` ⇒ that branch contributes no solution ⇒ P can be pruned WITHOUT
 /// scanning P's block, and `P ∈ set` still takes the exact per-block scan. Pruning only
 /// provably-empty checks makes the DISTINCT answer identical to the block-scan path.
 ///
 /// Returns `None` (caller keeps the exact block scan for every P) when:
-/// * the graph carries a pending-update overlay — the derived set is built against the base
-///   index only, and incremental maintenance is out of scope, so we DECLINE conservatively
-///   rather than risk a stale prune;
 /// * `probe_jpos` is the predicate slot (1) — a predicate never joins to the anchor here;
 /// * no permutation sorted by `probe_jpos` is built (e.g. the compact wasm index);
 /// * the scan exceeds the query budget.
@@ -1106,13 +1099,6 @@ pub(super) fn anchor_probe_incidence(
     probe_jpos: usize,
     probe_ip: &IdPattern,
 ) -> Option<FxHashSet<Id>> {
-    // Conservative invalidation: a delta-overlay means the base-index incidence may be stale
-    // (an inserted triple could add a predicate; a deleted one could remove the last member
-    // relation). We do not maintain the set incrementally, so decline and let the exact scan
-    // (which reads the overlay-merged rows) answer every candidate.
-    if graph.store().has_overlay() {
-        return None;
-    }
     if probe_jpos == 1 || anchor.sorted.is_empty() {
         return None;
     }
@@ -1326,12 +1312,13 @@ pub(super) fn probe_anchor_distinct(
     // absent predicate provably has no hit. Non-predicate projections use the exact scan.
     #[cfg(feature = "cs-anchor-incidence")]
     let incidence = if anchor_incidence::enabled() && ppos == 1 {
-        let key = (*anchor_ip, anchor_jpos, jpos, probe_ip[third]);
-        // Repeated UNION branches can reuse either a set or a declined scan.
-        let inc = incidence_cache
-            .entry(key)
-            .or_insert_with(|| anchor_probe_incidence(graph, &a, jpos, probe_ip))
-            .as_ref();
+        let key = anchor_incidence::Key {
+            anchor: *anchor_ip,
+            anchor_pos: anchor_jpos,
+            probe_pos: jpos,
+            bound: probe_ip[third],
+        };
+        let inc = incidence_cache.get(graph, key, &a, rows);
         if inc.is_some() {
             anchor_incidence::note_built();
         }

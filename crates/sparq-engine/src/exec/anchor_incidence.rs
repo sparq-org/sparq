@@ -1,15 +1,206 @@
-//! Predicate incidence diagnostics for the opt-in DISTINCT semijoin prune.
+//! Exact predicate incidence for the opt-in DISTINCT semijoin.
 //!
-//! The per-pushdown cache builds sets lazily for requested anchor/probe keys, including
-//! the extra bound (position, id). Each set stores at most the graph's distinct predicate
-//! count P; with B distinct branch keys, additional memory is O(B * P) ids plus O(B) cache
-//! entries (including cached declines), not an index over every possible bound term.
-//! Sets are shared by identical branches and dropped when the pushdown returns. Construction
-//! checks the existing query budget while scanning; no triple rows are retained in the cache.
+//! UNION branches share one overlay snapshot and one set per key. Keep a small
+//! working set on the evaluating thread across queries. A cold thread, eviction
+//! or a different immutable base starts from the live indexes. No graph, mapping
+//! or dictionary is retained.
 
-use std::cell::Cell;
+use super::{
+    anchor_probe_incidence, block_intersects_anchor, budget, AnchorSet, Graph, Id, IdPattern,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use sparq_core::store::OverlaySnapshot;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+type Predicates = FxHashSet<Id>;
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct Key {
+    pub(super) anchor: IdPattern,
+    pub(super) anchor_pos: usize,
+    pub(super) probe_pos: usize,
+    pub(super) bound: Option<Id>,
+}
+
+struct Entry {
+    key: Key,
+    snapshot: Rc<OverlaySnapshot>,
+    predicates: Rc<Predicates>,
+}
+
+// Bound retention even for queries with many constants or large write bursts.
+// Larger inputs still get exact, per-pushdown incidence.
+const MAX_KEYS: usize = 8;
+const MAX_RETAINED_ROWS: usize = 16_384;
+
+#[derive(Default)]
+pub(super) struct IncidenceCache {
+    snapshot: Option<Rc<OverlaySnapshot>>,
+    sets: FxHashMap<Key, Option<Rc<Predicates>>>,
+}
+
+impl IncidenceCache {
+    pub(super) fn get(
+        &mut self,
+        graph: &Graph,
+        key: Key,
+        anchor: &AnchorSet,
+        blocks: &[[Id; 3]],
+    ) -> Option<&Predicates> {
+        self.sets
+            .entry(key)
+            .or_insert_with(|| key.load(graph, anchor, blocks, &mut self.snapshot))
+            .as_deref()
+    }
+}
+
+impl Key {
+    fn load(
+        self,
+        graph: &Graph,
+        anchor: &AnchorSet,
+        blocks: &[[Id; 3]],
+        snapshot: &mut Option<Rc<OverlaySnapshot>>,
+    ) -> Option<Rc<Predicates>> {
+        let rebuild = || {
+            let mut probe = [None; 3];
+            probe[2 - self.probe_pos] = self.bound;
+            anchor_probe_incidence(graph, anchor, self.probe_pos, &probe).map(Rc::new)
+        };
+        if graph.store().overlay_len() > MAX_RETAINED_ROWS {
+            return rebuild();
+        }
+        let current = snapshot.get_or_insert_with(|| Rc::new(graph.store().overlay_snapshot()));
+        // Take the old entry out before repair. A cancelled repair can never
+        // publish a partial set or associate it with a new snapshot.
+        let old = RECENT.with_borrow_mut(|entries| {
+            let i = entries.iter().position(|e| e.key == self)?;
+            Some(entries.remove(i))
+        });
+        let predicates = match old {
+            Some(mut entry) => {
+                if let Some(changes) = current.changed_triples(&entry.snapshot) {
+                    self.repair(
+                        graph,
+                        anchor,
+                        blocks,
+                        changes,
+                        Rc::make_mut(&mut entry.predicates),
+                    )?;
+                    entry.predicates
+                } else {
+                    rebuild()?
+                }
+            }
+            None => rebuild()?,
+        };
+        if budget::exhausted(predicates.len()) {
+            return None;
+        }
+        if predicates.capacity() <= MAX_RETAINED_ROWS {
+            RECENT.with_borrow_mut(|entries| {
+                if entries.len() == MAX_KEYS {
+                    entries.remove(0);
+                }
+                entries.push(Entry {
+                    key: self,
+                    snapshot: Rc::clone(current),
+                    predicates: Rc::clone(&predicates),
+                });
+            });
+        }
+        Some(predicates)
+    }
+
+    fn repair(
+        self,
+        graph: &Graph,
+        anchor: &AnchorSet,
+        blocks: &[[Id; 3]],
+        changes: impl Iterator<Item = [Id; 3]>,
+        predicates: &mut Predicates,
+    ) -> Option<()> {
+        let mut members = FxHashSet::default();
+        let mut removed = Vec::new();
+        let other = 2 - self.probe_pos;
+        for (n, t) in changes.enumerate() {
+            if n & 4095 == 0 && budget::exhausted(predicates.len()) {
+                return None;
+            }
+            // A triple can affect both sides of the join.
+            if self
+                .anchor
+                .iter()
+                .zip(t)
+                .all(|(v, id)| v.is_none_or(|v| v == id))
+            {
+                members.insert(t[self.anchor_pos]);
+            }
+            if self.bound.is_some_and(|v| v != t[other]) {
+                continue;
+            }
+            if graph.store().contains(t) {
+                if anchor.hash.contains(&t[self.probe_pos]) {
+                    predicates.insert(t[1]);
+                }
+            } else if predicates.contains(&t[1]) {
+                removed.push((t[self.probe_pos], t[1]));
+            }
+        }
+        // Only a current or potentially departed member could have supplied
+        // a witness. Wait for all anchor changes before screening deletions.
+        let mut dirty = FxHashSet::default();
+        for (member, p) in removed {
+            if anchor.hash.contains(&member) || members.contains(&member) {
+                dirty.insert(p);
+            }
+        }
+        // A member entering/leaving the anchor changes even its unchanged
+        // probe edges. Removed edges were already covered by the delta above.
+        for member in members {
+            if budget::exhausted(predicates.len()) {
+                return None;
+            }
+            let mut pattern = [None; 3];
+            pattern[self.probe_pos] = Some(member);
+            pattern[other] = self.bound;
+            let live = anchor.hash.contains(&member);
+            let scan = graph.store().scan(&pattern);
+            for (n, row) in scan.rows.iter().enumerate() {
+                if n & 4095 == 0 && budget::exhausted(predicates.len()) {
+                    return None;
+                }
+                let p = scan.to_spo(row)[1];
+                if live {
+                    predicates.insert(p);
+                } else if predicates.contains(&p) {
+                    dirty.insert(p);
+                }
+            }
+        }
+        // A removed witness need not be the last one. Only recheck affected
+        // predicates, using the already merged [bound?, predicate, join, ...]
+        // blocks and the current (deduplicated) anchor.
+        let kp = usize::from(self.bound.is_some());
+        for p in dirty {
+            if budget::exhausted(predicates.len()) {
+                return None;
+            }
+            let lo = blocks.partition_point(|r| r[kp] < p);
+            let hi = blocks.partition_point(|r| r[kp] <= p);
+            if !block_intersects_anchor(&blocks[lo..hi], kp + 1, anchor).0 {
+                predicates.remove(&p);
+            }
+        }
+        #[cfg(test)]
+        tests::REPAIRED.set(true);
+        Some(())
+    }
+}
 
 thread_local! {
+    static RECENT: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };
     static BUILT: Cell<bool> = const { Cell::new(false) };
     static PRUNED: Cell<usize> = const { Cell::new(0) };
@@ -48,3 +239,6 @@ pub(crate) fn note_pruned(n: usize) {
 pub(crate) fn stats() -> (bool, usize) {
     (BUILT.with(|b| b.get()), PRUNED.with(|c| c.get()))
 }
+
+#[cfg(test)]
+mod tests;
