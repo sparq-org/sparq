@@ -52,6 +52,7 @@ struct Report {
     same: usize,
     rejected: usize,
     differences: Vec<(String, Verdict)>,
+    misses: Vec<String>,
     unclassified: Vec<String>,
 }
 
@@ -60,10 +61,15 @@ impl Report {
         use Verdict::*;
         self.total += 1;
         let verdict = match (&native, &ox, oracle) {
-            (Ok(a), Ok(b), _) if a == b => Same,
-            (Err(_), Err(_), _) => BothRejected,
+            (Ok(a), Ok(b), Oracle::Dataset(want)) if a == b && a == want => Same,
             (Ok(ds), _, Oracle::Dataset(want)) if ds == want => NativeRight,
             (_, Ok(ds), Oracle::Dataset(want)) if ds == want => OxjsonldRight,
+            (_, _, Oracle::Dataset(_)) | (Err(_), Err(_), Oracle::PositiveSyntax) => {
+                self.misses.push(id.into());
+                return;
+            }
+            (Ok(a), Ok(b), _) if a == b => Same,
+            (Err(_), Err(_), Oracle::None) => BothRejected,
             (Ok(_), Err(_), Oracle::PositiveSyntax) => NativeRight,
             (Err(_), Ok(_), Oracle::PositiveSyntax) => OxjsonldRight,
             (Ok(a), Ok(b), Oracle::None) if only_direction(a, b) => OxjsonldRight,
@@ -89,14 +95,20 @@ impl Report {
 
     fn finish(&self, name: &str) {
         println!(
-            "DIFFERENTIAL {name} total={} same={} both_rejected={} differences={} unclassified={}",
+            "DIFFERENTIAL {name} total={} same={} both_rejected={} differences={} misses={} unclassified={}",
             self.total,
             self.same,
             self.rejected,
             self.differences.len(),
+            self.misses.len(),
             self.unclassified.len()
         );
         assert!(self.total > 0, "empty {name} corpus");
+        assert!(
+            self.misses.is_empty(),
+            "{name}: neither reader matched the oracle: {:?}",
+            self.misses
+        );
         assert!(
             self.unclassified.is_empty(),
             "{name}: unclassified differences: {:?}",
@@ -245,6 +257,28 @@ fn rejects_unexplained_graph_disagreement() {
     rows.record("graph mismatch", Ok(a), Ok(c), Oracle::None);
     assert_eq!(rows.unclassified, ["graph mismatch"]);
     rows.finish("graphs");
+}
+
+#[test]
+#[should_panic(expected = "neither reader matched the oracle: [\"#lost\", \"#eval\", \"#syntax\"]")]
+fn agreement_cannot_override_a_positive_oracle() {
+    let f = crate::earl_fixture::Fixture::new();
+    f.write(
+        "toRdf-manifest.jsonld",
+        serde_json::json!({"sequence":[
+            {"@id":"#lost","input":"empty","expect":"wanted.nq"},
+            {"@id":"#eval","input":"broken","expect":"wanted.nq"},
+            {"@id":"#syntax","input":"broken","@type":"jld:PositiveSyntaxTest"}
+        ]})
+        .to_string(),
+    );
+    f.write("empty", "[]");
+    f.write("broken", "{");
+    f.write("wanted.nq", "<urn:s> <urn:p> <urn:o> .");
+    let mut rows = positives(f.root());
+    rows.record("unjudged", Err("a".into()), Err("b".into()), Oracle::None);
+    assert_eq!((rows.same, rows.rejected), (0, 1));
+    rows.finish("synthetic");
 }
 
 #[test]

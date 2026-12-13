@@ -29,7 +29,7 @@ const MAX_REMOTE_CONTEXTS: usize = 100;
 
 // Keep conversion limits distinguishable from malformed remote or scoped contexts.
 fn context_error(code: E, error: JsonLdError) -> JsonLdError {
-    if limits::active() && error.code() == E::ContextOverflow && error.detail().is_some() {
+    if limits::active() && error.is_limit {
         error
     } else if code == E::InvalidScopedContext {
         JsonLdError::new(code)
@@ -71,8 +71,11 @@ impl ActiveContext {
         // same result, so recent ones are reused: framing processes the frame's context
         // for expansion and again for compaction.
         let cacheable = self.is_initial() && crate::compact::self_contained(local_context);
+        // A fold that fits at the root may exceed the recursion limit deeper down.
+        let depth = super::budget::depth();
         let key = |e: &ProcessedContext| {
-            e.base == self.base_iri
+            e.depth == depth
+                && e.base == self.base_iri
                 && e.base_url.as_deref() == base_url
                 && e.mode == options.processing_mode
                 && e.local == *local_context
@@ -99,6 +102,7 @@ impl ActiveContext {
         if cacheable {
             PROCESSED_CACHE.with(|cache| {
                 cache.borrow_mut().insert(ProcessedContext {
+                    depth,
                     base: self.base_iri.clone(),
                     base_url: base_url.map(str::to_string),
                     mode: options.processing_mode,
@@ -161,6 +165,7 @@ impl ActiveContext {
 /// A self-contained context processed over a fresh active context on this thread
 /// ([`ActiveContext::process`]).
 struct ProcessedContext {
+    depth: usize,
     work: usize,
     base: Option<String>,
     base_url: Option<String>,

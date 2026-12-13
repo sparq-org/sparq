@@ -144,7 +144,7 @@ struct Converter<'a> {
 impl Converter<'_> {
     fn emit(&mut self, quad: RdfQuad) -> Result<(), JsonLdError> {
         if self.quads.len() >= self.max_quads {
-            return Err(limits::overflow("toRdf quad limit exceeded"));
+            return Err(JsonLdError::limit("toRdf quad limit exceeded"));
         }
         for term in [&quad.subject, &quad.predicate, &quad.object]
             .into_iter()

@@ -138,6 +138,7 @@ mod limits {
     use super::*;
     use sparq_jsonld::to_rdf::{to_rdf_with_limits, ToRdfLimits};
     use sparq_jsonld::{DocumentLoader, JsonLdError, JsonLdErrorCode, RemoteDocument};
+    use std::cell::Cell;
 
     fn limited(text: &str, limits: ToRdfLimits) -> Result<usize, JsonLdError> {
         to_rdf_with_limits(
@@ -197,6 +198,30 @@ mod limits {
     }
 
     #[test]
+    fn warm_context_respects_the_entry_depth() {
+        let mut terms: Vec<_> = (0..89)
+            .map(|i| (format!("t{i}"), Json::Str(format!("t{}", i + 1))))
+            .collect();
+        terms.push(("t89".into(), Json::Str("urn:property".into())));
+        let doc = Json::Obj(vec![
+            ("@context".into(), Json::Obj(terms)),
+            ("t0".into(), Json::Str("ok".into())),
+        ]);
+        let nested = (0..48).fold(doc.clone(), |v, _| Json::Arr(vec![v]));
+        let limits = ToRdfLimits {
+            max_context_work: 512,
+            ..Default::default()
+        };
+        let call = |input: &Json| {
+            to_rdf_with_limits(input, &JsonLdOptions::default(), &NoopLoader, limits)
+        };
+        let cold = call(&nested).unwrap_err();
+        assert_eq!(cold.code(), JsonLdErrorCode::ContextOverflow);
+        assert_eq!(call(&doc).unwrap().len(), 1);
+        assert_eq!(call(&nested).unwrap_err(), cold);
+    }
+
+    #[test]
     fn input_and_expansion_and_terms_are_separately_bounded() {
         let limits = ToRdfLimits {
             max_bytes: 128,
@@ -210,12 +235,142 @@ mod limits {
             "a".repeat(48)
         );
         overflow(limited(&expanded, limits).unwrap_err(), "size");
+        let dropped = format!(
+            r#"{{"@context":{{"@vocab":"urn:{}"}},"a":null,"b":null,"c":null}}"#,
+            "a".repeat(48)
+        );
+        assert_eq!(limited(&dropped, limits).unwrap(), 0);
         // Expansion fits. Repeating the subject and predicate in RDF does not.
         overflow(
             limited(r#"{"@id":"urn:s","urn:p":[1,2,3]}"#, limits).unwrap_err(),
             "size",
         );
         assert_eq!(limited(r#"{"@id":"urn:s","urn:p":1}"#, limits).unwrap(), 1);
+    }
+
+    #[test]
+    fn merged_properties_charge_the_expanded_name_once() {
+        let doc = format!(
+            r#"{{"@context":{{"@vocab":"urn:{}"}},"a":[],"@nest":[{{"a":[]}},{{"a":[]}}]}}"#,
+            "a".repeat(48)
+        );
+        let mut limits = ToRdfLimits {
+            max_bytes: 128,
+            ..Default::default()
+        };
+        assert_eq!(limited(&doc, limits).unwrap(), 0);
+        let reverse = format!(
+            r#"{{"@context":{{"@vocab":"urn:{}","r":{{"@reverse":"a"}}}},
+                 "a":{{"@id":"urn:s"}},"@reverse":{{"r":{{"@id":"urn:s"}}}}}}"#,
+            "x".repeat(80)
+        );
+        limits.max_bytes = 160;
+        assert_eq!(limited(&reverse, limits).unwrap(), 1);
+        let empty_reverse = format!(
+            r#"{{"@context":{{"@vocab":"urn:{}","r":{{"@reverse":"a"}}}},
+                 "@reverse":{{"a":[],"b":[],"c":[]}},"r":[{{"@id":"urn:s"}},{{"@id":"urn:s"}}]}}"#,
+            "x".repeat(64)
+        );
+        assert_eq!(limited(&empty_reverse, limits).unwrap(), 1);
+    }
+
+    #[test]
+    fn dropped_node_references_do_not_spend_expanded_bytes() {
+        let doc = Json::parse(r#"[{"@id":"a"},{"@id":"b"},{"@id":"c"}]"#).unwrap();
+        let mut opts = JsonLdOptions::default();
+        opts.base = Some(format!("https://example.org/{}/", "x".repeat(48)));
+        let limits = ToRdfLimits {
+            max_bytes: 128,
+            ..Default::default()
+        };
+        assert!(to_rdf_with_limits(&doc, &opts, &NoopLoader, limits)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn dropped_value_objects_do_not_charge_their_datatypes() {
+        let doc = format!(
+            r#"{{"@context":{{"@vocab":"urn:{}","v":"@value"}},
+                "urn:p":[{{"@type":"a","@value":null}},{{"@value":null,"@type":"b"}},
+                         {{"@type":["c","d","e"],"v":null}}]}}"#,
+            "x".repeat(80)
+        );
+        let limits = ToRdfLimits {
+            max_bytes: 200,
+            ..Default::default()
+        };
+        assert_eq!(limited(&doc, limits).unwrap(), 0);
+        let invalid = doc.replace(r#""e""#, "1");
+        assert_eq!(
+            limited(&invalid, limits).unwrap_err().code(),
+            JsonLdErrorCode::InvalidTypeValue
+        );
+    }
+
+    #[test]
+    fn expanded_payload_has_its_own_exact_boundary() {
+        // Input costs 35 units. Expansion wraps every number in a value object,
+        // but node-map deduplication leaves only one RDF statement.
+        let doc = r#"{"urn:p":[1,1,1,1,1,1,1,1,1,1,1,1,1,1]}"#;
+        let mut limits = ToRdfLimits {
+            max_bytes: 133,
+            ..Default::default()
+        };
+        assert_eq!(
+            limited(doc, limits).unwrap_err(),
+            JsonLdError::with_detail(
+                JsonLdErrorCode::ContextOverflow,
+                "toRdf size limit exceeded"
+            )
+        );
+        limits.max_bytes = 134;
+        assert_eq!(limited(doc, limits).unwrap(), 1);
+    }
+
+    #[test]
+    fn container_maps_stop_before_the_next_property() {
+        struct Counter(Cell<usize>);
+        impl DocumentLoader for Counter {
+            fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
+                self.0.set(self.0.get() + 1);
+                NoopLoader.load_document(url)
+            }
+        }
+
+        let objects = "{},{},{},{},{},{}";
+        let long = format!("urn:{}", "x".repeat(44));
+        let long_property = format!(r#""@index","@index":"{long}""#);
+        for (container, key, items) in [
+            (r#""@index""#, long.as_str(), objects),
+            (r#""@index""#, &long[..18], objects),
+            (r#"["@graph","@index"]"#, &long[..10], objects),
+            (r#""@id""#, &long, objects),
+            (r#""@type""#, &long, objects),
+            (r#""@index","@index":"urn:key""#, &long, objects),
+            (&long_property, "k", objects),
+            (r#""@language""#, &long, r#""a","b","c","d","e","f""#),
+        ] {
+            let doc = Json::parse(&format!(
+                r#"{{"@context":{{"p":{{"@id":"urn:p","@container":{container}}}}},
+                    "p":{{"{key}":[{items}]}},"urn:z":{{"@context":"urn:c"}}}}"#
+            ))
+            .unwrap();
+            let loader = Counter(Cell::new(0));
+            let opts = JsonLdOptions::default();
+            let limits = ToRdfLimits {
+                max_bytes: 160,
+                ..Default::default()
+            };
+            let err = to_rdf_with_limits(&doc, &opts, &loader, limits).unwrap_err();
+            assert_eq!(loader.0.get(), 0, "{container}: {err}");
+            overflow(err, "size");
+            assert_eq!(
+                to_rdf(&doc, &opts, &loader).unwrap_err().code(),
+                JsonLdErrorCode::LoadingRemoteContextFailed
+            );
+            assert_eq!(loader.0.get(), 1);
+        }
     }
 
     #[test]
@@ -255,6 +410,52 @@ mod limits {
     }
 
     #[test]
+    fn loader_detail_does_not_change_context_error_codes() {
+        struct Failing(JsonLdError);
+        impl DocumentLoader for Failing {
+            fn load_document(&self, _: &str) -> Result<RemoteDocument, JsonLdError> {
+                Err(self.0.clone())
+            }
+        }
+        use JsonLdErrorCode::{ContextOverflow, InvalidScopedContext, LoadingRemoteContextFailed};
+        for failure in [
+            JsonLdError::new(ContextOverflow),
+            JsonLdError::with_detail(ContextOverflow, "loader error"),
+            limited(
+                "[]",
+                ToRdfLimits {
+                    max_bytes: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+        ] {
+            let loader = Failing(failure);
+            for (text, expected) in [
+                (r#"{"@context":"urn:c"}"#, LoadingRemoteContextFailed),
+                (
+                    r#"{"@context":{"@import":"urn:c"}}"#,
+                    LoadingRemoteContextFailed,
+                ),
+                (
+                    r#"{"@context":{"p":{"@id":"urn:p","@context":"urn:c"}}}"#,
+                    InvalidScopedContext,
+                ),
+            ] {
+                let input = Json::parse(text).unwrap();
+                let opts = JsonLdOptions::default();
+                assert_eq!(to_rdf(&input, &opts, &loader).unwrap_err().code(), expected);
+                assert_eq!(
+                    sparq_jsonld::expand(&input, &opts, &loader)
+                        .unwrap_err()
+                        .code(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
     fn scoped_remote_contexts_keep_the_limit_diagnostic() {
         let doc = Json::parse(r#"{"@context":{"p":{"@id":"urn:p","@context":"urn:c"}}}"#).unwrap();
         let limits = ToRdfLimits {
@@ -272,18 +473,31 @@ mod limits {
     #[test]
     fn remote_contexts_share_the_document_budget() {
         let input = Json::Str("urn:root".into());
-        let mut opts = JsonLdOptions::default();
-        let call = |opts: &JsonLdOptions, limits| to_rdf_with_limits(&input, opts, &Local, limits);
+        let opts = JsonLdOptions::default();
+        let call = |limits| to_rdf_with_limits(&input, &opts, &Local, limits);
         let mut limits = ToRdfLimits {
             max_bytes: 55,
             ..Default::default()
         };
-        overflow(call(&opts, limits).unwrap_err(), "size limit");
+        overflow(call(limits).unwrap_err(), "size limit");
         limits.max_bytes = 128;
-        assert_eq!(call(&opts, limits).unwrap().len(), 1);
+        assert_eq!(call(limits).unwrap().len(), 1);
         limits.max_depth = 1;
-        overflow(call(&opts, limits).unwrap_err(), "depth limit");
+        overflow(call(limits).unwrap_err(), "depth limit");
+    }
+
+    #[test]
+    fn expansion_context_obeys_the_input_depth_limit() {
+        let input = Json::parse(r#"{"urn:p":1}"#).unwrap();
+        let limits = ToRdfLimits {
+            max_depth: 1,
+            ..Default::default()
+        };
+        let call = |opts: &JsonLdOptions| to_rdf_with_limits(&input, opts, &NoopLoader, limits);
+        let mut opts = JsonLdOptions::default();
         opts.expand_context = Some(Json::parse(r#"{"@context":{"a":"urn:a"}}"#).unwrap());
-        overflow(call(&opts, limits).unwrap_err(), "depth");
+        overflow(call(&opts).unwrap_err(), "depth");
+        opts.expand_context = None;
+        assert_eq!(call(&opts).unwrap().len(), 1);
     }
 }

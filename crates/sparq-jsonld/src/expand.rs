@@ -238,13 +238,7 @@ fn expand_element(
             };
             // step 4.3: value expansion.
             let value = expand_value(ac, active_property.unwrap(), element);
-            if let Json::Obj(members) = &value {
-                for (_, item) in members {
-                    if let Json::Str(s) = item {
-                        limits::materialize(s.len())?;
-                    }
-                }
-            }
+            limits::materialize_value(&value)?;
             Ok(Some(value))
         }
     }
@@ -396,6 +390,7 @@ fn expand_object(
                 type_scoped_context,
                 active_property,
                 &expanded_property,
+                element,
                 value,
                 base_url,
                 frame_expansion,
@@ -406,7 +401,6 @@ fn expand_object(
         }
 
         // step 13.5+: `expanded_property` is a real property IRI.
-        limits::materialize(expanded_property.len())?;
         let container = container_of(active_context, Some(key));
         let expanded_value = expand_property_value(
             ctx,
@@ -448,7 +442,12 @@ fn expand_object(
                 if item.is_value_object() || item.is_list_object() {
                     return Err(JsonLdError::new(E::InvalidReversePropertyValue));
                 }
-                add_value(reverse_map(result), &expanded_property, item);
+                let reverse = reverse_map(result);
+                // A double reverse merges into the parent's forward properties.
+                if active_property != Some("@reverse") {
+                    charge_property(reverse, &expanded_property)?;
+                }
+                add_value(reverse, &expanded_property, item);
             }
         } else {
             // step 13.14 (JSON-LD 1.1 API): the forward-property add ALWAYS uses
@@ -458,6 +457,12 @@ fn expand_object(
             // expansion is dropped, and that already `continue`d above. This is
             // what retains empty `@set`/`@list`/plain-array properties normatively
             // (W3C expand/0004, 0014, 0015, 0016).
+            // An explicit reverse map transfers only nonempty arrays.
+            if active_property != Some("@reverse")
+                || !matches!(&expanded_value, Json::Arr(items) if items.is_empty())
+            {
+                charge_property(result, &expanded_property)?;
+            }
             add_value_as_array(result, &expanded_property, expanded_value);
         }
     }
@@ -516,6 +521,7 @@ fn expand_keyword(
     type_scoped_context: &ActiveContext,
     active_property: Option<&str>,
     expanded_property: &str,
+    element: &Json,
     value: &Json,
     base_url: Option<&str>,
     frame_expansion: bool,
@@ -531,10 +537,7 @@ fn expand_keyword(
                 // expands to null per §5.2 step 2).  W3C expand/0122 expects
                 // `{"@id": null}` for `@ignoreMe`, not an empty node object `{}`.
                 match active_context.expand_iri(s, true, false) {
-                    Some(iri) => {
-                        limits::materialize(iri.len())?;
-                        set_obj(result, "@id", Json::Str(iri));
-                    }
+                    Some(iri) => set_obj(result, "@id", Json::Str(iri)),
                     None => set_obj(result, "@id", Json::null()),
                 }
             }
@@ -601,15 +604,28 @@ fn expand_keyword(
                 _ => {
                     // step 13.4.4: @type expands against the type-scoped context
                     // (vocab + relative).
-                    let mut expanded_types = Vec::new();
+                    // Cleanup drops free-floating and null value objects. Check
+                    // the input so @type before an alias of @value works too.
+                    let dropped = limits::active()
+                        && matches!(element, Json::Obj(entries) if entries.iter().any(|(k, v)| {
+                            (free_floating(active_property, frame_expansion)
+                                || (!input_is_json && v.is_null()))
+                                && active_context.expand_iri(k, false, true).as_deref() == Some("@value")
+                        }));
                     for t in type_values(value, frame_expansion)? {
-                        if let Some(iri) = type_scoped_context.expand_iri(&t, true, true) {
-                            limits::materialize(iri.len())?;
-                            expanded_types.push(Json::Str(iri));
+                        // Validation still needs to distinguish a single @json
+                        // type from multiple types. Further IRIs would be discarded.
+                        if dropped
+                            && matches!(obj_get(result, "@type"), Some(Json::Arr(a)) if a.len() > 1)
+                        {
+                            break;
                         }
-                    }
-                    for t in expanded_types {
-                        add_value(result, "@type", t);
+                        if let Some(iri) = type_scoped_context.expand_iri(&t, true, true) {
+                            if !dropped {
+                                limits::materialize(iri.len())?;
+                            }
+                            add_value(result, "@type", Json::Str(iri));
+                        }
                     }
                 }
             }
@@ -757,6 +773,7 @@ fn expand_keyword(
                         if let Json::Obj(rev) = items {
                             for (p, its) in rev {
                                 for it in as_array(its) {
+                                    charge_property(result, &p)?;
                                     add_value(result, &p, it);
                                 }
                             }
@@ -822,10 +839,10 @@ fn expand_property_value(
                 if item.is_null() {
                     continue;
                 }
-                let Json::Str(s) = &item else {
+                let Json::Str(_) = &item else {
                     return Err(JsonLdError::new(E::InvalidLanguageMapValue));
                 };
-                let mut v = vec![("@value".to_string(), Json::Str(s.clone()))];
+                let mut v = vec![("@value".to_string(), item)];
                 let drop_lang =
                     lang == "@none" || active_context.expand_iri(&lang, false, true).as_deref() == Some("@none");
                 if !drop_lang {
@@ -835,7 +852,9 @@ fn expand_property_value(
                 if let Some(d) = direction {
                     v.push(("@direction".to_string(), Json::Str(d.as_str().to_string())));
                 }
-                arr.push(Json::Obj(v));
+                let value = Json::Obj(v);
+                limits::materialize_value(&value)?;
+                arr.push(value);
             }
         }
         return Ok(Some(Json::Arr(arr)));
@@ -889,6 +908,7 @@ fn expand_property_value(
             for mut item in as_array(expanded.unwrap_or_else(|| Json::Arr(Vec::new()))) {
                 // @graph container: wrap a non-graph value.
                 if has("@graph") && !is_graph_object(&item) {
+                    limits::materialize(1 + "@graph".len() + 1)?;
                     item = Json::Obj(vec![("@graph".to_string(), array_of(item))]);
                 }
                 if has("@index") {
@@ -907,7 +927,7 @@ fn expand_property_value(
                             if let Json::Obj(m) = &mut item {
                                 // 13.8.3.7.3–4: "an array consisting of re-expanded index
                                 // FOLLOWED BY the existing values" (W3C expand/pi07, pi09).
-                                prepend_value(m, &prop, reexpanded);
+                                prepend_value(m, &prop, reexpanded)?;
                                 // 13.8.3.7.5: a value object MUST NOT gain an extra property
                                 // (W3C expand/pi05).
                                 if obj_get(m, "@value").is_some() {
@@ -919,6 +939,7 @@ fn expand_property_value(
                         // step 13.8.3.8: a plain @index map entry.
                         if let Json::Obj(m) = &mut item {
                             if obj_get(m, "@index").is_none() {
+                                limits::materialize("@index".len() + 1 + index.len())?;
                                 set_obj(m, "@index", Json::Str(index.clone()));
                             }
                         }
@@ -931,6 +952,7 @@ fn expand_property_value(
                             let id = active_context
                                 .expand_iri(&index, true, false)
                                 .unwrap_or_else(|| index.clone());
+                            limits::materialize("@id".len() + 1 + id.len())?;
                             set_obj(m, "@id", Json::Str(id));
                         }
                     }
@@ -940,7 +962,7 @@ fn expand_property_value(
                     // against an @none alias (W3C expand/m012).
                     let ti = expanded_index.clone().unwrap_or_else(|| index.clone());
                     if let Json::Obj(m) = &mut item {
-                        prepend_value(m, "@type", Json::Str(ti));
+                        prepend_value(m, "@type", Json::Str(ti))?;
                     }
                 }
                 arr.push(item);
@@ -1019,6 +1041,10 @@ pub(crate) fn expand_value(active_context: &ActiveContext, active_property: &str
     Json::Obj(result)
 }
 
+fn free_floating(active_property: Option<&str>, frame_expansion: bool) -> bool {
+    !frame_expansion && (active_property.is_none() || active_property == Some("@graph"))
+}
+
 /// Value/list/set/node cleanup (JSON-LD 1.1 API §5.1.2 steps 15–20). Returns `None` when the
 /// expanded node is dropped (a free-floating value, a null value object, etc.).
 fn cleanup(
@@ -1035,9 +1061,7 @@ fn cleanup(
     // value/list branches return so the drop reaches those shapes (W3C
     // expand/0045, 0046). Reference: jsonld.js drops when the result contains
     // `@value` or `@list`, not merely when those are the SOLE key.
-    let free_floating =
-        !frame_expansion && (active_property.is_none() || active_property == Some("@graph"));
-    if free_floating {
+    if free_floating(active_property, frame_expansion) {
         let only_id = members.len() == 1 && members[0].0 == "@id";
         if members.is_empty() || has(&members, "@value") || has(&members, "@list") || only_id {
             return Ok(None);
@@ -1152,8 +1176,15 @@ fn cleanup(
         return Ok(None);
     }
 
-    // step 19 (node object): the empty / `@id`-only free-floating drop already
-    // ran up-front (before the value/list branches) so it reaches every shape.
+    // Count the node and its identifier only after the free-floating drop.
+    // A reverse map is merged into its parent instead of retained as a node.
+    if limits::active() && active_property != Some("@reverse") {
+        limits::materialize(1)?;
+        if let Some(id) = obj_get(&members, "@id") {
+            limits::materialize("@id".len())?;
+            limits::materialize_value(id)?;
+        }
+    }
     Ok(Some(Json::Obj(members)))
 }
 
@@ -1293,6 +1324,15 @@ fn set_obj(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
     }
 }
 
+// Aliases and @nest can contribute to the same array. Only its first insertion
+// retains the expanded key and array wrapper.
+fn charge_property(members: &[(String, Json)], key: &str) -> Result<(), JsonLdError> {
+    if limits::active() && obj_get(members, key).is_none() {
+        limits::materialize(key.len() + 1)?;
+    }
+    Ok(())
+}
+
 /// Appends `value` to the array stored at `key` (JSON-LD `addValue` with `propertyIsArray`):
 /// expansion always accumulates property values into an array. An array `value` contributes
 /// each of its items.
@@ -1345,7 +1385,13 @@ fn add_value_as_array(members: &mut Vec<(String, Json)>, key: &str, value: Json)
 /// Prepends `value` to the array stored at `key`: the index-map steps place the (re-)expanded
 /// index BEFORE any existing values ("an array consisting of re-expanded index followed by the
 /// existing values", §5.1.2 step 13.8.3.7.3; likewise the @type-map step 13.8.3.10).
-fn prepend_value(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
+fn prepend_value(
+    members: &mut Vec<(String, Json)>,
+    key: &str,
+    value: Json,
+) -> Result<(), JsonLdError> {
+    charge_property(members, key)?;
+    limits::materialize_value(&value)?;
     match members.iter_mut().find(|(k, _)| k == key) {
         Some((_, Json::Arr(a))) => a.insert(0, value),
         Some((_, other)) => {
@@ -1357,6 +1403,7 @@ fn prepend_value(members: &mut Vec<(String, Json)>, key: &str, value: Json) {
         }
         None => members.push((key.to_string(), Json::Arr(vec![value]))),
     }
+    Ok(())
 }
 
 /// Gets or inserts the `@reverse` sub-map of an ordered map and returns its members.
@@ -1405,17 +1452,17 @@ mod tests {
     fn prepend_value_inserts_before_existing_values() {
         let mut m = Vec::new();
         // Absent key → a fresh single-item array.
-        prepend_value(&mut m, "p", Json::Str("b".into()));
+        prepend_value(&mut m, "p", Json::Str("b".into())).unwrap();
         assert_eq!(obj_get(&m, "p"), Some(&Json::Arr(vec![Json::Str("b".into())])));
         // Present key → the new value goes FIRST (§5.1.2 step 13.8.3.7.3 ordering).
-        prepend_value(&mut m, "p", Json::Str("a".into()));
+        prepend_value(&mut m, "p", Json::Str("a".into())).unwrap();
         assert_eq!(
             obj_get(&m, "p"),
             Some(&Json::Arr(vec![Json::Str("a".into()), Json::Str("b".into())]))
         );
         // A non-array existing value is array-wrapped with the new value first.
         let mut m2 = vec![("q".to_string(), Json::Str("old".into()))];
-        prepend_value(&mut m2, "q", Json::Str("new".into()));
+        prepend_value(&mut m2, "q", Json::Str("new".into())).unwrap();
         assert_eq!(
             obj_get(&m2, "q"),
             Some(&Json::Arr(vec![Json::Str("new".into()), Json::Str("old".into())]))

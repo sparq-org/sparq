@@ -53,6 +53,7 @@ expanded.write(&mut output);
   `rdf_direction` encodings and optional generalized RDF.
   `to_rdf_with_limits` takes a final `ToRdfLimits` argument for document depth,
   context work, payload bytes and quad count. `to_rdf` uses the defaults.
+  Expansion counts merged keys once and repeated index values per item.
   Exceeding a limit returns a diagnostic without a partial dataset.
 
 ### Document loading

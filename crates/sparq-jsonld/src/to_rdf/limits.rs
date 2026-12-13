@@ -1,4 +1,4 @@
-use super::{budget, DocumentLoader, Json, JsonLdError, JsonLdOptions, E};
+use super::{budget, DocumentLoader, Json, JsonLdError, JsonLdOptions};
 use crate::RemoteDocument;
 use std::cell::Cell;
 
@@ -30,14 +30,10 @@ impl Default for ToRdfLimits {
     }
 }
 
-pub(super) fn overflow(reason: &'static str) -> JsonLdError {
-    JsonLdError::with_detail(E::ContextOverflow, reason)
-}
-
 pub(super) fn charge(left: &mut usize, n: usize) -> Result<(), JsonLdError> {
     *left = left
         .checked_sub(n)
-        .ok_or_else(|| overflow("toRdf size limit exceeded"))?;
+        .ok_or_else(|| JsonLdError::limit("toRdf size limit exceeded"))?;
     Ok(())
 }
 
@@ -49,7 +45,7 @@ pub(super) fn check_tree(value: &Json, depth: usize, left: &mut usize) -> Result
     }
     let depth = depth
         .checked_sub(1)
-        .ok_or_else(|| overflow("toRdf depth limit exceeded"))?;
+        .ok_or_else(|| JsonLdError::limit("toRdf depth limit exceeded"))?;
     match value {
         Json::Arr(items) => {
             for item in items {
@@ -85,14 +81,24 @@ pub(crate) fn check_loaded(doc: &Json) -> Result<(), JsonLdError> {
     Ok(())
 }
 
-// Limit repeated IRI and scalar materialization while building the expanded
-// tree. The full size check also covers container wrappers and @json values.
-pub(crate) fn materialize(bytes: usize) -> Result<(), JsonLdError> {
+// Charge new payload as it is retained. The final tree check also covers
+// structural changes such as array flattening and top-level graph reduction.
+fn meter(f: impl FnOnce(&mut usize) -> Result<(), JsonLdError>) -> Result<(), JsonLdError> {
     if let Some((depth, mut left)) = EXPANSION.get() {
-        charge(&mut left, bytes)?;
+        f(&mut left)?;
         EXPANSION.set(Some((depth, left)));
     }
     Ok(())
+}
+
+pub(crate) fn materialize(bytes: usize) -> Result<(), JsonLdError> {
+    meter(|left| charge(left, bytes))
+}
+
+// Only for freshly generated values. Descendants returned by expand_element
+// have already been metered and must not be charged again as they move.
+pub(crate) fn materialize_value(value: &Json) -> Result<(), JsonLdError> {
+    meter(|left| check_tree(value, crate::json::MAX_DEPTH, left))
 }
 
 struct MeteredLoader<'a> {
@@ -102,7 +108,11 @@ struct MeteredLoader<'a> {
 
 impl DocumentLoader for MeteredLoader<'_> {
     fn load_document(&self, url: &str) -> Result<RemoteDocument, JsonLdError> {
-        let response = self.inner.load_document(url)?;
+        let response = self.inner.load_document(url).map_err(|mut error| {
+            // Even a forwarded error from another conversion belongs to the loader.
+            error.is_limit = false;
+            error
+        })?;
         let mut left = self.left.get();
         charge(&mut left, response.document.len())?;
         self.left.set(left);

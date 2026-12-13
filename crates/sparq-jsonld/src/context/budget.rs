@@ -11,7 +11,7 @@
 
 use std::cell::Cell;
 
-use crate::error::{JsonLdError, JsonLdErrorCode};
+use crate::error::JsonLdError;
 
 /// Most context-processing work units one call may spend.
 #[cfg(not(test))]
@@ -26,8 +26,7 @@ thread_local! {
 /// Spends `n` units of the current call's budget (a no-op outside any entry point).
 pub(crate) fn charge(n: usize) -> Result<(), JsonLdError> {
     LEFT.with(|left| match left.get() {
-        Some(rem) if rem < n => Err(JsonLdError::with_detail(
-            JsonLdErrorCode::ContextOverflow,
+        Some(rem) if rem < n => Err(JsonLdError::limit(
             "context processing exceeds the per-call work budget",
         )),
         Some(rem) => {
@@ -86,7 +85,6 @@ pub(super) fn remaining() -> usize {
         .expect("context processing runs inside with_budget")
 }
 
-#[cfg(feature = "context-cache")]
 pub(super) fn depth() -> usize {
     NESTING.get()
 }
@@ -105,10 +103,7 @@ pub(crate) fn nest() -> Result<Nested, JsonLdError> {
     NESTING.with(|n| {
         let depth = n.get();
         if depth >= MAX_NESTING {
-            return Err(JsonLdError::with_detail(
-                JsonLdErrorCode::ContextOverflow,
-                "the document nests too deeply",
-            ));
+            return Err(JsonLdError::limit("the document nests too deeply"));
         }
         n.set(depth + 1);
         Ok(Nested(()))

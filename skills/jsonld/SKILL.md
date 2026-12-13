@@ -165,10 +165,14 @@ recursion and context ceilings still apply when callers raise limits.
 `max_context_work` charges term definitions and table copies, including cached
 context applications. `max_bytes` counts keys and scalar bytes plus one per JSON
 value, with separate allowances for input (including the expansion context,
-base and loader bodies), expansion and RDF term text. These logical limits
-do not measure allocator overhead. Bound raw input before calling `Json::parse`.
+base and loader bodies), expansion and RDF term text. Expansion counts each
+retained property name once per object, even when aliases merge. An `@index`
+map that adds the same index to several items pays for each copy.
+These logical limits exclude allocator overhead. Bound raw input before calling `Json::parse`.
 Exhaustion returns a `JsonLdError` with the `ContextOverflow` code and a
 diagnostic, including when loading a scoped context. The dataset is discarded.
+Errors returned by a context loader keep the usual context error mapping
+regardless of their diagnostic text.
 
 For compacted flattening, call
 `flatten::flatten_with_context(&input, Some(&context), &options, &loader)`.
