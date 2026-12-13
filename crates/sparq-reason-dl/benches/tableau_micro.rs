@@ -10,8 +10,8 @@ use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use sparq_core::dict::Id;
 use sparq_reason_dl::model::ClassExpression as CE;
 use sparq_reason_dl::nnf;
-use sparq_reason_dl::tableau::{class_satisfiability, Budget, Verdict};
-use sparq_reason_dl::Ontology;
+use sparq_reason_dl::tableau::{class_satisfiability, consistency, Budget, Verdict};
+use sparq_reason_dl::{Axiom, Ontology};
 use std::hint::black_box;
 
 const CLASS_A: Id = 1;
@@ -137,5 +137,25 @@ fn bench_tableau_checks(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(tableau_benches, bench_tableau_checks);
+// Each choice stays live until acceptance. There are no clashes to backjump over.
+fn bench_independent_abox(c: &mut Criterion) {
+    let mut ontology = Ontology::new();
+    for individual in 1000..1032 {
+        for j in 0..8 {
+            ontology.axioms.push(Axiom::ClassAssertion {
+                class: CE::ObjectUnionOf(vec![CE::Class(2 * j + 1), CE::Class(2 * j + 2)]),
+                individual,
+            });
+        }
+    }
+    let run = || consistency(black_box(&ontology), Budget::default());
+    assert_eq!(run(), Verdict::Satisfiable);
+    c.bench_function("tableau_independent_abox/unions_per_root", |b| b.iter(run));
+}
+
+criterion_group!(
+    tableau_benches,
+    bench_tableau_checks,
+    bench_independent_abox
+);
 criterion_main!(tableau_benches);

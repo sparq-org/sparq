@@ -428,6 +428,98 @@ fn named_gcis_fire_only_on_positive_membership() {
 }
 
 #[test]
+fn untriggered_atom_avoids_a_dead_existential_tree() {
+    // Every role choice below the first arm ultimately forces ⊥. The other
+    // arm alone is a model on a single element with both roles empty.
+    let mut o = Ontology::new();
+    for i in 1..=13 {
+        o.axioms.push(subclass(
+            named(i),
+            or(vec![CE::some(R, named(i + 1)), CE::some(S, named(i + 1))]),
+        ));
+    }
+    o.axioms.push(subclass(named(14), CE::Nothing));
+    let union = or(vec![named(1), named(30)]);
+    let mut abox = o.clone();
+    abox.axioms.push(is_a(IA, union.clone()));
+    let one_root = Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    };
+    for budget in [Budget::default(), one_root] {
+        let class = class_satisfiability(&union, &o, budget);
+        let assertion = consistency(&abox, budget);
+        assert_eq!(
+            (class, assertion),
+            (Verdict::Satisfiable, Verdict::Satisfiable)
+        );
+    }
+}
+
+#[test]
+fn covering_union_can_avoid_or_require_existential_expansion() {
+    let mut o = onto(vec![
+        subclass(
+            named(A),
+            and(vec![CE::some(R, named(C)), CE::some(R, named(D))]),
+        ),
+        subclass(CE::Thing, or(vec![named(A), named(B)])),
+    ]);
+    let one_root = Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    };
+    assert_eq!(consistency(&o, one_root), Verdict::Satisfiable);
+
+    // A negative assertion defeats the preferred B at the root. A must
+    // still be available, and its two successors may each choose B.
+    let mut negated = o.clone();
+    negated.axioms.push(is_a(IA, not(named(B))));
+    assert_eq!(
+        consistency(&negated, one_root),
+        Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    assert_eq!(
+        consistency(&negated, Budget::default()),
+        Verdict::Satisfiable
+    );
+
+    // Now require A everywhere. The cyclic expansion has to block.
+    o.axioms.push(subclass(named(B), CE::Nothing));
+    assert_eq!(
+        consistency(&o, one_root),
+        Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+}
+
+#[test]
+fn retry_undoes_propagation_to_another_root_before_its_choice() {
+    // IA's first trial adds C to IB, then clashes with D. Its second trial
+    // needs ¬C there. IB must try B before C (source order) and before A
+    // (A unfolds, even though its GCI follows the union).
+    let o = onto(vec![
+        is_a(
+            IA,
+            or(vec![
+                CE::only(R, and(vec![named(C), not(named(D))])),
+                CE::only(R, not(named(C))),
+            ]),
+        ),
+        edge(IA, R, IB),
+        is_a(IB, named(D)),
+        is_a(IB, or(vec![named(A), named(B), named(C)])),
+        subclass(named(A), CE::some(S, CE::Thing)),
+    ]);
+    // Two IA trials, two propagations, two conjuncts and one IB trial.
+    let budget = Budget {
+        max_nodes: 2,
+        max_rule_applications: 7,
+    };
+    assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+}
+
+#[test]
 fn complex_gcis_with_independent_successors_fit_default_budget() {
     // #4725. Take the complete R relation on two elements, only one in B.
     // Every node then has both a B successor and a non-B successor.
@@ -494,14 +586,22 @@ fn retry_can_make_the_child_blocked() {
     let o = onto(vec![
         is_a(IA, or(vec![not(named(B)), named(D)])),
         subclass(named(B), CE::some(S, CE::Nothing)),
+        // Both arms unfold, so B still goes first. A is already present.
+        subclass(named(C), named(A)),
         subclass(named(A), or(vec![named(B), named(C)])),
         subclass(named(A), CE::some(R, named(A))),
         is_a(IA, named(A)),
     ]);
-    let budget = Budget {
-        max_nodes: 3,
+    let mut budget = Budget {
+        max_nodes: 2,
         max_rule_applications: 12,
     };
+    // The failed B trial must actually attempt to create the S successor.
+    assert_eq!(
+        consistency(&o, budget),
+        Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    budget.max_nodes = 3;
     assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
 }
 
@@ -527,20 +627,16 @@ fn or_branching_sat_unsat_pair() {
 /// branch.
 #[test]
 fn or_branch_backtracks_past_first_clash() {
-    let sat = onto(vec![
+    let mut o = onto(vec![
         subclass(named(A), or(vec![named(B), named(C)])),
         subclass(named(B), CE::Nothing),
+        subclass(named(C), named(A)),
         is_a(IA, named(A)),
     ]);
-    assert_eq!(consistency(&sat, Budget::default()), Verdict::Satisfiable);
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
 
-    let unsat = onto(vec![
-        subclass(named(A), or(vec![named(B), named(C)])),
-        subclass(named(B), CE::Nothing),
-        subclass(named(C), CE::Nothing),
-        is_a(IA, named(A)),
-    ]);
-    assert_eq!(consistency(&unsat, Budget::default()), Verdict::Unsatisfiable);
+    o.axioms.push(subclass(named(C), CE::Nothing));
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
 }
 
 // -------------------------------------------------------------------------------------------

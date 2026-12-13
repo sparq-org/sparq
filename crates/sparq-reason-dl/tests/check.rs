@@ -16,7 +16,7 @@ use sparq_core::Graph;
 use sparq_reason_dl::check::{
     Branch, ConsistencyVerdict, DirectChecker, EntailmentVerdict, UnknownReason,
 };
-use sparq_reason_dl::tableau::Budget;
+use sparq_reason_dl::tableau::{Budget, ExhaustedBudget};
 
 const PRE: &str = r#"
     @prefix : <http://ex/> .
@@ -52,13 +52,24 @@ fn check(body: &str) -> (ConsistencyVerdict, Branch) {
     (out.verdict, out.branch)
 }
 
+// An absorbed TBox can quiesce without any rule applications. Deny even
+// the initial root when probing the consistency branch guards.
+const NO_ROOTS: Budget = Budget {
+    max_nodes: 0,
+    max_rule_applications: 0,
+};
+const NO_RULES: Budget = Budget {
+    max_nodes: 1,
+    max_rule_applications: 0,
+};
+
 /// Same dispatch, but with a tableau budget so starved that the sq-pbz04.4.8 fall-through
 /// can never supply a verdict — so what comes back is exactly the OWNING profile branch's
 /// own outcome. This is how the guard tests below keep asserting the guard itself (rule 2
 /// of the fall-through: an abstaining tableau returns the owner's outcome UNCHANGED).
 fn check_starved(body: &str) -> (ConsistencyVerdict, Branch) {
     let (mut dict, triples) = parse(body);
-    let starved = DirectChecker::with_budget(STARVED);
+    let starved = DirectChecker::with_budget(NO_ROOTS);
     let out = starved.consistency(&mut dict, &triples);
     (out.verdict, out.branch)
 }
@@ -530,18 +541,13 @@ fn alch_branch_consistent_and_inconsistent() {
 #[test]
 fn alch_budget_exhaustion_abstains() {
     let (mut dict, triples) = parse("[ owl:complementOf :A ] rdfs:subClassOf :B .");
-    let starved = DirectChecker::with_budget(Budget {
-        max_nodes: 1,
-        max_rule_applications: 0,
-    });
+    let starved = DirectChecker::with_budget(NO_RULES);
     let out = starved.consistency(&mut dict, &triples);
-    assert!(
-        matches!(
-            out.verdict,
-            ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(_))
-        ),
-        "expected ResourceBudget, got {:?}",
-        out.verdict
+    assert_eq!(
+        out.verdict,
+        ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(
+            ExhaustedBudget::RuleApplications
+        ))
     );
     assert_eq!(out.branch, Branch::AlchTableau);
 }
@@ -986,22 +992,23 @@ fn entailment_premise_side_bnode_unaffected_skolemisation_stays() {
 // premise can exhaust it where the RL materializer decides in one pass. These tests pin BOTH
 // halves of the contract: the fallback RECOVERS a verdict the tableau abandoned, and it stays
 // fail-closed (keeping the honest `ResourceBudget` reason) whenever no profile branch can own
-// the question or a branch guard abstains. `STARVED` is a budget small enough that the tableau
-// cannot finish ANY of these refutations — the point is to reach the fallback deterministically,
-// not to model a realistic budget.
+// the question or a branch guard abstains. Each refutation needs one root and at least one
+// rule application, so we can exhaust each budget independently.
 // -------------------------------------------------------------------------------------------
 
-/// With absorption a TBox can quiesce without firing a single rule. Deny
-/// even the initial root so both fallback probes still exercise their guards.
-const STARVED: Budget = Budget {
-    max_nodes: 0,
-    max_rule_applications: 0,
-};
-
-fn entail_starved(premise: &str, conclusion: &str) -> (EntailmentVerdict, Branch) {
-    let (mut dict, prem, concl) = parse_two(premise, conclusion);
-    let out = DirectChecker::with_budget(STARVED).entailment(&mut dict, &prem, &concl);
-    (out.verdict, out.branch)
+fn entail_starved(
+    premise: &str,
+    conclusion: &str,
+) -> [(ExhaustedBudget, EntailmentVerdict, Branch); 2] {
+    [
+        (NO_ROOTS, ExhaustedBudget::Nodes),
+        (NO_RULES, ExhaustedBudget::RuleApplications),
+    ]
+    .map(|(budget, reason)| {
+        let (mut dict, prem, concl) = parse_two(premise, conclusion);
+        let out = DirectChecker::with_budget(budget).entailment(&mut dict, &prem, &concl);
+        (reason, out.verdict, out.branch)
+    })
 }
 
 #[test]
@@ -1013,13 +1020,18 @@ fn entailment_budget_fallback_rl_recovers_entailed() {
     // is attributed to the branch that broke the tie, not to the tableau that gave up.
     let premise = ":A rdfs:subClassOf :B . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert_eq!(
-        v,
-        EntailmentVerdict::Entailed,
-        "the RL fallback must recover the verdict the starved tableau abandoned"
-    );
-    assert_eq!(b, Branch::RlMaterialization, "traceability: the fallback branch owns it");
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Entailed,
+            "RL recovery after {reason:?}"
+        );
+        assert_eq!(
+            b,
+            Branch::RlMaterialization,
+            "traceability: the fallback branch owns it"
+        );
+    }
     // Control: with the DEFAULT budget the tableau decides it itself and nothing is attributed
     // to a profile branch — the fallback is reached only through budget exhaustion.
     let (v_default, b_default) = entail(premise, conclusion);
@@ -1035,16 +1047,20 @@ fn entailment_budget_fallback_rl_recovers_not_entailed() {
     // entailed, recovered from a starved tableau.
     let premise = ":A rdfs:subClassOf :C .";
     let conclusion = ":A owl:disjointWith :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert_eq!(
-        v,
-        EntailmentVerdict::NotEntailed,
-        "the RL fallback must recover the negative verdict too"
-    );
-    assert_eq!(b, Branch::RlMaterialization);
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::NotEntailed,
+            "RL recovery after {reason:?}"
+        );
+        assert_eq!(b, Branch::RlMaterialization);
+    }
     // Same answer as the complete tableau at the default budget — the fallback agrees with the
     // branch it is standing in for, it does not invent a different verdict.
-    assert_eq!(entail(premise, conclusion).0, EntailmentVerdict::NotEntailed);
+    assert_eq!(
+        entail(premise, conclusion).0,
+        EntailmentVerdict::NotEntailed
+    );
 }
 
 #[test]
@@ -1055,13 +1071,17 @@ fn entailment_budget_fallback_keeps_resource_budget_when_out_of_profile() {
     // — a starved tableau is never rescued by a guess.
     let premise = "[ owl:complementOf :B ] rdfs:subClassOf :C . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(_))),
-        "out-of-profile refutation must keep the ResourceBudget abstention, got {:?}",
-        v
-    );
-    assert_eq!(b, Branch::AlchTableau, "the abstention is still the tableau's");
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(reason))
+        );
+        assert_eq!(
+            b,
+            Branch::AlchTableau,
+            "the abstention is still the tableau's"
+        );
+    }
 }
 
 #[test]
@@ -1073,14 +1093,14 @@ fn entailment_budget_fallback_respects_the_rl_divergence_guard() {
     // This is the guard discipline of the consistency branches applying unchanged.
     let premise = ":A rdfs:subClassOf :C . :a rdf:type :A .";
     let conclusion = ":a rdf:type :B .";
-    let (v, b) = entail_starved(premise, conclusion);
-    assert!(
-        matches!(v, EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(_))),
-        "the RL divergence guard must block a `Consistent`-derived NotEntailed, got {:?}",
-        v
-    );
-    assert!(!v.is_not_entailed());
-    assert_eq!(b, Branch::AlchTableau);
+    for (reason, v, b) in entail_starved(premise, conclusion) {
+        assert_eq!(
+            v,
+            EntailmentVerdict::Unknown(UnknownReason::ResourceBudget(reason))
+        );
+        assert!(!v.is_not_entailed());
+        assert_eq!(b, Branch::AlchTableau);
+    }
     // The COMPLETE tableau does decide it (negatively) at the default budget — proof that the
     // abstention above is the guard being conservative, not the answer being unknowable.
     assert_eq!(entail(premise, conclusion).0, EntailmentVerdict::NotEntailed);

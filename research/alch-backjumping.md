@@ -32,6 +32,14 @@ presence of A in the label. Applying this shortcut to an arbitrary left side
 would be wrong. For instance `∀R.⊤` holds even where it never occurs in the
 label. All the antecedents above still require internalisation.
 
+**Order disjuncts after absorption.** A named class can unfold into an
+expensive witness tree even when a different class would satisfy the
+union at the root. Before the first atom with absorbed conclusions, try
+all later atoms with no conclusions, in their original order. The other
+arms retain their relative order. This preference uses the completed
+trigger table, including axioms that occur after the union. It neither
+removes an alternative nor changes the support needed for a forced arm.
+
 **Keep one proof per fact.** Associate each label entry with a sorted set of
 live decision levels. Roots, asserted facts and edges start unconditionally.
 An existential gives its support to the new node, incoming edge and filler.
@@ -76,6 +84,21 @@ each failure, taking the final arm as forced. Losing an earlier refutation
 could turn a conditional clash into an unconditional one. Stack indices
 are local to the active branch and are reused only after restoring the
 snapshot and discharging the failed assumption.
+
+## Restoring a branch
+
+Independent ABox choices can all remain live until acceptance. Each
+choice records the node count, edge count and position in an undo log.
+New nodes and edges append to the forest. A concept added to a node
+present at the latest live choice goes into the log exactly once, on
+first insertion. All such nodes already carry every internalised GCI
+because deterministic saturation precedes each choice.
+
+On a jump, remove the logged entries since the target choice, then drop
+the appended nodes and edges. This also undoes changes made under skipped
+choices. A node added after the most recent choice needs no log entries
+until a later choice saves it. Every earlier snapshot discards that node
+entirely. The work counters remain cumulative.
 
 ## Bounds and checks
 
