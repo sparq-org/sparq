@@ -76,6 +76,12 @@ impl Key {
             return self.rebuild_from_blocks(anchor, blocks).map(Rc::new);
         }
         let rebuild = || {
+            // With pending updates, scan_sorted would merge a second permutation
+            // before clipping to the anchor window. Reuse the live probe rows
+            // and retain the result just like a clean-base rebuild.
+            if delta != 0 {
+                return self.rebuild_from_blocks(anchor, blocks).map(Rc::new);
+            }
             let mut probe = [None; 3];
             probe[2 - self.probe_pos] = self.bound;
             anchor_probe_incidence(graph, anchor, self.probe_pos, &probe).map(Rc::new)
@@ -240,6 +246,8 @@ impl Key {
 }
 
 thread_local! {
+    #[cfg(test)]
+    pub(super) static PROBE_SCANS: Cell<usize> = const { Cell::new(0) };
     static RECENT: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };
     static BUILT: Cell<bool> = const { Cell::new(false) };

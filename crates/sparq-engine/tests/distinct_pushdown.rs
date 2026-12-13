@@ -808,21 +808,28 @@ mod incidence {
         exact_fired
     }
 
-    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
-        let exact_fired = check_conditioned_results(g, body, predicates);
-        // A bound object needs OPS for blocks and OSP for incidence. A bound
-        // subject needs SPO and SOP respectively. Compact indexes lack OPS and SOP.
+    fn assert_conditioned_prunes(g: &Graph, body: &str, predicates: &[&str]) {
+        assert!(check_conditioned_results(g, body, predicates));
         let (built, skipped) = anchor_incidence_testing::stats();
-        let full_index = BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop);
-        if full_index {
-            assert!(exact_fired, "both runs must complete the block scan");
-            assert!(built, "conditioned incidence must build");
-            assert!(
-                skipped > 0,
-                "conditioned incidence must prune a no-hit predicate"
-            );
+        assert!(built, "conditioned incidence must build");
+        assert!(
+            skipped > 0,
+            "conditioned incidence must prune a no-hit predicate"
+        );
+    }
+
+    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
+        // Compact indexes lack OPS for object-bound blocks and SOP for a
+        // cold, clean subject-bound incidence scan.
+        if BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop) {
+            assert_conditioned_prunes(g, body, predicates);
         } else {
-            assert_eq!((built, skipped), (false, 0), "incidence must decline");
+            check_conditioned_results(g, body, predicates);
+            assert_eq!(
+                anchor_incidence_testing::stats(),
+                (false, 0),
+                "incidence must decline"
+            );
         }
     }
 
@@ -863,6 +870,7 @@ mod incidence {
             .unwrap();
             assert!(fork.store().has_overlay());
             assert!(!check_conditioned_results(&fork, object, &["hit", "new"]));
+            assert_conditioned_prunes(&fork, subject, &["incomingHit"]);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -902,8 +910,8 @@ mod incidence {
         )
         .unwrap();
         assert!(g.store().has_overlay());
-        assert_conditioned(&g, body, &["incomingMiss"]);
-        assert!(distinct_pushdown_testing::stats().0);
+        // Merged SPO blocks suffice for incidence even without SOP.
+        assert_conditioned_prunes(&g, body, &["incomingMiss"]);
     }
 
     #[test]
@@ -911,16 +919,19 @@ mod incidence {
         let mut g = conditioned_dataset();
         let out = "?person rdf:type foaf:Person . ?person ?predicate ex:target";
         let incoming = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        assert_conditioned(&g, out, &["hit"]);
+        assert_conditioned(&g, incoming, &["incomingHit"]);
+        // The first query with an overlay seeds subsequent repairs back to
+        // the frozen base, even on a compact store without SOP.
         let check = |g: &Graph, active: bool| {
             if active {
                 assert_conditioned(g, out, &["miss", "never"]);
-                assert_conditioned(g, incoming, &["incomingMiss", "incomingNever"]);
+                assert_conditioned_prunes(g, incoming, &["incomingMiss", "incomingNever"]);
             } else {
                 assert_conditioned(g, out, &["hit"]);
-                assert_conditioned(g, incoming, &["incomingHit"]);
+                assert_conditioned_prunes(g, incoming, &["incomingHit"]);
             }
         };
-        check(&g, false);
         let frozen = g.snapshot();
         for (old, new) in [("p0", "outsider"), ("outsider", "p0")] {
             sparq_engine::update_in_place(

@@ -1116,6 +1116,8 @@ pub(super) fn anchor_probe_incidence(
     // Keep the probe's bound prefix. On compact indexes scan_sorted can fall back
     // to a different order, so check the first unbound column before clipping.
     let scan = graph.store().scan_sorted(probe_ip, probe_jpos);
+    #[cfg(test)]
+    anchor_incidence::PROBE_SCANS.set(anchor_incidence::PROBE_SCANS.get() + 1);
     let order = scan.perm.order();
     let jk = order.iter().position(|&c| probe_ip[c].is_none())?;
     if order[jk] != probe_jpos {

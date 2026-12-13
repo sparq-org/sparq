@@ -1,0 +1,5 @@
+{
+  "pr": 7513,
+  "date": "2026-12-13",
+  "reason": "The store scan checks for additions before testing for deletions, and the shared DISTINCT block intersection now clips to the anchor range. Both changes compile with anchor incidence disabled."
+}

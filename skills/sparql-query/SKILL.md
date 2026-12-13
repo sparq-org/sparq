@@ -1204,9 +1204,11 @@ SPARQL Update `USING` identity behavior.
   member lookups would repeatedly scan the same deletions, the engine rebuilds the
   set from the merged predicate blocks. Row and byte limits also use these live
   blocks so that only current witnesses count toward the incidence set's budget.
-  A cold cache or a new base after compaction or reopen rebuilds from live indexes.
-  No incidence data is written to disk. Non-predicate projections and missing index
-  orders use exact evaluation.
+  On a cache miss or a change of base, the engine reuses those blocks if updates
+  are pending. This avoids merging a second index. Without pending updates or
+  working-set limits, a cold build scans the index ordered by the join column.
+  No incidence data is written to disk. Non-predicate projections and missing
+  required index orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is

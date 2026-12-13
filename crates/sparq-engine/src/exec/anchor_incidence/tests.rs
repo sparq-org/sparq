@@ -164,6 +164,53 @@ fn anchor_triples(count: usize) -> String {
         .collect()
 }
 
+#[test]
+fn cold_q09_reuses_merged_blocks_after_one_insert() {
+    const Q09: &str = "SELECT DISTINCT ?p WHERE {
+        { ?x <urn:t> <urn:c> . ?s ?p ?x } UNION { ?x <urn:t> <urn:c> . ?x ?p ?o }
+    }";
+    let mut ttl = anchor_triples(300);
+    for i in 0..900 {
+        ttl.push_str(&format!(
+            "<urn:d{i}> <urn:maker> <urn:x{}> . <urn:d{i}> <urn:noise> <urn:c> .\n",
+            i % 300
+        ));
+    }
+    // Compact indexes can run the incoming branch before the UNION falls back.
+    let branches = if BUILT.contains(&Perm::Pso) { 2 } else { 1 };
+    // A clean base still uses the join-ordered scan once per supported arm.
+    let base = Graph::load_str(&ttl, "turtle").unwrap();
+    PROBE_SCANS.set(0);
+    assert_eq!(crate::query(&base, Q09).unwrap().rows.len(), 2);
+    assert_eq!(PROBE_SCANS.get(), branches);
+    RECENT.with_borrow_mut(Vec::clear);
+    // Repeat with the same keys on an unrelated base to cover replacement.
+    for _ in 0..2 {
+        let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+        g.insert_triple(iri("x0"), iri("link"), iri("x1")).unwrap();
+        assert_eq!(g.store().overlay_len(), 1);
+        reset_stats();
+        PROBE_SCANS.set(0);
+        REPAIRED.set(false);
+        let rows = crate::query(&g, Q09).unwrap().rows;
+        assert_eq!(rows.len(), 3);
+        for p in ["maker", "link", "t"] {
+            assert!(rows.contains(&vec![Some(iri(p))]));
+        }
+        assert!(stats().0 && stats().1 > 0);
+        assert!(!REPAIRED.get());
+        assert_eq!(PROBE_SCANS.get(), 0, "merged a second permutation");
+        RECENT.with_borrow(|entries| assert_eq!(entries.len(), branches));
+
+        g.remove_triple(iri("x0"), iri("link"), iri("x1")).unwrap();
+        let rows = crate::query(&g, Q09).unwrap().rows;
+        assert_eq!(rows.len(), 2);
+        assert!(!rows.contains(&vec![Some(iri("link"))]));
+        assert!(REPAIRED.get(), "the cold rebuild must seed later repairs");
+        assert_eq!(PROBE_SCANS.get(), 0);
+    }
+}
+
 // Compact stores support the unbound incoming probe without OPS.
 fn probe_edge(member: &str, predicate: &str) -> [Term; 3] {
     let mut edge = [iri(member), iri(predicate), iri("y")];
