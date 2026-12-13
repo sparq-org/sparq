@@ -15,18 +15,23 @@
 pub(crate) mod clausify;
 pub mod data_ranges;
 pub mod datatypes;
+mod direct;
 pub mod dl_profile;
 pub mod extract;
 pub(crate) mod hypertableau;
 pub mod incremental;
+mod justify;
 pub mod model;
 pub mod reasoner;
 pub(crate) mod vocab;
 
+pub use datatypes::DatatypeMap;
 pub use dl_profile::{check_dl, DlProfileReport, Unchecked, Violation, ViolationKind};
-pub use extract::{extract, ExtractError, ExtractErrorKind};
+pub use extract::{extract, extract_with_datatype_map, ExtractError, ExtractErrorKind};
 pub use incremental::{IncrementalChecker, Reuse};
+pub use justify::{justify, Justification, Justifications};
 pub use model::Ontology;
 pub use reasoner::{
-    check, Budget, Classification, Consistency, DlReport, Reasoner, UnknownReason, MAX_CARDINALITY,
+    check, check_with_datatype_map, Budget, Classification, Consistency, DlReport, Reasoner,
+    UnknownReason, MAX_CARDINALITY,
 };
