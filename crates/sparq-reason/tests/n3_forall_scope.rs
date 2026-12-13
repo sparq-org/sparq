@@ -127,8 +127,16 @@ fn incremental_rejects_forall_in_aggregation_clauses() {
 // Compare complete answer terms, and check the query first so a query-only mutant
 // cannot be killed merely by the forward oracle.
 fn query_parity(data: &str, premise: &str, expected: bool) {
+    query_rule_parity(
+        data,
+        &format!("{{ {premise} }} => {{ :hit :by :rule }}."),
+        expected,
+    );
+}
+
+fn query_rule_parity(data: &str, rule: &str, expected: bool) {
     let data = format!("@prefix : <{EX}>. {data}");
-    let query = format!("@prefix : <{EX}>. {{ {premise} }} => {{ :hit :by :rule }}.");
+    let query = format!("@prefix : <{EX}>. {rule}");
     let result = sparq_reason::reason_n3_query_terms(&data, &query);
     assert!(result.is_ok(), "{result:?}");
     let answers = result.unwrap();
@@ -583,6 +591,93 @@ fn closure_patterns_keep_enclosing_declarations_rigid() {
 }
 
 #[test]
+fn inline_closures_use_the_outer_join_before_freezing_parameters() {
+    let formula = "{ @forAll :z. :z :p :c. { @forAll :x. :x :p :a } => { :inner :ok :yes } }";
+    for (input, matched) in [(":c", true), (":d", false)] {
+        let data = format!(":outer :is {input}.");
+        for (op, expected) in [
+            ("log:conclusion ?r. ?r log:notIncludes", !matched),
+            ("log:conclusion ?r. ?r log:includes", matched),
+            ("log:supports", matched),
+        ] {
+            let rule = format!(
+                "@forAll :a. {{ :outer :is :a. {formula} {op} {{ :inner :ok :yes }} }} => {{ :hit :by :rule }}."
+            );
+            query_rule_parity(&data, &rule, expected);
+            // Reading a stored formula with the same name must not capture :a.
+            let stored = format!("{data} @forAll :a. :k :is {formula}.");
+            query_rule_parity(
+                &stored,
+                &rule.replace(formula, ":k :is ?f. ?f"),
+                op.ends_with("notIncludes"),
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_closures_keep_supplied_quickvars_rigid_and_inner_variables_free() {
+    let formula = "{ @forAll :z.
+        { :z :p :c } => { :z :q :b }.
+        { :z :p :d } => { :z :q :b }.
+        { @forAll :x. { :x :p ?v } => { :x :q :b } } => { ?v :match :yes } }";
+    for op in ["log:supports", "log:conclusion ?r. ?r log:includes"] {
+        for (data, single) in [
+            (":outer :is ?a.", None),
+            ("@forAll :a. :outer :is :a.", None),
+            (":outer :is :c.", Some(":c")),
+            (":outer :is :d.", Some(":d")),
+        ] {
+            let premise = format!(":outer :is ?v. {formula} {op}");
+            query_parity(
+                data,
+                &format!("{premise} {{ :c :match :yes. :d :match :yes }}"),
+                false,
+            );
+            for value in [":c", ":d"] {
+                query_parity(
+                    data,
+                    &format!("{premise} {{ {value} :match :yes }}"),
+                    single == Some(value),
+                );
+            }
+        }
+        // An unrelated inner rule variable can still take both values.
+        let local = formula.replace("?v", "?a");
+        query_parity(
+            ":outer :is ?a.",
+            &format!(":outer :is ?v. {local} {op} {{ :c :match :yes. :d :match :yes }}"),
+            true,
+        );
+    }
+}
+
+#[test]
+fn closures_restore_supplied_quickvars_inside_structured_values() {
+    for value in ["?a", "(?a)", "<<( :s :p ?a )>>"] {
+        for op in ["log:supports", "log:conclusion ?r. ?r log:includes"] {
+            let data = format!(":outer :is {value}.");
+            let formula = "{ :s :p ?v. { :s :p ?v } => { :s :q ?v } }";
+            query_parity(
+                &data,
+                &format!(":outer :is ?v. {formula} {op} {{ :s :q ?v }}"),
+                true,
+            );
+            let other = formula.replacen(
+                ":s :p ?v",
+                &format!(":s :p {}", value.replace("?a", ":c")),
+                1,
+            );
+            query_parity(
+                &data,
+                &format!(":outer :is ?v. {other} {op} {{ :s :q _:any }}"),
+                false,
+            );
+        }
+    }
+}
+
+#[test]
 fn a_closure_can_match_and_return_the_same_enclosing_parameter() {
     let data = "@forAll :a. :k :is { :a :p :b. { :a :p :b } => { :a :q :b } }.";
     query_parity(data, ":k :is ?g. ?g log:supports { _:v :q :b }", true);
@@ -685,18 +780,80 @@ fn ordinary_formula_join_can_supply_a_later_implication_in_either_order() {
 }
 
 #[test]
-fn nested_formula_choices_respect_multiplicity_and_row_limits() {
+fn nested_ground_formula_order_does_not_hide_a_match_or_cut_negation() {
+    let objects = |order: &[u8]| {
+        order
+            .iter()
+            .map(|i| format!("{{ :k :v {i} }}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let values = objects(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    for pattern in [&values, &objects(&[8, 7, 6, 5, 4, 3, 2, 1])] {
+        for (data, premise) in [
+            (
+                format!(":b :has {{ :s :says {values} }}."),
+                format!(":b :has {{ :s :says {pattern} }}"),
+            ),
+            (
+                format!("{{ ?z :says {values} }} => {{ ?z :q :b }}."),
+                format!("@forAll :x. {{ :x :says {pattern} }} => {{ :x :q :b }}"),
+            ),
+        ] {
+            query_parity(&data, &premise, true);
+            let rules = format!("{data} {{ {premise} }} => {{ :found :in :store }}.");
+            query_parity(&rules, "?g log:notIncludes { :found :in :store }", false);
+        }
+    }
+}
+
+#[test]
+fn containment_resumes_nested_pairings_after_a_later_constraint() {
+    for values in [":a, :b", ":b, :a"] {
+        let data =
+            format!(":k :is {{ @forAll :x. :x :says {{ :s :p {values} }}. :x :chosen :b }}.");
+        let pattern = "{ @forAll :x. :x :says { :s :p ?v. :s :p ?w }. :x :chosen ?v }";
+        for op in ["log:notIncludes", "log:includes", "log:supports"] {
+            query_parity(
+                &data,
+                &format!(":k :is ?g. ?g {op} {pattern}"),
+                op != "log:notIncludes",
+            );
+        }
+    }
+}
+
+fn with_join_limit(src: &str, rows: usize) -> Result<sparq_reason::N3Closure, String> {
     use sparq_reason::{reason_n3_terms_with_limits, ClosureLimits, NegationCycles};
 
+    let mut limits = ClosureLimits::default();
+    limits.max_join_rows = rows;
+    reason_n3_terms_with_limits(src, None, None, NegationCycles::Reject, limits)
+}
+
+#[test]
+fn containment_charges_and_projects_each_nested_binding() {
+    let src = format!(
+        "@prefix : <{EX}>.
+         :k :is {{ :s :says {{ :a :p :b, :c }} }}.
+         {{ :k :is ?g. ?g log:includes {{ :s :says {{ :a :p ?v, ?w }} }} }} => {{ ?v :pairs ?w }}."
+    );
+    let run = |rows| with_join_limit(&src, rows);
+    // One fact join, two containment matches and two firings.
+    assert!(run(4).err().unwrap().contains("max_join_rows"));
+    let rows = run(5).unwrap().derived;
+    assert_eq!(rows.len(), 2);
+    assert!(has(&rows, "b", "pairs", "c"));
+    assert!(has(&rows, "c", "pairs", "b"));
+}
+
+#[test]
+fn nested_formula_choices_respect_multiplicity_and_row_limits() {
     let src = format!(
         "@prefix : <{EX}>. :k :is ( {{ :s :says {{ :a :p :b, :c, :b }} }} ).
          {{ :k :is ( {{ :s :says {{ :a :p ?v, ?w, ?t }} }} ) }} => {{ ?v :pairs ?w }}."
     );
-    let run = |rows| {
-        let mut limits = ClosureLimits::default();
-        limits.max_join_rows = rows;
-        reason_n3_terms_with_limits(&src, None, None, NegationCycles::Reject, limits)
-    };
+    let run = |rows| with_join_limit(&src, rows);
     // Three distinct assignments of the single :c and two copies of :b.
     assert!(run(2).err().unwrap().contains("max_join_rows"));
     assert!(run(5).err().unwrap().contains("max_join_rows"));
@@ -704,6 +861,50 @@ fn nested_formula_choices_respect_multiplicity_and_row_limits() {
     assert_eq!(rows.len(), 3);
     for (v, w) in [("b", "b"), ("b", "c"), ("c", "b")] {
         assert!(has(&rows, v, "pairs", w));
+    }
+}
+
+#[cfg(feature = "explain")]
+#[test]
+fn existential_proof_breaks_equal_binding_ties_by_stored_evidence() {
+    use sparq_reason::n3::serialize::statement_keys;
+    use sparq_reason::{why_n3_document, MaterializedN3Graph};
+
+    let marker = [iri("hit"), iri("by"), iri("rule")];
+    let expected = statement_keys(&[
+        iri("r"),
+        iri("holds"),
+        Term::Formula(vec![
+            [iri("a"), iri("p"), iri("b")],
+            [iri("a"), iri("p"), iri("c")],
+        ]),
+    ]);
+    for padding in [0, 6] {
+        let extra: String = (0..padding)
+            .map(|i| format!(":u{i} :kind :thing. "))
+            .collect();
+        let src = format!(
+            "@prefix : <{EX}>.
+             :r :holds {{ :a :p :b. :a :p :c }}.
+             :r :holds {{ :a :p :c. :a :p :b }}.
+             {{ :r ?pred {{ :a :p ?v. :a :p ?w }} }} => {{ :hit :by :rule. :hit :also _:b }}.
+             {extra}"
+        );
+        for tree in [
+            why_n3_document(&src, &marker, Default::default())
+                .unwrap()
+                .unwrap(),
+            MaterializedN3Graph::new(&src, &[])
+                .unwrap()
+                .why(&marker)
+                .unwrap(),
+        ] {
+            let [leaf, root] = tree.nodes() else {
+                panic!("{tree:?}")
+            };
+            assert_eq!(root.premises, [0]);
+            assert_eq!(leaf.key, expected, "{src}");
+        }
     }
 }
 
@@ -845,17 +1046,12 @@ fn implication_projects_every_binding_and_joins_on_each() {
 
 #[test]
 fn implication_search_charges_each_match_and_shares_one_step_budget() {
-    use sparq_reason::{reason_n3_terms_with_limits, ClosureLimits, NegationCycles};
     let src = format!(
         "@prefix : <{EX}>.
          {{ ?z :p :a. ?z :p :b }} => {{ ?z :q :b }}.
          {{ @forAll :x. {{ :x :p ?u. :x :p ?v }} => {{ :x :q :b }} }} => {{ :s :saw ?u }}."
     );
-    let run = |rows| {
-        let mut limits = ClosureLimits::default();
-        limits.max_join_rows = rows;
-        reason_n3_terms_with_limits(&src, None, None, NegationCycles::Reject, limits)
-    };
+    let run = |rows| with_join_limit(&src, rows);
     // Two matches and two firings.
     assert!(run(3).err().unwrap().contains("max_join_rows"));
     assert_eq!(run(4).unwrap().derived.len(), 2);

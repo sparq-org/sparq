@@ -311,12 +311,14 @@ impl StepBudget {
         self.depth += 1;
     }
 
-    /// A formula match ended. When it was the outermost, its unused free steps are
-    /// dropped.
-    pub(crate) fn exit_formula(&mut self) {
+    /// Leave this match, returning any unused outermost allowance to it alone.
+    /// A suspended match can resume with that remainder, never a fresh allowance.
+    pub(crate) fn exit_formula(&mut self) -> usize {
         self.depth -= 1;
         if self.depth == 0 {
-            self.free = 0;
+            std::mem::take(&mut self.free)
+        } else {
+            0
         }
     }
 

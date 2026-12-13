@@ -48,7 +48,9 @@ let g = Graph::from_parts(dict, triples);
   rejected; `xsd:time`, durations, XML datatypes deferred.
 - **Notation3** — `{ … } => { … }` rules with EYE-validated builtins and shared exact
   decimal arithmetic. A premise-local `@forAll` requires an independent universal from
-  the current document or closure. Enclosing declarations stay fixed inside a closure.
+  the current document or closure. Inline `log:conclusion` and `log:supports` apply outer
+  bindings before closing the formula. Enclosing universals stay fixed during that run.
+  A formula supplied by a variable keeps its stored terms.
   Quantified implications match only asserted rules, including those with an empty premise.
   Use `reason_n3_terms` for universal facts, `reason_n3_query` for projections and
   `reason_n3_pass_all` for closure plus rules. See the [inference guide](../../skills/inference/SKILL.md)

@@ -1183,9 +1183,11 @@ the profile.
   across all atoms. This can miss entailments that require combining separately
   quantified facts.
 
-  An enclosing `@forAll` declaration stays fixed in ordinary fact patterns and
-  on both sides of an implication. Declare it inside the formula if the
-  formula's rules should instantiate it locally.
+  `log:conclusion` and `log:supports` first substitute outer bindings throughout
+  an inline subject. A formula received through a variable keeps its stored
+  terms. Enclosing declarations and quickvars supplied by an outer binding
+  stay fixed during the closure, including on both sides of an implication.
+  Variables introduced by the inner rule can still bind locally.
 
   Forward rules and queries support these binders in the subject or object of a
   stored-predicate atom, including lists and triple terms, and across the two sides
@@ -1197,8 +1199,13 @@ the profile.
   of the fixed rule set. An ordinary `?s log:implies ?o` join depends on stored facts.
   The matcher tries statement pairings on both sides under one substitution.
   Ordinary formula joins also pass each matching binding to later atoms.
+  A containment test can retry nested statement pairings when a later
+  pattern rules out its first choice. A virtual list access (`rdf:first` or
+  `rdf:rest`) still takes the first match for its computed value.
   With `explain`, `why_n3_document` and `MaterializedN3Graph::why` show the
-  supporting assertion as a leaf, preserving its statement order. An ordinary
+  supporting assertion as a leaf, preserving its statement order. For equal
+  bindings of an existential firing, the original statements and their
+  evidence kinds break ties in premise order. An ordinary
   fact with the same terms retains its own derivation.
   The assertion stays outside ordinary fact joins and dictionary proof steps.
   The incremental graph evaluates quantified premises with the batch engine.

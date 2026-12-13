@@ -129,6 +129,20 @@ impl Evidence {
     }
 }
 
+// Compare the original statement, including row order, then its source.
+impl Ord for Evidence {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        serialize::row_cmp(self.statement(), other.statement())
+            .then_with(|| matches!(self, Self::Rule(_)).cmp(&matches!(other, Self::Rule(_))))
+    }
+}
+
+impl PartialOrd for Evidence {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// One forward-chaining derivation step (conclusion, rule index, premises).
 type DerivationStep = ([Term; 3], usize, Vec<Evidence>);
 
@@ -1526,13 +1540,22 @@ fn canonical_new_firings(
     let mut slot: FxHashMap<String, usize> = FxHashMap::default();
     for b in bindings {
         firing_key(&b, concl_vars, key);
+        // A delta seed may have recorded a later atom first. Equal maps
+        // still need a canonical witness in premise order.
+        #[cfg(feature = "explain")]
+        let b = {
+            let mut b = b;
+            b.support.sort_unstable_by_key(|(at, _)| *at);
+            b
+        };
         if tie_break {
             if let Some(&i) = slot.get(key.as_str()) {
                 let f = full_encoding(&b);
-                if full[i].is_none() {
-                    full[i] = Some(full_encoding(&out[i].1));
-                }
-                if full[i].as_ref().is_some_and(|kept| &f < kept) {
+                let kept = full[i].get_or_insert_with(|| full_encoding(&out[i].1));
+                let order = f.cmp(kept);
+                #[cfg(feature = "explain")]
+                let order = order.then_with(|| b.support.cmp(&out[i].1.support));
+                if order.is_lt() {
                     full[i] = Some(f);
                     out[i].1 = b;
                 }
@@ -1609,31 +1632,10 @@ fn rank_keys(keys: &[String], order: &mut Vec<u64>) -> u64 {
     index
 }
 
-/// Whether derivation `a` comes before `b` in the canonical order of the derivations of ONE
-/// conclusion (GH #6844): premise vectors compared lexicographically under
-/// [`serialize::row_cmp`], a shorter vector before a longer one that extends it, then the
-/// lower rule index.
-///
-/// A total order on `(premises, rule)` — `serialize::row_cmp` is `Equal` exactly on equal
-/// rows, so two derivations tie only when they record the same premises from the same rule,
-/// which makes them the same proof step. The conclusions are NOT compared: this orders the
-/// candidates for one fact, never the facts themselves, so the round's derivation order is
-/// left alone.
+/// Canonical order of derivations of ONE conclusion (GH #6844). Compare
+/// the premise vectors lexicographically, then prefer the lower rule index.
 fn step_precedes(a: &DerivationStep, b: &DerivationStep) -> bool {
-    use std::cmp::Ordering;
-    let (_, ra, pa) = a;
-    let (_, rb, pb) = b;
-    let by_premises = pa
-        .iter()
-        .zip(pb)
-        .map(|(x, y)| serialize::row_cmp(x.statement(), y.statement()))
-        .find(|o| *o != Ordering::Equal)
-        // Every compared row was equal, so the shorter vector is a prefix of the longer.
-        .unwrap_or_else(|| pa.len().cmp(&pb.len()));
-    match by_premises {
-        Ordering::Equal => ra < rb,
-        o => o == Ordering::Less,
-    }
+    (&a.2, a.1) < (&b.2, b.1)
 }
 
 /// The length of `a` and `b`'s common prefix.
@@ -3156,7 +3158,7 @@ fn match_premise_admitted(
                 } else {
                     Arrived::AsWritten
                 };
-                let Some(scope_term) = bounded::substitute_deep(&pat[0], &b, &bw.truncated) else {
+                let Some(scope_term) = scope_subject(&pat[0], &b, &bw.truncated) else {
                     continue;
                 };
                 // The pattern: the formula written in place, or (GH #6936), with a FORMULA
@@ -3168,7 +3170,7 @@ fn match_premise_admitted(
                 // unbound variable), and every object with the store as the scope, still
                 // matches as the empty pattern: the stratification does not read a
                 // pattern given through a variable (GH #6943).
-                let formula_scope = match &scope_term {
+                let formula_scope = match scope_term.as_ref() {
                     Term::Formula(_) => true,
                     Term::Lit(v, _, _) => v == "true",
                     _ => false,
@@ -3207,12 +3209,14 @@ fn match_premise_admitted(
                     }
                     None => written,
                 };
-                let matches: Vec<Binding> = match scope_term {
+                let matches: Vec<Binding> = match scope_term.as_ref() {
                     // log:supports searches the closure in place: no term is built.
                     Term::Formula(ts) if matches!(op, ScopeOp::Supports) => {
-                        with_formula_closure(&ts, bw, |scope| formula_containment(scope, inner, &b, bw))
+                        with_formula_closure(ts, &pat[0], &b, bw, |scope| {
+                            formula_containment(scope, inner, &b, bw)
+                        })
                     }
-                    Term::Formula(ts) => formula_containment(&ts, inner, &b, bw),
+                    Term::Formula(ts) => formula_containment(ts, inner, &b, bw),
                     // `{}` parses as the literal true — the EMPTY formula:
                     // it includes nothing (and notIncludes everything).
                     Term::Lit(v, _, _) if v == "true" => formula_containment(NO_STATEMENTS, inner, &b, bw),
@@ -4981,10 +4985,8 @@ fn premise_universals_matchable(premise: &[[Term; 3]]) -> bool {
 /// The check reads the complete binding, so the order the atoms were matched in does not
 /// matter.
 fn independent_firing(b: &Binding, universals: &[String], own: &str) -> bool {
-    // Quickvars quantify the outermost document. Every generated name,
-    // including a rewritten premise blank, contains a dot, which they cannot.
-    let local =
-        |v: &str| v.starts_with(own) || (own == serialize::UNIVERSAL_VAR && !v.contains('.'));
+    // Quickvars quantify the outermost document.
+    let local = |v: &str| v.starts_with(own) || (own == serialize::UNIVERSAL_VAR && quickvar(v));
     let mut targets: Vec<&str> = Vec::with_capacity(universals.len());
     for u in universals {
         match b.get(u) {
@@ -5160,12 +5162,6 @@ fn join_formulas(
     _at: usize,
     _evidence: impl Fn() -> Evidence,
 ) -> bool {
-    // When every variable is already fixed, one pairing suffices.
-    let fixed = !pairs.iter().any(|(ps, _)| {
-        ps.iter()
-            .flatten()
-            .any(|t| mentions_var(t, &|v| !unbindable_var(v) && seed.get(v).is_none()))
-    });
     #[cfg(feature = "explain")]
     let support = OnceCell::new();
     let mut admitted = true;
@@ -5182,7 +5178,7 @@ fn join_formulas(
             b.support.push((_at, Rc::clone(edge)));
         }
         rows.push(b);
-        fixed
+        false
     });
     admitted
 }
@@ -5203,24 +5199,22 @@ fn visit_formula_matches(
 
 type FormulaPair<'a> = (&'a [[Term; 3]], &'a [[Term; 3]]);
 
-/// Each statement pairing takes one step. Allow a non-backtracking scan of
-/// each outer pair (including its nested formulas) once, never per retry.
 fn formula_unify(
     pairs: &[FormulaPair<'_>],
     seed: &Binding,
     steps: &mut bounded::StepBudget,
-    visit: impl FnMut(Binding) -> bool,
+    mut visit: impl FnMut(Binding) -> bool,
 ) -> Option<bool> {
     if pairs.iter().any(|(ps, vs)| ps.len() != vs.len()) {
         return Some(false);
     }
-    let free = pairs.iter().fold(0usize, |n, (ps, vs)| {
-        n.saturating_add(formula_statements(ps).saturating_mul(formula_statements(vs)))
-    });
-    steps.enter_formula(free);
-    let matched = formula_search(pairs, seed, steps, visit);
-    steps.exit_formula();
-    matched
+    let mut search = FormulaSearch::new(pairs.to_vec(), seed.clone());
+    while let Some(b) = search.next(steps).ok()? {
+        if visit(b) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// The statements of `ts` and of every formula nested in them.
@@ -5313,63 +5307,147 @@ fn statement_counts(rows: &[[Term; 3]]) -> Vec<(&[Term; 3], usize)> {
     counts
 }
 
-/// Multiset matching with one choice point per paired statement. Each
-/// formula has its own counts. Pairing statements can introduce nested
-/// formula pairs, which are searched under the same binding and undone with
-/// the pairing that introduced them. No call stack is spent per statement.
-fn formula_search(
-    initial: &[FormulaPair<'_>],
-    seed: &Binding,
-    steps: &mut bounded::StepBudget,
-    mut visit: impl FnMut(Binding) -> bool,
-) -> Option<bool> {
-    let mut pairs = initial.to_vec();
-    let mut choices: Vec<_> = pairs.iter().map(|(_, vs)| statement_counts(vs)).collect();
-    // One choice records the pair, pattern and value indices, the number
-    // of pending pairs before the choice, and the incoming substitution.
-    let mut stack = Vec::new();
-    let mut b = seed.clone();
-    let (mut pair, mut row, mut start) = (0, 0, 0);
-    'search: loop {
-        while pair < pairs.len() && row == pairs[pair].0.len() {
-            pair += 1;
-            row = 0;
+/// The unused statements of one formula and where to resume (pair, row)
+/// when all of its pattern rows match.
+struct FormulaChoices<'a> {
+    values: Vec<(&'a [Term; 3], usize)>,
+    resume: Option<(usize, usize)>,
+}
+
+/// A successful pairing. Undoing it drops exactly the nested formulas it
+/// introduced and restores the substitution from before the pairing.
+struct Pairing {
+    pair: usize,
+    row: usize,
+    value: usize,
+    count: usize,
+    before: Binding,
+}
+
+/// Depth-first multiset matching. The explicit stack lets both ordinary
+/// joins and containment resume at the last choice without recursion.
+struct FormulaSearch<'a> {
+    pairs: Vec<FormulaPair<'a>>,
+    choices: Vec<FormulaChoices<'a>>,
+    stack: Vec<Pairing>,
+    seed: Option<Binding>,
+    free: usize,
+}
+
+impl<'a> FormulaSearch<'a> {
+    fn new(pairs: Vec<FormulaPair<'a>>, seed: Binding) -> Self {
+        // Allow a non-backtracking scan of each outer pair (including its
+        // nested formulas) once, never per retry.
+        let free = pairs.iter().fold(0usize, |n, (ps, vs)| {
+            n.saturating_add(formula_statements(ps).saturating_mul(formula_statements(vs)))
+        });
+        let mut search = Self {
+            pairs,
+            choices: Vec::new(),
+            stack: Vec::new(),
+            seed: Some(seed),
+            free,
+        };
+        search.schedule(None);
+        search
+    }
+
+    /// Search each newly discovered pair before the next sibling statement.
+    /// Indices stay stable while a choice point is live.
+    fn schedule(&mut self, resume: Option<(usize, usize)>) {
+        for i in self.choices.len()..self.pairs.len() {
+            self.choices.push(FormulaChoices {
+                values: statement_counts(self.pairs[i].1),
+                resume: if i + 1 < self.pairs.len() {
+                    Some((i + 1, 0))
+                } else {
+                    resume
+                },
+            });
         }
-        if pair == pairs.len() {
-            if visit(b) {
-                return Some(true);
+    }
+
+    fn backtrack(&mut self) -> Option<(usize, usize, usize, Binding)> {
+        let Pairing {
+            pair,
+            row,
+            value,
+            count,
+            before,
+        } = self.stack.pop()?;
+        self.pairs.truncate(count);
+        self.choices.truncate(count);
+        self.choices[pair].values[value].1 += 1;
+        Some((pair, row, value + 1, before))
+    }
+
+    /// One substitution, exhaustion, or a cut under the shared step budget.
+    fn next(&mut self, steps: &mut bounded::StepBudget) -> Result<Option<Binding>, ()> {
+        steps.enter_formula(self.free);
+        let result = self.advance(steps);
+        self.free = steps.exit_formula();
+        result
+    }
+
+    fn advance(&mut self, steps: &mut bounded::StepBudget) -> Result<Option<Binding>, ()> {
+        if self.pairs.is_empty() {
+            return Ok(self.seed.take());
+        }
+        let mut cursor = self
+            .seed
+            .take()
+            .map(|b| (0, 0, 0, b))
+            .or_else(|| self.backtrack());
+        'search: while let Some((pair, row, start, b)) = cursor {
+            let (ps, _) = self.pairs[pair];
+            if row == ps.len() {
+                let Some((next, i)) = self.choices[pair].resume else {
+                    // A complete match visits every pattern variable. If
+                    // none was new, all pairings give the same substitution.
+                    if self
+                        .stack
+                        .first()
+                        .is_some_and(|first| first.before.len() == b.len())
+                    {
+                        self.stack.clear();
+                    }
+                    return Ok(Some(b));
+                };
+                cursor = Some((next, i, 0, b));
+                continue;
             }
-        } else {
-            let (ps, _) = pairs[pair];
-            let count = pairs.len();
-            for (j, (value, left)) in choices[pair].iter_mut().enumerate().skip(start) {
+            let count = self.pairs.len();
+            for (j, (value, left)) in self.choices[pair].values.iter_mut().enumerate().skip(start) {
                 if *left == 0 {
                     continue;
                 }
                 if !steps.take() {
-                    return None;
+                    return Err(());
                 }
                 let mut nb = b.clone();
-                let mut formulas = FormulaMatch::Defer(&mut pairs);
-                if formulas.all(&ps[row], *value, &mut nb)? {
+                let mut formulas = FormulaMatch::Defer(&mut self.pairs);
+                if formulas.all(&ps[row], *value, &mut nb) == Some(true) {
                     *left -= 1;
-                    choices.extend(pairs[count..].iter().map(|(_, vs)| statement_counts(vs)));
-                    stack.push((pair, row, j, count, b));
-                    b = nb;
-                    row += 1;
-                    start = 0;
+                    self.stack.push(Pairing {
+                        pair,
+                        row,
+                        value: j,
+                        count,
+                        before: b,
+                    });
+                    cursor = if self.pairs.len() > count {
+                        self.schedule(Some((pair, row + 1)));
+                        Some((count, 0, 0, nb))
+                    } else {
+                        Some((pair, row + 1, 0, nb))
+                    };
                     continue 'search;
                 }
-                pairs.truncate(count);
+                self.pairs.truncate(count);
             }
+            cursor = self.backtrack();
         }
-        let Some((prev, i, j, count, before)) = stack.pop() else {
-            return Some(false);
-        };
-        pairs.truncate(count);
-        choices.truncate(count);
-        choices[prev][j].1 += 1;
-        (pair, row, start, b) = (prev, i, j + 1, before);
+        Ok(None)
     }
 }
 
@@ -5503,32 +5581,33 @@ impl Escape {
     }
 
     fn term(&self, t: &mut Term) {
-        match t {
-            Term::Var(v) => self.name(v),
-            Term::Formula(rows) => rows.iter_mut().flatten().for_each(|t| self.term(t)),
-            Term::List(ms) => ms.iter_mut().for_each(|t| self.term(t)),
-            Term::Triple(tr) => tr.iter_mut().for_each(|t| self.term(t)),
-            _ => {}
-        }
+        rewrite_vars(t, &|v| self.name(v));
+    }
+}
+
+/// Rewrite variable names in place without copying the surrounding value.
+fn rewrite_vars(t: &mut Term, rewrite: &impl Fn(&mut String)) {
+    match t {
+        Term::Var(v) => rewrite(v),
+        Term::Formula(ts) => ts
+            .iter_mut()
+            .flatten()
+            .for_each(|m| rewrite_vars(m, rewrite)),
+        Term::List(ms) => ms.iter_mut().for_each(|m| rewrite_vars(m, rewrite)),
+        Term::Triple(tr) => tr.iter_mut().for_each(|m| rewrite_vars(m, rewrite)),
+        _ => {}
     }
 }
 
 /// Every variable of `stmts` named `from + rest` renamed to `to + rest`, at any depth.
 fn rename_var_prefix(stmts: &mut [[Term; 3]], from: &str, to: &str) {
-    fn go(t: &mut Term, from: &str, to: &str) {
-        match t {
-            Term::Var(v) => {
-                if let Some(rest) = v.strip_prefix(from) {
-                    *t = Term::Var(format!("{to}{rest}"));
-                }
+    for t in stmts.iter_mut().flatten() {
+        rewrite_vars(t, &|v| {
+            if v.starts_with(from) {
+                v.replace_range(..from.len(), to);
             }
-            Term::Formula(ts) => ts.iter_mut().flatten().for_each(|m| go(m, from, to)),
-            Term::List(ms) => ms.iter_mut().for_each(|m| go(m, from, to)),
-            Term::Triple(tr) => tr.iter_mut().for_each(|m| go(m, from, to)),
-            _ => {}
-        }
+        });
     }
-    stmts.iter_mut().flatten().for_each(|t| go(t, from, to));
 }
 
 /// Rename a conclusion's own universals (`__uc.<iri>`, [`parser::scope_rule`]) to the
@@ -6204,10 +6283,11 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
     }
     /// Pattern statement `pi` being matched against the scope: its visit, and the next
     /// scope statement to try.
-    struct Scan {
+    struct Scan<'a> {
         visit: Visit,
         pi: usize,
         next: usize,
+        nested: Option<Box<FormulaSearch<'a>>>,
     }
     // At most one scan per pattern statement is in progress.
     let mut scans: Vec<Scan> = Vec::with_capacity(pat.len());
@@ -6303,27 +6383,46 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
                 },
                 pi,
                 next: 0,
+                nested: None,
             });
         }
-        // Resume the innermost scan at its next matching scope statement.
+        // Try every substitution for this scope statement before moving
+        // to the next one. A later pattern may reject the first pairing.
         let Some(scan) = scans.last_mut() else {
             return;
         };
         let v = &scan.visit;
         let p = &pat[scan.pi];
-        while let Some(st) = scope.get(scan.next) {
-            let st: &[Term; 3] = st.borrow();
-            scan.next += 1;
-            #[cfg(test)]
-            tests::SCOPE_STATEMENTS_TRIED.with(|n| n.set(n.get() + 1));
-            let mut nb = v.b.clone();
-            // Out of unification steps: the search stops, as a cut.
-            let Some(matched) = FormulaMatch::First(unify).all(p, st, &mut nb) else {
-                return steps.spend();
+        loop {
+            let nb = if let Some(search) = &mut scan.nested {
+                match search.next(unify) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => {
+                        scan.nested = None;
+                        continue;
+                    }
+                    Err(()) => return steps.spend(),
+                }
+            } else {
+                let Some(st) = scope.get(scan.next) else {
+                    break;
+                };
+                scan.next += 1;
+                #[cfg(test)]
+                tests::SCOPE_STATEMENTS_TRIED.with(|n| n.set(n.get() + 1));
+                let mut nb = v.b.clone();
+                let mut pairs = Vec::new();
+                if FormulaMatch::Defer(&mut pairs).all(p, st.borrow(), &mut nb) != Some(true) {
+                    continue;
+                }
+                if !pairs.is_empty() {
+                    scan.nested = Some(Box::new(FormulaSearch::new(pairs, nb)));
+                    continue;
+                }
+                nb
             };
             // A match that bound nothing new extends nothing to check.
-            if matched && (nb.len() == v.b.len() || within_depth(&nb, bw))
-            {
+            if nb.len() == v.b.len() || within_depth(&nb, bw) {
                 visit = Some(Visit {
                     order: v.order.clone(),
                     at: v.at + 1,
@@ -6384,6 +6483,56 @@ const LIFTED_UNIVERSAL: &str = "__ul.";
 /// parameter until we return to that parent, including in deeper closures.
 const ENCLOSING_UNIVERSAL: &str = "__ur.";
 
+/// Apply outer bindings throughout a written formula before closing or
+/// searching it. A variable supplies one opaque value, borrowed as stored.
+fn scope_subject<'a>(
+    subject: &'a Term,
+    b: &'a Binding,
+    run: &Truncation,
+) -> Option<std::borrow::Cow<'a, Term>> {
+    use std::borrow::Cow;
+    match subject {
+        Term::Var(v) => Some(Cow::Borrowed(b.get(v).unwrap_or(subject))),
+        _ => bounded::substitute_deep(subject, b, run).map(Cow::Owned),
+    }
+}
+
+/// Every engine-generated name contains a dot, which a source quickvar cannot.
+fn quickvar(v: &str) -> bool {
+    !v.contains('.')
+}
+
+/// Follow the written subject only as far as each substitution site. A
+/// quickvar supplied there is an outer value, even if a variable written
+/// independently in an inner rule has the same spelling.
+fn freeze_supplied(written: &Term, value: &mut Term, b: &Binding, prefix: &str) {
+    match (written, value) {
+        (Term::Var(v), t) if b.get(v).is_some() => {
+            rewrite_vars(t, &|v| {
+                if quickvar(v) {
+                    v.insert_str(0, prefix);
+                }
+            });
+        }
+        (Term::Formula(ps), Term::Formula(ts)) => {
+            for (p, t) in ps.iter().flatten().zip(ts.iter_mut().flatten()) {
+                freeze_supplied(p, t, b, prefix);
+            }
+        }
+        (Term::List(ps), Term::List(ts)) => {
+            for (p, t) in ps.iter().zip(ts) {
+                freeze_supplied(p, t, b, prefix);
+            }
+        }
+        (Term::Triple(ps), Term::Triple(ts)) => {
+            for (p, t) in ps.iter().zip(ts.iter_mut()) {
+                freeze_supplied(p, t, b, prefix);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// A forward rule's own conclusion universal inside the [`formula_closure`] run `k`:
 /// `__uk.<k>.<iri>`, asserted as that run's `__ul.<k>.<iri>`.
 const CLOSURE_CONCLUSION_UNIVERSAL: &str = "__uk.";
@@ -6428,6 +6577,8 @@ impl Drop for ScopeSalt<'_> {
 
 fn with_formula_closure<R>(
     ts: &[[Term; 3]],
+    subject: &Term,
+    b: &Binding,
     bw: &BwCtx,
     f: impl FnOnce(&[&[Term; 3]]) -> R,
 ) -> R {
@@ -6485,7 +6636,13 @@ fn with_formula_closure<R>(
         format!("{LIFTED_UNIVERSAL}{}.", depth - 1)
     };
     let rigid = format!("{ENCLOSING_UNIVERSAL}{depth}.");
+    let supplied = format!("{ENCLOSING_UNIVERSAL}q{depth}.");
     let mut lifted = ts.to_vec();
+    if let Term::Formula(written) = subject {
+        for (p, t) in written.iter().flatten().zip(lifted.iter_mut().flatten()) {
+            freeze_supplied(p, t, b, &supplied);
+        }
+    }
     rename_var_prefix(&mut lifted, &parent, &rigid);
     parser::own_universals_to(&mut lifted, &lift);
     for row in lifted {
@@ -6586,6 +6743,7 @@ fn with_formula_closure<R>(
     let mut derived: Vec<[Term; 3]> = closed.all.into_iter().collect();
     parser::own_universals_from(&mut derived, &lift);
     rename_var_prefix(&mut derived, &rigid, &parent);
+    rename_var_prefix(&mut derived, &supplied, "");
     // `closed.all` is a hash SET: draining it yields the derivations in an order that
     // depends on the closure's insertion history and on the hasher's word size (native vs
     // `wasm32`). A formula is an ORDERED vector of rows to the engine, so that order is part
@@ -8021,17 +8179,16 @@ fn eval_functional_inner(
             }
         };
     }
-    // log:conclusion closes the subject formula as bound, borrowed (not copied into an
-    // argument list). The closure ran under the run's limits; the formula holding all of
-    // it is one more term, sized from the borrowed closure before its statements are
-    // copied.
+    // Size the result from the borrowed closure before copying its statements.
     if let Func::LogConclusion = f {
-        let bound = match subj {
-            Term::Var(v) => b.get(v)?,
-            other => other,
+        if !matches!(subj, Term::Var(_) | Term::Formula(_)) {
+            return None;
+        }
+        let bound = scope_subject(subj, &b, &bw.truncated)?;
+        let Term::Formula(ts) = bound.as_ref() else {
+            return None;
         };
-        let Term::Formula(ts) = bound else { return None };
-        let result = with_formula_closure(ts, bw, |all| {
+        let result = with_formula_closure(ts, subj, &b, bw, |all| {
             let bytes = formula_bytes(all.iter().copied());
             (!refused_term(&bw.truncated, pending, Derived::Result(f), bytes, || bytes))
                 .then(|| Term::Formula(all.iter().map(|t| (*t).clone()).collect()))
@@ -11808,7 +11965,10 @@ mod tests {
         let bw = BwCtx::new(&[], Truncation::top_level(), RunShared::for_sources(&[]));
         let outer = bw.visited.borrow().scope_salt();
         let want = serialize::fnv1a64(&serialize::formula_canonical_key(&ts));
-        let inside = with_formula_closure(&ts, &bw, |_| bw.visited.borrow().scope_salt());
+        let subject = Term::Formula(ts.clone());
+        let inside = with_formula_closure(&ts, &subject, &Binding::new(), &bw, |_| {
+            bw.visited.borrow().scope_salt()
+        });
         assert_eq!(inside, want, "the salt is the interned canonical key of the closure");
         assert_ne!(
             inside,
@@ -13345,6 +13505,29 @@ mod tests {
                 b
             })
             .collect()
+    }
+
+    #[cfg(feature = "explain")]
+    #[test]
+    fn existential_ties_compare_evidence_kind_in_premise_order() {
+        let row = ["s", "p", "o"].map(|s| Term::Iri(s.into()));
+        let fact = Rc::new(Evidence::Fact(row.clone()));
+        let rule = Rc::new(Evidence::Rule(row));
+        let mut first = Binding::new();
+        first.support = vec![(0, rule.clone()), (1, fact.clone())];
+        // A delta seed visits the second atom first. Its rule witness
+        // sorts later, but the first atom's fact decides the tie.
+        let mut delta = Binding::new();
+        delta.support = vec![(1, rule), (0, fact.clone())];
+        let result = canonical_new_firings(
+            vec![first, delta],
+            &[],
+            &mut FxHashSet::default(),
+            true,
+            &mut FiringScratch::default(),
+        );
+        assert_eq!(result.len(), 1);
+        assert!(result[0].1.support.contains(&(0, fact)));
     }
 
     #[test]
