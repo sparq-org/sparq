@@ -37,6 +37,14 @@ INDEXED_SCAN_CONTRACTS = (
     "indexed_scan_rejects_a_later_source_after_nonmatching_rows",
     "indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection",
 )
+REPEATED_SCAN_CONTRACTS = (
+    "ops_core_scan_tests::repeated_scan_variable_retains_the_first_position_payload",
+    "ops_core_scan_tests::repeated_scan_variable_rejects_the_later_position_payload",
+    "ops_closed_plan_tests::default_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::graph_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::substitution_scan_keeps_the_first_position_payload",
+    "ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload",
+)
 ROWS_CONTRACTS = (
     "identity_named_view_excludes_default_assertions_and_inactive_rows",
     "rows_plain_string_numeric_class_is_not_a_numeric_value",
@@ -148,7 +156,7 @@ NOIR_FILTERS = tuple(f"ops_core_tests::{op}_" for op in OPERATORS) + (
     "ops_core_tests::expression_same_type_strings_compare_authenticated_identity",
     "ops_core_tests::expression_string_ordering_keeps_checked_payloads",
     "ops_core_envelope::",
-) + OPENING_AND_EXPRESSION_CONTRACTS
+) + REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS
 
 
 def live_tests(root: Path) -> set[str]:
@@ -220,7 +228,7 @@ def check_noir_listing(output: str) -> int:
                 for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
     required |= {f"ops_core_tests::{name}" for name in ROWS_CONTRACTS}
     required |= {f"ops_core_scan_tests::{name}" for name in INDEXED_SCAN_CONTRACTS}
-    required.update(OPENING_AND_EXPRESSION_CONTRACTS)
+    required.update(REPEATED_SCAN_CONTRACTS + OPENING_AND_EXPRESSION_CONTRACTS)
     if not required <= names or not any(n.startswith("ops_core_reads::") for n in names):
         raise ValueError("hosted Noir contract inventory is incomplete")
     return len(names)

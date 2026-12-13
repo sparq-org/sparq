@@ -38,6 +38,7 @@
     "path-negated-both-orientations",
     "path-negated-duplicate-forward",
     "path-negated-duplicate-reverse",
+    "path-negated-repeated-variable",
     "path-negated-set",
     "path-sequence",
     "path-sequence-aggregate-bag",

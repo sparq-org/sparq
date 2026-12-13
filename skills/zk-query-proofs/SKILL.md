@@ -68,9 +68,10 @@ and registers no method. See [query-method contracts](references/query-method-co
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
 cover portable planning, canonical envelope policy, verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
-For `ASK { ?x <urn:p> ?x }`, SCAN matches subject and object by RDF term identity and
-keeps the subject's payload in the private trace. Default patterns read the credential
-merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
+For `ASK { ?x <urn:p> ?x }` and `ASK { ?x !<urn:q> ?x }`, SCAN matches subject and
+object by RDF term identity and keeps the subject's payload in the private trace.
+Default patterns read the credential merge. Use
+`GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
 RDF integers within the public row bound. In EXISTS and NOT EXISTS, keep outer
 variables used by a subquery in its projection and keep outer references out of

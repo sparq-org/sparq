@@ -15,6 +15,14 @@ gate = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = gate
 spec.loader.exec_module(gate)
 
+REPEATED_SCAN_TESTS = (
+    "ops_core_scan_tests::repeated_scan_variable_retains_the_first_position_payload",
+    "ops_core_scan_tests::repeated_scan_variable_rejects_the_later_position_payload",
+    "ops_closed_plan_tests::default_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::graph_scan_keeps_the_first_position_of_a_repeated_variable",
+    "ops_closed_plan_tests::substitution_scan_keeps_the_first_position_payload",
+    "ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload",
+)
 OPENING_AND_EXPRESSION_TESTS = (
     "suite_metadata_tests::digest_default_graph_is_canonical",
     "suite_metadata_tests::digest_opening_authenticates_the_same_signed_tree",
@@ -102,7 +110,7 @@ class QueryProfiles(unittest.TestCase):
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
         names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
-        names += [f"sparq_noir_query_core {name}" for name in OPENING_AND_EXPRESSION_TESTS]
+        names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         self.assertEqual(profile.check_noir_listing("\n".join(names)), len(names))
         for missing in range(len(names)):
             with self.subTest(missing=missing), self.assertRaises(ValueError):
@@ -123,6 +131,7 @@ class QueryProfiles(unittest.TestCase):
                  for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
         names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
         names |= {f"ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS}
+        names.update(REPEATED_SCAN_TESTS)
         for name in names:
             self.assertTrue(any(selected in name for selected in profile.NOIR_FILTERS), name)
 
@@ -145,7 +154,7 @@ class QueryProfiles(unittest.TestCase):
                  for case in ("honest", "missing", "extra", "reordered", "padding", "overflow")}
         names |= {f"ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS}
         names.add("ops_core_reads::reads_check_every_active_input_row")
-        names.update(OPENING_AND_EXPRESSION_TESTS)
+        names.update(REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS)
         guards = {f"ops_core_scan_tests::{name}" for name in expected}
         names |= guards
         self.assertEqual(profile.check_noir_listing("\n".join(f"sparq_noir_query_core {n}" for n in names)), len(names))
@@ -262,13 +271,14 @@ class QueryPolicyFeatures(unittest.TestCase):
         names += ["sparq_noir_query_core ops_core_reads::reads_check_every_active_input_row"]
         names += [f"sparq_noir_query_core ops_core_tests::{name}" for name in profile.ROWS_CONTRACTS]
         names += [f"sparq_noir_query_core ops_core_scan_tests::{name}" for name in profile.INDEXED_SCAN_CONTRACTS]
-        names += [f"sparq_noir_query_core {name}" for name in OPENING_AND_EXPRESSION_TESTS]
+        names += [f"sparq_noir_query_core {name}" for name in REPEATED_SCAN_TESTS + OPENING_AND_EXPRESSION_TESTS]
         names += self.policy_listing()
         core = ROOT / "zk/noir-query/core"
         for missing, other_package in (
             (None, False),
             ("ops_core_scan_tests::indexed_scan_rejects_a_constant_match_in_output_padding", True),
             ("ops_core_scan_tests::indexed_scan_rejects_a_wrong_payload_source", False),
+            ("ops_closed_plan_tests::substitution_scan_rejects_the_later_position_payload", False),
             ("suite_metadata_tests::digest_opening_cannot_change_a_term_kind", False),
             ("expr_binding_tests::bind_error_is_unbound", False),
             ("expr_binding_tests::bind_error_is_unbound", True),

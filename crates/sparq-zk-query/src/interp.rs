@@ -335,10 +335,10 @@ pub fn evaluate_dataset(
     Ok(Trace { tables, result })
 }
 
-fn scan_rows<'a>(
+fn scan_rows(
     pattern: &[Slot],
     variables: &[Var],
-    dataset: impl IntoIterator<Item = &'a [Cell; 4]>,
+    dataset: impl IntoIterator<Item = impl AsRef<[Cell]>>,
     parameters: &[Option<Cell>],
     context: Option<(&[Var], Option<&[Cell]>)>,
 ) -> Vec<Row> {
@@ -347,23 +347,24 @@ fn scan_rows<'a>(
     }
     let mut rows = vec![];
     let mut seen = BTreeSet::new();
-    for quad in dataset {
+    for cells in dataset {
+        let cells = cells.as_ref();
         let mut row = vec![Cell::default(); variables.len()];
         let mut matches = true;
         for (i, slot) in pattern.iter().enumerate() {
             match slot {
                 Slot::Parameter(p) => {
-                    matches &= quad[i].same_term(parameters[*p as usize].expect("term parameter"));
+                    matches &= cells[i].same_term(parameters[*p as usize].expect("term parameter"));
                 }
                 Slot::Variable(v) => {
                     let captured = context
                         .and_then(|(schema, row)| row.map(|row| lookup(schema, row, *v)))
                         .unwrap_or_default();
                     if captured.bound {
-                        matches &= quad[i].same_term(captured);
+                        matches &= cells[i].same_term(captured);
                     } else {
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
-                        matches &= row[col].bind_scan_cell(quad[i]);
+                        matches &= row[col].bind_scan_cell(cells[i]);
                     }
                 }
             }

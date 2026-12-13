@@ -11,6 +11,17 @@
     }
   },
   {
+    "id": "path-negated-repeated-variable",
+    "features": ["paths_negated"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:a> .",
+    "query": "ASK { ?x !<urn:q> ?x }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
     "id": "exists-mixed-arithmetic-boolean",
     "features": ["exists"],
     "spec": "https://www.w3.org/TR/sparql11-query/#defn_evalExists",

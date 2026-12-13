@@ -66,6 +66,27 @@ fn graph_scan_keeps_the_first_position_of_a_repeated_variable() {
     );
 }
 
+fn substitution_scan(out_key: Field) {
+    let (data, mut out) = repeated_scan_dataset();
+    let row = data.rows[0];
+    out.rows[0][0].key = out_key;
+    crate::ops_closed_substitute::scan::<1, 1, 1, 1, 1, 1, 1>(
+        [[[row[0], row[1], row[2], unbound()]]], [1], 1, [1; 3],
+        crate::ops_closed_dataset::unit_context(), [0, 1, 0], [1; 3],
+        [unbound(), iri(9), unbound()], false, 0, out,
+    );
+}
+
+#[test]
+fn substitution_scan_keeps_the_first_position_payload() {
+    substitution_scan(11);
+}
+
+#[test(should_fail_with = "operator rows")]
+fn substitution_scan_rejects_the_later_position_payload() {
+    substitution_scan(22);
+}
+
 #[test(should_fail_with="operator length")] fn default_scan_missing(){crate::ops_closed_dataset::scan(dataset(),crate::ops_closed_dataset::unit_context(),[1,1,0],[1;3],[iri(1),iri(2),unbound()],empty::<4,1>());}
 #[test(should_fail_with="operator length")] fn default_scan_extra(){crate::ops_closed_dataset::scan(dataset(),crate::ops_closed_dataset::unit_context(),[1,1,0],[1;3],[iri(1),iri(2),unbound()],append(append(empty::<4,1>(),[iri(3)],true),[iri(3)],true));}
 #[test(should_fail_with="table order")] fn default_scan_reordered(){let mut d=dataset();d.rows[2][2]=iri(4);let out=append(append(empty::<4,1>(),[iri(4)],true),[iri(3)],true);crate::ops_closed_dataset::scan(d,crate::ops_closed_dataset::unit_context(),[1,1,0],[1;3],[iri(1),iri(2),unbound()],out);}

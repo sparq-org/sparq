@@ -25,7 +25,12 @@ fn repeated_scan_variable_keeps_the_first_position_payload() {
     ) else {
         return;
     };
-    let query = "ASK { ?x <urn:p> ?x }";
+    check_repeated_scan("ASK { ?x <urn:p> ?x }", "scan first payload");
+    check_repeated_scan("ASK { ?x !<urn:q> ?x }", "operator rows");
+    support::complete(gate);
+}
+
+fn check_repeated_scan(query: &str, diagnostic: &str) {
     let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:a> .\n";
     let (mut data, _) = fixture_support::dataset(rdf);
     let matching = &mut data[0].quads[1];
@@ -46,7 +51,13 @@ fn repeated_scan_variable_keeps_the_first_position_payload() {
     .unwrap();
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
     fixture_support::assert_engine(query, rdf, &trace.result);
-    assert_eq!(trace.tables[0].rows, vec![vec![subject]]);
+    let mut changed = trace.clone();
+    // Keep the projection consistent so only the scan can reject the later payload.
+    for table in &mut changed.tables {
+        assert_eq!(table.rows, vec![vec![subject]], "{query}");
+        table.rows[0][0] = object;
+    }
+
     let package = generate(&plan).unwrap();
     let workspace = Workspace::new(&package);
     let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
@@ -55,17 +66,14 @@ fn repeated_scan_variable_keeps_the_first_position_payload() {
     };
     let input = render(&trace, [7; 32]);
     driver.execute(&input, "first_position").unwrap();
-    let mut changed = trace.clone();
-    changed.tables[0].rows[0][0] = object;
     fixture_support::assert_execution_refused(
         &driver,
         &render(&changed, [7; 32]),
         "later_position",
-        "scan first payload",
+        diagnostic,
     );
     fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, [7; 32]));
     fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
-    support::complete(gate);
 }
 
 #[test]
