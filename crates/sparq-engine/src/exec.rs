@@ -412,12 +412,7 @@ impl<'dataset> LocalVocab<'dataset> {
         }
         let id = LOCAL_BASE + self.terms.len() as Id;
         self.nums.push(match &t {
-            // sq-74oy4 / sq-6b1lj: cache the DATATYPE-AWARE f64 (`numeric_cache_f64`)
-            // — the SAME acceptance the graph `numeric_value` cache and the lenient `as_num`
-            // seam use — so a computed (BIND/aggregate) numeric term joins/compares identically
-            // to a graph term. It validates raw RDF lexical bytes verbatim and rejects a per-datatype-
-            // ill-formed lexical (`"1.5"^^xsd:integer`); either folds to the NaN cache-miss
-            // sentinel, deferring `=`/`<`/`>` to the exact evaluator (which type-errors it).
+            // A cache miss sends comparisons to the same exact path as stored terms.
             Term::Literal(l) => numeric_cache_f64(l).unwrap_or(f64::NAN),
             _ => f64::NAN,
         });
@@ -600,6 +595,16 @@ use self::expr::*;
 
 mod compiled;
 pub(crate) use self::compiled::*;
+
+/// Whether a unary call to this IRI is an XSD constructor handled by the
+/// engine before consulting the extension function registry.
+pub fn is_builtin_cast(iri: &str) -> bool {
+    oxrdf::NamedNodeRef::new(iri)
+        .ok()
+        .and_then(XsdCast::from_iri)
+        .is_some()
+}
+
 /// Thread-local PRNG behind `RAND()` (sq-98w7z.1).
 ///
 /// The old arm drew `uuid::Uuid::new_v4()` — an OS-RNG syscall — PER ROW. SPARQL
@@ -852,3 +857,10 @@ mod exact_temporal_sort_cache_tests;
 /// registry back, on normal return and on unwind alike.
 #[cfg(test)]
 mod scoped_registry_tests;
+
+#[cfg(feature = "scalar-program")]
+mod scalar_program;
+#[cfg(feature = "scalar-program")]
+use self::scalar_program::eval_scalar;
+#[cfg(not(feature = "scalar-program"))]
+use self::compiled::eval_compiled as eval_scalar;

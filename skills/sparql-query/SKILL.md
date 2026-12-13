@@ -199,6 +199,23 @@ and `describe_prepared_with_budget_detailed` return `QueryFailure` with typed
 restored; never infer a category from the diagnostic. Ordinary expression errors
 retain SPARQL semantics. Existing String-returning entry points are unchanged.
 
+For incremental rule evaluation, `query_bgp_with_pattern_source(graph, patterns,
+(index, store), input, budget)` evaluates a basic graph pattern with one
+zero-based occurrence reading an alternate `TripleStore`. Build that store
+with IDs from `graph`'s dictionary. Pass `None` for the initial solution or
+`Some(&pattern)` to join the solutions of an input pattern. The input uses one
+`NOW()` instant and has no BASE, even inside a registered function. The
+planner can start with a selective scan before joining the input. For cyclic
+blocks or input keys spread across scans or triple terms, Leapfrog Triejoin
+can restrict matches using key tuples bound in every input row. The final
+join preserves duplicate solutions and handles UNDEF. Empty results retain
+all input and block variables, including those inside triple terms. The whole
+join shares one budget and returns a `QueryResult` or a typed `QueryFailure`.
+
+Use `sparq_engine::is_builtin_cast(iri)` with an IRI string to identify XSD
+constructors that take precedence over registered extensions for unary calls.
+The argument expression can still be volatile.
+
 SELECT/ASK entry points (each has `_prepared`, `_with_budget`, and `_view` variants):
 
 - `query(&Graph, &str) -> Result<QueryResult, String>` — SELECT (also accepts ASK, returning the
@@ -806,21 +823,21 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTER comparisons are VALUE-EXACT, incl. high-precision `xsd:decimal`** (`sq-lr2ii`).
-  A single-pattern `?v OP const` numeric FILTER is normally pushed into the scan and decided via the
-  O(1) f64 `numerics` cache (`extract_sargable`). Because an f64 cannot represent a decimal with
-  `> 15` significant digits exactly (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0`
-  with the integer `1`), that fast path is **declined** whenever the graph holds such a decimal
-  or any valid integer/decimal literal missing from the numeric cache
-  (`Graph::has_high_precision_decimal`), OR the constant itself has `> 15` significant digits — the
-  comparison then falls back to the exact evaluator (`=`/`<`/`>`/`<=`/`>=` decided by exact decimal
-  string arithmetic, matching the `BIND((?v = c) AS ?b)` expression path). The decline is
-  graph-wide/conservative: a graph carrying one high-precision decimal or uncached exact numeric skips the
-  numeric-pushdown optimisation for all its numeric FILTERs, never the wrong answer.
-  Forks inherit the safety verdict and scanned dictionary watermark. After a write
-  to a graph proved safe, this gate checks only appended IDs and memoizes the
-  result for the next numeric FILTER. A newly inserted uncached exact value still
-  disables pushdown, including through UPDATE and transactions.
+- **Integer and decimal EBV and comparisons** preserve the distinction between zero
+  and nonzero values. In FILTER and BIND, a tiny positive decimal satisfies
+  `?v > 0` and `?v > 0.0`. With an `xsd:float` or `xsd:double` operand, promotion
+  can round the decimal to zero, making `?v > 0e0` false.
+  A single-pattern `?v OP const` numeric FILTER normally uses the floating-point cache.
+  Stored terms, locally computed terms and decimal constants share the
+  [cache admission rules](../data-formats/SKILL.md#literal-validity-and-cache-eligibility).
+  A nonzero decimal that rounds to zero or a subnormal, or a decimal with more
+  than `f64::DIGITS` significant digits, bypasses the cache. Comparisons against
+  another decimal or an integer use the exact value. Literal zero remains eligible.
+  If `Graph::has_decimal_needing_exact_comparison()` finds any uncached valid
+  integer or decimal, numeric FILTER pushdown is disabled across that graph.
+  The verdict follows forks, UPDATE and transactions. The optional value join
+  can still use rounded images to find candidates because FILTER rechecks them.
+
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -969,6 +986,13 @@ SPARQL Update `USING` identity behavior.
   let _g2 = update_prepared(&graph, &pu)?;
   # Ok::<(), String>(())
   ```
+- **Scalar expression programs** are opt-in. Add `features = ["scalar-program"]` to the
+  `sparq-engine` dependency to compile eligible FILTER and BIND expressions once per
+  operator. Calls to `query` and prepared queries use the same API. The program preserves
+  short-circuit evaluation, RDF terms and unbound cells. It runs after any vectorized
+  FILTER attempt. Empty and single-row inputs, strict numeric or temporal capacity
+  checks, arithmetic comparisons, expressions needing too many temporary slots and
+  some lazy builtin arguments use the tree evaluator. The feature is off by default.
 - **Vectorized columnar primitives** are the non-default `vectorized` cargo feature (M4 plan, bead
   `sq-hvfe`): the `chunk` module's `DataChunk` (a column-major, vector-at-a-time id-level batch),
   a **decode kernel** (`DataChunk::decode_numeric_column` → a contiguous `Vec<f64>` value column,
@@ -979,6 +1003,18 @@ SPARQL Update `USING` identity behavior.
   decode kernel's output — M4 Phase 3 `sq-pntvh.3`), and a selection/gather kernel
   (`DataChunk::apply_selection`). When off, zero columnar code compiles and the default native + wasm
   builds are byte-identical (no new dependencies; no `unsafe`).
+  Decoding validates uncached integers and decimals without filling the cache.
+  `select_decoded` compares only the rounded `f64` images, so a positive decimal
+  can tie with zero. Use `chunk.select_numeric(&graph, column, VecCmp::Gt(0.0))`
+  to resolve ties against the original IDs. For integer and decimal cells,
+  `select_numeric` uses the exact integer value of an integral `f64` threshold,
+  even when its shortest spelling changes the last digits. Fractional thresholds
+  normally use the shortest decimal spelling, so `VecCmp::Eq(0.1)` matches the
+  decimal `0.1`. If `sparq_core::decimal_needs_exact_comparison` flags the
+  spelling for excess precision or a subnormal value, the kernel uses the
+  exact `f64` value.
+  For example, `VecCmp::Eq(1_700_000_000.0 + 1.0 / 256.0)` matches the
+  decimal `1700000000.00390625`.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).
@@ -1250,13 +1286,10 @@ SPARQL Update `USING` identity behavior.
   `unsafe`).
 - **DP join-order enumerator (DPccp)** is the `dp-planner` cargo feature (bead `sq-iywur`;
   Moerkotte & Neumann, VLDB 2006; made default-on for `sparq-cli` by bead `sq-7d3dj.30.5`).
-  It enumerates every **connected-subgraph / connected-complement pair** of the BGP join graph
-  and fills a DP table `best[S]` = the minimum-`Cout` **bushy** join tree over pattern set `S`,
-  finding a provably `Cout`-optimal order (seeded from the SAME index-range/characteristic-set
-  cardinality estimator GOO uses) — with **zero cross products** between patterns that share no
-  variable. When the feature is compiled (as in `sparq-cli`), DPccp fires **by default** for
-  any BGP with ≥ 3 patterns within the subgraph budget — no install call required. To opt out
-  for one scope (restores greedy GOO), or to set an explicit budget, use the scoped helpers:
+  The library leaves the feature off by default. When compiled, DP is active on
+  eligible binary groups with at least three patterns. It chooses a bushy tree
+  minimizing estimated intermediate cardinalities (`Cout`) within the planning
+  budget. Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
   // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
@@ -1266,17 +1299,20 @@ SPARQL Update `USING` identity behavior.
   // Explicit install at a custom budget:
   let rows = sparq_engine::with_dp_planner_budget(1024, || sparq_engine::query(&graph, sparql))?;
   ```
-  It is **ORDER-ONLY**: a BGP is a commutative/associative natural join, so every tree yields the SAME
-  bindings — the DP changes join order, never the answer (proven by the on-vs-off differential suite
-  `tests/query_features/dp_planner_differential.rs`, which runs in BOTH feature states). DPccp is worst-case
-  exponential, so the enumerator counts connected subgraphs first and **falls back to greedy GOO** when
-  the count exceeds `DpConfig::max_subgraphs`, on a **disconnected** BGP (a cross-product query or an
-  all-constant pattern), and for BGPs with fewer than 3 patterns (for n≤2, greedy is already optimal
-  and carries less overhead than the full enumeration path). Cyclic BGPs already route to LFTJ, so the
-  DP only ever governs binary-plan BGPs. Its payoff on adversarial BGP shapes is a measurable hypothesis
-  for the canonical perf host, not a baked-in number. Hypergraph **DPhyp** and interesting-orders-in-
-  the-DP-table are NOT implemented. When off, zero DP code compiles, the default build is byte-identical,
-  and no new dependencies are added (no `unsafe`).
+  A top-level SELECT projection directly over a plain BGP can execute the
+  winning splits with ordered scans and index bind joins. Each split must
+  share exactly one variable, and each pattern must have distinct variable
+  slots. A selective subtree can drive a leaf lookup. Other scans can use
+  the optional `semijoin-bitmap` prefilter. Matching actual orders allow a
+  merge join. Other connected inputs use a hash join.
+
+  Any active query limit or capacity check, FILTER, expression projection,
+  VALUES, LIMIT or OFFSET keeps the ordinary execution path. Nested groups
+  and tracing also keep their existing plans. A declined optimization leaves
+  the original generic DP executor available. DP falls back to greedy GOO
+  for fewer than three patterns, disconnected groups or exhausted enumeration
+  budgets. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
+  in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the
