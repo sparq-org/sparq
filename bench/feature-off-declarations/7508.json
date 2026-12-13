@@ -1,0 +1,5 @@
+{
+  "pr": 7508,
+  "date": "2026-12-12",
+  "reason": "The shared scan and bind join loops now borrow scan predicates. Filter splitting and its callers also changed in the default WebAssembly build. IRI exclusion and the selective self-join planner remain feature gated."
+}

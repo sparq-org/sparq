@@ -413,6 +413,72 @@ fn take_work() -> [usize; 7] {
     WORK.with(|cell| cell.replace([0; 7]))
 }
 
+#[cfg(feature = "id-filter-fastpath")]
+mod excluded_seed {
+    use super::*;
+
+    const GROUP: &str = "{ ?s :p ?v . ?x :q ?v . ?x :a :hub . FILTER(?v != :hub) }";
+
+    fn graphs() -> [Graph; 2] {
+        // The first block ends at 1. Removing the hub rows before slicing
+        // pulls both copies of 2 and their large fanout into that block.
+        let mut ttl = String::from("@prefix : <http://ex/> .\n");
+        for i in 0..1023 {
+            ttl.push_str(&format!(":s{i} :p :hub .\n"));
+        }
+        ttl.push_str(":one :p 1 . :two :p 2 . :three :p 2 .\n");
+        ttl.push_str(":xHub :q :hub ; :a :hub . :xOne :q 1 ; :a :hub .\n");
+        for i in 0..3000 {
+            ttl.push_str(&format!(":x{i} :q 2 ; :a :hub .\n"));
+        }
+        [
+            Graph::load_str(&ttl, "turtle").unwrap(),
+            Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+        ]
+    }
+
+    #[test]
+    fn capped_budget_stops_before_later_fanout() {
+        let budget = crate::QueryBudget {
+            max_rows: Some(4000),
+            ..Default::default()
+        };
+        let ask = format!("PREFIX : <http://ex/> ASK {GROUP}");
+        let select = format!("PREFIX : <http://ex/> SELECT ?v WHERE {GROUP} LIMIT 1");
+        for g in graphs() {
+            assert!(crate::ask_with_budget(&g, &ask, &budget).unwrap());
+            let result = crate::query_with_budget(&g, &select, &budget).unwrap();
+            assert_eq!(result.rows, [vec![Some(oxrdf::Literal::from(1).into())]]);
+            let plan = crate::explain(&g, &select).unwrap();
+            assert_eq!(plan.matches("filter ?v != IRI id").count(), 1, "{plan}");
+            // Asking for another answer must still reach and charge the next block.
+            let next = select.replace("LIMIT 1", "LIMIT 2");
+            assert!(crate::query_with_budget(&g, &next, &budget)
+                .unwrap_err()
+                .contains("max-rows"));
+        }
+    }
+
+    #[test]
+    fn capped_outer_bind_never_sees_later_keys() {
+        let query = format!(
+            "PREFIX : <http://ex/> SELECT ?v ?ok WHERE {{
+                {GROUP} BIND(IF(?v = 1, true, :missing(?v)) AS ?ok)
+            }} LIMIT 1"
+        );
+        for g in graphs() {
+            let result = crate::query(&g, &query).unwrap();
+            assert_eq!(
+                result.rows,
+                [vec![
+                    Some(oxrdf::Literal::from(1).into()),
+                    Some(oxrdf::Literal::from(true).into())
+                ]]
+            );
+        }
+    }
+}
+
 #[test]
 fn capped_rhs_three_block_miss() {
     let mut ttl = String::from("@prefix : <http://ex/> .\n");

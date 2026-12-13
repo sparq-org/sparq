@@ -167,7 +167,7 @@ SHA_FULL=\$(git rev-parse HEAD)
 step "checked out \$SHA"
 
 step "cargo build sparq-cli (release)"
-run_step build-sparq-cli ${STEP_BUILD_TIMEOUT} -- cargo build --release -q -p sparq-cli \
+run_step build-sparq-cli ${STEP_BUILD_TIMEOUT} -- cargo build --release -q -p sparq-cli --features id-filter-fastpath \
   || step "WARN: sparq-cli build failed"
 
 step "sp2b gen (${SP2B_TRIPLES} triples)"

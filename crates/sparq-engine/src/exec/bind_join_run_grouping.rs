@@ -806,6 +806,8 @@ fn dp_bushy_probes_both_arms_and_matches_nested_loops() {
 #[cfg(feature = "dp-planner")]
 thread_local! {
     static DP_JOINS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    #[cfg(feature = "id-filter-fastpath")]
+    pub(super) static MAX_DP_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "dp-planner")]
@@ -816,6 +818,36 @@ pub(super) fn observe_dp_join(indexed: bool) {
     } else {
         (fast, generic + 1)
     });
+}
+
+#[cfg(all(feature = "dp-planner", feature = "id-filter-fastpath"))]
+#[test]
+fn skewed_self_join_keeps_dp_after_the_anchor_expands() {
+    // The long q08/q12b arm after substitution. Only two creators have
+    // names. Expanding all creator pairs before joining names is quadratic.
+    let mut ttl = String::from(
+        "@prefix : <http://ex/> . :d :creator :hub . :hub :name 'Hub' . :a0 :name 'Ada' .\n",
+    );
+    for i in 0..128 {
+        ttl.push_str(&format!(":d :creator :a{i} .\n"));
+    }
+    for i in 0..12 {
+        ttl.push_str(&format!(":other{i} :name 'Other' .\n"));
+    }
+    let query = "PREFIX : <http://ex/> SELECT ?name WHERE {
+        ?d :creator :hub . ?d :creator ?author . ?d2 :creator ?author .
+        ?d2 :creator ?other . ?other :name ?name . FILTER(?author != :hub)
+    }";
+    for g in [
+        Graph::load_str(&ttl, "turtle").unwrap(),
+        Graph::load_str_compressed(&ttl, "turtle").unwrap(),
+    ] {
+        MAX_DP_ROWS.take();
+        let result = crate::with_dp_planner(|| crate::query(&g, query)).unwrap();
+        assert_eq!(result.len(), 256);
+        // Includes the root join. Zero means the executor bypassed DP.
+        assert_eq!(MAX_DP_ROWS.take(), 256);
+    }
 }
 
 #[cfg(feature = "dp-planner")]

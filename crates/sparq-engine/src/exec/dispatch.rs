@@ -1455,7 +1455,7 @@ fn try_capped(
                 return Ok(None); // the unit relation: nothing to cap
             }
             if patterns.len() == 1 {
-                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, false);
+                let (pat_filters, residual) = split_sargable(graph, &patterns, &filters, false, None);
                 if residual.is_empty() {
                     // Single pattern, every FILTER pushed into the scan: stop the
                     // SCAN itself at `cap` rows (the cheapest capped form).
@@ -1710,8 +1710,6 @@ pub(super) fn eval_bgp_binary_capped(
     if !constraints.is_empty() {
         return Ok(None); // triple-term decomposition: keep the full path
     }
-    let (pat_filters, residual) = split_sargable(graph, patterns, filters, !local.correlation.is_empty());
-    let pfilter = |i: usize| -> Option<(usize, ScanCmp)> { pat_filters.get(i).copied().flatten() };
     let prepared = prepare_bgp(graph, patterns)?;
     if prepared.iter().any(|p| p.unsatisfiable) {
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
@@ -1722,6 +1720,9 @@ pub(super) fn eval_bgp_binary_capped(
         return Ok(Some(Bindings::unsorted(collect_vars(patterns), vec![])));
     }
     let seed = goo_seed(&prepared);
+    let (pat_filters, residual) =
+        split_sargable(graph, patterns, filters, !local.correlation.is_empty(), Some(seed));
+    let pfilter = |i: usize| pat_filters.get(i).copied().flatten();
     let seed_sort_col = goo_seed_sort(&prepared, seed, pfilter(seed).map(|(c, _)| c));
     let seed_all = scan_to_bindings(
         graph,
@@ -2900,7 +2901,8 @@ pub(super) fn eval_flat_conjunctive(
     filters: Vec<Expression>,
 ) -> Result<Bindings, String> {
     let (mut b, residual) = if bgp_uses_binary(patterns) {
-        let (pat_filters, residual) = split_sargable(graph, patterns, &filters, !local.correlation.is_empty());
+        let (pat_filters, residual) =
+            split_sargable(graph, patterns, &filters, !local.correlation.is_empty(), None);
         // Only seed from residual equalities. The ordinary numeric and temporal
         // pushdowns keep their scan filters, and every seed gets an exact recheck.
         #[cfg(feature = "value-join")]

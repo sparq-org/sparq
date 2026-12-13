@@ -1155,8 +1155,10 @@ SPARQL Update `USING` identity behavior.
   reject an excluded IRI on scans of a shared variable. For example, after SIP
   binds `?erdoes`, a leading `?author != ?erdoes` can keep that author out of
   the next creator join. The IRI must occur as a constant object in the group.
-  The full FILTER still runs on survivors. Captured bindings, strict numeric
-  or temporal capacity checks and proof recording disable this pushdown.
+  Capped ASK and LIMIT joins preserve the original seed scan and apply the
+  exclusion on later scans. The full FILTER still runs on survivors. Captured
+  bindings, strict numeric or temporal capacity checks and proof recording
+  disable this pushdown.
 - **DISTINCT-projection loose (skip) index scan** is a DEFAULT-ON, semantics-preserving optimisation
   (bead `sq-7d3dj.30.4`; research/sp2bench-complex-shape-deficit.md §2.3). For `SELECT DISTINCT ?p`
   over a BGP / **UNION** of BGPs where `?p` is the **single** projected variable, the executor
@@ -1274,7 +1276,7 @@ SPARQL Update `USING` identity behavior.
   budget. Use these helpers to change the planner for the calling thread.
   ```rust
   // Cargo.toml: sparq-engine = { version = "0.1", features = ["dp-planner"] }
-  // Default-on — no install required; DPccp fires for BGPs with ≥3 patterns within budget.
+  // DPccp is enabled by default for eligible groups within the planning budget.
   let rows = sparq_engine::query(&graph, sparql)?;
   // Explicit opt-out (restores greedy GOO for this scope):
   let greedy = sparq_engine::without_dp_planner(|| sparq_engine::query(&graph, sparql))?;
@@ -1295,8 +1297,9 @@ SPARQL Update `USING` identity behavior.
   for fewer than three patterns, disconnected groups or exhausted enumeration
   budgets. With `id-filter-fastpath`, an unbudgeted group can also use greedy
   index probes when the excluded IRI anchors a selective self-join and
-  every other scan is a much larger predicate range. Cyclic groups use Leapfrog Triejoin. DPhyp and interesting orders
-  in the DP table remain unimplemented.
+  the estimated input to each successive join is small enough to probe the
+  next predicate range on one shared key. Cyclic groups use Leapfrog Triejoin.
+  DPhyp and interesting orders in the DP table remain unimplemented.
 - **Membership-cluster pre-materialisation** is the non-default `cluster-materialize` cargo feature
   (bead `sq-7d3dj.30.14`; SP2Bench q07, research/sp2bench-complex-shape-deficit.md §5). It
   targets the container-membership idiom `?bag ?member ?doc` — a pattern with an UNBOUND predicate (the

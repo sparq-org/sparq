@@ -339,7 +339,7 @@ fn render_flat(
     filters: &[Expression],
     out: &mut String,
     d: usize,
-    _capped: bool,
+    capped: bool,
 ) -> Result<(), String> {
     if patterns.is_empty() {
         let _ = writeln!(out, "{}BGP (empty — unit solution)", indent(d));
@@ -395,7 +395,8 @@ fn render_flat(
     }
 
     // Binary plan: split the sargable filters, then replay the GOO loop.
-    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, false);
+    let capped_seed = capped.then(|| exec::goo_seed(&prepared));
+    let (pat_filters, residual) = exec::split_sargable(graph, patterns, filters, false, capped_seed);
     let _ = writeln!(
         out,
         "{}BGP [binary join plan: greedy GOO ordering] ({} patterns)",
@@ -410,7 +411,7 @@ fn render_flat(
     fallback(out);
     #[cfg(feature = "value-join")]
     {
-        let plan = if _capped {
+        let plan = if capped {
             None
         } else {
             exec::literal_seed_plan(graph, patterns, &pat_filters, &residual)?

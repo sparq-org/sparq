@@ -123,7 +123,7 @@ fn estimate_flat(
     }
     #[cfg(feature = "value-join")]
     if !_capped && seeds.is_empty() && !_filters.is_empty() && !budget::active() {
-        let (pat_filters, residual) = split_sargable(graph, patterns, _filters, false);
+        let (pat_filters, residual) = split_sargable(graph, patterns, _filters, false, None);
         if let Some(plan) = literal_seed_plan(graph, patterns, &pat_filters, &residual)? {
             if let Some(label) = _dry_label {
                 plan.describe(graph, label);
@@ -143,8 +143,23 @@ fn estimate_flat(
 
 #[cfg(feature = "explain-json")]
 fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
+    greedy_estimate(graph, prepared, goo_seed(prepared), |_, _, _| true)
+        .expect("all greedy steps accepted")
+}
+
+/// Replay the greedy order, checking each proposed join against its input
+/// before advancing to the next cardinality estimate.
+#[cfg(any(
+    feature = "explain-json",
+    all(feature = "dp-planner", feature = "id-filter-fastpath")
+))]
+fn greedy_estimate(
+    graph: &Graph,
+    prepared: &[Prepared],
+    seed: usize,
+    accept: impl Fn(&Prepared, f64, &FxHashMap<Variable, f64>) -> bool,
+) -> Option<f64> {
     let mut cs_ctx = CsCtx::new(prepared);
-    let seed = goo_seed(prepared);
     let mut cur_card = prepared[seed].est as f64;
     let mut var_ndv: FxHashMap<Variable, f64> = FxHashMap::default();
     let mut done = vec![false; prepared.len()];
@@ -153,12 +168,15 @@ fn estimate_binary(graph: &Graph, prepared: &[Prepared]) -> f64 {
     record_pattern_ndv(graph, prepared, seed, cur_card, &mut var_ndv, &cs_ctx);
     for _ in 2..=prepared.len() {
         let (i, new_card, _connected) = goo_pick(graph, prepared, &done, &var_ndv, cur_card, &cs_ctx);
+        if !accept(&prepared[i], cur_card, &var_ndv) {
+            return None;
+        }
         cur_card = new_card;
         done[i] = true;
         cs_ctx.note_done(i);
         record_pattern_ndv(graph, prepared, i, cur_card, &mut var_ndv, &cs_ctx);
     }
-    cur_card.max(0.0)
+    Some(cur_card.max(0.0))
 }
 
 /// GOO seed choice: the pattern with the smallest single-pattern cardinality.
@@ -386,7 +404,8 @@ pub(super) fn eval_bgp_dp(
     // The DP cost model uses the smaller distinct count at a split.
     // A selective anchor can then look as costly as a full join. If the
     // only selective scan seeds a self-join (?s p <iri>, ?s p ?key),
-    // let greedy probe the other indexes with the surviving keys.
+    // allow greedy only while each estimated intermediate is small
+    // enough to probe the next index on a single shared variable.
     #[cfg(feature = "id-filter-fastpath")]
     if let Some((_, ScanCmp::NotIri(id))) = pat_filters.iter().flatten().next() {
         let seed = goo_seed(prepared);
@@ -398,9 +417,13 @@ pub(super) fn eval_bgp_dp(
                     && p.pos_vars[0] == anchor.pos_vars[0]
                     && p.id_pat[1] == anchor.id_pat[1]
             })
-            && prepared.iter().enumerate().all(|(i, p)| {
-                i == seed || (matches!(p.id_pat, [None, Some(_), None]) && p.prefer_bind(anchor.est))
+            && greedy_estimate(graph, prepared, seed, |p, rows, bound| {
+                let [Some(s), None, Some(o)] = &p.pos_vars else {
+                    return false;
+                };
+                bound.contains_key(s) != bound.contains_key(o) && p.prefer_bind(rows.ceil() as usize)
             })
+            .is_some()
         {
             return None;
         }
@@ -602,7 +625,11 @@ pub(super) fn eval_join_tree(
             bind_join_run_grouping::observe_dp_join(false);
             let left = eval_join_tree(graph, prepared, l, pat_filters);
             let right = eval_join_tree(graph, prepared, r, pat_filters);
-            join_bindings(left, right)
+            let result = join_bindings(left, right);
+            #[cfg(all(test, feature = "id-filter-fastpath"))]
+            bind_join_run_grouping::MAX_DP_ROWS
+                .with(|max| max.set(max.get().max(result.rows.len())));
+            result
         }
     }
 }

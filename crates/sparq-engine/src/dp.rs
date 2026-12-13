@@ -43,9 +43,9 @@
 //! The whole module compiles only under the non-default `dp-planner` cargo feature,
 //! keeping `sparq-core` / `sparq-engine` lean when the feature is off (zero DP code
 //! compiles; the default native + wasm builds are byte-identical to the greedy-only
-//! build). When the feature IS compiled, DPccp runs **by default** on every thread
-//! for any BGP within the `4096`-connected-subgraph budget — no explicit install is
-//! required.
+//! build). When compiled, DPccp is enabled by default on every thread for eligible
+//! BGPs within the `4096`-connected-subgraph budget. See [`with_dp_planner`] for
+//! the selective self-join exception.
 //!
 //! To restore greedy GOO within a scoped call, use [`without_dp_planner`]. To set a
 //! budget different from the compiled-in default, use [`with_dp_planner_budget`].
@@ -148,10 +148,11 @@ pub(crate) fn active() -> Option<DpConfig> {
     })
 }
 
-/// Runs `f` with the DP join-order planner installed at the default subgraph budget:
-/// every BGP the closure evaluates on this thread is planned by the DPccp enumerator
-/// when it fits the budget and is connected, and by greedy GOO otherwise. The result
-/// multiset of a BGP is independent of the chosen join order.
+/// Runs `f` with the DP join-order planner installed at the default subgraph budget.
+/// Eligible connected BGPs use DPccp within that budget. With `id-filter-fastpath`,
+/// an excluded IRI anchoring a selective self-join can still lead to greedy GOO
+/// when no query budget is active and every step is estimated to favor an index
+/// bind join. The chosen join order preserves the result multiset.
 ///
 /// This is equivalent to the compiled-in default and is provided for backward
 /// compatibility and explicit scoped-override semantics.
