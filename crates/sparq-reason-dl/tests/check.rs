@@ -52,8 +52,7 @@ fn check(body: &str) -> (ConsistencyVerdict, Branch) {
     (out.verdict, out.branch)
 }
 
-// An absorbed TBox can quiesce without any rule applications. Deny even
-// the initial root when probing the consistency branch guards.
+// Exercise root and rule exhaustion independently.
 const NO_ROOTS: Budget = Budget {
     max_nodes: 0,
     max_rule_applications: 0,
@@ -539,6 +538,82 @@ fn alch_branch_consistent_and_inconsistent() {
 }
 
 #[test]
+fn alch_backjumps_across_independent_successors() {
+    // #4725, in the reported axiom order.
+    let premise = r#"
+        [ owl:onProperty :r ; owl:someValuesFrom owl:Thing ] rdfs:subClassOf
+            [ owl:complementOf [ owl:onProperty :r ; owl:allValuesFrom :C2 ] ] .
+        [ owl:onProperty :r ; owl:allValuesFrom :C1 ] rdfs:subClassOf
+            [ owl:onProperty :r ; owl:someValuesFrom owl:Thing ] .
+        [ owl:unionOf ( [ owl:onProperty :r ; owl:allValuesFrom owl:Thing ] :C1 ) ]
+            rdfs:subClassOf [ owl:onProperty :r ; owl:someValuesFrom :C2 ] .
+    "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
+fn alch_negative_superclass_and_disjointness_allow_an_edgeless_model() {
+    let premise = r#"
+        [ owl:onProperty :r ; owl:someValuesFrom :B ]
+            rdfs:subClassOf [ owl:complementOf :B ] .
+        :B owl:disjointWith :A .
+        [ owl:onProperty :s ; owl:someValuesFrom :C ]
+            owl:equivalentClass [ owl:onProperty :r ; owl:someValuesFrom :B ] .
+        [ owl:complementOf :B ] rdfs:subClassOf [ owl:intersectionOf (
+            :C [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :s ; owl:someValuesFrom :A ] ]
+        ) ] .
+        [ owl:onProperty :s ; owl:someValuesFrom :C ] rdfs:subClassOf
+            [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :s ; owl:allValuesFrom :A ] ] .
+    "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!("{premise} :a a :B, [ owl:onProperty :r ; owl:someValuesFrom :B ] .");
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
+fn alch_domain_allows_the_witness_free_arm() {
+    let successors = (1..=4)
+        .map(|i| {
+            format!(
+                "[ owl:onProperty :s ; owl:someValuesFrom [ owl:intersectionOf ( :X :P{i} ) ] ]"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let premise = format!(
+        ":X rdfs:subClassOf [ owl:unionOf ( {successors} ) ] .\n\
+         :s a owl:ObjectProperty ; rdfs:domain [ owl:complementOf :Y ] .\n\
+         :Z rdfs:subClassOf [ owl:unionOf ( :X :Y ) ] . :a a :Z ."
+    );
+    let bounded = |depth: usize| {
+        let bound = (0..depth).fold("owl:Nothing".to_owned(), |inner, _| {
+            format!("[ owl:onProperty :s ; owl:allValuesFrom {inner} ]")
+        });
+        format!("{premise} :a a {bound} .")
+    };
+    assert_eq!(
+        check(&bounded(7)),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!("{} :a a [ owl:complementOf :Y ] .", bounded(3));
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+#[test]
 fn alch_negated_superclass_applies_only_to_members() {
     let premise = r#"
         :Y rdfs:subClassOf [ owl:intersectionOf (
@@ -661,32 +736,43 @@ fn entailment_subclass_transitivity() {
 
 #[test]
 fn entailment_through_unions_with_a_shared_superclass() {
-    // Whichever arm witnesses Gᵢ, it implies Gᵢ₊₁. Listing the top of the
-    // hierarchy first used to make absorption repeat the entire suffix.
-    let mut premise = String::new();
-    for i in (0..16).rev() {
-        let next = i + 1;
-        premise.push_str(&format!(
-            ":X{i} rdfs:subClassOf :G{next} .\n\
-             :Y{i} rdfs:subClassOf :G{next} .\n\
-             :G{i} rdfs:subClassOf [ owl:unionOf ( :X{i} :Y{i} ) ] .\n"
-        ));
-    }
-    let query = ":G0 rdfs:subClassOf :G16 .";
-    assert_eq!(
-        entail(&premise, query),
-        (EntailmentVerdict::Entailed, Branch::AlchTableau)
-    );
-    assert_eq!(
-        entail(&premise, ":G0 rdfs:subClassOf :G17 .").0,
-        EntailmentVerdict::NotEntailed
-    );
-    // Y8 can now witness G8 without forcing G9.
-    let gap = premise.replace(":Y8 rdfs:subClassOf :G9 .", "");
-    assert_eq!(
-        entail(&gap, query),
-        (EntailmentVerdict::NotEntailed, Branch::AlchTableau)
-    );
+    // Both arms imply Gᵢ₊₁ directly or through an intermediate Hᵢ.
+    let check_chain = |inclusion: fn(usize, usize) -> String| {
+        let mut premise = String::new();
+        for i in (0..16).rev() {
+            let next = i + 1;
+            let x = inclusion(i, next);
+            premise.push_str(&format!(
+                "{x}\n:Y{i} rdfs:subClassOf :G{next} .\n\
+                 :G{i} rdfs:subClassOf [ owl:unionOf ( :X{i} :Y{i} ) ] .\n"
+            ));
+        }
+        let query = ":G0 rdfs:subClassOf :G16 .";
+        assert_eq!(
+            entail(&premise, query),
+            (EntailmentVerdict::Entailed, Branch::AlchTableau)
+        );
+        assert_eq!(
+            entail(&premise, ":G0 rdfs:subClassOf :G17 .").0,
+            EntailmentVerdict::NotEntailed
+        );
+        // Y8 can now witness G8 without forcing G9.
+        let gap = premise.replace(":Y8 rdfs:subClassOf :G9 .", "");
+        assert_eq!(
+            entail(&gap, query),
+            (EntailmentVerdict::NotEntailed, Branch::AlchTableau)
+        );
+    };
+    check_chain(|i, next| format!(":X{i} rdfs:subClassOf :G{next} ."));
+    check_chain(|i, next| {
+        format!(":H{i} rdfs:subClassOf :G{next} . :X{i} rdfs:subClassOf :H{i} .")
+    });
+    check_chain(|i, next| {
+        format!(
+            "[ owl:complementOf :G{next} ] rdfs:subClassOf [ owl:complementOf :H{i} ] .\n\
+             :X{i} rdfs:subClassOf :H{i} ."
+        )
+    });
 }
 
 #[test]

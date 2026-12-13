@@ -37,7 +37,7 @@
 //! (`crate::tableau` module docs, step 1): every node label the tableau ever builds is a
 //! subset of the closure of its preprocessed input, because the completion rules only
 //! ever add (a) subexpressions of concepts already present or (b) the fixed internalised
-//! GCI constraints and absorbed conclusions, which are themselves seeds.
+//! GCI constraints, which are themselves seeds.
 //!
 //! Fragment note: these functions are total over the L1 [`crate::model`] types, which by
 //! construction admit ONLY the ALCH fragment (no inverses, cardinality, nominals,

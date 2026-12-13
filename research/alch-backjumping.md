@@ -1,4 +1,4 @@
-# Absorption and dependency-directed backjumping in the ALCH tableau
+# Dependency-directed backjumping in the ALCH tableau
 
 This record extends [the L3 design](owl2-direct-semantics-scoping.md) §3
 for #4725. The [tableau module](../crates/sparq-reason-dl/src/tableau.rs) gives the
@@ -23,51 +23,22 @@ the same budget.
 
 ## Decisions
 
-**Absorb named antecedents.** After desugaring, attach each `nnf(D)` in
-`A ⊑ D` to the atom `A`. For a complex antecedent and a right side that
-normalises to `¬A`, first rewrite `C ⊑ ¬A` as `A ⊑ nnf(¬C)`. Both require
-`A^I ∩ C^I = ∅`. For example, `∃s.¬X ⊑ ¬Y` requires `∀s.X` only at members
-of Y. Guessing that restriction elsewhere can force unnecessary witnesses.
-Unfold all the atom's conclusions on positive membership,
-even on blocked nodes. Both sides are closure seeds. Cycles terminate by
-label deduplication. This preserves every model and suffices for the model
-constructed from an open branch, where membership in A is exactly the
-presence of A in the label. Applying this shortcut to an arbitrary left side
-would be wrong. For instance `∀R.⊤` holds even where it never occurs in the
-label. All the antecedents above still require internalisation.
-
-**Propagate shared conclusions before choosing.** For each nonempty union
-of named classes, intersect the arms' absorbed conclusion lists after
-processing the entire TBox. If `X ⊑ D` and `Y ⊑ D`, membership in `X ⊔ Y`
-already entails D. Waiting for a choice between X and Y would make a clash
-on D depend on that choice. In a chain of such inclusions each retry could
-repeat the rest of the chain. Instead the deterministic rule adds D with
-the union's support, including any decisions needed to establish the union.
-It adds only existing closure members and charges each new fact as usual.
-The ordinary union rule still requires an arm in every accepting label.
-
-**Order disjuncts after absorption.** A named class can unfold into an
-expensive witness tree even when a different class would satisfy the
-union at the root. Before the first atom with absorbed conclusions, try
-later atoms with no conclusions in their original order, subject to one
-check. For each internalised constraint mentioning `¬B`, promote B only
-if the current label already contains an arm of that constraint free of B.
-For example, choosing B at a node labelled T can force a witness through
-`B ⊓ T ⊑ ∃R.C`. The reverse inclusion of `T ≡ A ⊔ B` gives
-`(¬A ⊓ ¬B) ⊔ T`, which T already satisfies. A nested occurrence of B
-inside an asserted arm does not count as independent satisfaction.
-
-The other arms retain their relative order. The choice records the order
-once, leaving the interned union unchanged for other nodes. Every permutation
-preserves the disjunction, so the ordering check contributes no dependencies.
-Each retry still uses the support for the remaining arms.
+**Keep every GCI in the search.** Internalise `C ⊑ D` as
+`nnf(¬C) ⊔ nnf(D)` and try its disjuncts from left to right, just as for
+other unions. This includes both directions of equivalences, disjointness
+after desugaring, and domain and range axioms. None of the three GCIs in
+the example has a named left side. Absorbing other axioms into named-class
+triggers changes which branches fit a fixed budget. For instance, trying
+`¬X` first for `X ⊑ ∃s.X` can avoid a recursive witness search when a later
+union permits an alternative to X. Keeping the original order separates
+the effect of backjumping from changes to that first path.
 
 **Keep one proof per fact.** Associate each label entry with a sorted set of
 live decision levels. Roots, asserted facts and edges start unconditionally.
 An existential gives its support to the new node, incoming edge and filler.
 Each generated node has exactly one incoming edge, so the node stores this
-support once. A universal GCI inherits the node support. Unfolding and
-conjunction copy support. Universal restrictions, including transitive
+support once. A universal GCI inherits the node support. Each conjunct
+inherits its conjunction's support. Universal restrictions, including transitive
 propagation, also need the edge support. Subrole tests use the fixed RBox.
 A second proof of a known fact need not replace the first.
 
@@ -109,6 +80,12 @@ snapshot and discharging the failed assumption.
 
 ## Restoring a branch
 
+A label is a vector of concept and support pairs sorted by concept id.
+A singleton assertion initially needs only one slot. Binary search gives
+the same scan and membership semantics as an ordered map. Once the
+closure is interned the expression trees can be released, since expansion
+uses only the concept ids and their shapes.
+
 Independent ABox choices can all remain live until acceptance. Each
 choice records the node count, edge count and position in an undo log.
 New nodes and edges append to the forest. A concept added to a node
@@ -131,8 +108,9 @@ still yields `Unknown`. Acceptance still requires full saturation and
 the model construction in §5 of the module docs.
 
 [Tableau regressions](../crates/sparq-reason-dl/tests/tableau.rs) exercise
-the example, cyclic triggers, an edge-dependent clash, a forced arm that
-needs an earlier refutation, and a retry that changes blocking. The
+the example, negative superclasses, shared superclass chains, domain
+restrictions, an edge-dependent clash, a forced arm that needs an earlier
+refutation, and a retry that changes blocking. The
 [finite-model oracle](../crates/sparq-reason-dl/tests/tableau_crosscheck.rs)
 can refute an erroneous unsatisfiability verdict by exhibiting a model.
 Failure to find a small model gives no converse guarantee.

@@ -148,9 +148,20 @@ fn bench_independent_abox(c: &mut Criterion) {
             });
         }
     }
-    let run = || consistency(black_box(&ontology), Budget::default());
-    assert_eq!(run(), Verdict::Satisfiable);
-    c.bench_function("tableau_independent_abox/unions_per_root", |b| b.iter(run));
+    let mut plain = Ontology::new();
+    for individual in 1000..9000 {
+        plain.axioms.push(Axiom::ClassAssertion {
+            class: CE::Class(CLASS_A),
+            individual,
+        });
+    }
+    let mut group = c.benchmark_group("tableau_independent_abox");
+    for (name, input) in [("unions_per_root", ontology), ("plain_assertions", plain)] {
+        let run = || consistency(black_box(&input), Budget::default());
+        assert_eq!(run(), Verdict::Satisfiable);
+        group.bench_function(name, |b| b.iter(run));
+    }
+    group.finish();
 }
 
 criterion_group!(

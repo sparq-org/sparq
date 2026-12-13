@@ -74,8 +74,7 @@ semantic reasoning.
 **ALCH tableau (L3, bead sq-pbz04.4.3):** `tableau::consistency(&Ontology, Budget)` and
 `tableau::class_satisfiability(&ClassExpression, &Ontology, Budget)` decide
 consistency / class satisfiability for the ALCH fragment via a completion-forest tableau —
-named-class GCI absorption (including `C ⊑ ¬A` via `A ⊑ ¬C` for complex `C`),
-internalisation of other GCIs, rules matched modulo the
+internalisation of every GCI, left-to-right disjunction trials, rules matched modulo the
 `subPropertyOf` closure, **ancestor subset blocking** and
 [dependency-directed backjumping](../../research/alch-backjumping.md).
 `tableau::consistency_from_extraction` is the fail-closed RDF-level entry. Verdicts
