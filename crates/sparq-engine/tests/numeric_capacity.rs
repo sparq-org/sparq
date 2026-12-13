@@ -189,6 +189,219 @@ fn exact_comparisons_past_i128() {
     }
 }
 
+#[test]
+fn comparisons_use_the_typed_value_of_unary_negation() {
+    let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+    for (operand, threshold, equal, greater) in [
+        ("499", "-500", false, true),
+        ("-501", "500", false, true),
+        ("-499.5", "500", false, false),
+        ("\"-500.5\"^^xsd:float", "500", false, true),
+        ("\"-0\"^^xsd:float", "\"0\"^^xsd:float", true, false),
+        ("\"-0\"^^xsd:double", "\"0\"^^xsd:double", true, false),
+        (
+            "\"-500.5\"^^xsd:float",
+            "500.50000000000000000001",
+            true,
+            false,
+        ),
+        ("\"-500.1\"^^xsd:double", "500.1", true, false),
+        ("-500.00000000000000000001", "500", false, true),
+        ("-16777217", "\"16777216\"^^xsd:float", true, false),
+        (
+            "500",
+            "\"-500.00000000000000000001\"^^xsd:decimal",
+            false,
+            true,
+        ),
+        ("16777217", "\"-16777216\"^^xsd:float", true, false),
+        (
+            "\"+0.123456789012345678\"^^xsd:decimal",
+            "-0.123456789012345679",
+            false,
+            true,
+        ),
+        (
+            "\"-9223372036854775808\"^^xsd:integer",
+            "9223372036854775809",
+            true,
+            false,
+        ),
+        ("\"-9223372036854775808\"^^xsd:integer", "500", false, true),
+    ] {
+        let graph = Graph::load_str(&format!("{prefix} <urn:s> <urn:p> {operand} ."), "turtle")
+            .unwrap();
+        for negated in ["-?v", "-(+?v)", "-(?v + 0)"] {
+            for (op, expected) in [("=", equal), (">", greater)] {
+                let expression = format!("({negated} {op} {threshold})");
+                let filter = format!("{prefix} SELECT ?v {{ <urn:s> <urn:p> ?v FILTER{expression} }}");
+                let bind = format!(
+                    "{prefix} SELECT ?b {{ VALUES ?v {{ {operand} }} BIND({expression} AS ?b) }}"
+                );
+                let filter_rows = sparq_engine::query(&graph, &filter).unwrap().rows;
+                let bind_rows = sparq_engine::query(&graph, &bind).unwrap().rows;
+                assert_eq!(filter_rows.len(), usize::from(expected), "{filter}");
+                assert_eq!(
+                    bind_rows,
+                    vec![vec![Some(oxrdf::Literal::from(expected).into())]],
+                    "{bind}",
+                );
+                for (q, rows) in [(&filter, filter_rows), (&bind, bind_rows)] {
+                    let strict = sparq_engine::query_with_budget(&graph, q, &bounded());
+                    if operand == "\"-9223372036854775808\"^^xsd:integer" {
+                        assert!(
+                            strict.unwrap_err().contains("evaluation capacity exceeded"),
+                            "{q}",
+                        );
+                    } else {
+                        assert_eq!(strict.unwrap().rows, rows, "{q}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn cached_comparisons_keep_the_expected_subjects() {
+    let graph = Graph::load_str(
+        "<urn:below> <urn:p> -498 . <urn:edge> <urn:p> -500 . <urn:above> <urn:p> -502 .
+         <urn:zero> <urn:ties> 0 . <urn:minus> <urn:ties> -1 . <urn:plus> <urn:ties> 1 .
+         <urn:below> <urn:decimal> 500.00000000000000000000 .
+         <urn:edge> <urn:decimal> 500.00000000000000000001 .
+         <urn:above> <urn:decimal> 500.00000000000000000002 .",
+        "turtle",
+    )
+    .unwrap();
+    for (predicate, clause, subjects) in [
+        ("p", "FILTER(-(+?v) > 500)", vec!["urn:above"]),
+        (
+            "p",
+            "FILTER(-?v > -(\"-500.1\"^^xsd:decimal))",
+            vec!["urn:above"],
+        ),
+        (
+            "p",
+            "BIND(?v - 1 AS ?local) FILTER(-?local > 500)",
+            vec!["urn:above", "urn:edge"],
+        ),
+        ("p", "FILTER(-(?v + 1) > 500)", vec!["urn:above"]),
+        ("p", "FILTER(-?v = 500)", vec!["urn:edge"]),
+        ("p", "FILTER(-?v >= 500)", vec!["urn:above", "urn:edge"]),
+        ("p", "FILTER(-(-?v) < -500)", vec!["urn:above"]),
+        ("ties", "FILTER(-?v = 0)", vec!["urn:zero"]),
+        ("ties", "FILTER(-?v >= 0)", vec!["urn:minus", "urn:zero"]),
+        ("ties", "FILTER(-?v > 0)", vec!["urn:minus"]),
+        (
+            "decimal",
+            "FILTER(?v = 500.00000000000000000001)",
+            vec!["urn:edge"],
+        ),
+        (
+            "decimal",
+            "FILTER(?v >= 500.00000000000000000001)",
+            vec!["urn:above", "urn:edge"],
+        ),
+    ] {
+        let query = format!(
+            "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+             SELECT ?s {{ ?s <urn:{predicate}> ?v {clause} }} ORDER BY ?s"
+        );
+        let expected: Vec<_> = subjects
+            .into_iter()
+            .map(|iri| vec![Some(oxrdf::NamedNode::new_unchecked(iri).into())])
+            .collect();
+        assert_eq!(
+            sparq_engine::query(&graph, &query).unwrap().rows,
+            expected,
+            "{query}"
+        );
+        assert_eq!(
+            sparq_engine::query_with_budget(&graph, &query, &bounded())
+                .unwrap()
+                .rows,
+            expected,
+            "{query}",
+        );
+    }
+}
+
+#[test]
+fn double_negation_keeps_promotion_after_overflow() {
+    for (lexical, datatype, adjacent) in [
+        ("-9223372036854775808", "integer", "-9223372036854775809"),
+        (
+            "-17014118346046923173168730371588410572.8",
+            "decimal",
+            "-17014118346046923173168730371588410572.7",
+        ),
+    ] {
+        let graph = Graph::load_str(
+            &format!("PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> <urn:s> <urn:p> \"{lexical}\"^^xsd:{datatype} ."),
+            "turtle",
+        )
+        .unwrap();
+        for (graph, pattern) in [
+            (&graph, "<urn:s> <urn:p> ?v".to_owned()),
+            (
+                &Graph::new(),
+                format!("VALUES ?v {{ \"{lexical}\"^^xsd:{datatype} }}"),
+            ),
+        ] {
+            let select = format!(
+                "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> \
+                 SELECT ?equal {{ {pattern} BIND(-(-?v) = {adjacent} AS ?equal) }}"
+            );
+            assert_eq!(
+                sparq_engine::query(graph, &select).unwrap().rows,
+                vec![vec![Some(oxrdf::Literal::from(true).into())]],
+                "{select}"
+            );
+            assert!(
+                sparq_engine::query_with_budget(graph, &select, &bounded())
+                    .unwrap_err()
+                    .contains("evaluation capacity exceeded"),
+                "{select}"
+            );
+        }
+    }
+}
+
+#[test]
+fn arithmetic_comparisons_keep_intermediate_numeric_overflow() {
+    let graph = Graph::new();
+    for expression in [
+        "-((?v + 2) - ?v) = 0",
+        "((?v + 2) - ?v) = 0",
+        "-((?v - -2) - ?v) = 0",
+        "-((?v * 2) - (?v + (?v - 1))) = 0",
+        "-((?scaled + 1.0) - ?scaled) = 0",
+        "-((?unscaled + 0.0) - (?unscaled - 1)) = 0",
+    ] {
+        let prefix = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>";
+        let values = "VALUES (?v ?scaled ?unscaled) { \
+                      (9223372036854775807 17014118346046923173168730371588410572.7 \
+                       \"170141183460469231731687303715884105727\"^^xsd:decimal) }";
+        let bind = format!("{prefix} SELECT ?b {{ {values} BIND(({expression}) AS ?b) }}");
+        let filter = format!("{prefix} SELECT ?v {{ {values} FILTER({expression}) }}");
+        assert_eq!(
+            sparq_engine::query(&graph, &bind).unwrap().rows,
+            vec![vec![Some(oxrdf::Literal::from(true).into())]],
+            "{bind}",
+        );
+        assert_eq!(
+            sparq_engine::query(&graph, &filter).unwrap().rows.len(),
+            1,
+            "{filter}"
+        );
+        for query in [&bind, &filter] {
+            assert!(sparq_engine::query_with_budget(&graph, query, &bounded())
+                .unwrap_err()
+                .contains("evaluation capacity exceeded"));
+        }
+    }
+}
+
 // Short constants must exercise the numeric scan eligibility decision, rather than
 // declining solely because the constant itself exceeds floating precision.
 #[test]
