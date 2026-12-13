@@ -547,6 +547,201 @@ fn an_outer_universal_does_not_prove_a_closure_s_premise_universal() {
 }
 
 #[test]
+fn closure_patterns_keep_enclosing_declarations_rigid() {
+    for (evidence, pattern) in [
+        (
+            "{ :z :p VALUE } => { :z :q :b }",
+            "{ :x :p :a } => { :x :q :b }",
+        ),
+        (
+            "{ :z :p :b } => { :z :q VALUE }",
+            "{ :x :p :b } => { :x :q :a }",
+        ),
+        (":z :p VALUE", ":x :p :a"),
+    ] {
+        let body = format!(
+            "@forAll :z. {}. {}. {{ @forAll :x. {pattern} }} => {{ :a :match :yes }}",
+            evidence.replace("VALUE", ":c"),
+            evidence.replace("VALUE", ":d"),
+        );
+        for op in ["log:supports", "log:conclusion ?r. ?r log:includes"] {
+            let query = format!(":k :is ?g. ?g {op} {{ :c :match :yes. :d :match :yes }}");
+            query_parity(&format!("@forAll :a. :k :is {{ {body} }}."), &query, false);
+            query_parity(&format!(":k :is {{ @forAll :a. {body} }}."), &query, true);
+            // The enclosing declaration can itself belong to an active closure.
+            let nested = format!(
+                ":outer :is {{ @forAll :a. :k :is {{ {body} }}. \
+                 {{ {query} }} => {{ :inner :matched :both }} }}."
+            );
+            query_parity(
+                &nested,
+                ":outer :is ?f. ?f log:supports { :inner :matched :both }",
+                false,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_closure_can_match_and_return_the_same_enclosing_parameter() {
+    let data = "@forAll :a. :k :is { :a :p :b. { :a :p :b } => { :a :q :b } }.";
+    query_parity(data, ":k :is ?g. ?g log:supports { _:v :q :b }", true);
+    let closed = closure(&format!(
+        "{data} {{ :k :is ?g. ?g log:conclusion ?r }} => {{ :out :is ?r }}."
+    ));
+    let result = closed.iter().find(|r| r[0] == iri("out")).unwrap();
+    let Term::Formula(rows) = &result[2] else {
+        panic!("{result:?}")
+    };
+    assert!(rows.contains(&[Term::Var(format!("__ua.{EX}a")), iri("q"), iri("b")]));
+    // An ordinary join without a premise binder must still respect scope.
+    let other = data.replace(":a :p :b.", ":c :p :b.");
+    query_parity(&other, ":k :is ?g. ?g log:supports { _:v :q :b }", false);
+}
+
+#[test]
+fn a_transitive_join_cannot_rebind_an_enclosing_parameter() {
+    let body = ":c :p :d. :d :p :e. { ?s :p :a. :a :p ?o } => { ?s :p ?o }";
+    let query = ":k :is ?g. ?g log:supports { :c :p :e }";
+    query_parity(&format!("@forAll :a. :k :is {{ {body} }}."), query, false);
+    query_parity(&format!(":k :is {{ @forAll :a. {body} }}."), query, true);
+}
+
+#[test]
+fn quantified_implication_accepts_an_empty_premise() {
+    let premise = "@forAll :x. {} => { :x :p :b }";
+    for (candidate, expected) in [
+        ("{} => { :z :p :b }", true),
+        ("{} => { :c :p :b }", false),
+        ("{ :flag :is :on } => { :z :p :b }", false),
+    ] {
+        query_parity(&format!("@forAll :z. {candidate}."), premise, expected);
+        let body =
+            format!(":k :is {{ @forAll :z. {candidate}. {{ {premise} }} => {{ :ok :is :yes }} }}.");
+        query_parity(
+            &body,
+            ":k :is ?g. ?g log:supports { :ok :is :yes }",
+            expected,
+        );
+    }
+}
+
+#[test]
+fn fixed_rule_lookups_do_not_depend_on_fallback_facts() {
+    let rule = "{ ?z :p :b } => { ?z :q :b }.";
+    let lookup = "@forAll :x. { :x :p :b } => { :x :q :b }";
+    for head in [":u log:implies :v", "{ ?w :p :b } => { ?w :q :b }"] {
+        let doc = |join: &str| {
+            format!(
+                "@prefix : <{EX}>. {rule}
+             {{ {join} }} => {{ :hit :by :rule }}.
+             {{ ?g log:notIncludes {{ :hit :by :rule }} }} => {{ {head} }}."
+            )
+        };
+        let src = doc(lookup);
+        let want = [[iri("hit"), iri("by"), iri("rule")]];
+        assert_eq!(reason_n3_terms(&src, None).unwrap().facts, want);
+        assert_eq!(
+            sparq_reason::MaterializedN3Graph::new(&src, &[])
+                .unwrap()
+                .closure(),
+            want
+        );
+        let cycle = doc("?s log:implies ?o");
+        let reason = "cycle through negation";
+        assert!(reason_n3_terms(&cycle, None)
+            .err()
+            .unwrap()
+            .contains(reason));
+        assert!(sparq_reason::MaterializedN3Graph::new(&cycle, &[])
+            .err()
+            .unwrap()
+            .contains(reason));
+        #[cfg(feature = "compiled-rules")]
+        if head.starts_with(":u") {
+            check_compiled_implication(&src, EX, ["hit", "by", "rule"], true, 3);
+            assert!(sparq_reason::n3::compiled::compile(&cycle)
+                .unwrap_err()
+                .contains(reason));
+        }
+    }
+}
+
+#[test]
+fn ordinary_formula_join_can_supply_a_later_implication_in_either_order() {
+    for choices in [":s :p :a. :s :p :b", ":s :p :b. :s :p :a"] {
+        let data = format!(":choices :contains {{ {choices} }}. {{ ?z :p :b }} => {{ ?z :q :c }}.");
+        let join = ":choices :contains { :s :p ?v. :s :p ?w }";
+        let rule = "{ :x :p ?v } => { :x :q :c }";
+        for premise in [format!("{join}. {rule}"), format!("{rule}. {join}")] {
+            query_parity(&data, &format!("@forAll :x. {premise}"), true);
+        }
+        let delayed = format!(
+            ":go :is :on. {{ :go :is :on }} => {{ :choices :contains {{ {choices} }} }}. \
+             {{ ?z :p :b }} => {{ ?z :q :c }}."
+        );
+        query_parity(&delayed, &format!("@forAll :x. {join}. {rule}"), true);
+    }
+}
+
+#[test]
+fn nested_formula_choices_respect_multiplicity_and_row_limits() {
+    use sparq_reason::{reason_n3_terms_with_limits, ClosureLimits, NegationCycles};
+
+    let src = format!(
+        "@prefix : <{EX}>. :k :is ( {{ :s :says {{ :a :p :b, :c, :b }} }} ).
+         {{ :k :is ( {{ :s :says {{ :a :p ?v, ?w, ?t }} }} ) }} => {{ ?v :pairs ?w }}."
+    );
+    let run = |rows| {
+        let mut limits = ClosureLimits::default();
+        limits.max_join_rows = rows;
+        reason_n3_terms_with_limits(&src, None, None, NegationCycles::Reject, limits)
+    };
+    // Three distinct assignments of the single :c and two copies of :b.
+    assert!(run(2).err().unwrap().contains("max_join_rows"));
+    assert!(run(5).err().unwrap().contains("max_join_rows"));
+    let rows = run(6).unwrap().derived;
+    assert_eq!(rows.len(), 3);
+    for (v, w) in [("b", "b"), ("b", "c"), ("c", "b")] {
+        assert!(has(&rows, v, "pairs", w));
+    }
+}
+
+#[cfg(feature = "explain")]
+#[test]
+fn reordered_formula_join_keeps_the_stored_fact_in_the_proof() {
+    use sparq_reason::n3::serialize::statement_keys;
+    use sparq_reason::{why_n3_document, MaterializedN3Graph};
+
+    let src = format!(
+        "@prefix : <{EX}>.
+         :choices :contains {{ :s :p :a. :s :p :b }}.
+         {{ ?z :p :b }} => {{ ?z :q :c }}.
+         {{ @forAll :x. :choices :contains {{ :s :p ?v. :s :p ?w }}.
+            {{ :x :p ?v }} => {{ :x :q :c }} }} => {{ :hit :by :rule }}."
+    );
+    let marker = [iri("hit"), iri("by"), iri("rule")];
+    let support = statement_keys(&parser::parse(&src).unwrap().facts[0]);
+    for tree in [
+        why_n3_document(&src, &marker, Default::default())
+            .unwrap()
+            .unwrap(),
+        MaterializedN3Graph::new(&src, &[])
+            .unwrap()
+            .why(&marker)
+            .unwrap(),
+    ] {
+        let [fact, rule, root] = tree.nodes() else {
+            panic!("{tree:?}")
+        };
+        assert_eq!(fact.key, support);
+        assert_eq!(fact.rule, "asserted");
+        assert_eq!(rule.rule, "asserted");
+        assert_eq!(root.premises, [0, 1]);
+    }
+}
+
+#[test]
 fn quantified_implications_require_independent_variables_across_both_sides() {
     let data = "{ ?z :p :b } => { ?z :q :b }.";
     for (premise, expected) in [
@@ -691,6 +886,112 @@ fn derived_implication_is_a_fact_but_cannot_prove_a_quantified_implication() {
     query_parity(&data, "?s log:implies ?o", true);
     query_parity(&data, premise, false);
     query_parity(&format!("{rule}."), premise, true);
+}
+
+#[cfg(feature = "explain")]
+#[test]
+fn an_inserted_rule_cannot_supply_the_proof_of_an_equal_derived_fact() {
+    use sparq_reason::MaterializedN3Graph;
+
+    let src = format!(
+        "@prefix : <{EX}>. :flag :is :on.
+         {{ :flag :is :on }} => {{ {{ :a :p :b }} => {{ :a :q :b }} }}."
+    );
+    let fact = parser::parse(&src)
+        .unwrap()
+        .rules
+        .remove(0)
+        .conclusion
+        .remove(0);
+    let mut graph = MaterializedN3Graph::new(&src, std::slice::from_ref(&fact)).unwrap();
+    let proof = graph.why(&fact).unwrap();
+    let [flag, derived] = proof.nodes() else {
+        panic!("{proof:?}")
+    };
+    assert_eq!(flag.rule, "asserted");
+    assert_eq!(derived.rule, "n3-rule-0");
+    assert_eq!(derived.premises, [0]);
+    graph.delete(&[[iri("flag"), iri("is"), iri("on")]]);
+    assert!(graph.why(&fact).is_none());
+}
+
+#[cfg(feature = "explain")]
+#[test]
+fn a_derived_implication_keeps_its_fact_proof_even_when_also_asserted_as_a_rule() {
+    use sparq_reason::n3::serialize::statement_keys;
+    use sparq_reason::{why_n3_document, MaterializedN3Graph, ProofTree};
+
+    let marker = [iri("hit"), iri("by"), iri("rule")];
+    let flag = [iri("flag"), iri("is"), iri("on")];
+    let lookup = "{ :x :m :b } => { :x :n :b }";
+    // The second case proves the ordinary join in a separate firing so
+    // its ?s and ?o can mention ?z without aliasing the premise binder.
+    for (derived, join, extra) in [
+        ("{ :a :p :b } => { :a :q :b }", "?s log:implies ?o", ""),
+        (
+            "{ ?z :m :b } => { ?z :n :b }",
+            ":seen :as :fact",
+            "{ ?s log:implies ?o } => { :seen :as :fact }.",
+        ),
+    ] {
+        for (first, second) in [(lookup, join), (join, lookup)] {
+            let rules = format!(
+                "@prefix : <{EX}>.
+                 {{ :a :p :b }} => {{ :a :q :b }}.
+                 {{ :flag :is :on }} => {{ {derived} }}.
+                 {{ ?z :m :b }} => {{ ?z :n :b }}.
+                 {{ @forAll :x. {first}. {second} }} => {{ :hit :by :rule }}. {extra}"
+            );
+            let src = format!("{rules} :flag :is :on.");
+            let check = |tree: ProofTree| {
+                let nodes = tree.nodes();
+                assert_eq!(
+                    nodes.len(),
+                    if extra.is_empty() { 4 } else { 5 },
+                    "{tree:?}"
+                );
+                let root = nodes.last().unwrap();
+                assert_eq!(root.rule, "n3-rule-3");
+                let [left, right] = root.premises[..] else {
+                    panic!("{tree:?}")
+                };
+                let (rule, fact) = if first == lookup {
+                    (left, right)
+                } else {
+                    (right, left)
+                };
+                assert_eq!(nodes[rule as usize].rule, "asserted");
+                let mut step = &nodes[fact as usize];
+                if !extra.is_empty() {
+                    assert_eq!(step.rule, "n3-rule-4");
+                    let [ix] = step.premises[..] else {
+                        panic!("{tree:?}")
+                    };
+                    step = &nodes[ix as usize];
+                }
+                assert_eq!(step.rule, "n3-rule-1");
+                let [leaf] = step.premises[..] else {
+                    panic!("{tree:?}")
+                };
+                assert_eq!(nodes[leaf as usize].rule, "asserted");
+                assert_eq!(nodes[leaf as usize].key, statement_keys(&flag));
+                assert_eq!(nodes[rule as usize].key == step.key, !extra.is_empty());
+            };
+            check(
+                why_n3_document(&src, &marker, Default::default())
+                    .unwrap()
+                    .unwrap(),
+            );
+            let mut graph = MaterializedN3Graph::new(&src, &[]).unwrap();
+            check(graph.why(&marker).unwrap());
+            graph.delete(std::slice::from_ref(&flag));
+            assert!(!graph.contains(&marker));
+            assert!(graph.why(&marker).is_none());
+            assert!(why_n3_document(&rules, &marker, Default::default())
+                .unwrap()
+                .is_none());
+        }
+    }
 }
 
 #[cfg(feature = "explain")]

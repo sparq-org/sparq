@@ -904,7 +904,10 @@ impl Compiler {
                 };
                 let empty = super::Binding::new();
                 let proved = implications.iter().any(|fact| {
-                    super::match_implication(atom, fact, &empty, run, |b| {
+                    let Some(pairs) = super::implication_pairs(atom, fact) else {
+                        return false;
+                    };
+                    super::visit_formula_matches(&pairs, &empty, run, |b| {
                         super::independent_firing(&b, &us, super::serialize::UNIVERSAL_VAR)
                     })
                 });

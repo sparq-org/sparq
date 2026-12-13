@@ -1146,8 +1146,8 @@ the profile.
   - total memory: the rows of one round are bounded only by `max_join_rows` (below), which is unbounded unless set; set it, as `max_facts`, to bound a run's memory;
   - the steps of a formula-scope search beyond its matches (`CONTAINMENT_BUDGET`) and
     the pairings tried during formula unification (`UNIFICATION_BUDGET`). Each unification
-    gets an additional allowance for a scan without backtracking. A quantified implication
-    shares one budget across both sides and charges each complete binding as a join row.
+    gets an additional allowance for a scan without backtracking. A fact join or quantified
+    implication shares one budget across its formulas and charges each match as a join row.
     Unifications within a containment search also share a budget. Exhaustion records a cut,
     so negation or aggregation cannot read an incomplete search ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
 
@@ -1176,28 +1176,37 @@ the profile.
   Each premise binder (`__up.<iri>`) needs a distinct universal of the current run.
   Document quickvars and document-level declarations qualify at top level.
   In `log:conclusion` and `log:supports` only the formula's own universals qualify.
-  No other binding may contain that universal, even in a list, formula or triple
+  No other binding may contain the chosen universal, even in a list, formula or triple
   term. A blank node may depend on the universal, so such bindings are excluded too.
   A ground instance or `@forAll :z. :z :p :z.` cannot prove
   `{ @forAll :x. :x :p ?y }`. Repeated mentions require the same stored universal
   across all atoms. This can miss entailments that require combining separately
   quantified facts.
 
+  An enclosing `@forAll` declaration stays fixed in ordinary fact patterns and
+  on both sides of an implication. Declare it inside the formula if the
+  formula's rules should instantiate it locally.
+
   Forward rules and queries support these binders in the subject or object of a
   stored-predicate atom, including lists and triple terms, and across the two sides
   of an implication. For example, `{ ?z :p :b } => { ?z :q :b }.` proves
   `{ @forAll :x. { :x :p :b } => { :x :q :b } }`. Only asserted data rules
   supply rule evidence. Query rules and derived `log:implies` facts cannot prove
-  a quantified implication. The matcher tries statement pairings on both sides
-  under one substitution and passes each match to later joins before checking
-  independence. With `explain`, `why_n3_document` and `MaterializedN3Graph::why`
-  show the supporting assertion as a leaf, preserving its statement order.
+  a quantified implication. The empty premise in `{} => { :x :p :b }` matches
+  an unconditional rule. Stratification treats a quantified lookup as a read
+  of the fixed rule set. An ordinary `?s log:implies ?o` join depends on stored facts.
+  The matcher tries statement pairings on both sides under one substitution.
+  Ordinary formula joins also pass each matching binding to later atoms.
+  With `explain`, `why_n3_document` and `MaterializedN3Graph::why` show the
+  supporting assertion as a leaf, preserving its statement order. An ordinary
+  fact with the same terms retains its own derivation.
   The assertion stays outside ordinary fact joins and dictionary proof steps.
   The incremental graph evaluates quantified premises with the batch engine.
   The compiled store holds ground ids only, so a fact pattern requiring
   universal evidence cannot fire.
   For a premise consisting of one quantified implication with a ground rule head,
-  the compiler checks the rule document once.
+  the compiler checks the rule document once. Compiled rules still require
+  every head variable to be bound by the premise, including in evidence rules.
 
   A premise binder in a builtin, a variable predicate, `rdf:first` or `rdf:rest`,
   an arbitrary quoted value or a scoped clause is unsupported. The same applies
