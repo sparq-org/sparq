@@ -863,7 +863,7 @@ pub(super) fn union_bindings(left: Bindings, right: Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
+pub(super) fn minus_bindings(mut left: Bindings, right: Bindings) -> Bindings {
     // SPARQL MINUS: drop a left row iff some right row is *compatible* with it AND
     // their bound domains overlap on at least one shared variable. (Disjoint
     // domains never remove anything.)
@@ -886,12 +886,8 @@ pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
         for row in &right.rows {
             table.insert(rcols.iter().map(|&c| row[c]).collect(), ());
         }
-        let rows: Vec<Row> = left
-            .rows
-            .into_iter()
-            .filter(|row| !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()))
-            .collect();
-        return Bindings { vars: left.vars, rows, sorted_by: left.sorted_by };
+        left.retain_rows(|row| !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()));
+        return left;
     }
 
     // General path: per-row compatibility with a bound-domain-overlap check.
@@ -910,8 +906,8 @@ pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
             overlap
         })
     };
-    let rows: Vec<Row> = left.rows.iter().filter(|r| keep(r)).cloned().collect();
-    Bindings { vars: left.vars, rows, sorted_by: left.sorted_by }
+    left.retain_rows(keep);
+    left
 }
 
 pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) -> Bindings {
@@ -946,8 +942,6 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
     // the serial intern below, applied in row order → ids byte-identical to the serial path.
     // (Safe to parallelise: rows reference only ids created by EARLIER operators, never ids
     // created within this BIND loop.)
-    // Row identity for BNODE(str)'s per-solution scoping (see ROW_SCOPE).
-    let scope = b.rows.as_ptr() as usize;
     #[cfg(feature = "parallel")]
     let resolved: Vec<Result<Id, Term>> = if b.rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
@@ -978,7 +972,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
                 #[cfg(not(target_arch = "wasm32"))]
                 let _qn = query_now::worker_install(qn);
                 let _qb = query_base_worker_install(&qb);
-                ROW_SCOPE.set((scope, i));
+                let _row = RowIndex::enter(i);
                 let v = eval_scalar(graph, lv, bref, row, &compiled)?;
                 Ok(value_to_id_readonly(graph, lv, &v))
             })
@@ -986,7 +980,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
     } else {
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
-            ROW_SCOPE.set((scope, i));
+            let _row = RowIndex::enter(i);
             let v = eval_scalar(graph, local, &b, row, &compiled)?;
             out.push(value_to_id_readonly(graph, local, &v));
         }
@@ -996,7 +990,7 @@ pub(super) fn extend_bindings(graph: &Graph, local: &mut LocalVocab, mut b: Bind
     let resolved: Vec<Result<Id, Term>> = {
         let mut out = Vec::with_capacity(b.rows.len());
         for (i, row) in b.rows.iter().enumerate() {
-            ROW_SCOPE.set((scope, i));
+            let _row = RowIndex::enter(i);
             let v = eval_scalar(graph, local, &b, row, &compiled)?;
             out.push(value_to_id_readonly(graph, local, &v));
         }

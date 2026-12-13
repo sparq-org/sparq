@@ -332,7 +332,7 @@ pub(super) fn eval_scalar(
                 // Builtins request each argument at most once. Move it out
                 // through the existing shared evaluator's Fn callback.
                 let args = std::cell::Cell::from_mut(&mut values[dst..dst + n]).as_slice_of_cells();
-                eval_function_inner(f, n, |i| Ok(args[i].replace(Value::Unbound)))?
+                eval_function_inner(graph, local, b, f, n, |i| Ok(args[i].replace(Value::Unbound)))?
             }
             Op::SameTerm => same_term_value(&values[dst], &values[dst + 1]),
             Op::Compare(CmpOp::Eq) => {

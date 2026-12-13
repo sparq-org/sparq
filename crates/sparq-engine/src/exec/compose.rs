@@ -22,6 +22,7 @@ pub(super) fn left_outer_join_capped(
         shared: &shared,
         right_only: &right_only,
         cap,
+        rejected: 0,
         output: Bindings::unsorted(out_vars, Vec::new()),
     };
     if cap == 0 {
@@ -85,10 +86,21 @@ struct LeftJoin<'a> {
     shared: &'a [(usize, usize)],
     right_only: &'a [usize],
     cap: usize,
+    rejected: u64,
     output: Bindings,
 }
 
 impl LeftJoin<'_> {
+    /// Rejections reuse the next output slot. Once BNODE(str) has been
+    /// evaluated, give each attempt its own identity in that slot.
+    fn prepare_candidate(&mut self) -> usize {
+        let i = self.output.rows.len();
+        if let Some(scope) = self.output.bnode_scope.get_mut() {
+            scope.set_row(i, i as u64 + self.rejected);
+        }
+        i
+    }
+
     /// Emit solutions for one left row, stopping only on a full output.
     /// An unmatched row requires exhausting every compatible candidate.
     fn emit<'r>(
@@ -100,8 +112,11 @@ impl LeftJoin<'_> {
         for rrow in candidates {
             let combined = merge_rows(lrow, rrow, self.shared, self.right_only);
             if let Some(expr) = self.expr {
+                // Even rejected candidates can expose BNODE(str) to callbacks.
+                let _row = RowIndex::enter(self.prepare_candidate());
                 let value = eval_expr(self.graph, self.local, &self.output, &combined, expr)?;
                 if !effective_boolean(&value, self.local.ebv_semantics) {
+                    self.rejected += 1;
                     continue;
                 }
             }
@@ -113,6 +128,7 @@ impl LeftJoin<'_> {
         if self.output.rows.len() == before {
             let mut combined = lrow.clone();
             combined.extend(std::iter::repeat_n(NO_ID, self.right_only.len()));
+            self.prepare_candidate();
             self.output.rows.push(combined);
         }
         Ok(self.output.rows.len() == self.cap)
