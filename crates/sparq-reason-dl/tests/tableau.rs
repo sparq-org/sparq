@@ -92,6 +92,13 @@ fn onto(axioms: Vec<Axiom>) -> Ontology {
     Ontology { axioms }
 }
 
+fn one_root_budget() -> Budget {
+    Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    }
+}
+
 // -------------------------------------------------------------------------------------------
 // (a) The blocking-termination canary
 // -------------------------------------------------------------------------------------------
@@ -428,6 +435,87 @@ fn named_gcis_fire_only_on_positive_membership() {
 }
 
 #[test]
+fn shared_conclusion_depends_on_the_union_but_not_its_arm() {
+    let union = or(vec![named(A), named(B), named(C)]);
+    let mut o = onto(vec![
+        is_a(IA, not(named(D))),
+        is_a(IA, or(vec![union.clone(), CE::Thing])),
+        subclass(named(A), not(named(B))),
+        subclass(named(A), named(D)),
+        subclass(named(B), named(D)),
+        subclass(named(C), not(named(B))),
+        subclass(named(C), named(D)),
+    ]);
+    // Trying the inner union, deriving D and retrying with ⊤ suffice.
+    // Dropping the outer decision from D's support would close both arms.
+    let budget = Budget {
+        max_nodes: 1,
+        max_rule_applications: 3,
+    };
+    assert_eq!(consistency(&o, budget), Verdict::Satisfiable);
+
+    // D alone cannot witness the union at a fresh root.
+    let no_arm = and(vec![
+        union.clone(),
+        not(named(A)),
+        not(named(B)),
+        not(named(C)),
+    ]);
+    assert_eq!(
+        class_satisfiability(&no_arm, &o, Budget::default()),
+        Verdict::Unsatisfiable
+    );
+
+    // Remove C ⊑ D. The third arm can now witness the union on its own.
+    o.axioms.pop();
+    o.axioms.push(is_a(IA, union));
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+    o.axioms.push(is_a(IA, not(named(C))));
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+}
+
+#[test]
+fn intersection_constrained_arm_does_not_displace_a_root_model() {
+    // C ⊑ A ⊔ B, A ⊑ C. Choosing A suffices. Choosing B forces a
+    // recursive subrole path through K = B ⊓ C, forbidden at depth seven.
+    let k = and(vec![named(B), named(C)]);
+    let roles = 20..24;
+    let mut o = onto(vec![
+        subclass(named(C), or(vec![named(A), named(B)])),
+        subclass(named(A), named(C)),
+        subclass(
+            k.clone(),
+            or(roles.clone().map(|r| CE::some(r, k.clone())).collect()),
+        ),
+    ]);
+    o.axioms.extend(roles.map(|r| subrole(r, R)));
+    o.axioms.push(is_a(IA, named(C)));
+    let bound = (0..7).fold(CE::Nothing, |filler, _| CE::only(R, filler));
+    o.axioms.push(is_a(IA, bound));
+    let one_root = one_root_budget();
+    assert_eq!(consistency(&o, one_root), Verdict::Satisfiable);
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+
+    // The same constraint must not prevent promotion of an unrelated
+    // bare atom over a class that would need an extra witness.
+    let mut unrelated = o.clone();
+    unrelated.axioms.extend([
+        subclass(named(D), CE::some(R, CE::Thing)),
+        is_a(IA, or(vec![named(D), named(5)])),
+    ]);
+    assert_eq!(consistency(&unrelated, one_root), Verdict::Satisfiable);
+
+    // Exclude A and forbid even the first edge. All four subroles clash.
+    o.axioms.push(is_a(IA, not(named(A))));
+    o.axioms.push(is_a(IA, CE::only(R, CE::Nothing)));
+    assert_eq!(
+        consistency(&o, one_root),
+        Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+}
+
+#[test]
 fn untriggered_atom_avoids_a_dead_existential_tree() {
     // Every role choice below the first arm ultimately forces ⊥. The other
     // arm alone is a model on a single element with both roles empty.
@@ -442,11 +530,7 @@ fn untriggered_atom_avoids_a_dead_existential_tree() {
     let union = or(vec![named(1), named(30)]);
     let mut abox = o.clone();
     abox.axioms.push(is_a(IA, union.clone()));
-    let one_root = Budget {
-        max_nodes: 1,
-        ..Budget::default()
-    };
-    for budget in [Budget::default(), one_root] {
+    for budget in [Budget::default(), one_root_budget()] {
         let class = class_satisfiability(&union, &o, budget);
         let assertion = consistency(&abox, budget);
         assert_eq!(
@@ -465,10 +549,7 @@ fn covering_union_can_avoid_or_require_existential_expansion() {
         ),
         subclass(CE::Thing, or(vec![named(A), named(B)])),
     ]);
-    let one_root = Budget {
-        max_nodes: 1,
-        ..Budget::default()
-    };
+    let one_root = one_root_budget();
     assert_eq!(consistency(&o, one_root), Verdict::Satisfiable);
 
     // A negative assertion defeats the preferred B at the root. A must

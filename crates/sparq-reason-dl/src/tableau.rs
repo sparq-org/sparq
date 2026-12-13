@@ -50,6 +50,8 @@
 //!
 //! - **GCI-rule:** if `Uᵢ ∉ L(x)` for some internalised constraint: add `Uᵢ` to `L(x)`.
 //! - **Unfolding** adds every missing conclusion recorded on each `A ∈ L(x)`.
+//! - **Common conclusions.** For a nonempty union of named classes in `L(x)`, add
+//!   each missing conclusion recorded on **every** arm. The ⊔-rule still applies.
 //! - **⊓-rule:** if `(C₁ ⊓ … ⊓ Cₙ) ∈ L(x)` and some `Cᵢ ∉ L(x)`: add every `Cᵢ`.
 //! - **∀-rule:** if `∀R.C ∈ L(x)`, there is an edge `x –S→ y` with `S ⊑* R`, and
 //!   `C ∉ L(y)`: add `C` to `L(y)`.
@@ -89,7 +91,8 @@
 //!    `sub(O)` is finite and linear in the input size (NNF does not duplicate
 //!    subterms). Every label is always a subset of `sub(O)`: the seeds are members, and
 //!    each rule adds only ⊓/⊔-members or ∃/∀-fillers of concepts already in some label
-//!    (all subexpressions), a recorded conclusion or a `Uᵢ` (both seeds). The closure
+//!    (all subexpressions), a recorded conclusion or a `Uᵢ` (both seeds). Intersecting
+//!    the arms' conclusion lists only selects existing seeds. The closure
 //!    is interned before expansion and the rules move only indices. Blocking
 //!    compares only concept keys. Dependencies never distinguish
 //!    labels, so at most `2^|sub(O)|` distinct labels exist.
@@ -130,7 +133,9 @@
 //! root encodes `O ∪ {C(a_fresh)}` as in §2. Every deterministic rule preserves forest
 //! satisfiability: GCI- and ⊓-additions are entailed at `π(x)` (`I ⊨ Cᵢ ⊑ Dᵢ` makes
 //! `Uᵢ` hold everywhere). Unfolding preserves truth because `π(x) ∈ A^I` and
-//! `I ⊨ A ⊑ D` imply `π(x) ∈ D^I`. A ∀-addition holds at `π(y)` because
+//! `I ⊨ A ⊑ D` imply `π(x) ∈ D^I`. For a union of named classes, some arm holds
+//! at `π(x)`. If every arm implies `D` by absorption, `D` therefore holds there
+//! independently of which arm witnesses membership. A ∀-addition holds at `π(y)` because
 //! `(π(x), π(y)) ∈ S^I ⊆ R^I` (`I` satisfies the role inclusions, hence their
 //! composition `⊑*`); the ∃-rule extends `π` by mapping the fresh node to a witness of
 //! `π(x) ∈ (∃R.C)^I`. For the ⊔-rule, some disjunct holds at `π(x)`, so **at least one
@@ -152,9 +157,10 @@
 //! decisions in its dependency set. Roots, root assertions and ABox edges have empty
 //! support. A generated node, its edge and filler inherit E's support, by the
 //! witness definition. Each `Uᵢ` inherits the node's support. Unfolding and ⊓
-//! copy their premise's support. Both ∀ and ∀₊ (§5a) take the union of the
-//! restriction's and the edge's supports. Any one derivation suffices for a
-//! duplicate. Blocking and the absence of an existing successor only decide
+//! copy their premise's support. A common conclusion copies the union's support
+//! alone, even when that union depends on an earlier trial. Both ∀ and ∀₊ (§5a)
+//! take the union of the restriction's and the edge's supports. Any one proof
+//! suffices for a duplicate. Blocking and the absence of an existing successor only decide
 //! when to expand. Even if different choices suppress the expansion entirely,
 //! the term still denotes a suitable witness whenever the supported E holds.
 //! Thus no claim of replaying the same forest or preserving subset tests is needed.
@@ -188,8 +194,8 @@
 //!
 //! - `⊤` trivially; `⊥ ∉ L(n)` and, for literals, `{A, ¬A} ⊄ L(n)` (clash-freeness)
 //!   give `A`/`¬A` via the definition of `A^I`.
-//! - `⊓`/`⊔`: `n` is unblocked and quiescent, so the conjuncts / a disjunct are in
-//!   `L(n)`; induction.
+//! - `⊓`/`⊔`: quiescence requires all conjuncts or at least one disjunct in
+//!   `L(n)`, even after adding common conclusions. Apply induction to those members.
 //! - `∃R.C ∈ L(n)`: `n` is unblocked, so quiescence means some edge `n –S→ m` with
 //!   `S ⊑* R` and `C ∈ L(m)` exists. Then `(n, σ(m)) ∈ R^I` and
 //!   `C ∈ L(m) ⊆ L(σ(m))` — equality when `m` is unblocked, the *subset-blocking
@@ -327,8 +333,10 @@
 //! verdict**. Wall-clock budgets are banned by design (design record §3: conformance
 //! floors must be reproducible). All scan orders are fixed (nodes and edges in creation
 //! order, label concepts in interning order, universals and each atom's GCIs in axiom order).
-//! Disjuncts start in source order. Immediately before the first named class with
-//! absorbed GCIs, try any later named classes without such GCIs, in source order.
+//! Common conclusions follow the first arm's axiom order. Disjuncts start in source
+//! order. Immediately before the first named class with absorbed GCIs, try later
+//! named classes with neither absorbed GCIs nor a negative occurrence in any
+//! internalised constraint, in source order.
 //! This can avoid generating witnesses for an optional class. All other arms keep
 //! their relative order. For a given [`crate::model::Ontology`] value and
 //! [`Budget`] the outcome — including *which* budget trips — is identical on every run.
@@ -553,8 +561,11 @@ enum Shape {
     NegAtom(ConceptId),
     /// `C₁ ⊓ … ⊓ Cₙ`.
     And(Vec<ConceptId>),
-    /// `C₁ ⊔ … ⊔ Cₙ`.
-    Or(Vec<ConceptId>),
+    /// `C₁ ⊔ … ⊔ Cₙ` and any absorbed conclusions shared by all its arms.
+    Or {
+        arms: Box<[ConceptId]>,
+        common: Box<[ConceptId]>,
+    },
     /// `∃R.C` over the named property `R`.
     Exists(Id, ConceptId),
     /// `∀R.C` over the named property `R`.
@@ -614,9 +625,10 @@ impl System {
             ClassExpression::ObjectIntersectionOf(members) => {
                 Shape::And(members.iter().map(child).collect())
             }
-            ClassExpression::ObjectUnionOf(members) => {
-                Shape::Or(members.iter().map(child).collect())
-            }
+            ClassExpression::ObjectUnionOf(members) => Shape::Or {
+                arms: members.iter().map(child).collect(),
+                common: Box::default(),
+            },
             ClassExpression::ObjectComplementOf(inner) => {
                 debug_assert!(
                     matches!(inner.as_ref(), ClassExpression::Class(_)),
@@ -643,20 +655,56 @@ impl System {
         id
     }
 
-    /// Order trials once after absorption, since a GCI can follow the union.
+    /// Walk only the syntax of an internalised GCI. An atom's absorbed
+    /// conclusions are separate axioms, not children of the occurrence.
+    fn collect_negated(&self, id: ConceptId, atoms: &mut FxHashSet<ConceptId>) {
+        let members: &[ConceptId] = match &self.shapes[id as usize] {
+            Shape::NegAtom(atom) => {
+                atoms.insert(*atom);
+                return;
+            }
+            Shape::And(members) => members,
+            Shape::Or { arms, .. } => arms,
+            Shape::Exists(_, filler) | Shape::ForAll(_, filler) => std::slice::from_ref(filler),
+            _ => return,
+        };
+        for &member in members {
+            self.collect_negated(member, atoms);
+        }
+    }
+
+    /// Prepare unions once after absorption, since a GCI can follow the union.
     /// Interning always places the arms before the union in the shape table.
-    fn order_disjuncts(&mut self) {
+    fn prepare_unions(&mut self) {
+        let mut negated = FxHashSet::default();
+        for &u in &self.universals {
+            self.collect_negated(u, &mut negated);
+        }
         for i in 0..self.shapes.len() {
             let (children, rest) = self.shapes.split_at_mut(i);
-            let Shape::Or(arms) = &mut rest[0] else {
+            let Shape::Or { arms, common } = &mut rest[0] else {
                 continue;
             };
-            let first_trigger = arms.iter().position(|&id| {
-                matches!(&children[id as usize], Shape::Atom { conclusions, .. } if !conclusions.is_empty())
-            });
-            if let Some(first) = first_trigger {
+            let absorbed = |id: ConceptId| match &children[id as usize] {
+                Shape::Atom { conclusions, .. } => conclusions.as_slice(),
+                _ => &[],
+            };
+            let Some(first) = arms.iter().position(|&id| !absorbed(id).is_empty()) else {
+                continue;
+            };
+            if first == 0 && arms[1..].iter().all(|&id| !absorbed(id).is_empty()) {
+                // The union alone proves each common conclusion. Keep the
+                // first arm's axiom order and still require an arm at quiescence.
+                *common = absorbed(arms[0])
+                    .iter()
+                    .copied()
+                    .filter(|c| arms[1..].iter().all(|&id| absorbed(id).contains(c)))
+                    .collect();
+            } else {
+                // B can force witnesses via B ⊓ T ⊑ ∃R.C even without a trigger.
                 arms[first..].sort_by_key(|&id| {
-                    !matches!(&children[id as usize], Shape::Atom { conclusions, .. } if conclusions.is_empty())
+                    !matches!(&children[id as usize], Shape::Atom { conclusions, .. }
+                        if conclusions.is_empty() && !negated.contains(&id))
                 });
             }
         }
@@ -946,7 +994,7 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
     );
 
     if has_triggers {
-        sys.order_disjuncts();
+        sys.prepare_unions();
     }
     (sys, forest, seed_clash)
 }
@@ -994,7 +1042,7 @@ enum Step<'a> {
     },
 }
 
-/// Apply deterministic rules (GCI, ⊓, ∀) to fixpoint, then surface the first ⊔-choice,
+/// Saturate GCIs, unfolding, common conclusions, ⊓ and ∀, then surface the first ⊔-choice,
 /// else apply the first unblocked ∃ and repeat, else report quiescence. Scan orders are
 /// fixed for determinism (module docs §6).
 fn saturate<'a>(
@@ -1022,14 +1070,16 @@ fn saturate<'a>(
         let mut changed = true;
         while changed {
             changed = false;
-            // Conjuncts and absorbed conclusions follow from one label entry.
+            // Each consequence follows from one label entry, including
+            // common conclusions before any arm of a union is chosen.
             for n in 0..f.nodes.len() {
                 ids.clear();
                 ids.extend(f.nodes[n].label.keys().copied());
                 for &cid in &ids {
-                    let members = match &sys.shapes[cid as usize] {
+                    let members: &[ConceptId] = match &sys.shapes[cid as usize] {
                         Shape::And(members) => members,
                         Shape::Atom { conclusions, .. } => conclusions,
+                        Shape::Or { common, .. } => common,
                         _ => continue,
                     };
                     for &m in members {
@@ -1078,14 +1128,14 @@ fn saturate<'a>(
         // ⊔-rule: first unresolved disjunction in scan order.
         for (n, node) in f.nodes.iter().enumerate() {
             for (&cid, dep) in &node.label {
-                if let Shape::Or(members) = &sys.shapes[cid as usize] {
-                    if members.is_empty() {
+                if let Shape::Or { arms, .. } = &sys.shapes[cid as usize] {
+                    if arms.is_empty() {
                         return Ok(Step::Clash(dep.clone()));
                     }
-                    if !members.iter().any(|m| node.label.contains_key(m)) {
+                    if !arms.iter().any(|m| node.label.contains_key(m)) {
                         return Ok(Step::Choice {
                             node: n,
-                            disjuncts: members,
+                            disjuncts: arms,
                             dep: dep.clone(),
                         });
                     }

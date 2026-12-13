@@ -32,13 +32,25 @@ presence of A in the label. Applying this shortcut to an arbitrary left side
 would be wrong. For instance `∀R.⊤` holds even where it never occurs in the
 label. All the antecedents above still require internalisation.
 
+**Propagate shared conclusions before choosing.** For each nonempty union
+of named classes, intersect the arms' absorbed conclusion lists after
+processing the entire TBox. If `X ⊑ D` and `Y ⊑ D`, membership in `X ⊔ Y`
+already entails D. Waiting for a choice between X and Y would make a clash
+on D depend on that choice. In a chain of such inclusions each retry could
+repeat the rest of the chain. Instead the deterministic rule adds D with
+the union's support, including any decisions needed to establish the union.
+It adds only existing closure members and charges each new fact as usual.
+The ordinary union rule still requires an arm in every accepting label.
+
 **Order disjuncts after absorption.** A named class can unfold into an
 expensive witness tree even when a different class would satisfy the
 union at the root. Before the first atom with absorbed conclusions, try
-all later atoms with no conclusions, in their original order. The other
-arms retain their relative order. This preference uses the completed
-trigger table, including axioms that occur after the union. It neither
-removes an alternative nor changes the support needed for a forced arm.
+later atoms with no conclusions and no negative occurrence in any
+internalised constraint, in their original order. For example, `B ⊓ T ⊑ ∃R.C`
+introduces `¬B` in the constraint. Choosing B at a node labelled T can
+therefore require a witness even though B has no absorbed conclusions.
+The other arms retain their relative order. The preference uses the complete
+TBox, keeps every alternative and preserves the support needed for a forced arm.
 
 **Keep one proof per fact.** Associate each label entry with a sorted set of
 live decision levels. Roots, asserted facts and edges start unconditionally.

@@ -539,6 +539,36 @@ fn alch_branch_consistent_and_inconsistent() {
 }
 
 #[test]
+fn alch_intersection_only_requires_witnesses_when_forced() {
+    let premise = r#"
+        :T rdfs:subClassOf [ owl:unionOf ( :A :B ) ] .
+        :A rdfs:subClassOf :T .
+        [ owl:intersectionOf ( :B :T ) ] rdfs:subClassOf [ owl:intersectionOf (
+            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :C ]
+            [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ]
+        ) ] .
+        :a a :T .
+    "#;
+    let checker = DirectChecker::with_budget(Budget {
+        max_nodes: 1,
+        ..Budget::default()
+    });
+    let one_root = |body| {
+        let (mut dict, triples) = parse(body);
+        let out = checker.consistency(&mut dict, &triples);
+        assert_eq!(out.branch, Branch::AlchTableau);
+        out.verdict
+    };
+    assert_eq!(one_root(premise), ConsistencyVerdict::Consistent);
+    let forced = format!("{premise} :a a :B .");
+    assert_eq!(
+        one_root(&forced),
+        ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
+    );
+    assert_eq!(check(&forced).0, ConsistencyVerdict::Consistent);
+}
+
+#[test]
 fn alch_budget_exhaustion_abstains() {
     let (mut dict, triples) = parse("[ owl:complementOf :A ] rdfs:subClassOf :B .");
     let starved = DirectChecker::with_budget(NO_RULES);
@@ -582,6 +612,36 @@ fn entailment_subclass_transitivity() {
     let (v, b) = entail(premise, ":C rdfs:subClassOf :A .");
     assert_eq!(v, EntailmentVerdict::NotEntailed);
     assert_eq!(b, Branch::AlchTableau);
+}
+
+#[test]
+fn entailment_through_unions_with_a_shared_superclass() {
+    // Whichever arm witnesses Gᵢ, it implies Gᵢ₊₁. Listing the top of the
+    // hierarchy first used to make absorption repeat the entire suffix.
+    let mut premise = String::new();
+    for i in (0..16).rev() {
+        let next = i + 1;
+        premise.push_str(&format!(
+            ":X{i} rdfs:subClassOf :G{next} .\n\
+             :Y{i} rdfs:subClassOf :G{next} .\n\
+             :G{i} rdfs:subClassOf [ owl:unionOf ( :X{i} :Y{i} ) ] .\n"
+        ));
+    }
+    let query = ":G0 rdfs:subClassOf :G16 .";
+    assert_eq!(
+        entail(&premise, query),
+        (EntailmentVerdict::Entailed, Branch::AlchTableau)
+    );
+    assert_eq!(
+        entail(&premise, ":G0 rdfs:subClassOf :G17 .").0,
+        EntailmentVerdict::NotEntailed
+    );
+    // Y8 can now witness G8 without forcing G9.
+    let gap = premise.replace(":Y8 rdfs:subClassOf :G9 .", "");
+    assert_eq!(
+        entail(&gap, query),
+        (EntailmentVerdict::NotEntailed, Branch::AlchTableau)
+    );
 }
 
 #[test]
