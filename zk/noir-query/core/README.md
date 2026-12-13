@@ -158,6 +158,8 @@ packed-time adapter for operator consumers and retains the exact zero-tail const
 Indexed SCAN uses private target and source arrays to check that every matching
 source binding is present and every active output has a matching source.
 Bindings are unique. The first matching source fixes each output payload.
+Within a matching triple or quad, the first position of a repeated variable
+supplies its payload. Every occurrence must match the same RDF term.
 `table::assert_canonicalized` checks stable canonical permutations for projection
 and SELECT. Computed occurrence ordinals preserve repeated rows and their full
 payload order. No witness-chosen permutation or source index is used; metadata

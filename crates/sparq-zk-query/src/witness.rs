@@ -243,8 +243,7 @@ fn append_scan_hints(
                             .iter()
                             .position(|a| a == v)
                             .expect("scan column");
-                        matches &= !row[col].bound || row[col].same_term(triple[p]);
-                        row[col] = triple[p];
+                        matches &= row[col].bind_scan_cell(triple[p]);
                     }
                 }
             }

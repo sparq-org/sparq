@@ -45,6 +45,7 @@
     "path-zero-length",
     "path-zero-or-one",
     "rdf-graph-deduplicates-source",
+    "repeated-variable-match",
     "repeated-variable-no-match",
     "subquery-project-scope",
     "union-keeps-duplicates",

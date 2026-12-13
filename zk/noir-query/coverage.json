@@ -231,6 +231,7 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "join-shared-variable",
+        "repeated-variable-match",
         "repeated-variable-no-match"
       ],
       "rejection_cases": [],
@@ -1153,6 +1154,10 @@
     },
     {
       "id": "join-shared-variable",
+      "status": "passing"
+    },
+    {
+      "id": "repeated-variable-match",
       "status": "passing"
     },
     {

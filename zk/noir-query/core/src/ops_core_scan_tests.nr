@@ -48,6 +48,30 @@ fn first_matching_occurrence_retains_the_complete_payload() {
         Table {rows:[[matched],[unbound()],[unbound()],[unbound()]],len:1}, [0;3], [1,0,0,0]);
 }
 
+fn repeated_scan_variable(out_key: Field) {
+    let mut subject = iri(1);
+    subject.key = 11;
+    let mut object = subject;
+    object.key = 22;
+    let mut out = subject;
+    out.key = out_key;
+    crate::ops_core::scan(
+        [[subject, iri(9), object]],
+        [true], [0, 1, 0], [unbound(), iri(9), unbound()],
+        Table { rows: [[out]], len: 1 }, [0], [0],
+    );
+}
+
+#[test]
+fn repeated_scan_variable_retains_the_first_position_payload() {
+    repeated_scan_variable(11);
+}
+
+#[test(should_fail_with = "scan first payload")]
+fn repeated_scan_variable_rejects_the_later_position_payload() {
+    repeated_scan_variable(22);
+}
+
 #[test(should_fail_with="scan completeness or capacity")]
 fn scan_cannot_evict_an_emitted_row_to_fit_another_match() {
     crate::ops_core::scan([
@@ -118,7 +142,7 @@ fn indexed_scan_rejects_a_nonmatching_source() {
 #[test(should_fail_with = "scan extra binding")]
 fn indexed_scan_rejects_a_repeated_variable_mismatch_with_the_correct_projection() {
     crate::ops_core::scan(
-        [[iri(2), iri(9), iri(1)], [iri(1), iri(9), iri(1)]],
+        [[iri(1), iri(9), iri(2)], [iri(1), iri(9), iri(1)]],
         [true; 2], [0, 1, 0], [unbound(), iri(9), unbound()],
         Table { rows: [[iri(1)], [unbound()]], len: 1 }, [0, 0], [0, 0],
     );

@@ -50,6 +50,7 @@ class QueryProfiles(unittest.TestCase):
     def test_hosted_keeps_agreement_authentication_and_native_verification(self):
         required = {
             "tests/execution.rs::indexed_scan_hints_execute_in_each_witness_layout",
+            "tests/execution.rs::repeated_scan_variable_keeps_the_first_position_payload",
             "tests/coverage.rs::compiler_agreement_for_every_passing_plan",
             "tests/proofs.rs::native_proof_reconstructs_inputs_and_consumes_only_after_acceptance",
             "tests/proofs.rs::holder_keeps_interpreter_capacity_details_local",

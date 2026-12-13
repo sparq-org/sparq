@@ -117,11 +117,17 @@ fn scan_row<let V:u32>(triple:[TermCell;3],active:bool,slots:[u32;3],constants:[
         assert(slots[p]<=V,"scan column");
         if slots[p]==V {matches=matches&same_term(triple[p],constants[p]);}
         for v in 0..V {if slots[p]==v {
-            matches=matches&(!row[v].bound|same_term(row[v],triple[p]));
-            row[v]=triple[p];
+            let (compatible, cell) = bind_scan_cell(row[v], triple[p]);
+            matches = matches & compatible;
+            row[v] = cell;
         }}
     }
     (matches,row)
+}
+
+// SCAN keeps the first position's payload and matches later positions by term identity.
+pub(crate) fn bind_scan_cell(first: TermCell, next: TermCell) -> (bool, TermCell) {
+    (!first.bound | same_term(first, next), if first.bound { first } else { next })
 }
 
 /// Each output column maps to a source column, or its source width for absent.

@@ -13,11 +13,11 @@ The request stores selected opening bounds and optional envelope consumers; the 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
 Values, variable names and membership list lengths preserve the plan shape.
-Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
-`target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
-source payload. Default scans mask the reserved issuer slots. Closed graph scans match
-graph terms. Joins consume one output occurrence per compatible pair. FILTER checks its
-complete stable subsequence by destination rank. Leading projections preserve row order.
+Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
+`source[R]` to check completeness, uniqueness and the first matching source payload. Repeated variables
+keep their first position's payload and match by RDF term identity. Default scans mask reserved issuer
+slots. Closed graph scans match graph terms. Joins consume one output per compatible pair. FILTER checks
+its complete stable subsequence by destination rank. Leading projections preserve row order.
 Other projections and SELECT check stable permutations. DISTINCT collapses adjacent duplicates.
 
 The expression gadgets distinguish values, SPARQL errors and capacity refusals.

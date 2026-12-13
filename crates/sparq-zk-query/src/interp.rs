@@ -43,6 +43,17 @@ impl Cell {
             && (!self.bound
                 || (self.kind == other.kind && self.enc == other.enc && self.scope == other.scope))
     }
+
+    // SCAN keeps the first position's payload and matches later positions by term identity.
+    pub(crate) fn bind_scan_cell(&mut self, next: Self) -> bool {
+        if self.bound {
+            self.same_term(next)
+        } else {
+            *self = next;
+            true
+        }
+    }
+
     fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
@@ -352,10 +363,7 @@ fn scan_rows<'a>(
                         matches &= quad[i].same_term(captured);
                     } else {
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
-                        if row[col].bound {
-                            matches &= row[col].same_term(quad[i]);
-                        }
-                        row[col] = quad[i];
+                        matches &= row[col].bind_scan_cell(quad[i]);
                     }
                 }
             }
