@@ -228,6 +228,56 @@ fn probe_query() -> &'static str {
     }
 }
 
+#[test]
+fn repeated_bound_reads_skip_singleton_anchor_seeks_and_follow_witnesses() {
+    let mut g = Graph::load_str(&anchor_triples(300), "turtle").unwrap();
+    let mut edges = Vec::new();
+    for i in 0..1000 {
+        let member = format!("x{i}");
+        edges.push(probe_edge(&member, "home"));
+        if (300..500).contains(&i) {
+            edges.push(probe_edge(&member, "visits"));
+        }
+    }
+    g.apply_delta(&edges, &[]).unwrap();
+    g.compact().unwrap();
+    // Use bound SPO blocks on compact stores, which lack OPS.
+    let query = if BUILT.contains(&Perm::Ops) {
+        OUTGOING
+    } else {
+        "SELECT DISTINCT ?p WHERE { ?x <urn:t> <urn:c> . <urn:y> ?p ?x }"
+    };
+    let prepared = crate::PreparedQuery::parse(query).unwrap();
+    let tags: Vec<_> = (0..512)
+        .map(|i| [iri(&format!("x{i}")), iri("tag"), iri("other")])
+        .collect();
+    g.apply_delta(&tags, &[]).unwrap();
+    let read = |graph: &Graph, visits: bool| {
+        reset_stats();
+        ANCHOR_SEEKS.set(0);
+        let rows = crate::query_prepared(graph, &prepared).unwrap().rows;
+        assert_eq!(rows.len(), 1 + usize::from(visits));
+        assert!(rows.contains(&vec![Some(iri("home"))]));
+        assert_eq!(rows.contains(&vec![Some(iri("visits"))]), visits);
+        assert_eq!(stats(), (true, usize::from(!visits)));
+        assert_eq!(ANCHOR_SEEKS.get(), 0);
+    };
+    read(&g, false);
+    read(&g, false);
+    let witness = [probe_edge("x1", "visits")];
+    g.apply_delta(&witness, &[]).unwrap();
+    read(&g, true);
+    g.apply_delta(&[], &witness).unwrap();
+    read(&g, false);
+
+    // In the other direction all type triples share one object. Both full
+    // and compact stores have POS, so this run needs exactly one seek.
+    let types = [None, g.id_of(&iri("t")), None];
+    let ids = super::super::collect_var_ids_sorted(&g, &types, 2).unwrap();
+    assert_eq!(ids, [g.id_of(&iri("c")).unwrap()]);
+    assert_eq!(ANCHOR_SEEKS.get(), 1);
+}
+
 fn budget_after_update(swap: bool) {
     const CAP: usize = 320;
     let before = if swap { CAP } else { 500 };

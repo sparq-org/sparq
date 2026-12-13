@@ -247,6 +247,8 @@ impl Key {
 
 thread_local! {
     #[cfg(test)]
+    pub(super) static ANCHOR_SEEKS: Cell<usize> = const { Cell::new(0) };
+    #[cfg(test)]
     pub(super) static PROBE_SCANS: Cell<usize> = const { Cell::new(0) };
     static RECENT: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
     static ENABLED: Cell<bool> = const { Cell::new(true) };

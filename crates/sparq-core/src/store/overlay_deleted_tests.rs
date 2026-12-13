@@ -385,8 +385,7 @@ fn deleted_cache_graph_snapshot_retains_warm_generation() {
     }
 }
 
-// Default-off must preserve main's representation and linear-count
-// behavior, not merely return the same rows after allocating a hidden projection.
+// Disabling deletion projections must remove their slots and keep counts linear.
 #[cfg(not(feature = "overlay-deleted-projections"))]
 #[test]
 fn deleted_projection_feature_off_preserves_main_layout_and_heap() {
@@ -414,9 +413,14 @@ fn deleted_projection_feature_off_preserves_main_layout_and_heap() {
     // footprint budget for the supported configurations, not a repr(Rust) layout
     // guarantee. It also detects retained cache metadata whose slots own no heap
     // memory. Compiler or target layout changes require reassessing this budget.
+    type Triples = rustc_hash::FxHashSet<[Id; 3]>;
     let main_fields = std::mem::size_of::<Vec<[Id; 3]>>()
-        + std::mem::size_of::<rustc_hash::FxHashSet<[Id; 3]>>()
+        + std::mem::size_of::<Triples>()
         + std::mem::size_of::<[std::sync::OnceLock<Vec<[Id; 3]>>; 6]>();
+    // Only overlay-diff may add a slot for sharing the net change set.
+    #[cfg(feature = "overlay-diff")]
+    let main_fields =
+        main_fields + std::mem::size_of::<std::sync::OnceLock<std::sync::Arc<Triples>>>();
     assert_eq!(std::mem::size_of::<Overlay>(), main_fields);
     assert_eq!(
         std::mem::align_of::<Overlay>(),

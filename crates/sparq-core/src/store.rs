@@ -185,6 +185,9 @@ impl PermData {
 struct Overlay {
     added: Vec<[Id; 3]>,
     deleted: FxHashSet<[Id; 3]>,
+    /// Forks share an initialized snapshot until their next update.
+    #[cfg(feature = "overlay-diff")]
+    snapshot: std::sync::OnceLock<std::sync::Arc<FxHashSet<[Id; 3]>>>,
     /// CACHED perm-sorted projections of `added`, indexed by `perm as usize`
     /// (sq-7d3dj.16). See [`Overlay::added_sorted`].
     added_by_perm: [std::sync::OnceLock<Vec<[Id; 3]>>; 6],
@@ -375,8 +378,11 @@ impl Overlay {
             .filter_map(|slot| slot.get())
             .map(|rows| rows.capacity() * std::mem::size_of::<[Id; 3]>())
             .sum::<usize>();
+        let hash_row_bytes = std::mem::size_of::<[Id; 3]>() + 1;
+        #[cfg(feature = "overlay-diff")]
+        let cached = cached + self.snapshot.get().map_or(0, |rows| rows.capacity() * hash_row_bytes);
         self.added.capacity() * std::mem::size_of::<[Id; 3]>()
-            + self.deleted.capacity() * 13
+            + self.deleted.capacity() * hash_row_bytes
             + cached
     }
 }
@@ -1066,6 +1072,8 @@ impl TripleStore {
         // Preserve deletion projections across inserts/no-ops: only actual tombstone
         // changes require another sort. No overlay read occurs before publication.
         ov.invalidate_added();
+        #[cfg(feature = "overlay-diff")]
+        ov.snapshot.take();
         #[cfg(feature = "overlay-deleted-projections")]
         let mut deleted_changed = false;
         for t in deletes {

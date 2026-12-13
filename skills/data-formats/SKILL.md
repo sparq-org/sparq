@@ -318,9 +318,12 @@ With the default-off `sparq-core/overlay-diff` feature, take
 `after.changed_triples(&before)` returns `Some(iterator)` over canonical SPO triples
 whose presence changed, including retracted inserts and restored base rows.
 Check `g.store().contains(triple)` to determine current membership.
-Snapshots copy the net changes and hold no graph lock. Comparisons use dictionary
-IDs only. Two forks can assign the same new ID to different predicates. With
-the same subject and object, these triples then produce no change in the iterator.
+The first snapshot of a pending overlay copies its net changes into a cached set.
+Later snapshots and forks share that set, so comparing unchanged snapshots skips
+the set traversal. A nonempty update batch invalidates only the updated graph's
+cache. Existing snapshots keep their sets and hold no graph lock.
+Comparisons use dictionary IDs only. Two forks can assign the same new ID to different
+predicates. With the same subject and object, these triples then produce no change in the iterator.
 Resolving just the returned rows misses that difference. For RDF term comparisons,
 first establish compatible ID mappings or compare both full views using each
 fork's own dictionary. On `None` (a different base, including after a rebuild

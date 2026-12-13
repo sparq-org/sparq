@@ -8,19 +8,25 @@ pub struct OverlaySnapshot {
     // Each base owns a fresh stats allocation, shared only by its forks. Weak
     // identity survives address reuse without pinning any index or mmap lock.
     base: Weak<FxHashMap<Id, PredStat>>,
-    changed: FxHashSet<[Id; 3]>,
+    changed: Option<Arc<FxHashSet<[Id; 3]>>>,
 }
 
 impl TripleStore {
-    /// Copy the canonical triples whose presence differs from the immutable base.
-    /// Time and space are proportional to the pending overlay. Indexes and
-    /// projected rows are neither copied nor retained.
+    /// Capture the canonical triples whose presence differs from the immutable base.
+    /// The first snapshot after an update copies the pending changes. Subsequent
+    /// snapshots share that set until the next update. No indexes or projected
+    /// rows are retained.
     pub fn overlay_snapshot(&self) -> OverlaySnapshot {
-        let mut changed = FxHashSet::default();
-        if let Some(overlay) = &self.overlay {
-            changed.reserve(self.overlay_len());
-            changed.extend(overlay.added.iter().chain(&overlay.deleted).copied());
-        }
+        let changed = self.overlay.as_ref().map(|overlay| {
+            Arc::clone(overlay.snapshot.get_or_init(|| {
+                #[cfg(test)]
+                tests::BUILDS.set(tests::BUILDS.get() + 1);
+                let mut changed = FxHashSet::default();
+                changed.reserve(self.overlay_len());
+                changed.extend(overlay.added.iter().chain(&overlay.deleted).copied());
+                Arc::new(changed)
+            }))
+        });
         OverlaySnapshot {
             base: Arc::downgrade(&self.pred_stats),
             changed,
@@ -43,16 +49,71 @@ impl OverlaySnapshot {
         &'a self,
         other: &'a Self,
     ) -> Option<impl Iterator<Item = [Id; 3]> + 'a> {
+        if !self.base.ptr_eq(&other.base) {
+            return None;
+        }
         // Both overlays flip membership relative to exactly the same base.
-        self.base
-            .ptr_eq(&other.base)
-            .then(|| self.changed.symmetric_difference(&other.changed).copied())
+        // A shared set (including the clean base) needs no membership probes.
+        static EMPTY: FxHashSet<[Id; 3]> = FxHashSet::with_hasher(rustc_hash::FxBuildHasher);
+        let left = self.changed.as_deref().unwrap_or(&EMPTY);
+        let right = other.changed.as_deref().unwrap_or(&EMPTY);
+        let diff = (!std::ptr::eq(left, right)).then(|| {
+            #[cfg(test)]
+            tests::DIFFS.set(tests::DIFFS.get() + 1);
+            left.symmetric_difference(right)
+        });
+        Some(diff.into_iter().flatten().copied())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static BUILDS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static DIFFS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    #[test]
+    fn unchanged_reads_share_changes_until_a_fork_mutates() {
+        let witness = [1, 2, 3];
+        let mut store = TripleStore::from_triples(vec![witness]);
+        let tags: Vec<_> = (1..=512).map(|id| [id, 4, 5]).collect();
+        store.apply_delta(&tags, &[]);
+        let cold = store.heap_bytes();
+        BUILDS.set(0);
+        DIFFS.set(0);
+        let before = store.overlay_snapshot();
+        let changes = |view: &TripleStore| {
+            view.overlay_snapshot()
+                .changed_triples(&before)
+                .unwrap()
+                .collect::<FxHashSet<_>>()
+        };
+        let mut fork = store.fork();
+        for view in [&store, &fork, &store] {
+            assert!(changes(view).is_empty());
+        }
+        assert_eq!((BUILDS.get(), DIFFS.get()), (1, 0));
+        assert!(store.heap_bytes() > cold);
+
+        // Replace a pending tag with a tombstone. Equal overlay lengths must
+        // not hide the loss of the only witness in this fork.
+        fork.apply_delta(&[], &[tags[0], witness]);
+        assert_eq!(store.overlay_len(), fork.overlay_len());
+        assert_eq!(changes(&fork), [tags[0], witness].into_iter().collect());
+        let probe = [None, Some(2), Some(3)];
+        assert!(fork.scan(&probe).rows.is_empty());
+        assert_eq!(store.scan(&probe).rows.len(), 1);
+        assert!(changes(&store).is_empty());
+        assert_eq!((BUILDS.get(), DIFFS.get()), (2, 1));
+
+        fork.apply_delta(&[witness], &[]);
+        assert_eq!(changes(&fork), [tags[0]].into_iter().collect());
+        assert_eq!(fork.scan(&probe).rows.len(), 1);
+    }
 
     #[test]
     fn compare_forks_reversions_and_unrelated_bases() {

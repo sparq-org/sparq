@@ -770,7 +770,14 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
             }
             let v = rows[i][k];
             out.push(v);
-            i += rows[i..].partition_point(|r| r[k] <= v).max(1);
+            // A type anchor usually has one row per member. Only search for
+            // the end of a run when the next row repeats the same member.
+            i += 1;
+            if i < rows.len() && rows[i][k] == v {
+                #[cfg(all(test, feature = "cs-anchor-incidence"))]
+                anchor_incidence::ANCHOR_SEEKS.set(anchor_incidence::ANCHOR_SEEKS.get() + 1);
+                i += rows[i..].partition_point(|r| r[k] <= v);
+            }
         }
         // `out` is strictly increasing by construction (each pushed value exceeds the
         // previous block's) — already sorted + deduped.
