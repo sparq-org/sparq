@@ -33,12 +33,19 @@ pub struct BaseCredential {
     pub proof_value: String,
 }
 
-fn canonical_ids(doc: &[Triple]) -> Outcome<HashMap<String, String>> {
-    let quads: Vec<_> = doc
+fn default_graph_quads(doc: &[Triple]) -> Outcome<Vec<oxrdf::Quad>> {
+    if doc.iter().any(|t| matches!(&t.object, Term::Triple(_))) {
+        return Err(Rejection::Credential);
+    }
+    Ok(doc
         .iter()
         .cloned()
         .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
-        .collect();
+        .collect())
+}
+
+fn canonical_ids(doc: &[Triple]) -> Outcome<HashMap<String, String>> {
+    let quads = default_graph_quads(doc)?;
     sparq_canon::issue_quads_appendix_a_with::<Sha256>(&quads).map_err(|_| Rejection::Credential)
 }
 
@@ -235,10 +242,11 @@ pub fn issue(
     OsRng.fill_bytes(&mut hmac_key);
     let mut public = P256.to_vec();
     public.extend_from_slice(scoped.verifying_key().to_encoded_point(true).as_bytes());
+    let labels = pseudonyms(doc, &hmac_key)?;
     let is_mandatory = mandatory(doc)?;
     let mut required = String::new();
     let mut signatures = Vec::new();
-    for (line, t) in ordered(doc, &pseudonyms(doc, &hmac_key)?)? {
+    for (line, t) in ordered(doc, &labels)? {
         if is_mandatory(t) {
             required.push_str(&line);
         } else {
@@ -426,6 +434,16 @@ fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_graph_quads_rejects_nested_triple_terms() {
+        let doc = crate::disclosure::parse(concat!(
+            "<urn:s> <urn:p> <urn:o> .\n",
+            "<urn:s> <urn:p> <<( <urn:a> <urn:b> <<( <urn:x> <urn:y> <urn:z> )>> )>> .\n",
+        ))
+        .unwrap();
+        assert_eq!(default_graph_quads(&doc), Err(Rejection::Credential));
+    }
 
     #[test]
     fn derived_ecdsa_checks_both_compressed_keys_and_signed_mandatory_indexes() {
