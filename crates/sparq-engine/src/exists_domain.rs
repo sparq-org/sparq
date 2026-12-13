@@ -147,7 +147,7 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
     }
     // Captured columns are always bound in eligible leaves. UNION can introduce
     // UNBOUND only after each branch has been restricted.
-    bindings.rows.retain(|row| {
+    bindings.retain_rows(|row| {
         captured
             .iter()
             .all(|&(column, expected)| expected == Some(row[column]))

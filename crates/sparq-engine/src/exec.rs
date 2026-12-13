@@ -513,13 +513,28 @@ struct Bindings {
 
 struct BnodeScope {
     id: u64,
-    // Only needed when a FILTER compacts rows after BNODE(str) has run.
-    original_rows: Box<[usize]>,
+    // Positions map to themselves until solutions move or some are dropped.
+    // OPTIONAL may examine more candidates than fit in a 32-bit row buffer.
+    original_rows: Vec<u64>,
 }
 
 impl BnodeScope {
-    fn row(&self, index: usize) -> usize {
-        self.original_rows.get(index).copied().unwrap_or(index)
+    fn row(&self, index: usize) -> u64 {
+        self.original_rows.get(index).copied().unwrap_or(index as u64)
+    }
+
+    /// Allocate the identity prefix only when the first row moves.
+    fn set_row(&mut self, position: usize, original: u64) {
+        if let Some(slot) = self.original_rows.get_mut(position) {
+            *slot = original;
+        } else if position as u64 != original {
+            self.original_rows.extend(self.original_rows.len() as u64..position as u64);
+            self.original_rows.push(original);
+        }
+    }
+
+    fn remap(&mut self, indices: impl Iterator<Item = usize>) {
+        self.original_rows = indices.map(|i| self.row(i)).collect();
     }
 }
 
@@ -533,13 +548,33 @@ impl Bindings {
     fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
         Self { vars, rows, sorted_by, bnode_scope: Default::default() }
     }
-    fn bnode_solution(&self, index: usize) -> (u64, usize) {
+    fn bnode_solution(&self, index: usize) -> (u64, u64) {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let scope = self.bnode_scope.get_or_init(|| BnodeScope {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            original_rows: Box::default(),
+            original_rows: Vec::new(),
         });
         (scope.id, scope.row(index))
+    }
+
+    /// Keep each surviving solution's BNODE(str) identity. Compaction only
+    /// writes earlier positions, so it can reuse an existing mapping in place.
+    fn retain_rows(&mut self, mut keep: impl FnMut(&Row) -> bool) {
+        let Some(scope) = self.bnode_scope.get_mut() else {
+            return self.rows.retain(keep);
+        };
+        let mut input = 0;
+        let mut output = 0;
+        self.rows.retain(|row| {
+            let retain = keep(row);
+            if retain {
+                scope.set_row(output, scope.row(input));
+                output += 1;
+            }
+            input += 1;
+            retain
+        });
+        scope.original_rows.truncate(output);
     }
 }
 

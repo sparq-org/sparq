@@ -569,17 +569,8 @@ pub(super) fn apply_filter_scalar(graph: &Graph, local: &LocalVocab, b: &mut Bin
             .collect();
         crate::zk::record_filter(format!("{expr:?}"), &b.vars, memo.operands, rows);
     }
-    if let Some(scope) = b.bnode_scope.get_mut() {
-        if keep.contains(&false) {
-            scope.original_rows = (0..keep.len()).filter(|&i| keep[i]).map(|i| scope.row(i)).collect();
-        }
-    }
-    let mut i = 0;
-    b.rows.retain(|_| {
-        let k = keep[i];
-        i += 1;
-        k
-    });
+    let mut keep = keep.into_iter();
+    b.retain_rows(|_| keep.next().expect("one FILTER verdict per row"));
     Ok(())
 }
 

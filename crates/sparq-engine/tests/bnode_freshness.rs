@@ -1,10 +1,11 @@
 use oxrdf::{NamedNode, Term};
 use sparq_core::Graph;
 use sparq_engine::{
-    describe, query, theta_antijoin_testing, update_in_place, with_view, DatasetView,
-    DefaultGraphMode,
+    describe, query, query_with_functions, theta_antijoin_testing, update_in_place, with_view,
+    DatasetView, DefaultGraphMode, FunctionRegistry, QueryResult,
 };
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 // This integration binary has its own BNODE() counter. Cover the initial
 // candidates, including any extra evaluations of the left side of OPTIONAL.
@@ -167,6 +168,157 @@ fn bnode_string_in_order_by_uses_each_input_solution() {
             .map(|n| vec![Some(Term::Literal(n.into()))])
             .collect();
         assert_eq!(result.rows, rows);
+    }
+}
+
+#[test]
+fn bnode_string_follows_subquery_rows_into_insert() {
+    for (values, modifiers, expected) in [
+        ("1 2 3", "ORDER BY DESC(?x)", vec![1, 2, 3]),
+        ("2 3 1", "ORDER BY DESC(?x) LIMIT 2", vec![2, 3]),
+        ("1 2 3", "ORDER BY ?x OFFSET 1", vec![2, 3]),
+        ("1 2 3", "OFFSET 1", vec![2, 3]),
+        ("0 3 1 2", "ORDER BY DESC(?x) LIMIT 1 OFFSET 1", vec![2]),
+    ] {
+        // Exercise both the unchanged and the reordered projection layout.
+        for columns in ["?x ?a", "?a ?x"] {
+            let mut graph = Graph::new();
+            let text = format!(
+                "INSERT {{ ?a <urn:first> ?x . ?b <urn:second> ?x }}
+                 WHERE {{
+                    {{ SELECT {columns} WHERE {{
+                        VALUES ?x {{ {values} }}
+                        BIND(BNODE('x') AS ?a)
+                        FILTER(?x > 0)
+                    }} {modifiers} }}
+                    BIND(BNODE('x') AS ?b)
+                 }}"
+            );
+            update_in_place(&mut graph, &text).unwrap();
+            let result = query(
+                &graph,
+                "SELECT ?n ?x ?y WHERE { ?n <urn:first> ?x ; <urn:second> ?y } ORDER BY ?x",
+            )
+            .unwrap();
+            assert_eq!(graph.len(), 2 * expected.len(), "{text}");
+            assert_eq!(result.len(), expected.len(), "{text}");
+            for (row, &n) in result.rows.iter().zip(&expected) {
+                assert!(row[0].as_ref().unwrap().is_blank_node());
+                assert_eq!(row[1], Some(Term::Literal(n.into())), "{text}");
+                assert_eq!(row[1], row[2], "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bnode_string_follows_minus_survivors() {
+    for (right, expected) in [
+        ("4", vec![1, 2, 3]),
+        ("1", vec![2, 3]),
+        ("1 UNDEF", vec![2, 3]),
+    ] {
+        let text = format!(
+            "SELECT ?x WHERE {{
+                VALUES ?x {{ 1 2 3 }}
+                BIND(BNODE('x') AS ?a)
+                MINUS {{ VALUES ?x {{ {right} }} }}
+                FILTER(sameTerm(?a, BNODE('x')))
+            }} ORDER BY ?x"
+        );
+        let result = query(&Graph::new(), &text).unwrap();
+        let rows: Vec<_> = expected
+            .into_iter()
+            .map(|n| vec![Some(Term::Literal(n.into()))])
+            .collect();
+        assert_eq!(result.rows, rows, "{text}");
+    }
+}
+
+#[test]
+fn bnode_string_survives_correlated_minus_projection() {
+    let result = query(
+        &Graph::new(),
+        "SELECT ?x WHERE {
+            VALUES ?x { 2 }
+            FILTER EXISTS {
+                { SELECT DISTINCT ?x ?a WHERE {
+                    VALUES ?x { 1 2 }
+                    BIND(BNODE('x') AS ?a)
+                } }
+                MINUS { ?a <urn:skip> ?v }
+                FILTER(sameTerm(?a, BNODE('x')))
+            }
+        }",
+    )
+    .unwrap();
+    assert_eq!(result.rows, [[Some(Term::Literal(2.into()))]]);
+}
+
+fn record_calls(text: &str) -> (QueryResult, Vec<Vec<Term>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = calls.clone();
+    let mut registry = FunctionRegistry::new();
+    registry.register("urn:record", move |args| {
+        recorded.lock().unwrap().push(args.to_vec());
+        Ok(Term::Literal(true.into()))
+    });
+    let result = query_with_functions(&Graph::new(), text, &registry).unwrap();
+    let args = std::mem::take(&mut *calls.lock().unwrap());
+    (result, args)
+}
+
+#[test]
+fn bnode_string_follows_distinct_survivors() {
+    let (result, calls) = record_calls(
+        "SELECT ?x (BNODE('k') AS ?k) WHERE {
+            { SELECT DISTINCT ?x WHERE {
+                VALUES ?x { 1 1 2 }
+                FILTER(<urn:record>(?x, BNODE('k')))
+            } }
+        } ORDER BY ?x",
+    );
+    assert_eq!(calls.len(), 3);
+    assert_eq!(result.len(), 2);
+    for row in &result.rows {
+        assert!(calls
+            .iter()
+            .any(|args| row[0].as_ref() == Some(&args[0]) && row[1].as_ref() == Some(&args[1])));
+    }
+}
+
+#[test]
+fn bnode_string_is_local_to_each_optional_candidate() {
+    let (result, calls) = record_calls(
+        "SELECT ?x ?y (BNODE('k') AS ?k) WHERE {
+            VALUES ?x { 1 2 3 }
+            OPTIONAL {
+                VALUES ?y { 3 4 }
+                FILTER(<urn:record>(?x, ?y, BNODE('k'), BNODE('k')) && ?x + ?y > 5)
+            }
+        } ORDER BY ?x",
+    );
+    assert_eq!(calls.len(), 6);
+    let mut nodes = HashSet::new();
+    for args in calls.iter() {
+        assert!(args[2].is_blank_node());
+        assert_eq!(args[2], args[3]);
+        assert!(nodes.insert(&args[2]), "{calls:?}");
+    }
+    // Rejections and the unmatched left row also consume distinct identities.
+    assert_eq!(result.len(), 4);
+    let unmatched = &result.rows[0];
+    assert!(unmatched[1].is_none());
+    let node = unmatched[2].as_ref().unwrap();
+    assert!(node.is_blank_node() && !nodes.contains(node));
+    for matched in &result.rows[1..] {
+        let accepted = calls
+            .iter()
+            .find(|args| {
+                Some(&args[0]) == matched[0].as_ref() && Some(&args[1]) == matched[1].as_ref()
+            })
+            .unwrap();
+        assert_eq!(matched[2].as_ref(), Some(&accepted[2]));
     }
 }
 

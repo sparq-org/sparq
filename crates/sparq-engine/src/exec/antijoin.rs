@@ -863,7 +863,7 @@ pub(super) fn union_bindings(left: Bindings, right: Bindings) -> Bindings {
     Bindings::unsorted(out_vars, rows)
 }
 
-pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
+pub(super) fn minus_bindings(mut left: Bindings, right: Bindings) -> Bindings {
     // SPARQL MINUS: drop a left row iff some right row is *compatible* with it AND
     // their bound domains overlap on at least one shared variable. (Disjoint
     // domains never remove anything.)
@@ -886,12 +886,8 @@ pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
         for row in &right.rows {
             table.insert(rcols.iter().map(|&c| row[c]).collect(), ());
         }
-        let rows: Vec<Row> = left
-            .rows
-            .into_iter()
-            .filter(|row| !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()))
-            .collect();
-        return Bindings::new(left.vars, rows, left.sorted_by);
+        left.retain_rows(|row| !table.contains_key(&lcols.iter().map(|&c| row[c]).collect::<Key>()));
+        return left;
     }
 
     // General path: per-row compatibility with a bound-domain-overlap check.
@@ -910,8 +906,8 @@ pub(super) fn minus_bindings(left: Bindings, right: Bindings) -> Bindings {
             overlap
         })
     };
-    let rows: Vec<Row> = left.rows.iter().filter(|r| keep(r)).cloned().collect();
-    Bindings::new(left.vars, rows, left.sorted_by)
+    left.retain_rows(keep);
+    left
 }
 
 pub(super) fn values_bindings(graph: &Graph, local: &mut LocalVocab, variables: &[Variable], bindings: &[Vec<Option<GroundTerm>>]) -> Bindings {
