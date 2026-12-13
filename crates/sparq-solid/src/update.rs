@@ -32,9 +32,8 @@
 //!   evaluation, so the graphs authorized are exactly the graphs written. A destination
 //!   that is not a writable named graph denies the update before it writes anything.
 //!   The whole request runs on a fork and is committed only once every operation has
-//!   been authorized, so a denial in any operation leaves the store untouched. On a
-//!   directory-backed store such an operation must still be the whole request: a request
-//!   with several operations that includes one is refused there;
+//!   been authorized. A directory-backed store journals all resolved effects together,
+//!   including graph creation and removal.
 //! - a target whose graph name cannot be determined statically — a `CLEAR`/`DROP` of
 //!   `ALL`/`NAMED` graphs — is treated *conservatively*: the actor must be able to write
 //!   **every** named graph currently in the store, or the whole update is denied.
@@ -473,20 +472,6 @@ pub(crate) fn check(
 ) -> Result<Permit, String> {
     let mut reqs = analyze(upd);
 
-    // A `GRAPH ?var` target is authorized while its operation runs on the fork, so a denial
-    // in any operation discards the whole request. On a directory-backed store the commit of a
-    // multi-operation request is not yet one durable unit when it creates or removes graphs, so
-    // there such an operation must still be the whole request. The check covers every named
-    // graph (a dataset with any durable one counts), and a graph the request creates is durable
-    // only under a directory-backed root (`Graph::ensure_named`), which this already refuses.
-    if reqs.var_graphs && upd.operations.len() > 1 && graph.is_directory_backed() {
-        return Err(
-            "update denied: on a directory-backed store, a DELETE/INSERT … WHERE with a \
-             variable GRAPH target must be sent as a request of its own"
-                .to_owned(),
-        );
-    }
-
     if reqs.touches_default {
         return Err(
             "update denied: writes to the default graph are not permitted (pod data lives in \
@@ -588,10 +573,9 @@ pub(crate) fn authorize_writes(
 /// graph needs write on each of them). `Ok(true)` when an effect wrote an auth-view input, so
 /// the view must be rebuilt.
 ///
-/// [`check`] resolves a variable graph target against the store as it was before the request;
-/// a later operation of the same request can target a graph an earlier one named. Checking the
-/// effects closes that gap: whatever the request wrote, however its targets were reached, was
-/// authorized, and decides whether the view is rebuilt.
+/// A later operation can target a graph an earlier one named. Check all captured
+/// effects against the pre-request permissions, including those earlier names
+/// when authorizing a wildcard operation.
 pub(crate) fn check_effects(
     graph: &sparq_core::Graph,
     auth: &AuthIndex,

@@ -771,3 +771,70 @@ fn panicking_rollback_hook_restores_the_request_budget() {
 fn panicking_post_commit_hook_restores_the_request_budget() {
     panicking_rebuild_hook(false);
 }
+
+/// Reconstruct the whole request from its journal alone, with no slot or WAL changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn variable_graph_request_recovers_membership_and_contents_together() {
+    let tmp = std::env::temp_dir().join(format!("sparq-pod-redo-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let live = tmp.join("live");
+    let base = tmp.join("base");
+    let torn = tmp.join("torn");
+    // Give both destinations a grant in the pre-request view. Their old
+    // contents must not survive the new incarnations.
+    let mut seed = pod();
+    seed.graph_unchecked_mut()
+        .apply_delta_nquads(
+            "<urn:s> <urn:p> <urn:old> <https://pod.ex/notes/new> .\n\
+             <urn:s> <urn:p> <urn:old> <https://pod.ex/notes/empty> .",
+            "",
+        )
+        .unwrap();
+    seed.graph().save(&live).unwrap();
+    let mut store = PodStore::new(Graph::open(&live).unwrap());
+    store.materialize_wac().unwrap();
+    store.graph().save(&base).unwrap();
+    store.graph().save_compressed(&torn).unwrap();
+    let before = snapshot(store.graph()).0;
+    let request = format!(
+        "DROP GRAPH <https://pod.ex/notes/new> ; DROP GRAPH <https://pod.ex/notes/empty> ; \
+         INSERT DATA {{ GRAPH <{N1}> {{ <urn:s> <urn:next> <https://pod.ex/notes/new> }} }} ; \
+         INSERT {{ GRAPH ?g {{ <urn:s> <{TITLE}> ?title }} }} \
+         WHERE {{ GRAPH <{N1}> {{ <urn:s> <urn:next> ?g . <{N1}#it> <{TITLE}> ?title }} }} ; \
+         DROP GRAPH <{N1}> ; CREATE GRAPH <https://pod.ex/notes/empty>"
+    );
+    store.update_as(&session(ALICE), &request).unwrap();
+    let after = snapshot(store.graph()).0;
+    let named = |iri| oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked(iri));
+    assert!(store.graph().named_graph(&named(N1)).is_none());
+    assert!(store
+        .graph()
+        .named_graph(&named("https://pod.ex/notes/empty"))
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        store
+            .graph()
+            .named_graph(&named("https://pod.ex/notes/new"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(after.contains(&format!(
+        "<https://pod.ex/notes/new> <urn:s> <{TITLE}> \"old\""
+    )));
+    let frame = std::fs::read(live.join("txn.log")).unwrap();
+    assert!(!frame.is_empty());
+    std::fs::write(base.join("txn.log"), &frame).unwrap();
+    std::fs::write(torn.join("txn.log"), &frame[..frame.len() - 1]).unwrap();
+    drop(store);
+    for dir in [live, base, torn.clone()] {
+        let expected = if dir == torn { &before } else { &after };
+        for _ in 0..2 {
+            let reopened = Graph::open(&dir).unwrap();
+            assert_eq!(&snapshot(&reopened).0, expected);
+        }
+    }
+    std::fs::remove_dir_all(tmp).unwrap();
+}

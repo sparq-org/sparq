@@ -29,6 +29,8 @@ mod fault;
 #[cfg(feature = "mmap")]
 mod checkpoint;
 #[cfg(feature = "mmap")]
+mod materialize;
+#[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
 mod named_append;
@@ -1709,7 +1711,7 @@ impl Graph {
     /// the store it came from. A directory-backed destination creates named graphs through
     /// `ensure_named` and writes their contents through logged inserts.
     fn check_named_insertable(&self, g: &Graph) -> Result<(), String> {
-        self.refuse_if_detached()?;
+        self.check_writable()?;
         if self.is_directory_backed() {
             return Err(
                 "a directory-backed dataset accepts named graphs through ensure_named \
@@ -1774,7 +1776,7 @@ impl Graph {
         &mut self,
         graphs: impl IntoIterator<Item = (Term, Graph)>,
     ) -> Result<(), String> {
-        self.refuse_if_detached()?;
+        self.check_writable()?;
         let graphs: Vec<_> = graphs.into_iter().collect();
         for (_, g) in &graphs {
             self.check_named_insertable(g)?;
@@ -1816,7 +1818,7 @@ impl Graph {
     /// after it, is a named graph of this graph's store (use
     /// [`drop_named_durable`](Self::drop_named_durable)), or this graph refuses writes.
     pub fn remove_named(&mut self, name: &Term) -> Result<Option<Graph>, String> {
-        self.refuse_if_detached()?;
+        self.check_writable()?;
         let Some(i) = self.named_graph_index(name) else {
             return Ok(None);
         };
@@ -1829,7 +1831,7 @@ impl Graph {
     /// changing nothing, as [`remove_named`](Self::remove_named): when a graph it would drop,
     /// or one after it, is a named graph of this graph's store.
     pub fn retain_named(&mut self, mut keep: impl FnMut(&Term, &Graph) -> bool) -> Result<(), String> {
-        self.refuse_if_detached()?;
+        self.check_writable()?;
         let keeps: Vec<bool> = self.named.iter().map(|(n, g)| keep(n, g)).collect();
         if let Some(first) = keeps.iter().position(|k| !k) {
             self.check_named_movable_from(first)?;
@@ -1843,7 +1845,7 @@ impl Graph {
     /// Takes every named graph out, in order, leaving none. Refused, changing nothing, when
     /// any is a named graph of this graph's store, as [`remove_named`](Self::remove_named).
     pub fn take_named(&mut self) -> Result<Vec<(Term, Graph)>, String> {
-        self.refuse_if_detached()?;
+        self.check_writable()?;
         self.check_named_movable_from(0)?;
         let taken = std::mem::take(&mut self.named);
         self.named_changed();
@@ -1859,8 +1861,16 @@ impl Graph {
         inserts: &[[Term; 3]],
         deletes: &[[Term; 3]],
     ) -> Result<(), String> {
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
         self.refuse_if_detached()?;
         let n = self.named.len();
+        #[cfg(feature = "mmap")]
+        if i < n && self.tree.materializing() {
+            return self.record_delta(Some(i), inserts, deletes);
+        }
         let (_, g) = self
             .named
             .get_mut(i)
@@ -1877,8 +1887,11 @@ impl Graph {
         &mut self,
         rebuild: impl FnOnce(&mut Dict, &mut Vec<[Id; 3]>) -> R,
     ) -> Result<R, String> {
-        self.refuse_group_replacement()?;
-        self.refuse_if_detached()?;
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        self.refuse_active_replacement()?;
         let mut triples: Vec<[Id; 3]> = self.iter_ids().collect();
         let mut dict = std::mem::take(&mut self.dict);
         let out = rebuild(&mut dict, &mut triples);
@@ -1892,7 +1905,11 @@ impl Graph {
     /// nothing, when this graph refuses writes, or `default` has named graphs, is
     /// directory-backed or refuses writes. An active durable group also refuses replacement.
     pub fn replace_default(&mut self, default: Graph) -> Result<(), String> {
-        self.refuse_group_replacement()?;
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        self.refuse_active_replacement()?;
         self.check_named_insertable(&default)?;
         if !default.named.is_empty() {
             return Err("the new default graph has named graphs of its own".to_owned());
@@ -1901,7 +1918,8 @@ impl Graph {
         Ok(())
     }
 
-    fn refuse_group_replacement(&self) -> Result<(), String> {
+    fn refuse_active_replacement(&self) -> Result<(), String> {
+        self.check_writable()?;
         #[cfg(feature = "mmap")]
         if self.tree.grouping() {
             return Err("commit the group before replacing its default graph".to_owned());
@@ -1912,6 +1930,10 @@ impl Graph {
     fn replace_default_unchecked(&mut self, mut default: Graph) {
         default.named = std::mem::take(&mut self.named);
         default.named_index = std::mem::take(&mut self.named_index);
+        #[cfg(feature = "mmap")]
+        if !default.named.is_empty() {
+            default.tree = self.tree.clone();
+        }
         #[cfg(feature = "mmap")]
         if default.lock.is_none() {
             default.lock = self.lock.take();
@@ -2178,8 +2200,8 @@ impl Graph {
     /// directory of a named graph inside another graph (`<root>/named/<i>`) is refused too.
     #[cfg(feature = "mmap")]
     pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        let owned = self.lock_to_write(dir)?;
         self.tree.checkpoint()?;
+        let owned = self.lock_to_write(dir)?;
         self.save_unlocked(&owned.dir, Role::Root)
     }
 
@@ -2229,8 +2251,8 @@ impl Graph {
     /// after open to trade RAM for exactly-raw query speed instead.
     #[cfg(feature = "mmap")]
     pub fn save_compressed(&self, dir: &std::path::Path) -> std::io::Result<()> {
-        let owned = self.lock_to_write(dir)?;
         self.tree.checkpoint()?;
+        let owned = self.lock_to_write(dir)?;
         self.save_compressed_unlocked(&owned.dir, Role::Root)
     }
 
@@ -2396,6 +2418,8 @@ impl Graph {
         recover_named_drop(&dir)?;
         if !(dir.join("dict-meta.bin").exists() || dir.join("dict.bin").exists()) {
             refuse_foreign_descendants(&dir)?;
+            seed.tree.checkpoint()?;
+            refuse_retained_journal(&dir)?;
             seed.save_unlocked(&dir, Role::Root)?;
         }
         Self::open_dir(&dir, Some(lock), true, Role::Root)
@@ -2572,14 +2596,7 @@ impl Graph {
         g.share_tree();
         // WALs may contain prefixes of materialization. Redo the retained journal in order.
         if retained {
-            g.tree.retain_journal(g.txn.as_ref().expect("attached journal"));
-            g.tree.materializing.store(true, std::sync::atomic::Ordering::Release);
-            for op in txn_ops {
-                if let Err(e) = g.redo_txn_op(op) {
-                    g.poison_txn();
-                    return Err(std::io::Error::other(e));
-                }
-            }
+            g.start_materialization(txn_ops);
             g.clear_txn().map_err(std::io::Error::other)?;
         }
         Ok(g)
@@ -2648,52 +2665,6 @@ impl Graph {
             _ => TempData::Owned(temporals_of(&dict)),
         };
         Ok((dict, store, numerics, temporals))
-    }
-
-    /// Replays ordered journal operations through the deferred durable helpers. The
-    /// caller checkpoints all WALs and the named layout before discarding the journal.
-    ///
-    /// Replays [`TxnOp::Create`] and [`TxnOp::Drop`] through the idempotent durable helpers.
-    #[cfg(feature = "mmap")]
-    fn redo_txn_op(&mut self, op: TxnOp) -> Result<(), String> {
-        let (insert, slot, t) = match op {
-            TxnOp::Insert { slot, triple } => (true, slot, triple),
-            TxnOp::Delete { slot, triple } => (false, slot, triple),
-            TxnOp::Create(name) => {
-                self.ensure_named(&name)?;
-                return Ok(());
-            }
-            TxnOp::Drop(name) => {
-                self.drop_named_durable(&name)?;
-                return Ok(());
-            }
-        };
-        match slot {
-            None => {
-                if insert {
-                    self.apply_delta(&[t], &[])?;
-                } else {
-                    self.apply_delta(&[], &[t])?;
-                }
-            }
-            Some(name) => {
-                // An insert into an absent named graph must materialise the graph (find-or-create);
-                // a delete from an absent one is a no-op (nothing to retract).
-                let idx = if insert {
-                    Some(self.ensure_named(&name)?)
-                } else {
-                    self.named_graph_index(&name)
-                };
-                if let Some(i) = idx {
-                    if insert {
-                        self.named[i].1.apply_delta(&[t], &[])?;
-                    } else {
-                        self.named[i].1.apply_delta(&[], &[t])?;
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 
     /// EXTERNAL-MEMORY build: streams an RDF document and writes the on-disk permutation
@@ -3766,20 +3737,27 @@ impl Graph {
     /// checkpoint; the journal already covers recovery. Fold the overlay back into the immutable base
     /// periodically with [`compact`](Self::compact).
     pub fn apply_delta(&mut self, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> Result<(), String> {
-        if inserts.is_empty() && deletes.is_empty() {
-            return Ok(());
-        }
-        // Hold the reentrant tree permit through validation, logging and materialization.
-        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
-        // Validate the shared write state before appending or applying the batch.
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return self.record_delta(None, inserts, deletes);
+        }
+        self.apply_delta_inner(inserts, deletes)
+    }
+
+    fn apply_delta_inner(&mut self, inserts: &[[Term; 3]], deletes: &[[Term; 3]]) -> Result<(), String> {
+        if inserts.is_empty() && deletes.is_empty() {
+            return Ok(());
+        }
+        // The caller holds the tree permit across validation and the write.
         #[cfg(feature = "mmap")]
         self.begin_durable_write()?;
         #[cfg(feature = "mmap")]
         {
+            let tree = &self.tree;
             let appended = match &mut self.wal {
                 WriteState::Durable(w) => {
                     if tree.materializing() {
@@ -3847,9 +3825,8 @@ impl Graph {
 
     /// Commits a resolved triple delta as one durable journal frame.
     ///
-    /// Records are `(is_insert, slot, triple)` tuples. Materialize the committed records
-    /// through the durable methods, then call [`finish_txn`](Self::finish_txn) (or
-    /// [`clear_txn`](Self::clear_txn) for an immediate checkpoint). Recovery
+    /// Records are `(is_insert, slot, triple)` tuples. Apply them with [`Self::finish_txn`]
+    /// or use [`Self::clear_txn`] for an immediate checkpoint. Recovery
     /// replays committed frames idempotently. In-memory graphs and empty batches require
     /// no frame, but still respect write refusal. Use [`commit_txn_ops`](Self::commit_txn_ops)
     /// for named-graph creation and removal.
@@ -3885,7 +3862,7 @@ impl Graph {
                     }
                 })
                 .collect();
-            self.commit_txn_ops_checked(&ops)
+            self.commit_txn_ops_owned_checked(ops)
         }
         #[cfg(not(feature = "mmap"))]
         {
@@ -3895,6 +3872,10 @@ impl Graph {
     }
 
     /// Commits ordered triple and named-graph operations in one journal frame.
+    /// On a durable graph, call [`Self::finish_txn`] on this same graph to apply them.
+    /// Until then the tree admits only the next records of this frame through
+    /// [`Self::apply_delta`], [`Self::apply_delta_to_named`], [`Self::ensure_named`] or
+    /// [`Self::drop_named_durable`]. Finishing applies any records still outstanding.
     /// Inside a group, success stages the frame; withhold results until `commit_group`.
     pub fn commit_txn_ops(&mut self, ops: &[TxnOp]) -> Result<(), String> {
         self.commit_txn_ops_checked(ops).map_err(|(_, e)| e)
@@ -3903,39 +3884,42 @@ impl Graph {
     /// Commits operations, reporting on failure whether any frame bytes may have been written.
     /// A `false` error flag means the commit was refused before appending.
     pub fn commit_txn_ops_checked(&mut self, ops: &[TxnOp]) -> Result<(), (bool, String)> {
-        // Hold the reentrant tree permit through validation, logging and materialization.
+        self.commit_txn_ops_owned_checked(ops.to_vec())
+    }
+
+    /// Like [`Self::commit_txn_ops_checked`], transferring the resolved records to
+    /// the journal for [`Self::finish_txn`] without an extra copy.
+    pub fn commit_txn_ops_owned_checked(&mut self, ops: Vec<TxnOp>) -> Result<(), (bool, String)> {
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        self.check_writable().map_err(|e| (false, e))?;
         #[cfg(feature = "mmap")]
-        if self.txn.is_some() {
-            // Check the common durable-write gate before handling the batch.
-            if let Err(e) = self.begin_durable_write() {
-                return Err((false, format!("txn journal commit failed: {}", e)));
-            }
-            // An empty batch needs no journal frame.
+        if let Some(journal) = &self.txn {
+            self.begin_durable_write().map_err(|e| (false, e))?;
+            tree.check_group_owner(journal).map_err(|e| (false, e))?;
             if ops.is_empty() {
                 return Ok(());
             }
-            if let Some(j) = &self.txn {
-                tree.prepare_journal(j).map_err(|e| (false, e.to_string()))?;
-            }
-            // Append errors freeze the shared tree until recovery.
-            let appended = match &mut self.txn {
-                Some(j) => tree.append_journal(j, ops),
-                None => Ok(()),
-            };
-            if let Err(e) = appended {
+            tree.prepare_journal(journal)
+                .map_err(|e| (false, e.to_string()))?;
+            let journal = self.txn.as_mut().expect("attached journal");
+            if let Err(e) = tree.append_journal(journal, &ops) {
                 self.poison_txn();
                 return Err((true, format!("txn journal commit failed: {}", e)));
             }
-            if let Some(j) = &self.txn {
-                tree.retain_journal(j);
-                tree.materializing.store(true, std::sync::atomic::Ordering::Release);
-                tree.checkpoint_on_drop.store(true, std::sync::atomic::Ordering::Release);
-            }
+            self.start_materialization(ops);
+            tree.checkpoint_on_drop
+                .store(true, std::sync::atomic::Ordering::Release);
             return Ok(());
+        }
+        #[cfg(feature = "mmap")]
+        if self.is_directory_backed() {
+            return Err((
+                false,
+                "a journaled update requires a durable dataset root".to_owned(),
+            ));
         }
         #[cfg(not(feature = "mmap"))]
         let _ = ops;
@@ -3965,14 +3949,16 @@ impl Graph {
     pub fn commit_group(&mut self) -> Result<(), String> {
         self.check_writable()?;
         #[cfg(feature = "mmap")]
-        if self.txn.is_some() {
+        if let Some(journal) = &self.txn {
             let tree = std::sync::Arc::clone(&self.tree);
             let _permit = tree.write_permit();
+            tree.check_group_owner(journal)?;
             tree.commit_group().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
+    /// Applies any remaining records in order on the committing graph.
     /// Finishes materialization, checkpointing only when the retained journal reaches
     /// the size limit. Inside a group this only ends materialization; the group
     /// barrier must still succeed before the updates can be acknowledged.
@@ -3981,29 +3967,28 @@ impl Graph {
         {
             let tree = std::sync::Arc::clone(&self.tree);
             let _permit = tree.write_permit();
-            if self.txn.is_some() {
-                self.begin_durable_write()?;
-            }
-            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
+            self.finish_materialization()?;
             if !self.tree.grouping() {
-                self.tree.checkpoint_if_due().map_err(|e| e.to_string())?;
+                let result = tree.checkpoint_if_due().map_err(|e| e.to_string());
+                self.freeze_on_err(result, "transaction checkpoint")?;
             }
         }
         Ok(())
     }
 
-    /// Checkpoints now: syncs materialized WALs and named layout before truncating
+    /// Finishes this graph's pending frame and checkpoints immediately.
+    /// Syncs materialized WALs and named layout before truncating
     /// the redo journal. A failure freezes the tree and retains recovery records.
     pub fn clear_txn(&mut self) -> Result<(), String> {
         #[cfg(feature = "mmap")]
         {
             let tree = std::sync::Arc::clone(&self.tree);
             let _permit = tree.write_permit();
-            if self.txn.is_some() {
-                self.begin_durable_write()?;
+            if tree.grouping() {
+                return Err("commit the group before checkpointing".to_owned());
             }
-            self.tree.materializing.store(false, std::sync::atomic::Ordering::Release);
-            self.tree.checkpoint().map_err(|e| e.to_string())?;
+            self.finish_materialization()?;
+            tree.checkpoint().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -4107,7 +4092,11 @@ impl Graph {
     /// covered by `apply_delta`'s durability contract and survive a crash/reopen; for an in-memory
     /// graph it clears the store overlay in place (no WAL to keep). Named graphs are untouched.
     pub fn clear_default_durable(&mut self) -> Result<(), String> {
-        self.refuse_if_detached()?;
+        #[cfg(feature = "mmap")]
+        let tree = std::sync::Arc::clone(&self.tree);
+        #[cfg(feature = "mmap")]
+        let _permit = tree.write_permit();
+        self.check_writable()?;
         #[cfg(feature = "mmap")]
         self.wal.refuse_if_poisoned("a durable clear")?;
         #[cfg(feature = "mmap")]
@@ -4148,11 +4137,11 @@ impl Graph {
     /// every build — the durability only kicks in for a directory-backed sub-graph (the in-memory
     /// path of [`clear_default_durable`](Self::clear_default_durable) is a plain store clear).
     pub fn clear_named_durable(&mut self, name: &Term) -> Result<bool, String> {
-        // Hold the reentrant tree permit through validation, logging and materialization.
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        self.check_writable()?;
         match self.named_graph_index(name) {
             Some(i) => {
                 self.refuse_while_txn_poisoned()?;
@@ -4171,14 +4160,24 @@ impl Graph {
     /// Writable opens clean undeclared residue after validating the complete declared layout.
     /// Returns false when no attached graph matches. A stale handle is detached from memory only.
     pub fn drop_named_durable(&mut self, name: &Term) -> Result<bool, String> {
-        let Some(idx) = self.named_graph_index(name) else {
-            return Ok(false);
-        };
-        // Hold the reentrant tree permit through validation, logging and materialization.
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return self.record_write(
+                |ops| matches!(ops.first(), Some(TxnOp::Drop(n)) if n == name).then_some(1),
+                |g| g.drop_named_inner(name),
+            );
+        }
+        self.drop_named_inner(name)
+    }
+
+    fn drop_named_inner(&mut self, name: &Term) -> Result<bool, String> {
+        let Some(idx) = self.named_graph_index(name) else {
+            return Ok(false);
+        };
         // Refused while this graph, or any named graph under it, refuses writes (a frozen named
         // graph would be re-saved from its view) or keeps a failed journal commit for the reopen.
         self.refuse_while_txn_poisoned()?;
@@ -4280,25 +4279,20 @@ impl Graph {
     }
 
     pub fn drop_all_named_durable(&mut self) -> Result<(), String> {
-        if self.named.is_empty() {
-            return Ok(());
-        }
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        self.check_writable()?;
+        if self.named.is_empty() {
+            return Ok(());
+        }
         #[cfg(feature = "mmap")]
         {
             self.wal.refuse_if_poisoned("a batch named-graph drop")?;
             self.begin_durable_write()?;
         }
         self.refuse_while_txn_poisoned()?;
-        #[cfg(feature = "mmap")]
-        if self.tree.materializing() && self.wal.is_durable() {
-            let names: Vec<_> = self.named.iter().map(|(n, _)| n.clone()).collect();
-            for name in names { self.drop_named_durable(&name)?; }
-            return Ok(());
-        }
         #[cfg(feature = "mmap")]
         self.tree.checkpoint().map_err(|e| e.to_string())?;
         self.named.clear();
@@ -4336,8 +4330,8 @@ impl Graph {
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        self.check_writable()?;
         use oxrdf::GraphName;
-        self.refuse_if_detached()?;
         type Slot = Option<Term>;
         type SlotDelta = (Slot, Vec<[Term; 3]>, Vec<[Term; 3]>);
         fn parse(text: &str) -> Result<Vec<(Slot, [Term; 3])>, String> {
@@ -4515,14 +4509,29 @@ impl Graph {
     }
 
     pub fn ensure_named(&mut self, name: &Term) -> Result<usize, String> {
-        if let Some(i) = self.named_graph_index(name) {
-            return Ok(i);
-        }
-        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
         let tree = std::sync::Arc::clone(&self.tree);
         #[cfg(feature = "mmap")]
         let _permit = tree.write_permit();
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return self.record_write(
+                |ops| match ops.first()? {
+                    TxnOp::Create(n) if n == name => Some(1),
+                    TxnOp::Insert { slot: Some(n), .. } if n == name => Some(0),
+                    _ => None,
+                },
+                |g| g.ensure_named_inner(name),
+            );
+        }
+        self.ensure_named_inner(name)
+    }
+
+    fn ensure_named_inner(&mut self, name: &Term) -> Result<usize, String> {
+        if let Some(i) = self.named_graph_index(name) {
+            return Ok(i);
+        }
+        self.refuse_if_detached()?;
         #[cfg(feature = "mmap")]
         self.wal.refuse_if_poisoned("a named-graph create")?;
         #[cfg(feature = "mmap")]
@@ -5150,13 +5159,18 @@ impl Graph {
         self.detach(why);
     }
 
-    /// `Err` when this graph refuses writes: it was opened read-only (`Graph::open_read_only`),
-    /// or a failed directory swap froze it ([`is_frozen`](Self::is_frozen)). A caller that
+    /// Returns an error if this graph is read-only, its tree is frozen
+    /// ([`is_frozen`](Self::is_frozen)), or a journal frame is unfinished. A caller that
     /// replaces a graph with a rebuilt copy (an update or reasoning pass that returns a new
     /// graph) checks this first, so a read-only graph is never silently swapped for a writable
     /// in-memory one.
     pub fn check_writable(&self) -> Result<(), String> {
-        self.refuse_if_detached()
+        self.refuse_if_detached()?;
+        #[cfg(feature = "mmap")]
+        if self.tree.materializing() {
+            return Err("finish the pending transaction before an independent write".to_owned());
+        }
+        Ok(())
     }
 
     fn refuse_if_detached(&self) -> Result<(), String> {
@@ -5177,10 +5191,13 @@ impl Graph {
     /// without the `mmap` feature.
     pub fn is_directory_backed(&self) -> bool {
         #[cfg(feature = "mmap")]
-        if self.wal.is_durable() || self.txn.is_some() {
-            return true;
+        {
+            self.wal.is_durable()
+                || self.txn.is_some()
+                || self.named.iter().any(|(_, sub)| sub.is_directory_backed())
         }
-        self.named.iter().any(|(_, sub)| sub.is_directory_backed())
+        #[cfg(not(feature = "mmap"))]
+        false
     }
 
     /// (sq-ft7u) The directory this graph is durably backed by (its `--persist` dir),
@@ -6629,12 +6646,7 @@ fn claim_store(
             check_store_internals(&resolved)?;
             refuse_foreign_descendants(&resolved)?;
         }
-        if let Some(held) = retained_journal_under(&resolved)? {
-            return Err(std::io::Error::other(format!(
-                "{} keeps an unreplayed journal",
-                held.display()
-            )));
-        }
+        refuse_retained_journal(&resolved)?;
         remove_stale_scratch(&resolved)?;
         write_store_marker(&resolved, Role::Root)?;
     }
@@ -7227,6 +7239,17 @@ fn staging_sibling(dir: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     name.push(".");
     name.push(suffix);
     dir.with_file_name(name)
+}
+
+#[cfg(feature = "mmap")]
+fn refuse_retained_journal(dir: &std::path::Path) -> std::io::Result<()> {
+    if let Some(held) = retained_journal_under(dir)? {
+        return Err(std::io::Error::other(format!(
+            "{} keeps an unreplayed journal",
+            held.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Finds an unreplayed transaction journal in this graph tree.
@@ -8743,6 +8766,8 @@ struct TxnJournal {
     /// Whether this handle has already confirmed the store's format marker covers `WTX2`
     /// frames, so the check costs one read per handle rather than one per commit.
     format_marked: bool,
+    /// Only the owning journal has a cursor while the tree is materializing.
+    remaining: Option<std::vec::IntoIter<TxnOp>>,
 }
 
 #[cfg(feature = "mmap")]
@@ -8775,6 +8800,7 @@ impl TxnJournal {
             dir: dir.to_path_buf(),
             poisoned: false,
             format_marked,
+            remaining: None,
         }
     }
 
@@ -17893,7 +17919,7 @@ mod tests {
             g.commit_txn(&records).unwrap();
             g.apply_delta(std::slice::from_ref(&g_default), &[]).unwrap();
             let i = g.ensure_named(&named("g")).unwrap();
-            g.named[i].1.apply_delta(std::slice::from_ref(&g_named), &[]).unwrap();
+            g.apply_delta_to_named(i, std::slice::from_ref(&g_named), &[]).unwrap();
         }
         // Reopen: the per-graph WALs replay the records, THEN the journal redoes the SAME records —
         // set semantics means no duplicates; the committed set is present exactly once.

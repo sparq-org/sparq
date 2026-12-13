@@ -43,7 +43,7 @@ let json = sparq_engine::query_json(&g, "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?
   remain explicit; these corrections do not establish complete builtin conformance.
 - **Named graphs** — Read-query `FROM` standardizes source blank nodes apart. `GRAPH` preserves identity, including across nested patterns.
   Nested `GRAPH` preserves the catalog, empty graphs, bindings and `FROM NAMED` restrictions. `DESCRIBE` traverses the active default graph. Repeated `BNODE(str)` calls with the same string share a blank node within a solution, including inside `GRAPH`.
-  For updates with `BNODE()` or `BNODE(str)`, `update_graph_scope` returns `None`. Use a full fork so labels stay fresh across the store even with `USING` or a read view.
+  For updates with `BNODE()` or `BNODE(str)`, `update_graph_scope` returns `None`. Use a full fork so labels stay fresh across the store even with `USING` or a read view. On durable roots, `update_in_place_atomic` and `apply_effects` journal triple and graph changes together.
 - **Deterministic blank nodes** *(opt-in `deterministic-blank-nodes`)* — entropy-free
   parser/template labels, fresh per solution and disjoint from active input; see the SKILL.
 - **RDF 1.2 triple terms** — match [triple terms](https://www.w3.org/TR/rdf12-concepts/), including variables inside them.

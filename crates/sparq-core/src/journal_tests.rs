@@ -40,7 +40,7 @@ fn seed(dir: &Path) -> (Graph, Model) {
             slot: slot(i),
             triple: triple(0),
         };
-        graph.redo_txn_op(op).unwrap();
+        graph.redo_txn_ops(std::iter::once(op)).unwrap();
         model.insert(i, BTreeSet::from([0]));
     }
     graph.save(dir).unwrap();
@@ -129,9 +129,6 @@ fn resolve(model: &mut Model, actions: &[(u8, u8, u8)]) -> Vec<TxnOp> {
 }
 fn commit(graph: &mut Graph, ops: &[TxnOp]) {
     graph.commit_txn_ops(ops).unwrap();
-    for op in ops {
-        graph.redo_txn_op(op.clone()).unwrap();
-    }
     graph.finish_txn().unwrap();
 }
 
@@ -161,9 +158,10 @@ proptest! {
                 fault::disarm();
             } else {
                 graph.commit_txn_ops(&ops).unwrap();
-                let count = if mode == 1 { cut % (ops.len() + 1) } else { ops.len() };
-                for op in &ops[..count] { graph.redo_txn_op(op.clone()).unwrap(); }
-                if mode >= 2 {
+                if mode == 1 {
+                    let count = cut % (ops.len() + 1);
+                    graph.redo_txn_ops(ops.into_iter().take(count)).unwrap();
+                } else {
                     graph.finish_txn().unwrap();
                     if mode == 3 {
                         let mut steps = cut % 12;
@@ -1368,4 +1366,193 @@ fn successful_groups_share_the_completed_entry_barrier() {
     fault::disarm();
     graph.close().unwrap();
     assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn pending_frame_excludes_unrelated_writes_but_allows_its_ordered_prefix() {
+    let tmp = TempDir::new();
+    let (mut graph, mut model) = seed(&tmp.0);
+    let ops = resolve(&mut model, &[(0, 1, 1), (3, 2, 0), (4, 4, 0), (0, 0, 2)]);
+    graph.commit_txn_ops(&ops).unwrap();
+    let journal = TxnJournal::path(&tmp.0);
+    let frame = std::fs::read(&journal).unwrap();
+    let before = state(&graph);
+    assert!(graph.apply_delta(&[triple(2)], &[]).is_err());
+    assert!(graph.apply_delta_to_named(1, &[triple(1)], &[]).is_err());
+    assert!(graph
+        .apply_delta_to_named(0, &[triple(1), triple(2)], &[])
+        .is_err());
+    assert!(graph.ensure_named(&name(4)).is_err());
+    assert!(graph.drop_named_durable(&name(1)).is_err());
+    assert!(graph.drop_all_named_durable().is_err());
+    assert!(graph.clear_named_durable(&name(3)).is_err());
+    assert!(graph
+        .apply_delta_nquads("<urn:a> <urn:p> <urn:b> <urn:g> .", "")
+        .is_err());
+    assert!(graph
+        .commit_txn_ops_checked(&ops)
+        .is_err_and(|(written, _)| !written));
+    assert!(graph.commit_txn(&[]).is_err());
+    assert!(graph.named[0].1.finish_txn().is_err());
+    assert!(graph.named[1].1.clear_txn().is_err());
+    assert!(graph
+        .rebuild_default(|_, _| panic!("entered rebuild"))
+        .is_err());
+    assert_eq!(state(&graph), before);
+    assert_eq!(std::fs::read(&journal).unwrap(), frame);
+
+    graph.apply_delta_to_named(0, &[triple(1)], &[]).unwrap();
+    graph.drop_named_durable(&name(2)).unwrap();
+    graph.ensure_named(&name(4)).unwrap();
+    graph.finish_txn().unwrap();
+    assert_eq!(state(&graph), expected(&model));
+    graph.apply_delta(&[], &[triple(2)]).unwrap();
+    model.get_mut(&0).unwrap().remove(&2);
+    drop(graph);
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn nested_journal_excludes_ancestors_and_survivors_after_rewrites() {
+    let tmp = TempDir::new();
+    let (mut root, _) = seed(&tmp.0);
+    let child = &mut root.named[0].1;
+    child
+        .apply_delta_nquads("<urn:a> <urn:p> <urn:b> <urn:g> .", "")
+        .unwrap();
+    child.compact().unwrap();
+    child.vacuum().unwrap();
+    root.drop_named_durable(&name(2)).unwrap();
+    let grandchild = &mut root.named[0].1.named[0].1;
+    grandchild.commit_txn(&[(true, None, triple(9))]).unwrap();
+    let journal = TxnJournal::path(&grandchild.persist_dir().unwrap());
+    let frame = std::fs::read(&journal).unwrap();
+    assert!(root.apply_delta(&[triple(1)], &[]).is_err());
+    assert!(root.apply_delta_to_named(1, &[triple(2)], &[]).is_err());
+    assert!(root.drop_named_durable(&name(1)).is_err());
+    assert!(root.compact().is_err());
+    assert!(root.vacuum().is_err());
+    assert!(root.clear_txn().is_err());
+    assert!(root.commit_txn(&[(true, None, triple(1))]).is_err());
+    let other = TempDir::new();
+    let (dest, _) = seed(&other.0);
+    let original = state(&dest);
+    drop(dest);
+    assert!(Graph::restore_into_durable(&other.0, root).is_err());
+    assert_eq!(state(&Graph::open(&other.0).unwrap()), original);
+    assert!(Graph::restore_into_durable(&tmp.0, Graph::new()).is_err());
+    assert_eq!(std::fs::read(&journal).unwrap(), frame);
+    for _ in 0..2 {
+        let root = Graph::open(&tmp.0).unwrap();
+        assert_eq!(root.named[0].1.named[0].1.len(), 2);
+        assert_eq!(root.named[1].1.len(), 1);
+    }
+}
+
+#[test]
+fn only_the_group_owner_can_append_or_release_the_barrier() {
+    let tmp = TempDir::new();
+    let (mut root, mut model) = seed(&tmp.0);
+    root.begin_group().unwrap();
+    let child = &mut root.named[0].1;
+    assert!(child
+        .tree
+        .check_group_owner(child.txn.as_ref().unwrap())
+        .is_err());
+    assert!(child
+        .commit_txn_checked(&[(true, None, triple(9))])
+        .is_err_and(|(written, _)| !written));
+    assert!(child.commit_group().is_err());
+    let before = state(&root);
+    let ops = resolve(&mut model, &[(0, 1, 2), (3, 2, 0)]);
+    root.commit_txn_ops_owned_checked(ops).unwrap();
+    assert!(root.clear_txn().is_err());
+    assert_eq!(state(&root), before);
+    assert!(root.commit_group().is_err());
+    root.finish_txn().unwrap();
+    assert!(root.named[1].1.commit_group().is_err());
+    root.commit_group().unwrap();
+    drop(root);
+    assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+}
+
+#[test]
+fn failed_graph_removal_keeps_the_frame_and_freezes_every_survivor() {
+    let tmp = TempDir::new();
+    let (mut root, mut model) = seed(&tmp.0);
+    let ops = resolve(&mut model, &[(0, 0, 2), (3, 2, 0), (4, 4, 0), (0, 1, 3)]);
+    root.commit_txn_ops_owned_checked(ops).unwrap();
+    let journal = TxnJournal::path(&tmp.0);
+    let frame = std::fs::read(&journal).unwrap();
+    let obstruction = tmp.0.join(format!("{NAMED_MANIFEST}.tmp"));
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(root.finish_txn().is_err());
+    std::fs::remove_dir(obstruction).unwrap();
+    assert!(root.is_frozen());
+    assert!(root.clear_txn().is_err());
+    assert!(root.apply_delta_to_named(0, &[triple(4)], &[]).is_err());
+    for (_, child) in &mut root.named {
+        assert!(child.is_frozen());
+        assert!(child.compact().is_err());
+        assert!(child.vacuum().is_err());
+        assert!(child.apply_delta(&[triple(4)], &[]).is_err());
+    }
+    let other = TempDir::new();
+    assert!(Graph::restore_into_durable(&other.0, root).is_err());
+    assert_eq!(std::fs::read(&journal).unwrap(), frame);
+    for _ in 0..2 {
+        assert_eq!(state(&Graph::open(&tmp.0).unwrap()), expected(&model));
+    }
+}
+
+#[test]
+fn pending_frames_cannot_seed_or_save_a_partial_image() {
+    let tmp = TempDir::new();
+    let (seed, mut model) = seed(&tmp.0);
+    drop(seed);
+    let mut root = backing::with_threshold(0, || Graph::open(&tmp.0)).unwrap();
+    let snapshot = root.fork();
+    let before = expected(&model);
+    let ops = resolve(&mut model, &[(0, 0, 2), (3, 1, 0)]);
+    root.commit_txn_ops_owned_checked(ops).unwrap();
+    root.apply_delta(&[triple(2)], &[]).unwrap();
+    let other = TempDir::new();
+    let dest = other.0.join("copy");
+    assert!(root.save(&tmp.0).is_err());
+    assert!(root.save_compressed(&tmp.0).is_err());
+    assert!(root.save(&dest).is_err());
+    assert!(root.save_compressed(&dest).is_err());
+    assert!(!dest.exists());
+    assert!(Graph::open_or_create(&dest, &root).is_err());
+    assert!(!dest.join("perm0.bin").exists());
+    root.finish_txn().unwrap();
+    root.compact().unwrap();
+    assert_eq!(state(&snapshot), before);
+    drop(snapshot);
+    drop(root);
+    let reader = Graph::open_read_only(&tmp.0).unwrap();
+    assert_eq!(state(&reader), expected(&model));
+    reader.close().unwrap();
+}
+
+#[test]
+fn rebuilt_memory_default_cannot_commit_for_durable_children() {
+    let tmp = TempDir::new();
+    let (mut root, model) = seed(&tmp.0);
+    root.rebuild_default(|_, _| ()).unwrap();
+    assert!(root.persist_dir().is_none());
+    assert!(root.is_directory_backed());
+    assert!(root
+        .commit_txn_checked(&[(true, slot(1), triple(1))])
+        .is_err_and(|(written, _)| !written));
+    root.named[0]
+        .1
+        .commit_txn(&[(true, None, triple(2))])
+        .unwrap();
+    assert!(root.apply_delta(&[triple(3)], &[]).is_err());
+    assert!(root.apply_delta_to_named(1, &[triple(4)], &[]).is_err());
+    assert_eq!(state(&root), expected(&model));
+    root.named[0].1.finish_txn().unwrap();
+    drop(root);
+    assert_eq!(Graph::open(&tmp.0).unwrap().named[0].1.len(), 2);
 }

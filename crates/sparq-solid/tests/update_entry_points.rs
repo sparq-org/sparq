@@ -163,7 +163,12 @@ fn every_entry_point_persists_what_it_writes() {
             entry(
                 &mut store,
                 &sess(ADMIN),
-                &format!("INSERT DATA {{ GRAPH <{NOTE}> {{ {triple} }} }}"),
+                &format!(
+                    "INSERT DATA {{ GRAPH <{NOTE}> {{ <urn:s> <urn:target> <{NOTE}> }} }} ; \
+                     DELETE {{ GRAPH ?g {{ <urn:s> <urn:target> ?g }} }} \
+                     INSERT {{ GRAPH ?g {{ {triple} }} }} \
+                     WHERE {{ GRAPH <{NOTE}> {{ <urn:s> <urn:target> ?g }} }}"
+                ),
             )
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(graph_len(&store, NOTE), before + 1, "{name}");

@@ -212,7 +212,7 @@ pub struct WacDecision {
 impl WacDecision {
     /// A fail-closed deny with the given status and no governing ACL — the single
     /// constructor for every uncertainty path, so deny-by-default is impossible to forget.
-    fn deny(status: AclStatus) -> WacDecision {
+    pub(crate) fn deny(status: AclStatus) -> WacDecision {
         WacDecision { allow: false, granted_modes: Vec::new(), governing_acl: None, scope: None, status }
     }
 
