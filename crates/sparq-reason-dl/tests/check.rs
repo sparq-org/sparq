@@ -539,16 +539,34 @@ fn alch_branch_consistent_and_inconsistent() {
 }
 
 #[test]
-fn alch_intersection_only_requires_witnesses_when_forced() {
+fn alch_negated_superclass_applies_only_to_members() {
     let premise = r#"
-        :T rdfs:subClassOf [ owl:unionOf ( :A :B ) ] .
-        :A rdfs:subClassOf :T .
-        [ owl:intersectionOf ( :B :T ) ] rdfs:subClassOf [ owl:intersectionOf (
-            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :C ]
-            [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ]
+        :Y rdfs:subClassOf [ owl:intersectionOf (
+            [ owl:onProperty :s ; owl:allValuesFrom :Y ]
+            [ owl:onProperty :r ; owl:someValuesFrom :X ]
         ) ] .
-        :a a :T .
+        [ owl:onProperty :s ; owl:someValuesFrom [ owl:complementOf :X ] ]
+            rdfs:subClassOf [ owl:complementOf :Y ] .
+        [ owl:onProperty :s ; owl:allValuesFrom :Z ]
+            rdfs:subClassOf [ owl:onProperty :s ; owl:someValuesFrom :Y ] .
+        [ owl:onProperty :s ; owl:someValuesFrom :X ]
+            owl:equivalentClass [ owl:onProperty :s ; owl:someValuesFrom
+                [ owl:onProperty :r ; owl:someValuesFrom :Y ] ] .
     "#;
+    assert_eq!(
+        check(premise),
+        (ConsistencyVerdict::Consistent, Branch::AlchTableau)
+    );
+    let forced = format!(
+        "{premise} :s a owl:ObjectProperty . :a a :Y ; :s :b . :b a [ owl:complementOf :X ] ."
+    );
+    assert_eq!(
+        check(&forced),
+        (ConsistencyVerdict::Inconsistent, Branch::AlchTableau)
+    );
+}
+
+fn assert_alch_witness_only_when_forced(premise: &str, assertion: &str) {
     let checker = DirectChecker::with_budget(Budget {
         max_nodes: 1,
         ..Budget::default()
@@ -560,12 +578,39 @@ fn alch_intersection_only_requires_witnesses_when_forced() {
         out.verdict
     };
     assert_eq!(one_root(premise), ConsistencyVerdict::Consistent);
-    let forced = format!("{premise} :a a :B .");
+    let forced = format!("{premise} {assertion}");
     assert_eq!(
         one_root(&forced),
         ConsistencyVerdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
     );
     assert_eq!(check(&forced).0, ConsistencyVerdict::Consistent);
+}
+
+#[test]
+fn alch_covering_equivalence_can_be_satisfied_at_the_root() {
+    let premise = r#"
+        :X rdfs:subClassOf [ owl:intersectionOf (
+            [ owl:onProperty :s ; owl:someValuesFrom :P ]
+            [ owl:onProperty :s ; owl:someValuesFrom :Q ]
+        ) ] .
+        :Z owl:equivalentClass [ owl:unionOf ( :X :Y ) ] .
+        :a a :Z .
+    "#;
+    assert_alch_witness_only_when_forced(premise, ":a a [ owl:complementOf :Y ] .");
+}
+
+#[test]
+fn alch_intersection_only_requires_witnesses_when_forced() {
+    let premise = r#"
+        :T rdfs:subClassOf [ owl:unionOf ( :A :B ) ] .
+        :A rdfs:subClassOf :T .
+        [ owl:intersectionOf ( :B :T ) ] rdfs:subClassOf [ owl:intersectionOf (
+            [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :C ]
+            [ a owl:Restriction ; owl:onProperty :s ; owl:someValuesFrom :D ]
+        ) ] .
+        :a a :T .
+    "#;
+    assert_alch_witness_only_when_forced(premise, ":a a :B .");
 }
 
 #[test]

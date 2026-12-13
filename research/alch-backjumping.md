@@ -24,7 +24,11 @@ the same budget.
 ## Decisions
 
 **Absorb named antecedents.** After desugaring, attach each `nnf(D)` in
-`A ⊑ D` to the atom `A`. Unfold all its conclusions on positive membership,
+`A ⊑ D` to the atom `A`. For a complex antecedent and a right side that
+normalises to `¬A`, first rewrite `C ⊑ ¬A` as `A ⊑ nnf(¬C)`. Both require
+`A^I ∩ C^I = ∅`. For example, `∃s.¬X ⊑ ¬Y` requires `∀s.X` only at members
+of Y. Guessing that restriction elsewhere can force unnecessary witnesses.
+Unfold all the atom's conclusions on positive membership,
 even on blocked nodes. Both sides are closure seeds. Cycles terminate by
 label deduplication. This preserves every model and suffices for the model
 constructed from an open branch, where membership in A is exactly the
@@ -45,12 +49,18 @@ The ordinary union rule still requires an arm in every accepting label.
 **Order disjuncts after absorption.** A named class can unfold into an
 expensive witness tree even when a different class would satisfy the
 union at the root. Before the first atom with absorbed conclusions, try
-later atoms with no conclusions and no negative occurrence in any
-internalised constraint, in their original order. For example, `B ⊓ T ⊑ ∃R.C`
-introduces `¬B` in the constraint. Choosing B at a node labelled T can
-therefore require a witness even though B has no absorbed conclusions.
-The other arms retain their relative order. The preference uses the complete
-TBox, keeps every alternative and preserves the support needed for a forced arm.
+later atoms with no conclusions in their original order, subject to one
+check. For each internalised constraint mentioning `¬B`, promote B only
+if the current label already contains an arm of that constraint free of B.
+For example, choosing B at a node labelled T can force a witness through
+`B ⊓ T ⊑ ∃R.C`. The reverse inclusion of `T ≡ A ⊔ B` gives
+`(¬A ⊓ ¬B) ⊔ T`, which T already satisfies. A nested occurrence of B
+inside an asserted arm does not count as independent satisfaction.
+
+The other arms retain their relative order. The choice records the order
+once, leaving the interned union unchanged for other nodes. Every permutation
+preserves the disjunction, so the ordering check contributes no dependencies.
+Each retry still uses the support for the remaining arms.
 
 **Keep one proof per fact.** Associate each label entry with a sorted set of
 live decision levels. Roots, asserted facts and edges start unconditionally.

@@ -435,6 +435,49 @@ fn named_gcis_fire_only_on_positive_membership() {
 }
 
 #[test]
+fn negated_superclass_and_its_contrapositive_agree_under_default_budget() {
+    // X = A, Y = B, Z = C. An s-loop with empty classes and empty r suffices.
+    // Guessing ∀s.X everywhere instead activates the existential equivalence.
+    for inclusion in [
+        subclass(CE::some(S, not(named(A))), not(named(B))),
+        subclass(named(B), CE::only(S, named(A))),
+    ] {
+        let mut o = onto(vec![
+            subclass(
+                named(B),
+                and(vec![CE::only(S, named(B)), CE::some(R, named(A))]),
+            ),
+            inclusion,
+            subclass(CE::only(S, named(C)), CE::some(S, named(B))),
+            Axiom::EquivalentClasses(CE::some(S, named(A)), CE::some(S, CE::some(R, named(B)))),
+        ]);
+        assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+        o.axioms
+            .extend([is_a(IA, named(B)), edge(IA, S, IB), is_a(IB, not(named(A)))]);
+        assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+    }
+}
+
+#[test]
+fn contrapositive_clash_keeps_the_triggering_choice() {
+    // The empty intersection denotes ⊤. B therefore unfolds to the empty
+    // union. Its clash refutes the B trial alone, leaving ⊤ available.
+    let o = onto(vec![subclass(and(vec![]), not(named(B)))]);
+    let budget = Budget {
+        max_rule_applications: 3,
+        ..one_root_budget()
+    };
+    assert_eq!(
+        class_satisfiability(&or(vec![named(B), CE::Thing]), &o, budget),
+        Verdict::Satisfiable
+    );
+    assert_eq!(
+        class_satisfiability(&named(B), &o, budget),
+        Verdict::Unsatisfiable
+    );
+}
+
+#[test]
 fn shared_conclusion_depends_on_the_union_but_not_its_arm() {
     let union = or(vec![named(A), named(B), named(C)]);
     let mut o = onto(vec![
@@ -513,6 +556,56 @@ fn intersection_constrained_arm_does_not_displace_a_root_model() {
         Verdict::Unknown(UnknownReason::ResourceBudget(ExhaustedBudget::Nodes))
     );
     assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+}
+
+#[test]
+fn satisfied_reverse_inclusion_leaves_the_bare_union_arm_available() {
+    // C ≡ A ⊔ B. At a C root the reverse inclusion already holds. Choosing
+    // A would require an unbounded s-path, forbidden by the nested universals.
+    let successors = (20..24)
+        .map(|p| CE::some(S, and(vec![named(A), named(p)])))
+        .collect();
+    let bound = |depth| (0..depth).fold(CE::Nothing, |filler, _| CE::only(S, filler));
+    let mut o = onto(vec![
+        subclass(named(A), or(successors)),
+        Axiom::EquivalentClasses(named(C), or(vec![named(A), named(B)])),
+        is_a(IA, named(C)),
+        is_a(IA, bound(7)),
+    ]);
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Satisfiable);
+    assert_eq!(consistency(&o, one_root_budget()), Verdict::Satisfiable);
+
+    // Ruling out B forces the recursive arm. Use a shallower bound so
+    // the tableau can exhaust its alternatives within the default budget.
+    o.axioms.pop();
+    o.axioms
+        .extend([is_a(IA, bound(3)), is_a(IA, not(named(B)))]);
+    assert_eq!(consistency(&o, Budget::default()), Verdict::Unsatisfiable);
+}
+
+#[test]
+fn union_order_accounts_for_every_constraint_at_each_root() {
+    // C satisfies the reverse inclusion at both roots. B also needs a
+    // t- or s-successor in D. IA has the s-loop. At IB the asserted
+    // ¬B ⊔ ∃t.D still depends on B, so prefer A and use the r-loop.
+    let r = CE::some(R, named(D));
+    let s = CE::some(S, named(D));
+    let t = CE::some(T, named(D));
+    let o = onto(vec![
+        Axiom::EquivalentClasses(named(C), or(vec![named(A), named(B)])),
+        subclass(named(A), r.clone()),
+        subclass(and(vec![named(B), not(t.clone())]), s.clone()),
+        is_a(IA, and(vec![named(C), named(D), s])),
+        edge(IA, S, IA),
+        is_a(IB, and(vec![named(C), named(D), r])),
+        is_a(IB, or(vec![not(named(B)), t])),
+        edge(IB, R, IB),
+    ]);
+    let roots_only = Budget {
+        max_nodes: 2,
+        ..Budget::default()
+    };
+    assert_eq!(consistency(&o, roots_only), Verdict::Satisfiable);
 }
 
 #[test]

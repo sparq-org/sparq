@@ -30,8 +30,10 @@
 //! # 2. The procedure
 //!
 //! **Preprocessing.** Desugar the TBox as above. **Absorb** each `A ⊑ D` with a
-//! named class on the left by recording `nnf(D)` on the atom `A`. Each direction
-//! of an equivalence is considered separately. Every other GCI `Cᵢ ⊑ Dᵢ` becomes
+//! named class on the left by recording `nnf(D)` on the atom `A`. Otherwise, if
+//! the right side normalises to `¬A`, absorb `C ⊑ ¬A` as `A ⊑ nnf(¬C)`. Both say
+//! `C^I ∩ A^I = ∅`. Consider each direction of an equivalence separately.
+//! Every remaining GCI `Cᵢ ⊑ Dᵢ` becomes
 //! the **internalised** universal constraint
 //! `Uᵢ = nnf(¬Cᵢ) ⊔ nnf(Dᵢ)` (negation normal form via [`crate::nnf`]; NNF is an
 //! equivalence-preserving rewrite). ABox class assertions are NNF'd and seeded into the
@@ -56,7 +58,8 @@
 //! - **∀-rule:** if `∀R.C ∈ L(x)`, there is an edge `x –S→ y` with `S ⊑* R`, and
 //!   `C ∉ L(y)`: add `C` to `L(y)`.
 //! - **⊔-rule:** if `(C₁ ⊔ … ⊔ Cₙ) ∈ L(x)` and no `Cᵢ ∈ L(x)`: **choose** some `Cᵢ`
-//!   and add it. Try disjuncts in the fixed order below, backjumping on clashes (§4).
+//!   and add it. Fix the order for this choice from the current label (§6),
+//!   backjumping on clashes (§4).
 //! - **∃-rule:** if `∃R.C ∈ L(x)`, `x` is **not blocked** (below), and there is no edge
 //!   `x –S→ y` with `S ⊑* R` and `C ∈ L(y)`: create a fresh tree successor `y` of `x`
 //!   with edge label `R` and `L(y) = {C}`.
@@ -86,7 +89,8 @@
 //! role hierarchies change nothing because blocking is label-based only)
 //!
 //! 1. **Finite closure.** Let `sub(O)` be the subexpression closure
-//!    ([`crate::nnf::subexpression_closure`]) of both NNF sides of absorbed GCIs, all `Uᵢ`, the
+//!    ([`crate::nnf::subexpression_closure`]) of the trigger and NNF conclusion of
+//!    each absorbed GCI (including the contrapositive form), all `Uᵢ`, the
 //!    NNF of every ABox-asserted concept, and (for class satisfiability) `nnf(C)`.
 //!    `sub(O)` is finite and linear in the input size (NNF does not duplicate
 //!    subterms). Every label is always a subset of `sub(O)`: the seeds are members, and
@@ -118,9 +122,10 @@
 //!    forest is finite; with (2), each branch performs finitely many rule applications.
 //!    The ⊔-search tree is finitely branching (disjunction width) with depth bounded by
 //!    the per-branch application count. Each retry restores a snapshot with strictly
-//!    fewer alternatives remaining. Reordering permutes the finite list of
-//!    disjuncts and retains every arm. Backjumping only skips subtrees. The procedure
-//!    terminates on **every** input independently of the work budgets. ∎
+//!    fewer alternatives remaining. Each choice saves its own permutation of
+//!    the finite list of disjuncts and retains every arm. Backjumping only skips
+//!    subtrees. The procedure terminates on **every** input independently of the
+//!    work budgets. ∎
 //!
 //! # 4. Soundness (an `Unsatisfiable` verdict is true)
 //!
@@ -133,7 +138,8 @@
 //! root encodes `O ∪ {C(a_fresh)}` as in §2. Every deterministic rule preserves forest
 //! satisfiability: GCI- and ⊓-additions are entailed at `π(x)` (`I ⊨ Cᵢ ⊑ Dᵢ` makes
 //! `Uᵢ` hold everywhere). Unfolding preserves truth because `π(x) ∈ A^I` and
-//! `I ⊨ A ⊑ D` imply `π(x) ∈ D^I`. For a union of named classes, some arm holds
+//! `I ⊨ A ⊑ D` imply `π(x) ∈ D^I`. For `C ⊑ ¬A` this gives `π(x) ∉ C^I` with the
+//! same support as `A`. For a union of named classes, some arm holds
 //! at `π(x)`. If every arm implies `D` by absorption, `D` therefore holds there
 //! independently of which arm witnesses membership. A ∀-addition holds at `π(y)` because
 //! `(π(x), π(y)) ∈ S^I ⊆ R^I` (`I` satisfies the role inclusions, hence their
@@ -166,6 +172,8 @@
 //! Thus no claim of replaying the same forest or preserving subset tests is needed.
 //!
 //! A choice starts with support for the disjunction of the remaining arms.
+//! The label facts consulted for ordering add no premises. The disjunction
+//! is equivalent under every permutation, including after a rollback.
 //! Trying a non-final arm adds its fresh level to that support. A clash refutes
 //! the union of the two literal supports, or just the support of ⊥. If the
 //! deepest implicated level is `i`, every later choice may be discarded. Under
@@ -209,8 +217,10 @@
 //! The GCI-rule keeps every `Uᵢ` in every label, so by the above every element of `Δ`
 //! satisfies every internalised GCI. For an absorbed `A ⊑ D`, each `n ∈ A^I` has
 //! `A ∈ L(n)` by definition, hence `nnf(D) ∈ L(n)` by quiescence and `n ∈ D^I` by
-//! the same induction. This works even for cyclic triggers. Trial order and
-//! backjumping affect the search only. Every accepting branch still passes the full
+//! the same induction. For a contrapositive trigger this excludes every
+//! member of `A^I` from `C^I`, as the original GCI requires. This works even
+//! for cyclic triggers. Trial order and backjumping affect the search only.
+//! Every accepting branch still passes the full
 //! quiescence check. Role inclusions hold by the `⊑*`-closure in the
 //! edge construction; ABox assertions hold at the (never redirected) roots. So
 //! `I ⊨ O`, and for class satisfiability the fresh root witnesses `C^I ≠ ∅`. ∎
@@ -335,8 +345,9 @@
 //! order, label concepts in interning order, universals and each atom's GCIs in axiom order).
 //! Common conclusions follow the first arm's axiom order. Disjuncts start in source
 //! order. Immediately before the first named class with absorbed GCIs, try later
-//! named classes with neither absorbed GCIs nor a negative occurrence in any
-//! internalised constraint, in source order.
+//! named classes `B` with no absorbed GCIs, in source order, provided each
+//! internalised constraint containing `¬B` already has an arm in this node's
+//! label that does not mention `B`. Check this once when opening the choice.
 //! This can avoid generating witnesses for an optional class. All other arms keep
 //! their relative order. For a given [`crate::model::Ontology`] value and
 //! [`Budget`] the outcome — including *which* budget trips — is identical on every run.
@@ -572,6 +583,15 @@ enum Shape {
     ForAll(Id, ConceptId),
 }
 
+impl Shape {
+    fn absorbed(&self) -> &[ConceptId] {
+        match self {
+            Shape::Atom { conclusions, .. } => conclusions,
+            _ => &[],
+        }
+    }
+}
+
 /// The preprocessed, immutable constraint system one tableau run works over.
 #[derive(Default)]
 struct System {
@@ -655,58 +675,81 @@ impl System {
         id
     }
 
-    /// Walk only the syntax of an internalised GCI. An atom's absorbed
-    /// conclusions are separate axioms, not children of the occurrence.
-    fn collect_negated(&self, id: ConceptId, atoms: &mut FxHashSet<ConceptId>) {
+    /// Walk syntax only. Children precede parents in the interner, and an
+    /// atom's absorbed conclusions are separate axioms, not children.
+    fn contains(&self, id: ConceptId, needle: ConceptId) -> bool {
+        if id <= needle {
+            return id == needle;
+        }
         let members: &[ConceptId] = match &self.shapes[id as usize] {
-            Shape::NegAtom(atom) => {
-                atoms.insert(*atom);
-                return;
-            }
+            Shape::NegAtom(atom) => return *atom == needle,
             Shape::And(members) => members,
             Shape::Or { arms, .. } => arms,
             Shape::Exists(_, filler) | Shape::ForAll(_, filler) => std::slice::from_ref(filler),
-            _ => return,
+            _ => return false,
         };
-        for &member in members {
-            self.collect_negated(member, atoms);
-        }
+        members.iter().any(|&m| self.contains(m, needle))
     }
 
-    /// Prepare unions once after absorption, since a GCI can follow the union.
-    /// Interning always places the arms before the union in the shape table.
-    fn prepare_unions(&mut self) {
-        let mut negated = FxHashSet::default();
-        for &u in &self.universals {
-            self.collect_negated(u, &mut negated);
+    /// B can force witnesses via B ⊓ T ⊑ ∃R.C even without a trigger.
+    /// For A ⊔ B ⊑ T, however, T in this label already satisfies the GCI.
+    fn unconstrained(&self, id: ConceptId, node: &Node) -> bool {
+        let neg = match &self.shapes[id as usize] {
+            Shape::Atom {
+                conclusions,
+                complement,
+            } if conclusions.is_empty() => *complement,
+            _ => return false,
+        };
+        let Some(neg) = neg else { return true };
+        self.universals.iter().all(|&u| {
+            let Shape::Or { arms, .. } = &self.shapes[u as usize] else {
+                unreachable!("internalised GCI is a union")
+            };
+            !self.contains(u, neg)
+                || arms
+                    .iter()
+                    .any(|&arm| node.label.contains_key(&arm) && !self.contains(arm, id))
+        })
+    }
+
+    /// Keep the interned order shared unless this particular node benefits
+    /// from trying a bare atom before a class with absorbed conclusions.
+    fn trial_order<'a>(&self, arms: &'a [ConceptId], node: &Node) -> Cow<'a, [ConceptId]> {
+        let Some(first) = arms
+            .iter()
+            .position(|&id| !self.shapes[id as usize].absorbed().is_empty())
+        else {
+            return Cow::Borrowed(arms);
+        };
+        let mut order = Cow::Borrowed(arms);
+        let preferred = |&id: &ConceptId| self.unconstrained(id, node);
+        if arms[first + 1..].iter().any(preferred) {
+            order.to_mut()[first..].sort_by_key(|id| !preferred(id));
         }
+        order
+    }
+
+    /// Intersect conclusions after absorption, since a GCI can follow the union.
+    fn prepare_unions(&mut self) {
         for i in 0..self.shapes.len() {
             let (children, rest) = self.shapes.split_at_mut(i);
             let Shape::Or { arms, common } = &mut rest[0] else {
                 continue;
             };
-            let absorbed = |id: ConceptId| match &children[id as usize] {
-                Shape::Atom { conclusions, .. } => conclusions.as_slice(),
-                _ => &[],
-            };
-            let Some(first) = arms.iter().position(|&id| !absorbed(id).is_empty()) else {
+            let Some((&first, others)) = arms.split_first() else {
                 continue;
             };
-            if first == 0 && arms[1..].iter().all(|&id| !absorbed(id).is_empty()) {
-                // The union alone proves each common conclusion. Keep the
-                // first arm's axiom order and still require an arm at quiescence.
-                *common = absorbed(arms[0])
-                    .iter()
-                    .copied()
-                    .filter(|c| arms[1..].iter().all(|&id| absorbed(id).contains(c)))
-                    .collect();
-            } else {
-                // B can force witnesses via B ⊓ T ⊑ ∃R.C even without a trigger.
-                arms[first..].sort_by_key(|&id| {
-                    !matches!(&children[id as usize], Shape::Atom { conclusions, .. }
-                        if conclusions.is_empty() && !negated.contains(&id))
-                });
+            let absorbed = |id: ConceptId| children[id as usize].absorbed();
+            if arms.iter().any(|&id| absorbed(id).is_empty()) {
+                continue;
             }
+            // Preserve the first arm's axiom order. Quiescence still requires an arm.
+            *common = absorbed(first)
+                .iter()
+                .copied()
+                .filter(|c| others.iter().all(|&id| absorbed(id).contains(c)))
+                .collect();
         }
     }
 
@@ -849,22 +892,26 @@ fn preprocess(onto: &Ontology, extra: Option<&ClassExpression>) -> (System, Fore
                        seeds: &mut Vec<ClassExpression>,
                        sub: &ClassExpression,
                        sup: &ClassExpression| {
-        let rhs = nnf(sup);
-        if let ClassExpression::Class(_) = sub {
-            let atom = sys.seed(sub.clone(), seeds);
-            let consequence = sys.seed(rhs, seeds);
-            let Shape::Atom { conclusions, .. } = &mut sys.shapes[atom as usize] else {
-                unreachable!("named antecedent interns as an atom")
-            };
-            conclusions.push(consequence);
-            has_triggers = true;
-        } else {
-            let u = ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), rhs]);
-            let cid = sys.seed(u, seeds);
-            if universal_set.insert(cid) {
-                sys.universals.push(cid);
+        let (trigger, conclusion) = match (sub, nnf(sup)) {
+            (ClassExpression::Class(_), rhs) => (sub.clone(), rhs),
+            // C ⊑ ¬A iff A ⊑ ¬C. NNF only negates named classes.
+            (_, ClassExpression::ObjectComplementOf(atom)) => (*atom, nnf_complement(sub)),
+            (_, rhs) => {
+                let u = ClassExpression::ObjectUnionOf(vec![nnf_complement(sub), rhs]);
+                let cid = sys.seed(u, seeds);
+                if universal_set.insert(cid) {
+                    sys.universals.push(cid);
+                }
+                return;
             }
-        }
+        };
+        let atom = sys.seed(trigger, seeds);
+        let consequence = sys.seed(conclusion, seeds);
+        let Shape::Atom { conclusions, .. } = &mut sys.shapes[atom as usize] else {
+            unreachable!("named antecedent interns as an atom")
+        };
+        conclusions.push(consequence);
+        has_triggers = true;
     };
     fn root_of(forest: &mut Forest, roots: &mut FxHashMap<Id, usize>, ind: Id) -> usize {
         *roots.entry(ind).or_insert_with(|| {
@@ -1189,7 +1236,8 @@ struct ChoicePoint<'a> {
     edge_count: usize,
     trail_len: usize,
     node: usize,
-    remaining: &'a [ConceptId],
+    disjuncts: Cow<'a, [ConceptId]>,
+    next: usize,
     dep: Dep,
 }
 
@@ -1221,7 +1269,8 @@ fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, E
                 edge_count: forest.edges.len(),
                 trail_len: forest.trail.len(),
                 node,
-                remaining: disjuncts,
+                disjuncts: sys.trial_order(disjuncts, &forest.nodes[node]),
+                next: 0,
                 dep,
             },
             Step::Clash(clash) => {
@@ -1238,13 +1287,13 @@ fn search(sys: &System, mut forest: Forest, s: &mut Search) -> Result<Verdict, E
             }
         };
         let node = choice.node;
-        let (&disjunct, rest) = choice.remaining.split_first().expect("nonempty choice");
+        let disjunct = choice.disjuncts[choice.next];
+        choice.next += 1;
         s.count_rule()?;
-        let dep = if rest.is_empty() {
+        let dep = if choice.next == choice.disjuncts.len() {
             choice.dep
         } else {
             let dep = choice.dep.union(&Dep::single(stack.len()));
-            choice.remaining = rest;
             stack.push(choice);
             dep
         };
