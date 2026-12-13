@@ -23,6 +23,10 @@ Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-discl
 OPTIONAL supports boolean filters with EXISTS and NOT EXISTS. Each left occurrence
 keeps all passing merges or falls back once. BIND preserves signed numeric terms and leaves errors unbound. Expressions distinguish values, SPARQL errors and capacity refusals.
 Comparisons recompute keys from authenticated integer, decimal, date, dateTime, boolean and string lexicals. Identity uses RDF term encoding.
+Equality uses numeric promotion where available and compares both text and language tag for language strings.
+Distinct literals from disjoint supported families compare false in filters, membership and released bindings.
+Unequal opaque literals produce an expression error. The engine still reports errors for some plain-string
+comparisons with numbers, dates or booleans.
 [Arithmetic filters](../../skills/zk-query-proofs/references/query-method-contracts.md#closed-graph-fixtures) accept exact XSD integer subtypes in public parameters. Private reads require a supported datatype and lexical length unless the entire cell matches a public parameter. Out-of-range values refuse.
 
 Supply credentials in holder order. Both compilers reject repeated signed messages

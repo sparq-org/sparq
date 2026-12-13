@@ -753,10 +753,13 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
         let num = c.mul(enabled, c.is(t[3], 1));
         let x = c.mul(num, c.linear(&[(ONE, t[4])], -scalar::bias()));
         scalar::magnitude(c, x)?;
-        // Comparisons use only the supported scalar profile. In
-        // particular a mixed temporal pair must refuse even under OR.
+        // Ordering a mixed temporal pair must refuse even under OR.
         let literal = c.mul(enabled, c.is(t[1], 3));
-        let admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        let mut admitted = c.sum([1, 3, 5, 6, 7, 8].map(|k| c.is(t[3], k)));
+        if op == Compare::Equal {
+            // Public language-tagged and opaque literals carry no scalar key.
+            admitted = c.add(admitted, c.is(t[3], 0));
+        }
         if c.val(literal) == ONE && c.val(admitted) != ONE {
             return Err(Error::Unsupported("ACIR comparison literal class".into()));
         }
@@ -769,22 +772,27 @@ fn compare(c: &Circuit, op: Compare, a: TermWire, b: TermWire, live: W) -> Resul
             );
         }
     }
-    let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
-    let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
-    c.implies(both, a[3], b[3]);
-    c.implies(both, a[5], b[5]);
+    if op != Compare::Equal {
+        let temporal = |t: TermWire| c.add(c.is(t[3], 3), c.is(t[3], 8));
+        let both = c.mul(enabled, c.mul(temporal(a), temporal(b)));
+        c.implies(both, a[3], b[3]);
+        c.implies(both, a[5], b[5]);
+    }
     let class = |n| c.mul(c.is(a[3], n), c.is(b[3], n));
     let value = c.sum([class(1), class(3), class(5), class(8)]);
     let (defined, yes) = match op {
         Compare::Equal => {
-            let string = |t: TermWire| c.or(c.is(t[3], 6), c.is(t[3], 7));
-            let rdf = c.or(
-                c.not(c.mul(c.is(a[1], 3), c.is(b[1], 3))),
-                c.mul(string(a), string(b)),
-            );
+            let language = c.constant(sparq_merkle_suite::poseidon::hash_bytes(
+                sparq_merkle_suite::poseidon::DATATYPE_DOMAIN,
+                oxrdf::vocab::rdf::LANG_STRING.as_str().as_bytes(),
+            ));
+            let opaque = |t: TermWire| c.mul(c.is(t[3], 0), c.not(c.eq(t[5], language)));
+            let literals = c.mul(c.is(a[1], 3), c.is(b[1], 3));
+            let unknown = c.mul(literals, c.or(opaque(a), opaque(b)));
+            let identical = same(c, a, b);
             (
-                c.or(value, rdf),
-                c.select(rdf, same(c, a, b), c.eq(a[4], b[4])),
+                c.or(identical, c.not(unknown)),
+                c.select(c.mul(literals, value), c.eq(a[4], b[4]), identical),
             )
         }
         _ => {
@@ -842,13 +850,33 @@ impl Context<'_> {
         }
         Ok(result)
     }
+    // Keyless literals in VALUES can use public parameters in place of
+    // private openings. Match every cell field, including datatype and tag.
+    fn equality_read(&self, cell: TermWire) -> TermWire {
+        let c = self.c;
+        let public = self.terms.iter().fold(c.zero(), |found, param| {
+            let equal = cell
+                .iter()
+                .zip(param)
+                .fold(c.one(), |eq, (&x, &y)| c.mul(eq, c.eq(x, y)));
+            c.or(found, equal)
+        });
+        choose(c, c.mul(public, c.is(cell[3], 0)), [c.zero(); 8], cell)
+    }
+
     fn expr(&self, row: &Row, sa: &[Var], e: &Expr) -> Result<Truth, Error> {
         let c = self.c;
         let eval = |e| self.expr(row, sa, e);
         let read = |s: &Slot| -> Result<TermWire, Error> {
             let cell = self.slot(row, sa, s);
             if matches!(s, Slot::Variable(_)) {
-                self.reads.check(c, cell, row.live, self.plan)?;
+                let checked = match e {
+                    Expr::Compare(Compare::Equal, ..) | Expr::In(..) | Expr::InList { .. } => {
+                        self.equality_read(cell)
+                    }
+                    _ => cell,
+                };
+                self.reads.check(c, checked, row.live, self.plan)?;
             }
             Ok(cell)
         };
@@ -1156,7 +1184,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mixed_temporal_comparisons_are_refused_at_the_read() {
+    fn mixed_temporal_equality_is_false_and_ordering_is_refused() {
         let c = Circuit::default();
         let value = |text: &str, datatype: oxrdf::NamedNodeRef<'_>| {
             let literal = oxrdf::Literal::new_typed_literal(text, datatype);
@@ -1167,7 +1195,10 @@ mod tests {
         };
         let date = value("2026-01-01", oxrdf::vocab::xsd::DATE);
         let time = value("2026-01-01T00:00:00Z", oxrdf::vocab::xsd::DATE_TIME);
-        compare(&c, Compare::Equal, date, date, c.one()).unwrap();
+        let same = compare(&c, Compare::Equal, date, date, c.one()).unwrap();
+        assert_eq!(c.val(same.yes), ONE);
+        let different = compare(&c, Compare::Equal, date, time, c.one()).unwrap();
+        assert_eq!(c.val(different.no), ONE);
         compare(&c, Compare::Less, date, time, c.zero()).unwrap();
         c.check().unwrap();
         compare(&c, Compare::Less, date, time, c.one()).unwrap();

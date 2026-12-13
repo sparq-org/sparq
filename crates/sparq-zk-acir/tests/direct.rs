@@ -59,6 +59,45 @@ fn typed(lex: &str, ty: &str) -> String {
     format!(r#""{lex}"^^<http://www.w3.org/2001/XMLSchema#{ty}>"#)
 }
 
+fn literal_filter_cases() -> impl Iterator<Item = (Fixture, bool)> {
+    [
+        ("?x != 1", true),
+        ("?x NOT IN (2)", true),
+        ("!(?x = 'a')", true),
+        ("!(?x IN (1, 'a'))", true),
+        ("!(?x = 1 && ?x = 'a')", true),
+        ("?x = 'a'@en", true),
+        ("?x = 'a'@fr", false),
+        ("?x != 'a'^^<urn:opaque>", false),
+        ("'a'^^<urn:opaque> = 'a'^^<urn:opaque>", true),
+        ("'1' != 1", true),
+        ("1 = 1.0", true),
+    ]
+    .into_iter()
+    .map(|(expr, expected)| {
+        let query = format!("ASK {{ VALUES ?x {{ 'a'@en }} FILTER({expr}) }}");
+        (with_object(&query, "<urn:o>"), expected)
+    })
+}
+
+#[test]
+fn literal_filter_equality_matches_the_method() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        let solved = emit(&f.plan, Some(f.input())).unwrap();
+        assert_eq!(solved.artifact, emit(&f.plan, None).unwrap().artifact);
+    }
+}
+
+#[test]
+#[ignore = "requires the pinned native query toolchain"]
+fn literal_filter_equality_matches_generated_noir() {
+    for (f, expected) in literal_filter_cases() {
+        assert_eq!(f.trace.result, ResultValue::Ask(expected));
+        compare_with_noir(&[(f, None)]);
+    }
+}
+
 #[test]
 fn released_distinct_covers_each_binding_in_both_directions() {
     let mut f = with_object("SELECT DISTINCT ?x { VALUES ?x { 1 1 2 } }", "<urn:o>");

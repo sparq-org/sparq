@@ -88,7 +88,6 @@ fn scalar(cell: TermCell, effective_boolean: bool, class_only:bool) -> (Lane<Sca
             assert(cell.key_class != 2, "floating-point EBV not yet supported");
         } else {
             assert(cell.key_class != 0x7f, "literal comparison range");
-
         }
         let prefix: Field = cell.key_class as Field * 0x1000000000000000000000000000000000000000000000000000000000000;
         if invalid_ebv & effective_boolean {
@@ -136,10 +135,10 @@ fn ebv(value: Value) -> (Lane<bool>, bool) {
         expr_core::ebv(scalar(value.term, true, false))
     }
 }
-// Equality classifies plain strings from their datatype. Their scalar payload
+// Equality classifies strings from their datatype. Their scalar payload
 // is unused; RDF identity remains in enc, while other types keep checked values.
 fn equality_view(mut cell:TermCell) -> TermCell {
-    if cell.bound&(cell.kind==3)&(cell.dt==DT_STRING) {
+    if cell.bound & (cell.kind == 3) & ((cell.dt == DT_STRING) | (cell.dt == DT_LANGSTRING)) {
         cell.key_class=6;
         cell.key=6*0x1000000000000000000000000000000000000000000000000000000000000;
     }
@@ -172,14 +171,13 @@ fn compare(op: u8, a: Value, b: Value, membership: bool) -> (Lane<bool>, bool) {
         } else {
         if a.bound & b.bound & (a.kind == 3) & (b.kind == 3) {
             assert((a.key_class != 2) & (b.key_class != 2), "floating-point comparison not yet supported");
-            assert((op != 0) | ((a.key_class != 0) & (b.key_class != 0)) | is_string(a) | is_string(b) | (a.dt == DT_LANGSTRING) | (b.dt == DT_LANGSTRING), "literal equality without a supported value key");
             let strings = is_string(a) & is_string(b);
             assert((op == 0) | !strings | ((a.dt != DT_LANGSTRING) & (b.dt != DT_LANGSTRING)
                 & ((a.lang == 0) | (a.dt == DT_STRING)) & ((b.lang == 0) | (b.dt == DT_STRING))), "language-tagged string ordering not yet supported");
             let temporal_a = (a.key_class == 3) | (a.key_class == 4) | (a.key_class == 8);
             let temporal_b = (b.key_class == 3) | (b.key_class == 4) | (b.key_class == 8);
-            assert(!(temporal_a & temporal_b) | (a.dt == b.dt), "mixed temporal datatypes not yet supported");
-            assert(!(temporal_a & temporal_b) | (a.key_class == b.key_class), "mixed timezone comparison not yet supported");
+            assert((op == 0) | !(temporal_a & temporal_b) | (a.dt == b.dt), "mixed temporal datatypes not yet supported");
+            assert(!(temporal_a & temporal_b) | (a.dt != b.dt) | (a.key_class == b.key_class), "mixed timezone comparison not yet supported");
         }
         let string_pair = is_string(a) & is_string(b);
         let same_string_type = string_pair & (a.dt == b.dt);

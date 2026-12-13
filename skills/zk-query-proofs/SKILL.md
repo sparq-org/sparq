@@ -72,6 +72,9 @@ private holder/status evidence, indexed core SCAN hints and native proof lifecyc
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
 Present credentials in holder order with pairwise distinct signed messages.
 Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
+For equality, compare compatible values first. Different supported families compare false,
+including a language string against a plain string or number. Unequal opaque literals
+produce an expression error. This applies to FILTER, IN and released expressions.
 Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
 Leave both evidence lists empty when presenting no credentials.
 Leave status lists empty when status is disabled.

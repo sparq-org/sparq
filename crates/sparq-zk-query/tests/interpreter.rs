@@ -303,7 +303,23 @@ fn differential(seed: u64) {
 }
 
 #[test]
-fn mixed_string_equality_uses_recommendation_dispatch_and_records_engine_extension() {
+fn language_filters_agree_with_engine() {
+    let rdf = r#"<urn:d> <urn:p> "a"@en ."#;
+    let (data, _) = dataset(rdf);
+    for expr in LANGUAGE_FILTERS {
+        let query = format!("SELECT ?s WHERE {{ ?s <urn:p> ?x FILTER({expr}) }}");
+        let plan = lower(&query, BOUNDS).unwrap();
+        let result = evaluate(&plan, &data, &FixtureEncoder).unwrap().result;
+        assert!(
+            matches!(&result, ResultValue::Select { rows, .. } if rows.len() == 1),
+            "{query}"
+        );
+        assert_engine(&query, rdf, &result);
+    }
+}
+
+#[test]
+fn mixed_string_equality_checks_method_and_engine_results() {
     for (query, expected, engine_expected) in fixture_support::mixed_string_queries() {
         let plan = lower(&query, BOUNDS).unwrap();
         let result = evaluate(&plan, &[], &FixtureEncoder).unwrap().result;

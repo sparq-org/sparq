@@ -176,8 +176,7 @@ fn profiled_reads_still_check_keys() {
     let mut swapped=integer(1);swapped.lexical[0]=50;
     check_profiled(input(),[[swapped],[integer(2)]],[0],[numeric],[crate::table::unbound()]);
 }
-// A supported datatype outside the profile is not key-checked: the comparison with the
-// column's constants is a type error, so the row's result is exact without its key.
+// A supported datatype outside the profile needs no key for a cross-family comparison.
 #[test]
 fn profiled_reads_leave_a_supported_datatype_outside_the_profile_unchecked() {
     let mut forged=integer(1);forged.lexical[0]=57;
@@ -197,11 +196,10 @@ fn profiled_reads_refuse_an_unsupported_datatype() {
     table.rows[1][0].dt=crate::suite_constants::DT_LONG;
     check_profiled(table,[[integer(1)],[integer(2)]],[0],[numeric],[crate::table::unbound()]);
 }
-// F1 exactness: a supported datatype outside the profile compares with the column's
-// constants as a type error, whatever its unchecked key says. FILTER drops the row,
-// `!` keeps the error, and a BIND would leave its variable unbound.
+// Cross-family equality is false, while ordering remains an error. Neither
+// result depends on the unchecked key payload.
 #[test]
-fn unchecked_out_of_profile_cells_compare_as_type_errors_whatever_their_key() {
+fn unchecked_out_of_profile_comparisons_ignore_key_payload() {
     let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
     for key in [6*0x1000000000000000000000000000000000000000000000000000000000000,
         6*0x1000000000000000000000000000000000000000000000000000000000000+0x3100000000000000000000000000000000000000000000000000000000] {
@@ -211,9 +209,9 @@ fn unchecked_out_of_profile_cells_compare_as_type_errors_whatever_their_key() {
         let integer_constant=[cell(integer(1))];
         for comparison in [0,1,2,3,4] {
             let compared=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & compared[0].is_error);
+            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
             let negated=crate::ops_core_expr::evaluate(table,integer_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison),step(5,2,2,0,0)]);
-            assert(!negated[0].value & negated[0].is_error);
+            assert((negated[0].value == (comparison == 0)) & (negated[0].is_error == (comparison != 0)));
         }
     }
     for forged in [1,2] {
@@ -224,7 +222,7 @@ fn unchecked_out_of_profile_cells_compare_as_type_errors_whatever_their_key() {
             key:6*0x1000000000000000000000000000000000000000000000000000000000000,dt:crate::suite_constants::DT_STRING,lang:0,scope:0}];
         for comparison in [0,1,2,3,4] {
             let compared=crate::ops_core_expr::evaluate(table,string_constant,[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-            assert(!compared[0].value & compared[0].is_error);
+            assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
         }
     }
 }
@@ -239,9 +237,8 @@ fn date_time_cell(key_class:u8) -> crate::table::TermCell {
         dt:crate::suite_constants::DT_DATETIME,lang:0,scope:0}
 }
 // Date-compared columns admit only xsd:date, so a dateTime cell there keeps an unchecked
-// key. Exact only while the comparator never orders date against dateTime: with no key
-// class an ordering is a type error (equality is a refusal), and with a temporal key
-// class every comparison is a refusal.
+// key. The comparator never orders date against dateTime. Equality of supported
+// date and dateTime values is false independently of the key payload.
 #[test]
 fn unchecked_other_temporal_cells_never_compare_with_a_date() {
     let step=|op:u8,a:u32,b:u32,parameter:u32,comparison:u8| crate::ops_core_expr::Step {op,a,b,parameter,comparison};
@@ -249,7 +246,7 @@ fn unchecked_other_temporal_cells_never_compare_with_a_date() {
     table.rows[0][0]=date_time_cell(0);
     for comparison in [1,2,3,4] {
         let compared=crate::ops_core_expr::evaluate(table,[date_constant()],[step(0,0,0,0,0),step(1,0,0,0,0),step(2,0,1,0,comparison)]);
-        assert(!compared[0].value & compared[0].is_error);
+        assert(!compared[0].value & (compared[0].is_error == (comparison != 0)));
     }
 }
 #[test(should_fail_with="mixed temporal datatypes not yet supported")]

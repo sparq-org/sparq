@@ -506,7 +506,7 @@ fn value_reads_follow_the_column_datatype_profile() {
         quads_per_credential: 8,
         rows_per_table: 2,
     };
-    // A string in a column compared only with an integer constant is a type error: FILTER
+    // Ordering a string against an integer constant is a type error. FILTER
     // drops its row (also under `!`) and BIND leaves the variable unbound. Its key is not
     // checked, the host does not refuse, and the program executes natively.
     let data = triple("<urn:s>", "<urn:p>", "\"abc\"")

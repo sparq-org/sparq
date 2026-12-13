@@ -272,22 +272,18 @@ fn compare(a: &Term, b: &Term, op: &ExprOp) -> std::result::Result<bool, Error> 
         if at == LaneType::Boolean && bt == LaneType::Boolean {
             return Ok(relation(boolean(a)?, boolean(b)?, op));
         }
-        if at == LaneType::String && bt == LaneType::String {
-            if matches!(op, ExprOp::Eq | ExprOp::Ne) {
-                let tagged = a.language().is_some() || b.language().is_some();
-                if tagged && a != b {
-                    return Err(Error::Sparql);
-                }
-                let same = a == b;
-                return Ok(if *op == ExprOp::Eq { same } else { !same });
+        if matches!(op, ExprOp::Eq | ExprOp::Ne) {
+            let same = a == b;
+            if !same && (at == LaneType::Term || bt == LaneType::Term) {
+                return Err(Error::Sparql);
             }
+            return Ok(if *op == ExprOp::Eq { same } else { !same });
+        }
+        if at == LaneType::String && bt == LaneType::String {
             if a.language().is_some() || b.language().is_some() {
                 return Err(Error::Sparql);
             }
             return Ok(relation(a.value(), b.value(), op));
-        }
-        if matches!(op, ExprOp::Eq | ExprOp::Ne) && a == b {
-            return Ok(*op == ExprOp::Eq);
         }
         return Err(Error::Sparql);
     }

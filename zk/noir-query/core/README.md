@@ -207,6 +207,9 @@ Endpoint comparisons reopen lexical values at their consumer's read site.
 
 Plain-string equality classifies its operands from the authenticated datatype
 before value-key guards; identity-only comparison does not inspect unused keys.
+Language strings compare by lexical form and tag. Unequal terms from disjoint
+supported families compare false. An unequal pair of literals involving an
+unsupported datatype produces an expression error. Numeric promotion still applies.
 
 Closed FILTER membership (`ops_closed_expr::membership`) is separate from those
 identity-string reads: at a FILTER's top-level AND/OR only, `?v = c` and
