@@ -1,0 +1,5 @@
+{
+  "pr": 7494,
+  "date": "2026-12-12",
+  "reason": "The default query engine stops standalone cyclic basic graph patterns at the ASK or LIMIT prefix. The output cap compiles into the WebAssembly bundle with vectorized disabled."
+}

@@ -314,10 +314,17 @@ triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
 
+#### Result vocabulary
+
 `Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
 the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
+The native helper `driver::release_vocabulary(&credentials, &result_terms)?` adds
+credential subjects, predicates and objects to the caller's terms. It reads the
+documents without authenticating them. `Compiler::prove` calls it internally.
+
+#### Credential openings
 
 The circuit library's `ops_core_profile` contains raw witness structs and
 normalization only. Subjects and
@@ -689,3 +696,74 @@ mapping in an OPTIONAL right operand or its lifted condition.
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.
+
+## Direct ACIR
+
+The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
+Construct `let compiler = sparq_zk_acir::compiler(work_dir, crs_dir)?;` with a private
+local directory and the pinned bb CRS cache. Use the same query preparation,
+holder bucket policy, authenticated request and verification steps described above.
+Generate the verification key with this compiler and bind it to the request.
+A Noir key and a direct key for the same plan are different. Backend selection
+is a local decision made before accepting a presentation.
+
+`sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
+Its compile step receives only the plan. Its prover receives `BackendWitness`
+with authorized credentials, trace, presentation salt, envelope evidence and
+reconstructed public bytes. Its verifier receives the local key and the verifier's
+reconstruction. Each implementation configures its own CRS. The Noir constructor
+continues to use `with_crs_path`. The standalone `emit` function produces low-level
+artifacts for experiments and does no request or challenge handling.
+Standalone emission applies the same `EnvelopeWitness::check_slots` limits as the driver.
+It checks subject and predicate IRI lengths in UTF-8 bytes before hashing them.
+Exceeding the plan's resource limit returns `Capacity("opening profile lexical bytes")`.
+Present no holder evidence when there are no credentials.
+Leave each credential's status list empty when the plan has no status consumer.
+For split SELECT plans use `Trace::witness_result` for the proved columns.
+Both `Compiler::verify` and `Compiler::verify_with_issuer_decision` replay the released
+checks on the full answer. [Open issuers](#issuer-policy) require the latter.
+Direct holder binding requires one common key across all issuers. For optional
+`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. With no time
+policy, other signed literal datatypes within the opening limits return
+`Unsupported("ACIR creation requires xsd:dateTime")`. Freshness needs a known instant.
+Status requires a signed revocation entry, the exact string index `"0"` and
+canonical field words for the root and both paths. A padded zero such as `"00"`
+with matching revocation evidence returns `Unsupported("ACIR padded status index")`.
+An all-zero index longer than the Noir witness limit of 20 bytes returns `Capacity`.
+An entry with purpose `"suspension"` and matching evidence returns
+`Unsupported("ACIR suspension status purpose")`.
+Malformed or nonzero signed indices return `Invalid("ACIR status index")`.
+Omit `statusSize` on the selected entry. An explicit integer one returns
+`Unsupported("ACIR explicit statusSize")`. Other sizes fail validation.
+The direct prover rejects `allowMissing: true` and an explicit holder issuer list
+even when every credential has matching evidence. The respective `Unsupported`
+reasons are `ACIR status allowMissing` and `ACIR issuer-scoped holder binding`.
+For validity, supply signed `validFrom` and `validUntil` on each active credential.
+An otherwise valid open interval returns `Unsupported` with `ACIR validity requires validFrom`
+or `ACIR validity requires validUntil`. If both are absent and the creation time
+would satisfy the policy, the refusal names `validFrom` first.
+ASK and SELECT can match a credential graph. Returning its label in a SELECT
+cell gives `Unsupported("ACIR credential graph label release")`.
+
+Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
+for both signed objects and value reads. Even an unread ill-typed literal can
+prevent opening the credential. Decimal reads count trailing fractional zeros.
+Use boolean terms for effective boolean value, complete string keys for ordering
+and numeric operands for SUM, AVG, MIN and MAX. AVG requires an exact scaled
+quotient. Include newly computed SUM or AVG literals in the
+[result vocabulary](#result-vocabulary) with the exact datatype and canonical spelling.
+For example, the average of integers `1` and `4` uses the following decimal.
+
+```rust
+let average = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL);
+let vocabulary = [oxrdf::Term::Literal(average)];
+let presentation = compiler.prove(
+    &request, &credentials, &vocabulary, &sparq_zk_query::credential::SuiteEncoder,
+    salt, || now,
+)?;
+```
+
+SAMPLE selects the least bound term in canonical identity order.
+Negated property sets on the default graph deduplicate endpoint pairs per
+direction. Propagate `Unsupported` and `Capacity`
+without changing the requested bounds or policy.

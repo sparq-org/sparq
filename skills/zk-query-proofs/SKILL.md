@@ -66,10 +66,30 @@ original challenge once. It has no backend, interoperable wire encoding, transpo
 hash or other cryptography, ships no production challenge store, proves no cryptographic claim,
 and registers no method. See [query-method contracts](references/query-method-contracts.md).
 The research-grade, externally unaudited [Noir query compiler contracts](references/query-method-contracts.md#noir-query-compiler)
-cover portable planning, [issuer policy](references/query-method-contracts.md#issuer-policy)
+cover portable planning, canonical envelope policy, [issuer policy](references/query-method-contracts.md#issuer-policy)
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
-private holder/status evidence, indexed core SCAN hints and native proof lifecycle. Default patterns read the
-credential merge. Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
+private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
+Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
+Credential evidence follows presented credentials. Holder slots use the plan's credential capacity.
+Leave both evidence lists empty when presenting no credentials.
+Leave status lists empty when status is disabled.
+For native `Answer::release`, build the vocabulary with `driver::release_vocabulary(&credentials, &result_terms)?`.
+For the research-grade, externally unaudited Rust alternative, see
+[direct ACIR](references/query-method-contracts.md#direct-acir). Check its resource,
+literal and operand limits before proving. Use `xsd:dateTime` for optional creation
+metadata and revocation with the exact string index `"0"` for direct status checks.
+Malformed or nonzero signed index strings return `Invalid("ACIR status index")`.
+Omit `statusSize` on the signed entry. The direct prover returns `Unsupported`
+for an explicit integer size of one, status `allowMissing`, issuer-scoped holder
+binding and credential graph label release. With validity enabled, supply both
+signed endpoints. A refusal for an otherwise valid open interval names the
+missing endpoint.
+Include computed SUM and AVG terms in the
+[result vocabulary](references/query-method-contracts.md#result-vocabulary). Its profile includes exact numeric AVG,
+canonical SAMPLE and negated property sets on the default graph.
+
+Default patterns read the credential merge.
+Use `GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer <urn:issuer> }`
 to match the issuer for a credential graph. Released COUNT results resolve to
 RDF integers within the public row bound. The Noir compiler accepts
 `OPTIONAL { ?s <urn:q> ?y FILTER EXISTS { ?x <urn:allows> ?y } }` and its
