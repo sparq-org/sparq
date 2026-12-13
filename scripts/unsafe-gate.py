@@ -59,10 +59,13 @@ import os
 import re
 import sys
 
-from lib import ratchet
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    from lib import ratchet
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path("unsafe-snapshot.json"))
+DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path(__file__, "unsafe-snapshot.json"))
 DEFAULT_REGISTER = os.path.join(REPO_ROOT, "compliance", "memsafety", "unsafe-register.md")
 SCAN_ROOT = os.path.join(REPO_ROOT, "crates")
 

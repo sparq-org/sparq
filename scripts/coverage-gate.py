@@ -92,8 +92,13 @@
 # the ratchet of record — raise it deliberately as coverage grows.
 import argparse, json, math, os, subprocess, sys
 
-from lib import ratchet
-from lib.ratchet import load
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    from lib import ratchet
+
+load = ratchet.load
+DEFAULT_FLOOR = ratchet.baseline_path(__file__, "coverage-floor.json")
 
 MARGIN = 2  # percentage points of slack below the measured value
 
@@ -699,7 +704,7 @@ def main():
                    help="sq-6vshe.17: FAIL if the floor file RAISES a floor "
                         "while the post-merge coverage alarm issue is OPEN (fail-OPEN on "
                         "any probe error; never blocks a lowering)")
-    ap.add_argument("--floor", default=ratchet.baseline_path("coverage-floor.json"))
+    ap.add_argument("--floor", default=DEFAULT_FLOOR)
     ratchet.add_options(ap, ratchet.FLOOR,
                         allow_help="permit --seed/--check-monotonic to LOWER a floor "
                                    "(deliberate, reviewed regression)",

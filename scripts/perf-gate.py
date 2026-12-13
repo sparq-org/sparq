@@ -117,10 +117,13 @@ import json
 import os
 import sys
 
-from lib import ratchet
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    from lib import ratchet
 
 # Default committed ratchet location (source-of-record floor per deterministic metric).
-DEFAULT_BASELINE = ratchet.baseline_path("perf-baseline.json")
+DEFAULT_BASELINE = ratchet.baseline_path(__file__, "perf-baseline.json")
 
 # Fallback per-metric config if a baseline file is absent (first bootstrap). The floor=None means
 # "no floor yet — establish it from the current run" (cannot regress against nothing).

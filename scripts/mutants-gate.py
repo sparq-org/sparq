@@ -48,8 +48,12 @@
 #   scripts/mutants-gate.py --seed target/mutants/<crate>/outcomes.json
 import argparse, json, os, re, sys
 
-from lib import ratchet
-from lib.ratchet import load
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    from lib import ratchet
+
+load = ratchet.load
 
 MARGIN = 2  # surviving-mutant slack above the measured value
 
@@ -60,7 +64,7 @@ MARGIN = 2  # surviving-mutant slack above the measured value
 # shard inside outcomes.json, so this path suffix is the ONLY available shard identity.
 SHARD_SUFFIX = re.compile(r"-shard-(\d+)-(\d+)$")
 
-DEFAULT_BASELINE = ratchet.baseline_path("mutants-baseline.json")
+DEFAULT_BASELINE = ratchet.baseline_path(__file__, "mutants-baseline.json")
 
 # Crates EXCLUDED from mutation testing — same rationale as the coverage ratchet's
 # floor:0 crates (bench/coverage-floor.json). These are presence-gated there and would

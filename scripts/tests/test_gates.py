@@ -24,6 +24,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
 from unittest.mock import patch
 
@@ -691,15 +692,27 @@ class RatchetGateTest(unittest.TestCase):
         (self.crate / "Cargo.toml").touch()
         self.source = self.crate / "lib.rs"
         self.base = str(self.root / "baseline.json")
+        # Even a gate that ignores its explicit path and bypasses the shared
+        # writer must only be able to replace a fixture.
+        self.default = self.root / "default.json"
+        for gate, name in [(coverage, "DEFAULT_FLOOR"), (mutants, "DEFAULT_BASELINE"),
+                           (presence, "DEFAULT"), (unsafe, "DEFAULT_SNAPSHOT"),
+                           (perf_gate, "DEFAULT_BASELINE")]:
+            self.enterContext(patch.object(gate, name, str(self.default)))
         # These fixtures never need git, the alarm probe or a re-measure command.
-        runner = patch("subprocess.run", side_effect=AssertionError("unexpected subprocess"))
-        runner.start()
-        self.addCleanup(runner.stop)
+        self.enterContext(patch("subprocess.run", side_effect=AssertionError("unexpected subprocess")))
 
     def run_cli(self, gate, *args, expected=0):
         argv = [gate.__file__, *args]
+        real_write = ratchet.write
+
+        def checked_write(path, *args, **kwargs):
+            self.assertEqual(path, self.base, "unexpected baseline destination")
+            real_write(path, *args, **kwargs)
+
         # A local copy of the writer could pass the byte checks and drift later.
-        with patch.object(sys, "argv", argv), patch.object(ratchet, "write", wraps=ratchet.write) as write:
+        with (patch.object(sys, "argv", argv),
+              patch.object(ratchet, "write", side_effect=checked_write) as write):
             if gate in (unsafe, perf_gate):
                 code, output = ratchet.capture(gate.main, argv)
             else:
@@ -707,13 +720,20 @@ class RatchetGateTest(unittest.TestCase):
         self.assertEqual(code, expected, output)
         if code == 0 and ("--seed" in args or "--update-baseline" in args):
             self.assertEqual(write.call_count, 1)
-            self.assertEqual(write.call_args.args[0], self.base)
         else:
             write.assert_not_called()
         return output
 
+    def test_unexpected_seed_destination_is_rejected_before_writing(self):
+        self.default.write_bytes(b'{"crates":{}}')
+        with patch.object(presence, "scan", return_value={}):
+            with self.assertRaisesRegex(AssertionError, "unexpected baseline destination"):
+                self.run_cli(presence, "--seed")
+        self.assertEqual(self.default.read_bytes(), b'{"crates":{}}')
+
     def test_presence_seed_and_loss_of_integration_directory_or_crate(self):
-        with patch.object(presence, "CRATES_DIR", str(self.crate.parent)):
+        # Scan relative to the fixture, even if TMPDIR is under a target/ directory.
+        with chdir(self.root), patch.object(presence, "CRATES_DIR", "crates"):
             self.source.write_text("#[test]\n#[tokio::test]\n#[rstest]\n")
             (self.crate / "tests").mkdir()
             args = ("--file", self.base)
@@ -734,14 +754,19 @@ class RatchetGateTest(unittest.TestCase):
             (self.crate / "Cargo.toml").unlink()
             self.assertIn("crate DISAPPEARED", self.run_cli(presence, "--check", *args, expected=1))
 
-    def test_presence_reseed_keeps_integer_counts_on_ties(self):
-        with patch.object(presence, "CRATES_DIR", str(self.crate.parent)):
-            self.source.write_text("#[test]\n")
-            Path(self.base).write_text('{"crates":{"sample":{"min_tests":1.0}}}')
-            self.run_cli(presence, "--seed", "--file", self.base)
-            count = json.loads(Path(self.base).read_text())["crates"]["sample"]["min_tests"]
-            self.assertIs(type(count), int)
-            self.assertEqual(count, 1)
+    def test_presence_reseed_writes_and_enforces_measured_integer_counts(self):
+        with chdir(self.root), patch.object(presence, "CRATES_DIR", "crates"):
+            for previous in ("1.0", "NaN"):
+                with self.subTest(previous=previous):
+                    self.source.write_text("#[test]\n")
+                    Path(self.base).write_text('{"crates":{"sample":{"min_tests":%s}}}' % previous)
+                    self.run_cli(presence, "--seed", "--file", self.base)
+                    count = json.loads(Path(self.base).read_text())["crates"]["sample"]["min_tests"]
+                    self.assertIs(type(count), int)
+                    self.assertEqual(count, 1)
+                    self.source.write_text("")
+                    output = self.run_cli(presence, "--check", "--file", self.base, expected=1)
+                    self.assertIn("0 tests < floor 1", output)
             Path(self.base).write_text('{"crates":{"sample":{"min_tests":null}}}')
             with self.assertRaises(TypeError):
                 presence.seed(self.base, allow_lower=False)
@@ -791,9 +816,12 @@ class RatchetGateTest(unittest.TestCase):
         self.assertIn("DROPPED  other", output)
 
     def test_mutant_partial_run_carries_unmeasured_ceilings(self):
-        outcomes = self.crate / "outcomes.json"
+        # Supply the nearest shard identity so no ancestor can provide one.
+        shard = self.root / "sample-shard-1-1"
+        shard.mkdir()
+        outcomes = shard / "outcomes.json"
         outcomes.write_text('{"missed": 2, "caught": 0, "timeout": 0, "unviable": 0}')
-        (self.crate / "mutants.json").write_text("[{}, {}]")
+        (shard / "mutants.json").write_text("[{}, {}]")
         Path(self.base).write_text('{"crates": {"other": 0, "sample": {"ceiling": 1}}}')
         args = ("--baseline", self.base, str(outcomes))
         self.run_cli(mutants, "--seed", *args)

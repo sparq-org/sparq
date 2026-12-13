@@ -2,12 +2,18 @@
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
+SCRIPTS = Path(__file__).resolve().parents[1]
+
+with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
     from lib import ratchet
 
 
@@ -94,6 +100,87 @@ class RatchetTest(unittest.TestCase):
         self.assertEqual(ratchet.existing_crates(path), {})
         with self.assertRaises(FileNotFoundError):
             ratchet.load(path)
+
+
+class GateEntryPointTest(unittest.TestCase):
+    # Use only private script copies, including for the source-scanning gates.
+    SMOKE_FLAGS = {
+        "coverage-gate": "--self-test",
+        "coverage-presence": "--help",
+        "mutants-gate": "--help",
+        "unsafe-gate": "--list",
+        "perf-gate": "--self-test",
+    }
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.shared = Path(temp.name) / "shared"
+        self.local = Path(temp.name) / "local"
+        for tree in (self.shared, self.local):
+            (tree / "scripts").mkdir(parents=True)
+            (tree / "bench").mkdir()
+        shutil.copytree(SCRIPTS / "lib", self.shared / "scripts/lib",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        for gate in self.SMOKE_FLAGS:
+            shutil.copyfile(SCRIPTS / f"{gate}.py", self.shared / "scripts" / f"{gate}.py")
+
+    def test_script_and_module_imports_in_fresh_interpreters(self):
+        foreign = self.local / "lib"
+        foreign.mkdir()
+        (foreign / "__init__.py").touch()
+        env = dict(os.environ, PYTHONPATH=str(self.local))
+        for gate, flag in self.SMOKE_FLAGS.items():
+            for entry in [[f"scripts/{gate}.py"], ["-m", f"scripts.{gate}"]]:
+                with self.subTest(entry=entry):
+                    result = subprocess.run(
+                        [sys.executable, *entry, flag], cwd=self.shared, env=env,
+                        capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def run_link(self, gate, *args, expected=0):
+        script = self.local / "scripts" / f"{gate}.py"
+        script.symlink_to(self.shared / "scripts" / script.name)
+        # The working directory and the library both point away from the invoking tree.
+        result = subprocess.run([sys.executable, script, *args], cwd=self.shared,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        return result.stdout
+
+    def test_symlinked_presence_checks_the_local_floor(self):
+        crate = self.local / "crates/sample"
+        crate.mkdir(parents=True)
+        (crate / "Cargo.toml").touch()
+        for tree, floor in [(self.shared, 0), (self.local, 1)]:
+            (tree / "bench/coverage-presence.json").write_text(json.dumps(
+                {"crates": {"sample": {"min_tests": floor}}}))
+        output = self.run_link("coverage-presence", "--check", expected=1)
+        self.assertIn("0 tests < floor 1", output)
+
+    def test_symlinked_gates_write_only_to_the_invoking_tree(self):
+        (self.local / "crates").mkdir()
+        summary = self.local / "summary.json"
+        summary.write_text('{"crates":{}}')
+        current = self.local / "current.json"
+        current.write_text('[{"name":"store_bytes_per_triple","value":1}]')
+        shard = self.local / "sample-shard-1-1"
+        shard.mkdir()
+        (shard / "outcomes.json").write_text('{"missed":1,"caught":0,"timeout":0,"unviable":0}')
+        (shard / "mutants.json").write_text('[{}]')
+        for gate, baseline, args in [
+            ("coverage-presence", "coverage-presence.json", ["--seed"]),
+            ("coverage-gate", "coverage-floor.json", ["--seed", summary]),
+            ("mutants-gate", "mutants-baseline.json", ["--seed", shard / "outcomes.json"]),
+            ("unsafe-gate", "unsafe-snapshot.json", ["--seed"]),
+            ("perf-gate", "perf-baseline.json", ["--update-baseline", current]),
+        ]:
+            with self.subTest(gate=gate):
+                output = self.run_link(gate, *args)
+                self.assertFalse((self.shared / "bench" / baseline).exists(), output)
+                self.assertTrue((self.local / "bench" / baseline).is_file(), output)
+                if gate == "perf-gate":
+                    printed = self.local / "scripts/../bench" / baseline
+                    self.assertIn(f"wrote {printed}\n", output)
 
 
 if __name__ == "__main__":

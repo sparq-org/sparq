@@ -20,11 +20,14 @@
 #   --allow-lower          permit --seed to LOWER a count (deliberate test removal).
 import argparse, os, re, sys
 
-from lib import ratchet
+if __spec__ and __spec__.parent:
+    from .lib import ratchet
+else:
+    from lib import ratchet
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CRATES_DIR = os.path.join(ROOT, "crates")
-DEFAULT = ratchet.baseline_path("coverage-presence.json")
+DEFAULT = ratchet.baseline_path(__file__, "coverage-presence.json")
 
 # Harness/binding crates that legitimately carry few/no #[test]s — recorded but their
 # count floor is 0 (presence of the dir is still tracked where applicable).
@@ -72,10 +75,10 @@ def seed(path, allow_lower):
         proposed = 0 if crate in NO_TEST_CRATES else info["tests"]
         prev = existing.get(crate)
         previous = prev.get("min_tests", 0) if prev is not None else None
-        floor = changes.choose(crate, previous, proposed, is_new=prev is None)
-        # A tie writes the integer count even if the old JSON used a decimal.
-        if floor == proposed:
-            floor = proposed
+        chosen = changes.choose(crate, previous, proposed, is_new=prev is None)
+        # Only a strictly higher retained floor overrides the measured integer.
+        # This also replaces an equivalent decimal or an unordered NaN.
+        floor = chosen if chosen > proposed else proposed
         entry = {"min_tests": floor, "had_integration_dir": info["integration_dir"]}
         if crate in NO_TEST_CRATES:
             entry["note"] = NO_TEST_CRATES[crate]

@@ -8,9 +8,10 @@ import tempfile
 from enum import Enum
 
 
-def baseline_path(filename):
+def baseline_path(script, filename):
+    # A symlinked gate scans the invoking checkout, even if its library lives elsewhere.
     # Keep scripts/../bench in the path printed by perf-gate on bootstrap.
-    scripts = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    scripts = os.path.dirname(os.path.abspath(script))
     return os.path.join(scripts, "..", "bench", filename)
 
 
