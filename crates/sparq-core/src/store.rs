@@ -796,7 +796,7 @@ impl TripleStore {
         self.save_pred_stats(dir)
     }
 
-    /// Copies the unchanged indexes into a staged base without decoding them.
+    /// Copies available indexes into a staged base without decoding them.
     #[cfg(feature = "mmap")]
     pub(crate) fn copy_base_permutations(
         &self,
@@ -804,11 +804,13 @@ impl TripleStore {
         staged: &std::path::Path,
     ) -> std::io::Result<()> {
         debug_assert!(self.overlay.is_none());
-        for i in 0..Perm::ALL.len() {
+        for (i, perm) in Perm::ALL.into_iter().enumerate() {
             let name = format!("perm{i}.bin");
-            let mut source = std::fs::File::open(base.join(&name))?;
-            let mut target = crate::FreshFile::create(&staged.join(name))?;
-            std::io::copy(&mut source, &mut target)?;
+            let mut target = crate::FreshFile::create(&staged.join(&name))?;
+            if self.has_perm(perm) {
+                let mut source = std::fs::File::open(base.join(name))?;
+                std::io::copy(&mut source, &mut target)?;
+            }
             target.commit()?;
         }
         self.save_pred_stats(staged)

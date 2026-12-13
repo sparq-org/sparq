@@ -140,6 +140,30 @@ fn raw_index_profile_matches_heap_growth_and_join_bindings() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "compact-index")]
+#[test]
+fn unbuilt_slots_are_rewritten_on_build() {
+    let dir = scratch("rebuild");
+    let store = dir.join("store");
+    let data = write(&dir, "data.nt", "<urn:x> <urn:x> <urn:x> .\n");
+    let (code, _, err) = run3(None, &["save", s(&data), "ntriples", s(&store)]);
+    assert_eq!(code, 0, "{err}");
+
+    // This triple has identical rows in all six orders. Complete the full profile.
+    let slots = ["perm1.bin", "perm2.bin", "perm5.bin"];
+    for file in slots {
+        assert_eq!(store.join(file).metadata().unwrap().len(), 0, "{file}");
+        assert!(std::fs::copy(store.join("perm0.bin"), store.join(file)).unwrap() > 0);
+    }
+    std::fs::write(&data, "<urn:s> <urn:p> <urn:o> .\n").unwrap();
+    let (code, _, err) = run3(None, &["build", s(&data), "ntriples", s(&store), "1"]);
+    assert_eq!(code, 0, "{err}");
+    for file in slots {
+        assert_eq!(store.join(file).metadata().unwrap().len(), 0, "{file}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ---------------------------------------------------------------------------
 // Invariant 1 — result-equivalence (raw vs compressed yield identical solutions)
 // ---------------------------------------------------------------------------
