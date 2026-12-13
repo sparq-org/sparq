@@ -373,52 +373,13 @@ fn verify_eddsa(pk_bytes: &[u8], sig_bytes: &[u8], hash_data: &[u8]) -> Result<(
         .map_err(|_| VcBridgeError::VerificationFailed)
 }
 
-/// Verify an ECDSA-P256 (`ecdsa-rdfc-2019`, P-256 / SHA-256 profile) signature
-/// over `hash_data`. Fail-closed: an SEC1 public key (compressed 33B or
-/// uncompressed 65B) and a 64-byte fixed-width `(r,s)` signature are required.
-/// PUBLIC data only.
-///
-/// NOTE: the W3C ECDSA suite's `hashData` is itself already the
-/// `proofConfigHash || documentHash` concatenation; the ECDSA primitive then
-/// hashes THAT with SHA-256 before the curve op (`Verifier::verify` over the raw
-/// message does this digest internally), matching the suite's "hash the hashData"
-/// step for the P-256 profile.
-fn verify_ecdsa_p256(
-    pk_bytes: &[u8],
-    sig_bytes: &[u8],
-    hash_data: &[u8],
-) -> Result<(), VcBridgeError> {
-    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-    let vk =
-        VerifyingKey::from_sec1_bytes(pk_bytes).map_err(|_| VcBridgeError::MalformedPublicKey)?;
-    // Fixed-width `(r || s)` 64-byte signature (the DI ECDSA proofValue form).
-    let sig = Signature::from_slice(sig_bytes).map_err(|_| VcBridgeError::MalformedSignature)?;
-    vk.verify(hash_data, &sig)
-        .map_err(|_| VcBridgeError::VerificationFailed)
-}
-
-/// Verify an ECDSA-P384 (`ecdsa-rdfc-2019`, **P-384 / SHA-384** profile — W3C
-/// vc-di-ecdsa §A.3) signature over the 96-byte `hash_data`. Fail-closed: an SEC1
-/// public key (compressed 49B or uncompressed 97B) and a 96-byte fixed-width
-/// `(r,s)` signature are required. PUBLIC data only. sq-txg1y.
-///
-/// NOTE (the profile's whole point): `p384`'s `Verifier::verify` digests the raw
-/// message with **SHA-384** before the curve operation, matching the suite's
-/// "hash the hashData" step for this profile — exactly as the P-256 path above
-/// digests with SHA-256. The `hash_data` handed in must therefore be the SHA-384
-/// concatenation ([`hash_data_from_triples_sha384`]), not the SHA-256 one.
-fn verify_ecdsa_p384(
-    pk_bytes: &[u8],
-    sig_bytes: &[u8],
-    hash_data: &[u8],
-) -> Result<(), VcBridgeError> {
-    use p384::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-    let vk =
-        VerifyingKey::from_sec1_bytes(pk_bytes).map_err(|_| VcBridgeError::MalformedPublicKey)?;
-    // Fixed-width `(r || s)` 96-byte signature (the DI ECDSA proofValue form).
-    let sig = Signature::from_slice(sig_bytes).map_err(|_| VcBridgeError::MalformedSignature)?;
-    vk.verify(hash_data, &sig)
-        .map_err(|_| VcBridgeError::VerificationFailed)
+fn verify_ecdsa(key: &[u8], signature: &[u8], data: &[u8]) -> Result<(), VcBridgeError> {
+    use sparq_vc::ecdsa::Error;
+    sparq_vc::verify_ecdsa_hash_data(key, data, signature).map_err(|e| match e {
+        Error::MalformedPublicKey => VcBridgeError::MalformedPublicKey,
+        Error::MalformedSignature => VcBridgeError::MalformedSignature,
+        Error::VerificationFailed => VcBridgeError::VerificationFailed,
+    })
 }
 
 /// **Off-circuit** verification of a source VC's W3C Data-Integrity proof
@@ -464,11 +425,11 @@ pub fn verify_source_proof(
         VcCryptosuite::EcdsaRdfc2019 => match EcdsaProfile::from_sec1_key(issuer_pk)? {
             EcdsaProfile::P256 => {
                 let hd = hash_data_from_triples(credential, proof_config)?;
-                verify_ecdsa_p256(issuer_pk, signature, &hd)
+                verify_ecdsa(issuer_pk, signature, &hd)
             }
             EcdsaProfile::P384 => {
                 let hd = hash_data_from_triples_sha384(credential, proof_config)?;
-                verify_ecdsa_p384(issuer_pk, signature, &hd)
+                verify_ecdsa(issuer_pk, signature, &hd)
             }
         },
     }

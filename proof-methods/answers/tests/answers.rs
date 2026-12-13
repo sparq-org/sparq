@@ -7,11 +7,13 @@ use sparq_zk_query::request::SignatureMode;
 use std::cell::Cell;
 
 fn compare(query: &str, wallet: &Wallet, keys: &[IssuerKey], circuit: Option<&Circuit<'_>>) {
-    let dev = ZkVm::development();
-    let vm = ZkVm::new(IMAGE, "/no-such-answers-helper");
+    let dev = VM_SUITES.map(|suite| ZkVm::development().with_suite(suite));
+    let vm = VM_SUITES
+        .map(|suite| ZkVm::new(example_image(), "/no-such-answers-helper").with_suite(suite));
     let mut methods = DISCLOSURE_METHODS.to_vec();
-    methods.push(&dev);
-    methods.push(&vm);
+    for method in dev.iter().chain(&vm) {
+        methods.push(method);
+    }
     if let Some(c) = circuit {
         methods.push(c);
     }
@@ -443,7 +445,12 @@ fn zkrdf_checks_issuer_method_and_entire_offer_before_consumption() {
 fn disclosed_credentials_require_issuer_signature_and_exact_result() {
     let (wallet, keys) = bank();
     let (_, other) = bank();
-    for method in [FullDisclosure, SelectiveDisclosure] {
+    for method in [
+        FullDisclosure,
+        FullDisclosureEcdsa,
+        SelectiveDisclosure,
+        SelectiveDisclosureBbs,
+    ] {
         let req = request(SELECT, &keys, &[&method]);
         let p = prove(&method, &req, &wallet, &options()).unwrap();
         let store = Store::default();
@@ -718,7 +725,7 @@ fn v5_binds_the_original_request_and_agreed_dataset() {
     );
     verify(&vm, &req, &p.encode(), &v).unwrap();
     let wrong = ZkVm::new([1; 8], "/no-such-answers-helper");
-    let pinned = ZkVm::new(IMAGE, "/no-such-answers-helper");
+    let pinned = ZkVm::new(example_image(), "/no-such-answers-helper");
     let req = request(POSITIVE, &keys, &[&pinned]);
     assert_eq!(prove(&wrong, &req, &wallet, &opts), Err(Rejection::Pin));
     let graph = request("ASK { GRAPH ?g { ?s ?p ?o } }", &keys, &[&vm]);
@@ -752,4 +759,137 @@ fn issuer_graph_and_repeated_variables_do_not_select_unrelated_statements() {
         &verifier(&Store::default()),
     )
     .unwrap();
+}
+
+#[test]
+fn p256_alumni_vector_authenticates_the_same_dataset_for_both_methods() {
+    let multikey = "zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP";
+    let key = bs58::decode(&multikey[1..]).into_vec().unwrap();
+    let keys = [IssuerKey {
+        issuer: "https://vc.example/issuers/5678".into(),
+        verification_method: format!("did:key:{multikey}#{multikey}"),
+        key: Key::P256Rdfc(key[2..].try_into().unwrap()),
+    }];
+    let mut wallet = Wallet {
+        ecdsa: vec![SignedCredential {
+            document: include_str!("../../../crates/sparq-zk/tests/fixtures/w3c-di-vectors/credential.nq").into(),
+            proof_config: include_str!("../../../crates/sparq-zk/tests/fixtures/w3c-di-vectors/ecdsa-rdfc-2019.proof-config.nq").into(),
+            signature: bs58::decode("aHXrr7AQdydBk3ahpCDpWbxfLokDqmCToYm2dyWvpcFVyWooC2he63w1f7UNQoAMKdhaRtcnaE2KTo5o5vTCcfw").into_vec().unwrap(),
+        }],
+        ..Wallet::default()
+    };
+    let vm = ZkVm::development().with_suite(VmSuite::EcdsaRdfc2019);
+    let guest =
+        ZkVm::new(example_image(), "/no-such-answers-helper").with_suite(VmSuite::EcdsaRdfc2019);
+    let mut req = request(
+        r#"ASK { ?s <https://schema.org/name> "Alumni Credential" }"#,
+        &keys,
+        &[&FullDisclosureEcdsa, &vm, &guest],
+    );
+    let mut opts = options();
+    opts.salt = Some([7; 32]);
+    let full = prove(&FullDisclosureEcdsa, &req, &wallet, &opts).unwrap();
+    req.commitment = Some(full.commitment);
+    for method in [&FullDisclosureEcdsa as &dyn ProofMethod, &vm] {
+        let p = prove(method, &req, &wallet, &opts).unwrap();
+        assert_eq!(p.suite, "ecdsa-rdfc-2019");
+        assert_eq!(p.commitment, full.commitment);
+        assert_eq!(
+            verify(method, &req, &p.encode(), &verifier(&Store::default()))
+                .unwrap()
+                .result,
+            Answer::Ask(true)
+        );
+    }
+    assert_eq!(guest.declaration().mode, Mode::Hidden);
+    assert_eq!(
+        prove(&guest, &req, &wallet, &opts),
+        Err(Rejection::BackendUnavailable)
+    );
+    req.commitment = None;
+    let invalid = |wallet: &Wallet, req: &Request| {
+        for method in [&FullDisclosureEcdsa as &dyn ProofMethod, &vm, &guest] {
+            assert_eq!(
+                prove(method, req, wallet, &opts),
+                Err(Rejection::Credential)
+            );
+        }
+    };
+    let original = wallet.ecdsa[0].clone();
+    wallet.ecdsa[0].document = original.document.replace("School", "College");
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original.clone();
+    wallet.ecdsa[0].signature[0] ^= 1;
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original.clone();
+    wallet.ecdsa[0].proof_config = original
+        .proof_config
+        .replace("ecdsa-rdfc-2019", "eddsa-rdfc-2022");
+    invalid(&wallet, &req);
+    wallet.ecdsa[0] = original;
+    let Key::P256Rdfc(pk) = &mut req.keys[0].key else {
+        unreachable!()
+    };
+    pk[0] ^= 1;
+    invalid(&wallet, &req);
+}
+
+#[test]
+fn suite_is_bound_to_each_offer_and_issuer_key() {
+    let (wallet, keys) = bank();
+    let req = request(POSITIVE, &keys, &DISCLOSURE_METHODS);
+    let mut swapped = req.clone();
+    for issuer in &mut swapped.keys {
+        issuer.key = match issuer.key {
+            Key::P256(pk) => Key::P256Rdfc(pk),
+            Key::P256Rdfc(pk) => Key::P256(pk),
+            _ => continue,
+        };
+    }
+    // The global suite set and each publicKeyMultibase are unchanged.
+    assert_ne!(req.digest().unwrap(), swapped.digest().unwrap());
+    let mut p = prove(&FullDisclosureEcdsa, &req, &wallet, &options()).unwrap();
+    p.suite = sparq_vc::CRYPTOSUITE.into();
+    let store = Store::default();
+    let verifier = verifier(&store);
+    assert_eq!(
+        verify(&FullDisclosureEcdsa, &req, &p.encode(), &verifier),
+        Err(Rejection::Method)
+    );
+    assert_eq!(
+        verify(&FullDisclosure, &req, &p.encode(), &verifier),
+        Err(Rejection::Credential)
+    );
+    let mut duplicate = req.clone();
+    duplicate.methods.push(FullDisclosureEcdsa.declaration());
+    assert_eq!(duplicate.digest(), Err(Rejection::InvalidRequest));
+    let mut unsupported = req.clone();
+    unsupported.methods.retain(|m| m.suite != "bbs-2023");
+    assert_eq!(
+        prove(&SelectiveDisclosureBbs, &unsupported, &wallet, &options()),
+        Err(Rejection::Method)
+    );
+}
+
+#[test]
+fn bbs_disclosure_binds_the_original_request_inside_the_proof() {
+    let (wallet, keys) = bank();
+    let mut req = request(POSITIVE, &keys, &[&SelectiveDisclosureBbs]);
+    let mut p = prove(&SelectiveDisclosureBbs, &req, &wallet, &options()).unwrap();
+    req.challenge[0] ^= 1;
+    p.challenge = req.challenge;
+    p.request_digest = req.digest().unwrap();
+    let digest = p.request_digest;
+    edit_proof(&mut p, |proof| {
+        proof["request_digest"] = serde_json::json!(digest)
+    });
+    assert_eq!(
+        verify(
+            &SelectiveDisclosureBbs,
+            &req,
+            &p.encode(),
+            &verifier(&Store::default())
+        ),
+        Err(Rejection::Credential)
+    );
 }

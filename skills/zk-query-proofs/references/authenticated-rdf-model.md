@@ -44,8 +44,8 @@ those exact canonical bytes:
 
 - **Proof configuration.** One proof node carries exactly:
   - `rdf:type sec:DataIntegrityProof`;
-  - `sec:cryptosuite "eddsa-rdfc-2022"^^sec:cryptosuiteString` (a plain literal
-    rejects);
+  - `sec:cryptosuite` matching the policy, typed `sec:cryptosuiteString`, including
+    `eddsa-rdfc-2022`, `ecdsa-rdfc-2019` and `eddsa-sha256-merkle-2026`;
   - one IRI `sec:verificationMethod`;
   - `sec:proofPurpose sec:assertionMethod`;
   - optionally one `dcterms:created` typed `xsd:dateTime`.
@@ -56,7 +56,10 @@ those exact canonical bytes:
   `VerifiableCredential` node, and exactly one IRI issuer.
 - **Authorization.** The table must contain the verification method, and the
   document issuer must equal that entry's pinned issuer.
-- **Signature.** Strict Ed25519 over `SHA-256(config) || SHA-256(document)`.
+- **Signature.** The RDFC suites use strict Ed25519 or P-256 ECDSA with SHA-256
+  over `SHA-256(config) || SHA-256(document)`. Use the raw signature bytes.
+  P-256 requires hidden mode and a compressed 33-byte SEC1 key. Ed25519 uses
+  32-byte keys. The Merkle suite authenticates the salted root and metadata.
 
 A valid signature alone is therefore insufficient.
 

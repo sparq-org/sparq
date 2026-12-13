@@ -15,6 +15,15 @@ let proof = sign(&triples, &key, &ProofConfig::new(vm))?; // triples: &[oxrdf::T
 verify(&triples, &proof, &DidKeyResolver)?;
 ```
 
+## ECDSA verification
+
+Use `verify_ecdsa(&triples, &proof, &issuer_key)` for
+[`ecdsa-rdfc-2019`](https://www.w3.org/TR/vc-di-ecdsa/). Resolve the SEC1
+key independently for the proof's verification method. P-256 selects SHA-256
+and P-384 selects SHA-384. Supply the original base58btc `proofValue`.
+The Ed25519 signing, DID resolution and HTTP APIs retain their existing scope.
+See the [published-vector tests](tests/w3c_ecdsa_rdfc.rs).
+
 ## ✨ Features
 
 - **Status:** research-grade, not externally audited; only a typed subset of proof options is supported.

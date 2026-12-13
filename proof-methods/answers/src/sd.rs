@@ -1,6 +1,9 @@
-//! RDF-level P-256 profile of W3C vc-di-ecdsa sections 3.4–3.6.
+//! RDF-level profiles of W3C vc-di-ecdsa (P-256) and vc-di-bbs (baseline).
 //! The input has already been expanded to RDF. The one mandatory pointer
 //! `/issuer` selects root types, the issuer edge and the issuer's properties.
+
+mod bbs;
+pub use bbs::{BBS_SUITE, Bbs2023, issue_bbs};
 
 use super::*;
 use crate::disclosure::{configuration, credential_root, relabel};
@@ -49,11 +52,19 @@ fn pseudonyms(doc: &[Triple], key: &[u8]) -> Outcome<Labels> {
 
 // Replace only RDF blank node terms. Literal contents can themselves look like labels.
 fn ordered<'a>(doc: &'a [Triple], labels: &Labels) -> Outcome<Vec<(String, &'a Triple)>> {
+    ordered_with(doc, |label| {
+        Ok(multibase(labels.get(label).ok_or(INVALID)?))
+    })
+}
+
+fn ordered_with(
+    doc: &[Triple],
+    label: impl Fn(&str) -> Outcome<String>,
+) -> Outcome<Vec<(String, &Triple)>> {
     let mut rows = Vec::new();
     for triple in doc {
         let t = relabel(triple, |node| {
-            let digest = labels.get(node.as_str()).ok_or(INVALID)?;
-            BlankNode::new(multibase(digest)).map_err(|_| INVALID)
+            BlankNode::new(label(node.as_str())?).map_err(|_| INVALID)
         })?;
         rows.push((format!("{t} .\n"), triple));
     }
@@ -102,6 +113,56 @@ fn components(bytes: &[u8], header: &[u8]) -> Outcome<[Cbor; 5]> {
         .map_err(|_| INVALID)?
         .try_into()
         .map_err(|_| INVALID)
+}
+
+fn compressed_map(doc: &[Triple], value: impl Fn(&str) -> Outcome<Cbor>) -> Outcome<Cbor> {
+    let mut map = BTreeMap::new();
+    for (label, id) in canonical_ids(doc)? {
+        let index = id
+            .strip_prefix("c14n")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or(INVALID)?;
+        map.insert(index, value(&label)?);
+    }
+    Ok(Cbor::Map(
+        map.into_iter().map(|(i, v)| (i.into(), v)).collect(),
+    ))
+}
+
+fn expand_map<T: Copy + Eq + std::hash::Hash>(
+    doc: &[Triple],
+    map: &Cbor,
+    value: impl Fn(&Cbor) -> Outcome<T>,
+) -> Outcome<HashMap<String, T>> {
+    let mut labels = HashMap::new();
+    let mut unique = HashSet::new();
+    for (k, v) in map.as_map().ok_or(INVALID)? {
+        let label = value(v)?;
+        if !unique.insert(label) || labels.insert(format!("c14n{}", index(k)?), label).is_some() {
+            return Err(INVALID);
+        }
+    }
+    if labels.len() != canonical_ids(doc)?.len() {
+        return Err(INVALID);
+    }
+    Ok(labels)
+}
+
+fn derived(
+    revealed: &[Triple],
+    config: &[Triple],
+    header: &[u8],
+    parts: [Cbor; 5],
+) -> Outcome<SignedCredential> {
+    Ok(SignedCredential {
+        document: sparq_canon::canonicalize_triples(revealed)
+            .map_err(|_| INVALID)?
+            .to_nquads(),
+        proof_config: sparq_canon::canonicalize_triples(config)
+            .map_err(|_| INVALID)?
+            .to_nquads(),
+        signature: encode(header, parts)?,
+    })
 }
 
 fn sign(key: &SigningKey, bytes: &[u8]) -> Cbor {
@@ -184,37 +245,22 @@ impl BaseCredential {
         if sigs.next().is_some() {
             return Err(INVALID);
         }
-        let mut map = BTreeMap::new();
-        for (label, id) in canonical_ids(&revealed)? {
-            let index = id
-                .strip_prefix("c14n")
-                .and_then(|s| s.parse::<u64>().ok())
-                .ok_or(INVALID)?;
-            map.insert(
-                index,
-                Cbor::Bytes(labels.get(&label).ok_or(INVALID)?.to_vec()),
-            );
-        }
-        let map = Cbor::Map(map.into_iter().map(|(i, v)| (i.into(), v)).collect());
+        let map = compressed_map(&revealed, |label| {
+            Ok(Cbor::Bytes(labels.get(label).ok_or(INVALID)?.to_vec()))
+        })?;
         let config = configuration(&self.verification_method, SUITE, self.created.as_deref())?;
-        Ok(SignedCredential {
-            document: sparq_canon::canonicalize_triples(&revealed)
-                .map_err(|_| INVALID)?
-                .to_nquads(),
-            proof_config: sparq_canon::canonicalize_triples(&config)
-                .map_err(|_| INVALID)?
-                .to_nquads(),
-            signature: encode(
-                DERIVED,
-                [
-                    base,
-                    public,
-                    Cbor::Array(signatures),
-                    map,
-                    Cbor::Array(indexes),
-                ],
-            )?,
-        })
+        derived(
+            &revealed,
+            &config,
+            DERIVED,
+            [
+                base,
+                public,
+                Cbor::Array(signatures),
+                map,
+                Cbor::Array(indexes),
+            ],
+        )
     }
 }
 
@@ -242,6 +288,19 @@ fn index(v: &Cbor) -> Outcome<usize> {
         .ok_or(INVALID)
 }
 
+fn indices(value: &Cbor, limit: usize) -> Outcome<Vec<usize>> {
+    let indexes = value
+        .as_array()
+        .ok_or(INVALID)?
+        .iter()
+        .map(index)
+        .collect::<Outcome<Vec<_>>>()?;
+    if indexes.windows(2).any(|w| w[0] >= w[1]) || indexes.last().is_some_and(|i| *i >= limit) {
+        return Err(INVALID);
+    }
+    Ok(indexes)
+}
+
 fn check_signature(key: &VerifyingKey, sig: &Cbor, message: &[u8]) -> Outcome<()> {
     let signature = Signature::from_slice(sig.as_bytes().ok_or(INVALID)?).map_err(|_| INVALID)?;
     key.verify(message, &signature).map_err(|_| INVALID)
@@ -259,14 +318,14 @@ pub(crate) fn verification_method(config: &[Triple]) -> Outcome<&str> {
         .ok_or(Rejection::Issuer)
 }
 
-fn check_config(config: &[Triple]) -> Outcome<()> {
+fn check_config(config: &[Triple], suite: &str) -> Outcome<()> {
     let created = config
         .iter()
         .find_map(|t| match (t.predicate.as_str(), &t.object) {
             ("http://purl.org/dc/terms/created", Term::Literal(time)) => Some(time.value()),
             _ => None,
         });
-    let expected = configuration(verification_method(config)?, SUITE, created)?;
+    let expected = configuration(verification_method(config)?, suite, created)?;
     let canonical = |t: &[Triple]| {
         sparq_canon::canonicalize_triples(t)
             .map(|g| g.lines)
@@ -279,7 +338,7 @@ fn check_config(config: &[Triple]) -> Outcome<()> {
 }
 
 fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
-    check_config(p.proof_config)?;
+    check_config(p.proof_config, SUITE)?;
     let [base, public, sigs, map, indexes] = components(p.derived_proof_value, DERIVED)?;
     let public = public
         .as_bytes()
@@ -293,35 +352,14 @@ fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
     let doc = sparq_canon::canonicalize_triples(p.disclosed_credential)
         .map_err(|_| INVALID)?
         .triples;
-    let mut labels = Labels::new();
-    let mut unique = HashSet::new();
-    for (k, v) in map.as_map().ok_or(INVALID)? {
-        let digest: Digest = v
-            .as_bytes()
+    let labels: Labels = expand_map(&doc, &map, |v| {
+        v.as_bytes()
             .ok_or(INVALID)?
             .as_slice()
             .try_into()
-            .map_err(|_| INVALID)?;
-        if !unique.insert(digest)
-            || labels
-                .insert(format!("c14n{}", index(k)?), digest)
-                .is_some()
-        {
-            return Err(INVALID);
-        }
-    }
-    if labels.len() != canonical_ids(&doc)?.len() {
-        return Err(INVALID);
-    }
-    let indexes = indexes
-        .as_array()
-        .ok_or(INVALID)?
-        .iter()
-        .map(index)
-        .collect::<Outcome<Vec<_>>>()?;
-    if indexes.windows(2).any(|w| w[0] >= w[1]) || indexes.last().is_some_and(|i| *i >= doc.len()) {
-        return Err(INVALID);
-    }
+            .map_err(|_| INVALID)
+    })?;
+    let indexes = indices(&indexes, doc.len())?;
     let mut sigs = sigs.as_array().ok_or(INVALID)?.iter();
     let is_mandatory = mandatory(&doc)?;
     let mut mandatory = String::new();

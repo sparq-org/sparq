@@ -194,7 +194,7 @@ pub fn policy() -> Policy {
         verification_method: VERIFICATION_METHOD.to_owned(),
         public_key: SigningKey::from_bytes(&SECRET_KEY)
             .verifying_key()
-            .to_bytes(),
+            .to_bytes().to_vec(),
     }])
 }
 

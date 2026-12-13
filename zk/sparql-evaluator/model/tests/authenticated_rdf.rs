@@ -64,7 +64,7 @@ fn authorized(issuer: &str, method: &str, seed: u8) -> AuthorizedKey {
     AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: key(seed).verifying_key().to_bytes(),
+        public_key: key(seed).verifying_key().to_bytes().to_vec(),
     }
 }
 
@@ -189,7 +189,7 @@ fn w3c_policy(issuer: &str, method: &str) -> Policy {
     Policy::new(vec![AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: hex(W3C_PUBLIC_KEY),
+        public_key: hex::<32>(W3C_PUBLIC_KEY).to_vec(),
     }])
 }
 
@@ -561,7 +561,7 @@ fn authorization_table_is_validated_and_bound_into_request_and_commitment() {
     // The identity (y = 1) and the order-4 point (y = 0) decompress but have small order.
     for small in [[1, 0], [0, 0]] {
         let mut entry = authorized(ISSUER_A, VM_A, 1);
-        entry.public_key = [0; 32];
+        entry.public_key = [0; 32].to_vec();
         entry.public_key[..2].copy_from_slice(&small);
         assert_eq!(invalid(vec![entry]), "authorized key has small order");
     }
@@ -586,7 +586,7 @@ fn authorization_table_is_validated_and_bound_into_request_and_commitment() {
         authenticate(vec![alice()]).unwrap()
     );
     let mut rekeyed = table();
-    rekeyed[1].public_key = key(5).verifying_key().to_bytes();
+    rekeyed[1].public_key = key(5).verifying_key().to_bytes().to_vec();
     assert_ne!(
         auth::request_digest(&request(query, holder_declared(), Policy::new(rekeyed))).unwrap(),
         digest

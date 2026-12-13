@@ -176,7 +176,7 @@ pub fn authorized(issuer: &str, method: &str, public_key: &str) -> AuthorizedKey
     AuthorizedKey {
         issuer: issuer.into(),
         verification_method: method.into(),
-        public_key: hex(public_key),
+        public_key: hex::<32>(public_key).to_vec(),
     }
 }
 
@@ -432,4 +432,25 @@ impl Dataset {
             ),
         }
     }
+}
+
+pub fn p256_witness(nonce: [u8; 32]) -> Witness {
+    // W3C vc-di-ecdsa A.1. The issuer and document match the Ed25519 example.
+    let mut witness = witness(ASK_ISSUER, DatasetAuthority::HolderDeclared, nonce);
+    witness.request.policy.cryptosuite = auth::Cryptosuite::EcdsaRdfc2019;
+    let key = &mut witness.request.policy.authorization[0];
+    let multikey = "zDnaepBuvsQ8cpsWrVKw8fbpGpvPeNSjVPTWoq6cRqaYzBKVP";
+    key.verification_method = format!("did:key:{multikey}#{multikey}");
+    key.public_key =
+        hex::<33>("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6").to_vec();
+    let credential = &mut witness.dataset.credentials[0];
+    credential.proof_config = W3C_PROOF
+        .replace(W3C_VM, &key.verification_method)
+        .replace("eddsa-rdfc-2022", "ecdsa-rdfc-2019");
+    credential.signature = hex::<64>(
+        "1cb4290918ffb04a55ff7ae1e55e316a9990fda8eec67325eac7fcbf2ddf9dd2\
+         b06716a657e72b284c9604df3a172ecbf06a1a475b49ac807b1d9162df855636",
+    )
+    .to_vec();
+    witness
 }

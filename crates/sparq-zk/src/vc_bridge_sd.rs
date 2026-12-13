@@ -2,21 +2,12 @@
 //! The **selective-disclosure ingest seam** for `bbs-2023` / `ecdsa-sd-2023`
 //! (design `research/zk-configurable-commitment-design.md` §5.3).
 //!
-//! # What this is — a seam, NOT a verifier
-//! [`crate::vc_bridge`] verifies the *whole-credential* `rdfc` suites off-circuit
-//! because their primitives (Ed25519, ECDSA P-256/P-384) are in-repo. The
-//! selective-disclosure suites are the natural match for sparq's **per-leaf**
-//! disclosure model — a `bbs-2023` holder derives a proof over a *subset* of the
-//! issuer-signed statements, which is exactly the shape sparq commits to — but
-//! **a real BBS (or `ecdsa-sd-2023`) verifier is not in this repo, and this module
-//! does not implement one.**
-//!
-//! So this module is the **delegation boundary**: it names the two suites, gives a
-//! host a place to plug its own audited verifier in
-//! ([`SelectiveDisclosureVerifier`]), does the RDF-side work sparq *can* honestly
-//! do (RDFC10-canonicalise the disclosed subset, re-commit it, record provenance),
-//! and **fails closed to a reject when no verifier is supplied**
-//! ([`UnavailableSdVerifier`], the default).
+//! # Delegating selective disclosure
+//! [`crate::vc_bridge`] verifies whole credentials off circuit. This module
+//! delegates the derived proof check to a host [`SelectiveDisclosureVerifier`].
+//! The detached `sparq-zk-answers` crate provides externally unaudited
+//! implementations for baseline BBS and P-256 ECDSA. The default
+//! [`UnavailableSdVerifier`] rejects both suites.
 //!
 //! ```text
 //! derived (disclosed-subset) VC under bbs-2023 / ecdsa-sd-2023
@@ -30,7 +21,7 @@
 //! ```
 //!
 //! # Honest scope boundary (load-bearing — read before claiming anything)
-//! - **sparq asserts NO selective-disclosure soundness.** It performs no BBS pairing
+//! - **This bridge asserts NO selective-disclosure soundness.** It performs no BBS pairing
 //!   check, no `ecdsa-sd-2023` base/derived-proof check, and no verification that
 //!   the disclosed subset is genuinely a subset of an issuer-signed statement set.
 //!   That property comes **entirely** from the host verifier plugged into
@@ -38,7 +29,7 @@
 //!   *that verifier* returned success, and nothing more. It carries
 //!   [`IngestedSdCredential::verifier_id`] precisely so the attribution is not lost.
 //! - **Unlinkability / holder privacy is NOT claimed** either. The SD suites'
-//!   unlinkability is a property of the derived proof, which sparq never inspects;
+//!   unlinkability is a property of the derived proof, which this module never inspects;
 //!   re-committing the disclosed subset under `C(G)` neither preserves nor
 //!   establishes it.
 //! - **Fail-closed by construction.** With the default [`UnavailableSdVerifier`] —
@@ -59,7 +50,7 @@
 //!
 //! OPT-IN: behind the same OFF-by-default `vc-bridge` cargo feature as the rest of
 //! the bridge. LEAN: this module adds **no** dependency — the delegation boundary
-//! is a trait, so the BBS/SD crypto stays outside sparq entirely.
+//! is a trait, so the BBS/SD crypto stays outside this crate.
 
 use crate::commit::{commit_triples, GraphCommitment};
 use crate::field::Fr;

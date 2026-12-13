@@ -97,6 +97,7 @@ fn issue_staged(
         )
     });
     let (issued_document, issued_config, message) = match suite {
+        Cryptosuite::EcdsaRdfc2019 => unreachable!("this measurement uses an Ed25519 signer"),
         Cryptosuite::EddsaRdfc2022 => stages.run(Stage::Prepare, || {
             let config_hash = Sha256::digest(&canonical_config);
             let document_hash = Sha256::digest(&canonical_document);

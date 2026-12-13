@@ -103,6 +103,7 @@ secprop-annotations = ["dep:oxttl", "dep:sparq-secprop-vocab"]
 # (`SelectiveDisclosureUnavailable`). Asserts NO selective-disclosure soundness or
 # unlinkability — that claim belongs to the host verifier (sq-qhy4).
 vc-bridge = [
+    "dep:sparq-vc",
     "dep:ed25519-dalek",
     "dep:p256",
     "dep:p384",
@@ -113,6 +114,7 @@ vc-bridge = [
 ]
 
 [dependencies]
+sparq-vc = { path = "../sparq-vc", optional = true }
 # sparq term model / store / engine. The engine dep turns on its non-default
 # `zk` feature (the zk-trace executor seam); that feature only exists inside
 # sparq-zk's own dependency graph.

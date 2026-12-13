@@ -5,8 +5,7 @@
 //! each rejection here is enforced by the guest image itself. A rejection counts
 //! only when one SDK error-chain entry equals the guest's own abort exactly, after
 //! a positive execution on the same executor. Any other executor failure,
-//! including the session ceiling, fails the test. Not yet run at the current
-//! checkpoint; the V5 guest is unbuilt.
+//! including the session ceiling, fails the test.
 #![cfg(feature = "authenticated-rdf")]
 
 #[path = "support/authenticated_rdf.rs"]
@@ -219,7 +218,7 @@ fn actual_authrdf_guest_rejects_forged_spliced_and_unauthorized_credentials() {
     cases.push(("verification_method_mismatch", other_method));
     let mut rekeyed = base();
     rekeyed.request.policy.authorization[0].public_key =
-        fixture::hex(fixture::RFC8032_TEST1_PUBLIC_KEY);
+        fixture::hex::<32>(fixture::RFC8032_TEST1_PUBLIC_KEY).to_vec();
     cases.push(("other_authorized_key", rekeyed));
     // Anchors and blinding.
     let mut wrong_anchor = base();
@@ -376,4 +375,29 @@ fn actual_authrdf_guest_binds_open_signing_keys() {
     let mut changed = disclosed;
     changed[0].verification_method = fixture::OTHER_VM.into();
     assert!(auth::bind_journal(&journal, &request.guest_request(&changed).unwrap()).is_err());
+}
+
+#[test]
+#[ignore = "actual guest execution: needs a real RISC0_SERVER_PATH; creates no receipt"]
+fn actual_authrdf_guest_checks_p256_inside_the_image() {
+    let mut witness = fixture::p256_witness(NONCE);
+    let artifact = embedded_authrdf_artifact();
+    let journal: auth::Journal = accepted(&bytes(&words(&witness)), artifact, "P-256")
+        .decode()
+        .unwrap();
+    assert_eq!(journal, auth::evaluate(&witness).unwrap());
+    assert_eq!(journal.result, Expect::Ask(true).result());
+    assert!(journal.signed_messages.is_empty());
+    let mut altered = witness.clone();
+    altered.dataset.credentials[0].document = fixture::W3C_DOCUMENT.replace("School", "College");
+    let mut forged = witness.clone();
+    forged.dataset.credentials[0].signature[0] ^= 1;
+    witness.request.policy.authorization[0].public_key[0] ^= 1;
+    for (label, bad) in [
+        ("document", altered),
+        ("signature", forged),
+        ("key", witness),
+    ] {
+        rejected(&bytes(&words(&bad)), artifact, AUTH_ABORT, label);
+    }
 }
