@@ -256,6 +256,16 @@ export function injectTocAndIds(body) {
   return withIds.slice(0, firstNumberedIndex) + html + withIds.slice(firstNumberedIndex);
 }
 
+// A `heading-anchor` span (site/specs/_lib/spec.typ) gives a labelled heading an id that
+// sibling specifications can link to. Drop the span where Typst already put that id on the
+// heading itself, so every id stays unique.
+function dropDuplicateHeadingAnchors(html) {
+  return html.replace(/<span id="([^"]+)" class="heading-anchor"><\/span>/g, (span, id) => {
+    const count = html.split(`id="${id}"`).length - 1;
+    return count > 1 ? "" : span;
+  });
+}
+
 // ---- compile one spec to PDF + HTML -------------------------------------------------------
 function compileSpec(typst, spec) {
   const typPath = join(SPECS_DIR, spec.source);
@@ -286,7 +296,7 @@ function compileSpec(typst, spec) {
   const full = readFileSync(htmlOut, "utf8");
   const bodyMatch = full.match(/<body[^>]*>([\s\S]*)<\/body>/i);
   const body = bodyMatch ? bodyMatch[1] : full;
-  const fragment = injectTocAndIds(body);
+  const fragment = injectTocAndIds(dropDuplicateHeadingAnchors(body));
   writeFileSync(htmlOut, generatedHeader(spec.source) + fragment, "utf8");
 
   console.log(`[spec-factory] built ${spec.slug}: ${pdfOut} + ${htmlOut}`);
