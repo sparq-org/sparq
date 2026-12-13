@@ -63,7 +63,7 @@ fn s(p: &Path) -> &str {
 }
 
 /// A small N-Triples fixture with enough distinct terms + rows that the block-compressed
-/// perms measurably beat the raw six-permutation layout on `store_b_per_triple`. Each subject
+/// perms measurably beat the raw layout on `store_b_per_triple`. Each subject
 /// links to two objects with two predicates → dense, lexicographically-ordered ids.
 fn corpus() -> String {
     let mut nt = String::new();
@@ -83,6 +83,61 @@ fn memstat_field<'a>(stdout: &'a str, key: &str) -> &'a str {
         .lines()
         .find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('\t')))
         .unwrap_or_else(|| panic!("memstat output missing `{key}` line:\n{stdout}"))
+}
+
+#[test]
+fn raw_index_profile_matches_heap_growth_and_join_bindings() {
+    use sparq_core::store::BUILT;
+
+    let dir = scratch("index-profile");
+    // Cargo can also enable the core feature directly, without the CLI alias.
+    #[cfg(feature = "compact-index")]
+    {
+        use sparq_core::store::Perm;
+        assert_eq!(BUILT, &[Perm::Spo, Perm::Pos, Perm::Osp]);
+    }
+    let orders = BUILT.len();
+    // Keep the predicate set fixed so the store delta isolates the added index rows.
+    // The two predicates visit subjects in opposite orders under POS.
+    let first = "<urn:a> <urn:p> <urn:x> .\n<urn:b> <urn:q> <urn:x> .\n";
+    let extra = "<urn:b> <urn:p> <urn:y> .\n<urn:a> <urn:q> <urn:y> .\n";
+    let data = write(&dir, "data.nt", first);
+    let store_bytes = |triples: &str| {
+        let (code, out, err) = run3(None, &["memstat", s(&data), "ntriples"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(memstat_field(&out, "mode"), "raw");
+        assert_eq!(memstat_field(&out, "permutations"), orders.to_string());
+        assert_eq!(memstat_field(&out, "triples"), triples);
+        memstat_field(&out, "heap_store_bytes")
+            .parse::<usize>()
+            .unwrap()
+    };
+    let before = store_bytes("2");
+    std::fs::write(&data, format!("{first}{extra}{extra}")).unwrap();
+    assert_eq!(
+        store_bytes("4") - before,
+        2 * orders * size_of::<[sparq_core::dict::Id; 3]>()
+    );
+
+    let (code, out, err) = run3(None, &["ingest", s(&data), "full"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains(&format!("({orders} permutations)")), "{out}");
+
+    let query = "SELECT ?s ?p ?q WHERE { ?s <urn:p> ?p . ?s <urn:q> ?q } ORDER BY ?s";
+    let (code, out, err) = run3(
+        None,
+        &["query", s(&data), "ntriples", query, "--format", "tsv"],
+    );
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "?s\t?p\t?q",
+            "<urn:a>\t<urn:x>\t<urn:y>",
+            "<urn:b>\t<urn:y>\t<urn:x>"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -139,7 +194,7 @@ fn unknown_profile_fails_closed() {
     let q = "SELECT ?s WHERE { ?s <http://ex/knows> ?o }";
 
     // A plausible typo must NOT silently fall through to raw — it exits 2 with a message.
-    for bogus in ["compresed", "compress", "gzip", "1", "true", "raw-ish"] {
+    for bogus in ["compresed", "compress", "gzip", "1", "true", "raw-ish", "compact-index"] {
         let (code, stdout, stderr) = run3(Some(bogus), &["query", s(&data), "ntriples", q]);
         assert_eq!(code, 2, "profile `{bogus}` should exit 2 (fail-closed), got {code}\nstderr: {stderr}");
         assert!(
@@ -160,7 +215,7 @@ fn compressed_profile_reports_lower_store_heap() {
     let dir = scratch("heap");
     let data = write(&dir, "data.nt", &corpus());
 
-    // `memstat` reports `store_b_per_triple` (the six-permutation heap over the triple count).
+    // `memstat` reports `store_b_per_triple` (the store heap over the triple count).
     let (c_raw, raw_out, e_raw) = run3(None, &["memstat", s(&data), "ntriples"]);
     let (c_cmp, cmp_out, e_cmp) = run3(Some("compressed"), &["memstat", s(&data), "ntriples"]);
     assert_eq!(c_raw, 0, "raw memstat failed: {e_raw}");
