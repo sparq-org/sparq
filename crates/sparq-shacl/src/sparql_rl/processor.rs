@@ -4,14 +4,15 @@ use crate::{rule_schedule, view::GraphView};
 use oxrdf::{Literal, Term, Triple, Variable};
 use spargebra::{
     algebra::{
-        AggregateExpression, AggregateFunction, Expression, GraphPattern, PropertyPathExpression,
+        AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
+        PropertyPathExpression,
     },
     term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern},
     Query, SparqlParser,
 };
-use sparq_core::Graph;
+use sparq_core::{dict::Id, store::TripleStore, Graph};
 use sparq_engine::{PreparedQuery, QueryBudget, QueryResult};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 type Vars = BTreeSet<String>;
@@ -124,6 +125,7 @@ struct CompiledRule {
     body: Vec<Op>,
     base_only: bool,
     once: bool,
+    volatile_filter: bool,
 }
 struct Program {
     rules: Vec<CompiledRule>,
@@ -401,11 +403,12 @@ fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
                 }
                 compiler.blanks.clear();
                 let head = compiler.template(rule.head)?;
-                let body = compiler.ops(&rule.body)?;
+                let mut body = compiler.ops(&rule.body)?;
                 let once = head.iter().any(generates_terms)
                     || body
                         .iter()
                         .any(|o| matches!(o, Op::Set(..) | Op::Group { .. }));
+                let volatile_filter = !once && has_volatile_filter(&mut body);
                 program.rules.push(CompiledRule {
                     context: compiler.query("SELECT * WHERE {}")?,
                     head,
@@ -413,12 +416,48 @@ fn compile(source: &str, base: &str, limits: &Limits) -> Result<Program> {
                     body,
                     base_only: rule.base_only,
                     once,
+                    volatile_filter,
                 });
             }
         }
     }
     Ok(program)
 }
+
+// A volatile FILTER (including one inside NOT) can change the result of a
+// previously seen binding. NOW is stable for the whole inference operation.
+fn has_volatile_filter(ops: &mut [Op]) -> bool {
+    struct Volatile(bool);
+    impl crate::sparql::AlgebraVisitor for Volatile {
+        fn expression(&mut self, expr: &mut Expression) {
+            match expr {
+                Expression::FunctionCall(
+                    Function::BNode | Function::Uuid | Function::StrUuid | Function::Rand,
+                    _,
+                ) => self.0 = true,
+                // Unary constructors take precedence over extensions. Their
+                // arguments still need the same volatility walk as builtins.
+                Expression::FunctionCall(Function::Custom(iri), args)
+                    if args.len() != 1 || !sparq_engine::is_builtin_cast(iri.as_str()) =>
+                {
+                    self.0 = true
+                }
+                _ if !self.0 => crate::sparql::walk_expr(expr, self),
+                _ => {}
+            }
+        }
+    }
+    ops.iter_mut().any(|op| match op {
+        Op::Filter(expr, _) => {
+            let mut volatile = Volatile(false);
+            crate::sparql::AlgebraVisitor::expression(&mut volatile, expr);
+            volatile.0
+        }
+        Op::Not(_, body) => has_volatile_filter(body),
+        _ => false,
+    })
+}
+
 fn term_vars(t: &TermPattern, vars: &mut Vars) {
     match t {
         TermPattern::Variable(v) => {
@@ -662,19 +701,44 @@ fn compatible(a: &TriplePattern, b: &TriplePattern) -> bool {
         && possible_triple(left, &bindings)
         && possible_triple(right, &bindings)
 }
-fn dependencies(ops: &[Op], closed: bool, out: &mut Vec<(TriplePattern, bool)>) {
-    for op in ops {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Occurrence {
+    op: usize,
+    triple: usize,
+}
+
+struct Dependency<'a> {
+    pattern: &'a TriplePattern,
+    closed: bool,
+    positive: Option<Occurrence>,
+}
+
+fn dependencies<'a>(ops: &'a [Op], closed: bool, out: &mut Vec<Dependency<'a>>) {
+    for (i, op) in ops.iter().enumerate() {
         match op {
-            Op::Triples(triples, _) => out.extend(triples.iter().cloned().map(|t| (t, closed))),
+            Op::Triples(triples, _) => {
+                out.extend(triples.iter().enumerate().map(|(j, pattern)| Dependency {
+                    pattern,
+                    closed,
+                    positive: (!closed).then_some(Occurrence { op: i, triple: j }),
+                }));
+            }
             Op::Not(false, inner) => dependencies(inner, true, out),
             Op::Group { body, .. } => dependencies(body, true, out),
             _ => {}
         }
     }
 }
-fn strata(program: &Program, limits: &Limits) -> Result<Vec<usize>> {
+
+struct Schedule {
+    levels: Vec<usize>,
+    recursive: Vec<Vec<Occurrence>>,
+}
+
+fn schedule(program: &Program, limits: &Limits, prepare_delta: bool) -> Result<Schedule> {
     let n = program.rules.len();
     let mut edges = Vec::new();
+    let mut candidates = Vec::new();
     let mut checks = 0;
     for (i, rule) in program.rules.iter().enumerate() {
         if rule.base_only {
@@ -684,14 +748,19 @@ fn strata(program: &Program, limits: &Limits) -> Result<Vec<usize>> {
         dependencies(&rule.body, rule.once, &mut patterns);
         for (j, producer) in program.rules.iter().enumerate() {
             let mut label = None;
-            for (pattern, closed) in &patterns {
+            for dependency in &patterns {
+                let mut matched = false;
                 for head in &producer.head {
                     checks += 1;
                     if checks > limits.max_dependency_checks {
                         return Err(limit("Dependency analysis budget exceeded"));
                     }
-                    if compatible(pattern, head) {
-                        label = Some(label.unwrap_or(false) || *closed);
+                    matched |= compatible(dependency.pattern, head);
+                }
+                if matched {
+                    label = Some(label.unwrap_or(false) || dependency.closed);
+                    if prepare_delta && !producer.once && !rule.volatile_filter {
+                        candidates.extend(dependency.positive.map(|occurrence| (i, j, occurrence)));
                     }
                 }
             }
@@ -717,7 +786,17 @@ fn strata(program: &Program, limits: &Limits) -> Result<Vec<usize>> {
             }
         }
         if !changed {
-            return Ok(levels);
+            let mut recursive = vec![Vec::new(); n];
+            for (consumer, producer, occurrence) in candidates {
+                if levels[consumer] == levels[producer] {
+                    recursive[consumer].push(occurrence);
+                }
+            }
+            for occurrences in &mut recursive {
+                occurrences.sort_unstable();
+                occurrences.dedup();
+            }
+            return Ok(Schedule { levels, recursive });
         }
     }
     Err(err(
@@ -732,7 +811,7 @@ pub fn stratify(source: &str, base: &str) -> Result<Vec<usize>> {
     let limits = Limits::default();
     let program = compile(source, base, &limits)?;
     reject_imports(&program)?;
-    strata(&program, &limits)
+    Ok(schedule(&program, &limits, false)?.levels)
 }
 
 #[derive(Clone)]
@@ -1004,12 +1083,15 @@ impl<'a> Runtime<'a> {
         }
         Ok(())
     }
-    fn prepared(&mut self, mut query: Query) -> Result<PreparedQuery> {
+    fn charge_query(&mut self) -> Result<()> {
         self.queries += 1;
         if self.queries > self.limits.max_queries {
             return Err(limit("Query count budget exceeded"));
         }
-        self.check_deadline()?;
+        self.check_deadline()
+    }
+    fn prepared(&mut self, mut query: Query) -> Result<PreparedQuery> {
+        self.charge_query()?;
         if let Some(context) = &self.context {
             let base = context.base_iri().cloned();
             match &mut query {
@@ -1093,15 +1175,61 @@ impl<'a> Runtime<'a> {
         sparq_engine::construct_prepared_with_budget_detailed(graph, &prepared, &self.budget)
             .map_err(Self::failure)
     }
-    fn body(&mut self, graph: &Graph, base: &Graph, ops: &[Op], mut rows: Rows) -> Result<Rows> {
-        for op in ops {
+    fn delta_block(
+        &mut self,
+        graph: &Graph,
+        triples: &[TriplePattern],
+        delta: &DeltaOccurrence<'_>,
+        rows: &Rows,
+    ) -> Result<Rows> {
+        self.charge_query()?;
+        let input = (!rows.vars.is_empty() || rows.rows.len() != 1).then(|| rows.table());
+        let result = sparq_engine::query_bgp_with_pattern_source(
+            graph,
+            triples,
+            (delta.position.triple, delta.store),
+            input.as_ref(),
+            &self.budget,
+        )
+        .map_err(Self::failure)?;
+        Ok(Rows {
+            vars: result.vars,
+            rows: result.rows,
+        })
+    }
+
+    fn body(
+        &mut self,
+        graph: &Graph,
+        base: &Graph,
+        ops: &[Op],
+        mut rows: Rows,
+        delta: Option<&DeltaOccurrence<'_>>,
+    ) -> Result<Rows> {
+        for (i, op) in ops.iter().enumerate() {
             if rows.rows.is_empty() {
                 break;
             }
             rows = match op {
-                Op::Triples(..) | Op::Filter(..) | Op::Set(..) => {
-                    self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?
+                Op::Triples(triples, _) => {
+                    if let Some(delta) = delta.filter(|delta| delta.position.op == i) {
+                        self.delta_block(graph, triples, delta, &rows)?
+                    } else {
+                        self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?
+                    }
                 }
+                Op::Filter(expr, _) => {
+                    if let Some(delta) = delta.filter(|delta| i < delta.position.op) {
+                        delta.restrict_prefix(graph, &mut rows, self)?;
+                    }
+                    if rows.rows.is_empty() {
+                        break;
+                    }
+                    #[cfg(test)]
+                    FILTER_ROWS.with(|c| c.set(c.get() + rows.rows.len()));
+                    self.rows(graph, filter(expr.clone(), rows.table()))?
+                }
+                Op::Set(..) => self.rows(graph, simple(std::slice::from_ref(op), rows.table()))?,
                 Op::Not(base_only, inner) => {
                     let expr = Expression::Not(Box::new(Expression::Exists(Box::new(simple(
                         inner,
@@ -1128,7 +1256,7 @@ impl<'a> Runtime<'a> {
                         rows: Vec::new(),
                     };
                     for row in &rows.rows {
-                        let inner = self.body(graph, base, body, rows.keys(row, keys))?;
+                        let inner = self.body(graph, base, body, rows.keys(row, keys), None)?;
                         let mut group = GraphPattern::Group {
                             inner: Box::new(inner.table()),
                             variables: keys.clone(),
@@ -1148,43 +1276,371 @@ impl<'a> Runtime<'a> {
         }
         Ok(rows)
     }
+
+    fn rule_triples(
+        &mut self,
+        working: &Graph,
+        base: &Graph,
+        rule: &CompiledRule,
+        delta: Option<&DeltaOccurrence<'_>>,
+    ) -> Result<Vec<Triple>> {
+        let graph = if rule.base_only { base } else { working };
+        let delta_driven = delta.is_some();
+        let rows = self.body(graph, base, &rule.body, Rows::unit(), delta)?;
+        #[cfg(test)]
+        EVALUATED_ROWS.with(|c| c.set(c.get() + rows.rows.len()));
+        if delta_driven && rows.rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.construct(working, &rule.head, &rows)
+    }
+
+    fn delta_rule(
+        &mut self,
+        (working, base): (&Graph, &Graph),
+        rule: &CompiledRule,
+        (index, start): (&mut DeltaIndex, usize),
+        occurrences: &[Occurrence],
+        output: &mut Output,
+    ) -> Result<()> {
+        let mut pending = HashSet::new();
+        // All variants read the same full graph and publication window.
+        let end = output.triples.len();
+        for &position in occurrences {
+            let Op::Triples(triples, _) = &rule.body[position.op] else {
+                unreachable!("Delta occurrence must be a positive triple pattern");
+            };
+            let pattern = &triples[position.triple];
+            let Some(store) = index.store(working, start..end, &pattern.predicate, self)? else {
+                continue;
+            };
+            let delta = DeltaOccurrence {
+                position,
+                pattern,
+                store,
+            };
+            let triples = self.rule_triples(working, base, rule, Some(&delta))?;
+            output.stage(working, triples, self.limits, Some(&mut pending))?;
+        }
+        Ok(())
+    }
+}
+
+struct DeltaOccurrence<'a> {
+    position: Occurrence,
+    pattern: &'a TriplePattern,
+    store: &'a TripleStore,
+}
+
+impl DeltaOccurrence<'_> {
+    fn restrict_prefix(&self, graph: &Graph, rows: &mut Rows, runtime: &Runtime<'_>) -> Result<()> {
+        let column = |term: &TermPattern| match term {
+            TermPattern::Variable(v) => rows.vars.iter().position(|var| var == v),
+            _ => None,
+        };
+        let columns = [
+            column(&self.pattern.subject),
+            match &self.pattern.predicate {
+                NamedNodePattern::Variable(v) => rows.vars.iter().position(|var| var == v),
+                _ => None,
+            },
+            column(&self.pattern.object),
+        ];
+        if columns.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        // Probe only already-bound variables. A missing key cannot survive the
+        // later positive join. Other constraints (including nested triple terms)
+        // are checked at the authored occurrence.
+        let constant = |term: &TermPattern| {
+            Term::try_from(term.clone())
+                .ok()
+                .and_then(|term| graph.id_of(&term))
+        };
+        let fixed = [
+            constant(&self.pattern.subject),
+            match &self.pattern.predicate {
+                NamedNodePattern::NamedNode(p) => graph.id_of(&Term::NamedNode(p.clone())),
+                _ => None,
+            },
+            constant(&self.pattern.object),
+        ];
+        let mut deadline = Ok(());
+        let mut visited = 0_usize;
+        rows.rows.retain(|row| {
+            if visited.is_multiple_of(1024) && deadline.is_ok() {
+                deadline = runtime.check_deadline();
+            }
+            visited += 1;
+            if deadline.is_err() {
+                return false;
+            }
+            let mut key = fixed;
+            for (slot, col) in columns.iter().enumerate() {
+                if let Some(term) = col.and_then(|col| row[col].as_ref()) {
+                    let Some(id) = graph.id_of(term) else {
+                        return false;
+                    };
+                    key[slot] = Some(id);
+                }
+            }
+            !self.store.scan(&key).rows.is_empty()
+        });
+        deadline
+    }
+}
+
+/// Publication positions are relative to the start of the stratum. Predicate
+/// postings narrow a window before building its permutation indexes.
+struct DeltaIndex {
+    offset: usize,
+    triples: Vec<[Id; 3]>,
+    by_predicate: HashMap<Id, Vec<usize>>,
+    cached: HashMap<Option<Id>, TripleStore>,
+    window: std::ops::Range<usize>,
+}
+
+impl DeltaIndex {
+    fn new(offset: usize) -> Self {
+        Self {
+            offset,
+            triples: Vec::new(),
+            by_predicate: HashMap::new(),
+            cached: HashMap::new(),
+            window: 0..0,
+        }
+    }
+
+    fn extend(&mut self, graph: &Graph, triples: &[Triple], runtime: &Runtime<'_>) -> Result<()> {
+        for triple in &triples[self.offset + self.triples.len()..] {
+            runtime.check_deadline()?;
+            let [s, p, o] = [
+                triple.subject.clone().into(),
+                triple.predicate.clone().into(),
+                triple.object.clone(),
+            ]
+            .map(|term| {
+                graph
+                    .id_of(&term)
+                    .expect("Published triple uses working dictionary")
+            });
+            self.by_predicate
+                .entry(p)
+                .or_default()
+                .push(self.triples.len());
+            self.triples.push([s, p, o]);
+        }
+        Ok(())
+    }
+
+    fn store(
+        &mut self,
+        graph: &Graph,
+        window: std::ops::Range<usize>,
+        predicate: &NamedNodePattern,
+        runtime: &Runtime<'_>,
+    ) -> Result<Option<&TripleStore>> {
+        let window = (window.start - self.offset)..(window.end - self.offset);
+        if window != self.window {
+            self.cached.clear();
+            self.window = window;
+        }
+        let id = match predicate {
+            NamedNodePattern::NamedNode(p) => {
+                let Some(id) = graph.id_of(&Term::NamedNode(p.clone())) else {
+                    return Ok(None);
+                };
+                Some(id)
+            }
+            NamedNodePattern::Variable(_) => None,
+        };
+        let store = match self.cached.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                runtime.check_deadline()?;
+                let triples = if let Some(id) = id {
+                    let Some(positions) = self.by_predicate.get(&id) else {
+                        return Ok(None);
+                    };
+                    let start = positions.partition_point(|&pos| pos < self.window.start);
+                    let end = positions.partition_point(|&pos| pos < self.window.end);
+                    positions[start..end]
+                        .iter()
+                        .map(|&pos| self.triples[pos])
+                        .collect()
+                } else {
+                    self.triples[self.window.clone()].to_vec()
+                };
+                if triples.is_empty() {
+                    return Ok(None);
+                }
+                #[cfg(test)]
+                DELTA_INDEXED.with(|c| c.set(c.get() + triples.len()));
+                entry.insert(TripleStore::from_triples(triples))
+            }
+        };
+        Ok(Some(store))
+    }
 }
 
 #[cfg(test)]
-thread_local! { static WORKING_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static WORKING_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EVALUATED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FILTER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DELTA_INDEXED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 fn working_copy(base: &Graph) -> Graph {
     #[cfg(test)]
     WORKING_COPIES.with(|c| c.set(c.get() + 1));
     base.fork_scoped(&[])
 }
-fn publish(
-    graph: &mut Graph,
-    output: &mut Vec<Triple>,
-    output_bytes: &mut usize,
+#[derive(Default)]
+struct Output {
     triples: Vec<Triple>,
-    limits: &Limits,
-) -> Result<bool> {
-    let mut changed = false;
-    for triple in triples {
-        let subject: Term = triple.subject.clone().into();
-        if GraphView::new(graph).contains(&subject, triple.predicate.as_str(), &triple.object) {
-            continue;
+    bytes: usize,
+}
+
+impl Output {
+    fn stage(
+        &mut self,
+        graph: &Graph,
+        triples: Vec<Triple>,
+        limits: &Limits,
+        mut pending: Option<&mut HashSet<Triple>>,
+    ) -> Result<()> {
+        let view = GraphView::new(graph);
+        for triple in triples {
+            let subject = triple.subject.clone().into();
+            if view.contains(&subject, triple.predicate.as_str(), &triple.object)
+                || pending
+                    .as_mut()
+                    .is_some_and(|seen| !seen.insert(triple.clone()))
+            {
+                continue;
+            }
+            if self.triples.len() >= limits.max_inferred_triples {
+                return Err(limit("Inferred triple budget exceeded"));
+            }
+            let bytes = self.bytes.saturating_add(triple.to_string().len());
+            if bytes > limits.max_inferred_bytes {
+                return Err(limit("Inferred byte budget exceeded"));
+            }
+            self.bytes = bytes;
+            self.triples.push(triple);
         }
-        if output.len() >= limits.max_inferred_triples {
-            return Err(limit("Inferred triple budget exceeded"));
-        }
-        let bytes = output_bytes.saturating_add(triple.to_string().len());
-        if bytes > limits.max_inferred_bytes {
-            return Err(limit("Inferred byte budget exceeded"));
-        }
-        *output_bytes = bytes;
-        graph
-            .insert_triple(subject, triple.predicate.clone(), triple.object.clone())
-            .map_err(|e| err(RuleErrorKind::Evaluation, e))?;
-        output.push(triple);
-        changed = true;
+        Ok(())
     }
-    Ok(changed)
+
+    fn publish(&self, graph: &mut Graph, start: usize) -> Result<()> {
+        for triple in &self.triples[start..] {
+            graph
+                .insert_triple(
+                    triple.subject.clone(),
+                    triple.predicate.clone(),
+                    triple.object.clone(),
+                )
+                .map_err(|e| err(RuleErrorKind::Evaluation, e))?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Evaluation {
+    Delta,
+    #[cfg(test)]
+    Naive,
+}
+
+fn evaluate_rules(
+    base: &Graph,
+    program: &Program,
+    schedule: &Schedule,
+    runtime: &mut Runtime<'_>,
+    evaluation: Evaluation,
+) -> Result<Vec<Triple>> {
+    let limits = runtime.limits;
+    let mut working = working_copy(base);
+    let mut output = Output::default();
+    for seed in &program.seeds {
+        let start = output.triples.len();
+        let triples = runtime.construct(&working, seed, &Rows::unit())?;
+        output.stage(&working, triples, limits, None)?;
+        output.publish(&mut working, start)?;
+    }
+    // Each rule first sees the full graph, including DATA and lower strata.
+    // Its cursor then marks exactly what it saw before publishing its own head.
+    let mut cursors = vec![None; program.rules.len()];
+    for layer in 0..=schedule.levels.iter().copied().max().unwrap_or(0) {
+        for (i, rule) in program.rules.iter().enumerate() {
+            if schedule.levels[i] != layer || !rule.once {
+                continue;
+            }
+            runtime.context = Some(rule.context.clone());
+            let start = output.triples.len();
+            let triples = runtime.rule_triples(&working, base, rule, None)?;
+            output.stage(&working, triples, limits, None)?;
+            output.publish(&mut working, start)?;
+        }
+
+        let mut delta = DeltaIndex::new(output.triples.len());
+        let mut failure = None;
+        let settled = rule_schedule::saturate(
+            limits.max_iterations,
+            "SPARQL-RL iteration budget exceeded",
+            || {
+                let result = (|| {
+                    runtime.check_deadline()?;
+                    let pass_start = output.triples.len();
+                    for (i, rule) in program.rules.iter().enumerate() {
+                        if schedule.levels[i] != layer || rule.once {
+                            continue;
+                        }
+                        let start = output.triples.len();
+                        let previous = cursors[i].replace(start);
+                        let delta_start = match evaluation {
+                            Evaluation::Delta if !rule.volatile_filter => previous,
+                            _ => None,
+                        };
+                        let occurrences = &schedule.recursive[i];
+                        if delta_start
+                            .is_some_and(|previous| previous == start || occurrences.is_empty())
+                        {
+                            continue;
+                        }
+                        runtime.context = Some(rule.context.clone());
+                        if let Some(previous) = delta_start {
+                            delta.extend(&working, &output.triples, runtime)?;
+                            runtime.delta_rule(
+                                (&working, base),
+                                rule,
+                                (&mut delta, previous),
+                                occurrences,
+                                &mut output,
+                            )?;
+                        } else {
+                            let triples = runtime.rule_triples(&working, base, rule, None)?;
+                            output.stage(&working, triples, limits, None)?;
+                        }
+                        output.publish(&mut working, start)?;
+                    }
+                    Ok(output.triples.len() != pass_start)
+                })();
+                result.map_err(|e: RuleError| {
+                    let message = e.to_string();
+                    failure = Some(e);
+                    message
+                })
+            },
+        );
+        if let Err(message) = settled {
+            return Err(failure.unwrap_or_else(|| limit(&message)));
+        }
+    }
+    output.triples.sort_by_key(ToString::to_string);
+    runtime.check_deadline()?;
+    Ok(output.triples)
 }
 
 /// Infer only triples absent from the immutable base graph, using default limits.
@@ -1200,96 +1656,526 @@ pub fn infer_with_limits(
     base_iri: &str,
     limits: &Limits,
 ) -> Result<Vec<Triple>> {
+    infer_using(base, source, base_iri, limits, Evaluation::Delta)
+}
+
+fn infer_using(
+    base: &Graph,
+    source: &str,
+    base_iri: &str,
+    limits: &Limits,
+    evaluation: Evaluation,
+) -> Result<Vec<Triple>> {
     crate::functions::with_rule_bindings(|| {
         let mut runtime = Runtime::new(limits)?;
         let program = compile(source, base_iri, limits)?;
         reject_imports(&program)?;
         well_formed(&program)?;
-        let levels = strata(&program, limits)?;
+        let schedule = schedule(&program, limits, matches!(evaluation, Evaluation::Delta))?;
         runtime.check_deadline()?;
-        let mut working = working_copy(base);
-        let mut output = Vec::new();
-        let mut output_bytes = 0;
-        for seed in &program.seeds {
-            let triples = runtime.construct(&working, seed, &Rows::unit())?;
-            publish(
-                &mut working,
-                &mut output,
-                &mut output_bytes,
-                triples,
-                limits,
-            )?;
-        }
-        for layer in 0..=levels.iter().copied().max().unwrap_or(0) {
-            for (i, rule) in program.rules.iter().enumerate() {
-                if levels[i] != layer || !rule.once {
-                    continue;
-                }
-                runtime.context = Some(rule.context.clone());
-                let rows = runtime.body(
-                    if rule.base_only { base } else { &working },
-                    base,
-                    &rule.body,
-                    Rows::unit(),
-                )?;
-                let triples = runtime.construct(&working, &rule.head, &rows)?;
-                publish(
-                    &mut working,
-                    &mut output,
-                    &mut output_bytes,
-                    triples,
-                    limits,
-                )?;
-            }
-            let mut failure = None;
-            let settled = rule_schedule::saturate(
-                limits.max_iterations,
-                "SPARQL-RL iteration budget exceeded",
-                || {
-                    let result = (|| {
-                        let mut changed = false;
-                        for (i, rule) in program.rules.iter().enumerate() {
-                            if levels[i] != layer || rule.once {
-                                continue;
-                            }
-                            runtime.context = Some(rule.context.clone());
-                            let rows = runtime.body(
-                                if rule.base_only { base } else { &working },
-                                base,
-                                &rule.body,
-                                Rows::unit(),
-                            )?;
-                            let triples = runtime.construct(&working, &rule.head, &rows)?;
-                            changed |= publish(
-                                &mut working,
-                                &mut output,
-                                &mut output_bytes,
-                                triples,
-                                limits,
-                            )?;
-                        }
-                        Ok(changed)
-                    })();
-                    result.map_err(|e: RuleError| {
-                        let message = e.to_string();
-                        failure = Some(e);
-                        message
-                    })
-                },
-            );
-            if let Err(message) = settled {
-                return Err(failure.unwrap_or_else(|| limit(&message)));
-            }
-        }
-        output.sort_by_key(ToString::to_string);
-        runtime.check_deadline()?;
-        Ok(output)
+        evaluate_rules(base, &program, &schedule, &mut runtime, evaluation)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BASE: &str = "urn:rules:";
+
+    fn graph(text: &str) -> Graph {
+        Graph::load_str(&format!("@prefix : <urn:test:> . {text}"), "turtle").unwrap()
+    }
+
+    fn triples(graph: &Graph) -> HashSet<Triple> {
+        GraphView::new(graph)
+            .triples(None, None, None)
+            .into_iter()
+            .map(|[s, p, o]| {
+                Triple::new(
+                    oxrdf::NamedOrBlankNode::try_from(s).unwrap(),
+                    oxrdf::NamedNode::try_from(p).unwrap(),
+                    o,
+                )
+            })
+            .collect()
+    }
+
+    fn compare(base: &Graph, source: &str, limits: &Limits) -> Vec<Triple> {
+        let naive = infer_using(base, source, BASE, limits, Evaluation::Naive).unwrap();
+        let delta = infer_with_limits(base, source, BASE, limits).unwrap();
+        assert_eq!(delta, naive);
+        delta
+    }
+
+    #[test]
+    fn nonlinear_recursion_uses_both_occurrences_and_publishes_duplicate_heads_once() {
+        let base = graph(":b :edge :c. :d :edge :e. :g :edge :h, :j. :h :edge :i. :j :edge :i.");
+        let source = "PREFIX : <urn:test:>
+            DATA { :a :reach :b. :e :reach :f }
+            RULE { ?s :reach ?o } WHERE { ?s :reach ?m FILTER(?s != ?m) ?m :reach ?o }
+            RULE { ?s :reach ?o } WHERE DATA { ?s :edge ?o }";
+        let expected = triples(&graph(
+            ":a :reach :b, :c. :b :reach :c. :d :reach :e, :f. :e :reach :f.
+             :g :reach :h, :j, :i. :h :reach :i. :j :reach :i.",
+        ));
+        let limits = Limits {
+            max_inferred_triples: expected.len(),
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+    }
+
+    #[test]
+    fn delta_preserves_base_blank_nodes_triple_terms_and_closed_rule_semantics() {
+        let base = graph(
+            "_:a :start <<(_:b :rel :one)>>, <<(_:c :rel :two)>>; :edge _:b .
+             _:b :edge _:c; :blocked true . _:c :edge _:d, :excluded . :excluded :stop true .",
+        );
+        let original = triples(&base);
+        let source = "PREFIX : <urn:test:>
+            DATA { :seed :edge :tail. :seed :initial true }
+            RULE { ?s :value ?v } WHERE { ?s :item <<(?name :rel ?v)>> FILTER(isBlank(?name)) }
+            RULE { ?end :item ?t } WHERE {
+                ?s :item ?t. ?s :edge ?end FILTER(isTRIPLE(?t))
+                ?s :item <<(?name :rel ?v)>> FILTER(isBlank(?name))
+                NOT DATA { ?end :stop true }
+            }
+            RULE { ?s :item ?t } WHERE DATA { ?s :start ?t }
+            RULE { ?s :stop true } WHERE DATA { ?s :blocked true }
+            RULE { ?s :allData true } WHERE { ?s :initial true }
+            RULE { ?s :baseData true } WHERE DATA { ?s :initial true }
+            RULE { ?s :allowed ?t } WHERE { ?s :item ?t NOT { ?other :stop true FILTER(?other = ?s) } }
+            RULE { ?s :summary ?n } WHERE { ?s :count ?n }
+            RULE { ?s :unblocked ?v; :count ?n } WHERE {
+                ?s :item ?t NOT { ?other :blocked true FILTER(?other = ?s) }
+                SET(?v := OBJECT(?t)) FILTER(isIRI(?v))
+                GROUP BY ?s { ?s :item ?g } [?n := COUNT(*)]
+            }";
+        let actual = compare(&base, source, &Limits::default());
+        assert_eq!(triples(&base), original);
+        let merged = crate::graph_from_triples(original.into_iter().chain(actual));
+        assert!(sparq_engine::ask(
+            &merged,
+            "PREFIX : <urn:test:> ASK {
+                ?a :start <<(?b :rel :one)>>; :edge ?b; :count 2; :unblocked :one, :two .
+                ?b :item <<(?b :rel :one)>>, <<(?c :rel :two)>>; :value :one, :two .
+                ?b :edge ?c . ?c :edge ?d .
+                ?d :item <<(?c :rel :two)>>; :allowed <<(?c :rel :two)>>; :count 2; :summary 2 .
+                :seed :allData true .
+                FILTER NOT EXISTS { :seed :baseData true }
+                FILTER NOT EXISTS { :excluded :item ?t }
+                FILTER NOT EXISTS { ?b :unblocked ?v }
+                FILTER NOT EXISTS { ?b :allowed ?t }
+            }",
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn each_rule_sees_immediate_publication_and_the_unchanged_input_for_its_variants() {
+        let base = graph(":b :reach :c .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :reach ?o } WHERE { ?s :reach ?m. ?m :reach ?o }
+            RULE { :a :reach :b. :c :reach :d } WHERE {}
+            RULE { ?s :seen ?o } WHERE { ?s :reach ?o }";
+        // Each rule sees earlier rules' output in the same pass. The two delta
+        // variants of the first rule must both use its pre-publication graph.
+        for evaluation in [Evaluation::Delta, Evaluation::Naive] {
+            let limits = Limits {
+                max_iterations: 3,
+                ..Limits::default()
+            };
+            let error = infer_using(&base, source, BASE, &limits, evaluation).unwrap_err();
+            assert_eq!(error.kind, RuleErrorKind::Limit);
+            assert!(error.message.contains("iteration"));
+        }
+        let actual = compare(
+            &base,
+            source,
+            &Limits {
+                max_iterations: 4,
+                ..Limits::default()
+            },
+        );
+        let actual = crate::graph_from_triples(actual);
+        assert!(sparq_engine::ask(
+            &actual,
+            "PREFIX : <urn:test:> ASK { :a :reach :d; :seen :d . :b :seen :c }",
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn only_new_recursive_matches_reach_the_template() {
+        let length = 8;
+        let mut text = String::from(":root :reach :n0 .");
+        for i in 0..length {
+            use std::fmt::Write;
+            write!(text, " :n{i} :step :n{} .", i + 1).unwrap();
+        }
+        let base = graph(&text);
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :reach ?to } WHERE { ?s :reach ?from. ?from :step ?to FILTER(NOW() = NOW()) }
+            RULE { ?from :settled ?to } WHERE { ?from :step ?to }";
+        let run = |evaluation| {
+            EVALUATED_ROWS.with(|c| c.set(0));
+            let result = match evaluation {
+                Evaluation::Delta => infer(&base, source, BASE),
+                Evaluation::Naive => {
+                    infer_using(&base, source, BASE, &Limits::default(), evaluation)
+                }
+            }
+            .unwrap();
+            (result, EVALUATED_ROWS.with(std::cell::Cell::get))
+        };
+        let (delta, delta_rows) = run(Evaluation::Delta);
+        let (naive, naive_rows) = run(Evaluation::Naive);
+        assert_eq!(delta, naive);
+        assert_eq!(delta.len(), 2 * length);
+        assert_eq!(delta_rows, 2 * length);
+        assert_eq!(
+            naive_rows,
+            length * (length + 1) + (1..=length).sum::<usize>() + length
+        );
+    }
+
+    #[test]
+    fn selective_delta_block_fits_the_joined_row_budget() {
+        let base = graph(":a :gate true .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :out ?o } WHERE { ?s :gate true . ?s :p ?o }
+            RULE { :a :p :one } WHERE {}
+            RULE { :b :p :two } WHERE {}";
+        let limits = Limits {
+            max_rows: 1,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(":a :out :one; :p :one . :b :p :two ."))
+        );
+    }
+
+    #[test]
+    fn selective_delta_can_precede_the_join_with_earlier_bindings() {
+        let base = graph(
+            ":s :member :x0, :x1, :x2 ; :link :p0, :p1, :p2 .
+             :p0 :member :v ; :link :z . :z :end true .
+             :outside :link :p0 .",
+        );
+        let limits = Limits {
+            max_rows: 4,
+            ..Limits::default()
+        };
+        for condition in ["FILTER(isIRI(?x))", "NOT { ?x :blocked true }"] {
+            let source = format!(
+                "PREFIX : <urn:test:> RULE {{ ?s :end true }} WHERE {{
+                    ?s :member ?x {condition}
+                    ?s :link ?t . ?t :end true
+                }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(
+                actual.into_iter().collect::<HashSet<_>>(),
+                triples(&graph(":s :end true . :p0 :end true ."))
+            );
+        }
+    }
+
+    #[test]
+    fn delta_joins_on_a_key_inside_a_triple_term() {
+        let base = graph(
+            ":s0 :in true . :r0 :src <<(:s0 :p :o)>> .
+             :s1 :in true . :r1 :src <<(:s1 :p :o)>> .
+             :s2 :in true . :r2 :src <<(:s2 :p :o)>> .",
+        );
+        let source = "PREFIX : <urn:test:>
+            RULE { ?x :seen ?r } WHERE {
+                ?x :in true FILTER(isIRI(?x))
+                ?r :claim <<(?x :p ?o)>>
+            }
+            RULE { ?r :claim ?t } WHERE { ?r :src ?t }";
+        let limits = Limits {
+            max_rows: 3,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":s0 :seen :r0 . :r0 :claim <<(:s0 :p :o)>> .
+                 :s1 :seen :r1 . :r1 :claim <<(:s1 :p :o)>> .
+                 :s2 :seen :r2 . :r2 :claim <<(:s2 :p :o)>> ."
+            ))
+        );
+    }
+
+    #[test]
+    fn delta_joins_on_both_input_keys_in_either_pattern_order() {
+        let base = graph(
+            ":s :in :x0, :x1, :x2 ; :src :r0, :r1, :r2 .
+             :r0 :about :x0 . :r1 :about :x1 . :r2 :about :x2 .",
+        );
+        let expected = triples(&graph(
+            ":s :claim :r0, :r1, :r2 .
+             :x0 :seen :r0 . :x1 :seen :r1 . :x2 :seen :r2 .",
+        ));
+        let limits = Limits {
+            max_rows: 3,
+            ..Limits::default()
+        };
+        for block in ["?s :claim ?r . ?r :about ?x", "?r :about ?x . ?s :claim ?r"] {
+            let source = format!(
+                "PREFIX : <urn:test:>
+                 RULE {{ ?x :seen ?r }} WHERE {{ ?s :in ?x FILTER(isIRI(?x)) {block} }}
+                 RULE {{ ?s :claim ?r }} WHERE {{ ?s :src ?r }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn cyclic_delta_block_restricts_enumeration_to_the_input() {
+        let base = graph(
+            ":keep :gate true ; :edge :m ; :r :z . :m :q :z .
+             :other0 :edge :m0, :m1 ; :r :z0, :z1 .
+             :other1 :edge :m0, :m1 ; :r :z0, :z1 .
+             :m0 :q :z0, :z1 . :m1 :q :z0, :z1 .",
+        );
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :seen ?z } WHERE {
+                ?s :gate true FILTER(isIRI(?s))
+                ?s :p ?m . ?m :q ?z . ?s :r ?z
+            }
+            RULE { ?s :p ?m } WHERE { ?s :edge ?m }";
+        let limits = Limits {
+            max_rows: 5,
+            ..Limits::default()
+        };
+        let actual = compare(&base, source, &limits);
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":keep :p :m ; :seen :z . :other0 :p :m0, :m1 . :other1 :p :m0, :m1 ."
+            ))
+        );
+    }
+
+    #[test]
+    fn cyclic_delta_block_avoids_pairwise_fanout_in_either_order() {
+        let base = graph(
+            ":a0 :edge :hub ; :r :z0 . :a1 :edge :hub ; :r :z1 . :a2 :edge :hub ; :r :z2 .
+             :hub :q :z0, :z1, :z2 . :b :edge :h2 ; :r :y . :h2 :q :y .",
+        );
+        let expected = triples(&graph(
+            ":a0 :p :hub ; :out :z0 . :a1 :p :hub ; :out :z1 . :a2 :p :hub ; :out :z2 .
+             :b :p :h2 ; :out :y .",
+        ));
+        let limits = Limits {
+            max_rows: 4,
+            ..Limits::default()
+        };
+        for tail in ["?m :q ?z . ?x :r ?z", "?x :r ?z . ?m :q ?z"] {
+            let source = format!(
+                "PREFIX : <urn:test:>
+                 RULE {{ ?x :out ?z }} WHERE {{ ?x :p ?m . {tail} }}
+                 RULE {{ ?x :p ?m }} WHERE {{ ?x :edge ?m }}"
+            );
+            let actual = compare(&base, &source, &limits);
+            assert_eq!(actual.into_iter().collect::<HashSet<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn deterministic_cast_filters_only_visit_new_matches() {
+        let base = graph(r#":s :reach :a . :a :step :b ; :cost "1" . :b :step :c ; :cost "2" ."#);
+        let source = "PREFIX : <urn:test:> PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+            RULE { ?s :reach ?to } WHERE {
+                ?s :reach ?from . ?from :step ?to ; :cost ?c
+                FILTER(xsd:integer(?c) > 0)
+            }";
+        let naive =
+            infer_using(&base, source, BASE, &Limits::default(), Evaluation::Naive).unwrap();
+        let limits = Limits {
+            max_construct_triples: 1,
+            ..Limits::default()
+        };
+        FILTER_ROWS.with(|c| c.set(0));
+        EVALUATED_ROWS.with(|c| c.set(0));
+        let delta = infer_with_limits(&base, source, BASE, &limits).unwrap();
+        assert_eq!(delta, naive);
+        assert_eq!(
+            delta.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(":s :reach :b, :c ."))
+        );
+        assert_eq!(FILTER_ROWS.with(std::cell::Cell::get), 2);
+        assert_eq!(EVALUATED_ROWS.with(std::cell::Cell::get), 2);
+    }
+
+    #[test]
+    fn delta_keys_reduce_inputs_to_the_filter_before_a_recursive_occurrence() {
+        use std::fmt::Write;
+        let mut text = String::new();
+        for i in 0..16 {
+            write!(text, ":n{i} :p :n{} . ", i + 1).unwrap();
+        }
+        let base = graph(&text);
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :p ?o } WHERE {
+                ?s :p ?m FILTER(STRLEN(STR(?m)) > 0)
+                ?m :p ?o
+            }";
+        let run = |mode| {
+            FILTER_ROWS.with(|c| c.set(0));
+            let result = infer_using(&base, source, BASE, &Limits::default(), mode).unwrap();
+            (result, FILTER_ROWS.with(std::cell::Cell::get))
+        };
+        let (delta, delta_rows) = run(Evaluation::Delta);
+        let (naive, naive_rows) = run(Evaluation::Naive);
+        assert_eq!(delta, naive);
+        assert_eq!(delta.len(), 120);
+        assert!(
+            delta_rows < naive_rows,
+            "{delta_rows} vs {naive_rows} FILTER inputs"
+        );
+    }
+
+    #[test]
+    fn disjoint_rules_only_index_publications_for_their_delta_predicates() {
+        use std::fmt::Write;
+        let count = 24;
+        let mut text = String::from(":a :step :b .");
+        let mut source = String::from("PREFIX : <urn:test:>");
+        let mut expected = String::new();
+        for i in 0..count {
+            write!(text, " :s :r{i} :a .").unwrap();
+            write!(
+                source,
+                " RULE {{ ?s :r{i} ?to }} WHERE {{ ?s :r{i} ?from . ?from :step ?to }}"
+            )
+            .unwrap();
+            write!(expected, " :s :r{i} :b .").unwrap();
+        }
+        DELTA_INDEXED.with(|c| c.set(0));
+        let actual = compare(&graph(&text), &source, &Limits::default());
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(&expected))
+        );
+        assert_eq!(DELTA_INDEXED.with(std::cell::Cell::get), count);
+    }
+
+    #[test]
+    fn a_variable_predicate_reads_the_whole_publication_window() {
+        let base = graph(":a :gate true . :b :gate true .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :out ?p } WHERE { ?s :gate true FILTER(isIRI(?s)) ?s ?p :value }
+            RULE { :a :one :value } WHERE {}
+            RULE { :b :two :value } WHERE {}";
+        let actual = compare(&base, source, &Limits::default());
+        assert_eq!(
+            actual.into_iter().collect::<HashSet<_>>(),
+            triples(&graph(
+                ":a :out :one; :one :value . :b :out :two; :two :value ."
+            ))
+        );
+    }
+
+    #[test]
+    fn volatile_filters_keep_the_full_pass_evaluation() {
+        let base = graph(":a :p :b .");
+        for filter in [
+            "FILTER(IF(true, isBlank(BNODE()), false))",
+            "FILTER(<http://www.w3.org/2001/XMLSchema#boolean>(isBlank(BNODE())))",
+            "FILTER(IF(true, true, :opaque(?s)))",
+            "FILTER(IF(true, true, <http://www.w3.org/2001/XMLSchema#integer>(?s, ?o)))",
+            "NOT { FILTER(!isBlank(BNODE())) }",
+        ] {
+            let source =
+                format!("PREFIX : <urn:test:> RULE {{ ?s :q ?o }} WHERE {{ ?s :p ?o {filter} }}");
+            let mut work = Vec::new();
+            for mode in [Evaluation::Delta, Evaluation::Naive] {
+                EVALUATED_ROWS.with(|c| c.set(0));
+                let actual = infer_using(&base, &source, BASE, &Limits::default(), mode).unwrap();
+                assert_eq!(
+                    actual.into_iter().collect::<HashSet<_>>(),
+                    triples(&graph(":a :q :b ."))
+                );
+                work.push(EVALUATED_ROWS.with(std::cell::Cell::get));
+            }
+            assert_eq!(work, [2, 2]);
+        }
+    }
+
+    #[test]
+    fn delta_passes_share_operation_budgets_and_the_base_stays_immutable() {
+        let base = graph(":s :reach :a . :a :step :b . :b :step :c . :c :step :d .");
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :reach ?to } WHERE { ?s :reach ?from. ?from :step ?to }";
+        let original = triples(&base);
+        assert_eq!(compare(&base, source, &Limits::default()).len(), 3);
+        // The cap allows all productive passes. The joined scan in the
+        // settling pass must still use the same counter.
+        for (limits, message) in [
+            (
+                Limits {
+                    max_queries: 7,
+                    ..Limits::default()
+                },
+                "Query count",
+            ),
+            (
+                Limits {
+                    max_inferred_triples: 1,
+                    ..Limits::default()
+                },
+                "Inferred triple",
+            ),
+        ] {
+            let error = infer_with_limits(&base, source, BASE, &limits).unwrap_err();
+            assert_eq!(error.kind, RuleErrorKind::Limit);
+            assert!(error.message.contains(message), "{error}");
+            assert_eq!(triples(&base), original);
+        }
+        // The last permitted query reads both new triples. No later FILTER
+        // or CONSTRUCT can mask a missing row budget on the delta scan.
+        let source = "PREFIX : <urn:test:>
+            RULE { ?s :out ?o } WHERE { ?s :p ?o }
+            RULE { :a :p :one } WHERE {}
+            RULE { :b :p :two } WHERE {}";
+        assert_eq!(compare(&base, source, &Limits::default()).len(), 4);
+        EVALUATED_ROWS.with(|c| c.set(0));
+        let error = infer_with_limits(
+            &base,
+            source,
+            BASE,
+            &Limits {
+                max_rows: 1,
+                max_queries: 6,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, RuleErrorKind::Limit);
+        assert!(error.message.contains("max-rows"), "{error}");
+        assert_eq!(EVALUATED_ROWS.with(std::cell::Cell::get), 2);
+        assert_eq!(triples(&base), original);
+
+        let closed = "PREFIX : <urn:test:>
+            RULE { ?s :reach ?o } WHERE { ?s :reach ?from. ?from :step ?o NOT { ?s :reach ?o } }";
+        for mode in [Evaluation::Delta, Evaluation::Naive] {
+            let before = WORKING_COPIES.with(std::cell::Cell::get);
+            let error = infer_using(&base, closed, BASE, &Limits::default(), mode).unwrap_err();
+            assert_eq!(error.kind, RuleErrorKind::Stratification);
+            assert_eq!(before, WORKING_COPIES.with(std::cell::Cell::get));
+        }
+    }
+
     #[test]
     fn one_working_copy_for_many_rules_and_iterations() {
         let base = Graph::load_str(
@@ -1300,10 +2186,12 @@ mod tests {
         let source = "RULE {?a <urn:q> ?b} WHERE {?a <urn:p> ?b} RULE {?a <urn:q> ?c} WHERE {?a <urn:q> ?b. ?b <urn:p> ?c} RULE {?a <urn:r> ?b} WHERE {?a <urn:q> ?b}";
         for repeats in [1, 4, 12] {
             let source = source.repeat(repeats);
-            let before = WORKING_COPIES.with(std::cell::Cell::get);
-            let out = infer(&base, &source, "urn:rules:").unwrap();
-            assert_eq!(out.len(), 12);
-            assert!(WORKING_COPIES.with(std::cell::Cell::get) - before <= 1);
+            for mode in [Evaluation::Delta, Evaluation::Naive] {
+                let before = WORKING_COPIES.with(std::cell::Cell::get);
+                let out = infer_using(&base, &source, BASE, &Limits::default(), mode).unwrap();
+                assert_eq!(out.len(), 12);
+                assert_eq!(WORKING_COPIES.with(std::cell::Cell::get) - before, 1);
+            }
             assert_eq!(base.len(), 3);
         }
     }

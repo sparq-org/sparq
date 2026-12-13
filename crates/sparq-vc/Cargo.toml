@@ -65,6 +65,7 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 tower = { version = "0.5", features = ["util"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 base64 = { version = "0.22", optional = true }
+tiny-keccak = { version = "2", features = ["sha3"], optional = true }
 
 [features]
 # Lean default: did:key (offline self-certifying), eddsa-rdfc-2022 verify + sign over RDF.
@@ -73,7 +74,7 @@ default = []
 # document; the HTTP fetch itself is a PLUGGABLE `DidDocumentFetcher` seam (this crate
 # ships NO HTTP client, so it forces no reqwest/ureq onto anyone and stays offline-testable).
 did-web = ["dep:serde_json"]
-vc-api = ["dep:serde_json", "dep:sparq-jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:base64"]
+vc-api = ["dep:serde_json", "dep:sparq-jsonld", "dep:oxjsonld", "dep:axum", "dep:tokio", "dep:tower", "dep:chrono", "dep:base64", "dep:tiny-keccak"]
 
 [[bin]]
 name = "sparq-vc-api"

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **sparq-core:** `decimal_needs_exact_comparison` checks decimal precision and
+  magnitude. `numeric_literal_f64` converts validated literals for approximate summaries.
+
 - **sparq-lws-core (LWS):** `SOLID_SERVER_LWS_MOUNT_BASE_PATH` opts the native
   listener into mounting at the path in `SOLID_SERVER_BASE_URL`; the default
   remains storage-relative routing behind a prefix-stripping proxy. The bare
@@ -23,6 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused for LWS because it does not assure exclusive index ownership.
 
 ### Fixed
+
+- **sparq-core / sparq-engine:** the numeric cache skips decimals that can lose
+  precision or underflow, so FILTER agrees with BIND (#7322). Opening an older
+  numeric cache rebuilds it in memory from the dictionary.
 
 - **sparq-lws-core:** embedded and HTTP read plans bound query depth for long
   paths. Short walks use balanced constant-graph branches; longer walks retain
@@ -43,13 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   independently of resource existence and caller identity. Linkset
   edits that change `up`, and content replacements with `Prefer: set-linkset` that change it,
   return `409 Conflict` before writing when they declare a different parent; plain content
-  replacements leave `up` unchanged. Quiet container listings run concurrently; a busy
-  member or generation change redoes the listing once under the exclusive container lock,
-  waiting for commit or put-back. Acquiring that lock uses the usual lock wait and answers
-  `503` with `Retry-After` on timeout. Storage descriptions also link the root container type.
+  replacements leave `up` unchanged. Quiet container listings run concurrently. A listing
+  that encounters a busy member or detects an overlapping change is redone once under the
+  exclusive container lock. If the server cannot acquire that lock within the usual lock
+  wait, it returns `503` with `Retry-After`. Storage descriptions also link the root
+  container type.
   The builtin LWS.net ratchet checks exact expected failure names and requires their removal when they pass.
 
 ### Changed
+
+- **sparq-core:** `Graph::has_high_precision_decimal` is renamed to
+  `Graph::has_decimal_needing_exact_comparison` to reflect the magnitude guard.
+  The former name remains available as a deprecated forwarding alias.
 
 - **sparq-lws-core:** insert-only LDP PATCH without Read stores inserts beside a
   Turtle, N-Triples or N-Quads document and returns `204` with no Location or ETag

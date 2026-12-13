@@ -36,7 +36,7 @@
 //! refused as a datatype question (`Unknown(DatatypeUnknown)`).
 
 use super::data_ranges::{self, DataRangeExpr, Tri};
-use super::datatypes::{self, builtin, Builtin, Value, ValueError};
+use super::datatypes::{self, Builtin, DatatypeMap, Value, ValueError};
 use super::dl_profile::canonical_range;
 use super::model::{
     Axiom, ClassExpression, DataRange, EntityKind, Individual, Literal, ObjectProperty, Ontology,
@@ -288,6 +288,7 @@ fn at_most(n: u32, r: Role, f: Nnf) -> Nnf {
 }
 
 struct Builder<'a> {
+    map: DatatypeMap,
     v: Vocab,
     out: Clauses,
     class_atoms: FxHashMap<Id, Atom>,
@@ -385,8 +386,10 @@ pub(crate) fn clausify(
     dict: &Dict,
     onto: &Ontology,
     max_work: u64,
+    map: DatatypeMap,
 ) -> Result<Clauses, Unsupported> {
     let mut b = Builder {
+        map,
         v: Vocab::intern(dict),
         out: Clauses::default(),
         class_atoms: FxHashMap::default(),
@@ -625,7 +628,10 @@ impl Builder<'_> {
         if l.datatype == format!("{RDF}XMLLiteral") {
             return Err(self.undecidable_data("an rdf:XMLLiteral literal"));
         }
-        match datatypes::parse_value(&l.lexical, &l.datatype, l.lang.as_deref()) {
+        match self
+            .map
+            .parse_value(&l.lexical, &l.datatype, l.lang.as_deref())
+        {
             Ok(v) => Ok(v),
             Err(ValueError::Unsupported) => {
                 Err(self.undecidable_data("a literal value beyond the represented range"))
@@ -661,7 +667,7 @@ impl Builder<'_> {
         Ok(match dr {
             DataRange::TopLiteral => DataRangeExpr::Datatype(Builtin::RdfsLiteral),
             DataRange::Datatype(id) => {
-                if let Some(b) = builtin(&iri(*id)) {
+                if let Some(b) = self.map.builtin(&iri(*id)) {
                     return Ok(DataRangeExpr::Datatype(b));
                 }
                 let def = match self.definitions.get(id).map(Vec::as_slice) {
@@ -708,11 +714,16 @@ impl Builder<'_> {
                 DataRangeExpr::OneOf(ls.iter().map(|l| self.value(l)).collect::<Result<_, _>>()?)
             }
             DataRange::Restriction(id, facets) => {
-                let Some(b) = builtin(&iri(*id)) else {
+                let Some(b) = self.map.builtin(&iri(*id)) else {
                     return Err(self.unsupported(
                         "a facet restriction of a datatype outside the OWL 2 datatype map",
                     ));
                 };
+                if b.temporal_sort().is_some() && !facets.is_empty() {
+                    return Err(
+                        self.undecidable_data("a facet restriction of an extended datatype")
+                    );
+                }
                 let mut fs = Vec::with_capacity(facets.len());
                 for (f, l) in facets {
                     let Some(f) = datatypes::facet(&iri(*f)) else {
@@ -1289,7 +1300,11 @@ impl Builder<'_> {
                 // A definition constrains the models even when the datatype is unused: a
                 // built-in redefined, two different definitions or a cyclic one may have no
                 // model. Expanding it refuses the latter two.
-                if builtin(&iri_of(self.dict, *dt).unwrap_or_default()).is_some() {
+                if self
+                    .map
+                    .builtin(&iri_of(self.dict, *dt).unwrap_or_default())
+                    .is_some()
+                {
                     return Err(self.unsupported("a DatatypeDefinition of a datatype-map datatype"));
                 }
                 self.data_expr(&DataRange::Datatype(*dt), &mut Vec::new())?;

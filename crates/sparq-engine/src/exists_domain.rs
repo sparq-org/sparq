@@ -18,13 +18,23 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
                 }) {
                     return false;
                 }
-                p.on_in_scope_variable(|v| {
-                    if let Some(term) = captures.get(v) {
-                        structural_capture = true;
-                        non_ground_capture |=
-                            !matches!(term, Term::NamedNode(_) | Term::Literal(_));
+            }
+            GraphPattern::Distinct { inner } => {
+                // A projected set can act as a relation. Restrict its exposed
+                // endpoints after evaluating its independent subquery scope.
+                let GraphPattern::Project { variables, inner } = inner.as_ref() else {
+                    return false;
+                };
+                if variables.iter().any(|v| captures.contains_key(v)) {
+                    let mut certain = rustc_hash::FxHashSet::default();
+                    super::certain_vars(inner, &mut certain);
+                    if variables
+                        .iter()
+                        .any(|v| captures.contains_key(v) && !certain.contains(v))
+                    {
+                        return false;
                     }
-                });
+                }
             }
             GraphPattern::Minus { left, right } => {
                 minus = true;
@@ -34,15 +44,29 @@ pub(super) fn required(pattern: &GraphPattern, captures: &FxHashMap<Variable, Te
                 pending.extend([left.as_ref(), right.as_ref()]);
             }
             GraphPattern::Filter { expr, inner } => {
+                // EXISTS over the unit relation is itself a zero-column test.
+                // Its nested evaluation handles any inherited captures separately.
+                if matches!(expr, Expression::Exists(_))
+                    && matches!(inner.as_ref(), GraphPattern::Bgp { patterns } if patterns.is_empty())
+                {
+                    continue;
+                }
                 if !expression_admitted(expr, captures) {
                     return false;
                 }
                 pending.push(inner);
             }
-            // Project, VALUES, Extend and nested EXISTS have separate scope or
-            // variable-only-position problems. Paths and graph switches also
-            // remain outside this first domain repair.
+            // Other projection, graph, path and variable-only scopes retain
+            // their existing evaluation.
             _ => return false,
+        }
+        if matches!(p, GraphPattern::Bgp { .. } | GraphPattern::Distinct { .. }) {
+            p.on_in_scope_variable(|v| {
+                if let Some(term) = captures.get(v) {
+                    structural_capture = true;
+                    non_ground_capture |= !matches!(term, Term::NamedNode(_) | Term::Literal(_));
+                }
+            });
         }
     }
     // Keep undefined blank substitution and unsupported algebra on the existing
@@ -89,6 +113,20 @@ fn expression_admitted(expr: &Expression, captures: &FxHashMap<Variable, Term>) 
     true
 }
 
+/// Evaluate a projected set inside its own scope before restricting its outputs.
+pub(super) fn eval_projected_set(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    pattern: &GraphPattern,
+) -> Result<Bindings, String> {
+    let captures = std::mem::take(&mut local.correlation);
+    local.substitute_exists_domains = false;
+    let result = super::eval_modified(graph, local, pattern);
+    local.substitute_exists_domains = true;
+    local.correlation = captures;
+    result
+}
+
 /// Filters exact captured terms, then removes their solution-domain columns.
 pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings) -> Bindings {
     let captured: Vec<_> = bindings
@@ -96,17 +134,19 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
         .iter()
         .enumerate()
         .filter_map(|(column, variable)| {
-            local
-                .correlation
-                .get(variable)
-                .map(|term| (column, graph.id_of(term)))
+            local.correlation.get(variable).map(|term| {
+                (
+                    column,
+                    graph.id_of(term).or_else(|| local.ids.get(term).copied()),
+                )
+            })
         })
         .collect();
     if captured.is_empty() {
         return bindings;
     }
-    // This branch contains only BGP leaves: each variable in a leaf's domain
-    // is bound. UNION introduces UNBOUND only after each branch was restricted.
+    // Captured columns are always bound in eligible leaves. UNION can introduce
+    // UNBOUND only after each branch has been restricted.
     bindings.rows.retain(|row| {
         captured
             .iter()

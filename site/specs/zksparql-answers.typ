@@ -19,8 +19,8 @@
   credentials. This document defines the two resources that pass between a verifier service
   and a holder service, the #dfn[query request] and the #dfn[answer presentation], as RDF with
   a JSON-LD serialization and a companion vocabulary and context. The answer presentation is a
-  verifiable presentation in the sense of the VC Data Model. The request says which issuers the
-  verifier trusts, which cryptosuites and proof methods it accepts, whether the issuers'
+  verifiable presentation in the sense of the VC Data Model. The request says how the verifier
+  evaluates issuer trust, which cryptosuites and proof methods it accepts, whether the issuers'
   signatures stay hidden inside the proof or are revealed, and, optionally, which input dataset
   the answer must be about. Proof methods, which need not be zero-knowledge, plug in by IRI, as
   cryptosuites do for VC Data Integrity. The proof methods in the sparq repository are research
@@ -113,7 +113,7 @@ This document uses the RDF 1.2 terms #emph[RDF dataset], #emph[graph], #emph[IRI
   zero-knowledge proof, a proof that is not zero-knowledge, a signed attestation, or the
   credentials themselves.
 / Statement: The values a proof is about: the request digest, the dataset commitment, the
-  result, the signature mode and, in the revealed mode, the signed messages (@sec-binding).
+  result, the signature mode and, in the revealed mode, the signed messages and signing keys (@sec-binding).
   In the credential statement profile the verifier also supplies the public policy derived
   from the stored request (@sec-envelope-draft).
 / Signed message: The bytes an issuer's signature is computed over, as the cryptosuite defines
@@ -186,9 +186,9 @@ A query request is a resource of type `vcq:QueryRequest`. Its properties, by JSO
     exactly as given.],
   [`inputCommitment`], [byte string], [OPTIONAL. A dataset commitment the verifier agreed in
     advance (@sec-input). If present, the answer MUST be over the dataset it fixes.],
-  [`trustedIssuers`], [list of trust requirements], [OPTIONAL; non-empty if present. Which
-    issuers the verifier trusts (@sec-trust). If absent, the credentials in the input dataset
-    are not checked against any issuer.],
+  [`trustedIssuers`], [list of trust requirements], [OPTIONAL. If present, a non-empty
+    issuer policy (@sec-trust). Use listed keys (the default form), one trust-list
+    reference or one open requirement. Absence requests no issuer authentication.],
   [`cryptosuite`], [list of strings], [REQUIRED and non-empty if `trustedIssuers` is present. The
     cryptosuites the verifier accepts for credential proofs, for example
     `"eddsa-rdfc-2022"`.],
@@ -246,7 +246,10 @@ the credentials themselves. Its properties, by JSON-LD term:
     dataset, each with `verificationMethod`,
     `cryptosuite`, `signedMessage` (byte string) and `signatureValue` (byte string: the
     signature alone, without any other value the cryptosuite's `proofValue` carries).
-    @sec-modes.],
+    For open issuers, include the zero-based `credentialIndex` and the public key
+    in the verification method (@sec-trust). @sec-modes.],
+  [`trustListContent`], [byte string], [REQUIRED for a trust-list reference and absent
+    otherwise. The exact bytes identified by the request.],
   [`result`], [JSON], [REQUIRED for SELECT and ASK, and absent for CONSTRUCT. @sec-result.],
   [`resultGraph`], [graph], [REQUIRED for CONSTRUCT, and absent otherwise. @sec-result.],
   [`proof`], [object], [REQUIRED. A `vcq:QueryAnswerProof` with `proofMethod` (the IRI of one
@@ -314,21 +317,55 @@ supplied every relevant credential for a subject and period requires separate ev
 
 == Trust requirements <sec-trust>
 
-`trustedIssuers` states which issuers the verifier trusts. It is a list of #dfn[trust
-requirements], each a resource whose `type` says how it identifies trusted issuers. An issuer
-is trusted if it meets at least one of them. If `trustedIssuers` is present, the proof MUST
-show that every credential in $D$ carries a Data Integrity proof #cite("VC-DATA-INTEGRITY"),
-using one of the request's cryptosuites, that verifies under a verification method of a
-trusted issuer.
+The #dfn[issuer policy] in `trustedIssuers` applies to every credential in $D$, even one
+that contributes no result row. For each such credential the method MUST establish a valid
+Data Integrity proof #cite("VC-DATA-INTEGRITY") under a requested cryptosuite. A
+#dfn[trust requirement] is a resource whose type determines how the verifier evaluates the
+signing key. An authenticated request MUST use exactly one of these forms. Both services
+MUST reject mixed forms, unsupported requirements and unsupported policy and mode combinations.
 
-A trust requirement identifies issuers and their verification methods; which cryptosuites are
-accepted is the separate `cryptosuite` list. Every trust requirement MUST resolve to a finite
-set of verification methods with public keys, the same for holder and verifier, before the
-holder service proves and when the verifier service verifies. A requirement
-that names an external source, such as a trusted list, MUST say how both sides obtain that set,
-and the proof method MUST bind a digest of it.
+- #strong[Listed (default).] Keep the existing list of one or more `IssuerKeys` resources.
+  Each credential MUST match at least one entry. No extra discriminator is added.
+- #strong[Trust-list reference.] Give exactly one `TrustListReference` with a
+  `trustListUrl` (absolute HTTP or HTTPS URL) and a `trustListDigest` (byte string).
+  The request digest covers both. The holder supplies `trustListContent`. Both parties
+  MUST compare SHA-256 of the original bytes with the requested digest before decoding.
+  The proof method defines the list encoding and bounds. Both parties MUST derive the same
+  non-empty authorization set of issuer, verification method and key entries from those bytes.
+  Reject malformed or oversized lists. No reserialization, live lookup or substitution of
+  a newer list is permitted during verification. For both this and the listed form the
+  proof MUST bind the authorization set and establish membership for every credential.
+- #strong[Open (issuer disclosed).] Give exactly one `OpenIssuers` and request only
+  `revealed`. Any signing key may participate. The proof MUST bind the count and, for each
+  credential in the method's order, its signing key and signed message as public output.
+  Each `revealedSignature` MUST identify its slot with `credentialIndex` and supply the
+  verification method with its public key. Indices MUST cover the slots exactly once.
+  Repeated keys still appear for each use. The verifier decides whether to trust the
+  disclosed signing keys after proof verification, using its own policy. This choice is
+  separate from the `disclosed` signature mode, which releases credentials (@sec-modes).
+  Omitting `trustedIssuers` never selects this policy.
 
-This document defines one type of trust requirement and reserves others:
+For example, the following request fragment pins a list snapshot. The digest is
+abbreviated. The issuer entries travel with the answer.
+
+```json
+{
+  "trustedIssuers": [{
+    "type": "TrustListReference",
+    "trustListUrl": "https://example.org/issuers.json",
+    "trustListDigest": "u…"
+  }]
+}
+```
+
+To defer the decision until the signing keys are available, use this fragment instead.
+
+```json
+{
+  "trustedIssuers": [{"type": "OpenIssuers"}],
+  "signatureMode": ["revealed"]
+}
+```
 
 #table(
   columns: (1.2fr, 3fr, 1fr),
@@ -338,6 +375,8 @@ This document defines one type of trust requirement and reserves others:
     (`verificationMethod`, each a `Multikey` #cite("CID") with `id`, `controller` and
     `publicKeyMultibase`). The keys are given, not looked up, so both sides prove and verify
     against the same keys.], [Defined.],
+  [`TrustListReference`], [A URL and SHA-256 digest identifying one list snapshot.], [Defined.],
+  [`OpenIssuers`], [Disclose all signing keys for a verifier decision.], [Defined.],
   [`TrustedList`], [Issuers on an ETSI trusted list or list of trusted entities.],
     [Reserved.],
   [`FederationTrustAnchor`], [Issuers with a trust chain to an OpenID Federation trust
@@ -440,18 +479,19 @@ A proof method MUST make the statement part of what its proof proves, so that a 
 statement does not verify for another. In particular:
 
 + The request digest MUST be bound. The digest covers the query, the input commitment, the
-  trust requirements, the accepted cryptosuites, signature modes and proof methods, the
+  issuer policy including any list URL and content digest, the accepted cryptosuites, signature modes and proof methods, the
   bounds, the challenge, the domain and the validity period. For @sec-envelope-draft it also
   covers the holder requirement, status policy and validity time. Binding it means a proof made for
   one request does not verify for another, including one sent to another verifier, and the
   proof needs only one public value for all of them.
 + The result MUST be bound. The verifier takes the result only from what the proof proves.
 + The dataset commitment MUST be bound.
-+ The signature mode MUST be bound. In the revealed mode, every signed message MUST be bound,
++ The signature mode MUST be bound. In the revealed mode, every signed message and its signing key MUST be bound,
   and the proof MUST show that $D$ is built from exactly the data those messages cover, so that
   a verifier who checks the signatures outside the proof knows they cover $D$.
-+ The proof method's IRI MUST select the verification key. A verifier MUST NOT take a
-  verification key or program from the presentation.
++ The proof method's IRI MUST select the proof verification key. A verifier MUST NOT take a
+  proof verification key or program from the presentation. Disclosed issuer keys serve a
+  separate purpose.
 
 A proof method MAY bind these values directly as public inputs, or bind a single digest over
 them, as long as the verifier can recompute every bound value from the request and the
@@ -473,15 +513,22 @@ order, and rejects it at the first check that fails:
 + Reject it unless the proof's `proofMethod` is the `method` of one of the request's proof
   method entries, and verify with that entry's `verificationKey` and `parameters`.
 + If the request has an `inputCommitment`, reject it unless the presentation's equals it.
-+ If the request has `trustedIssuers`, reject it unless `signatureMode` is one of the request's
-  modes. In the revealed mode, reject it unless every entry of `revealedSignature` verifies
-  under its cryptosuite, the cryptosuite is one of the request's, and the verification method
-  belongs to a trusted issuer. In the disclosed mode, the proof method's checks in the next
-  step verify the disclosed credentials in the same way.
++ Resolve the issuer policy from the stored request. For listed issuers use the supplied
+  request entries. For a reference, check the content digest and decode the pinned list
+  as in @sec-trust. In either case independently compute the authorization set the proof
+  must use. Reject missing or unexpected list content.
++ For authenticated requests check the mode and cryptosuite. In revealed mode verify each
+  signature over its signed message. For listed or referenced issuers require an authorized
+  verification method. For open issuers reject hidden mode and any missing, extra or
+  inconsistent disclosure. Use the disclosed key for each signed message. In disclosed
+  signature mode the method checks the credentials during verification.
 + Reject it if the result has the wrong form for the query or is larger than
   `maxResultSize`.
 + Verify the proof with the proof method over the statement computed from the request and the
   presentation. Reject it if verification fails.
++ For open issuers evaluate the verifier's own policy over the complete sequence of
+  proof-bound issuer keys. Reject unless the decision is affirmative. Only then may the
+  service accept the result and consume the challenge.
 
 A verifier service MUST NOT accept more than one presentation with the same challenge, across
 all of its instances and at any time, and MUST NOT accept a presentation once the request's
@@ -534,7 +581,8 @@ Each proof method MUST publish:
   the method's privacy argument does not allow; for other evidence, everything it reveals,
   such as a platform identity in a TEE attestation;
 - the cryptosuites it can check, how it builds the input dataset from credentials, and the
-  signature modes it supports for each cryptosuite;
+  issuer policies and signature modes it supports for each cryptosuite, including any
+  list encoding, disclosure order and capacity limits;
 - the encoding of `verificationKey`, including byte order where the key or image ID is a
   sequence of words, and of `parameters` and their defaults;
 - any of the choices @sec-answers leaves to the holder that the method fixes;
@@ -603,6 +651,18 @@ the dataset was built from:
 The verifier learns the query (it wrote it), the result, the proof method used and the dataset
 commitment. The size of the result can reveal more than its values (for example, the number of
 payments that match). Requests with narrow results, such as an ASK, reveal least.
+
+- #strong[Listed.] The verifier already knows the candidate keys. Hidden membership need
+  not identify which signed. A singleton list or the query result can identify the issuer.
+- #strong[Trust-list reference.] The verifier learns the complete pinned list, even in
+  hidden mode. The same inferences apply as for listed keys. The verifier chooses the
+  source and acceptable age of the snapshot. The digest identifies bytes and conveys
+  no assurance about who published them or whether they are current.
+- #strong[Open.] The issuer key is always disclosed for every credential. The verifier
+  learns the number of credentials and repeated uses of a key, including when the query
+  returns no rows. A claimed issuer name alone does not establish who controls a key.
+  The verifier must evaluate that relationship independently whenever its decision
+  depends on the name.
 
 In the revealed signature mode the verifier also learns each credential's signature, signed
 message and issuer key, and so the number of credentials. A signature and its signed message
@@ -677,7 +737,7 @@ grade and externally unaudited.
 
 == Implemented policy in the Node packages
 
-In `@sparq-org/zk-query`, the public request digest binds the exact query, including any
+The Node package supports listed issuers only. In `@sparq-org/zk-query`, the public request digest binds the exact query, including any
 issuer constraints. The verifier reconstructs the trust root, holder scope, status policy and
 time requirements from its stored request. The generated program checks the corresponding
 private evidence for each active credential. A successful report's `issuers` lists the trusted
@@ -752,7 +812,8 @@ GRAPH ?c { ?payment ex:status ex:Returned }
 GRAPH vcq:verifiedIssuers { ?c vcq:verifiedIssuer <https://bank.example/> . }
 ```
 
-A query that does not select or pin the issuer does not require its identity to be released. A
+With hidden membership a query that neither selects nor pins the issuer need not release
+its identity. Open policy always discloses the signing keys. A
 projected graph name is scoped to this presentation, not a persistent credential identifier. The
 method fixes graph-name assignment and the merge; the holder cannot add assertions to it.
 
@@ -762,16 +823,27 @@ These are draft `vcq:` properties in the proposal vocabulary and context. Their 
 draft context does not establish admission of an implementing method. A request using them with
 a method that does not enforce their meaning MUST be refused. They are part of the request RDF
 dataset and therefore part of the request digest, along with the exact query, domain, challenge,
-trust set and accepted method. No value is taken from the presentation as a substitute for the
+issuer policy and accepted method. No value is taken from the presentation as a substitute for the
 verifier's stored request.
 
 There is no request or policy derivation inside the circuit. Rust computes the request digest
 from the stored request and supplies it as a public input, used for holder-signature messages
-and binding the proof to that request. The verifier independently derives every envelope policy
-value from the same stored request and supplies each as its own public input. It MUST NOT use
-policy values supplied by a presentation. The circuit checks those public values against the
-credential evidence. A proof satisfying another policy therefore does not verify against this
-request's public words.
+and binding the proof to that request. The verifier independently derives the public
+policy words. It MUST NOT accept roots or flags supplied by the holder. For a trust-list
+reference it reconstructs the issuer root and depth from the digest-checked content.
+For the Noir method the list is a UTF-8 JSON array of one to sixteen triples
+`[issuerIRI, verificationMethodIRI, publicKeyHex]`. Each item is a string. Both IRIs are
+absolute. The key is the canonical lowercase hex encoding of the compressed suite public
+key, without a prefix. Invalid keys and entries of any other shape are refused.
+
+In the Noir open form the holder also supplies these triples as auxiliary method evidence,
+one for each credential in slot order. The verifier checks the sequence of keys against
+the revealed signatures and builds the set from the triples. Membership constrains the
+opened issuer and method to this set. The set grants no trust. Only the proof-bound
+signing keys are used for the decision. If a key occurs with several names the set does
+not determine their order. For zero credentials the auxiliary array is empty, the
+revealed count is zero and the unused issuer root and depth are one and zero respectively.
+Detached bytes count toward the presentation limit.
 
 The public policy includes the trust-set root and minimal depth, holder requirement and issuer
 scope, status requirement, missing-status option, snapshot-set root and minimal depth, validity
@@ -788,7 +860,7 @@ An absent holder issuer list has zero count and issuer words even when holder bi
 enabled. The circuit MUST assert these encodings as well as applicable credential conditions.
 
 - `holderBinding`: optional object; absent means no holder requirement. Its optional
-  `issuer` RDF list contains issuer IRIs spelled exactly as in `trustedIssuers`.
+  `issuer` RDF list contains issuer IRIs matched exactly against the signed issuer IRIs.
   The `holderBinding` scoped JSON-LD context preserves the list structure. When present,
   the list MUST be non-empty; an explicitly empty list MUST be refused. Omission of the
   list means all trusted issuers. To require no holder keys, omit `holderBinding`.
@@ -899,8 +971,8 @@ first `n` leaves; fill every remaining leaf up to `2^d` with the zero field valu
 adjacent pairs left to right with `P(left, right)` until one root remains. Larger compilation
 capacity adds no levels to this tree. There is no separate leaf rehash after the member digest
 and no extra root wrapper. A computed zero root MUST be refused; zero is reserved for a publicly
-disabled policy. The verifier computes both set roots and their minimal depths in Rust from the
-stored request. Roots and depths enter the circuit as public inputs.
+disabled policy. The verifier computes both set roots and their minimal depths in Rust as specified
+by the stored policy and the checked evidence above. Roots and depths enter the circuit as public inputs.
 
 A membership path has the compiled maximum number of siblings, from the leaf upward. Only the
 first `d` levels enter the root hash, using directions from the member's zero-based index. Every

@@ -1,0 +1,81 @@
+# SPARQL operator checks in Lean 4
+
+This is a hand-written model of a fragment of the research-grade, externally
+unaudited [query compiler](../../crates/sparq-zk-query/README.md) and its
+[Noir gadgets](../../zk/noir-query/core/src). Lean checks the model. There is no
+extraction from Noir or Rust, and no cryptographic verification here.
+
+Run `lake build` in this directory with Elan on PATH. The project pins Lean
+4.24.0 and uses only its standard library. The default target checks the proofs,
+[examples](Sparql/Examples.lean) and [axiom reports](Sparql.lean).
+
+## What the theorems say
+
+Following Pérez, Arenas and Gutierrez, a [solution](Sparql/Algebra.lean) is a
+finite partial function from variables to terms. Two solutions must agree
+where both bind a variable. Bags use lists modulo `List.Perm`, which preserves
+multiplicity. `Represents` requires a valid physical table and bag equality.
+[Table.lean](Sparql/Table.lean) proves that this fixes the live sequence uniquely
+under the schema order. `representable` constructs a padded witness exactly
+when every occurrence fits.
+
+| Gadget | Lean coverage |
+| --- | --- |
+| `table.nr` | Fixed width, live length, unbound padding, adjacent order, occurrence ordinals and selection ranks. [Network](Sparql/Network.lean) models four-wire, bitonic and fallback sorts. |
+| `ops_core::scan` | [Indexed scan](Sparql/Scan.lean) with target and source arrays, earliest source and distinct bindings. [Matching](Sparql/Matching.lean) proves minimal solutions for constants and repeated variables. |
+| `ops_closed_dataset::{scan,graph_scan_bound}` | Append each new binding once, sort and compare. GRAPH binds or tests the fourth slot. Default scans respect the active mask. |
+| `ops_core::join`, `ops_closed_join::join` | [Join](Sparql/Join.lean) consumes the first unused occurrence or checks compatible pair count, padded inverse indices and strict order within equal runs. `eligible_iff` relates row-major indices to both live inputs. |
+| `ops_core::{filter,project,distinct,ask}` | [Operators](Sparql/Operators.lean) checks stable selection, error rejection, ordered key comparisons, leading or ordinal projection, adjacent duplicate removal and non-emptiness. |
+| `ops_closed_negation`, `ops_closed_union` | OPTIONAL with a condition and left fallback, bag UNION, stable MINUS with shared domain, EXISTS flags and negated semi-join. |
+| `ops_closed_group{,_plan}` | [Group](Sparql/Group.lean) checks group count, unique keys and recomputation from all members, including the empty global group. [Aggregate](Sparql/Aggregate.lean) models COUNT, COUNT(*), SUM, AVG, MIN, MAX, SAMPLE and DISTINCT. HAVING uses a subsequent filter. |
+
+[Plan](Sparql/Plan.lean) proves operator equivalences and `composition` by
+induction over the dependency tree. Each check uses its children's actual
+witness tables. `ask_composition` also fixes the bit. `absence` relates a
+surviving row to the absence of any compatible quad in a complete dataset.
+
+[Lower](Sparql/Lower.lean) compiles nonempty default and GRAPH basic patterns to
+left-deep chains, plus joins, local FILTER, MINUS and independent FILTER NOT
+EXISTS. A graph selector is shared across the chain. `Body.independent` proves
+that restricting each match by the outer mapping equals restricting the joined
+result. `Query.lowering`, `Query.lower_ask` and `Query.checked_answer` connect
+source evaluation, the lowered plan and the checked result.
+
+## Assumptions and limits
+
+* `Complete` means the active slots enumerate exactly the stipulated dataset.
+  This is relative to opened credentials and the selected graph view, including
+  any derived issuer rows. Signature checks, lexical openings and dataset
+  selection are outside the proof.
+* Terms have decidable identity. `Code` is injective. `rowCode` uses unbound
+  first and a rank for (encoding, kind, scope) in schema order. The translation
+  assumes valid cells with metadata determined by identity. It does not
+  distinguish alternate payloads for a single identity. Absent columns are
+  unbound. Schemas, capture-free contexts, masks, capacities, public request
+  bounds and arithmetic ranges must be correctly supplied by the compiler.
+* `Unary.Ready` and `Binary.Ready` record order and wiring premises for the
+  converse. For GRAPH, UNION and OPTIONAL, `Network.Sorts` assumes the concrete
+  schedule produces ordered rows with padding when the result fits. Permutation
+  is proved for every schedule. Soundness and composition do not need this
+  sorting assumption. The examples check every binary input and live length
+  for the smaller networks and exercise the other schedules.
+* `key_filter_iff` assumes a lexical value decoder and a key encoding that
+  preserves and reflects order in one admitted comparison class. Other
+  predicates supply their SPARQL truth or error result. `Codec` supplies term
+  ordering, exact scaled numeric decoding, division and result encoding.
+  `Group.invariant` requires permutation-invariant measures. The included
+  aggregate construction proves this using canonical member order.
+* Lowering starts from the modeled algebra. Inner filters must read only
+  local bindings. The Rust eligibility analysis, parser, join reordering,
+  correlated capture, property paths, SELECT release encoding, ORDER BY,
+  slicing and full expression evaluation are outside this fragment.
+
+## Axiom audit
+
+No project axioms are declared. The build prints the following dependencies
+with `#print axioms` (names prefixed by `Sparql.`).
+
+| Theorems | Output |
+| --- | --- |
+| `Network.sound` | `[propext, Quot.sound]` |
+| `match_iff`, `indexed_iff`, `pair_iff`, `graphScan_iff`, `Unary.check_iff`, `Binary.check_iff`, `key_filter_iff`, `absence`, `composition`, `ask_composition`, `Query.lowering`, `Query.checked_answer` | `[propext, Classical.choice, Quot.sound]` |

@@ -70,6 +70,11 @@ class QueryProfiles(unittest.TestCase):
             self.assertIn("--include-ignored", cmd)
             self.assertIn("--test-threads=1", cmd)
 
+    def test_hosted_checks_program_wiring_and_ground_ask(self):
+        self.assertIn((["python3", "bench/zk-paper/assurance/run.py", "checks", "--wiring"], ROOT),
+                      profile.steps(ROOT, "hosted"))
+        self.assertIn("scan_ground_ask_requires_a_live_empty_mapping", profile.ROWS_CONTRACTS)
+
     def test_dependency_alias_audit_follows_committed_manifest_loading(self):
         for mode in ("hosted", "full"):
             commands = profile.steps(ROOT, mode)
