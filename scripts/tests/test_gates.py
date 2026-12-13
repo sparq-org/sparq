@@ -669,15 +669,12 @@ class MainSmokeTest(unittest.TestCase):
             self.assertEqual(rc, 0)
 
 
-# File-based imports need the same sibling-module path as direct script execution.
-with patch.object(sys, "path", [str(REPO_ROOT / "scripts"), *sys.path]):
-    from lib import ratchet
-
-    coverage = _load("coverage_gate", "coverage-gate.py")
-    mutants = _load("mutants_gate", "mutants-gate.py")
-    presence = _load("coverage_presence", "coverage-presence.py")
-    unsafe = _load("unsafe_gate", "unsafe-gate.py")
-    perf_gate = _load("perf_gate", "perf-gate.py")
+coverage = _load("coverage_gate", "coverage-gate.py")
+mutants = _load("mutants_gate", "mutants-gate.py")
+presence = _load("coverage_presence", "coverage-presence.py")
+unsafe = _load("unsafe_gate", "unsafe-gate.py")
+perf_gate = _load("perf_gate", "perf-gate.py")
+ratchet = coverage.ratchet
 
 
 class RatchetGateTest(unittest.TestCase):
@@ -807,13 +804,26 @@ class RatchetGateTest(unittest.TestCase):
         self.assertEqual((entry["floor"], entry["nightly_floor"]), (80, 85))
         self.assertIn("84.90% < floor 85", self.run_cli(coverage, "--check", *args,
                                                        str(summary), expected=1))
+        # The first seed omits 'other'. Only the second lowers the nightly floor.
+        first = self.root / "first.json"
+        first.write_bytes(Path(self.base).read_bytes())
         self.run_cli(coverage, "--seed", "--allow-lower", *args, str(summary))
         self.run_cli(coverage, "--check", *args, str(summary))
         old = self.root / "old.json"
         old.write_text(json.dumps(original))
-        output = self.run_cli(coverage, "--check-monotonic", *args, "--base-file", str(old), expected=1)
-        self.assertIn("LOWERED  sparq-core.nightly_floor floor 85 -> 82", output)
-        self.assertIn("DROPPED  other", output)
+        dropped = "DROPPED  other"
+        lowered = "LOWERED  sparq-core.nightly_floor floor 85 -> 82"
+        for before, after, diagnostics in [
+            (old, first, [dropped]),
+            (first, self.base, [lowered]),
+            (old, self.base, [dropped, lowered]),
+            (first, first, []),
+        ]:
+            with self.subTest(diagnostics=diagnostics):
+                output = self.run_cli(coverage, "--check-monotonic", "--base-file", str(before),
+                                      "--floor", str(after), expected=1 if diagnostics else 0)
+                for message in (dropped, lowered):
+                    self.assertEqual(message in output, message in diagnostics, output)
 
     def test_mutant_partial_run_carries_unmeasured_ceilings(self):
         # Supply the nearest shard identity so no ancestor can provide one.

@@ -125,27 +125,43 @@ class GateEntryPointTest(unittest.TestCase):
         for gate in self.SMOKE_FLAGS:
             shutil.copyfile(SCRIPTS / f"{gate}.py", self.shared / "scripts" / f"{gate}.py")
 
+    def run_python(self, *args, env=None, expected=0):
+        result = subprocess.run([sys.executable, *args], cwd=self.shared, env=env,
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
+        return result.stdout
+
     def test_script_and_module_imports_in_fresh_interpreters(self):
         foreign = self.local / "lib"
         foreign.mkdir()
         (foreign / "__init__.py").touch()
-        env = dict(os.environ, PYTHONPATH=str(self.local))
+        # Give -m its package root even when the caller sets PYTHONSAFEPATH.
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(self.local), str(self.shared)]))
         for gate, flag in self.SMOKE_FLAGS.items():
-            for entry in [[f"scripts/{gate}.py"], ["-m", f"scripts.{gate}"]]:
+            script = f"scripts/{gate}.py"
+            for entry in [[script], ["-I", script], ["-m", f"scripts.{gate}"]]:
                 with self.subTest(entry=entry):
-                    result = subprocess.run(
-                        [sys.executable, *entry, flag], cwd=self.shared, env=env,
-                        capture_output=True, text=True)
-                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.run_python(*entry, flag, env=env)
+
+    def test_file_import_preserves_search_path(self):
+        # A separate process per gate keeps an earlier import from supplying lib.
+        probe = """\
+import importlib.util
+import sys
+before = sys.path.copy()
+spec = importlib.util.spec_from_file_location("gate", sys.argv[1])
+spec.loader.exec_module(importlib.util.module_from_spec(spec))
+assert sys.path == before, sys.path
+"""
+        for gate in self.SMOKE_FLAGS:
+            with self.subTest(gate=gate):
+                self.run_python("-I", "-c", probe, f"scripts/{gate}.py")
 
     def run_link(self, gate, *args, expected=0):
         script = self.local / "scripts" / f"{gate}.py"
         script.symlink_to(self.shared / "scripts" / script.name)
         # The working directory and the library both point away from the invoking tree.
-        result = subprocess.run([sys.executable, script, *args], cwd=self.shared,
-                                capture_output=True, text=True)
-        self.assertEqual(result.returncode, expected, result.stderr + result.stdout)
-        return result.stdout
+        return self.run_python("-I", script, *args, expected=expected)
 
     def test_symlinked_presence_checks_the_local_floor(self):
         crate = self.local / "crates/sample"

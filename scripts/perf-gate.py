@@ -120,7 +120,12 @@ import sys
 if __spec__ and __spec__.parent:
     from .lib import ratchet
 else:
-    from lib import ratchet
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
 
 # Default committed ratchet location (source-of-record floor per deterministic metric).
 DEFAULT_BASELINE = ratchet.baseline_path(__file__, "perf-baseline.json")

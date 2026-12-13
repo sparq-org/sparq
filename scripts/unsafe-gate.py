@@ -62,7 +62,12 @@ import sys
 if __spec__ and __spec__.parent:
     from .lib import ratchet
 else:
-    from lib import ratchet
+    # Isolated interpreters and file loaders can omit the script directory.
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        from lib import ratchet
+    finally:
+        sys.path.pop(0)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SNAPSHOT = os.path.abspath(ratchet.baseline_path(__file__, "unsafe-snapshot.json"))
