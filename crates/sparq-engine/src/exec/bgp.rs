@@ -785,11 +785,7 @@ pub(super) fn eval_bgp_from<const MIXED: bool>(
             .as_ref()
             .is_some_and(|table| split_input_keys(patterns, table))
     {
-        let store_for = |i| match alternate {
-            Some((index, store)) if index == i => store,
-            _ => graph.store(),
-        };
-        let bindings = eval_bgp_wcoj(graph, &rewritten, store_for, input.as_ref(), &constraints)?;
+        let bindings = eval_bgp_wcoj(graph, &rewritten, alternate, input.as_ref(), &constraints, usize::MAX)?;
         // The key trie is a semijoin. Restore multiplicity, unbound cells
         // and the columns that were private to the input.
         return Ok(match input {

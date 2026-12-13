@@ -157,8 +157,7 @@ impl Subtree {
         stored: Option<&TrashEntry>,
         mut meta: impl FnMut(&str) -> Result<Option<ResourceMeta>, SparqError>,
         mut children: impl FnMut(&str) -> Result<Vec<String>, SparqError>,
-        version_members: impl Iterator<Item = &'a str>,
-        mut version: impl FnMut(&str) -> Result<Option<VersionEntry>, SparqError>,
+        versions: impl Iterator<Item = &'a VersionEntry>,
     ) -> Result<Plan, SparqError> {
         let conflict = || SparqError::Backend("Conflict: trash subtree changed".into());
         let trash = op == SubtreeOp::Trash;
@@ -282,20 +281,18 @@ impl Subtree {
         if !expected.is_empty() {
             return Err(conflict());
         }
-        // Select by version directory, as for a single-resource move. Read only
-        // matching states. Never merge history belonging to a different lifetime.
-        for key in version_members {
-            let Some(slash) = key.rfind('/') else {
+        // Match by directory, as for a single-resource move. Never merge
+        // history belonging to a different lifetime.
+        for entry in versions {
+            let Some(slash) = entry.member.rfind('/') else {
                 continue;
             };
-            let dir = &key[..=slash];
-            if destinations.contains(dir) && version(key)?.is_some() {
+            let dir = &entry.member[..=slash];
+            if destinations.contains(dir) {
                 return Err(conflict());
             }
             if let Some(to) = dirs.get(dir) {
-                if let Some(entry) = version(key)? {
-                    plan.versions.push((entry, (*to).clone()));
-                }
+                plan.versions.push((entry.clone(), (*to).clone()));
             }
         }
         Ok(plan)
@@ -563,6 +560,17 @@ mod tests {
             .await
             .unwrap();
         let unrelated = store.versions(Some(FILE)).await.unwrap();
+        // A missing live record alone does not make this version directory free.
+        let current = store.sparq.get_meta(FILE).await.unwrap();
+        store.sparq.delete_meta(FILE).await.unwrap();
+        let before = store.versions(None).await.unwrap();
+        assert!(matches!(
+            store.change_subtree(&tree, SubtreeOp::Restore).await,
+            Err(ServerError::Conflict(_))
+        ));
+        assert_eq!(store.versions(None).await.unwrap(), before);
+        assert!(!store.exists(DIR).await.unwrap());
+        store.sparq.put_meta(FILE, current).await.unwrap();
         store.purge_trash(tree.member()).await.unwrap();
         assert!(!store.exists(&private_legacy).await.unwrap());
         assert_eq!(store.versions(None).await.unwrap(), unrelated);

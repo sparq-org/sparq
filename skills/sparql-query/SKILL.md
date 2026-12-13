@@ -811,21 +811,21 @@ SPARQL Update `USING` identity behavior.
   (a vendored) `spargebra` with `sparql-12` + `sep-0006`.
 - **Only SELECT/ASK** go through `query`/`query_json`/`count`; CONSTRUCT/DESCRIBE have their own
   functions, and a form mismatch is a clean `Err` (e.g. `ask()` on a SELECT).
-- **Numeric FILTER comparisons are VALUE-EXACT, incl. high-precision `xsd:decimal`** (`sq-lr2ii`).
-  A single-pattern `?v OP const` numeric FILTER is normally pushed into the scan and decided via the
-  O(1) f64 `numerics` cache (`extract_sargable`). Because an f64 cannot represent a decimal with
-  `> 15` significant digits exactly (e.g. `"1.000000000000000001"^^xsd:decimal` shares the f64 `1.0`
-  with the integer `1`), that fast path is **declined** whenever the graph holds such a decimal
-  or any valid integer/decimal literal missing from the numeric cache
-  (`Graph::has_high_precision_decimal`), OR the constant itself has `> 15` significant digits — the
-  comparison then falls back to the exact evaluator (`=`/`<`/`>`/`<=`/`>=` decided by exact decimal
-  string arithmetic, matching the `BIND((?v = c) AS ?b)` expression path). The decline is
-  graph-wide/conservative: a graph carrying one high-precision decimal or uncached exact numeric skips the
-  numeric-pushdown optimisation for all its numeric FILTERs, never the wrong answer.
-  Forks inherit the safety verdict and scanned dictionary watermark. After a write
-  to a graph proved safe, this gate checks only appended IDs and memoizes the
-  result for the next numeric FILTER. A newly inserted uncached exact value still
-  disables pushdown, including through UPDATE and transactions.
+- **Integer and decimal EBV and comparisons** preserve the distinction between zero
+  and nonzero values. In FILTER and BIND, a tiny positive decimal satisfies
+  `?v > 0` and `?v > 0.0`. With an `xsd:float` or `xsd:double` operand, promotion
+  can round the decimal to zero, making `?v > 0e0` false.
+  A single-pattern `?v OP const` numeric FILTER normally uses the floating-point cache.
+  Stored terms, locally computed terms and decimal constants share the
+  [cache admission rules](../data-formats/SKILL.md#literal-validity-and-cache-eligibility).
+  A nonzero decimal that rounds to zero or a subnormal, or a decimal with more
+  than `f64::DIGITS` significant digits, bypasses the cache. Comparisons against
+  another decimal or an integer use the exact value. Literal zero remains eligible.
+  If `Graph::has_decimal_needing_exact_comparison()` finds any uncached valid
+  integer or decimal, numeric FILTER pushdown is disabled across that graph.
+  The verdict follows forks, UPDATE and transactions. The optional value join
+  can still use rounded images to find candidates because FILTER rechecks them.
+
 - **`SELECT *`** never exposes blank-node "variables" (`_:x` in a pattern is an existential var).
 - **Non-deterministic builtins** (`sq-98w7z.1`) — `NOW()` is **query-constant** per SPARQL 1.1
   §17.4.5.1: every evaluation within one execution (across rows, parallel workers, `EXISTS`
@@ -991,6 +991,18 @@ SPARQL Update `USING` identity behavior.
   decode kernel's output — M4 Phase 3 `sq-pntvh.3`), and a selection/gather kernel
   (`DataChunk::apply_selection`). When off, zero columnar code compiles and the default native + wasm
   builds are byte-identical (no new dependencies; no `unsafe`).
+  Decoding validates uncached integers and decimals without filling the cache.
+  `select_decoded` compares only the rounded `f64` images, so a positive decimal
+  can tie with zero. Use `chunk.select_numeric(&graph, column, VecCmp::Gt(0.0))`
+  to resolve ties against the original IDs. For integer and decimal cells,
+  `select_numeric` uses the exact integer value of an integral `f64` threshold,
+  even when its shortest spelling changes the last digits. Fractional thresholds
+  normally use the shortest decimal spelling, so `VecCmp::Eq(0.1)` matches the
+  decimal `0.1`. If `sparq_core::decimal_needs_exact_comparison` flags the
+  spelling for excess precision or a subnormal value, the kernel uses the
+  exact `f64` value.
+  For example, `VecCmp::Eq(1_700_000_000.0 + 1.0 / 256.0)` matches the
+  decimal `1700000000.00390625`.
   **`query`/`query_json`/etc. return identical results whether the feature is on or off** — the same
   bindings/rows in the same order (byte-identical for the serialising entry points such as
   `query_json`; `query` returns a structured result, so the equality is over its rows, not bytes).
@@ -1192,8 +1204,14 @@ SPARQL Update `USING` identity behavior.
 - **ASK / LIMIT first-solutions early exit through joins** is a DEFAULT-ON, semantics-preserving
   optimisation (bead `sq-7d3dj.30.8`; research/sp2bench-complex-shape-deficit.md §5). `ASK` is
   evaluated under an implicit `LIMIT 1`, and any `LIMIT k` (no ORDER BY / DISTINCT / aggregation
-  above it) now stops early for JOIN shapes, not just single-pattern scans: a conjunctive BGP (+
-  FILTERs) is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
+  above it) can stop early for several join shapes. For a standalone cyclic basic graph
+  pattern such as `ASK { ?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x }`, Leapfrog
+  Triejoin builds the input tries and stops at the first complete solution. A top-level
+  LIMIT with a plain projection counts OFFSET rows toward the prefix. The engine checks
+  the prefix at its full width before slicing and projection. A cyclic pattern under
+  another operator, in a subquery, with FILTERs or with triple terms keeps its ordinary
+  plan. The same applies when recording a trace. An acyclic BGP with optional FILTERs
+  is driven in growing **seed-scan blocks** (1024 → 64 k → rest) through the same greedy
   binary join chain, counting a row toward the cap only after **every** residual FILTER has passed
   (a first candidate eliminated by a late FILTER never fires the exit); `UNION` evaluates its left
   branch first and skips the right when the cap is already met. `OPTIONAL` caps its left side
@@ -1220,7 +1238,7 @@ SPARQL Update `USING` identity behavior.
   ASK can drop `ORDER BY` and `DISTINCT` along the top modifier chain. It keeps them below
   a slice because `DISTINCT` under `OFFSET` changes the visible count. It preserves aggregation
   and HAVING because an empty-group aggregate can still yield a solution.
-  The capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
+  The recursive capped evaluator declines cyclic BGPs, triple-term decompositions, MINUS, GRAPH and bare
   FILTERs over non-conjunctive groups. It does not cap a property path directly. On the right
   of OPTIONAL, SIP can seed a non-nullable path such as `?s :p+ ?x` from a shared IRI `?s`.
   It declines that substitution for `?s :p* ?x` because the path admits a zero-length match.

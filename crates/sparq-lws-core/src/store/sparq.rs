@@ -1099,8 +1099,7 @@ impl SparqClient for InMemorySparqClient {
             index.trash.get(tree.member()),
             |key| Ok(index.meta.get(key).cloned()),
             |key| Ok(index.children.get(key).cloned().unwrap_or_default()),
-            index.versions.keys().map(String::as_str),
-            |key| Ok(index.versions.get(key).cloned()),
+            index.versions.values(),
         )?;
         // Nothing fallible after validation. Each destination consumes exactly
         // the ordinary content slot its source releases, even at the ceiling.
