@@ -717,11 +717,13 @@ impl Compiler {
         // the caller snapshots and restores it around the whole body.
         let mut naf = naf;
         for (i, t) in atom.iter().enumerate() {
-            // Rigid at any depth. Do not allocate a wildcard for a binder,
-            // or invent an id that could collide with a caller's data.
+            // A rigid binder has no id. Still lower positive triple terms so
+            // their other components bind variables and undergo shape checks.
             if super::mentions_var(t, &super::quoted_universal) {
                 impossible = true;
-                continue;
+                if naf.is_some() || !matches!(t, Term::Triple(_)) {
+                    continue;
+                }
             }
             match t {
                 Term::Var(v) => {
@@ -830,6 +832,8 @@ impl Compiler {
                 _ => {}
             }
             comps[i] = match t {
+                // The enclosing pattern is impossible. No unpack will run.
+                Term::Var(v) if super::quoted_universal(v) => continue,
                 Term::Var(v) => {
                     let s = ctx.slot(v);
                     if ctx.bound.contains(&s) {
@@ -898,10 +902,9 @@ impl Compiler {
                             .into(),
                     );
                 };
-                let keys = super::atom_keys(atom);
                 let empty = super::Binding::new();
                 let proved = implications.iter().any(|fact| {
-                    super::unify(atom, &keys, fact, &empty, run).is_some_and(|b| {
+                    super::match_implication(atom, fact, &empty, run, |b| {
                         super::independent_firing(&b, &us, super::serialize::UNIVERSAL_VAR)
                     })
                 });

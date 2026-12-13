@@ -314,6 +314,10 @@ fn w3c_query(src: &str, want: &[[Term; 3]]) {
     assert!(sparq_reason::reason_n3_query_terms("", &query)
         .unwrap()
         .is_empty());
+    // Keep the candidate rule in the query. It cannot supply its own evidence.
+    assert!(sparq_reason::reason_n3_query_terms("", src)
+        .unwrap()
+        .is_empty());
 }
 
 fn w3c_success() -> [Term; 3] {
@@ -331,11 +335,17 @@ fn w3c_simple_for_all_premise() {
 }
 
 #[cfg(feature = "compiled-rules")]
-fn check_compiled_implication(src: &str, ns: &str, marker: [&str; 3], expected: bool) {
+fn check_compiled_implication(
+    src: &str,
+    ns: &str,
+    marker: [&str; 3],
+    expected: bool,
+    rule_count: usize,
+) {
     use sparq_reason::n3::compiled::{compile, eval};
     let rules = compile(src).unwrap();
     assert_eq!(rules.n_facts(), 0);
-    assert_eq!(rules.n_rules(), 2);
+    assert_eq!(rules.n_rules(), rule_count);
     let mut dict = sparq_core::dict::Dict::new();
     let got = eval(&mut dict, &[], &rules).unwrap();
     let ids = marker.map(|v| dict.intern_iri(&format!("{ns}{v}")));
@@ -368,6 +378,7 @@ fn w3c_nested_universals() {
             "http://example.org#",
             ["test", "was", "successful"],
             !want.is_empty(),
+            2,
         );
         let echoed = reason_n3_pass_all(src, RuleVars::N3).unwrap();
         assert_eq!(
@@ -549,7 +560,7 @@ fn quantified_implications_require_independent_variables_across_both_sides() {
         #[cfg(feature = "compiled-rules")]
         {
             let src = format!("@prefix : <{EX}>. {data} {{ {premise} }} => {{ :hit :by :rule }}.");
-            check_compiled_implication(&src, EX, ["hit", "by", "rule"], expected);
+            check_compiled_implication(&src, EX, ["hit", "by", "rule"], expected, 2);
         }
     }
     for (data, expected) in [
@@ -563,6 +574,179 @@ fn quantified_implications_require_independent_variables_across_both_sides() {
     ] {
         query_parity(data, "@forAll :x. { :x :p :b } => { :x :q :b }", expected);
     }
+}
+
+#[test]
+fn implication_pairings_survive_later_constraints_in_either_order() {
+    for left in ["?z :p :b. ?w :p :b", "?w :p :b. ?z :p :b"] {
+        for (right, premise) in [
+            // The right side requires :x to match ?w.
+            (
+                "?w",
+                "@forAll :x, :y. { :x :p :b. :y :p :b } => { :x :q :b }",
+            ),
+            // Both pairings match the right side, but ?v aliases :x in one.
+            ("?z", "@forAll :x. { :x :p :b. ?u :p :b } => { ?v :q :b }"),
+        ] {
+            let data = format!("{{ {left} }} => {{ {right} :q :b }}.");
+            let src = format!("@prefix : <{EX}>. {data} {{ {premise} }} => {{ :hit :by :rule }}.");
+            query_parity(&data, premise, true);
+            // A missed match would make negation derive a false positive.
+            let negation = "{ ?g log:notIncludes { :hit :by :rule } } => { :bad :is :true }.";
+            let query = format!("@prefix : <{EX}>. {negation}");
+            assert!(sparq_reason::reason_n3_query_terms(&src, &query)
+                .unwrap()
+                .is_empty());
+            let doc = format!("{src} {negation}");
+            let want = [[iri("hit"), iri("by"), iri("rule")]];
+            assert_eq!(reason_n3_terms(&doc, None).unwrap().facts, want);
+            assert_eq!(
+                sparq_reason::MaterializedN3Graph::new(&doc, &[])
+                    .unwrap()
+                    .closure(),
+                want
+            );
+            #[cfg(feature = "compiled-rules")]
+            check_compiled_implication(&doc, EX, ["hit", "by", "rule"], true, 3);
+        }
+    }
+}
+
+#[test]
+fn implication_projects_every_binding_and_joins_on_each() {
+    for (rule, pattern) in [
+        (
+            "{ ?z :p :a. ?z :p :c } => { ?z :q :b }",
+            "{ :x :p ?u. :x :p ?v } => { :x :q :b }",
+        ),
+        (
+            "{ ?z :q :b } => { ?z :p :a. ?z :p :c }",
+            "{ :x :q :b } => { :x :p ?u. :x :p ?v }",
+        ),
+        (
+            "{ :s :says { ?z :p :a. ?z :p :c } } => { ?z :q :b }",
+            "{ :s :says { :x :p ?u. :x :p ?v } } => { :x :q :b }",
+        ),
+    ] {
+        let data = format!("@prefix : <{EX}>. {rule}.");
+        let premise = format!("@forAll :x. {pattern}");
+        let query = format!("@prefix : <{EX}>. {{ {premise} }} => {{ ?u :pairs ?v }}.");
+        let src = format!("{data} {query}");
+        for rows in [
+            sparq_reason::reason_n3_query_terms(&data, &query).unwrap(),
+            reason_n3_terms(&src, None).unwrap().derived,
+            sparq_reason::MaterializedN3Graph::new(&src, &[])
+                .unwrap()
+                .closure(),
+        ] {
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert!(has(&rows, "a", "pairs", "c") && has(&rows, "c", "pairs", "a"));
+        }
+        // A later join first sees :c in a delta. It must still be eligible to seed.
+        let more = format!("{data} :start :is :on. {{ :start :is :on }} => {{ :c :is :chosen }}.");
+        query_parity(&more, &format!("{premise}. ?u :is :chosen"), true);
+    }
+}
+
+#[test]
+fn implication_search_charges_each_match_and_shares_one_step_budget() {
+    use sparq_reason::{reason_n3_terms_with_limits, ClosureLimits, NegationCycles};
+    let src = format!(
+        "@prefix : <{EX}>.
+         {{ ?z :p :a. ?z :p :b }} => {{ ?z :q :b }}.
+         {{ @forAll :x. {{ :x :p ?u. :x :p ?v }} => {{ :x :q :b }} }} => {{ :s :saw ?u }}."
+    );
+    let run = |rows| {
+        let mut limits = ClosureLimits::default();
+        limits.max_join_rows = rows;
+        reason_n3_terms_with_limits(&src, None, None, NegationCycles::Reject, limits)
+    };
+    // Two matches and two firings.
+    assert!(run(3).err().unwrap().contains("max_join_rows"));
+    assert_eq!(run(4).unwrap().derived.len(), 2);
+
+    // Every left-side permutation is consistent, but none can match the right.
+    // Exhaustion must not allow a negation to infer absence.
+    let left: String = (0..10).map(|i| format!("?z :p :a{i}. ")).collect();
+    let pattern: String = (0..10).map(|i| format!(":x :p ?v{i}. ")).collect();
+    let doc = format!(
+        "@prefix : <{EX}>.
+         {{ {left} }} => {{ ?z :q :b }}.
+         {{ @forAll :x. {{ {pattern} }} => {{ :x :q :c }} }} => {{ :test :has :match }}.
+         {{ ?g log:notIncludes {{ :test :has :match }} }} => {{ :hit :by :rule }}."
+    );
+    let cut = "formula unification exhausted its step budget";
+    assert!(reason_n3_terms(&doc, None).err().unwrap().contains(cut));
+    #[cfg(feature = "compiled-rules")]
+    assert!(sparq_reason::n3::compiled::compile(&doc)
+        .unwrap_err()
+        .contains(cut));
+}
+
+#[test]
+fn derived_implication_is_a_fact_but_cannot_prove_a_quantified_implication() {
+    let rule = "{ ?z :p :b } => { ?z :q :b }";
+    let data = format!(":flag :is :on. {{ :flag :is :on }} => {{ {rule} }}.");
+    let premise = "@forAll :x. { :x :p :b } => { :x :q :b }";
+    query_parity(&data, "?s log:implies ?o", true);
+    query_parity(&data, premise, false);
+    query_parity(&format!("{rule}."), premise, true);
+}
+
+#[cfg(feature = "explain")]
+#[test]
+fn implication_proof_names_the_asserted_statement_until_retracted() {
+    use sparq_reason::n3::serialize::statement_keys;
+    use sparq_reason::{why_n3_document, MaterializedN3Graph, ProofTree};
+
+    let check = |tree: ProofTree, support: &[Term; 3], rule: &str| {
+        let [leaf, root] = tree.nodes() else {
+            panic!("{tree:?}")
+        };
+        assert_eq!(leaf.rule, "asserted");
+        assert_eq!(leaf.key, statement_keys(support));
+        assert!(leaf.premises.is_empty());
+        assert_eq!(root.rule, rule);
+        assert_eq!(root.premises, [0]);
+    };
+    let src = include_str!("fixtures/quantification/nested_universal.n3");
+    let candidate = parser::parse(src).unwrap().rules.remove(0);
+    let support = [
+        Term::Formula(candidate.premise),
+        Term::Iri(parser::LOG_IMPLIES.into()),
+        Term::Formula(candidate.conclusion),
+    ];
+    let marker = w3c_success();
+    check(
+        why_n3_document(src, &marker, Default::default())
+            .unwrap()
+            .unwrap(),
+        &support,
+        "n3-rule-1",
+    );
+
+    // The matching pattern lists the statements in the opposite order.
+    let rules = format!(
+        "@prefix : <{EX}>. {{ @forAll :x. {{ :x :p :b. :a :is :on }} => {{ :x :q :b }} }} => {{ :hit :by :rule }}."
+    );
+    let z = Term::Var("z".into());
+    let support = [
+        Term::Formula(vec![
+            [iri("a"), iri("is"), iri("on")],
+            [z.clone(), iri("p"), iri("b")],
+        ]),
+        Term::Iri(parser::LOG_IMPLIES.into()),
+        Term::Formula(vec![[z, iri("q"), iri("b")]]),
+    ];
+    let marker = [iri("hit"), iri("by"), iri("rule")];
+    let mut graph = MaterializedN3Graph::new(&rules, &[]).unwrap();
+    assert!(graph.why(&marker).is_none());
+    graph.insert(std::slice::from_ref(&support));
+    assert!(graph.contains(&marker));
+    check(graph.why(&marker).unwrap(), &support, "n3-rule-0");
+    graph.delete(&[support]);
+    assert!(!graph.contains(&marker));
+    assert!(graph.why(&marker).is_none());
 }
 
 #[test]
@@ -662,6 +846,40 @@ fn incremental_rigid_guard_survives_insert_and_delete() {
         let premise = format!("?scope log:{op} {{ @forAll :x. :x :p :a }}");
         query_parity(":c :p :a.", &premise, op == "notIncludes");
     }
+}
+
+#[cfg(feature = "compiled-rules")]
+#[test]
+fn rigid_triple_component_preserves_ordinary_head_bindings() {
+    use sparq_reason::n3::compiled::{compile, eval};
+    for (binder, subject, expected) in [("@forAll :x.", ":x", false), ("", "?x", true)] {
+        let src = format!(
+            "@prefix : <{EX}>. :a :p <<( :b :knows :c )>>.
+             {{ ?g log:includes {{ {binder} :a :p <<( {subject} :knows ?v )>> }} }} => {{ :a :saw ?v }}."
+        );
+        let marker = [iri("a"), iri("saw"), iri("c")];
+        assert_eq!(
+            reason_n3_terms(&src, None).unwrap().facts.contains(&marker),
+            expected
+        );
+        assert_eq!(
+            sparq_reason::MaterializedN3Graph::new(&src, &[])
+                .unwrap()
+                .contains(&marker),
+            expected
+        );
+        let mut dict = sparq_core::dict::Dict::new();
+        let got = eval(&mut dict, &[], &compile(&src).unwrap()).unwrap();
+        let ids = ["a", "saw", "c"].map(|v| dict.intern_iri(&format!("{EX}{v}")));
+        assert_eq!(got.contains(&ids), expected);
+        assert_eq!(got.len(), 1 + usize::from(expected));
+    }
+    // A rigid component must not mask an invalid sibling.
+    let bad = format!(
+        "@prefix : <{EX}>.
+         {{ ?g log:includes {{ @forAll :x. :a :p <<( :x 42 ?v )>> }} }} => {{ :a :saw ?v }}."
+    );
+    assert!(compile(&bad).unwrap_err().contains("predicate"));
 }
 
 #[cfg(feature = "compiled-rules")]

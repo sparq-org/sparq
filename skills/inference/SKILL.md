@@ -1144,7 +1144,12 @@ the profile.
   - the document's own parse, which is not charged: its memory is bounded by its input text. A `log:parsedAsN3` / `log:semantics` parse is charged; beyond its allowance it holds only a scratch copy of one token, or an error message quoting one, at a time (each bounded by the length of the source token), the spare capacity of its strings, vectors and maps, its fixed-size state, and the text it parses;
   - the text a resolver supplies (`log:content`, `log:semantics`), which the caller allocates before it is sized (the literal or formula built from it is refused);
   - total memory: the rows of one round are bounded only by `max_join_rows` (below), which is unbounded unless set; set it, as `max_facts`, to bound a run's memory;
-  - the steps of a formula-scope search beyond the matches it finds (each search has its own step budget, `CONTAINMENT_BUDGET`, and a search it stops is a cut), and the pairings formula unification tries (`formula_unify`: a `{ … }` pattern against a `{ … }` value), which yields at most one binding and so adds no rows. Each unification has its own step budget: `UNIFICATION_BUDGET` steps, plus a free allowance for its outermost formula match that covers a search that never backtracks and is dropped when that match ends, so it never tops up the budget. A unification that runs out does not match, and the run records a cut (`formula unification exhausted its step budget`), so a negation or aggregation that read it is refused. The unifications inside one formula-containment search share one such budget; one that runs out stops the search as a containment cut ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
+  - the steps of a formula-scope search beyond its matches (`CONTAINMENT_BUDGET`) and
+    the pairings tried during formula unification (`UNIFICATION_BUDGET`). Each unification
+    gets an additional allowance for a scan without backtracking. A quantified implication
+    shares one budget across both sides and charges each complete binding as a join row.
+    Unifications within a containment search also share a budget. Exhaustion records a cut,
+    so negation or aggregation cannot read an incomplete search ([GH #6953](https://github.com/sparq-org/sparq/issues/6953)).
 
   **Join work per round (GH #6938).** `ClosureLimits::max_join_rows` bounds the binding rows and rule firings one round may produce, counted together; each round (and each nested closure) gets it afresh. **The default is unbounded (`usize::MAX`)**: that sentinel turns the accounting off entirely, so the default never refuses. It is opt-in, like a lowered `max_facts`. Without it a premise of k unconstrained patterns over n facts builds n^k rows in one round however few facts it concludes. Every engine (text, `compiled-rules`, the incremental counting path) charges the same things: a **row** for each binding row a step that can multiply rows produces (a join atom's stored-fact matches, backward proofs and semi-naive delta seeds; `list:member` / `list:in` / `list:iterate`; each match a formula-scope search finds, for `log:includes` / `log:notIncludes` / `log:collectAllIn` / `log:forAllIn` over a written formula; the rows of store-scoped clauses such as a `log:notIncludes` body), and a **firing** for each conclusion triple a complete binding instantiates (the transitivity fast path included), new or not. Filters and functional builtins keep at most one row per input row and are not charged. The text and counting engines charge each row before storing it; the compiled hash join checks the allowance once per probed candidate and charges its output in one batch; every engine charges a rule's firings in one batch before instantiating any. Past a set allowance the call returns `Err("n3: forward closure limit exceeded: … max_join_rows …")` and records a cut. An N3 query charges its premise rows over the closure as one more round. The text and compiled engines charge the same per round on `tests/n3_join_work_limits.rs`'s fixtures (the compiled evaluator's first round of a stratum is naive, as the text engine's is); in general their schedules differ (debug builds' closing naive round, the transitivity fast path), so near a boundary they can refuse differently. The counting engine's rounds are propagation waves: past the allowance it rebuilds through the batch engine under the same limits, so it never refuses a closure the batch engine accepts, but a mutation whose wave fits is kept even when a from-scratch batch round over the new facts would not fit.
 
@@ -1182,9 +1187,15 @@ the profile.
   stored-predicate atom, including lists and triple terms, and across the two sides
   of an implication. For example, `{ ?z :p :b } => { ?z :q :b }.` proves
   `{ @forAll :x. { :x :p :b } => { :x :q :b } }`. Only asserted data rules
-  supply rule evidence. They stay out of the fact set. The incremental graph
-  evaluates quantified premises with the batch engine. The compiled store holds
-  ground ids only, so a fact pattern requiring universal evidence cannot fire.
+  supply rule evidence. Query rules and derived `log:implies` facts cannot prove
+  a quantified implication. The matcher tries statement pairings on both sides
+  under one substitution and passes each match to later joins before checking
+  independence. With `explain`, `why_n3_document` and `MaterializedN3Graph::why`
+  show the supporting assertion as a leaf, preserving its statement order.
+  The assertion stays outside ordinary fact joins and dictionary proof steps.
+  The incremental graph evaluates quantified premises with the batch engine.
+  The compiled store holds ground ids only, so a fact pattern requiring
+  universal evidence cannot fire.
   For a premise consisting of one quantified implication with a ground rule head,
   the compiler checks the rule document once.
 

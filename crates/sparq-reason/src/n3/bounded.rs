@@ -541,12 +541,13 @@ const CLOSURE_CUT: &str = "forward closure limit exceeded";
 ///   bounded by its own step budget (`CONTAINMENT_BUDGET`, through
 ///   `StepBudget::containment`), and a search it stops is a cut;
 /// * the pairings formula unification tries (a `{ … }` pattern matched against a
-///   `{ … }` value, `formula_unify` in the text engine): it returns at most one binding,
-///   so it adds no rows. Each unification has its own step budget
+///   `{ … }` value, `formula_unify` in the text engine). Ordinary unification stops
+///   at the first match. A quantified implication searches both sides together,
+///   charging each complete binding as a join row. Each unification has a step budget
 ///   (`StepBudget::unification`): `UNIFICATION_BUDGET` steps, plus a free allowance for
 ///   its outermost formula match that covers a search that never backtracks and is
-///   dropped when that match ends. Past it the terms do not unify and the run records a
-///   cut. The unifications of one formula-containment search share one such budget, and
+///   dropped when that match ends. Exhaustion stops the search and records a cut.
+///   The unifications of one formula-containment search share one such budget, and
 ///   one that runs out stops that search as a cut (GH #6953);
 /// * the document's own parse, which is not charged: its memory is bounded by its input
 ///   text. A `log:parsedAsN3` / `log:semantics` parse is charged; beyond its allowance it

@@ -1231,7 +1231,7 @@ fn prove_n3(
     let mut keyed: Vec<([String; 3], &[N3Term; 3])> =
         base.iter().map(|f| (crate::n3::serialize::statement_keys(f), f)).collect();
     keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let (facts, steps) = crate::n3::reason_n3_terms_proof(
+    let (facts, steps, asserted_rules) = crate::n3::reason_n3_terms_proof(
         rules_src,
         keyed.into_iter().map(|(_, f)| f.clone()),
         cuts,
@@ -1249,6 +1249,7 @@ fn prove_n3(
     let mut p = N3Prover {
         show,
         base,
+        asserted_rules: &asserted_rules,
         step_map,
         b,
         memo: FxHashMap::default(),
@@ -1261,6 +1262,7 @@ fn prove_n3(
 struct N3Prover<'a> {
     show: &'a dyn Fn(&[N3Term; 3]) -> [N3Term; 3],
     base: &'a FxHashSet<[N3Term; 3]>,
+    asserted_rules: &'a [[N3Term; 3]],
     step_map: FxHashMap<&'a [N3Term; 3], (usize, &'a [[N3Term; 3]])>,
     b: ProofBuilder,
     memo: FxHashMap<[N3Term; 3], u32>,
@@ -1287,7 +1289,7 @@ impl N3Prover<'_> {
         let shown = (self.show)(f);
         let rendered = crate::n3::serialize::statement_display_lossy(&shown);
         let key = crate::n3::serialize::statement_keys(&shown);
-        if self.base.contains(f) {
+        if self.base.contains(f) || self.asserted_rules.contains(f) {
             let ix = self.b.push_keyed(rendered, key, "asserted", vec![])?;
             self.memo.insert(f.clone(), ix);
             return Some(ix);

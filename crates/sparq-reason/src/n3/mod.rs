@@ -756,6 +756,8 @@ struct BwCtx<'a> {
     rules: &'a [Rule],
     /// Asserted forward rules, visible only to quantified implication patterns.
     implications: Vec<[Term; 3]>,
+    #[cfg(feature = "explain")]
+    record_rules: bool,
     base: String,
     resolver: Option<&'a Resolver>,
     visited: VisitedDocs,
@@ -857,6 +859,8 @@ impl<'a> BwCtx<'a> {
         BwCtx {
             rules,
             implications: Vec::new(),
+            #[cfg(feature = "explain")]
+            record_rules: false,
             base: String::new(),
             resolver: None,
             visited,
@@ -1846,8 +1850,8 @@ fn stratum_blanks(t: &[Term; 3], prefix: &str) -> [Term; 3] {
     [go(&t[0], prefix), go(&t[1], prefix), go(&t[2], prefix)]
 }
 
-/// TERM-level closure + full derivation steps `(conclusion, rule index, premises)` —
-/// the `explain` feature's N3 entry point ([`crate::MaterializedN3Graph::why`]).
+/// Term-level closure, derivation steps and asserted rules available as proof
+/// leaves for [`crate::MaterializedN3Graph::why`]. Only facts enter the closure.
 #[cfg(feature = "explain")]
 #[allow(clippy::type_complexity)]
 pub(crate) fn reason_n3_terms_proof(
@@ -1855,19 +1859,20 @@ pub(crate) fn reason_n3_terms_proof(
     extra: impl IntoIterator<Item = [Term; 3]>,
     cuts: &Truncation,
     runtime: Option<&RuntimeDocs>,
-) -> Result<(FxHashSet<[Term; 3]>, Vec<DerivationStep>), String> {
+) -> Result<(FxHashSet<[Term; 3]>, Vec<DerivationStep>, Vec<[Term; 3]>), String> {
     let parsed = bounded::parse_n3_rules_with_facts(src, "", extra, cuts)?;
-    let (facts, steps, _) = run_closure(
+    let mut closure = run_closure(
         parsed,
         None,
         None,
         cuts,
-        StepMode::Full,
+        StepMode::TermProof,
         NegationCycles::Reject,
         runtime,
-    )?
-    .top_level();
-    Ok((facts.all, steps))
+    )?;
+    let asserted = std::mem::take(&mut closure.asserted_rules);
+    let (facts, steps, _) = closure.top_level();
+    Ok((facts.all, steps, asserted))
 }
 
 /// Term-level closure result — what [`reason_n3_terms`] returns. Unlike
@@ -2031,6 +2036,9 @@ enum StepMode {
     Conclusions,
     /// Full [`ProofStep`] data ([`reason_n3_proof`]).
     Full,
+    /// Term-level explanations can also name formula-valued rule premises.
+    #[cfg(feature = "explain")]
+    TermProof,
 }
 
 /// One document's closure, as [`run_closure`] hands it to its caller.
@@ -2045,6 +2053,8 @@ struct Closure {
     /// The derivation steps `(conclusion, rule index, supporting premises)` in derivation
     /// order (as much of them as the [`StepMode`] asks for).
     steps: Vec<DerivationStep>,
+    #[cfg(feature = "explain")]
+    asserted_rules: Vec<[Term; 3]>,
     /// The stratification diagnostic of a negation cycle evaluated under
     /// [`NegationCycles::FailClosed`] or [`NegationCycles::SinglePass`].
     warning: Option<String>,
@@ -2172,6 +2182,11 @@ fn run_closure_in(
     let mut facts = FactIndex::from_iter(facts0);
     let mut bw = BwCtx::new(&backward_rules, truncated.clone(), visited);
     bw.implications = implications;
+    #[cfg(feature = "explain")]
+    {
+        bw.record_rules = mode == StepMode::TermProof;
+    }
+    let record_premises = !matches!(mode, StepMode::None | StepMode::Conclusions);
     bw.cycles = cycles;
     bw.base = base;
     bw.resolver = resolver;
@@ -2209,8 +2224,14 @@ fn run_closure_in(
     let rule_meta: Vec<(Vec<usize>, bool)> = rules
         .iter()
         .map(|r| {
-            let joins: Vec<usize> =
-                r.premise.iter().enumerate().filter(|(_, p)| is_join_atom(p)).map(|(i, _)| i).collect();
+            // The asserted rule set is fixed. Only fact joins can seed a delta.
+            let joins: Vec<usize> = r
+                .premise
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| is_join_atom(p) && !quantified_implication(p))
+                .map(|(i, _)| i)
+                .collect();
             let needs_bw = joins.iter().any(|&k| match &r.premise[k][1] {
                 Term::Iri(i) => bw_any_var_pred || bw_concl_preds.contains(i.as_str()),
                 _ => !backward_rules.is_empty(),
@@ -2394,7 +2415,7 @@ fn run_closure_in(
                             for z in zs {
                                 let g = [f[0].clone(), st.pred.clone(), z.clone()];
                                 if !facts.contains(&g) {
-                                    let prem = if mode == StepMode::Full {
+                                    let prem = if record_premises {
                                         vec![f.clone(), [f[2].clone(), st.pred.clone(), z.clone()]]
                                     } else {
                                         Vec::new()
@@ -2413,7 +2434,7 @@ fn run_closure_in(
                                 for x in xs {
                                     let g = [x.clone(), st.pred.clone(), f[2].clone()];
                                     if !facts.contains(&g) {
-                                        let prem = if mode == StepMode::Full {
+                                        let prem = if record_premises {
                                             vec![
                                                 [x.clone(), st.pred.clone(), f[0].clone()],
                                                 f.clone(),
@@ -2485,23 +2506,10 @@ fn run_closure_in(
                             if !facts.contains(&g)
                                 && bw.settle(bounded::generated(&bw.truncated, &g))
                             {
-                                // The supporting facts: premise patterns instantiated under b that
-                                // are actual facts (excludes builtins / list structure).
-                                let prem: Vec<[Term; 3]> = if mode == StepMode::Full {
-                                    rule.premise
-                                        .iter()
-                                        .filter_map(|p| match universals {
-                                            // The lookup key uses this store's emission
-                                            // boundary, including any escaped free names.
-                                            None => {
-                                                ground_triple(p, b, &bw.truncated, escape)
-                                            }
-                                            // The stored facts a premise universal was
-                                            // proved from mention a store universal.
-                                            Some(_) => premise_instance(p, b, &bw.truncated, escape),
-                                        })
-                                        .filter(|t| facts.contains(t))
-                                        .collect()
+                                let prem = if record_premises {
+                                    supporting_premises(
+                                        rule, b, universals.is_some(), &facts, &bw, escape,
+                                    )
                                 } else {
                                     Vec::new()
                                 };
@@ -2523,7 +2531,7 @@ fn run_closure_in(
                 // distinct (rule, conclusion-binding) firing, numbered in the canonical order
                 // of this round's new firings so a label never depends on hash-set traversal
                 // order (GH #6749).
-                let tie_break = mode == StepMode::Full;
+                let tie_break = record_premises;
                 let firings = canonical_new_firings(
                     bindings,
                     concl_vars,
@@ -2565,7 +2573,7 @@ fn run_closure_in(
             // `facts.insert` see is untouched — it decides which derivation `why()` names and
             // nothing else (GH #6844). Doing it here, once over the round, covers every
             // producer; collapsing one rule's bindings by firing key cannot.
-            if mode == StepMode::Full && produced.len() > 1 {
+            if record_premises && produced.len() > 1 {
                 let mut slot: FxHashMap<[Term; 3], usize> = FxHashMap::default();
                 for i in 0..produced.len() {
                     match slot.get(&produced[i].0) {
@@ -2655,6 +2663,8 @@ fn run_closure_in(
     Ok(Closure {
         facts,
         steps,
+        #[cfg(feature = "explain")]
+        asserted_rules: bw.implications,
         warning: strata.warning,
     })
 }
@@ -2885,6 +2895,10 @@ fn reachable_lists<'a>(t: &'a Term, out: &mut Vec<&'a Term>) {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct Binding {
     map: HashMap<Rc<str>, Term>,
+    /// Indices into BwCtx::implications in premise order. Delta seeding
+    /// skips these atoms, so their relative order never changes.
+    #[cfg(feature = "explain")]
+    rule_support: Vec<usize>,
 }
 
 impl Binding {
@@ -3461,18 +3475,13 @@ fn match_premise_admitted(
                 .collect();
         } else if let Some(op) = builtin(&pat[1]) {
             bindings.retain(|b| bw.settle(eval_builtin(op, &pat[0], &pat[2], b, &bw.truncated)));
+        } else if quantified_implication(pat) {
+            bindings = join_implications(pat, &bindings, bw);
         } else {
             // Join atom: selective FactIndex lookup (no full scan) for each current binding,
             // PLUS goal-directed resolution against the backward (`<=`) rules.
             let mut next = Vec::new();
             let keys = atom_keys(pat);
-            // A rule statement is evidence for a quantified implication, but
-            // never an ordinary fact (in particular, never a wildcard answer).
-            let rules = if !bw.implications.is_empty() && quantified_implication(pat) {
-                &bw.implications[..]
-            } else {
-                &[]
-            };
             for b in &bindings {
                 let run = &bw.truncated;
                 let (Some(s_a), Some(p_a), Some(o_a)) = (
@@ -3506,7 +3515,7 @@ fn match_premise_admitted(
                     }
                 }
                 let cands = facts.candidates(&s_a, &p_a, &o_a);
-                for fact in cands.iter().chain(rules) {
+                for fact in &cands {
                     if let Some(nb) = unify(pat, &keys, fact, b, &bw.truncated) {
                         // Each row is charged before it is kept ([`bounded::JoinWork`]).
                         if !bw.work.charge(1, run) {
@@ -4424,7 +4433,7 @@ fn unify(
             (Term::Var(v), Some((name, cell))) => Some(unify_var_in(v, &f[i], &mut nb, || {
                 Rc::clone(cell.get_or_init(|| Rc::from(*name)))
             })),
-            _ => unify_term_in(&pat[i], &f[i], &mut nb, &mut steps),
+            _ => FormulaMatch::First(&mut steps).term(&pat[i], &f[i], &mut nb),
         };
         match decided {
             Some(true) => {}
@@ -4859,11 +4868,10 @@ fn implication_evidence(rules: &[Rule], consumers: &[Rule]) -> Vec<[Term; 3]> {
 }
 
 /// Whether every mention of the premise's own universals (GH #6882) is one the forward
-/// matcher proves only from stored facts: the subject or object, or inside a list or a
-/// quoted triple there, of an atom whose predicate is an IRI of no builtin, list or scope
-/// relation. Then a binding of the universal comes from unifying it with a stored term,
-/// which [`independent_firing`] checks. A [`quantified_implication`] also matches the
-/// document's asserted rules as statements. A universal anywhere else (a builtin operand, a
+/// matcher can prove. A [`quantified_implication`] searches only the asserted rules.
+/// Other atoms can match a stored term in the subject or object (including a list or
+/// triple term) with a fixed, ordinary predicate. [`independent_firing`] checks the
+/// resulting binding. A universal anywhere else (a builtin operand, a
 /// scoped or aggregated clause, a quoted formula, a variable predicate, `rdf:first` /
 /// `rdf:rest`) would be evaluated as a term rather than matched, so the rule is refused.
 /// Vacuously true for a premise with none.
@@ -4955,14 +4963,16 @@ fn independent_firing(b: &Binding, universals: &[String], own: &str) -> bool {
     b.iter().filter(|(k, _)| !premise_universal(k)).all(|(_, v)| !depends(v, &targets))
 }
 
-/// [`unify_term_in`] under a fresh [`bounded::StepBudget::unification`]. When the budget
+/// [`FormulaMatch::term`] under a fresh [`bounded::StepBudget::unification`]. When the budget
 /// runs out the terms do not unify, and the cut is recorded on `run`.
 fn unify_term(pat: &Term, val: &Term, b: &mut Binding, run: &Truncation) -> bool {
     let mut steps = bounded::StepBudget::unification();
-    unify_term_in(pat, val, b, &mut steps).unwrap_or_else(|| {
-        bounded::unification_exhausted(run);
-        false
-    })
+    FormulaMatch::First(&mut steps)
+        .term(pat, val, b)
+        .unwrap_or_else(|| {
+            bounded::unification_exhausted(run);
+            false
+        })
 }
 
 /// Unify the BINDABLE variable `v` with `val`, extending `b`: the one place a match binds a
@@ -4982,75 +4992,123 @@ fn unify_var_in(v: &str, val: &Term, b: &mut Binding, key: impl FnOnce() -> Rc<s
     }
 }
 
-/// Unify `pat` with `val`, extending `b`. Matching two quoted formulae takes steps from
-/// `steps` ([`formula_unify`]); `None` when they run out.
-fn unify_term_in(
-    pat: &Term,
-    val: &Term,
-    b: &mut Binding,
-    steps: &mut bounded::StepBudget,
-) -> Option<bool> {
-    Some(match (pat, val) {
-        (Term::Var(v), _) if unbindable_var(v) => pat == val,
-        // `v.as_str()`, not `v.clone()`: the key is made straight from the name's bytes.
-        // Handing over an owned `String` made the allocation twice, because the key it
-        // becomes is a separate allocation it has to be copied into. A premise atom's
-        // candidates come through [`unify`] instead, which makes the key once per atom.
-        (Term::Var(v), _) => unify_var_in(v, val, b, || Rc::from(v.as_str())),
-        // First-class lists unify STRUCTURALLY: same length, members pairwise
-        // (so `(?x)` matches `(17)` binding ?x=17 — cwm/EYE list unification).
-        (Term::List(ps), Term::List(vs)) => {
-            ps.len() == vs.len() && unify_all(ps, vs, b, steps)?
+/// Ordinary unification takes the first matching substitution for a formula.
+/// For an implication, queue nested formulas on the same search so that a
+/// later constraint can force a different pairing at any depth.
+enum FormulaMatch<'a, 's> {
+    First(&'s mut bounded::StepBudget),
+    Defer(&'s mut Vec<FormulaPair<'a>>),
+}
+
+impl<'a> FormulaMatch<'a, '_> {
+    /// Unify ordered structure directly, sharing the formula search policy.
+    fn term(&mut self, pat: &'a Term, val: &'a Term, b: &mut Binding) -> Option<bool> {
+        match (pat, val) {
+            (Term::Var(v), _) if unbindable_var(v) => Some(pat == val),
+            (Term::Var(v), _) => Some(unify_var_in(v, val, b, || Rc::from(v.as_str()))),
+            (Term::List(ps), Term::List(vs)) => self.all(ps, vs, b),
+            (Term::Triple(ps), Term::Triple(vs)) => self.all(&ps[..], &vs[..], b),
+            (Term::Formula(ps), Term::Formula(vs)) => match self {
+                Self::First(steps) => {
+                    let mut result = None;
+                    let found = formula_unify(&[(ps, vs)], b, steps, |nb| {
+                        result = Some(nb);
+                        true
+                    })?;
+                    if let Some(nb) = result {
+                        *b = nb;
+                    }
+                    Some(found)
+                }
+                Self::Defer(pairs) => {
+                    pairs.push((ps, vs));
+                    Some(ps.len() == vs.len())
+                }
+            },
+            _ => Some(pat == val),
         }
-        // Unification THROUGH quoting: a `{ … }` pattern matches a `{ … }`
-        // value when their triple multisets correspond under the binding
-        // (pattern variables may bind quoted terms — cwm unify1/unify2).
-        (Term::Formula(ps), Term::Formula(vs)) => formula_unify(ps, vs, b, steps)?,
-        // Quoted triples unify STRUCTURALLY, component by component (so
-        // `<< ?s :p ?o >>` matches `<< :a :p :b >>` binding ?s/?o —
-        // SPARQL-star / RDF-star triple-pattern semantics). [FABLE-5]
-        (Term::Triple(ps), Term::Triple(vs)) => unify_all(&ps[..], &vs[..], b, steps)?,
-        (other, _) => other == val,
+    }
+
+    fn all(&mut self, ps: &'a [Term], vs: &'a [Term], b: &mut Binding) -> Option<bool> {
+        if ps.len() != vs.len() {
+            return Some(false);
+        }
+        for (p, v) in ps.iter().zip(vs) {
+            if !self.term(p, v, b)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+/// Only asserted rules are evidence here, even when the store contains a
+/// derived log:implies fact with exactly this shape.
+fn join_implications(pat: &[Term; 3], seeds: &[Binding], bw: &BwCtx) -> Vec<Binding> {
+    let mut rows = Vec::new();
+    for seed in seeds {
+        for i in 0..bw.implications.len() {
+            let stopped = match_implication(pat, &bw.implications[i], seed, &bw.truncated, |b| {
+                if !bw.work.charge(1, &bw.truncated) {
+                    return true;
+                }
+                #[cfg(feature = "explain")]
+                let mut b = b;
+                #[cfg(feature = "explain")]
+                if bw.record_rules {
+                    b.rule_support.push(i);
+                }
+                rows.push(b);
+                false
+            });
+            if stopped {
+                return Vec::new();
+            }
+        }
+    }
+    rows
+}
+
+/// Search both sides of an asserted implication under a single substitution
+/// and step budget. The visitor returns true to stop (e.g. a compiled ground
+/// head already has a witness). Otherwise every pairing reaches the next join.
+fn match_implication(
+    pat: &[Term; 3],
+    fact: &[Term; 3],
+    seed: &Binding,
+    run: &Truncation,
+    visit: impl FnMut(Binding) -> bool,
+) -> bool {
+    let ([Term::Formula(pl), _, Term::Formula(pr)], [Term::Formula(vl), _, Term::Formula(vr)]) =
+        (pat, fact)
+    else {
+        return false;
+    };
+    let mut steps = bounded::StepBudget::unification();
+    formula_unify(&[(pl, vl), (pr, vr)], seed, &mut steps, visit).unwrap_or_else(|| {
+        bounded::unification_exhausted(run);
+        false
     })
 }
 
-/// [`unify_term_in`] pairwise over `ps` and `vs` (of equal length), stopping at the first
-/// pair that does not unify.
-fn unify_all(
-    ps: &[Term],
-    vs: &[Term],
-    b: &mut Binding,
-    steps: &mut bounded::StepBudget,
-) -> Option<bool> {
-    for (p, v) in ps.iter().zip(vs) {
-        if !unify_term_in(p, v, b, steps)? {
-            return Some(false);
-        }
-    }
-    Some(true)
-}
+type FormulaPair<'a> = (&'a [[Term; 3]], &'a [[Term; 3]]);
 
-/// Multiset unification of two formula bodies under `b`: a backtracking search that
-/// matches pattern statement `i` to an unused value statement, with a binding clone per
-/// branch. The search state is an explicit stack (one entry per matched statement), so
-/// formulae of any width take no stack per statement.
-///
-/// Each pairing it tries takes a step from `steps`. The outermost formula match gets a
-/// free allowance of [`formula_statements`]`(ps) * formula_statements(vs)` steps, which
-/// covers every pairing of a search that never backtracks, nested matches included (it
-/// tries each pair of statements at most once), so only backtracking spends the budget.
-/// `None` when the steps run out.
+/// Each statement pairing takes one step. Allow a non-backtracking scan of
+/// each outer pair (including its nested formulas) once, never per retry.
 fn formula_unify(
-    ps: &[[Term; 3]],
-    vs: &[[Term; 3]],
-    b: &mut Binding,
+    pairs: &[FormulaPair<'_>],
+    seed: &Binding,
     steps: &mut bounded::StepBudget,
+    visit: impl FnMut(Binding) -> bool,
 ) -> Option<bool> {
-    if ps.len() != vs.len() {
+    if pairs.iter().any(|(ps, vs)| ps.len() != vs.len()) {
         return Some(false);
     }
-    steps.enter_formula(formula_statements(ps).saturating_mul(formula_statements(vs)));
-    let matched = formula_search(ps, vs, b, steps);
+    let free = pairs.iter().fold(0usize, |n, (ps, vs)| {
+        n.saturating_add(formula_statements(ps).saturating_mul(formula_statements(vs)))
+    });
+    steps.enter_formula(free);
+    let matched = formula_search(pairs, seed, steps, visit);
     steps.exit_formula();
     matched
 }
@@ -5129,59 +5187,72 @@ fn stored_statements(ts: &[[Term; 3]], ground: &mut bool) -> usize {
     n
 }
 
-/// The search of [`formula_unify`].
+/// Multiset matching with one choice point per paired statement. Each
+/// formula has its own used slots. Pairing statements can introduce nested
+/// formula pairs, which are searched under the same binding and undone with
+/// the pairing that introduced them. No call stack is spent per statement.
 fn formula_search(
-    ps: &[[Term; 3]],
-    vs: &[[Term; 3]],
-    b: &mut Binding,
+    initial: &[FormulaPair<'_>],
+    seed: &Binding,
     steps: &mut bounded::StepBudget,
+    mut visit: impl FnMut(Binding) -> bool,
 ) -> Option<bool> {
-    let mut used = vec![false; vs.len()];
-    // `stack[i]`: the binding after matching `ps[..i]`, and the next value statement to
-    // try for `ps[i]`.
-    let mut stack: Vec<(Binding, usize)> = Vec::with_capacity(ps.len() + 1);
-    stack.push((b.clone(), 0));
-    while !stack.is_empty() {
-        let i = stack.len() - 1;
-        let (cur, next) = &mut stack[i];
-        if i == ps.len() {
-            *b = std::mem::take(cur);
-            return Some(true);
+    // Ordinary term unification keeps its first-match traversal, including
+    // for nested formulas. Implications must revisit nested choices too.
+    let implication = initial.len() == 2;
+    let mut pairs = initial.to_vec();
+    let mut used: Vec<_> = pairs.iter().map(|(_, vs)| vec![false; vs.len()]).collect();
+    // One choice records the pair, pattern and value indices, the number
+    // of pending pairs before the choice, and the incoming substitution.
+    let mut stack = Vec::new();
+    let mut b = seed.clone();
+    let (mut pair, mut row, mut start) = (0, 0, 0);
+    'search: loop {
+        while pair < pairs.len() && row == pairs[pair].0.len() {
+            pair += 1;
+            row = 0;
         }
-        let mut found = None;
-        while *next < vs.len() {
-            let j = *next;
-            *next += 1;
-            if used[j] {
-                continue;
+        if pair == pairs.len() {
+            if visit(b) {
+                return Some(true);
             }
-            if !steps.take() {
-                return None;
-            }
-            let mut nb = cur.clone();
-            if unify_all(&ps[i], &vs[j], &mut nb, steps)? {
-                found = Some((j, nb));
-                break;
-            }
-        }
-        match found {
-            Some((j, nb)) => {
-                used[j] = true;
-                stack.push((nb, 0));
-            }
-            None => {
-                // `ps[i]` has no match left: undo the match of `ps[i - 1]` and try its
-                // next value statement.
-                stack.pop();
-                if let Some((_, next)) = stack.last() {
-                    used[next - 1] = false;
+        } else {
+            let (ps, vs) = pairs[pair];
+            let count = pairs.len();
+            for (j, value) in vs.iter().enumerate().skip(start) {
+                if used[pair][j] {
+                    continue;
                 }
+                if !steps.take() {
+                    return None;
+                }
+                let mut nb = b.clone();
+                let mut formulas = if implication {
+                    FormulaMatch::Defer(&mut pairs)
+                } else {
+                    FormulaMatch::First(steps)
+                };
+                if formulas.all(&ps[row], value, &mut nb)? {
+                    used.extend(pairs[count..].iter().map(|(_, vs)| vec![false; vs.len()]));
+                    used[pair][j] = true;
+                    stack.push((pair, row, j, count, b));
+                    b = nb;
+                    row += 1;
+                    start = 0;
+                    continue 'search;
+                }
+                pairs.truncate(count);
             }
         }
+        let Some((prev, i, j, count, before)) = stack.pop() else {
+            return Some(false);
+        };
+        pairs.truncate(count);
+        used.truncate(count);
+        used[prev][j] = false;
+        (pair, row, start, b) = (prev, i, j + 1, before);
     }
-    Some(false)
 }
-
 
 /// Instantiate a conclusion triple under binding `b` (deeply — variables
 /// inside quoted formulae substitute too); `None` if any term stays non-ground.
@@ -5222,6 +5293,41 @@ fn ground_triple(
     } else {
         None
     }
+}
+
+/// Include the actual supporting facts, omitting builtins and virtual atoms.
+/// Term-level proofs can additionally name asserted rules as formula terms.
+fn supporting_premises(
+    rule: &Rule,
+    b: &Binding,
+    quantified: bool,
+    facts: &FactIndex,
+    bw: &BwCtx,
+    escape: &Escape,
+) -> Vec<[Term; 3]> {
+    #[cfg(feature = "explain")]
+    let mut support = b.rule_support.iter();
+    rule.premise
+        .iter()
+        .filter_map(|p| {
+            if quantified_implication(p) {
+                // Preserve the assertion's statement order. A re-instantiated
+                // pattern can have a different key. Dictionary proofs only
+                // list ground facts, so they have no rule indices here.
+                #[cfg(feature = "explain")]
+                if let Some(&i) = support.next() {
+                    return Some(bw.implications[i].clone());
+                }
+                return None;
+            }
+            let t = if quantified {
+                premise_instance(p, b, &bw.truncated, escape)
+            } else {
+                ground_triple(p, b, &bw.truncated, escape)
+            }?;
+            facts.contains(&t).then_some(t)
+        })
+        .collect()
 }
 
 /// A premise atom instantiated under `b`, left variables and all: with [`ground_triple`]'s
@@ -6034,7 +6140,9 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
                                 };
                                 let mut nb = b.clone();
                                 let matched = match val {
-                                    Some(val) => match unify_term_in(&p[2], &val, &mut nb, unify) {
+                                    Some(val) => match FormulaMatch::First(unify)
+                                        .term(&p[2], &val, &mut nb)
+                                    {
                                         Some(matched) => matched,
                                         // Out of unification steps: the search stops, as a cut.
                                         None => return steps.spend(),
@@ -6093,7 +6201,7 @@ fn containment_search<S: std::borrow::Borrow<[Term; 3]>>(
             tests::SCOPE_STATEMENTS_TRIED.with(|n| n.set(n.get() + 1));
             let mut nb = v.b.clone();
             // Out of unification steps: the search stops, as a cut.
-            let Some(matched) = unify_all(&p[..], &st[..], &mut nb, unify) else {
+            let Some(matched) = FormulaMatch::First(unify).all(p, st, &mut nb) else {
                 return steps.spend();
             };
             // A match that bound nothing new extends nothing to check.
@@ -12212,13 +12320,13 @@ mod tests {
     /// position it declines a key for (a constant, a quoted formula's own universal, a list,
     /// a triple term, and a variable nested inside each of those). The reference is the
     /// implementation this replaced, spelled out: one walk of all three positions through
-    /// `unify_all` under one budget, on a copy of the inherited binding.
+    /// `FormulaMatch::all` under one budget, on a copy of the inherited binding.
     #[test]
     fn a_keyed_atom_unifies_what_the_unkeyed_atom_unified() {
         fn reference(pat: &[Term; 3], f: &[Term; 3], b: &Binding, run: &Truncation) -> Option<Binding> {
             let mut nb = b.clone();
             let mut steps = bounded::StepBudget::unification();
-            match unify_all(pat, f, &mut nb, &mut steps) {
+            match FormulaMatch::First(&mut steps).all(pat, f, &mut nb) {
                 Some(true) => Some(nb),
                 Some(false) => None,
                 None => {
