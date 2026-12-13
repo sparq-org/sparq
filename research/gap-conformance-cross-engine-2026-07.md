@@ -302,9 +302,10 @@ reproducible gaps, not harness artifacts (each triaged with `GSB_DEBUG=<query-id
   expected answers include the geometry IRIs), and the property alternation duplicates
   rows. Net effect: it gains nothing on R28–R30 and *loses* R4 (8/8 → 3/8) and R5 (8/8 →
   4/8), which is the whole ~4-point cost in the matrix. See the follow-up issue.
-- **R13/R16 (empty geometry, 4 queries).** An empty `geo:wktLiteral` / `geo:gmlLiteral` is
-  a parse error in `sparq-geo` rather than an empty geometry, so `geof:sfEquals` on two
-  empty literals leaves the variable unbound where the benchmark expects `true`.
+- **R13/R16 (empty geometry, 4 queries).** In the recorded run, parsing one
+  literal in each pair failed, leaving the `geof:sfEquals` result unbound.
+  sparq now passes all four queries at the pinned revision. See the
+  [GeoSPARQL skill](../skills/geosparql/SKILL.md#benchmarking-the-geo-surface).
 - **R19 (non-topological `geof:` functions, 28 queries).** Every group evaluates, but none
   matches lexically: `geof:distance` differs from the reference metre values (~2%),
   `geof:buffer` is scored against a reference that buffered in coordinate units while
@@ -385,8 +386,6 @@ is a first-class outcome, not a hidden sparq win.
   `geo:Geometry` subject directly, and duplicates rows via the property alternation.
   Fixing it is worth ~10 points and would put sparq within 5 of the leader. **BEHIND →
   immediate fix bead per the §5.3 rule.**
-- **Empty geometry literals (P3).** R13/R16: an empty `geo:wktLiteral` / `geo:gmlLiteral`
-  should parse as an empty geometry, not error.
 - **SPARQL 1.1 entailment-regime breadth (tracked, not new).** sparq asserts 47+1/70 by
   design (audited fragments only); broadening is already tracked under the `sq-pbz04`
   reasoner epic — no new bead, cross-referenced here for the honesty record.
