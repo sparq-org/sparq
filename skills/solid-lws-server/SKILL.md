@@ -90,8 +90,9 @@ SOLID_SERVER_TRUSTED_ISSUER=https://idp.example \
 cargo run -p sparq-lws-core
 ```
 
-`SOLID_SERVER_BASE_URL` must be the public origin seen by clients and encoded in
-resource IRIs. `SOLID_SERVER_AUDIENCE` defaults to that URL. Keep
+`SOLID_SERVER_BASE_URL` must be the public base URL seen by clients and encoded in
+resource IRIs. For a base with a path in LWS mode, see [native LWS request mapping](#native-lws-request-mapping).
+`SOLID_SERVER_AUDIENCE` defaults to that URL. Keep
 `SOLID_SERVER_ALLOW_LOOPBACK` and `SOLID_SERVER_BIDIRECTIONAL=off` for local
 development or conformance work only; the normal posture requires HTTPS IdP and
 WebID URLs, DPoP, and strict WebID-to-issuer verification.
@@ -229,6 +230,10 @@ Without a data directory, the native binary uses in-memory blobs.
 
 See [native storage](references/native-storage.md) for the `format.json` contract,
 `EmbeddedSparqClient::open_or_create` / `compact`, lock ownership and shutdown.
+Journal checkpoints can upgrade the index's named-graph manifest. With the outside
+lock held, graceful shutdown packs eligible small named graphs in a clean restored index.
+Keep a pre-upgrade backup or save a fresh index image with the current build before
+running an older binary against the data directory. See the [storage format guidance](../data-formats/named-accessors.md#durable-layout-and-journals).
 
 ### How to run the P0-9 measurement
 
@@ -252,11 +257,16 @@ removed data root. Default features supply `embedded-sparq` and `blob-fs`; no
 additional features are needed. The ignored test is manual and has no CI entry.
 Measured binary resources are root siblings. The JSON summary reports sequential
 PUT latency (nearest-rank percentiles, including the complete response), recursive regular-file
-count under the actual `index/` after SIGKILL, and replacement-process spawn to
-`/readyz`. Restart includes index recovery with a warm OS page cache, excludes
-post-readiness byte checks, and has a generous failure timeout. Setup is untimed;
-first, middle and last resource bytes are checked after restart. Repeat invocations
-for independent samples and retain JSON and machine details outside the repository.
+count under the actual `index/`, and replacement-process spawn to
+`/readyz`. The harness measures restart after SIGKILL and again after SIGTERM compacts
+the populated index. Both restart timings include index recovery with a warm OS page cache.
+Setup, shutdown and verification are untimed. The harness checks every created resource's
+containment under the fixture's root IRI and checks the first, middle and last resource
+bodies after each restart. The largest tier also restores a clean full index, measures
+its restart before and after graceful shutdown migrates its layout, and checks the
+same bodies and containment. The additional results are in `restored_full_image`.
+Repeat invocations for independent samples and retain JSON and machine details
+outside the repository.
 Check the process descriptor limit for large runs. A failed create aborts rather than reporting partial percentiles.
 
 ### Object-store blob plane
@@ -822,9 +832,11 @@ Solid collaboration room access composes an attached ODRL gate; live compaction,
 replay-byte reservations, snapshot cutoffs, bounded awareness clock tombstones,
 and socket upgrade Origin checks follow the collaboration contract. Compaction
 backs off without progress; reload preserves concurrent appends while peers continue
-editing. Failed update creates reconcile by envelope key against the room listing
-before retrying, so an already stored batch can clear and allow compaction. Folded
-resources reported missing by an authorized deletion count as already deleted.
+editing. After an update write reports an error, the relay checks the log
+and rereads known files missing from the listing. Each retry refreshes the
+timestamp. A bounded history of envelope keys lets a later listing confirm a
+replayable write for that revision even when another copy would exceed the flush limit.
+Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.
@@ -1118,8 +1130,10 @@ What the server exposes, all discoverable from the storage description
   `readyz` are never
   given to a member of the root container, because the probes answer those paths. Stored metadata that cannot be read
   makes a request fail with `500` rather than fall back to defaults.
-- **Authorization server**: metadata at `/.well-known/lws-configuration`, keys at
-  `/.well-known/lws/jwks`, and RFC 8693 token exchange at `/.well-known/lws/token`.
+- The authorization server serves metadata at `/.well-known/lws-configuration`, keys at
+  `/.well-known/lws/jwks`, and RFC 8693 token exchange at `/.well-known/lws/token`
+  for an origin-only base. For bases with a path, see
+  [native LWS request mapping](#native-lws-request-mapping).
   A Solid-OIDC ID Token is one carrying `webid` or addressed to `solid`. It must carry a
   `webid` that is an http(s) URL (that WebID is the agent), have an `aud` array holding
   both `solid` and its `azp`, be
@@ -1169,9 +1183,9 @@ What the server exposes, all discoverable from the storage description
   trailing slash), and `bearer_methods_supported: ["header"]`. It omits `resource_name`
   and DPoP algorithm metadata: storage access uses bearer tokens; a DPoP proof on the
   subject-token exchange is a separate operation. AS metadata is also available at
-  `/.well-known/oauth-authorization-server`. Both AS aliases and the protected resource
-  metadata support CORS fetches without credentials. The storage-description pointer
-  serves the existing CID with `Accept: application/lws+cid`.
+  `/.well-known/oauth-authorization-server` for an origin-only base. Both AS aliases
+  and the protected resource metadata support CORS fetches without credentials.
+  The storage-description pointer serves the existing CID with `Accept: application/lws+cid`.
   Every LWS challenge keeps the `Link` with `rel="https://www.w3.org/ns/lws#storage"`.
   The first auth parameter is `resource_metadata`; `realm` equals the storage root and
   access-token audience, and `as_uri` is retained for transitioning clients. An anonymous
@@ -1384,7 +1398,7 @@ What the server exposes, all discoverable from the storage description
   tasks and have no cross-commit delivery-order guarantee; stream cursors follow publication
   order. Trash moves (through DELETE or POST) and trash restores use the same commit capture,
   background selection and admission handoff. A move retains the resource's pre-delete state;
-  a restore captures the new resource's creator and format. The internal CRDT room-create feed
+  a restore captures each restored resource's creator and format. The internal CRDT room-create feed
   also runs on that task, including when the subscription notification service is halted.
   Content-only PATCH reuses the metadata read by its locked Read authorization check;
   open mode needs no LWS metadata lookup because every subscriber may read. Closed-mode owner
@@ -1405,7 +1419,7 @@ What the server exposes, all discoverable from the storage description
   wrapped-key bookkeeping map capacity refusals to `507`.
   A recursive delete too large to put back is refused before any of its
   notifications is prepared.
-- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a `DELETE`
+- Writes and deletes are **whole or not at all**: a PUT that changes metadata, a linkset PATCH or PUT and a permanent `DELETE`
   (a whole `Depth: infinity` subtree included) record what each store step replaced and put it
   all back when a later step fails, so content, metadata, listings and validators (`ETag`,
   `Last-Modified`) are as they were. A recursive delete too large to put back is refused with
@@ -1473,7 +1487,7 @@ What the server exposes, all discoverable from the storage description
   refuses if that keeps happening. A write's container is touched by the task that runs its store
   calls, so a client that goes away mid-write cannot leave the container's date behind. A
   create whose store reply was lost is removed whole the same way. A write that changes
-  metadata and a recursive delete first store a durable intent: what each resource it will
+  metadata and a permanent recursive delete first store a durable intent: what each resource it will
   change holds now, kept as a member of a `urn:` container outside the storage (no request can
   name it). The intent is cleared once the change is put back, or once it is kept and its
   container's date has been moved on (until then it names that container); one a process stop
@@ -1652,25 +1666,33 @@ as relative to storage: its public resource or service URL is
 `<base>/`. The native binary preserves this mapping by default.
 
 For an origin-only base (`https://storage.example` or `https://storage.example/`),
-requests go directly to the native listener in either routing mode. For a path
+the request path reaches the native listener unchanged in either routing mode. For a path
 base (`https://storage.example/alice` or `https://storage.example/alice/`), use
-one of these setups; both base spellings select the same storage root:
+one of these setups. Both base spellings select the same storage root.
+
+Before adding discovery rewrites to a prefix-stripping proxy, require distinct
+public paths for origin discovery and storage resources. A discovery rule at
+the same public URL takes precedence and makes the storage resource unreachable
+there. If an existing deployment has overlapping paths, keep its current
+prefix-stripping setup until you can use distinct public paths.
 
 | Public request | Default, through a prefix-stripping proxy | Native mount (`SOLID_SERVER_LWS_MOUNT_BASE_PATH=1`) |
 |---|---|---|
-| `/alice` | Proxy forwards `/` | Native returns `308 Location: /alice/`, preserving any query |
+| `/alice` | Proxy returns `308 Location: /alice/`, preserving any query | Native returns the same redirect |
 | `/alice/` | Proxy forwards `/` | Native forwards `/` to LWS |
 | `/alice/child` | Proxy forwards `/child` | Native forwards `/child` to LWS |
+| `/alice//child` | Proxy forwards `//child` | Native forwards `//child` to LWS |
 | `/alice/alice/child` | Proxy forwards `/alice/child` | Native forwards `/alice/child` to LWS |
 | `/alice/.lws/subscriptions/` | Proxy forwards `/.lws/subscriptions/` | Native forwards `/.lws/subscriptions/` to LWS |
+| `/.well-known/lws-configuration/alice` | Proxy rewrites to `/.well-known/lws-configuration` | Native forwards `/.well-known/lws-configuration` to LWS |
+| `/.well-known/oauth-authorization-server/alice` | Proxy rewrites to `/.well-known/oauth-authorization-server` | Native forwards `/.well-known/oauth-authorization-server` to LWS |
 | `/child` or `/alice-other/child` | Proxy should reject outside its mount | Native returns `404` |
 
 Native mount mode accepts `1`, `true`, `True`, or `TRUE` to enable it, and
 `0`, `false`, `False`, or `FALSE` to disable it. Unset or empty is off by default;
 whitespace is trimmed, and any other value (including `on` or `yes`) fails startup.
-It affects only the native LWS binary composition, not the
-library router or Solid mode. Enable it for direct serving, or behind a proxy
-that preserves the full public path:
+This switch configures the native LWS binary. Enable it for direct serving or
+behind a proxy that preserves the full public path:
 
 ```sh
 SOLID_SERVER_PROTOCOL=lws \
@@ -1683,25 +1705,56 @@ Keep it unset behind a proxy that already strips `/alice`. The default native
 listener never strips: a direct `/alice/child` request then maps to
 `https://storage.example/alice/alice/child`. In native mount mode a stripped
 `/child` request gets `404`; it is not retried as storage-relative. Each setup
-strips once and preserves query strings, percent-encoded octets and inner slashes.
-In native mount mode the bare root `/alice` redirects with `308` to `/alice/`,
-preserving any query; `/alice/` selects the canonical storage URL directly.
+strips once and preserves query strings, percent-encoded octets and every slash
+in the remaining path, including immediately after the storage prefix.
+The redirect happens before LWS handles the request. For the canonical root
+`/alice/` without a query, an unauthenticated client can follow the challenge and
+validate that the metadata's resource identifier matches the requested URL. The
+proxy forwards that canonical request to upstream `/`. [RFC 9728 §3.3](https://www.rfc-editor.org/rfc/rfc9728.html#section-3.3)
+
 Follow resource `Location` and service URLs exactly as advertised.
 
-Origin-level protected-resource discovery is a separate mapping:
-`/.well-known/oauth-protected-resource/alice/child` must reach the native listener
-**unchanged**, outside the storage mount. Native mount mode forwards this namespace
-unchanged too; the LWS handler validates the storage scope. For the storage root,
-use `/.well-known/oauth-protected-resource/alice/` (retain its trailing slash).
-`/livez` and `/readyz` also stay at the origin. These are the exceptions to the
-native mount's outside-path `404` rule. The existing advertised authorization-server
-metadata, keys and token URLs remain beneath `/alice/.well-known/` and pass through
-the storage mapping; the native mount does not add origin-level aliases for them.
-After stripping the mount prefix, paths starting with
+Serve protected-resource discovery at the origin, outside the storage mount.
+Forward `/.well-known/oauth-protected-resource/alice/child` unchanged to the native
+listener in either configuration. The LWS handler validates the storage scope.
+For the storage root, use `/.well-known/oauth-protected-resource/alice/` with its
+trailing slash. The native health probes `/livez` and `/readyz` are also at the
+origin. Clients derive authorization-server discovery URLs by inserting the
+well-known path before the issuer path. Use the exact configured issuer path
+without its trailing slash in the two origin-level routes in the table. For a
+prefix-stripping proxy with distinct paths, configure those two exact rewrites
+alongside the storage mount and preserve any query. With a native mount, forward
+those requests unchanged.
+The metadata URLs under `/alice/.well-known/` also work through the storage mount,
+which serves the advertised JWKS and token endpoints. [RFC 8414 §3.1](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1)
+
+In native mount mode, after stripping the prefix, paths starting with
 `/.well-known/oauth-protected-resource` and paths containing literal or
 percent-encoded dot segments return `404`.
+
+When enabling the native mount, use an absolute HTTP(S) base URL with a host and
+omit user information, query and fragment. The mount path may contain valid
+percent-encoded octets and inner slashes. Use a single leading slash and avoid
+literal or percent-encoded dot segments. The native mount reserves `/livez`,
+`/readyz`, `/.well-known` and the `/.well-known/oauth-protected-resource` namespace
+at the origin. It also rejects a base if an origin-level issuer discovery URL would
+occupy a storage resource path. The binary validates mount bases before provisioning
+the LWS root and services. A Rust proxy can use the same validation by calling
+`lws::native_routing::prepare_lws_mount(base_url, true)` and discarding the
+returned mount function.
+
 The library router stays storage-relative; native integrations opt in through
 `lws::native_routing::mount_lws_router(app, base_url, enabled)`.
+Use `lws::native_routing::prepare_lws_mount(base_url, enabled)` to validate before
+building the router. Register any custom services in the `ServiceCatalog` and
+attach their storage-relative routes to the LWS router before applying the mount.
+The mount rewrites the request path before the LWS router matches these routes.
+Apply storage-scoped `Router::route_layer` middleware to the inner router after
+registering its routes and before mounting. An enabled mount with a non-root
+base path returns a router with only a fallback. Calling `Router::route_layer`
+directly on that router panics.
+Use `Router::layer` on the mounted router for middleware that should also run
+on its fallback.
 `lws::native_routing::parse_mount_base_path(value)` parses the optional switch
 using the accepted values above and returns an error for an unrecognized value.
 
@@ -1770,9 +1823,9 @@ reconstructed from the code and cites it line by line; it also maps the source-r
 
 ## Optional versions and trash
 
-`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources only. Empty-container deletion remains permanent; recursive LWS `Depth: infinity` deletes are permanent until #7236.
+`SOLID_SERVER_VERSIONS=1` and `SOLID_SERVER_TRASH=1` enable the services in either protocol; both default to unset (off). `SOLID_SERVER_VERSIONS_MAX` defaults to `20` retained states per resource. `SOLID_SERVER_VERSIONS_RETENTION` and `SOLID_SERVER_TRASH_RETENTION` default to `P30D` and accept positive day/time XSD durations. An HTTP index with either service enabled is refused at startup. Trash covers data resources and LWS container deletes with `Depth: infinity`. Each recursive delete creates one browsable trash member. Restore returns its whole subtree to the original URLs, including containment, metadata and retained versions. Each restored resource and container gets a fresh live modification time. Content ETags and retained version dates stay unchanged. Deleting an empty container without that header remains permanent.
 
-History follows the resource through trash. Solid restore also requires Write on the target; LWS restore takes the create path's locks. Access-control documents ending in `.acl` or `.acr` are excluded.
+History follows the resource through trash. Solid restore also requires Write on the target; LWS subtree restore locks each target and the original parent. `Store::change_subtree` and `SparqClient::change_subtree` commit a captured `history::Subtree` with `SubtreeOp::Trash`, `Restore` or `Purge` in one index transaction. A data document ending in `.acl` or `.acr` anywhere in the subtree causes `409 Conflict` and leaves the entire tree in place. Containers such as `reports.acl/` and `reports.acr/` can be moved. In a trash listing, follow `up` to the containing folder or the trash collection. Data items include their media type in `format`. During a concurrent restore or purge, a folder GET returns the complete listing or `404`. LWS version listings read the retained and live states under the same resource lock. A subtree purge records reclaimable keys atomically. History sweeps retry pending keys in bounded batches after normal expiry. LWS startup also resumes cleanup.
 
 POST to the trash endpoint with `{"resource":"<absolute-resource-URL>"}` moves a resource to trash and returns `201 Created` with the member URL in `Location`. DELETE-to-trash remains available. In LWS mode it returns a bare `204 No Content`, including for a caller with Delete but without Read; a settled-absent DELETE for that caller has the same response. POST retains its member `Location` response. POST with `{"restore":"<trash-member-URL>"}` restores; provide exactly one of `resource` or `restore`. Enabled services advertise `ssd:Versioning` / `ssd:Trash`; the version service has an IRI endpoint and a separate literal `ssd:listingTemplate`. RDF listings use the IANA `original` relation.
 

@@ -324,6 +324,48 @@ async fn negation_cannot_distinguish_an_unreadable_resource_from_absence() {
     assert_eq!(bare["boolean"], true);
 }
 
+async fn assert_bad_request(response: Response<Body>) {
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/plain; charset=utf-8"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(!body.is_empty());
+}
+
+#[tokio::test]
+async fn solid_refuses_describe_of_a_visible_resource() {
+    let harness = Harness::new(false, false).await;
+    let response = harness
+        .direct_query(&format!("DESCRIBE <urn:a> FROM <{UNION}>"))
+        .await;
+    assert_bad_request(response).await;
+}
+
+#[tokio::test]
+async fn form_post_requires_an_absent_or_empty_uri_query() {
+    let harness = Harness::new(false, false).await;
+    let post = |uri| {
+        harness.request(
+            "POST",
+            uri,
+            Some("application/x-www-form-urlencoded"),
+            None,
+            Body::from("query=ASK+%7B%7D"),
+        )
+    };
+    for uri in ["/sparql", "/sparql?"] {
+        let response = post(uri).await;
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/sparql-results+json"
+        );
+        assert_eq!(json(response).await["boolean"], true, "{uri}");
+    }
+    assert_bad_request(post("/sparql?ignored=1").await).await;
+}
+
 #[tokio::test]
 async fn protocol_get_form_post_construct_and_union_default_are_live() {
     let harness = Harness::new(false, false).await;

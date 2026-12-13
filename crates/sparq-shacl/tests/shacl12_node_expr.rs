@@ -41,6 +41,16 @@ fn strings(values: &[&str]) -> Vec<Term> {
 }
 
 #[test]
+fn encode_for_uri_supports_the_current_and_legacy_operator_names() {
+    for name in ["encode-for-uri", "encode"] {
+        assert_eq!(
+            eval(&format!(r#"[sparql:{name} ("café? a")]"#)).unwrap(),
+            strings(&["caf%C3%A9%3F%20a"])
+        );
+    }
+}
+
+#[test]
 fn failures_are_distinct_from_empty_and_propagate_through_named_operators() {
     assert_eq!(eval("[]").unwrap(), vec![]);
     for expr in [
@@ -632,6 +642,28 @@ fn review_conformance_resolves_untyped_dynamic_shapes() {
             vec![Literal::from(expected).into()]
         );
     }
+}
+
+#[test]
+fn conformance_resolves_condition_objects_and_rejects_rule_only_nodes() {
+    let shapes = graph(
+        r#"
+        ex:Rule a sh:SPARQLRule; sh:condition ex:Empty;
+            sh:construct "CONSTRUCT {} WHERE {}" .
+        ex:Explicit a sh:NodeShape .
+        ex:Decl ex:expr [shnex:conformsToShape (ex:a [shnex:var "shape"])] .
+        "#,
+    );
+    let data = graph("");
+    let check = |shape| {
+        let mut scope = Scope::default();
+        scope.insert("shape".into(), vec![iri(shape)]);
+        run(&data, &shapes, &scope)
+    };
+    let conforms = Ok(vec![Literal::from(true).into()]);
+    assert_eq!(check("Explicit"), conforms);
+    assert_eq!(check("Empty"), conforms);
+    assert_eq!(check("Rule"), Err("Unknown shape".into()));
 }
 
 #[test]

@@ -2626,3 +2626,73 @@ async fn assembly_rechecks_legacy_bodies_with_the_new_decoder() {
     assert_eq!(encrypted.body_cache.max_entry_bytes(), 32000);
     assert!(encrypted.read(ALICE).await.is_err());
 }
+
+#[tokio::test]
+async fn encrypted_subtree_records_keep_the_original_pod() {
+    use crate::store::history::{HistoryConfig, Subtree, SubtreeOp, TrashFields};
+    let mut f = Fixture::new();
+    let parent = "https://pod.example/alice/";
+    let root = format!("{parent}dir/");
+    let file = format!("{root}note");
+    f.backend.required_scope = Some(BlobScope(parent.into()));
+    let store = f
+        .encrypted()
+        .await
+        .with_history(HistoryConfig {
+            versions: true,
+            trash: true,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .write(parent, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .create_in_container(parent, &root, Bytes::new(), "application/lws+json")
+        .await
+        .unwrap();
+    store
+        .create_in_container(&root, &file, Bytes::from_static(b"old"), "text/plain")
+        .await
+        .unwrap();
+    store
+        .write(&file, Bytes::from_static(b"new"), "text/plain")
+        .await
+        .unwrap();
+    store
+        .write(
+            &crate::lws::meta_key(&file),
+            Bytes::from_static(b"{}"),
+            "application/json",
+        )
+        .await
+        .unwrap();
+    let tree = Subtree::capture(
+        &store,
+        parent,
+        &[file.clone(), root.clone()],
+        TrashFields {
+            original: root.clone(),
+            trashed_at: crate::clock::now(),
+            deleted_by: None,
+            deleter_could_read: true,
+        },
+    )
+    .await
+    .unwrap();
+    store.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+    let held = format!("{}note", tree.member());
+    let version = store.versions(Some(&held)).await.unwrap().remove(0);
+    assert_eq!(store.read(&version.member).await.unwrap().body, "old");
+    assert_eq!(store.read(&held).await.unwrap().body, "new");
+    assert_eq!(
+        store.read(&crate::lws::meta_key(&held)).await.unwrap().body,
+        "{}"
+    );
+    store
+        .restore_trash(tree.member(), &root, parent)
+        .await
+        .unwrap();
+    assert_eq!(store.read(&file).await.unwrap().body, "new");
+}

@@ -21,15 +21,16 @@ struct Directory(std::path::PathBuf);
 
 impl Directory {
     fn empty() -> Self {
+        Self::saved(&Graph::load_str("", "ntriples").unwrap())
+    }
+
+    fn saved(graph: &Graph) -> Self {
         let dir = Self(std::env::temp_dir().join(format!(
             "lws-journal-{}-{}",
             std::process::id(),
             next_nonce()
         )));
-        Graph::load_str("", "ntriples")
-            .unwrap()
-            .save(&dir.0)
-            .unwrap();
+        graph.save(&dir.0).unwrap();
         dir
     }
 
@@ -1207,6 +1208,37 @@ fn lws_builder_effects_match_full_forks() {
 }
 
 #[tokio::test]
+async fn durable_child_creation_does_not_fork_the_container() {
+    let dir = Directory::empty();
+    let client = dir.open();
+    client.put_meta(PARENT, meta("container")).await.unwrap();
+    let sibling = "https://pod.example/c/sibling";
+    client.create_child(PARENT, sibling, meta("sibling")).await.unwrap();
+    client
+        .dispatch(|_| {
+            NAMED_GRAPH_FORKS.with(|count| count.set(0));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    client.create_child(PARENT, CHILD, meta("child")).await.unwrap();
+    client
+        .dispatch(|_| {
+            assert_eq!(NAMED_GRAPH_FORKS.with(|count| count.replace(0)), 0);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(client);
+    let reopened = dir.open();
+    assert_eq!(reopened.get_meta(CHILD).await.unwrap(), meta("child"));
+    assert_eq!(reopened.get_meta(sibling).await.unwrap(), meta("sibling"));
+    let mut children = reopened.list_children(PARENT).await.unwrap();
+    children.sort_unstable();
+    assert_eq!(children, [CHILD, sibling]);
+}
+
+#[tokio::test]
 async fn durable_single_resource_commit_forks_only_named_slots() {
     let dir = Directory(std::env::temp_dir().join(format!(
         "lws-scoped-fork-{}-{}",
@@ -1369,6 +1401,208 @@ async fn resource_removal_preserves_unrelated_graph_files() {
     }
 }
 
+// The global listing queries the RDF records independently of the actor's name index.
+async fn assert_version_index(c: &EmbeddedSparqClient) {
+    let indexed = c
+        .actor
+        .call(|g| Ok(g.version_members.clone()))
+        .await
+        .unwrap();
+    let all = c.versions(None).await.unwrap();
+    assert_eq!(indexed, all.into_iter().map(|entry| entry.member).collect());
+}
+
+// A saved dataset can contain multiple graph slots for one member IRI.
+fn duplicate_version_snapshot() -> (Directory, String) {
+    let member = format!("{}shared", crate::store::history::version_dir(CHILD));
+    let name = oxrdf::NamedNode::new(&member).unwrap();
+    let mut snapshot = Graph::new();
+    for order in 1..=2 {
+        let record = format!(
+            r#"@prefix pss: <urn:pss:index#> .
+               pss:record pss:original "{CHILD}" ; pss:commitOrder "{order}" ;
+                   pss:contentType "text/plain" ; pss:blobKey "key-{order}" ; pss:etag "tag-{order}" ."#
+        );
+        let graph = Graph::load_str(&record, "turtle").unwrap();
+        snapshot.add_named(name.clone().into(), graph).unwrap();
+    }
+    (Directory::saved(&snapshot), member)
+}
+
+#[tokio::test]
+async fn subtree_move_refuses_to_coalesce_duplicate_version_records() {
+    use crate::store::history::{Subtree, SubtreeOp, TrashFields};
+
+    const ROOT: &str = "https://pod.example/";
+    let (dir, _) = duplicate_version_snapshot();
+    let store = CompositeStore::new(dir.open(), InMemoryBlobStore::new());
+    let c = &store.sparq;
+    c.put_meta(ROOT, meta("root")).await.unwrap();
+    c.create_child(ROOT, PARENT, meta("parent")).await.unwrap();
+    c.create_child(PARENT, CHILD, meta("live")).await.unwrap();
+    let before = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(before.len(), 2);
+    let tree = Subtree::capture(
+        &store,
+        ROOT,
+        &[CHILD.into(), PARENT.into()],
+        TrashFields {
+            original: PARENT.into(),
+            trashed_at: std::time::UNIX_EPOCH,
+            deleted_by: None,
+            deleter_could_read: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Two graph slots cannot both move into the same destination record.
+    let result = c.change_subtree(&tree, SubtreeOp::Trash).await;
+    assert!(
+        matches!(result, Err(SparqError::Backend(ref reason)) if reason.starts_with("Conflict:")),
+        "{result:?}"
+    );
+    assert_eq!(c.list_children(ROOT).await.unwrap(), [PARENT]);
+    assert_eq!(c.list_children(PARENT).await.unwrap(), [CHILD]);
+    assert!(c.trash_entries().await.unwrap().is_empty());
+    assert_eq!(c.versions(None).await.unwrap(), before);
+    assert_version_index(c).await;
+}
+
+#[tokio::test]
+async fn pruning_duplicate_version_keeps_survivor_until_permanent_delete() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    let (dir, _) = duplicate_version_snapshot();
+    let c = dir.open();
+    c.put_meta(CHILD, meta("key-3")).await.unwrap();
+    let pruned = c
+        .replace_meta_retaining(
+            CHILD,
+            meta("live"),
+            &format!("{}new", version_dir(CHILD)),
+            VersionFields {
+                original: CHILD.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pruned, ["key-1"]);
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [2, 3]);
+    assert_eq!(entries, c.versions(None).await.unwrap());
+
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_eq!(retired.live_key.as_deref(), Some("live"));
+    assert_eq!(retired.version_keys, ["key-2", "key-3"]);
+    assert!(c.versions(None).await.unwrap().is_empty());
+    assert_version_index(&c).await;
+    drop(c);
+
+    let reopened = dir.open();
+    assert!(!reopened.exists(CHILD).await.unwrap());
+    assert!(reopened.versions(Some(CHILD)).await.unwrap().is_empty());
+    assert!(reopened.versions(None).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_duplicate_version_directly_refreshes_the_member_name() {
+    for expiry in [true, false] {
+        let (dir, member) = duplicate_version_snapshot();
+        let c = dir.open();
+        if expiry {
+            c.delete_meta(&member).await.unwrap();
+        } else {
+            let retired = c.delete_resource_retiring(&member, None).await.unwrap();
+            assert_eq!(retired.live_key.as_deref(), Some("key-1"));
+        }
+        let entries = c.versions(Some(CHILD)).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].meta.blob_key, "key-2");
+        assert_eq!(entries, c.versions(None).await.unwrap());
+
+        let last = c.delete_resource_retiring(&member, None).await.unwrap();
+        assert_eq!(last.live_key.as_deref(), Some("key-2"));
+        assert!(c.versions(None).await.unwrap().is_empty());
+        assert_version_index(&c).await;
+    }
+}
+
+#[tokio::test]
+async fn versioned_put_queries_only_the_target_container() {
+    use crate::store::history::{version_dir, VersionFields};
+
+    async fn put(c: &EmbeddedSparqClient, iri: &str, state: usize) -> Vec<String> {
+        c.replace_meta_retaining(
+            iri,
+            meta(&format!("{iri}-{state}")),
+            &format!("{}{}", version_dir(iri), 10 - state),
+            VersionFields {
+                original: iri.into(),
+                max_versions: 2,
+            },
+        )
+        .await
+        .unwrap()
+    }
+    async fn assert_selection(c: &EmbeddedSparqClient, members: usize) {
+        use history_ops::{CANDIDATE_NAMES, RECORD_GRAPHS};
+
+        let (names, graphs) = c
+            .actor
+            .call(|_| Ok((CANDIDATE_NAMES.take(), RECORD_GRAPHS.take())))
+            .await
+            .unwrap();
+        assert_eq!(graphs, members);
+        assert!(
+            (members..=members + 1).contains(&names),
+            "examined {names} names for a directory of size {members}"
+        );
+    }
+
+    let dir = Directory::empty();
+    let c = dir.open();
+    for i in 0..12 {
+        let iri = format!("{CHILD}-{i}");
+        for state in 0..3 {
+            put(&c, &iri, state).await;
+        }
+    }
+    put(&c, CHILD, 0).await;
+    put(&c, CHILD, 1).await;
+    drop(c);
+
+    // Include records loaded from the journal and newly inserted and pruned members.
+    let c = dir.open();
+    assert!(put(&c, CHILD, 2).await.is_empty());
+    assert_selection(&c, 1).await;
+    for state in 3..=5 {
+        assert_eq!(
+            put(&c, CHILD, state).await,
+            [format!("{CHILD}-{}", state - 3)]
+        );
+        assert_selection(&c, 2).await;
+    }
+    let entries = c.versions(Some(CHILD)).await.unwrap();
+    assert_selection(&c, 2).await;
+    assert_eq!(entries.iter().map(|e| e.order).collect::<Vec<_>>(), [4, 5]);
+    assert!(c.versions(Some(PARENT)).await.unwrap().is_empty());
+    assert_selection(&c, 0).await;
+    let retired = c.delete_resource_retiring(CHILD, None).await.unwrap();
+    assert_selection(&c, 2).await;
+    assert_eq!(
+        retired.version_keys,
+        [format!("{CHILD}-3"), format!("{CHILD}-4")]
+    );
+    let unrelated = c.versions(None).await.unwrap();
+    assert_eq!(unrelated.len(), 24);
+    assert_version_index(&c).await;
+    // Expiry drops individual members through delete_meta.
+    c.delete_meta(&unrelated[0].member).await.unwrap();
+    assert_version_index(&c).await;
+}
+
 #[tokio::test]
 async fn history_primitives_recover_whole_transactions() {
     use crate::store::history::{version_dir, TrashFields, VersionFields, TRASH};
@@ -1456,6 +1690,11 @@ async fn history_primitives_recover_whole_transactions() {
                 _ => unreachable!(),
             };
             assert_eq!(result.is_ok(), failure.is_none());
+            if failure != Some(true) {
+                // A rejected commit leaves the actor usable. Check before reopening
+                // so a rebuild cannot hide an uncommitted change to the index.
+                assert_version_index(&c).await;
+            }
             drop(c);
             let recovered = dir.open();
             let restored_target = if operation.starts_with("restore") {
@@ -1915,5 +2154,276 @@ async fn public_write_and_read_results_wait_for_group_commit() {
         drop(client);
         let key = if fail { "durable-before-public" } else { "last-public" };
         assert_eq!(dir.open().get_meta(CHILD).await.unwrap(), meta(key));
+    }
+}
+
+#[tokio::test]
+async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() {
+    use crate::lws::meta_key;
+    use crate::store::history::{HistoryConfig, Subtree, SubtreeOp, TrashFields};
+    use bytes::Bytes;
+    const ROOT: &str = "https://pod.example/";
+    let dir = Directory::empty();
+    let open = |blob| {
+        CompositeStore::new(dir.open(), blob)
+            .with_history(HistoryConfig {
+                versions: true,
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    let mut store = open(InMemoryBlobStore::new());
+    store
+        .write(ROOT, Bytes::new(), "text/turtle")
+        .await
+        .unwrap();
+    store
+        .create_in_container(ROOT, PARENT, Bytes::new(), "application/lws+json")
+        .await
+        .unwrap();
+    store
+        .create_in_container(PARENT, CHILD, Bytes::from_static(b"first"), "text/plain")
+        .await
+        .unwrap();
+    for body in ["middle", "last"] {
+        store
+            .write(CHILD, Bytes::from_static(body.as_bytes()), "text/plain")
+            .await
+            .unwrap();
+    }
+    let original_date = std::time::UNIX_EPOCH + std::time::Duration::from_secs(123);
+    for name in [PARENT, CHILD] {
+        let mut record = store.sparq.get_meta(name).await.unwrap();
+        record.last_modified = Some(original_date);
+        store.sparq.put_meta(name, record).await.unwrap();
+        store
+            .write(
+                &meta_key(name),
+                Bytes::copy_from_slice(name.as_bytes()),
+                "application/json",
+            )
+            .await
+            .unwrap();
+    }
+    let original = store.versions(Some(CHILD)).await.unwrap();
+    assert_eq!(original.len(), 2);
+    let keys = store.sparq.referenced_blob_keys().await.unwrap();
+    for op in [
+        SubtreeOp::Trash,
+        SubtreeOp::Restore,
+        SubtreeOp::Trash,
+        SubtreeOp::Purge,
+    ] {
+        for fail in [true, false] {
+            let tree = if op == SubtreeOp::Trash {
+                Subtree::capture(
+                    &store,
+                    ROOT,
+                    &[CHILD.into(), PARENT.into()],
+                    TrashFields {
+                        original: PARENT.into(),
+                        trashed_at: std::time::UNIX_EPOCH,
+                        deleted_by: None,
+                        deleter_could_read: false,
+                    },
+                )
+                .await
+                .unwrap()
+            } else {
+                Subtree::retained(&store, store.trash_entries().await.unwrap().remove(0))
+                    .await
+                    .unwrap()
+            };
+            if fail {
+                store
+                    .sparq
+                    .dispatch(|graph| {
+                        graph.apply_failure = Some(sparq_engine::ApplyError {
+                            applied: false,
+                            message: "refuse the subtree transaction".into(),
+                        });
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            let parent_before = store.meta(ROOT).await.unwrap();
+            let before = store.sparq.engine_round_trips();
+            if op == SubtreeOp::Purge && !fail {
+                // Stop at commit, before the caller can start any blob deletion.
+                store.sparq.change_subtree(&tree, op).await.unwrap();
+            } else {
+                let result = store.change_subtree(&tree, op).await;
+                assert_eq!(result.is_err(), fail, "{op:?}: {result:?}");
+            }
+            assert_eq!(store.sparq.engine_round_trips() - before, 1);
+            // Reopening rebuilds the name index and would mask a stale move or drop.
+            assert_version_index(&store.sparq).await;
+            let CompositeStore { sparq, blob, .. } = store;
+            drop(sparq);
+            store = open(Arc::try_unwrap(blob).ok().unwrap());
+            let listing = store.sparq.list_children(ROOT).await.unwrap();
+            if fail || op == SubtreeOp::Purge {
+                assert_eq!(store.meta(ROOT).await.unwrap(), parent_before);
+            }
+            let entries = store.trash_entries().await.unwrap();
+            if op == SubtreeOp::Purge && !fail {
+                assert!(entries.is_empty() && listing.is_empty());
+                assert!(store.versions(None).await.unwrap().is_empty());
+                let live = store.sparq.referenced_blob_keys().await.unwrap();
+                assert_eq!(live.len(), 1);
+                let pending = store.sparq.reclaiming().await.unwrap();
+                assert_eq!(
+                    pending.into_iter().collect::<std::collections::HashSet<_>>(),
+                    keys.difference(&live).cloned().collect()
+                );
+                store.finish_reclaims().await.unwrap();
+                assert!(store.sparq.reclaiming().await.unwrap().is_empty());
+                assert_eq!(store.blob.usage().unwrap().resource_count, 1);
+                continue;
+            }
+            assert!(store.sparq.reclaiming().await.unwrap().is_empty());
+            assert_eq!(store.sparq.referenced_blob_keys().await.unwrap(), keys);
+            let live = (op == SubtreeOp::Trash && fail) || (op == SubtreeOp::Restore && !fail);
+            let private = format!("{}item", tree.member());
+            let (parent, child) = if live {
+                assert_eq!(listing, [PARENT]);
+                assert!(entries.is_empty());
+                assert_eq!(store.versions(None).await.unwrap(), original);
+                (PARENT, CHILD)
+            } else {
+                assert!(listing.is_empty());
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].member, tree.member());
+                assert!(store.versions(Some(CHILD)).await.unwrap().is_empty());
+                (tree.member(), private.as_str())
+            };
+            assert_eq!(store.sparq.list_children(parent).await.unwrap(), [child]);
+            if op == SubtreeOp::Restore {
+                let committed = store
+                    .sparq
+                    .get_meta(ROOT)
+                    .await
+                    .unwrap()
+                    .last_modified
+                    .unwrap();
+                assert!(committed > original_date);
+                for name in [parent, child] {
+                    let date = store.sparq.get_meta(name).await.unwrap().last_modified;
+                    assert_eq!(date, Some(if fail { original_date } else { committed }));
+                }
+            }
+            assert_eq!(store.read(child).await.unwrap().body, "last");
+            assert_eq!(store.read(&meta_key(child)).await.unwrap().body, CHILD);
+            assert_eq!(store.read(&meta_key(parent)).await.unwrap().body, PARENT);
+            for key in if live {
+                [tree.member(), private.as_str()]
+            } else {
+                [PARENT, CHILD]
+            } {
+                assert!(!store.exists(key).await.unwrap());
+                assert!(!store.exists(&meta_key(key)).await.unwrap());
+                assert!(store.sparq.list_children(key).await.unwrap().is_empty());
+            }
+            let versions = store.versions(Some(child)).await.unwrap();
+            assert_eq!(versions.len(), 2);
+            assert_eq!(store.versions(None).await.unwrap(), versions);
+            for (v, body) in versions.iter().zip(["first", "middle"]) {
+                assert_eq!(v.original, child);
+                assert_eq!(store.read(&v.member).await.unwrap().body, body);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn subtree_parent_date_survives_reopen_at_full_quota() {
+    use crate::lws::{self, test_store, Agent, LwsConfig, LwsState, LWS_JSON};
+    use crate::store::{history::HistoryConfig, InMemoryStoreLimits};
+    use axum::http::{header, Method, StatusCode};
+    use bytes::Bytes;
+
+    let dir = Directory::empty();
+    let mut cfg = LwsConfig::new("https://pod.example");
+    cfg.open = true;
+    let open = |blob| {
+        CompositeStore::new(dir.open(), blob)
+            .with_history(HistoryConfig {
+                trash: true,
+                ..Default::default()
+            })
+            .unwrap()
+    };
+    // The original sidecar fills the byte quota. The ordinary listing
+    // touch cannot allocate a new blob to replace it.
+    let sidecar = lws::ResourceMeta {
+        modified_ms: Some(1),
+        ..Default::default()
+    };
+    let limit = lws::encode_meta(&sidecar).unwrap().len();
+    let mut store = open(InMemoryBlobStore::with_limits(InMemoryStoreLimits::new(
+        limit, 32,
+    )));
+    let mut st = LwsState::new(store.clone(), cfg.clone()).await.unwrap();
+    let tree = format!("{PARENT}tree/");
+    store
+        .create_in_container(&cfg.storage(), PARENT, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    store
+        .create_in_container(PARENT, &tree, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    st.put_resource_meta(PARENT, &sidecar).await.unwrap();
+    assert_eq!(store.blob.usage().unwrap().total_bytes, limit);
+
+    for trash in [true, false] {
+        let before = test_store::call(&st, "GET", "/c/", None, "").await;
+        let date = before.headers()[header::LAST_MODIFIED].to_str().unwrap();
+        let get = test_store::request(Method::GET, "/c/", &[("if-modified-since", date)], "");
+        let agent = Agent::anonymous();
+        assert_eq!(
+            lws::resources::handle(&st, &get, &agent).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        if trash {
+            let delete =
+                test_store::request(Method::DELETE, "/c/tree/", &[("depth", "infinity")], "");
+            assert_eq!(
+                lws::resources::handle(&st, &delete, &agent).await.status(),
+                StatusCode::NO_CONTENT
+            );
+        } else {
+            let entries =
+                test_store::body_json(test_store::call(&st, "GET", "/.lws/trash/", None, "").await)
+                    .await;
+            let restore = serde_json::json!({"restore": entries["items"][0]["id"]}).to_string();
+            assert_eq!(
+                test_store::call(&st, "POST", "/.lws/trash/", None, &restore)
+                    .await
+                    .status(),
+                StatusCode::CREATED
+            );
+        }
+        assert_eq!(st.resource_meta(PARENT).await.unwrap().modified_ms, Some(1));
+        assert_eq!(
+            lws::resources::handle(&st, &get, &agent).await.status(),
+            StatusCode::OK
+        );
+        drop(st);
+        store.lifecycle().wait_for_release("subtree reopen").await;
+        let CompositeStore { sparq, blob, .. } = store;
+        drop(sparq);
+        store = open(Arc::try_unwrap(blob).ok().unwrap());
+        st = LwsState::new(store.clone(), cfg.clone()).await.unwrap();
+        let response = lws::resources::handle(&st, &get, &agent).await;
+        assert_eq!(response.status(), StatusCode::OK, "trash = {trash}");
+        assert_ne!(response.headers()[header::LAST_MODIFIED], date);
+        assert_eq!(
+            test_store::body_json(response).await["totalItems"],
+            usize::from(!trash)
+        );
     }
 }

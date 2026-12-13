@@ -236,9 +236,11 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
             1,
         ),
     ] {
+        // Keep the string operand private for the in-circuit BIND control.
+        let projection = if body.starts_with("BIND") { "?ok" } else { "*" };
         let plan = graphs::bind_issuer_registry(
             graphs::lower(
-                &format!("SELECT * {{?s <urn:p> ?x {body}}}"),
+                &format!("SELECT {projection} {{?s <urn:p> ?x {body}}}"),
                 Bounds {
                     credentials: 1,
                     quads_per_credential: 4,

@@ -271,34 +271,25 @@ fn empty_result_equivalence() {
 
 /// Regression: intra-triple repeated variable must NOT push down.
 ///
-/// Pattern `?x ?p ?x` requires subject == object; the skip-scan helpers enumerate
-/// predicates without checking that constraint, so they over-approximate. This test
-/// checks that the pushdown DECLINES (does not fire), the fallback answer is correct
-/// (only the self-loop predicate ex:knows qualifies), and on == off.
-///
-/// Counterexample data: `ex:a ex:knows ex:a` (self-loop) + `ex:b ex:likes ex:c`
-/// (no self-loop). Correct DISTINCT ?p = {ex:knows}; an unguarded skip-scan would
-/// return {ex:knows, ex:likes}.
+/// Repeating a variable or a blank node label requires a self-loop. Different
+/// labels impose no such constraint and should still allow the skip scan.
 #[test]
 fn intra_triple_repeated_var_fallback() {
     let g = load("ex:a ex:knows ex:a . ex:b ex:likes ex:c .");
-    let q = "SELECT DISTINCT ?p WHERE { ?x ?p ?x }";
-
-    // pushdown OFF gives the oracle (enforces ?x==?x via build_row)
-    let (off, on) = on_off(&g, q);
-    assert_eq!(off, on, "repeated-var query must give the same answer on vs off");
-
-    // The correct answer contains only ex:knows (ex:b ex:likes ex:c has subject != object)
-    let expected: Vec<Vec<Option<String>>> =
-        vec![vec![Some("<http://example.org/knows>".to_string())]];
-    assert_eq!(on, expected, "only the self-loop predicate qualifies");
-
-    // Crucially: the pushdown must NOT fire (the guard declines it)
-    distinct_pushdown_testing::reset_stats();
-    distinct_pushdown_testing::set_enabled(true);
-    let _ = query(&g, &format!("{PFX}{q}")).expect("query failed");
-    let (fired, _, _) = distinct_pushdown_testing::stats();
-    assert!(!fired, "pushdown must not fire on a pattern with a repeated variable (?x ?p ?x)");
+    let knows = vec![Some("<http://example.org/knows>".to_owned())];
+    let likes = vec![Some("<http://example.org/likes>".to_owned())];
+    for (pattern, expected, fired) in [
+        ("?x ?p ?x", vec![knows.clone()], false),
+        ("_:x ?p _:x", vec![knows.clone()], false),
+        ("_:x ?p _:y", vec![knows, likes], true),
+    ] {
+        let q = format!("SELECT DISTINCT ?p WHERE {{ {pattern} }}");
+        distinct_pushdown_testing::reset_stats();
+        let (full, on) = on_off(&g, &q);
+        assert_eq!(full, expected, "{q}");
+        assert_eq!(on, full, "{q}");
+        assert_eq!(distinct_pushdown_testing::stats().0, fired, "{q}");
+    }
 }
 
 /// Regression (W3C sparql12 eval-triple-terms/pattern-10): a DISTINCT projection over a
@@ -561,10 +552,11 @@ fn block_scan_anchor_driven_side_equivalence() {
 // pruned by an O(1) membership test instead of the clip+gallop block scan. The load-bearing
 // invariant is DISTINCT result-SET equivalence between the incidence-pruned path and the exact
 // block scan; these tests differentially verify that within one feature-ON binary via the
-// runtime toggle, plus the answer-safety corners (overlay invalidation, probe-bound decline).
+// runtime toggle, plus the answer-safety corners (overlay invalidation, conditioned probes).
 #[cfg(feature = "cs-anchor-incidence")]
 mod incidence {
     use super::*;
+    use sparq_core::store::{Perm, BUILT};
     use sparq_engine::anchor_incidence_testing;
 
     /// Runs `q` with the incidence prune forced OFF (exact block scan) then forced ON,
@@ -576,6 +568,38 @@ mod incidence {
         let on = table(g, q);
         anchor_incidence_testing::set_enabled(prev);
         (off, on)
+    }
+
+    #[test]
+    fn repeated_blank_node_anchor_declines_bound_probes() {
+        // Without the self-loop constraint the anchor is large enough for a block scan.
+        let mut ttl = String::from("ex:a ex:t ex:a . ex:b ex:t ex:o .\n");
+        for i in 0..255 {
+            ttl.push_str(&format!("ex:s{i} ex:t ex:o .\n"));
+        }
+        for (person, pred) in [("a", "good"), ("b", "bad"), ("o", "miss")] {
+            ttl.push_str(&format!(
+                "ex:{person} ex:{pred} ex:target . ex:target ex:{pred} ex:{person} .\n"
+            ));
+        }
+        let g = load(&ttl);
+        let expected = vec![vec![Some("<http://example.org/good>".to_owned())]];
+        for probe in ["_:x ?p ex:target", "ex:target ?p _:x"] {
+            let q = format!("SELECT DISTINCT ?p WHERE {{ _:x ex:t _:x . {probe} }}");
+            let prev = distinct_pushdown_testing::set_enabled(false);
+            let full = table(&g, &q);
+            distinct_pushdown_testing::set_enabled(true);
+            distinct_pushdown_testing::reset_stats();
+            anchor_incidence_testing::reset_stats();
+            let (exact, pruned) = incidence_on_off(&g, &q);
+            distinct_pushdown_testing::set_enabled(prev);
+
+            assert_eq!(full, expected, "{q}");
+            assert_eq!(exact, full, "{q}");
+            assert_eq!(pruned, full, "{q}");
+            assert!(!distinct_pushdown_testing::stats().0, "{q}");
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0), "{q}");
+        }
     }
 
     /// The load-bearing invariant: on the q09 shape the incidence-pruned path and the exact
@@ -736,30 +760,211 @@ mod incidence {
         assert!(!built, "incidence must decline (not build a set) on a graph with an overlay");
     }
 
-    /// A probe with an EXTRA bound position (`?person ex:knows ?x` joined to the anchor via
-    /// ?person, but here the projected predicate slot is bound to a constant in one branch)
-    /// must DECLINE the incidence prune — the base incidence set is over the whole predicate,
-    /// not conditioned on the extra constraint — and the exact scan answers correctly.
-    #[test]
-    fn probe_with_extra_bound_position_declines() {
-        // Query whose probe pattern binds the OBJECT to a constant: the projected `?predicate`
-        // relates a person only via SOME triple, but the pushdown's block scan is over the
-        // constrained pattern. The incidence set (unconstrained) must NOT prune it. We assert
-        // equivalence; the pushdown may decline the whole shape, which is also correct.
-        let mut ttl = String::new();
-        for p in 0..300 {
+    /// Large enough to use the block scan. Each no-hit predicate touches an anchor member
+    /// on a DIFFERENT triple from its bound-constant match, so unconditioned incidence would
+    /// retain it. Target/other conditions have disjoint answers to expose stale cache reuse.
+    fn conditioned_dataset() -> Graph {
+        // Give the outsider an id inside the anchor window to exercise membership checks.
+        let mut ttl =
+            String::from("ex:p0 rdf:type foaf:Person . ex:outsider ex:miss ex:target .\n");
+        for p in 1..300 {
             ttl.push_str(&format!("ex:p{p} rdf:type foaf:Person .\n"));
-            ttl.push_str(&format!("ex:p{p} foaf:knows ex:target .\n"));
-            ttl.push_str(&format!("ex:p{p} foaf:mbox ex:other .\n"));
         }
-        let g = load(&ttl);
-        // Probe binds the object to ex:target: DISTINCT ?predicate where a person is subject of
-        // a triple whose OBJECT is ex:target. (foaf:knows qualifies; foaf:mbox does not.)
-        let q = "SELECT DISTINCT ?predicate WHERE {\n\
-                   ?person rdf:type foaf:Person .\n\
-                   ?person ?predicate ex:target\n\
-                 }";
-        let (off, on) = incidence_on_off(&g, q);
-        assert_eq!(off, on, "extra-bound-position probe differs on vs off (unsound prune?)");
+        ttl.push_str(
+            "ex:p0 ex:hit ex:target .\n\
+             ex:p1 ex:miss ex:other .\n\
+             ex:target ex:incomingHit ex:p0 .\n\
+             ex:other ex:incomingMiss ex:p1 .\n\
+             ex:target ex:incomingMiss ex:outsider .\n\
+             ex:outsider ex:never ex:target, ex:other, ex:noHit .\n\
+             ex:p2 ex:never ex:unqueried .\n\
+             ex:target ex:incomingNever ex:outsider .\n\
+             ex:other ex:incomingNever ex:outsider .\n\
+             ex:unqueried ex:incomingNever ex:p2 .\n\
+             ex:p0 ex:literalHit \"target\" .\n\
+             ex:p1 ex:literalMiss \"other\" .\n\
+             ex:outsider ex:literalMiss \"target\" .\n",
+        );
+        load(&ttl)
+    }
+
+    // Check both incidence settings against the full join and report whether the
+    // exact block scan completed. Leave the enabled run's diagnostics for callers.
+    fn check_conditioned_results(g: &Graph, body: &str, predicates: &[&str]) -> bool {
+        let q = format!("SELECT DISTINCT ?predicate WHERE {{ {body} }}");
+        let mut expected: Table = predicates
+            .iter()
+            .map(|p| vec![Some(format!("<http://example.org/{p}>"))])
+            .collect();
+        expected.sort();
+
+        let prev = anchor_incidence_testing::set_enabled(false);
+        anchor_incidence_testing::reset_stats();
+        distinct_pushdown_testing::reset_stats();
+        let (full, exact) = on_off(g, &q);
+        let exact_fired = distinct_pushdown_testing::stats().0;
+        let disabled = anchor_incidence_testing::stats();
+        anchor_incidence_testing::set_enabled(true);
+        anchor_incidence_testing::reset_stats();
+        distinct_pushdown_testing::reset_stats();
+        let pruned = table(g, &q);
+        anchor_incidence_testing::set_enabled(prev);
+        assert_eq!(full, expected);
+        assert_eq!(exact, full, "exact block scan differs from the full join");
+        assert_eq!(disabled, (false, 0), "the exact scan must bypass incidence");
+        assert_eq!(
+            pruned, exact,
+            "conditioned incidence differs from the exact path"
+        );
+        // A branch may prune before a later UNION branch declines the entire pushdown.
+        assert_eq!(distinct_pushdown_testing::stats().0, exact_fired);
+        exact_fired
+    }
+
+    fn assert_conditioned(g: &Graph, body: &str, predicates: &[&str]) {
+        let exact_fired = check_conditioned_results(g, body, predicates);
+        // A bound object needs OPS for blocks and OSP for incidence. A bound
+        // subject needs SPO and SOP respectively. Compact indexes lack OPS and SOP.
+        let (built, skipped) = anchor_incidence_testing::stats();
+        let full_index = BUILT.contains(&Perm::Ops) && BUILT.contains(&Perm::Sop);
+        if full_index {
+            assert!(exact_fired, "both runs must complete the block scan");
+        }
+        if full_index && !g.store().has_overlay() {
+            assert!(built, "conditioned incidence must build");
+            assert!(
+                skipped > 0,
+                "conditioned incidence must prune a no-hit predicate"
+            );
+        } else {
+            assert_eq!((built, skipped), (false, 0), "incidence must decline");
+        }
+    }
+
+    #[test]
+    fn reopened_compact_store_preserves_base_and_overlay_predicates() {
+        let root = std::env::temp_dir().join(format!(
+            "sparq-incidence-{}",
+            oxrdf::BlankNode::default().as_str()
+        ));
+        let graph = conditioned_dataset();
+        let object = "?person rdf:type foaf:Person . ?person ?predicate ex:target";
+        let subject = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        for compressed in [false, true] {
+            let dir = root.join(if compressed { "compressed" } else { "raw" });
+            if compressed {
+                graph.save_compressed(&dir).unwrap();
+            } else {
+                graph.save(&dir).unwrap();
+            }
+            // Reproduce the compact writer's empty permutation files even when
+            // this test binary has all six orders compiled in.
+            for perm in [Perm::Sop, Perm::Pso, Perm::Ops] {
+                std::fs::write(dir.join(format!("perm{}.bin", perm as usize)), []).unwrap();
+            }
+            let base = Graph::open(&dir).unwrap();
+            // Missing OPS forces a full join. Missing SOP only disables incidence
+            // because SPO still supports the exact subject-bound block scan.
+            assert!(!check_conditioned_results(&base, object, &["hit"]));
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
+            assert!(check_conditioned_results(&base, subject, &["incomingHit"]));
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
+
+            let mut fork = base.fork();
+            sparq_engine::update_in_place(
+                &mut fork,
+                &format!("{PFX}INSERT DATA {{ ex:p4 ex:new ex:target }}"),
+            )
+            .unwrap();
+            assert!(fork.store().has_overlay());
+            assert!(!check_conditioned_results(&fork, object, &["hit", "new"]));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn probe_with_extra_bound_object_prunes() {
+        assert_conditioned(
+            &conditioned_dataset(),
+            "?person rdf:type foaf:Person . ?person ?predicate ex:target",
+            &["hit"],
+        );
+    }
+
+    #[test]
+    fn conditioned_probe_prunes_all_candidates_without_a_hit() {
+        assert_conditioned(
+            &conditioned_dataset(),
+            "?person rdf:type foaf:Person . ?person ?predicate ex:noHit",
+            &[],
+        );
+    }
+
+    #[test]
+    fn probe_with_extra_bound_subject_prunes() {
+        let mut g = conditioned_dataset();
+        let body = "?person rdf:type foaf:Person . ex:target ?predicate ?person";
+        assert_conditioned(&g, body, &["incomingHit"]);
+        // Even a compact index has SPO for the exact scan. An overlay must
+        // expose both changes in that same subject range without using incidence.
+        assert!(distinct_pushdown_testing::stats().0);
+        sparq_engine::update_in_place(
+            &mut g,
+            &format!(
+                "{PFX}DELETE DATA {{ ex:target ex:incomingHit ex:p0 }}; \
+                 INSERT DATA {{ ex:target ex:incomingMiss ex:p1 }}"
+            ),
+        )
+        .unwrap();
+        assert!(g.store().has_overlay());
+        assert_conditioned(&g, body, &["incomingMiss"]);
+        assert!(distinct_pushdown_testing::stats().0);
+    }
+
+    #[test]
+    fn probe_with_extra_bound_literal_prunes() {
+        assert_conditioned(
+            &conditioned_dataset(),
+            "?person rdf:type foaf:Person . ?person ?predicate \"target\"",
+            &["literalHit"],
+        );
+    }
+
+    #[test]
+    fn conditioned_cache_separates_bound_ids_and_join_positions() {
+        // Reuse each id in both positions, with disjoint answers in all four cases.
+        let branches = [
+            "{ ?person rdf:type foaf:Person . ?person ?predicate ex:target }",
+            "{ ?person rdf:type foaf:Person . ?person ?predicate ex:other }",
+            "{ ?person rdf:type foaf:Person . ex:target ?predicate ?person }",
+            "{ ?person rdf:type foaf:Person . ex:other ?predicate ?person }",
+            // Same key as the first branch, despite the renamed join variable.
+            "{ ?x rdf:type foaf:Person . ?x ?predicate ex:target }",
+        ];
+        let g = conditioned_dataset();
+        let expected = ["hit", "miss", "incomingHit", "incomingMiss"];
+        assert_conditioned(&g, &branches.join(" UNION "), &expected);
+        let reversed: Vec<_> = branches.into_iter().rev().collect();
+        assert_conditioned(&g, &reversed.join(" UNION "), &expected);
+    }
+
+    #[test]
+    fn incidence_declines_non_predicate_projection() {
+        let g = conditioned_dataset();
+        for probe in [
+            "?value ?predicate ?person",
+            "?person ?predicate ?value",
+            "?value ex:incomingHit ?person",
+        ] {
+            let q = format!(
+                "SELECT DISTINCT ?value WHERE {{ ?person rdf:type foaf:Person . {probe} }}"
+            );
+            let (off, on) = incidence_on_off(&g, &q);
+            assert_eq!(off, on, "incidence must only prune projected predicates");
+            assert!(!on.is_empty());
+            anchor_incidence_testing::reset_stats();
+            assert_eq!(table(&g, &q), off);
+            assert_eq!(anchor_incidence_testing::stats(), (false, 0));
+        }
     }
 }

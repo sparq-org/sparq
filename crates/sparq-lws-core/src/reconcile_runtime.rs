@@ -90,6 +90,13 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
     ) -> Result<(), SparqError> {
         self.0.move_to_trash(iri, parent, member, fields).await
     }
+    async fn change_subtree(
+        &self,
+        tree: &sparq_lws_core::store::history::Subtree,
+        op: sparq_lws_core::store::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        self.0.change_subtree(tree, op).await
+    }
     async fn restore_from_trash(
         &self,
         member: &str,

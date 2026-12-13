@@ -48,6 +48,65 @@ fn signed(n: Fr, negative: bool) -> Result<i128, Error> {
     checked(if negative { -magnitude } else { magnitude })
 }
 impl Integer {
+    pub(crate) fn visit_variables(&self, visit: &mut impl FnMut(Var)) {
+        match self {
+            Self::Term(Slot::Variable(v)) => visit(*v),
+            Self::Term(Slot::Parameter(_)) => (),
+            Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b) => {
+                a.visit_variables(visit);
+                b.visit_variables(visit);
+            }
+        }
+    }
+
+    /// Arithmetic parameters are fresh per occurrence. Reuse the first
+    /// constant slot of a folded subtree, preserving all other slot indices.
+    pub(crate) fn fold(&mut self, plan: &mut crate::plan::Plan) {
+        let (Self::Add(a, b) | Self::Subtract(a, b) | Self::Multiply(a, b)) = self else {
+            return;
+        };
+        let mut constant = true;
+        a.visit_variables(&mut |_| constant = false);
+        b.visit_variables(&mut |_| constant = false);
+        if !constant {
+            a.fold(plan);
+            b.fold(plan);
+            return;
+        }
+        let Ok(params) =
+            crate::interp::parameter_cells(&plan.parameters, &crate::credential::SuiteEncoder)
+        else {
+            return;
+        };
+        let Ok((n, false)) = self.evaluate(&[], &[], &params) else {
+            return;
+        };
+        let magnitude = Fr::from(n.unsigned_abs());
+        let key = offset() + if n < 0 { -magnitude } else { magnitude };
+        let decimal = n % SCALE != 0;
+        let Ok(lexical) =
+            crate::interp_closed_group::key_lexical(field_to_be_bytes_32(&key), decimal)
+        else {
+            return;
+        };
+        let mut first = &*self;
+        while let Self::Add(a, _) | Self::Subtract(a, _) | Self::Multiply(a, _) = first {
+            first = a;
+        }
+        let Self::Term(Slot::Parameter(id)) = first else {
+            unreachable!()
+        };
+        let dt = if decimal {
+            oxrdf::vocab::xsd::DECIMAL
+        } else {
+            oxrdf::vocab::xsd::INTEGER
+        };
+        plan.parameters[*id as usize] =
+            crate::plan::Parameter::Term(oxrdf::Literal::new_typed_literal(lexical, dt).into());
+        *self = Self::Term(Slot::Parameter(*id));
+        plan.disclosure.folded = true;
+    }
+
     fn evaluate(
         &self,
         vars: &[Var],

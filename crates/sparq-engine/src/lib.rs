@@ -24,6 +24,7 @@ pub mod cs;
 mod cs_gate;
 mod dataset;
 mod exec;
+pub use exec::is_builtin_cast;
 mod query_failure;
 pub use query_failure::{BudgetExceeded, EvaluationCapacity, QueryFailure};
 mod explain;
@@ -144,10 +145,9 @@ pub mod txn;
 #[cfg(feature = "cs-planner")]
 pub use cs::{with_cs_table, CsSet, CsTable};
 // [OPUS-4.8] (sq-iywur) Opt-in DPccp dynamic-programming join-order enumerator — gated
-// on the non-default `dp-planner` feature. `with_dp_planner`(`_budget`) installs it per
-// thread (like `with_cs_table`); the default planner stays greedy GOO. Order-only: it
-// changes join order, never the query answer. When off, zero DP code compiles and the
-// default native + wasm builds are byte-identical.
+// on the non-default `dp-planner` library feature. Once compiled, DP is active
+// by default. `without_dp_planner` or a zero budget selects greedy GOO within
+// the calling thread's scope. Plain BGPs can use indexed execution.
 #[cfg(feature = "dp-planner")]
 pub mod dp;
 #[cfg(feature = "dp-planner")]
@@ -889,10 +889,19 @@ pub(crate) fn view_scope(active: &Option<Graph>) -> Option<exec::view::Guard> {
 pub struct PreparedQuery {
     query: Query,
     versions: Vec<String>,
+    #[cfg(feature = "params")]
+    binding_transform: Option<Box<BindingTransform>>,
     // Bag-equivalent rewrites can skip checked operands. Keep the input plan
     // when it changed so semantic capacity limits still observe those operands.
     #[cfg(feature = "algebra-rewrite")]
     unrewritten: Option<Box<Query>>,
+}
+
+#[cfg(feature = "params")]
+#[derive(Debug, Clone)]
+struct BindingTransform {
+    source: PreparedQuery,
+    apply: fn(Query) -> Query,
 }
 
 impl PreparedQuery {
@@ -909,16 +918,54 @@ impl PreparedQuery {
     /// Numeric or temporal capacity limits use the original algebra, retained
     /// when rewriting changed it, so rewrites cannot hide checked operands.
     pub fn parse(sparql: &str) -> Result<PreparedQuery, String> {
+        Ok(Self::parse_source(sparql)?.optimize())
+    }
+
+    fn parse_source(sparql: &str) -> Result<Self, String> {
         let (query, version) = parse_versioned_query(SparqlParser::new(), sparql).map_err(|e| e.to_string())?;
-        #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
-        let mut prepared = Self::from_query_with_versions(query, version)?;
+        Self::from_query_with_versions(query, version)
+    }
+
+    #[cfg_attr(not(feature = "algebra-rewrite"), allow(unused_mut))]
+    fn optimize(mut self) -> Self {
         #[cfg(feature = "algebra-rewrite")]
-        {
-            if let Some(rewritten) = rewrite::rewrite_query_ref(&prepared.query) {
-                prepared.unrewritten = Some(Box::new(std::mem::replace(&mut prepared.query, rewritten)));
-            }
+        if let Some(rewritten) = rewrite::rewrite_query_ref(&self.query) {
+            self.unrewritten = Some(Box::new(std::mem::replace(&mut self.query, rewritten)));
         }
-        Ok(prepared)
+        self
+    }
+
+    /// Parses a query and applies an algebra transform while retaining VERSION announcements.
+    ///
+    /// The transform runs on the parsed algebra before the opt-in `algebra-rewrite`
+    /// pass. Numeric and temporal capacity limits use the transformed algebra
+    /// before that pass.
+    ///
+    /// With the opt-in `params` feature, each `bind` substitutes into the source
+    /// algebra and reapplies the transform. Generated variables and projections
+    /// are outside the parameter binding scope.
+    pub fn parse_with_transform(
+        sparql: &str,
+        transform: fn(Query) -> Query,
+    ) -> Result<Self, String> {
+        Ok(Self::parse_source(sparql)?.apply_transform(transform))
+    }
+
+    fn apply_transform(self, transform: fn(Query) -> Query) -> Self {
+        #[cfg(feature = "params")]
+        let binding_transform = Some(Box::new(BindingTransform {
+            source: self.clone(),
+            apply: transform,
+        }));
+        Self {
+            query: transform(self.query),
+            versions: self.versions,
+            #[cfg(feature = "params")]
+            binding_transform,
+            #[cfg(feature = "algebra-rewrite")]
+            unrewritten: None,
+        }
+        .optimize()
     }
 
     /// Retains parser metadata when callers rewrite an algebra's dataset.
@@ -930,6 +977,8 @@ impl PreparedQuery {
         let prepared = Self {
             query,
             versions,
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         };
@@ -1000,10 +1049,13 @@ impl PreparedQuery {
     /// Use after structural rewrites of this query. Unlike `From<Query>`,
     /// this preserves the source query's EBV contract without re-parsing text.
     /// The replacement is evaluated as supplied, including under capacity limits.
+    /// A later parameter binding uses the replacement algebra.
     pub fn with_query(&self, query: Query) -> Self {
         Self {
             query,
             versions: self.versions.clone(),
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         }
@@ -1049,6 +1101,12 @@ impl PreparedQuery {
     /// constructors ([`params::value`]).
     #[cfg(feature = "params")]
     pub fn bind(&self, name: &str, value: oxrdf::Term) -> Result<PreparedQuery, String> {
+        if let Some(transform) = &self.binding_transform {
+            return Ok(transform
+                .source
+                .bind(name, value)?
+                .apply_transform(transform.apply));
+        }
         let mut bound = params::bind_query(&self.query, name, value.clone()).map_err(|e| e.to_string())?;
         #[cfg(feature = "algebra-rewrite")]
         if let Some(query) = &self.unrewritten {
@@ -1066,6 +1124,8 @@ impl From<Query> for PreparedQuery {
         PreparedQuery {
             query,
             versions: Vec::new(),
+            #[cfg(feature = "params")]
+            binding_transform: None,
             #[cfg(feature = "algebra-rewrite")]
             unrewritten: None,
         }
@@ -1219,6 +1279,41 @@ pub fn query_prepared_with_budget_detailed(
             _ => Err("only SELECT and ASK queries are supported".into()),
         })();
         result.map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
+    })
+}
+
+/// Evaluates a basic graph pattern with one occurrence restricted to another index.
+///
+/// The alternate store must use `graph`'s dictionary IDs. All other occurrences
+/// scan the default graph. An optional input pattern supplies bindings for
+/// the join and uses a single NOW instant with no BASE, even when nested.
+/// The entire query shares one budget.
+/// Empty results retain the input and pattern variables.
+///
+/// # Errors
+/// Returns a typed budget or evaluation failure. An out-of-range occurrence or
+/// active query tracing rejects evaluation.
+pub fn query_bgp_with_pattern_source(
+    graph: &Graph,
+    patterns: &[spargebra::term::TriplePattern],
+    alternate: (usize, &sparq_core::store::TripleStore),
+    input: Option<&spargebra::algebra::GraphPattern>,
+    budget: &QueryBudget,
+) -> Result<QueryResult, QueryFailure> {
+    if alternate.0 >= patterns.len() {
+        return Err(QueryFailure::Evaluation("BGP occurrence out of range".into()));
+    }
+    #[cfg(feature = "zk")]
+    if zk::enabled() {
+        return Err(QueryFailure::Evaluation(
+            "Alternate BGP indexes are unavailable during query tracing".into(),
+        ));
+    }
+    let semantics = budget.ebv_semantics.unwrap_or_default();
+    exec::budget::with_query_budget(budget, semantics, || {
+        let _query_base = exec::set_query_base(None);
+        exec::eval_select_with_pattern_source(graph, patterns, alternate, input)
+            .map_err(|message| exec::budget::failure().unwrap_or(QueryFailure::Evaluation(message)))
     })
 }
 
@@ -1757,6 +1852,23 @@ mod tests {
         Graph::load_str(DATA, "turtle").unwrap()
     }
 
+    // Subject k has ex:v values k..k+values_per_subject. Build the indexes directly
+    // so crossing PAR_THRESHOLD doesn't require parsing a large Turtle fixture.
+    fn integer_value_graph(prefix: &str, subjects: usize, values_per_subject: usize) -> Graph {
+        use sparq_core::dict::{inline_id_of_int, Dict};
+
+        let mut dict = Dict::with_capacity(subjects + 1);
+        let v = dict.intern_iri("http://ex/v");
+        let mut triples = Vec::with_capacity(subjects * values_per_subject);
+        for k in 0..subjects {
+            let s = dict.intern_iri(&format!("http://ex/{prefix}{k}"));
+            for i in 0..values_per_subject {
+                triples.push([s, v, inline_id_of_int((k + i) as i64).unwrap()]);
+            }
+        }
+        Graph::from_parts(dict, triples)
+    }
+
     fn count(q: &str) -> usize {
         query(&g(), q).unwrap().len()
     }
@@ -2040,30 +2152,32 @@ mod tests {
     /// group `k` has values k..k+60 so SUM = 60*k + (0+..+59) = 60*k + 1770.
     #[test]
     fn group_aggregate_above_par_threshold_complete() {
-        let mut data = String::from("@prefix ex: <http://ex/> .\n");
-        for k in 0..1000u32 {
-            for i in 0..60u32 {
-                data.push_str(&format!("ex:s{k} ex:v {} .\n", k + i));
-            }
-        }
-        let gg = Graph::load_str(&data, "turtle").unwrap();
+        let gg = integer_value_graph("s", 1000, 60);
+        assert_eq!(gg.len(), 60_000);
         let r = query(
             &gg,
             "PREFIX ex: <http://ex/> SELECT ?s (SUM(?v) AS ?sum) WHERE { ?s ex:v ?v } GROUP BY ?s",
         )
         .unwrap();
         assert_eq!(r.len(), 1000, "every group must be emitted exactly once");
-        // Index group -> sum string and spot-check a few groups across the chunk boundary.
+        // Input rows trigger parallel evaluation. The groups fit in a single output batch.
         use std::collections::HashMap;
-        let sums: HashMap<String, String> = r
+        let sums: HashMap<_, _> = r
             .rows
             .iter()
-            .map(|row| (row[0].as_ref().unwrap().to_string(), row[1].as_ref().unwrap().to_string()))
+            .map(|row| {
+                (
+                    row[0].as_ref().unwrap().to_string(),
+                    row[1].as_ref().unwrap(),
+                )
+            })
             .collect();
-        for k in [0u32, 1, 499, 500, 833, 999] {
+        for k in 0..1000u32 {
             let want = 60 * k + 1770;
-            let got = sums.get(&format!("<http://ex/s{k}>")).expect("group present");
-            assert!(got.contains(&want.to_string()), "group {k}: SUM want {want}, got {got}");
+            let &got = sums
+                .get(&format!("<http://ex/s{k}>"))
+                .expect("group present");
+            assert_eq!(got, &Term::Literal(oxrdf::Literal::from(want)), "group {k}");
         }
     }
 
@@ -2540,6 +2654,539 @@ mod tests {
         assert_eq!(n("SELECT * WHERE { ?s ?p ?o }"), 1);
     }
 
+    fn source_input(body: &str) -> spargebra::algebra::GraphPattern {
+        use spargebra::algebra::GraphPattern;
+        let Query::Select {
+            pattern: GraphPattern::Project { inner, .. },
+            ..
+        } = SparqlParser::new()
+            .parse_query(&format!("SELECT * WHERE {{ {body} }}"))
+            .unwrap()
+        else {
+            panic!("Expected SELECT projection");
+        };
+        *inner
+    }
+
+    fn source_patterns(body: &str) -> Vec<spargebra::term::TriplePattern> {
+        let spargebra::algebra::GraphPattern::Bgp { patterns } = source_input(body) else {
+            panic!("Expected a basic graph pattern");
+        };
+        patterns
+    }
+
+    #[test]
+    fn pattern_source_empty_join_keeps_input_and_nested_variables() {
+        let graph = Graph::load_str(
+            "<urn:a> <urn:p> <urn:b> . <urn:b> <urn:q> <urn:c> .",
+            "turtle",
+        )
+        .unwrap();
+        let empty = sparq_core::store::TripleStore::from_triples(Vec::new());
+        let input = source_input("VALUES ?tag { UNDEF }");
+        for (body, expected) in [
+            ("?x <urn:absent> ?y", vec!["tag", "x", "y"]),
+            ("?x <urn:p> ?y . ?y <urn:q> ?z", vec!["tag", "x", "y", "z"]),
+            (
+                "?x <urn:absent> <<(?y ?pred <<(?z ?pred ?tag)>>)>>",
+                vec!["tag", "x", "y", "pred", "z"],
+            ),
+        ] {
+            let result = query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (0, &empty),
+                Some(&input),
+                &QueryBudget::default(),
+            )
+            .unwrap();
+            assert!(result.rows.is_empty());
+            assert_eq!(
+                result.vars.iter().map(Variable::as_str).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "zkvm")))]
+    #[test]
+    fn pattern_source_scopes_now_for_the_entire_input() {
+        use exec::query_now::UNSCOPED_FALLBACKS;
+        use std::sync::atomic::Ordering;
+        let graph = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+        let input = source_input("BIND(NOW() AS ?t1) BIND(NOW() AS ?t2) FILTER(?t1 = ?t2)");
+        let before = UNSCOPED_FALLBACKS.load(Ordering::Relaxed);
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?x <urn:p> ?y"),
+            (0, graph.store()),
+            Some(&input),
+            &QueryBudget::default(),
+        )
+        .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(UNSCOPED_FALLBACKS.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn pattern_source_scopes_base_inside_a_registered_function() {
+        let graph = Graph::load_str("<urn:a> <urn:p> <urn:b> .", "turtle").unwrap();
+        let nested = move || {
+            let result = query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns("<urn:a> <urn:p> <urn:b>"),
+                (0, graph.store()),
+                Some(&source_input(r#"BIND(IRI("child") AS ?iri)"#)),
+                &QueryBudget::default(),
+            )
+            .unwrap();
+            assert_eq!(result.rows, [vec![None]]);
+        };
+        nested();
+        let mut registry = FunctionRegistry::new();
+        registry.register("urn:nested", move |_| {
+            nested();
+            Ok(oxrdf::Literal::from(true).into())
+        });
+        let outer = query_with_functions(
+            &Graph::default(),
+            r#"BASE <https://example.org/outer/> SELECT ?ok ?iri WHERE {
+                BIND(<urn:nested>() AS ?ok) BIND(IRI("child") AS ?iri)
+            }"#,
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(outer.rows[0][0], Some(oxrdf::Literal::from(true).into()));
+        assert_eq!(
+            outer.rows[0][1],
+            Some(
+                oxrdf::NamedNode::new("https://example.org/outer/child")
+                    .unwrap()
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn pattern_source_cyclic_join_restricts_one_trie_and_keeps_input_duplicates() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :a :p :hub ; :r :u, :d, :e, :f . :b :p :hub ; :r :v, :d, :e, :f .
+             :c :p :hub ; :r :w . :hub :q :u, :v, :w .",
+            "turtle",
+        )
+        .unwrap();
+        let iri = |v| Term::NamedNode(oxrdf::NamedNode::new(v).unwrap());
+        let source = sparq_core::store::TripleStore::from_triples(
+            ["urn:a", "urn:b"]
+                .map(|s| [s, "urn:p", "urn:hub"].map(|v| graph.id_of(&iri(v)).unwrap()))
+                .into(),
+        );
+        let input = source_input("VALUES ?x { UNDEF UNDEF }");
+        let run = |body, index| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (index, &source),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(4),
+                    ..QueryBudget::default()
+                },
+            )
+            .unwrap()
+        };
+        let result = run("?m <urn:q> ?z . ?x <urn:p> ?m . ?x <urn:r> ?z", 1);
+        let x = result.vars.iter().position(|v| v.as_str() == "x").unwrap();
+        assert_eq!(result.rows.len(), 4);
+        for name in ["urn:a", "urn:b"] {
+            assert_eq!(
+                result
+                    .rows
+                    .iter()
+                    .filter(|r| r[x] == Some(iri(name)))
+                    .count(),
+                2
+            );
+        }
+        // The ground check must use the selected store too.
+        let empty = run(
+            "<urn:c> <urn:p> <urn:hub> . ?x <urn:p> ?m . ?m <urn:q> ?z . ?x <urn:r> ?z",
+            0,
+        );
+        assert!(empty.rows.is_empty());
+    }
+
+    fn assert_source_iris<const N: usize>(
+        result: &QueryResult,
+        names: [&str; N],
+        expected: &[[&str; N]],
+    ) {
+        assert_eq!(result.vars.len(), N);
+        let cols = names.map(|name| result.vars.iter().position(|v| v.as_str() == name).unwrap());
+        let mut rows: Vec<_> = result
+            .rows
+            .iter()
+            .map(|row| {
+                cols.map(|i| match &row[i] {
+                    Some(Term::NamedNode(iri)) => iri.as_str(),
+                    cell => panic!("Expected an IRI, got {cell:?}"),
+                })
+            })
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn pattern_source_keeps_full_cyclic_input_plan() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> . :a :key :only ; :p :a, :b . :b :p :a, :b .",
+            "turtle",
+        )
+        .unwrap();
+        let id = |v| {
+            graph
+                .id_of(&Term::NamedNode(oxrdf::NamedNode::new(v).unwrap()))
+                .unwrap()
+        };
+        let loops = sparq_core::store::TripleStore::from_triples(
+            ["urn:a", "urn:b"]
+                .map(|v| [id(v), id("urn:p"), id(v)])
+                .into(),
+        );
+        let triangle = "?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x";
+        // The input is a nested slice. Its four rows must be checked before
+        // projection, even though the outer query only needs two matches.
+        let input = source_input(&format!(
+            "{{ SELECT ?x WHERE {{ {triangle} . ?x <urn:key> <urn:only> }} LIMIT 1 }}"
+        ));
+        let run = |max_rows| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(triangle),
+                (1, &loops),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(max_rows),
+                    ..QueryBudget::default()
+                },
+            )
+        };
+        assert_eq!(run(2).unwrap_err(), QueryFailure::Budget(BudgetExceeded::Rows));
+        let result = run(4).unwrap();
+        assert_source_iris(
+            &result,
+            ["x", "y", "z"],
+            &[["urn:a", "urn:a", "urn:a"], ["urn:a", "urn:b", "urn:b"]],
+        );
+    }
+
+    #[test]
+    fn pattern_source_nested_key_restricts_matches_before_projection() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :r :claim <<(:s :p <<(:a :q :s)>>)>>, <<(:s :p <<(:b :q :s)>>)>>,
+                       <<(:s :p <<(:c :q :s)>>)>>, <<(:s :p <<(:a :q :other)>>)>> .",
+            "turtle",
+        )
+        .unwrap();
+        let input = source_input("VALUES ?x { <urn:a> <urn:b> }");
+        let run = |body| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(body),
+                (0, graph.store()),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(2),
+                    ..QueryBudget::default()
+                },
+            )
+            .unwrap()
+        };
+        let result = run("?r <urn:claim> <<(?s <urn:p> <<(?x ?pred ?s)>>)>>");
+        assert_source_iris(
+            &result,
+            ["x", "r", "s", "pred"],
+            &[
+                ["urn:a", "urn:r", "urn:s", "urn:q"],
+                ["urn:b", "urn:r", "urn:s", "urn:q"],
+            ],
+        );
+        let empty = run("?r <urn:claim> <<(?s <urn:p> <<(?x <urn:missing> ?s)>>)>>");
+        assert!(empty.rows.is_empty());
+    }
+
+    #[test]
+    fn pattern_source_preserves_key_pairs_and_partial_bindings() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> .
+             :a :p :hub ; :r :u, :v, :w . :b :p :hub ; :r :u, :v, :w .
+             :c :p :hub ; :r :u, :v, :w . :hub :q :u, :v, :w .",
+            "turtle",
+        )
+        .unwrap();
+        // Only the (s, z) pairs are always bound. Matching the two columns
+        // independently would admit every pair and exhaust the budget.
+        let input = source_input(
+            "VALUES (?z ?m ?s ?tag) {
+                (<urn:u> UNDEF <urn:a> <urn:one>) (<urn:u> UNDEF <urn:a> <urn:one>)
+                (<urn:v> <urn:hub> <urn:b> <urn:two>) (<urn:w> <urn:other> <urn:c> <urn:three>)
+            }",
+        );
+        for block in [
+            "?s <urn:p> ?m . ?m <urn:q> ?z",
+            "?s <urn:p> ?m . ?m <urn:q> ?z . ?s <urn:r> ?z",
+        ] {
+            let patterns = source_patterns(block);
+            let run = |input| {
+                query_bgp_with_pattern_source(
+                    &graph,
+                    &patterns,
+                    (1, graph.store()),
+                    Some(input),
+                    &QueryBudget {
+                        max_rows: Some(4),
+                        ..QueryBudget::default()
+                    },
+                )
+                .unwrap()
+            };
+            assert_source_iris(
+                &run(&input),
+                ["s", "m", "z", "tag"],
+                &[
+                    ["urn:a", "urn:hub", "urn:u", "urn:one"],
+                    ["urn:a", "urn:hub", "urn:u", "urn:one"],
+                    ["urn:b", "urn:hub", "urn:v", "urn:two"],
+                ],
+            );
+            assert!(run(&source_input("VALUES ?tag {}")).rows.is_empty());
+        }
+    }
+
+    #[test]
+    fn pattern_source_restricts_only_the_selected_occurrence() {
+        use sparq_core::store::TripleStore;
+        use spargebra::algebra::GraphPattern;
+
+        let graph = Graph::load_str(
+            "@prefix : <urn:> . :a :p :b . :b :p :c, :d . :c :p :e . :d :p :f .",
+            "turtle",
+        )
+        .unwrap();
+        let allowed = ["urn:b", "urn:p", "urn:c"].map(|iri| {
+            let term = Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap());
+            graph.id_of(&term).unwrap()
+        });
+        let source = TripleStore::from_triples(vec![allowed]);
+        let patterns = source_patterns("<urn:a> <urn:p> ?x . ?x <urn:p> ?y");
+        let input = GraphPattern::Values {
+            variables: vec![Variable::new("x").unwrap()],
+            bindings: vec![vec![None]],
+        };
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &patterns,
+            (1, &source),
+            Some(&input),
+            &QueryBudget {
+                max_rows: Some(1),
+                ..QueryBudget::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(result.vars, ["x", "y"].map(|v| Variable::new(v).unwrap()));
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some(graph.dict().term(allowed[0])),
+                Some(graph.dict().term(allowed[2])),
+            ]]
+        );
+
+        // Three connected patterns qualify for DP on the default store.
+        // Only the middle scan reads the alternate index here, and both
+        // copies of the input must survive without following the :d edge.
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s <urn:p> ?x . ?x <urn:p> ?y . ?y <urn:p> ?z"),
+            (1, &source),
+            Some(&source_input("VALUES ?s { <urn:a> <urn:a> }")),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(
+            &result,
+            ["s", "x", "y", "z"],
+            &[["urn:a", "urn:b", "urn:c", "urn:e"]; 2],
+        );
+    }
+
+    #[test]
+    fn pattern_source_bind_runs_use_the_alternate_index_for_every_key() {
+        let mut data =
+            String::from("@prefix : <urn:> . :a :p :new, :old . :b :p :new, :old . :c :p :old .");
+        // Make a bind join selective. The first probe and subsequent runs
+        // over the borrowed index must all exclude the settled :old edges.
+        for i in 0..32 {
+            data.push_str(&format!(" :other{i} :p :new ."));
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let new = graph
+            .id_of(&Term::NamedNode(oxrdf::NamedNode::new("urn:new").unwrap()))
+            .unwrap();
+        let source = sparq_core::store::TripleStore::from_triples(
+            graph.iter_ids().filter(|row| row[2] == new).collect(),
+        );
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s ?p ?o"),
+            (0, &source),
+            Some(&source_input(
+                "VALUES ?s { <urn:b> <urn:a> <urn:c> <urn:b> }",
+            )),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(
+            &result,
+            ["s", "p", "o"],
+            &[
+                ["urn:a", "urn:p", "urn:new"],
+                ["urn:b", "urn:p", "urn:new"],
+                ["urn:b", "urn:p", "urn:new"],
+            ],
+        );
+    }
+
+    #[test]
+    fn pattern_source_charges_deferred_input_before_a_selective_join() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> . :a :p :x, :y . :x :q :z . :other :q :b, :c .",
+            "turtle",
+        )
+        .unwrap();
+        let patterns = source_patterns("?s <urn:p> ?m . ?m <urn:q> ?o");
+        let input = source_input("VALUES ?s { <urn:a> <urn:a> }");
+        let run = |max_rows, max_bytes| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &patterns,
+                (0, graph.store()),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(max_rows),
+                    max_bytes: Some(max_bytes),
+                    ..QueryBudget::unlimited()
+                },
+            )
+        };
+        // Joining the input with :p yields four rows. Only two survive :q.
+        let bytes = 4 * 2 * std::mem::size_of::<sparq_core::dict::Id>();
+        assert_source_iris(
+            &run(4, bytes).unwrap(),
+            ["s", "m", "o"],
+            &[["urn:a", "urn:x", "urn:z"], ["urn:a", "urn:x", "urn:z"]],
+        );
+        assert_eq!(
+            run(3, bytes).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Rows)
+        );
+        assert_eq!(
+            run(4, bytes - 1).unwrap_err(),
+            QueryFailure::Budget(BudgetExceeded::Bytes)
+        );
+    }
+
+    #[test]
+    fn pattern_source_keeps_antijoin_seeds_local_to_the_input() {
+        let graph = Graph::load_str(
+            r#"@prefix : <urn:> .
+               :a :key "keep"; :p :new, :old .
+               :b :key "drop"; :p :other .
+               :rule :deny "drop", "keep" .
+               :check :active "drop" ."#,
+            "turtle",
+        )
+        .unwrap();
+        // Seeding ?k splits the anti-join into two scans of the full graph.
+        // Only :a survives, and only its :new edge is in the alternate index.
+        let input = source_input(
+            "{ SELECT ?s WHERE {
+                ?s <urn:key> ?key
+                OPTIONAL {
+                    ?rule <urn:deny> ?k . ?check <urn:active> ?k
+                    FILTER(sameTerm(?key, ?k))
+                } FILTER(!bound(?rule))
+            } }",
+        );
+        let [p, old] = ["urn:p", "urn:old"].map(|iri| {
+            graph
+                .id_of(&Term::NamedNode(oxrdf::NamedNode::new(iri).unwrap()))
+                .unwrap()
+        });
+        let source = sparq_core::store::TripleStore::from_triples(
+            graph
+                .iter_ids()
+                .filter(|row| row[1] == p && row[2] != old)
+                .collect(),
+        );
+        theta_antijoin_testing::reset_stats();
+        let result = query_bgp_with_pattern_source(
+            &graph,
+            &source_patterns("?s <urn:p> ?o"),
+            (0, &source),
+            Some(&input),
+            &QueryBudget::unlimited(),
+        )
+        .unwrap();
+        assert_source_iris(&result, ["s", "o"], &[["urn:a", "urn:new"]]);
+        assert_eq!(theta_antijoin_testing::stats(), (true, 1, 2));
+    }
+
+    #[test]
+    fn pattern_source_filters_shared_keys_before_the_row_budget() {
+        use sparq_core::store::TripleStore;
+        use std::fmt::Write;
+
+        let mut data = String::from("<urn:keep> <urn:gate> <urn:target>; <urn:p> <urn:target> .");
+        for i in 0..5000 {
+            write!(data, " <urn:s{i}> <urn:p> <urn:o{i}> .").unwrap();
+        }
+        let graph = Graph::load_str(&data, "turtle").unwrap();
+        let predicate = graph
+            .id_of(&Term::NamedNode(oxrdf::NamedNode::new("urn:p").unwrap()))
+            .unwrap();
+        let source = TripleStore::from_triples(
+            graph.iter_ids().filter(|row| row[1] == predicate).collect(),
+        );
+        let patterns = source_patterns("?s <urn:gate> ?o . ?s <urn:p> ?o");
+        let budget = QueryBudget {
+            max_rows: Some(1),
+            ..QueryBudget::default()
+        };
+        let run = || query_bgp_with_pattern_source(&graph, &patterns, (1, &source), None, &budget);
+        let result = run().unwrap();
+        assert_eq!(
+            result.rows,
+            vec![vec![
+                Some(Term::NamedNode(oxrdf::NamedNode::new("urn:keep").unwrap())),
+                Some(Term::NamedNode(oxrdf::NamedNode::new("urn:target").unwrap())),
+            ]]
+        );
+        #[cfg(feature = "zk")]
+        {
+            let _guard = zk::install();
+            assert!(matches!(
+                run(),
+                Err(QueryFailure::Evaluation(message)) if message.contains("query tracing")
+            ));
+            assert!(zk::take().steps.is_empty());
+        }
+    }
+
     #[test]
     fn named_graph_query_over_default_only_is_empty() {
         // A graph loaded without named graphs: GRAPH ?g matches nothing (no error). Named-graph
@@ -2815,10 +3462,10 @@ mod tests {
         assert!(whole.ends_with("]}}"));
     }
 
-    /// A cancellation raised by the sink after its first chunk stops a large parallel
-    /// stream: no later chunk and no `]}}`, so the aborted body never looks complete.
+    /// Even above the parallel threshold a scan flushes at a row boundary near
+    /// the byte target. Cancellation from that first chunk stops the stream.
     #[test]
-    fn cancel_from_the_first_chunk_stops_a_parallel_select_json_stream() {
+    fn cancel_from_the_first_chunk_stops_a_large_select_json_scan() {
         use std::fmt::Write as _;
         use std::ops::ControlFlow;
         use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
@@ -2838,6 +3485,13 @@ mod tests {
         });
         assert_eq!(result.unwrap_err(), "query budget exceeded (cancelled)");
         assert_eq!(chunks, 1, "chunks kept flowing after cancellation");
+        // Allow one binding of overshoot. A parallel fragment would include
+        // many more rows before reaching the sink.
+        assert!(
+            (64 * 1024..64 * 1024 + 128).contains(&body.len()),
+            "first chunk: {} bytes",
+            body.len()
+        );
         assert!(!body.ends_with("]}}"), "a cancelled stream was closed");
     }
 
@@ -3419,6 +4073,15 @@ mod tests {
 
     #[test]
     fn function_registry_xsd_cast_precedence_and_uninstall() {
+        for name in [
+            "boolean", "dateTime", "decimal", "double", "float", "integer", "string",
+        ] {
+            assert!(is_builtin_cast(&format!(
+                "http://www.w3.org/2001/XMLSchema#{name}"
+            )));
+        }
+        assert!(!is_builtin_cast("http://www.w3.org/2001/XMLSchema#int"));
+        assert!(!is_builtin_cast("urn:integer"));
         // A (pathological) registration under an XSD cast IRI must NOT shadow the
         // builtin constructor cast — the cast check runs first.
         let mut reg = doubling_registry();
@@ -3446,13 +4109,15 @@ mod tests {
     #[cfg(feature = "parallel")]
     fn function_registry_reaches_parallel_workers() {
         let n: i64 = 50_001;
-        let mut ttl = String::with_capacity(n as usize * 32);
-        ttl.push_str("@prefix ex: <http://ex/> .\n");
-        for i in 0..n {
-            ttl.push_str(&format!("ex:n{i} ex:v {i} .\n"));
-        }
-        let graph = Graph::load_str(&ttl, "turtle").unwrap();
-        let reg = doubling_registry();
+        let graph = integer_value_graph("n", n as usize, 1);
+        let mut reg = doubling_registry();
+        // A serial fallback would give the same answers without testing worker installation.
+        let iri = "http://ex/fn#double";
+        let double = reg.get(iri).unwrap().clone();
+        reg.register(iri, move |args| {
+            assert!(rayon::current_thread_index().is_some());
+            double(args)
+        });
         // Parallel FILTER: double(?v) > 2*(n-1) - 1 keeps exactly the last row.
         let r = query_with_functions(
             &graph,
@@ -3465,6 +4130,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.len(), 1);
+        assert_eq!(
+            r.rows[0][0].as_ref().unwrap().to_string(),
+            format!("<http://ex/n{}>", n - 1)
+        );
         // Parallel BIND: every row gets a bound ?d.
         let r = query_with_functions(
             &graph,
