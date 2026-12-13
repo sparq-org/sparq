@@ -1,0 +1,153 @@
+//! Research-grade, externally unaudited indexed Poseidon2 member.
+//! The issuer attests both orders over the same set and the unique VC issuer.
+use crate::{key_class, poseidon as p, Error, Fr};
+use oxrdf::{GraphName, Term};
+use sha2::{Digest, Sha256};
+use sparq_zk::{poseidon2, sig};
+
+pub const NAME: &str = "schnorr-poseidon2-merkle-pos-2026";
+
+pub fn issue(
+    document: &str,
+    config: &str,
+    key: &sig::SecretKey,
+    salt: Fr,
+) -> Result<p::Credential, Error> {
+    p::issue_for(document, config, key, salt, NAME)
+}
+
+pub fn issue_deterministic(
+    document: &str,
+    config: &str,
+    key: &sig::SecretKey,
+    seed: &[u8; 32],
+) -> Result<p::Credential, Error> {
+    p::issue_deterministic_for(document, config, key, seed, NAME)
+}
+
+pub fn matches(config: &str) -> bool {
+    crate::canonical_config(config, NAME).is_ok()
+}
+
+pub fn verify(credential: &p::Credential, key: &sig::PublicKey) -> bool {
+    p::verify_for(credential, key, NAME)
+}
+
+pub fn signed_message(credential: &p::Credential, key: &sig::PublicKey) -> Result<Fr, Error> {
+    let metadata = crate::metadata::from_configuration(&credential.proof_config, key)?;
+    Ok(
+        Index::build(&credential.document, credential.salt)?.message(
+            credential.salt,
+            credential.count,
+            credential.root,
+            &Sha256::digest(credential.proof_config.as_bytes()).into(),
+            metadata.digest,
+        ),
+    )
+}
+
+/// Private holder material. Positions refer to the POS order, offsets to the
+/// canonical quad-hash order of the credential document.
+pub struct Index {
+    offsets: Vec<usize>,
+    levels: Vec<Vec<Fr>>,
+    issuer: Fr,
+}
+
+impl Index {
+    pub fn build(document: &str, salt: Fr) -> Result<Self, Error> {
+        let quads = oxttl::NQuadsParser::new()
+            .for_slice(document.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| Error("quad parsing rejected"))?;
+        let mut roots = quads.iter().filter(|q| q.predicate.as_str()=="http://www.w3.org/1999/02/22-rdf-syntax-ns#type" &&
+            matches!(&q.object,Term::NamedNode(n) if n.as_str()=="https://www.w3.org/2018/credentials#VerifiableCredential"));
+        let subject = &roots
+            .next()
+            .ok_or(Error("missing credential root"))?
+            .subject;
+        if roots.next().is_some() {
+            return Err(Error("multiple credential roots"));
+        }
+        let mut issuers = quads.iter().filter(|q| {
+            q.subject == *subject
+                && q.predicate.as_str() == "https://www.w3.org/2018/credentials#issuer"
+        });
+        let issuer = match (issuers.next(), issuers.next()) {
+            (Some(q), None) if matches!(q.object, Term::NamedNode(_)) => {
+                p::resource_digest(&q.object)?
+            }
+            _ => return Err(Error("expected one issuer IRI")),
+        };
+        let mut rows = Vec::new();
+        for (offset, q) in quads.iter().enumerate() {
+            if q.graph_name != GraphName::DefaultGraph
+                || q.predicate.as_str() == "https://w3id.org/sparq/vcq#verifiedIssuer"
+            {
+                return Err(Error("indexed credential graph or predicate"));
+            }
+            let cells = p::quad_cells(q, 0)?;
+            let [s, pred, o, g] = &cells;
+            // Value intervals require a single complete class. Never move an
+            // out-of-domain value to the other side of an interval.
+            if o.key_class == key_class::UNREPRESENTABLE {
+                return Err(Error("indexed comparison capacity"));
+            }
+            let order =
+                [pred.identity, o.key, o.identity, s.identity, g.identity].map(p::field_bytes);
+            rows.push((order, offset, p::hash_quad(cells.map(|c| c.enc))));
+        }
+        rows.sort_unstable_by_key(|r| r.0);
+        if rows.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error("duplicate index key"));
+        }
+        let levels = p::tree(&rows.iter().map(|r| r.2).collect::<Vec<_>>(), salt);
+        Ok(Self {
+            offsets: rows.iter().map(|r| r.1).collect(),
+            levels,
+            issuer,
+        })
+    }
+    pub fn offsets(&self) -> &[usize] {
+        &self.offsets
+    }
+    pub fn root(&self) -> Fr {
+        self.levels.last().unwrap()[0]
+    }
+    pub fn issuer_digest(&self) -> Fr {
+        self.issuer
+    }
+    pub fn path(&self, mut position: usize) -> Option<Vec<Fr>> {
+        if position >= self.offsets.len() {
+            return None;
+        }
+        Some(
+            self.levels[..self.levels.len() - 1]
+                .iter()
+                .map(|row| {
+                    let sibling = row[position ^ 1];
+                    position >>= 1;
+                    sibling
+                })
+                .collect(),
+        )
+    }
+    pub(crate) fn message(
+        &self,
+        salt: Fr,
+        count: u32,
+        root: Fr,
+        config: &[u8; 32],
+        metadata: Fr,
+    ) -> Fr {
+        let roots = poseidon2::hash(&[root, self.root(), self.issuer]);
+        p::message_for_suite(
+            p::hash_bytes(p::SUITE_DOMAIN, NAME.as_bytes()),
+            salt,
+            count,
+            roots,
+            config,
+            metadata,
+        )
+    }
+}

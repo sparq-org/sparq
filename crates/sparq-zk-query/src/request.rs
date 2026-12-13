@@ -20,6 +20,7 @@ use crate::{
 pub const METHOD: &str = "urn:sparq:vcq:method:noir-query:v1";
 pub const DIALECT: &str = "urn:sparq:sparql11";
 pub const PROFILE: &str = "urn:sparq:vcq:noir-query:poseidon2-cells:v1";
+pub const INDEXED_SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-pos-2026";
 pub const SUITE: &str = "urn:sparq:cryptosuite:schnorr-poseidon2-merkle-2026";
 const BACKEND: &str = "urn:sparq:noir:beta.21:bb:5.0.0-nightly.20260324";
 const VCQ: &str = "https://w3id.org/sparq/vcq#";
@@ -347,6 +348,7 @@ impl Request {
             quad_bounds,
             table_rows,
         )?;
+        plan.indexed().validate()?;
         let credential_quad_bounds = plan.credential_quad_bounds();
         let requirements = stored.requirements();
         if stored.base_iri().is_some() {
@@ -360,7 +362,7 @@ impl Request {
                 || !requirements
                     .accepted_suites()
                     .iter()
-                    .any(|s| s.as_str() == SUITE)
+                    .any(|s| s.as_str() == opening_profile.suite())
             {
                 return Err(Error::Unsupported(
                     "authenticated credential suite policy".into(),
@@ -640,6 +642,10 @@ fn canonical_request(request: &Request, plan: &Plan) -> Result<String, Error> {
         "storedRequestEncoding":sparq_query_protocol::LOCAL_ENCODING_PROFILE,
         "storedRequest":URL_SAFE_NO_PAD.encode(sparq_query_protocol::encode_stored_request(stored)),
     });
+    if let OpeningProfile::Indexed { run, .. } = plan.opening_profile() {
+        parameters["bounds"]["openedRun"] = serde_json::json!(run);
+        parameters["suite"] = serde_json::json!(INDEXED_SUITE);
+    }
     match &request.issuer_policy {
         IssuerPolicy::Listed => {}
         IssuerPolicy::TrustList { url, sha256 } => {

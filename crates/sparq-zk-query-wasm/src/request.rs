@@ -92,6 +92,8 @@ pub(crate) struct Policy {
     /// Lexical opening limits; holder keys need `long-objects`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_run: Option<u32>,
 }
 impl Policy {
     pub fn normalize(&self) -> Result<Self> {
@@ -215,6 +217,14 @@ impl Policy {
             .collect()
     }
     pub fn profile(&self) -> Result<OpeningProfile> {
+        if let Some(run) = self.opened_run {
+            let presence = match self.opening_profile.as_deref() {
+                Some("indexed-presence") => true,
+                Some("indexed") => false,
+                _ => return Err("openedRun requires an indexed opening".into()),
+            };
+            return Ok(OpeningProfile::Indexed { run, presence });
+        }
         match self.opening_profile.as_deref() {
             None => Ok(OpeningProfile::default()),
             Some(name) => [
@@ -308,7 +318,7 @@ fn native(query: &str, p: &Policy, nonce: &str, key: &[u8]) -> Result<Request> {
             dialect: id(request::DIALECT)?,
             fragment: id(request::PROFILE)?,
         },
-        accepted_suites: vec![id(request::SUITE)?],
+        accepted_suites: vec![id(plan.opening_profile().suite())?],
         accepted_mappings: vec![id(request::PROFILE)?],
         accepted_linking: vec![id(request::PROFILE)?],
         resources: ResourceBounds::new(

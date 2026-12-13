@@ -207,6 +207,9 @@ impl Compiler {
         })
     }
     fn compiled(&self, plan: &Plan) -> Result<Arc<Compiled>, Error> {
+        if matches!(plan.opening_profile(), OpeningProfile::Indexed { .. }) && self.backend.is_some() {
+            return Err(Error::Unsupported("indexed opening requires Noir".into()));
+        }
         let files = if self.backend.is_some() {
             BTreeMap::new()
         } else {

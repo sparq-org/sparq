@@ -506,6 +506,7 @@ impl Plan {
                 }
             }
         }
+        self.indexed().encode(&mut w.0);
         // Uniform buckets previously shared an identity even when their
         // public ceilings selected different bound checks. Keep the exact
         // bucket identity, and tag the independent check for uniform buckets.

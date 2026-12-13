@@ -1,7 +1,7 @@
 use rand_core::{OsRng, RngCore};
 use sparq_zk_answers::*;
 use sparq_zk_query::{
-    capacity::{Bounds, BucketPolicy},
+    capacity::{Bounds, BucketPolicy, OpeningProfile},
     credential::Credential,
     method::Compiler,
 };
@@ -58,7 +58,13 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
     let config = "_:proof <https://w3id.org/security#cryptosuite> \"schnorr-poseidon2-merkle-2026\" .\n_:proof <https://w3id.org/security#verificationMethod> <urn:bank:sn> .\n";
     let mut seed = [0; 32];
     OsRng.fill_bytes(&mut seed);
+    let indexed_config=config.replace(sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026,sparq_merkle_suite::indexed::NAME)
+        .replace("urn:bank:sn","urn:bank:pos");
     let wallet = Wallet {
+        indexed: vec![Credential {
+            credential:sparq_merkle_suite::indexed::issue_deterministic(DOCUMENT,&indexed_config,&schnorr,&seed).unwrap(),
+            issuer:schnorr.public_key(),issuer_index:0,issuer_siblings:vec![]
+        }],
         ed25519: vec![sign_ed25519(&doc, "urn:bank:ed", &ed).unwrap()],
         selective: vec![sd::issue(&doc, "urn:bank:sd", None, &sd).unwrap()],
         zkrdf: vec![sparq_zkrdf::issue(&bbs, DOCUMENT).unwrap()],
@@ -92,6 +98,7 @@ pub fn bank() -> (Wallet, Vec<IssuerKey>) {
                 ),
             ),
             key("urn:bank:sn", Key::Schnorr(schnorr.public_key())),
+            key("urn:bank:pos", Key::IndexedSchnorr(schnorr.public_key())),
             key("urn:bank:bbs", Key::Bbs(bbs.public_key())),
         ],
     )
@@ -117,10 +124,16 @@ pub fn request(query: &str, keys: &[IssuerKey], methods: &[&dyn ProofMethod]) ->
     }
 }
 
+pub fn indexed_profile(q:&str)-> OpeningProfile {
+    OpeningProfile::Indexed{run:1,presence:q==POSITIVE}
+}
+
 pub fn compiler(root: &Path, crs: &Path) -> Compiler {
     let mut allowed = BucketPolicy::default();
     for q in [Q1, POSITIVE] {
-        allowed.allow_plan(&sparq_zk_query::lower::lower(q, BOUNDS).unwrap());
+        let plan=sparq_zk_query::lower::lower(q, BOUNDS).unwrap();
+        allowed.allow_plan(&plan);
+        allowed.allow_plan(&plan.with_opening_profile(indexed_profile(q)));
     }
     Compiler::new(root, Path::new(env!("CARGO_MANIFEST_DIR")).join("../../zk"))
         .unwrap()

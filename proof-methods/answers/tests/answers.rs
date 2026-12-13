@@ -76,6 +76,8 @@ fn native_circuit_comparison() {
     for q in [Q1, POSITIVE] {
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden).unwrap();
         compare(q, &wallet, &keys, Some(&circuit));
+        let indexed=Circuit::prepare_with_profile(&compiler,q,BOUNDS,SignatureMode::Hidden,indexed_profile(q)).unwrap();
+        compare(q,&wallet,&keys,Some(&indexed));
     }
     let revealed = Circuit::prepare(&compiler, POSITIVE, BOUNDS, SignatureMode::Revealed).unwrap();
     let mut req = request(POSITIVE, &keys, &[&revealed]);

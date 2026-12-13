@@ -7,7 +7,7 @@ use sparq_zk::sig;
 use sparq_zk_query::{
     Error,
     answer::Answer as NativeAnswer,
-    capacity::Bounds,
+    capacity::{Bounds,OpeningProfile},
     credential::SuiteEncoder,
     envelope_policy::{PolicyInput, TrustMember},
     method::{Compiler, Presentation},
@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub struct Circuit<'a> {
     compiler: &'a Compiler,
     bounds: Bounds,
+    opening: OpeningProfile,
     descriptor: protocol::MethodDescriptor,
     query: String,
     form: ResultForm,
@@ -45,10 +46,18 @@ impl<'a> Circuit<'a> {
         bounds: Bounds,
         mode: SignatureMode,
     ) -> Outcome<Self> {
-        let prepared = compiler.prepare(query, bounds).map_err(refusal)?;
+        Self::prepare_with_profile(compiler,query,bounds,mode,OpeningProfile::default())
+    }
+
+    /// The indexed suite has a separate method offer, credential set and key.
+    pub fn prepare_with_profile(
+        compiler: &'a Compiler, query:&str,bounds:Bounds,mode:SignatureMode,opening:OpeningProfile,
+    ) -> Outcome<Self> {
+        let prepared=compiler.prepare_with_opening_profile(query,bounds,None,opening).map_err(refusal)?;
         Ok(Self {
             compiler,
             bounds,
+            opening,
             descriptor: prepared.descriptor,
             query: query.into(),
             form: prepared.plan.form(),
@@ -89,7 +98,7 @@ impl<'a> Circuit<'a> {
                 dialect: id(request::DIALECT)?,
                 fragment: profile.clone(),
             },
-            accepted_suites: vec![id(request::SUITE)?],
+            accepted_suites: vec![id(self.opening.suite())?],
             accepted_mappings: vec![profile.clone()],
             accepted_linking: vec![profile],
             resources: ResourceBounds::new(req.max_result_size, req.max_presentation_bytes)
@@ -111,7 +120,8 @@ impl<'a> Circuit<'a> {
         .map_err(|_| Rejection::InvalidRequest)?;
         let mut policy = PolicyInput::default();
         for k in &req.keys {
-            if let Key::Schnorr(key) = &k.key {
+            let indexed = matches!(self.opening, OpeningProfile::Indexed { .. });
+            if let (true, Key::IndexedSchnorr(key)) | (false,Key::Schnorr(key)) = (indexed,&k.key) {
                 policy.trust_members.push(TrustMember {
                     issuer: NamedNode::new(&k.issuer).map_err(|_| Rejection::Issuer)?,
                     verification_method: NamedNode::new(&k.verification_method)
@@ -120,12 +130,13 @@ impl<'a> Circuit<'a> {
                 });
             }
         }
-        request::Request::new_authenticated_with_envelope(
+        request::Request::new_authenticated_with_envelope_and_profile(
             stored,
             self.bounds,
             self.key.clone(),
             policy,
             None,
+            self.opening,
         )
         .and_then(|r| r.with_signature_mode(self.mode))
         .map_err(refusal)
@@ -161,11 +172,15 @@ impl ProofMethod for Circuit<'_> {
             SignatureMode::Hidden => (Mode::Hidden, Disclosure::OnlyResult),
             SignatureMode::Revealed => (Mode::Revealed, Disclosure::Signatures),
         };
+        let (iri,suite)= match self.opening {
+            OpeningProfile::Indexed{..} => ("urn:sparq:vcq:method:noir-query-pos:v1",sparq_merkle_suite::indexed::NAME),
+            _ => (request::METHOD,sparq_merkle_suite::poseidon::SCHNORR_POSEIDON2_MERKLE_2026),
+        };
         Declaration {
-            iri: request::METHOD,
+            iri,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
-            suite: "schnorr-poseidon2-merkle-2026",
+            suite,
             mode,
             disclosure,
             parameters: BTreeMap::from([
@@ -187,9 +202,13 @@ impl ProofMethod for Circuit<'_> {
         now: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let inner = self.inner(req, digest)?;
+        let credentials=match self.opening {
+            OpeningProfile::Indexed{..}=>&wallet.indexed,
+            _=>&wallet.circuit,
+        };
         let p = self
             .compiler
-            .prove(&inner, &wallet.circuit, &[], &SuiteEncoder, salt, now)
+            .prove(&inner, credentials, &[], &SuiteEncoder, salt, now)
             .map_err(refusal)?;
         let result = match p.result {
             NativeAnswer::Ask(v) => Answer::Ask(v),

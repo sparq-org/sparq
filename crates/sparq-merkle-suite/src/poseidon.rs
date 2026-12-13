@@ -70,9 +70,25 @@ pub fn issue_deterministic(
     key: &sig::SecretKey,
     salt_seed: &[u8; 32],
 ) -> Result<Credential, Error> {
+    issue_deterministic_for(
+        document,
+        proof_config,
+        key,
+        salt_seed,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+    )
+}
+
+pub(crate) fn issue_deterministic_for(
+    document: &str,
+    proof_config: &str,
+    key: &sig::SecretKey,
+    salt_seed: &[u8; 32],
+    member: &str,
+) -> Result<Credential, Error> {
     let document = sparq_canon::canonicalize_nquads(document)
         .map_err(|_| Error("document canonicalization rejected"))?;
-    let proof_config = crate::canonical_config(proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
+    let proof_config = crate::canonical_config(proof_config, member)?;
     let (x, y) = key
         .public_key()
         .coords()
@@ -87,7 +103,7 @@ pub fn issue_deterministic(
         hash.update(bytes);
     }
     let salt = Fr::from_be_bytes_mod_order(&hash.finalize());
-    issue(&document, &proof_config, key, salt)
+    issue_for(&document, &proof_config, key, salt, member)
 }
 
 /// A validated RDF term and its bound cell components for the Noir host.
@@ -238,19 +254,27 @@ pub fn root(quads: &[Fr], salt: Fr) -> Result<Fr, Error> {
             "quad hashes must be nonempty and strictly increasing",
         ));
     }
+    Ok(tree(quads, salt).last().unwrap()[0])
+}
+
+pub(crate) fn tree(quads: &[Fr], salt: Fr) -> Vec<Vec<Fr>> {
     let mut row: Vec<_> = quads
         .iter()
         .enumerate()
         .map(|(i, q)| leaf(*q, salt, i as u32))
         .collect();
     row.resize(row.len().next_power_of_two(), Fr::from(0u64));
-    while row.len() > 1 {
-        row = row
+    let mut levels = vec![row];
+    while levels.last().unwrap().len() > 1 {
+        let next = levels
+            .last()
+            .unwrap()
             .chunks_exact(2)
             .map(|p| poseidon2::hash(&[Fr::from(NODE_DOMAIN), p[0], p[1]]))
             .collect();
+        levels.push(next);
     }
-    Ok(row[0])
+    levels
 }
 
 /// Signed message, binding suite, private salt, exact count, salted root, and
@@ -311,9 +335,25 @@ pub fn issue(
     key: &sig::SecretKey,
     salt: Fr,
 ) -> Result<Credential, Error> {
+    issue_for(
+        document,
+        proof_config,
+        key,
+        salt,
+        SCHNORR_POSEIDON2_MERKLE_2026,
+    )
+}
+
+pub(crate) fn issue_for(
+    document: &str,
+    proof_config: &str,
+    key: &sig::SecretKey,
+    salt: Fr,
+    member: &str,
+) -> Result<Credential, Error> {
     let document = sparq_canon::canonicalize_nquads(document)
         .map_err(|_| Error("document canonicalization rejected"))?;
-    let proof_config = crate::canonical_config(proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
+    let proof_config = crate::canonical_config(proof_config, member)?;
     let mut rows = Vec::new();
     for (q, line) in oxttl::NQuadsParser::new()
         .for_slice(document.as_bytes())
@@ -329,12 +369,21 @@ pub fn issue(
     let root = root(&rows.iter().map(|(q, _)| *q).collect::<Vec<_>>(), salt)?;
     let digest: [u8; 32] = Sha256::digest(proof_config.as_bytes()).into();
     let metadata = crate::metadata::from_configuration(&proof_config, &key.public_key())?;
-    let signature = sig::sign_deterministic(
-        key,
-        &signed_message(salt, count, root, &digest, metadata.digest),
-    );
+    let ordered: String = rows.iter().map(|(_, line)| format!("{line}\n")).collect();
+    let message = if member == crate::indexed::NAME {
+        crate::indexed::Index::build(&ordered, salt)?.message(
+            salt,
+            count,
+            root,
+            &digest,
+            metadata.digest,
+        )
+    } else {
+        signed_message(salt, count, root, &digest, metadata.digest)
+    };
+    let signature = sig::sign_deterministic(key, &message);
     Ok(Credential {
-        document: rows.iter().map(|(_, line)| format!("{line}\n")).collect(),
+        document: ordered,
         proof_config,
         salt,
         count,
@@ -346,10 +395,13 @@ pub fn issue(
 /// Verify a whole credential held with its private salt, recomputing every quad,
 /// canonical label, key, order, tree, count, configuration, and signed message.
 pub fn verify(credential: &Credential, key: &sig::PublicKey) -> bool {
+    verify_for(credential, key, SCHNORR_POSEIDON2_MERKLE_2026)
+}
+
+pub(crate) fn verify_for(credential: &Credential, key: &sig::PublicKey, member: &str) -> bool {
     let check = || -> Result<Fr, Error> {
         let salt = credential.salt;
-        let proof_config =
-            crate::canonical_config(&credential.proof_config, SCHNORR_POSEIDON2_MERKLE_2026)?;
+        let proof_config = crate::canonical_config(&credential.proof_config, member)?;
         if proof_config != credential.proof_config {
             return Err(Error("configuration is not canonical"));
         }
@@ -368,6 +420,9 @@ pub fn verify(credential: &Credential, key: &sig::PublicKey) -> bool {
             return Err(Error("count or root differs"));
         }
         let digest: [u8; 32] = Sha256::digest(proof_config.as_bytes()).into();
+        if member == crate::indexed::NAME {
+            return crate::indexed::signed_message(credential, key);
+        }
         Ok(signed_message(
             salt,
             credential.count,

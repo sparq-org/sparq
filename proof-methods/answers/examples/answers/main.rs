@@ -48,7 +48,12 @@ fn main() {
             "method", "result", "decision", "bytes"
         );
         let circuit = Circuit::prepare(&compiler, q, BOUNDS, SignatureMode::Hidden);
+        let indexed = Circuit::prepare_with_profile(&compiler,q,BOUNDS,SignatureMode::Hidden,indexed_profile(q));
         let mut methods = DISCLOSURE_METHODS.to_vec();
+        match &indexed {
+            Ok(m)=>methods.push(m),
+            Err(e)=>println!("indexed circuit refused {e:?}"),
+        }
         methods.push(&vm);
         if host.is_none() {
             methods.push(&dev);

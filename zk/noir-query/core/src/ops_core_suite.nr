@@ -380,15 +380,20 @@ pub fn authenticate_profile_bounded_mode<let N:u32,let R:u32,let L:u32,let M:u32
     let raw=crate::ops_core_profile::normalize(credentials,count);
     let authenticated=crate::suite::open_digest_credential_revealed(raw,proof.salts,proof.salt,count,proof.config,
         proof.created,crate::ops_core_profile::method::<M>(proof.method),proof.pk,credential_index);
+    verify_mode(proof,signature_mode,revealed_message,revealed_key,authenticated.message(),authenticated.verification_key().enc());
+    authenticated
+}
+
+pub(crate) fn verify_mode<let N:u32>(proof:BoundedCredentialProof<N>,signature_mode:u8,
+    revealed_message:Field,revealed_key:Field,message:Field,key:Field) {
     if signature_mode==1 {
         assert((revealed_message==0)&(revealed_key==0),"revealed input padding");
-        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,authenticated.message());
+        compose::issuer::schnorr_verify(proof.pk,proof.r,proof.s,proof.e,proof.e_k,message);
     } else {
-        assert(authenticated.message()==revealed_message,"revealed credential message");
-        assert(authenticated.verification_key().enc()==revealed_key,"revealed credential key");
+        assert(message==revealed_message,"revealed credential message");
+        assert(key==revealed_key,"revealed credential key");
         assert((proof.r.x==0)&(proof.r.y==0)&(proof.s==0)&(proof.e==0)&(proof.e_k==0),"revealed signature witness padding");
     }
-    authenticated
 }
 
 /// Shared complete opening; the selected signature mode consumes it once.

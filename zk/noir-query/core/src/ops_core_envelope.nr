@@ -111,9 +111,22 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
     if active {
         let c=crate::ops_core_suite::authenticate_profile_bounded_mode::<N,R,L,M>(
             raw,proof,count,quad_bound,credential_index,mode,revealed_message,revealed_key);
-        issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
+        let (checked,coverage)=consume::<N,C,H,S,V,F>(c,proof,policy,evidence,holders);
+        issuer=checked;used=coverage;
+        view=crate::ops_core_suite::from_authenticated_bounded::<N,R,L,0>(c,raw,credential_index,digest);
+    }
+    (view,issuer,used)
+}
+
+
+pub(crate) fn consume<let N:u32,let C:u32,let H:u32,let S:u32,let V:u32,let F:u32>(
+    c:crate::suite_metadata::OpenedCredential<N>,proof:BoundedCredentialProof<N>,
+    policy:PublicPolicy,evidence:CredentialEvidence<N>,holders:[HolderEvidence;C],
+) -> (crate::term::TermCell,[bool;C]) {
+    let mut used=[false;C];
+    let issuer=crate::envelope::check_issuer(c,policy.issuer_root,policy.issuer_depth,proof.pk,
             Membership{index:proof.issuer_index,siblings:proof.issuer_siblings});
-        if (H==1)&crate::envelope::holder_applies(issuer,policy) {
+    if (H==1)&crate::envelope::holder_applies(issuer,policy) {
             assert(evidence.holder_slot<C,"holder evidence slot");
             crate::envelope::check_holder_key(c,holders[evidence.holder_slot].pk);
             used[evidence.holder_slot]=true;
@@ -128,11 +141,8 @@ fn open_slot_inner<let N:u32,let R:u32,let L:u32,let M:u32,let C:u32,
                 until:BoundedVec::from_parts_unchecked(evidence.validity.until,evidence.validity.until_len)});
         }
         if F==1 {crate::envelope::check_freshness(c,policy.freshness_required,policy.earliest_created);}
-        view=crate::ops_core_suite::from_authenticated_bounded::<N,R,L,0>(c,raw,credential_index,digest);
-    }
-    (view,issuer,used)
+    (issuer,used)
 }
-
 
 pub fn merge_coverage<let C:u32>(a:[bool;C],b:[bool;C]) -> [bool;C] {
     let mut used=[false;C];for i in 0..C {used[i]=a[i]|b[i];}used

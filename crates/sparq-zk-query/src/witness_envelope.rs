@@ -333,6 +333,9 @@ pub(crate) fn render_authorized(
             canonical_envelope: true,
         },
     )?;
+    if !plan.indexed().scans.is_empty() {
+        return Ok(out);
+    }
     let empty = json!({"pk":{"x":"0","y":"0"},"sig":{"present":false,"r":{"x":"0","y":"0"},"s":"0","e":"0","e_k":"0"}});
     let mut holders = vec![empty; cap];
     let message = envelope_policy::holder_message(&digest);

@@ -26,7 +26,9 @@ export interface Policy {
   /** Row limits, one per plan node in plan order, committed in the plan hash. */
   tableRowBounds?: number[];
   /** Lexical opening limits, default `solid`; holder keys need `long-objects`. */
-  openingProfile?: 'solid' | 'long-objects' | 'extended';
+  openingProfile?: 'solid' | 'long-objects' | 'extended' | 'indexed' | 'indexed-presence';
+  /** Required with indexed openings, per credential and scan. */
+  openedRun?: number;
 }
 export interface HolderKey { secretKeyHex: string; publicKey: string; multikey: string }
 /** One published status list: one character per entry, "0" valid and "1" set. */

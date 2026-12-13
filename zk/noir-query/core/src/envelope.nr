@@ -166,8 +166,14 @@ pub fn check_issuer<let N: u32, let K: u32>(
     check_credential(c);
     let issuer = required_property(c, c.credential_subject(), crate::term::iri_issuer());
     let method = c.verification_method();
+    authorize(issuer,method,c.verification_key(),issuer_root,issuer_depth,pk,membership);
+    issuer
+}
+
+pub(crate) fn authorize<let K:u32>(issuer:TermCell,method:TermCell,key:TermCell,
+    issuer_root:Field,issuer_depth:u32,pk:Point,membership:Membership<K>) {
     assert((issuer.kind() == 1) & method.bound() & (method.kind() == 1), "issuer identity kind");
-    checked_multikey(c.verification_key(), pk);
+    checked_multikey(key, pk);
     assert(
         set_merkle_root(
             trusted_key_leaf(issuer, method, pk),
@@ -177,7 +183,6 @@ pub fn check_issuer<let N: u32, let K: u32>(
             == issuer_root,
         "issuer authorization set",
     );
-    issuer
 }
 fn digest_halves(digest: [u8; 32]) -> [u128; 2] {
     let mut limbs: [u128; 2] = [0; 2];

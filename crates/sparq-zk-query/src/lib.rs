@@ -13,6 +13,7 @@ pub mod closed_arith;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod driver;
 pub mod envelope_policy;
+mod indexed;
 pub mod interp;
 pub mod issuer_policy;
 pub mod interp_closed_group;

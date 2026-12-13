@@ -74,3 +74,4 @@ mod suite_mixed_tests;
 
 pub mod ops_path;
 mod ops_path_tests;
+pub mod indexed;

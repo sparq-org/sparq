@@ -66,6 +66,8 @@ pub enum OpeningProfile {
     Solid,
     LongObjects,
     Extended,
+    /// Indexed suite, Solid lexical bounds. Presence admits true positive ASK only.
+    Indexed { run: u32, presence: bool },
 }
 
 /// Lexical backing limits for one opening profile.
@@ -81,16 +83,24 @@ pub struct OpeningLimits {
 }
 
 impl OpeningProfile {
+    pub const fn suite(self) -> &'static str {
+        match self {
+            Self::Indexed { .. } => crate::request::INDEXED_SUITE,
+            _ => crate::request::SUITE,
+        }
+    }
     pub const fn name(self) -> &'static str {
         match self {
             Self::Solid => "solid",
             Self::LongObjects => "long-objects",
             Self::Extended => "extended",
+            Self::Indexed { presence: false, .. } => "indexed",
+            Self::Indexed { presence: true, .. } => "indexed-presence",
         }
     }
     pub const fn limits(self) -> OpeningLimits {
         let (resource, object, method) = match self {
-            Self::Solid => (64, 65, 32),
+            Self::Solid | Self::Indexed { .. } => (64, 65, 32),
             Self::LongObjects => (64, 137, 32),
             Self::Extended => (128, 160, 128),
         };

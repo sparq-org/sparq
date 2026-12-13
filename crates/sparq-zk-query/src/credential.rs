@@ -74,6 +74,9 @@ impl Credential {
         credential_index: u32,
         profile: crate::capacity::OpeningProfile,
     ) -> Result<CredentialCells, Error> {
+        if self.is_indexed() != matches!(profile, crate::capacity::OpeningProfile::Indexed { .. }) {
+            return Err(Error::Invalid("credential opening suite".into()));
+        }
         let cells = self.cells(credential_index)?;
         let limits = profile.limits();
         for quad in self.quads()? {
@@ -102,9 +105,19 @@ impl Credential {
         }
         Ok(cells)
     }
+    fn is_indexed(&self) -> bool {
+        sparq_merkle_suite::indexed::matches(&self.credential.proof_config)
+    }
+    fn verify(&self) -> bool {
+        if self.is_indexed() {
+            sparq_merkle_suite::indexed::verify(&self.credential, &self.issuer)
+        } else {
+            suite::verify(&self.credential, &self.issuer)
+        }
+    }
     /// Verify before generating a witness; the circuit independently checks it.
     pub fn cells(&self, credential_index: u32) -> Result<CredentialCells, Error> {
-        if !suite::verify(&self.credential, &self.issuer) {
+        if !self.verify() {
             return Err(Error::Invalid(
                 "credential suite signature or opening".into(),
             ));
@@ -172,6 +185,10 @@ impl Credential {
         .map_err(suite_error)
     }
     pub fn signed_message(&self) -> Result<Fr, Error> {
+        if self.is_indexed() {
+            return sparq_merkle_suite::indexed::signed_message(&self.credential, &self.issuer)
+                .map_err(suite_error);
+        }
         let config: [u8; 32] = Sha256::digest(self.credential.proof_config.as_bytes()).into();
         Ok(suite::signed_message(
             self.credential.salt,
@@ -219,7 +236,7 @@ impl Credential {
     pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
         #[cfg(test)]
         TRUST_MEMBER_CHECKS.set(TRUST_MEMBER_CHECKS.get() + 1);
-        if !suite::verify(&self.credential, &self.issuer) {
+        if !self.verify() {
             return Err(Error::Invalid(
                 "credential suite signature or opening".into(),
             ));
