@@ -35,10 +35,35 @@ pub fn generate_enveloped(plan: &Plan) -> Result<Package, Error> {
     generate_inner(plan, GenerationMode::CanonicalEnvelope)
 }
 
+/// Emission state shared by the main program and closed operators.
+struct Wiring<'a> {
+    plan: &'a Plan,
+    mode: GenerationMode,
+    inputs: String,
+    /// Complete dataset before selecting the default graph.
+    source: String,
+    capacities: Vec<u32>,
+    fixture_issuers: bool,
+    graphs_emitted: bool,
+    uses_unbound: bool,
+}
+
+impl Wiring<'_> {
+    fn unbound(&mut self) -> String {
+        self.uses_unbound = true;
+        "unbound()".into()
+    }
+
+    fn has_issuer_graph(&self) -> bool {
+        self.mode == GenerationMode::CanonicalEnvelope || self.fixture_issuers
+    }
+}
+
 fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     let authenticated = mode != GenerationMode::Operator;
     let canonical_envelope = mode == GenerationMode::CanonicalEnvelope;
-    if canonical_envelope && crate::credential_graphs::is_profile(plan) {
+    let fixture_issuers = crate::credential_graphs::is_profile(plan);
+    if canonical_envelope && fixture_issuers {
         return Err(Error::Unsupported(
             "credential graph fixture profile in canonical generation".into(),
         ));
@@ -49,18 +74,9 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let name = format!("query_{hash}");
-    let mut source = String::from(
-        "// Research query program; the selected library entry point defines its credential contract.\n\
-         use core::table::{TermCell, Table};\n\
-         use core::{ops_core, ops_core_statement};\n\nfn main(\n",
-    );
-    if plan
-        .nodes
-        .iter()
-        .any(|n| matches!(n.operator, Operator::Filter(..)))
-    {
-        source = source.replacen("\nfn main(", "\nuse core::ops_core_expr;\nfn main(", 1);
-    }
+    // Closed operators can add witness inputs while emitting their calls.
+    // Build the parameter list and function body separately to retain ABI order.
+    let mut inputs = String::new();
     let term_ids: Vec<_> = plan
         .parameters
         .iter()
@@ -105,40 +121,45 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         u8::from(features.freshness),
     );
     let layout = crate::statement::Layout::new(plan);
-    let scan_capacity = if authenticated {
-        plan.credential_quad_capacities().iter().sum::<u32>()
-            + if canonical_envelope { cap.credentials } else { 0 }
+    let capacities = if authenticated {
+        plan.credential_quad_capacities()
     } else {
-        cap.credentials * cap.quads_per_credential
+        vec![cap.quads_per_credential; cap.credentials as usize]
     };
-    source.push_str(&if authenticated {
+    let scan_capacity = capacities.iter().sum::<u32>()
+        + if canonical_envelope {
+            cap.credentials
+        } else {
+            0
+        };
+    inputs.push_str(&if authenticated {
         layout.declarations_authenticated()
     } else {
         layout.declarations()
     });
     if authenticated {
-        for (c, n) in plan.credential_quad_capacities().into_iter().enumerate() {
-            writeln!(source,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
+        for (c, n) in capacities.iter().enumerate() {
+            writeln!(inputs,"    credential_{c}: [core::ops_core_profile::QuadOpening<{resource}, {lexical}>; {n}],\n    credential_proof_{c}: core::ops_core_suite::BoundedCredentialProof<{n}>,").unwrap();
         }
         writeln!(
-            source,
+            inputs,
             "    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",
             cap.credentials
         )
         .unwrap();
     } else {
-        writeln!(source,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
+        writeln!(inputs,"    credentials: [[[TermCell; 4]; {}]; {}],\n    counts: [u32; {}],\n    credential_count: u32,\n    presentation_salt: [u8; 32],",cap.quads_per_credential,cap.credentials,cap.credentials).unwrap();
     }
     if canonical_envelope {
         writeln!(
-            source,
+            inputs,
             "    holder_evidence: [core::envelope::HolderEvidence; {}],",
             cap.credentials
         )
         .unwrap();
-        for (c, n) in plan.credential_quad_capacities().iter().enumerate() {
+        for (c, n) in capacities.iter().enumerate() {
             writeln!(
-                source,
+                inputs,
                 "    envelope_{c}: core::ops_core_envelope::CredentialEvidence<{n}>,"
             )
             .unwrap();
@@ -146,42 +167,64 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
     }
     for (i, node) in plan.nodes.iter().enumerate() {
         writeln!(
-            source,
+            inputs,
             "    t{i}: Table<{}, {}>,",
             node.output.capacity,
             node.output.abi_width()
         )
         .unwrap();
         if matches!(node.operator, Operator::Scan(_)) {
-            writeln!(source, "    target_{i}: [u32; {scan_capacity}],\n    source_{i}: [u32; {}],", node.output.capacity).unwrap();
+            writeln!(
+                inputs,
+                "    target_{i}: [u32; {scan_capacity}],\n    source_{i}: [u32; {}],",
+                node.output.capacity
+            )
+            .unwrap();
         }
         if authenticated {
             if let Operator::Filter(input, expr) = &node.operator {
                 let columns = read_columns(expr, &plan.nodes[*input as usize].output.variables);
                 if !columns.is_empty() {
-                    writeln!(source, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
+                    writeln!(inputs, "    reads_{i}: [[core::suite_entry::BoundedTermOpening<{lexical}, 41, 1>; {}]; {}],",
                         columns.len(), plan.nodes[*input as usize].output.capacity).unwrap();
                 }
             }
         }
     }
+    let mut source = String::new();
     writeln!(source,") {{\n    ops_core::check_parameters(parameters, {});\n    ops_core::check_indices(indices, {});",term_ids.len(),index_ids.len()).unwrap();
-    let dataset_name = if plan
-        .nodes
-        .iter()
-        .any(|n| matches!(n.operator, Operator::Scan(_) | Operator::Closed(
-            crate::plan_closed::ClosedOperator::DatasetScan { .. }
-                | crate::plan_closed::ClosedOperator::Scan { credential: None, .. }
-                | crate::plan_closed::ClosedOperator::PathReach { scope: None, .. }
-                | crate::plan_closed::ClosedOperator::PathNegated { scope: None, .. }
-        )))
-    {
-        "dataset"
-    } else {
-        "_dataset"
+    let needs_dataset = plan.nodes.iter().any(|n| {
+        matches!(
+            n.operator,
+            Operator::Scan(_)
+                | Operator::Closed(
+                    crate::plan_closed::ClosedOperator::DatasetScan { .. }
+                        | crate::plan_closed::ClosedOperator::Scan {
+                            credential: None,
+                            ..
+                        }
+                        | crate::plan_closed::ClosedOperator::PathReach { scope: None, .. }
+                        | crate::plan_closed::ClosedOperator::PathNegated { scope: None, .. }
+                )
+        )
+    });
+    let dataset_name = if needs_dataset { "dataset" } else { "_dataset" };
+    let mut wiring = Wiring {
+        plan,
+        mode,
+        inputs,
+        source: if authenticated {
+            format!("dataset_{}", capacities.len() - 1)
+        } else {
+            dataset_name.into()
+        },
+        capacities,
+        fixture_issuers,
+        graphs_emitted: false,
+        uses_unbound: false,
     };
     if authenticated {
-        let capacities = plan.credential_quad_capacities();
+        let capacities = &wiring.capacities;
         let total: u32 = capacities.iter().sum();
         if canonical_envelope {
             source.push_str("    let policy_inputs=core::envelope::PublicPolicy {issuer_root,issuer_depth,holder_required,holder_issuers_present,holder_issuer_count,holder_issuers,status_required,allow_missing_status,snapshot_root,snapshot_depth,validity_required,now,freshness_required,earliest_created};\n");
@@ -227,7 +270,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             offset += n;
         }
         let assembled = format!("dataset_{}", capacities.len() - 1);
-        if canonical_envelope && dataset_name == "dataset" {
+        if canonical_envelope && needs_dataset {
             writeln!(source, "    let dataset = core::ops_closed_dataset::named({assembled}, 0, {total});").unwrap();
         } else {
             writeln!(source, "    let {dataset_name} = {assembled};").unwrap();
@@ -243,6 +286,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     )
                 )
             }) {
+                wiring.graphs_emitted = true;
                 writeln!(
                     source,
                     "    let closed_named_dataset = ops_core::named_view(dataset_{});",
@@ -257,6 +301,16 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         writeln!(source,"    let {dataset_name} = ops_core::open_dataset::<{}, {}, {}>(credentials, counts, credential_count, bounds);",cap.credentials,cap.quads_per_credential,cap.credentials*cap.quads_per_credential).unwrap();
         source.push_str("    ops_core_statement::check_dataset(credentials, counts, credential_count, presentation_salt, input_commitment, signature_mode);\n");
     }
+    let evaluator = if wiring.fixture_issuers {
+        "core::ops_closed_expr"
+    } else {
+        "ops_core_expr"
+    };
+    let bound_checker = if plan.supports_bucket_bound_check() {
+        "ops_core"
+    } else {
+        "core::ops_closed_common"
+    };
     for (i, node) in plan.nodes.iter().enumerate() {
         let schema = &node.output.variables;
         let columns = |id: NodeId| -> String {
@@ -273,7 +327,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }))
         };
         match &node.operator {
-            Operator::Closed(op) => closed::generate(op, i, plan, &term_ids, &mut source)?,
+            Operator::Closed(op) => closed::generate(op, i, &mut wiring, &term_ids, &mut source)?,
             Operator::Unit => writeln!(source, "    ops_core::unit(t{i});").unwrap(),
             Operator::Scan(slots) => {
                 let mapping = array(slots.iter().map(|slot| {
@@ -287,7 +341,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                     }
                 }));
                 let constants = array(slots.iter().map(|slot| match slot {
-                    Slot::Variable(_) => "unbound()".into(),
+                    Slot::Variable(_) => wiring.unbound(),
                     Slot::Parameter(p) => term(*p),
                 }));
                 writeln!(source,"    ops_core::scan(dataset.rows, dataset.active, {mapping}, {constants}, t{i}, target_{i}, source_{i});").unwrap();
@@ -346,7 +400,7 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 );
                 writeln!(
                     source,
-                    "    let predicate_{i} = ops_core_expr::evaluate_indexed(t{a}, parameters, indices, {});",
+                    "    let predicate_{i} = {evaluator}::evaluate_indexed(t{a}, parameters, indices, {});",
                     array(steps.iter().map(Step::source))
                 )
                 .unwrap();
@@ -369,17 +423,17 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
                 "    ops_core::values({}, t{i});",
                 array(rows.iter().map(|r| {
                     if r.is_empty() {
-                        return "[unbound()]".into();
+                        return array([wiring.unbound()]);
                     }
                     array(
                         r.iter()
-                            .map(|p| p.map(&term).unwrap_or_else(|| "unbound()".into())),
+                            .map(|p| p.map(&term).unwrap_or_else(|| wiring.unbound())),
                     )
                 }))
             )
             .unwrap(),
         }
-        writeln!(source, "    ops_core::check_bound(t{i}, bounds[2]);").unwrap();
+        writeln!(source, "    {bound_checker}::check_bound(t{i}, bounds[2]);").unwrap();
     }
     let result = plan.result;
     match plan.form {
@@ -417,14 +471,28 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
         ""
     };
     writeln!(source, "    ops_core_statement::{binder}({issuer_argument}request_digest, input_commitment, signature_mode, bounds, parameters, indices, result, {revealed_argument}statement_binding);\n}}\n").unwrap();
-    if source.contains("unbound()") {
-        source = source.replacen("\nfn main(", "\nuse core::table::unbound;\nfn main(", 1);
+    let mut program = String::from(
+        "// Research query program; the selected library entry point defines its credential contract.\n\
+         use core::table::{TermCell, Table};\n\
+         use core::{ops_core, ops_core_statement};\n\n",
+    );
+    if plan
+        .nodes
+        .iter()
+        .any(|node| matches!(node.operator, Operator::Filter(..) | Operator::Closed(_)))
+    {
+        program.push_str("use core::ops_core_expr;\n");
     }
-    closed::finish(plan, &mut source);
+    if wiring.uses_unbound {
+        program.push_str("use core::table::unbound;\n");
+    }
+    program.push_str("fn main(\n");
+    program.push_str(&wiring.inputs);
+    program.push_str(&source);
     let files=BTreeMap::from([
         ("Nargo.toml".into(),format!("[workspace]\nmembers = [\"{name}\"]\n")),
         (format!("{name}/Nargo.toml"),format!("[package]\nname = \"{name}\"\ntype = \"bin\"\nauthors = [\"sparq\"]\ncompiler_version = \">=1.0.0\"\n\n[dependencies]\ncore = {{ path = \"../zk/noir-query/core\" }}\n")),
-        (format!("{name}/src/main.nr"),source),
+        (format!("{name}/src/main.nr"),program),
     ]);
     Ok(Package { name, files })
 }
@@ -474,8 +542,8 @@ fn constant_profile(parameter: Option<&Parameter>) -> u32 {
 /// Per-variable value-read datatype profiles. They depend on the expression shape and on
 /// the class of each compared constant, both of which the plan hash encodes: a variable
 /// compared only with typed constants needs key checks for those constants' comparable
-/// datatypes; any other use needs all of them. A supported value outside its profile is
-/// not key-checked; it compares with those constants as a type error, exactly as SPARQL.
+/// datatypes. Other uses need all of them. For disjoint supported families the
+/// datatype and class decide equality without comparing value keys.
 pub(crate) fn read_profiles(expr: &Expr, parameters: &[Parameter], out: &mut BTreeMap<Var, u32>) {
     fn all(e: &Expr, out: &mut BTreeMap<Var, u32>) {
         e.visit_variables(&mut |v| {
