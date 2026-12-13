@@ -2436,3 +2436,204 @@ async fn crdt_room_appends_keep_their_feed_through_background_selection() {
         relay.leave(&session).await;
     }
 }
+
+async fn subtree_events<S: crate::store::SparqClient + 'static>(index: S) {
+    use crate::store::{
+        history::HistoryConfig, BackendCounters, CompositeStore, CountingSparqClient,
+        InMemoryBlobStore,
+    };
+    use futures_util::FutureExt;
+    use http_body_util::BodyExt;
+    let counters = BackendCounters::new();
+    let store = CompositeStore::new(
+        CountingSparqClient::new(index, counters.clone()),
+        InMemoryBlobStore::new(),
+    )
+    .with_history(HistoryConfig {
+        trash: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut cfg = crate::lws::LwsConfig::new("http://localhost:3000");
+    cfg.owner = Some(test_store::OWNER.into());
+    cfg.allow_insecure_fetch = true;
+    let state = LwsState::new(store, cfg).await.unwrap();
+    let parent = state.cfg.storage();
+    let folder = format!("{parent}folder/");
+    let child = format!("{folder}note");
+    let reader = "https://reader.example/";
+    state
+        .store
+        .create_in_container(&parent, &folder, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    state
+        .store
+        .create_in_container(&folder, &child, Bytes::from_static(b"body"), "text/plain")
+        .await
+        .unwrap();
+    for uri in [&folder, &child] {
+        state
+            .put_resource_meta(
+                uri,
+                &crate::lws::ResourceMeta {
+                    creator: Some(reader.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let subscribe = json!({"type":streams::SSE, "topic":[&folder]}).to_string();
+    let sub = call(&state, "POST", SUBSCRIPTIONS_PATH, Some(reader), &subscribe).await;
+    assert_eq!(sub.status(), StatusCode::CREATED);
+    let mut received = stream(&state, &test_store::body_json(sub).await).await;
+    let owner = test_store::agent(test_store::OWNER);
+    let delete = test_store::request(Method::DELETE, "/folder/", &[("depth", "infinity")], "");
+    // Revoke a grant during capture, after the per-member checks.
+    let deleter = test_store::agent("https://deleter.example/");
+    state.access.put_grant_for_test(
+        "temporary",
+        access::policies(
+            &json!([{"type":["AccessPolicy"], "action":["read", "delete"],
+                "assignee":deleter.subject}]),
+            &parent,
+        )
+        .unwrap(),
+    );
+    // As creator of the child, the deleter needs no format lookup for
+    // authorization. Its first metadata lookup is the subtree capture.
+    let mut child_meta = state.resource_meta(&child).await.unwrap();
+    child_meta.creator = deleter.subject.clone();
+    state.put_resource_meta(&child, &child_meta).await.unwrap();
+    let (entered, resume) = counters.pause_next("index.get_meta", &child);
+    let deleting = crate::lws::resources::handle(&state, &delete, &deleter);
+    let revoke = async {
+        tokio::time::timeout(crate::lws::records::LOCK_WAIT, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        state.access.remove_grant_for_test("temporary");
+        resume.send(()).unwrap();
+    };
+    let (refused, ()) = tokio::join!(deleting, revoke);
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.store.read(&child).await.unwrap().body, "body");
+    assert_eq!(
+        state.store.list_children(&folder).await.unwrap()[0].as_str(),
+        child
+    );
+    assert!(state.store.trash_entries().await.unwrap().is_empty());
+    run_ready().await;
+    assert!(received.frame().now_or_never().is_none());
+
+    child_meta.creator = Some(reader.into());
+    state.put_resource_meta(&child, &child_meta).await.unwrap();
+    let response = crate::lws::resources::handle(&state, &delete, &owner).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let entry = state.store.trash_entries().await.unwrap().remove(0);
+    let member = format!(
+        "{parent}.lws/trash/{}",
+        entry
+            .member
+            .strip_prefix(crate::store::history::TRASH)
+            .unwrap()
+    );
+    let restore = json!({"restore":member}).to_string();
+    // A conflict emits nothing. A later successful restore uses the original
+    // creator metadata, even though a different agent is performing the restore.
+    state
+        .store
+        .write(&child, Bytes::new(), "text/plain")
+        .await
+        .unwrap();
+    let post = || {
+        call(
+            &state,
+            "POST",
+            "/.lws/trash/",
+            Some(test_store::OWNER),
+            &restore,
+        )
+    };
+    assert_eq!(post().await.status(), StatusCode::CONFLICT);
+    for (uri, kind) in [(&child, "DataResource"), (&folder, "Container")] {
+        let event = next_notification(&mut received).await;
+        assert!(
+            event.contains("Delete")
+                && event.contains("origin")
+                && event.contains(uri)
+                && event.contains(kind),
+            "{event}"
+        );
+    }
+    run_ready().await;
+    assert!(received.frame().now_or_never().is_none());
+    // A replacement at the same URI remains readable while a conflicting
+    // restore is stopped just before the index checks its destinations.
+    state
+        .store
+        .create_in_container(&parent, &folder, Bytes::new(), LWS_JSON)
+        .await
+        .unwrap();
+    state.access.put_grant_for_test(
+        "read",
+        access::policies(
+            &json!([{"type":["AccessPolicy"], "action":["read"], "assignee":reader,
+            "target":{"type":"Container", "value":[&folder]}}]),
+            &parent,
+        )
+        .unwrap(),
+    );
+    let read = || call(&state, "GET", "/folder/", Some(reader), "");
+    let before = response_bytes(read().await).await;
+    assert_eq!(before.0, StatusCode::OK);
+    let (entered, resume) = counters.pause_next("index.change_subtree", &entry.member);
+    let during = async {
+        tokio::time::timeout(crate::lws::records::LOCK_WAIT, entered)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut reading = std::pin::pin!(read());
+        assert!(
+            reading.as_mut().now_or_never().is_none(),
+            "reader should wait for the lock"
+        );
+        resume.send(()).unwrap();
+        response_bytes(reading.await).await
+    };
+    let (conflict, response) = tokio::join!(post(), during);
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!((response.0, response.2), (StatusCode::OK, before.2));
+    state.access.remove_grant_for_test("read");
+    state
+        .store
+        .delete_container_if_empty(&folder, Some(&parent))
+        .await
+        .unwrap();
+    state.store.delete(&child, None).await.unwrap();
+    assert_eq!(post().await.status(), StatusCode::CREATED);
+    for (uri, kind) in [(&folder, "Container"), (&child, "DataResource")] {
+        let event = next_notification(&mut received).await;
+        assert!(
+            event.contains("Create")
+                && event.contains("target")
+                && event.contains(uri)
+                && event.contains(kind),
+            "{event}"
+        );
+    }
+    run_ready().await;
+    assert!(received.frame().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn subtree_events_memory() {
+    subtree_events(crate::store::InMemorySparqClient::new()).await;
+}
+
+#[cfg(feature = "embedded-sparq")]
+#[tokio::test]
+async fn subtree_events_embedded() {
+    subtree_events(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+}

@@ -47,6 +47,18 @@ assert_eq!(r.len(), 1);                   // London–Paris ≈ 343.6 km
 
 `POINT` / WKT coordinates are **longitude latitude** (CRS84, the GeoSPARQL default). A leading `<CRS-IRI>` before the WKT selects a CRS; `EPSG:4326` literals are LAT/LONG and are axis-swapped to internal long/lat on parse and back on output.
 
+An empty or whitespace-only `geo:wktLiteral` or `geo:gmlLiteral` represents an
+empty geometry in CRS84. GML `Point` and `LineString` elements containing only a
+blank `posList` without `count` also represent empty geometries. The list may
+contain XML whitespace, including in CDATA, character references, or literal
+whitespace entities. A blank list supports a bare doctype or an internal
+subset of literal entity declarations. GML `MultiPoint` and `MultiCurve` omit
+empty members when parsed. `geof:sfEquals`
+returns `true` for two empty geometries in compatible CRSs, including mixed WKT
+and GML operands. Dimensions are undefined for empty geometries.
+GML coordinate parsing inherits `srsDimension` from the nearest enclosing
+element that declares it, with an element's own declaration taking precedence.
+
 ## Key APIs
 
 ```rust
@@ -297,24 +309,30 @@ Line/line and line/polygon **unions** are plain set-unions (not noded/dissolved)
   term metadata and lexical values, WKT space/newline removal and lowercasing,
   GML XML canonicalization without comments, and numbered alternative answers.
   Numeric rounding, geometry equivalence and reordered rows are not accepted.
+  At the pinned revision, the empty WKT/GML literal equality queries (R13/R16),
+  default-SRS query (R11), and axis-order query (R12) pass.
 
   **Known benchmark gaps.** Some topology-property queries still differ from the
   published answers. For example, the rewrite derives self-intersection for a
   nonempty polygon and considers default links added by RDFS materialization.
   The benchmark omits some of those bindings. RDFS closure also adds
   geometry-property solutions absent from some expected answers.
-  Empty WKT/GML literal equality queries (R13/R16) return an unbound result;
-  the default-SRS and axis-order queries (R11/R12) pass.
-  The remaining R19 distance answers prescribe exact numeric spellings and
-  distances that exceed the separation of specific points on the operands
-  under the crate's spherical model. The buffer answers expand by ten
-  coordinate degrees for a ten-metre request. The strict envelope answers
-  use a nonstandard WKT shape, malformed WKT, or the GML ontology namespace.
-  The unmatched boundary and symmetric-difference answers also lack an
-  alternative in the emitted WKT form or a standard GML namespace.
-  Ring order and singleton wrapping affect lexical matches even for spatially
-  equivalent results. The suite measures community benchmark agreement.
-  OGC certification is a separate process.
+
+  In R19, the distance queries differ in both spelling (`0` versus `0.0`)
+  and value. Under the crate's spherical model, the expected distances from
+  C to G and E exceed the distances between known points on those geometries.
+  The buffer queries request ten metres, but the reference buffers extend
+  ten degrees beyond the input bounds.
+
+  The envelope answers use `BOX`, `ENVELOPE`, malformed polygon WKT or the
+  GML ontology namespace. The remaining boundary and symmetric-difference
+  queries have no accepted answer in the emitted WKT form or in a standard
+  GML namespace.
+  Ring order, singleton wrapping, coordinate precision and the choice of
+  WKT or GML can all affect lexical matches for spatially equivalent results.
+  This community benchmark measures answer agreement. Passing it does not
+  confer OGC certification.
+
   The `gsb_compliance` example uses the same `crates/sparq-geo/fetch-geosparql-benchmark.sh`
   recipe; pass `"$GSB/src/main/resources"` when `GSB` holds its returned checkout.
   It reports the benchmark's requirements-weighted score and runtime configuration matrix;

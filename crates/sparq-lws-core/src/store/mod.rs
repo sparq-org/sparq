@@ -57,6 +57,10 @@ use oxrdf::NamedNode;
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     held: std::sync::atomic::AtomicBool,
+    /// Last reclaim attempted by the history worker, shared by all handles
+    /// to this backend. Only the pending markers need to survive a restart.
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaim_cursor: std::sync::Mutex<String>,
     #[cfg(test)]
     released: tokio::sync::Notify,
 }
@@ -285,6 +289,18 @@ pub trait Store: Send + Sync {
     ) -> ServerResult<String> {
         let _ = (iri, parent, fields);
         Err(ServerError::Storage("atomic trash unsupported".into()))
+    }
+    /// Commit the complete locked subtree or leave every record unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        let _ = (tree, op);
+        Err(ServerError::Storage(
+            "atomic subtree trash unsupported".into(),
+        ))
     }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
         let _ = (member, target, parent);
@@ -882,29 +898,35 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
     async fn body_scope(&self, iri: &str) -> ServerResult<BlobScope> {
         // Retained records keep their original body's pod identity. Their internal
         // member IRIs identify index records, not a new scope for those bytes.
-        let original = if self.blob.requires_envelope() && iri.starts_with(history::VERSIONS) {
-            Some(
-                self.sparq
-                    .version_entry(iri)
-                    .await
-                    .map_err(map_sparq)?
-                    .ok_or(ServerError::NotFound)?
-                    .original,
-            )
-        } else if self.blob.requires_envelope() && iri.starts_with(history::TRASH) {
-            Some(
-                self.sparq
-                    .trash_entry(iri)
-                    .await
-                    .map_err(map_sparq)?
-                    .ok_or(ServerError::NotFound)?
-                    .fields
-                    .original,
-            )
-        } else {
-            None
-        };
-        Ok(self.blob_scope.scope(original.as_deref().unwrap_or(iri)))
+        if !self.blob.requires_envelope() {
+            return Ok(self.blob_scope.scope(iri));
+        }
+        let version;
+        let mut original = iri;
+        if iri.starts_with(history::VERSIONS) {
+            version = self
+                .sparq
+                .version_entry(iri)
+                .await
+                .map_err(map_sparq)?
+                .ok_or(ServerError::NotFound)?;
+            original = &version.original;
+        }
+        if original.starts_with(history::TRASH) {
+            let root = history::trash_root(original);
+            let entry = self
+                .sparq
+                .trash_entry(root)
+                .await
+                .map_err(map_sparq)?
+                .ok_or(ServerError::NotFound)?;
+            return Ok(self.blob_scope.scope(&format!(
+                "{}{}",
+                entry.fields.original,
+                &original[root.len()..]
+            )));
+        }
+        Ok(self.blob_scope.scope(original))
     }
 
     async fn maybe_fold_appends(&self, iri: &str, meta: &ResourceMeta, body: &Bytes) {
@@ -1118,6 +1140,45 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
                 }
             }
             Err(_) => {}
+        }
+    }
+
+    async fn reclaim_blobs(&self, keys: impl IntoIterator<Item = String>) {
+        for key in keys {
+            self.reclaim_blob(&key).await;
+        }
+    }
+
+    /// Retry a separate batch after expiry. Advance before waiting so even a
+    /// cancelled pass gives the next pending key a turn. The index retains a
+    /// claim until the blob and any append records are gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn retry_reclaims(&self, mut keys: Vec<String>, limit: usize) {
+        use tokio::time::{timeout_at, Instant};
+
+        let budget = history::HISTORY_SWEEP_TIMEOUT / 4;
+        let deadline = Instant::now() + budget;
+        // Neither index promises a stable order, and successful keys disappear.
+        keys.sort_unstable();
+        let cursor = || {
+            self.lifecycle
+                .reclaim_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        let start = {
+            let last = cursor();
+            keys.partition_point(|key| *key <= *last)
+        };
+        keys.rotate_left(start);
+        for key in keys.iter().take(limit) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            cursor().clone_from(key);
+            let until = deadline.min(now + budget / 2);
+            let _ = timeout_at(until, self.reclaim_blob(key)).await;
         }
     }
 
@@ -1410,7 +1471,43 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             .map_err(map_sparq)?;
         Ok(member)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn change_subtree(
+        &self,
+        tree: &history::Subtree,
+        op: history::SubtreeOp,
+    ) -> ServerResult<()> {
+        if !self.history.trash && op != history::SubtreeOp::Purge {
+            return Err(ServerError::Forbidden);
+        }
+        let retired = self
+            .sparq
+            .change_subtree(tree, op)
+            .await
+            .map_err(|e| match e {
+                SparqError::Backend(reason) if reason.starts_with("Conflict:") => {
+                    ServerError::Conflict(reason)
+                }
+                e => map_sparq(e),
+            })?;
+        self.reclaim_blobs(retired).await;
+        Ok(())
+    }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if member.ends_with('/') {
+            let entry = self
+                .trash_entry(member)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            let tree = history::Subtree::retained(self, entry).await?;
+            if tree.entry.fields.original != target || tree.parent != parent {
+                return Err(ServerError::Conflict("subtree restore location".into()));
+            }
+            return self
+                .change_subtree(&tree, history::SubtreeOp::Restore)
+                .await;
+        }
         self.sparq
             .restore_from_trash(member, target, parent)
             .await
@@ -1422,6 +1519,18 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             })
     }
     async fn purge_trash(&self, member: &str) -> ServerResult<()> {
+        if !member.starts_with(history::TRASH) || history::trash_root(member) != member {
+            return Err(ServerError::NotFound);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if member.ends_with('/') {
+            let entry = self
+                .trash_entry(member)
+                .await?
+                .ok_or(ServerError::NotFound)?;
+            let tree = history::Subtree::retained(self, entry).await?;
+            return self.change_subtree(&tree, history::SubtreeOp::Purge).await;
+        }
         self.delete(member, None).await
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
@@ -1449,6 +1558,13 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             }
             removed += 1;
         }
+        // A disconnected purge can leave claims even on an empty pass.
+        // Never make normal expiry wait behind a previous pass's cleanup.
+        let pending = self.sparq.reclaiming().await.map_err(map_sparq)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.retry_reclaims(pending, limit).await;
+        #[cfg(target_arch = "wasm32")]
+        self.reclaim_blobs(pending).await;
         Ok(removed)
     }
 
@@ -1551,9 +1667,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                     return Err(map_sparq(e));
                 }
             };
-            for key in pruned_keys {
-                self.reclaim_blob(&key).await;
-            }
+            self.reclaim_blobs(pruned_keys).await;
             return Ok(meta);
         }
         let previous = match self.sparq.replace_meta(iri, meta.clone()).await {
@@ -1877,9 +1991,8 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             },
             Err(error) => return Err(map_sparq(error)),
         };
-        for key in retired.live_key.into_iter().chain(retired.version_keys) {
-            self.reclaim_blob(&key).await;
-        }
+        self.reclaim_blobs(retired.live_key.into_iter().chain(retired.version_keys))
+            .await;
         Ok(())
     }
 
