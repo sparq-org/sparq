@@ -392,6 +392,9 @@ pub(super) fn change_subtree(
             ));
         }
     }
+    // Run the reference checks after the drops, in the same journal commit.
+    // Recovery can then finish even if the caller never sees the result.
+    updates.extend(retired.iter().map(|key| sparql::update_begin_reclaim(key)));
     commit(graph, &updates.join(";\n"), "change_subtree")?;
     Ok(retired)
 }

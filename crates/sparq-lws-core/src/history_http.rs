@@ -14,13 +14,17 @@ use axum::{
 use bytes::Bytes;
 use serde_json::{json, Value};
 
+#[cfg(test)]
+mod subtree_tests;
+
 #[async_trait]
 pub(crate) trait Context: Sync {
     type Store: Store;
+    type ReadGuard: Send;
     fn store(&self) -> &Self::Store;
     fn base(&self) -> String;
     fn lws(&self) -> bool;
-    async fn read(&self, original: &str) -> ServerResult<()>;
+    async fn read(&self, original: &str) -> ServerResult<Self::ReadGuard>;
     async fn move_to_trash(&self, path: &str, headers: &HeaderMap) -> ServerResult<Response>;
     async fn trash(&self, entry: &TrashEntry) -> ServerResult<bool>;
     async fn purge(&self, entry: &TrashEntry) -> ServerResult<()>;
@@ -215,7 +219,9 @@ pub(crate) async fn serve<C: Context>(
             {
                 return Err(ServerError::NotFound);
             }
-            ctx.read(&original).await?;
+            // LWS writers lock the original across both pointer changes.
+            // Keep the shared lock from authorization through both reads.
+            let _guard = ctx.read(&original).await?;
             let mut items: Vec<_> = ctx
                 .store()
                 .versions(Some(&original))
@@ -250,7 +256,7 @@ pub(crate) async fn serve<C: Context>(
         if v.original.starts_with(history::TRASH) {
             return Err(ServerError::NotFound);
         }
-        ctx.read(&v.original).await?;
+        let _guard = ctx.read(&v.original).await?;
         if linkset {
             return retained_linkset(
                 ctx,
@@ -411,6 +417,12 @@ pub(crate) async fn serve<C: Context>(
                 Some(t.fields.trashed_at),
             ));
         }
+        // A trash tree is immutable until its root and edges disappear
+        // together. An empty child list alone cannot distinguish that from
+        // a folder that was empty when it was trashed.
+        if ctx.store().trash_entry(root).await?.is_none() {
+            return Err(ServerError::NotFound);
+        }
         let mut r = listing(&up, &url, items, lws, headers)?;
         crate::lws::add_link(
             r.headers_mut(),
@@ -491,6 +503,7 @@ struct Solid<'a, S: Store> {
 #[async_trait]
 impl<S: Store> Context for Solid<'_, S> {
     type Store = S;
+    type ReadGuard = ();
     fn store(&self) -> &S {
         &self.state.store
     }
@@ -623,6 +636,7 @@ struct Lws<'a, S: Store> {
 #[async_trait]
 impl<S: Store + 'static> Context for Lws<'_, S> {
     type Store = crate::lws::tracked::Tracked<S>;
+    type ReadGuard = tokio::sync::OwnedRwLockReadGuard<()>;
     fn store(&self) -> &Self::Store {
         &self.state.store
     }
@@ -632,7 +646,13 @@ impl<S: Store + 'static> Context for Lws<'_, S> {
     fn lws(&self) -> bool {
         true
     }
-    async fn read(&self, original: &str) -> ServerResult<()> {
+    async fn read(&self, original: &str) -> ServerResult<Self::ReadGuard> {
+        let guard = self
+            .state
+            .locks
+            .read(original)
+            .await
+            .ok_or(ServerError::ResourceChanged)?;
         if crate::lws::access::allowed(
             self.state,
             crate::lws::access::Action::Read,
@@ -641,7 +661,7 @@ impl<S: Store + 'static> Context for Lws<'_, S> {
         )
         .await?
         {
-            Ok(())
+            Ok(guard)
         } else {
             Err(ServerError::Forbidden)
         }

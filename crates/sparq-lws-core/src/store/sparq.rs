@@ -257,8 +257,9 @@ pub trait SparqClient: Send + Sync {
         let _ = (iri, parent, trash_member, fields);
         Err(SparqError::Unsupported)
     }
-    /// Exchange a whole LWS tree and its history in one commit. Only a purge
-    /// returns blob keys, for reclamation after the commit.
+    /// Exchange a whole LWS tree and its history in one commit. A purge also
+    /// marks every unreferenced key for recovery in that commit and returns
+    /// the retired keys for immediate reclamation.
     #[cfg(not(target_arch = "wasm32"))]
     async fn change_subtree(
         &self,
@@ -790,6 +791,14 @@ struct Index {
 }
 
 impl Index {
+    fn begin_reclaim(&mut self, key: &str) -> bool {
+        if self.meta.values().any(|m| m.blob_key == key) {
+            return false;
+        }
+        self.reclaiming.insert(key.to_owned());
+        true
+    }
+
     fn rekey_versions(&mut self, from: &str, to: &str) {
         let prefix = super::history::version_dir(from);
         let entries: Vec<_> = self
@@ -1130,6 +1139,11 @@ impl SparqClient for InMemorySparqClient {
                 siblings.push(root.clone());
             }
         }
+        // Check surviving references (including holds) after all removals,
+        // while the purge still owns the index lock.
+        for key in &retired {
+            index.begin_reclaim(key);
+        }
         Ok(retired)
     }
     async fn restore_from_trash(
@@ -1373,10 +1387,9 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if guard.meta.values().any(|m| m.blob_key == blob_key) {
+        if !guard.begin_reclaim(blob_key) {
             return Ok((false, false));
         }
-        guard.reclaiming.insert(blob_key.to_string());
         Ok((true, guard.meta.contains_key(&super::append_dir(blob_key))))
     }
 
@@ -1385,11 +1398,7 @@ impl SparqClient for InMemorySparqClient {
             .inner
             .lock()
             .map_err(|_| SparqError::Backend("poisoned".into()))?;
-        if guard.meta.values().any(|m| m.blob_key == blob_key) {
-            return Ok(false);
-        }
-        guard.reclaiming.insert(blob_key.to_string());
-        Ok(true)
+        Ok(guard.begin_reclaim(blob_key))
     }
 
     async fn end_reclaim(&self, blob_key: &str) -> Result<(), SparqError> {

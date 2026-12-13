@@ -1139,6 +1139,12 @@ impl<S: SparqClient, B: BlobStore> CompositeStore<S, B> {
         }
     }
 
+    async fn reclaim_blobs(&self, keys: impl IntoIterator<Item = String>) {
+        for key in keys {
+            self.reclaim_blob(&key).await;
+        }
+    }
+
     // A settled failure cannot publish another reference later. The index's reclaim
     // guard preserves a record that committed before an error reply, and any holds.
     // An unsettled commit may still publish the key, so its bytes must remain.
@@ -1447,9 +1453,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                 }
                 e => map_sparq(e),
             })?;
-        for key in retired {
-            self.reclaim_blob(&key).await;
-        }
+        self.reclaim_blobs(retired).await;
         Ok(())
     }
     async fn restore_trash(&self, member: &str, target: &str, parent: &str) -> ServerResult<()> {
@@ -1493,6 +1497,10 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
         self.delete(member, None).await
     }
     async fn sweep_history(&self, now: std::time::SystemTime, limit: usize) -> ServerResult<usize> {
+        // A disconnected purge or timed-out pass may already have removed
+        // the last trash entry. Retry its claims even on an empty pass.
+        let pending = self.sparq.reclaiming().await.map_err(map_sparq)?;
+        self.reclaim_blobs(pending).await;
         let versions_before = now
             .checked_sub(self.history.versions_retention)
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -1619,9 +1627,7 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
                     return Err(map_sparq(e));
                 }
             };
-            for key in pruned_keys {
-                self.reclaim_blob(&key).await;
-            }
+            self.reclaim_blobs(pruned_keys).await;
             return Ok(meta);
         }
         let previous = match self.sparq.replace_meta(iri, meta.clone()).await {
@@ -1945,9 +1951,8 @@ impl<S: SparqClient, B: BlobStore> Store for CompositeStore<S, B> {
             },
             Err(error) => return Err(map_sparq(error)),
         };
-        for key in retired.live_key.into_iter().chain(retired.version_keys) {
-            self.reclaim_blob(&key).await;
-        }
+        self.reclaim_blobs(retired.live_key.into_iter().chain(retired.version_keys))
+            .await;
         Ok(())
     }
 

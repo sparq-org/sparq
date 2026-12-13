@@ -461,6 +461,33 @@ mod tests {
         quota(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
     }
 
+    async fn purge_with_hold<S: SparqClient>(index: S) {
+        let store = fixture(index, InMemoryBlobStore::new()).await;
+        let held = store.hold(FILE, "reader").await.unwrap().unwrap();
+        let tree = capture(&store).await;
+        store.change_subtree(&tree, SubtreeOp::Trash).await.unwrap();
+        let retired = store
+            .sparq
+            .change_subtree(&tree, SubtreeOp::Purge)
+            .await
+            .unwrap();
+        assert!(retired.contains(&held.blob_key));
+        let pending = store.sparq.reclaiming().await.unwrap();
+        assert_eq!(pending.len(), 4, "folder, both sidecars and old version");
+        assert!(!pending.contains(&held.blob_key));
+        store.finish_reclaims().await.unwrap();
+        assert_eq!(store.blob.get(&held.blob_key).await.unwrap(), "two");
+        store.release(&held, "reader").await.unwrap();
+        assert!(!store.blob.exists(&held.blob_key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn subtree_purge_recovery_preserves_held_bytes() {
+        purge_with_hold(InMemorySparqClient::new()).await;
+        #[cfg(feature = "embedded-sparq")]
+        purge_with_hold(crate::store::EmbeddedSparqClient::in_memory().unwrap()).await;
+    }
+
     async fn conflicts<S: SparqClient>(index: S) {
         let store = fixture(index, InMemoryBlobStore::new()).await;
         for changed in [FILE, &meta_key(DIR)] {

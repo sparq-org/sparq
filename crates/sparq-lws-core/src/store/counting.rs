@@ -761,6 +761,10 @@ impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
     async fn list_children(&self, container: &str) -> Result<Vec<String>, SparqError> {
         #[cfg(test)]
         self.counters.record_method("index.list_children");
+        #[cfg(test)]
+        self.counters
+            .pause_if_requested("index.list_children", container)
+            .await;
         let _g = self.counters.op_guard();
         self.counters.count_queries(1);
         self.inner.list_children(container).await

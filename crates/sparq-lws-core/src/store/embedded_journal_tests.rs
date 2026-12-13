@@ -2038,11 +2038,14 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
             }
             let parent_before = store.meta(ROOT).await.unwrap();
             let before = store.sparq.engine_round_trips();
-            let result = store.change_subtree(&tree, op).await;
-            assert_eq!(result.is_err(), fail, "{op:?}: {result:?}");
-            if fail || op != SubtreeOp::Purge {
-                assert_eq!(store.sparq.engine_round_trips() - before, 1);
+            if op == SubtreeOp::Purge && !fail {
+                // Stop at commit, before the caller can start any blob deletion.
+                store.sparq.change_subtree(&tree, op).await.unwrap();
+            } else {
+                let result = store.change_subtree(&tree, op).await;
+                assert_eq!(result.is_err(), fail, "{op:?}: {result:?}");
             }
+            assert_eq!(store.sparq.engine_round_trips() - before, 1);
             let CompositeStore { sparq, blob, .. } = store;
             drop(sparq);
             store = open(Arc::try_unwrap(blob).ok().unwrap());
@@ -2054,10 +2057,19 @@ async fn subtree_commit_and_refusal_survive_reopen_with_metadata_and_versions() 
             if op == SubtreeOp::Purge && !fail {
                 assert!(entries.is_empty() && listing.is_empty());
                 assert!(store.versions(None).await.unwrap().is_empty());
-                assert_eq!(store.sparq.referenced_blob_keys().await.unwrap().len(), 1);
+                let live = store.sparq.referenced_blob_keys().await.unwrap();
+                assert_eq!(live.len(), 1);
+                let pending = store.sparq.reclaiming().await.unwrap();
+                assert_eq!(
+                    pending.into_iter().collect::<std::collections::HashSet<_>>(),
+                    keys.difference(&live).cloned().collect()
+                );
+                store.finish_reclaims().await.unwrap();
+                assert!(store.sparq.reclaiming().await.unwrap().is_empty());
                 assert_eq!(store.blob.usage().unwrap().resource_count, 1);
                 continue;
             }
+            assert!(store.sparq.reclaiming().await.unwrap().is_empty());
             assert_eq!(store.sparq.referenced_blob_keys().await.unwrap(), keys);
             let live = (op == SubtreeOp::Trash && fail) || (op == SubtreeOp::Restore && !fail);
             let private = format!("{}item", tree.member());
