@@ -30,12 +30,24 @@ use crate::loader::DocumentLoader;
 use crate::options::JsonLdOptions;
 use crate::to_rdf::limits;
 
-/// Constant per-call environment threaded through the recursion (keeps argument counts sane).
+/// Environment threaded through the recursion.
 struct Ctx<'a> {
     loader: &'a dyn DocumentLoader,
     options: &'a JsonLdOptions,
     /// The `ordered` option — sort map keys for deterministic output.
     ordered: bool,
+    /// Only the document result can have its sole @graph unwrapped. @set
+    /// passes its result through, whereas array items and @included do not.
+    document_result: bool,
+}
+
+impl Ctx<'_> {
+    fn nested(&self) -> Self {
+        Self {
+            document_result: false,
+            ..*self
+        }
+    }
 }
 
 /// **Expansion** (JSON-LD 1.1 API §5.1). Expands `input` (an in-memory JSON-LD document)
@@ -125,6 +137,7 @@ fn expand_document(
         loader,
         options,
         ordered: options.ordered,
+        document_result: true,
     };
     let expanded = expand_element(
         &ctx,
@@ -180,7 +193,7 @@ fn expand_element(
             let mut result = Vec::new();
             for item in items {
                 let expanded = expand_element(
-                    ctx,
+                    &ctx.nested(),
                     active_context,
                     active_property,
                     item,
@@ -314,7 +327,14 @@ fn expand_map(
         first_type_input(&active_context, element, keys).as_deref() == Some("@json");
 
     let mut result: Vec<(String, Json)> = Vec::new();
-    let mut nests: Vec<String> = Vec::new();
+    let floating = free_floating(active_property, frame_expansion);
+    let mut node_fields = NodeFields {
+        charged: 0,
+        drop_reference: floating,
+        reduce_graph: ctx.document_result,
+        skip: !limits::active()
+            || (floating && has_key_expanding_to(&active_context, element, "@value")),
+    };
 
     // steps 13 + 14: process every entry (recursing through @nest keys).
     expand_object(
@@ -327,7 +347,7 @@ fn expand_map(
         frame_expansion,
         input_is_json,
         &mut result,
-        &mut nests,
+        &mut node_fields,
     )?;
 
     // steps 15–20: value/list/set/node cleanup.
@@ -347,8 +367,10 @@ fn expand_object(
     frame_expansion: bool,
     input_is_json: bool,
     result: &mut Vec<(String, Json)>,
-    nests: &mut Vec<String>,
+    node_fields: &mut NodeFields,
 ) -> Result<(), JsonLdError> {
+    let mut nests = Vec::new();
+    let nested = ctx.nested();
     for key in sorted_keys(element, ctx.ordered) {
         // step 13.1: @context was already consumed.
         if key == "@context" {
@@ -384,8 +406,13 @@ fn expand_object(
             {
                 return Err(JsonLdError::new(E::CollidingKeywords));
             }
+            let value_ctx = if expanded_property == "@set" {
+                ctx
+            } else {
+                &nested
+            };
             expand_keyword(
-                ctx,
+                value_ctx,
                 active_context,
                 type_scoped_context,
                 active_property,
@@ -397,13 +424,14 @@ fn expand_object(
                 input_is_json,
                 result,
             )?;
+            node_fields.charge(result)?;
             continue;
         }
 
         // step 13.5+: `expanded_property` is a real property IRI.
         let container = container_of(active_context, Some(key));
         let expanded_value = expand_property_value(
-            ctx,
+            &nested,
             active_context,
             key,
             value,
@@ -465,10 +493,11 @@ fn expand_object(
             }
             add_value_as_array(result, &expanded_property, expanded_value);
         }
+        node_fields.charge(result)?;
     }
 
     // step 14: process deferred @nest keys into the same result.
-    for nest_key in nests.clone() {
+    for nest_key in nests {
         // sq-oy1f.45 — §5.1.2 step 14: apply any property-scoped context
         // declared on the @nest-aliased term (tc037/tc038).  The context is applied with
         // override_protected = true and propagate = true so that term definitions from the
@@ -495,7 +524,6 @@ fn expand_object(
             if !matches!(nv, Json::Obj(_)) || has_key_expanding_to(active_context, &nv, "@value") {
                 return Err(JsonLdError::new(E::InvalidNestValue));
             }
-            let mut inner_nests = Vec::new();
             expand_object(
                 ctx,
                 nest_active,
@@ -506,7 +534,7 @@ fn expand_object(
                 frame_expansion,
                 input_is_json,
                 result,
-                &mut inner_nests,
+                node_fields,
             )?;
         }
     }
@@ -1046,6 +1074,40 @@ fn free_floating(active_property: Option<&str>, frame_expansion: bool) -> bool {
     !frame_expansion && (active_property.is_none() || active_property == Some("@graph"))
 }
 
+// @nest and aliases share an insertion-ordered result. A lone @id or @graph
+// can disappear, so leave the cursor before it until a second member survives.
+struct NodeFields {
+    charged: usize,
+    drop_reference: bool,
+    reduce_graph: bool,
+    skip: bool,
+}
+
+impl NodeFields {
+    fn charge(&mut self, members: &[(String, Json)]) -> Result<(), JsonLdError> {
+        if self.skip || self.charged == members.len() {
+            return Ok(());
+        }
+        if let [(key, _)] = members {
+            if (self.drop_reference && key == "@id") || (self.reduce_graph && key == "@graph") {
+                return Ok(());
+            }
+        }
+        for (key, value) in &members[self.charged..] {
+            match key.as_str() {
+                "@id" => {
+                    limits::materialize(key.len())?;
+                    limits::materialize_value(value)?;
+                }
+                "@graph" => limits::materialize(key.len() + 1)?,
+                _ => {}
+            }
+        }
+        self.charged = members.len();
+        Ok(())
+    }
+}
+
 /// Value/list/set/node cleanup (JSON-LD 1.1 API §5.1.2 steps 15–20). Returns `None` when the
 /// expanded node is dropped (a free-floating value, a null value object, etc.).
 fn cleanup(
@@ -1177,7 +1239,7 @@ fn cleanup(
         limits::materialize(1)?;
         for (key, value) in &members {
             match key.as_str() {
-                "@id" | "@value" | "@index" | "@language" | "@direction" => {
+                "@value" | "@index" | "@language" | "@direction" => {
                     limits::materialize(key.len())?;
                     limits::materialize_value(value)?;
                 }
@@ -1189,10 +1251,9 @@ fn cleanup(
                     };
                     limits::materialize(key.len() + 1 + entries)?;
                 }
-                // Top-level graph reduction retains only the array.
-                "@graph" if active_property.is_none() && members.len() == 1 => {}
-                // Recursive expansion already charged the children.
-                "@graph" | "@list" | "@included" | "@reverse" => {
+                // Recursive expansion already charged the children. NodeFields
+                // handles @id and @graph as soon as they are retained.
+                "@list" | "@included" | "@reverse" => {
                     limits::materialize(key.len() + 1)?;
                 }
                 _ => {}
