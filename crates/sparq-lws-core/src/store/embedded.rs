@@ -1026,6 +1026,8 @@ impl SparqClient for EmbeddedSparqClient {
             modified.as_deref(),
             0,
         )?;
+        let lineage = sparql::insert_fold_predecessor(iri, &expected.blob_key)?;
+        let update = format!("{update}; {lineage}");
         let expected = expected.clone();
         self.dispatch(move |graph| {
             let result = sparq_engine::query(graph, &q).map_err(|e| engine_err("fold/read", e))?;
@@ -1036,6 +1038,27 @@ impl SparqClient for EmbeddedSparqClient {
             }
             commit(graph, &update, "fold_appends")?;
             Ok(true)
+        })
+        .await
+    }
+
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(iri)])?;
+        let query = sparql::select_fold_successor(iri, previous_key)?;
+        self.dispatch(move |graph| {
+            let result =
+                sparq_engine::query(graph, &query).map_err(|e| engine_err("fold/successor", e))?;
+            match result.rows.as_slice() {
+                [] => Ok(None),
+                [row] => term_value(row.first().and_then(Option::as_ref))
+                    .map(Some)
+                    .ok_or_else(|| SparqError::Backend("missing fold successor key".into())),
+                _ => Err(SparqError::Backend("multiple fold successors".into())),
+            }
         })
         .await
     }
@@ -1288,6 +1311,34 @@ impl SparqClient for EmbeddedSparqClient {
         meta: ResourceMeta,
     ) -> Result<Option<ResourceMeta>, SparqError> {
         self.commit_child(container, child, meta, true).await
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        super::limits::refuse_marker_operands(&[Some(container), Some(child)])?;
+        let parent_q = sparql::ask_exists(container)?;
+        let child_q = sparql::ask_exists(child)?;
+        let update =
+            sparql::update_create_child_meta(container, child, &meta, &next_nonce(), None)?;
+        self.dispatch(move |graph| {
+            if !sparq_engine::ask(graph, &parent_q)
+                .map_err(|e| engine_err("create_child_if_absent/parent", e))?
+            {
+                return Err(SparqError::NotFound);
+            }
+            if sparq_engine::ask(graph, &child_q)
+                .map_err(|e| engine_err("create_child_if_absent/child", e))?
+            {
+                return Ok(false);
+            }
+            commit(graph, &update, "create_child_if_absent")?;
+            Ok(true)
+        })
+        .await
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {
