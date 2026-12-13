@@ -7,13 +7,26 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub(crate) fn policy(req: &Request) -> auth::Policy {
+impl Wallet {
+    pub(crate) fn complete(&self, suite: VmSuite) -> &[SignedCredential] {
+        match suite {
+            VmSuite::EddsaRdfc2022 => &self.ed25519,
+            VmSuite::EcdsaRdfc2019 => &self.ecdsa,
+            VmSuite::EddsaSha256Merkle2026 => &self.merkle,
+        }
+    }
+}
+
+pub(crate) fn policy(req: &Request, suite: VmSuite) -> auth::Policy {
     let mut keys: Vec<_> = req
         .keys
         .iter()
         .filter_map(|k| {
-            let Key::Ed25519(public_key) = k.key else {
-                return None;
+            let public_key = match (&k.key, suite) {
+                (Key::Ed25519(pk), VmSuite::EddsaRdfc2022)
+                | (Key::Ed25519Merkle(pk), VmSuite::EddsaSha256Merkle2026) => pk.to_vec(),
+                (Key::P256Rdfc(pk), VmSuite::EcdsaRdfc2019) => pk.to_vec(),
+                _ => return None,
             };
             Some(auth::AuthorizedKey {
                 issuer: k.issuer.clone(),
@@ -23,19 +36,21 @@ pub(crate) fn policy(req: &Request) -> auth::Policy {
         })
         .collect();
     keys.sort_by(|a, b| a.verification_method.cmp(&b.verification_method));
-    auth::Policy::new(keys)
+    auth::Policy::new(keys).with_cryptosuite(suite)
 }
 
 /// The helper is a trusted local binary from the isolated authenticated-rdf host build.
 pub struct ZkVm {
     image_id: [u32; 8],
     runner: Option<PathBuf>,
+    suite: VmSuite,
 }
 
 impl ZkVm {
     pub fn new(image_id: [u32; 8], runner: impl Into<PathBuf>) -> Self {
         Self {
             image_id,
+            suite: VmSuite::EddsaRdfc2022,
             runner: Some(runner.into()),
         }
     }
@@ -46,7 +61,15 @@ impl ZkVm {
         Self {
             image_id: [0; 8],
             runner: None,
+            suite: VmSuite::EddsaRdfc2022,
         }
+    }
+
+    /// Pin the issuer suite for this receipt or development replay.
+    #[must_use]
+    pub fn with_suite(mut self, suite: VmSuite) -> Self {
+        self.suite = suite;
+        self
     }
 
     fn expected(&self, req: &Request, digest: Digest) -> auth::Request {
@@ -54,7 +77,7 @@ impl ZkVm {
             version: auth::VERSION,
             query: req.query.clone(),
             nonce: digest,
-            policy: policy(req),
+            policy: policy(req, self.suite),
             authority: req
                 .commitment
                 .map_or(DatasetAuthority::HolderDeclared, |commitment| {
@@ -79,7 +102,11 @@ impl ZkVm {
             .wait_with_output()
             .map_err(|_| Rejection::BackendUnavailable)?;
         if written.is_err() || !output.status.success() {
-            return Err(Rejection::InvalidProof);
+            // A failed prover has supplied no receipt for us to check.
+            return Err(match action {
+                "prove" => Rejection::BackendUnavailable,
+                _ => Rejection::InvalidProof,
+            });
         }
         Ok(output.stdout)
     }
@@ -117,7 +144,7 @@ impl ProofMethod for ZkVm {
             mode,
             disclosure,
             profile: QueryProfile::DefaultGraph,
-            suite: sparq_vc::CRYPTOSUITE,
+            suite: self.suite.name(),
             verification_key: self.image_id.iter().flat_map(|n| n.to_le_bytes()).collect(),
             parameters: BTreeMap::new(),
         }
@@ -134,7 +161,7 @@ impl ProofMethod for ZkVm {
         let witness = auth::Witness {
             request: self.expected(req, digest),
             dataset: auth::PrivateCredentials {
-                credentials: wallet.ed25519.clone(),
+                credentials: wallet.complete(self.suite).to_vec(),
                 salt,
             },
         };
@@ -174,5 +201,17 @@ impl ProofMethod for ZkVm {
         };
         let (result, commitment) = answer(journal, &expected)?;
         p.check_result(commitment, result)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_prover_failure_from_receipt_rejection() {
+        let vm = ZkVm::new([1; 8], "false");
+        assert_eq!(vm.run("prove", &()), Err(Rejection::BackendUnavailable));
+        assert_eq!(vm.run("verify", &()), Err(Rejection::InvalidProof));
     }
 }

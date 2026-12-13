@@ -411,12 +411,10 @@ pub(super) fn eval_exists_inner(
     // including variables used only in FILTER expressions. A separate local
     // vocabulary preserves actual term identity across graph/local ID spaces.
     let mut inner_local = LocalVocab {
-        ebv_semantics: local.ebv_semantics,
         correlation: local.correlation.clone(),
-        dataset: local.dataset,
         substitute_nested_exists: local.substitute_nested_exists
             || exists_domain::has_projection_or_optional(inner),
-        ..LocalVocab::default()
+        ..local.nested()
     };
     for (column, variable) in b.vars.iter().enumerate() {
         if let Some(term) = term_of(graph, local, row[column]) {
@@ -1478,13 +1476,16 @@ pub(crate) fn compare_numeric_literals(a: &Literal, b: &Literal) -> Ordering {
 }
 
 /// SPARQL built-in function calls (`STR`, `LANG`, `CONCAT`, `SUBSTR`, type tests, numeric, …).
-/// Unsupported functions (hashes, dateTime, REGEX, BNODE/RAND/UUID) return a clear error rather
-/// than a silent wrong answer. SPARQL type errors map to `Value::Error` (EBV false; unbound on BIND).
+/// Unsupported functions return an error. SPARQL type errors map to
+/// `Value::Error` (EBV false, unbound on BIND).
 ///
 /// Inner body of SPARQL function evaluation, generic over the per-argument evaluator `ev`.
 /// Called both from [`eval_function`] (with `eval_expr` as evaluator) and from [`eval_compiled`]
 /// (with `eval_compiled` as evaluator). sq-7d3dj.4.
 pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
+    graph: &Graph,
+    local: &LocalVocab,
+    b: &Bindings,
     f: &spargebra::algebra::Function,
     nargs: usize,
     ev: E,
@@ -1707,22 +1708,29 @@ pub(super) fn eval_function_inner<E: Fn(usize) -> Result<Value, String>>(
             None => Value::Error,
         },
         F::BNode => {
+            use view::BNODE_PREFIX;
+            let fallback;
+            let occupied = match &local.blank_nodes {
+                Some(nodes) => nodes,
+                None => {
+                    fallback = view::BlankNodes::new(local.dataset.unwrap_or(graph), view::snapshot());
+                    &fallback
+                }
+            };
             if nargs == 0 {
                 // BNODE(): a fresh blank node per call.
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!("fnb{n}"))))
+                fresh_bnode(occupied, format_args!("{BNODE_PREFIX}{n}"))
             } else {
-                // BNODE(str): the label is derived from (solution-row scope, argument),
-                // so equal arguments within ONE solution map to the same blank node and
-                // everything else stays distinct (see ROW_SCOPE).
+                // Equal arguments within one solution share a blank node.
                 match string_literal(&ev(0)?) {
                     Some(s) => {
-                        let (scope, idx) = ROW_SCOPE.get();
-                        Value::Term(Term::BlankNode(BlankNode::new_unchecked(format!(
-                            "fnb{scope:x}r{idx}h{:016x}",
-                            fx64(&s)
-                        ))))
+                        let (scope, idx) = b.bnode_solution(ROW_INDEX.get());
+                        fresh_bnode(
+                            occupied,
+                            format_args!("{BNODE_PREFIX}{scope:x}r{idx}h{:016x}", fx64(&s)),
+                        )
                     }
                     None => Value::Error,
                 }
@@ -1947,7 +1955,9 @@ pub(super) fn eval_function(
     f: &spargebra::algebra::Function,
     args: &[Expression],
 ) -> Result<Value, String> {
-    eval_function_inner(f, args.len(), |i| eval_expr(graph, local, b, row, &args[i]))
+    eval_function_inner(graph, local, b, f, args.len(), |i| {
+        eval_expr(graph, local, b, row, &args[i])
+    })
 }
 
 // ── Compiled comparison / arithmetic helpers (sq-7d3dj.4) ───────────────────────────────
@@ -2243,9 +2253,9 @@ pub(super) fn eval_compiled(
             }
             Ok(if errored { Value::Error } else { Value::Bool(false) })
         }
-        FunctionCall(f, args) => {
-            eval_function_inner(f, args.len(), |i| eval_compiled(graph, local, b, row, &args[i]))
-        }
+        FunctionCall(f, args) => eval_function_inner(graph, local, b, f, args.len(), |i| {
+            eval_compiled(graph, local, b, row, &args[i])
+        }),
         Exists(inner) => Ok(Value::Bool(eval_exists(graph, local, b, row, inner)?)),
     }
 }
@@ -2607,13 +2617,23 @@ pub(super) fn resolve_iri(s: &str) -> Option<oxrdf::NamedNode> {
 }
 
 thread_local! {
-    /// The identity of the solution row an expression is being evaluated for:
-    /// (bindings identity — the rows buffer address —, row index). Set by the per-row
-    /// evaluation loops (BIND / FILTER); BNODE(str) derives its label from it, so equal
-    /// arguments within one solution share a blank node while distinct solutions get
-    /// distinct ones. The buffer address is stable across consecutive Extends over the
-    /// same Bindings (the SELECT-expression case the per-solution rule exists for).
-    pub(super) static ROW_SCOPE: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static ROW_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The row within the current bindings. Nested expressions (e.g. EXISTS)
+/// and work stolen by a Rayon worker must restore the enclosing row.
+pub(super) struct RowIndex(usize);
+
+impl RowIndex {
+    pub(super) fn enter(index: usize) -> Self {
+        Self(ROW_INDEX.replace(index))
+    }
+}
+
+impl Drop for RowIndex {
+    fn drop(&mut self) {
+        ROW_INDEX.set(self.0);
+    }
 }
 
 /// The query execution's `NOW()` instant as an `xsd:dateTime` lexical (civil-from-days
@@ -2641,6 +2661,18 @@ pub(super) fn now_lexical() -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{mi:02}:{s:02}Z")
 }
 
+/// SPARQL 1.1 §17.4.2.9 requires freshness before either term comparison or
+/// ID lookup. Neither base format contains '_', so retries for different
+/// bases stay disjoint. Identical BNODE(str) calls repeat the same search.
+fn fresh_bnode(occupied: &view::BlankNodes, base: std::fmt::Arguments<'_>) -> Value {
+    let mut term = Term::BlankNode(BlankNode::new_unchecked(base.to_string()));
+    let mut suffix = 0u64;
+    while occupied.contains(&term) {
+        term = Term::BlankNode(BlankNode::new_unchecked(format!("{base}_{suffix}")));
+        suffix += 1;
+    }
+    Value::Term(term)
+}
 
 /// 64-bit FxHash of a string (label material for BNODE(str)).
 pub(super) fn fx64(s: &str) -> u64 {

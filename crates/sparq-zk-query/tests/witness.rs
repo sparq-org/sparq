@@ -71,15 +71,18 @@ fn scan_hints_preserve_physical_padding_and_first_matching_sources() {
 fn scan_hints_check_constants_and_repeated_variables() {
     use fixture_support::{iri, quad};
     use sparq_zk_query::interp::CredentialCells;
-    let plan = lower("ASK {?x <urn:p> ?x}", B).unwrap();
+    let plan = lower("ASK {<urn:a> ?x ?x}", B).unwrap();
+    let mut matching = quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:p"));
+    matching[1].key[31] = 42;
     let data = vec![CredentialCells {
         quads: vec![
-            quad(&iri("urn:a"), &iri("urn:q"), &iri("urn:a")),
+            quad(&iri("urn:b"), &iri("urn:p"), &iri("urn:p")),
             quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:b")),
-            quad(&iri("urn:a"), &iri("urn:p"), &iri("urn:a")),
+            matching,
         ],
     }];
     let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    assert_eq!(trace.tables[0].rows, vec![vec![matching[1]]]);
     let input = prover_toml(&plan, &data, &FixtureEncoder, &trace, [7; 32], [3; 32]).unwrap();
     assert_eq!(hint(&input, "target_0"), vec![0; 8]);
     assert_eq!(hint(&input, "source_0"), vec![2, 0, 0, 0]);

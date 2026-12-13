@@ -357,6 +357,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
             match group_multiplicities(b, members, expr) {
                 None => {
                     for &ri in members {
+                        let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
                             Value::Unbound => {}             // skip: aggregate ignores unbound rows
@@ -368,6 +369,7 @@ pub(super) fn eval_aggregate(graph: &Graph, local: &LocalVocab, b: &Bindings, me
                 Some(distinct) => {
                     for (ri, card) in distinct {
                         let _mg = multiplicity::set(card);
+                        let _row = RowIndex::enter(ri);
                         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
                         match v {
                             Value::Unbound => {}
@@ -442,6 +444,7 @@ pub(super) fn eval_custom_aggregate(
     };
     for (ri, card) in iter {
         let _mg = card.map(multiplicity::set);
+        let _row = RowIndex::enter(ri);
         let v = eval_expr(graph, local, b, &b.rows[ri], expr)?;
         // A genuine expression error inside the argument makes the aggregate a
         // SPARQL error (→ unbound), mirroring SUM/AVG; an unbound member is a

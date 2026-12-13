@@ -192,7 +192,7 @@ pub(super) fn apply_spatial_pushdown(graph: &Graph, b: &mut Bindings, pd: &Spati
     // is unchanged.
     let dict_ptr = std::ptr::from_ref(graph.dict()) as usize;
     if let Some(indexed) = idx.indexed_ids(dict_ptr) {
-        b.rows.retain(|row| {
+        b.retain_rows(|row| {
             let id = row[col];
             // candidate (indexed match) OR not in the indexed universe -> keep.
             cand_ids.contains(&id) || !indexed.contains(&id)
@@ -202,7 +202,7 @@ pub(super) fn apply_spatial_pushdown(graph: &Graph, b: &mut Bindings, pd: &Spati
     // SLOW FALLBACK (no fresh id-level universe): memoise the per-id not-indexed check to
     // avoid re-materialising a term per row. Produces the SAME keep verdict as the fast path.
     let mut verdict: FxHashMap<Id, bool> = FxHashMap::default();
-    b.rows.retain(|row| {
+    b.retain_rows(|row| {
         let id = row[col];
         if cand_ids.contains(&id) {
             return true; // an indexed candidate (kept; exact FILTER refines)
@@ -287,7 +287,7 @@ pub(super) fn apply_spatial_pushdown_exact(graph: &Graph, b: &mut Bindings, pd: 
     // otherwise), same keep verdict in both: certified (a) or not-indexed (b).
     let dict_ptr = std::ptr::from_ref(graph.dict()) as usize;
     if let Some(indexed) = idx.indexed_ids(dict_ptr) {
-        b.rows.retain(|row| {
+        b.retain_rows(|row| {
             let id = row[col];
             if exact_ids.contains(&id) {
                 return true; // (a) certified TRUE — the residual FILTER would keep it too
@@ -298,7 +298,7 @@ pub(super) fn apply_spatial_pushdown_exact(graph: &Graph, b: &mut Bindings, pd: 
         });
     } else {
         let mut verdict: FxHashMap<Id, bool> = FxHashMap::default();
-        b.rows.retain(|row| {
+        b.retain_rows(|row| {
             let id = row[col];
             if exact_ids.contains(&id) {
                 return true;

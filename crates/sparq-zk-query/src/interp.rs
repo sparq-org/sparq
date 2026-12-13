@@ -43,6 +43,17 @@ impl Cell {
             && (!self.bound
                 || (self.kind == other.kind && self.enc == other.enc && self.scope == other.scope))
     }
+
+    // SCAN keeps the first position's payload and matches later positions by term identity.
+    pub(crate) fn bind_scan_cell(&mut self, next: Self) -> bool {
+        if self.bound {
+            self.same_term(next)
+        } else {
+            *self = next;
+            true
+        }
+    }
+
     fn identity(self) -> (bool, Word, u8, u32) {
         (self.bound, self.enc, self.kind, self.scope)
     }
@@ -349,10 +360,10 @@ pub(crate) fn constant_ebv(expr: &Expr, parameters: &[Parameter]) -> Result<(boo
     eval::<false>(expr, &[], &[], &cells, parameters)?.ebv()
 }
 
-fn scan_rows<'a>(
+fn scan_rows(
     pattern: &[Slot],
     variables: &[Var],
-    dataset: impl IntoIterator<Item = &'a [Cell; 4]>,
+    dataset: impl IntoIterator<Item = impl AsRef<[Cell]>>,
     parameters: &[Option<Cell>],
     context: Option<(&[Var], Option<&[Cell]>)>,
 ) -> Vec<Row> {
@@ -361,26 +372,24 @@ fn scan_rows<'a>(
     }
     let mut rows = vec![];
     let mut seen = BTreeSet::new();
-    for quad in dataset {
+    for cells in dataset {
+        let cells = cells.as_ref();
         let mut row = vec![Cell::default(); variables.len()];
         let mut matches = true;
         for (i, slot) in pattern.iter().enumerate() {
             match slot {
                 Slot::Parameter(p) => {
-                    matches &= quad[i].same_term(parameters[*p as usize].expect("term parameter"));
+                    matches &= cells[i].same_term(parameters[*p as usize].expect("term parameter"));
                 }
                 Slot::Variable(v) => {
                     let captured = context
                         .and_then(|(schema, row)| row.map(|row| lookup(schema, row, *v)))
                         .unwrap_or_default();
                     if captured.bound {
-                        matches &= quad[i].same_term(captured);
+                        matches &= cells[i].same_term(captured);
                     } else {
                         let col = variables.iter().position(|x| x == v).expect("scan schema");
-                        if row[col].bound {
-                            matches &= row[col].same_term(quad[i]);
-                        }
-                        row[col] = quad[i];
+                        matches &= row[col].bind_scan_cell(cells[i]);
                     }
                 }
             }

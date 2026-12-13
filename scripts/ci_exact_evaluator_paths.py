@@ -18,6 +18,7 @@ EXACT_PREFIXES = (
     ".github/actions/zk-exact-setup/",
 )
 EXACT_FILES = {
+    "crates/sparq-vc/src/ecdsa.rs",
     "Cargo.toml", "Cargo.lock", ".github/workflows/zk-exact-evaluator.yml",
     "scripts/ci_exact_evaluator_paths.py",
     "scripts/ci_exact_evaluator_evidence.py",

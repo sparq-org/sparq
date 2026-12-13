@@ -153,6 +153,15 @@ pub(crate) struct CheckedProofConfig<'a> {
     pub(crate) proof_purpose: NamedNode,
 }
 
+/// Check a proof's `created` value as XSD 1.1 `dateTime` without normalizing it.
+/// Returns [`ProofOptionError::Created`] for invalid syntax or calendar dates.
+pub fn validate_created(created: &str) -> Result<(), ProofOptionError> {
+    check_xsd11_date_time(created).map_err(|reason| ProofOptionError::Created {
+        value: created.to_owned(),
+        reason: reason.to_string(),
+    })
+}
+
 /// Validates every option of `config`, in field order, and pre-builds its IRIs.
 pub(crate) fn check(config: &ProofConfig) -> Result<CheckedProofConfig<'_>, ProofOptionError> {
     let verification_method = NamedNode::new(config.verification_method.as_str()).map_err(|e| {
@@ -163,10 +172,7 @@ pub(crate) fn check(config: &ProofConfig) -> Result<CheckedProofConfig<'_>, Proo
     })?;
     let proof_purpose = purpose_iri(&config.proof_purpose)?;
     if let Some(created) = &config.created {
-        check_xsd11_date_time(created).map_err(|reason| ProofOptionError::Created {
-            value: created.clone(),
-            reason: reason.to_string(),
-        })?;
+        validate_created(created)?;
     }
     Ok(CheckedProofConfig {
         config,

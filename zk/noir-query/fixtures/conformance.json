@@ -1,5 +1,27 @@
 [
   {
+    "id": "repeated-variable-match",
+    "features": ["joins"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#GroupPatterns",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:b> <urn:p> <urn:b> .",
+    "query": "ASK { ?x <urn:p> ?x }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "path-negated-repeated-variable",
+    "features": ["paths_negated"],
+    "spec": "https://www.w3.org/TR/sparql11-query/#propertypaths",
+    "dataset": "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:a> .",
+    "query": "ASK { ?x !<urn:q> ?x }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
     "id": "optional-exists-empty",
     "features": ["optional", "exists"],
     "spec": "https://www.w3.org/TR/sparql11-query/#defn_algLeftJoin",

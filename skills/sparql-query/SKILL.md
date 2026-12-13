@@ -244,6 +244,9 @@ Graph-valued forms (return `Vec<oxrdf::Triple>`; `*_ntriples` returns a serialis
 
 - `construct` / `describe` / `construct_or_describe` (form-agnostic) / `construct_ntriples`
   / `triples_to_ntriples(&[Triple]) -> String`.
+  `DESCRIBE` follows outgoing triples in the active default graph. With
+  `DefaultGraphMode::Empty` the description is empty unless a dataset clause
+  such as `FROM <urn:g>` supplies a default graph from a visible named graph.
 
 Update (data lives in the default + named graphs):
 
@@ -265,7 +268,9 @@ Update (data lives in the default + named graphs):
   request before effect capture. `Some(names)` permits `Graph::fork_scoped(&names)`;
   the default graph is always copied. Concrete template, WHERE, USING/WITH and operation
   graph names are included across the whole request. Variable graphs, NAMED/ALL targets
-  and SERVICE return `None` and require `Graph::fork()`. Use
+  and SERVICE return `None` and require `Graph::fork()`. So do `BNODE()` and `BNODE(str)`
+  anywhere in the request, including nested expressions. They reserve labels against
+  the whole destination store even when USING, WITH or a read view narrows WHERE. Use
   `update_in_place_algebra_capturing` on that same algebra, then apply the effects to the
   complete dataset. The atomic helpers retain a full fork because they replace the whole dataset.
 - `update_in_place_capturing(&mut Graph, &str, &QueryBudget) -> Result<Vec<UpdateEffect>, String>`
@@ -853,6 +858,9 @@ SPARQL Update `USING` identity behavior.
   entropy — NOT cryptographic (SPARQL imposes no such requirement); don't derive secrets from it.
   `UUID()`/`STRUUID()`/no-arg `BNODE()` are likewise fresh per call — the engine never memoises a
   non-deterministic builtin (the allow/deny policy is spelled out in `eval_function_inner`).
+  Two consecutive calls to `BNODE("x")` share a blank node within
+  each solution. Duplicate rows and separate `GRAPH ?g` evaluations get distinct
+  blank nodes. Both forms of `BNODE` avoid blank nodes in the active dataset.
   `REGEX()`/`REPLACE()` memoise the compiled `(pattern, flags)` per thread (capped at 64 entries),
   so a constant-pattern FILTER compiles once instead of per row; an invalid pattern/flag is still a
   per-row type error — the failure outcome is memoised, the semantics are unchanged.

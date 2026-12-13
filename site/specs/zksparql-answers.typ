@@ -118,7 +118,9 @@ This document uses the RDF 1.2 terms #emph[RDF dataset], #emph[graph], #emph[IRI
   from the stored request (@sec-envelope-draft).
 / Signed message: The bytes an issuer's signature is computed over, as the cryptosuite defines
   them. For `eddsa-rdfc-2022` #cite("VC-DI-EDDSA") it is the SHA-256 hash of the canonical
-  proof configuration followed by the SHA-256 hash of the canonical credential document. The
+  proof configuration followed by the SHA-256 hash of the canonical credential document.
+  The P-256 profile of `ecdsa-rdfc-2019` #cite("VC-DI-ECDSA") signs the same form of
+  hash concatenation with ECDSA and SHA-256. P-384 uses SHA-384 throughout. The
   Merkle-root cryptosuites #cite("ZK-MERKLE-CRYPTOSUITE") (`eddsa-sha256-merkle-2026`,
   `schnorr-poseidon2-merkle-2026` and `mldsa44-sha256-merkle-2026`) sign a digest of the suite
   identifier, a 32-byte salt, the number of quads, the root of a Merkle tree with one leaf per
@@ -601,6 +603,28 @@ proof produced on a CPU or on a GPU or other proving accelerator uses the same m
 circuit or program for the same method, for example a circuit compiled directly to ACIR
 instead of from Noir, has a new verification key, and the verifier names that key in
 `verificationKey`.
+
+== Local credential method declarations (informative)
+
+The research comparison lists one offer per method and cryptosuite. Each offer binds
+its suite, issuer keys and proof parameters into the request. The presentation identifies
+both the method and the suite. The following names use the `urn:sparq:vcq:method:` prefix.
+
+- `risc0-authenticated-rdf:v5` checks `eddsa-rdfc-2022`, P-256 `ecdsa-rdfc-2019`
+  or `eddsa-sha256-merkle-2026` in the pinned guest in hidden mode. The separate
+  `development-replay:v5` checks the same suites locally and reveals the whole witness.
+- `full-disclosure:v1` checks complete credentials under `eddsa-rdfc-2022` or
+  P-256 `ecdsa-rdfc-2019` and evaluates the query over the supplied dataset.
+- `selective-disclosure:v1` checks P-256 `ecdsa-sd-2023` or baseline `bbs-2023`
+  derived proofs. The latter uses the request digest as its presentation header.
+  The verifier evaluates the query over the authenticated disclosure.
+- `zkrdf:v1` is BBS-based by construction. Its `zkrdf-bbs-sha256-v1` view binds
+  hidden RDF terms and numeric predicates using its own message encoding. A
+  `bbs-2023` Data Integrity proof cannot substitute for this view.
+- `noir-query:v1` uses the pinned circuit and `schnorr-poseidon2-merkle-2026`.
+
+An authenticated subset alone cannot establish absence from the original dataset.
+These local declarations describe research-grade, externally unaudited code.
 
 The implementation status companion records earlier method designs
 (https://sparq.jeswr.org/specs/zksparql-answers-implementation). The implementations described

@@ -10,12 +10,71 @@ use sparq_zk_compose::driver::ProgramProver;
 use sparq_zk_query::{
     capacity::Bounds,
     codegen::generate_operator_fixture as generate,
-    interp::{evaluate, ResultValue},
+    interp::{evaluate, ResultValue, Trace},
     lower::lower,
     witness::prover_toml,
 };
 
 use fixture_support::Workspace;
+
+#[test]
+fn repeated_scan_variable_keeps_the_first_position_payload() {
+    let Some(gate) = support::gate(
+        "repeated_scan_variable_keeps_the_first_position_payload",
+        &["nargo", "bb"],
+    ) else {
+        return;
+    };
+    check_repeated_scan("ASK { ?x <urn:p> ?x }", "scan first payload");
+    check_repeated_scan("ASK { ?x !<urn:q> ?x }", "operator rows");
+    support::complete(gate);
+}
+
+fn check_repeated_scan(query: &str, diagnostic: &str) {
+    let rdf = "<urn:a> <urn:p> <urn:b> .\n<urn:a> <urn:p> <urn:a> .\n";
+    let (mut data, _) = fixture_support::dataset(rdf);
+    let matching = &mut data[0].quads[1];
+    matching[0].key[31] = 11;
+    matching[2].key[31] = 22;
+    let [subject, _, object, _] = *matching;
+    assert!(subject.same_term(object));
+    assert_ne!(subject, object);
+
+    let plan = lower(
+        query,
+        Bounds {
+            credentials: 1,
+            quads_per_credential: 4,
+            rows_per_table: 4,
+        },
+    )
+    .unwrap();
+    let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+    fixture_support::assert_engine(query, rdf, &trace.result);
+    let mut changed = trace.clone();
+    // Keep the projection consistent so only the scan can reject the later payload.
+    for table in &mut changed.tables {
+        assert_eq!(table.rows, vec![vec![subject]], "{query}");
+        table.rows[0][0] = object;
+    }
+
+    let package = generate(&plan).unwrap();
+    let workspace = Workspace::new(&package);
+    let driver = ProgramProver::new(&workspace.0, &package.name).unwrap();
+    let render = |trace: &Trace, digest| {
+        prover_toml(&plan, &data, &FixtureEncoder, trace, digest, [3; 32]).unwrap()
+    };
+    let input = render(&trace, [7; 32]);
+    driver.execute(&input, "first_position").unwrap();
+    fixture_support::assert_execution_refused(
+        &driver,
+        &render(&changed, [7; 32]),
+        "later_position",
+        diagnostic,
+    );
+    fixture_support::assert_result_refused(&driver, &trace, |changed| render(changed, [7; 32]));
+    fixture_support::assert_digest_refused(&driver, &input, &render(&trace, [8; 32]));
+}
 
 #[test]
 fn indexed_scan_hints_execute_in_each_witness_layout() {

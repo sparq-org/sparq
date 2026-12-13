@@ -198,7 +198,7 @@ pub(super) fn eval_bgp_wcoj(
 
     // No variables: BGP is a ground check that already succeeded.
     if n_levels == 0 {
-        return Ok(Bindings { vars: vec![], rows: vec![Row::new()], sorted_by: None });
+        return Ok(Bindings::unsorted(vec![], vec![Row::new()]));
     }
 
     // Each structural relation links the synthetic slot to its inner
@@ -234,11 +234,7 @@ pub(super) fn eval_bgp_wcoj(
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
-    let bindings = Bindings {
-        vars: order_vars,
-        rows,
-        sorted_by,
-    };
+    let bindings = Bindings::new(order_vars, rows, sorted_by);
     if constraints.is_empty() {
         Ok(bindings)
     } else {
@@ -501,7 +497,7 @@ pub(super) fn scan_to_bindings_from(
     if limit.is_none() && scan_rows.len() >= PAR_THRESHOLD && !budget::evaluation_capacity_active() {
         use rayon::prelude::*;
         let rows: Vec<Row> = scan_rows.par_iter().filter_map(build_row).collect();
-        return Bindings { vars, rows, sorted_by };
+        return Bindings::new(vars, rows, sorted_by);
     }
 
     // Reserve only up to the LIMIT so a small LIMIT over a huge scan does not
@@ -523,7 +519,7 @@ pub(super) fn scan_to_bindings_from(
             }
         }
     }
-    Bindings { vars, rows, sorted_by }
+    Bindings::new(vars, rows, sorted_by)
 }
 
 pub(super) fn merge_join(left: Bindings, right: Bindings, jv: &Variable) -> Bindings {
@@ -551,7 +547,7 @@ pub(super) fn merge_join_ref(left: &Bindings, right: &Bindings, jv: &Variable) -
     // the `Bindings`-derived key columns + its thread-local query budget, monomorphically.
     let mut rows = Vec::new();
     sjoin::merge_join(&left.rows, lk, &right.rows, rk, &extra_shared, &right_only, &EngineBudget, &mut rows);
-    Bindings { vars: out_vars, rows, sorted_by: Some(jv.clone()) }
+    Bindings::new(out_vars, rows, Some(jv.clone()))
 }
 
 /// Layout for combining two bindings: shared (left col, right col) pairs and the

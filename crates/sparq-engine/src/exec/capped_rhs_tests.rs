@@ -277,11 +277,7 @@ fn capped_rhs_storage_counts_allocated_capacity() {
     let expected = rows.capacity() * std::mem::size_of::<Row>()
         + vars.capacity() * std::mem::size_of::<Variable>()
         + text_bytes;
-    let mut rhs = Bindings {
-        vars,
-        rows,
-        sorted_by: Some(Variable::new(order).unwrap()),
-    };
+    let mut rhs = Bindings::new(vars, rows, Some(Variable::new(order).unwrap()));
     assert_eq!(capped_rhs_storage(&mut rhs, expected), Some(expected));
     assert_eq!(capped_rhs_storage(&mut rhs, expected - 1), None);
     assert_eq!(rhs.vars[0].as_str(), "x");
@@ -537,12 +533,11 @@ fn capped_rhs_keeps_rows_and_actual_order_until_request_changes() {
     let mut uncached = None;
     let variable = Variable::new("x").unwrap();
     let (first, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(0), || {
-        Bindings {
-            vars: vec![variable.clone()],
-            rows: vec![Row::from_slice(&[1]), Row::from_slice(&[1])],
-            // Requested and actual order need not agree on restricted permutations.
-            sorted_by: None,
-        }
+        // Requested and actual order need not agree on restricted permutations.
+        Bindings::unsorted(
+            vec![variable.clone()],
+            vec![Row::from_slice(&[1]), Row::from_slice(&[1])],
+        )
     });
     let pointer = first.rows.as_ptr();
     assert_eq!(first.rows.len(), 2);
@@ -560,11 +555,7 @@ fn capped_rhs_keeps_rows_and_actual_order_until_request_changes() {
         "bag multiplicity is retained"
     );
     let (changed, _) = capped_rhs(&mut slot, &mut remaining, &mut uncached, Some(2), || {
-        Bindings {
-            vars: vec![variable.clone()],
-            rows: vec![Row::from_slice(&[2])],
-            sorted_by: Some(variable.clone()),
-        }
+        Bindings::new(vec![variable.clone()], vec![Row::from_slice(&[2])], Some(variable.clone()))
     });
     assert_eq!(changed.rows, vec![Row::from_slice(&[2])]);
     assert_eq!(changed.sorted_by, Some(variable));

@@ -39,7 +39,7 @@ fn id(g: &Graph, iri: &str) -> Id {
 fn run(g: &Graph, rows: Vec<Row>, sorted_by: Option<Variable>) -> Vec<(Id, Id)> {
     let k = Variable::new("k").unwrap();
     let v = Variable::new("v").unwrap();
-    let result = Bindings { vars: vec![k.clone()], rows, sorted_by };
+    let result = Bindings::new(vec![k.clone()], rows, sorted_by);
     let id_pat: IdPattern = [None, Some(id(g, "http://ex/age")), None];
     let pos_vars = [Some(k), None, Some(v)];
     let out = bind_join(g, result, &id_pat, &pos_vars, 0, 0, None).unwrap();
@@ -434,7 +434,7 @@ fn run_multiset(g: &Graph, rows: Vec<Row>, age: Id, sorted: bool) -> Vec<[Id; 3]
     let k = Variable::new("k").unwrap();
     let v = Variable::new("v").unwrap();
     let sorted_by = sorted.then(|| k.clone());
-    let result = Bindings { vars: vec![p, k.clone()], rows, sorted_by };
+    let result = Bindings::new(vec![p, k.clone()], rows, sorted_by);
     let id_pat: IdPattern = [None, Some(age), None];
     let pos_vars = [Some(k), None, Some(v)];
     let out = bind_join(g, result, &id_pat, &pos_vars, 1, 0, None).unwrap();

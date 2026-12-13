@@ -161,7 +161,10 @@ as inactive positions. Named scans use the separate graph relation. The circuit
 checks matching source rows against their indexed output rows and checks each live
 output against its indexed source, including the payload. Output order and
 distinctness remain checked, and `source[target[i]] <= i` retains the first matching
-payload. Zero-capacity library output tables accept only scans without matches.
+payload. Within a match, SCAN visits the subject, predicate, object and then
+the graph name if present. The first occurrence of a variable supplies its
+payload. Each later occurrence must denote the same RDF term.
+Zero-capacity library output tables accept only scans without matches.
 Generated programs continue to use positive capacity buckets. The plan encoding
 distinguishes the indexed SCAN from the previous scan layout.
 

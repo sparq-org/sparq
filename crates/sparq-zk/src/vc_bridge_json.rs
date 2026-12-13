@@ -207,7 +207,8 @@ pub fn parse_vc_json(
 /// same fail-closed RDF-native verification the bridge has always done, reached
 /// from a JSON envelope instead of from triples. In particular the
 /// `ecdsa-rdfc-2019` curve profile (P-256/SHA-256 vs P-384/SHA-384) is still
-/// resolved from `issuer_pk`, not from anything in the JSON.
+/// resolved from `issuer_pk`. After expansion, an optional `dcterms:created`
+/// must be a single valid `xsd:dateTime`. Its signed spelling is preserved.
 ///
 /// `issuer_pk` is the **already-resolved** verification key (Ed25519 32B; ECDSA
 /// SEC1). Check [`VcEnvelope::verification_method`] on the returned envelope names
@@ -349,7 +350,7 @@ mod tests {
         "sec": "https://w3id.org/security#",
         "xsd": "http://www.w3.org/2001/XMLSchema#",
         "DataIntegrityProof": "sec:DataIntegrityProof",
-        "cryptosuite": "sec:cryptosuite",
+        "cryptosuite": {"@id": "sec:cryptosuite", "@type": "sec:cryptosuiteString"},
         "proofPurpose": {"@id": "sec:proofPurpose", "@type": "@vocab"},
         "assertionMethod": "sec:assertionMethod",
         "verificationMethod": {"@id": "sec:verificationMethod", "@type": "@id"},
@@ -516,6 +517,66 @@ mod tests {
         assert!(matches!(
             verify_vc_json(&vc, &[], &p256_pk),
             Err(VcBridgeError::MalformedSignature)
+        ));
+    }
+
+    #[test]
+    fn signed_leap_days_match_library_validation_in_rdf_and_json_ld() {
+        use crate::vc_bridge::verify_source_proof;
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+
+        let sk = SigningKey::from_slice(&[11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let suite = VcCryptosuite::EcdsaRdfc2019;
+        for (date, valid) in [
+            ("2024-02-29T23:36:38Z", true),
+            ("2024-02-29T23:36:38.00+00:00", true),
+            ("2023-02-29T23:36:38Z", false),
+        ] {
+            let json = |value: &str| {
+                vc_json(CONTEXT, suite.token(), value).replace("2023-02-24T23:36:38Z", date)
+            };
+            let parsed = parse_vc_json(&json("z1"), &[]).unwrap();
+            let cfg = &parsed.proof_config;
+            assert!(cfg.iter().any(
+                |t| t.predicate.as_str() == "http://purl.org/dc/terms/created"
+                    && matches!(&t.object, oxrdf::Term::Literal(l) if l.value() == date)
+            ));
+            let data = hash_data_from_triples(&parsed.credential, cfg).unwrap();
+            let sig: Signature = sk.sign(&data);
+            let sig = sig.to_bytes();
+            sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &data, &sig).unwrap();
+            let rdf = verify_source_proof(&parsed.credential, cfg, suite, pk.as_bytes(), &sig);
+            let envelope = verify_vc_json(&json(&multibase_z(&sig)), &[], pk.as_bytes());
+            assert_eq!((rdf.is_ok(), envelope.is_ok()), (valid, valid), "{date}");
+        }
+    }
+
+    #[test]
+    fn signed_expanded_suite_must_match_the_json_dispatch_token() {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let mut vc: Value =
+            serde_json::from_str(&vc_json(CONTEXT, "ecdsa-rdfc-2019", "z1")).unwrap();
+        // An alias supplies the RDF suite while the envelope selects ECDSA.
+        vc["@context"]["signedSuite"] = vc["@context"]["cryptosuite"].take();
+        vc["@context"]["cryptosuite"] = "urn:other".into();
+        vc["proof"]["signedSuite"] = "eddsa-rdfc-2022".into();
+        let env = parse_vc_json(&vc.to_string(), &[]).unwrap();
+        assert_eq!(env.cryptosuite, "ecdsa-rdfc-2019");
+        assert!(env.proof_config.iter().any(|t| t.predicate.as_str()
+            == "https://w3id.org/security#cryptosuite"
+            && matches!(&t.object, oxrdf::Term::Literal(l) if l.value() == "eddsa-rdfc-2022")));
+        let hd = hash_data_from_triples(&env.credential, &env.proof_config).unwrap();
+        let sk = SigningKey::from_slice(&[11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let sig: Signature = sk.sign(&hd);
+        vc["proof"]["proofValue"] = multibase_z(&sig.to_bytes()).into();
+        let signed = vc.to_string();
+        let parsed = parse_vc_json(&signed, &[]).unwrap();
+        sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &hd, &parsed.signature).unwrap();
+        assert!(matches!(
+            verify_vc_json(&signed, &[], pk.as_bytes()),
+            Err(VcBridgeError::VerificationFailed)
         ));
     }
 

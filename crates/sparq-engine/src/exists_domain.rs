@@ -222,7 +222,7 @@ pub(super) fn restrict(graph: &Graph, local: &LocalVocab, mut bindings: Bindings
     if captured.is_empty() {
         return bindings;
     }
-    bindings.rows.retain(|row| {
+    bindings.retain_rows(|row| {
         captured
             .iter()
             .all(|&(column, term, id)| compatible_cell(local, row[column], term, id))

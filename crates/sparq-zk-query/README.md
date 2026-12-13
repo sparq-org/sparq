@@ -12,11 +12,11 @@ The request stores selected opening bounds and optional envelope consumers. The 
 
 Constants are public parameters. The plan hash commits to wiring, schemas, row buckets,
 bound-check selection, the generation mode and expression constant datatype classes.
-Rows are ordered lexicographically by term encoding in schema order. Core SCAN uses private
-`target[D]` and `source[R]` indices to check completeness, uniqueness and the first matching
-source payload. Default scans mask the reserved issuer slots. Closed graph scans match
-graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release. Joins consume one output occurrence per compatible pair. FILTER checks its
-complete stable subsequence by destination rank. Leading projections preserve row order.
+Rows sort lexicographically by term encoding in schema order. Core SCAN uses private `target[D]` and
+`source[R]` indices to check completeness, uniqueness and the first matching source payload.
+Repeated variables match by RDF term identity and keep the first position's payload.
+Default scans mask reserved issuer slots. Closed graph scans match graph terms. Subqueries keep the active graph. REDUCED preserves duplicates below other operators and uses DISTINCT at terminal release.
+Joins consume one output occurrence per compatible pair. FILTER checks its complete stable subsequence by destination rank. Leading projections preserve row order.
 `Answer::encode_for_plan` checks uniqueness, engine term order with canonical ties and computed columns.
 Use `Trace::witness_result` for [proved columns](../../research/zk-minimal-disclosure.md) and `driver::release_vocabulary(&credentials, &result_terms)?` for `Answer::release`.
 
@@ -31,9 +31,9 @@ graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of 
 EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests.
 The planner refuses observable unordered slices and SAMPLE/MIN/MAX captures. A join can use a group key while returning an unrelated MAX. COUNT and unrelated OPTIONAL labels with LIMIT 1 remain available.
 
-Property paths use the active graph for every step and zero-length seed. Sequences and alternatives
-preserve route multiplicity. Nonempty negated property sets deduplicate endpoint pairs per direction.
-`+`, `*` and `?` return distinct pairs.
+Property paths use the active graph for every step. Zero-length matches use its subjects and objects or an explicit endpoint term.
+Sequences and alternatives preserve route multiplicity. Sequence midpoints are local to the join.
+Nonempty negated property sets deduplicate endpoint pairs per direction and follow SCAN's payload rule. `+`, `*` and `?` return distinct pairs.
 The complete reachability table must fit even when the released answer is smaller.
 See the [property path profile](../../skills/zk-query-proofs/references/query-method-contracts.md#property-paths) for capacity and composition limits.
 

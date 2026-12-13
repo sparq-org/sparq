@@ -388,6 +388,7 @@ pub struct LocalVocab<'dataset> {
     /// Nested GRAPH switches graph dictionaries without losing this borrowed
     /// catalog; it is scoped to this evaluation, with no cloning or global state.
     dataset: Option<&'dataset Graph>,
+    blank_nodes: Option<view::BlankNodes<'dataset>>,
     /// Remove substituted variables before domain-sensitive operators.
     substitute_exists_domains: bool,
     /// A surrounding projection or OPTIONAL also governs nested tests,
@@ -396,13 +397,35 @@ pub struct LocalVocab<'dataset> {
 }
 
 impl<'dataset> LocalVocab<'dataset> {
-    fn for_query() -> Self {
-        Self { ebv_semantics: budget::ebv_semantics(), ..Self::default() }
+    fn for_dataset(dataset: &'dataset Graph) -> Self {
+        Self::for_evaluation(dataset, None)
     }
 
-    fn for_dataset(dataset: &'dataset Graph) -> Self {
-        Self { dataset: Some(dataset), ..Self::for_query() }
+    fn for_evaluation(dataset: &'dataset Graph, destination: Option<&'dataset Graph>) -> Self {
+        // USING and read views only narrow the input. Every blank node
+        // visible to WHERE also occurs in the destination graph store.
+        let blank_nodes = match destination {
+            Some(store) => view::BlankNodes::new(store, view::State::default()),
+            None => view::BlankNodes::new(dataset, view::snapshot()),
+        };
+        Self {
+            ebv_semantics: budget::ebv_semantics(),
+            dataset: Some(dataset),
+            blank_nodes: Some(blank_nodes),
+            ..Self::default()
+        }
     }
+
+    /// A new ID space within the same query.
+    fn nested(&self) -> Self {
+        Self {
+            ebv_semantics: self.ebv_semantics,
+            dataset: self.dataset,
+            blank_nodes: self.blank_nodes.clone(),
+            ..Self::default()
+        }
+    }
+
     /// Interns a term, returning a stable id: equal terms get the same id so
     /// DISTINCT, GROUP BY, joins and equality work on computed values.
     fn intern(&mut self, t: Term) -> Id {
@@ -486,6 +509,36 @@ struct Bindings {
     vars: Vec<Variable>,
     rows: Vec<Row>,
     sorted_by: Option<Variable>,
+    /// Consecutive BINDs extend the same solutions. A new set of bindings
+    /// gets its own namespace even if it reuses an earlier row allocation.
+    bnode_scope: std::sync::OnceLock<BnodeScope>,
+}
+
+struct BnodeScope {
+    id: u64,
+    // Positions map to themselves until solutions move or some are dropped.
+    // OPTIONAL may examine more candidates than fit in a 32-bit row buffer.
+    original_rows: Vec<u64>,
+}
+
+impl BnodeScope {
+    fn row(&self, index: usize) -> u64 {
+        self.original_rows.get(index).copied().unwrap_or(index as u64)
+    }
+
+    /// Allocate the identity prefix only when the first row moves.
+    fn set_row(&mut self, position: usize, original: u64) {
+        if let Some(slot) = self.original_rows.get_mut(position) {
+            *slot = original;
+        } else if position as u64 != original {
+            self.original_rows.extend(self.original_rows.len() as u64..position as u64);
+            self.original_rows.push(original);
+        }
+    }
+
+    fn remap(&mut self, indices: impl Iterator<Item = usize>) {
+        self.original_rows = indices.map(|i| self.row(i)).collect();
+    }
 }
 
 impl Bindings {
@@ -493,7 +546,38 @@ impl Bindings {
         self.vars.iter().position(|x| x == v)
     }
     fn unsorted(vars: Vec<Variable>, rows: Vec<Row>) -> Self {
-        Bindings { vars, rows, sorted_by: None }
+        Self::new(vars, rows, None)
+    }
+    fn new(vars: Vec<Variable>, rows: Vec<Row>, sorted_by: Option<Variable>) -> Self {
+        Self { vars, rows, sorted_by, bnode_scope: Default::default() }
+    }
+    fn bnode_solution(&self, index: usize) -> (u64, u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let scope = self.bnode_scope.get_or_init(|| BnodeScope {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            original_rows: Vec::new(),
+        });
+        (scope.id, scope.row(index))
+    }
+
+    /// Keep each surviving solution's BNODE(str) identity. Compaction only
+    /// writes earlier positions, so it can reuse an existing mapping in place.
+    fn retain_rows(&mut self, mut keep: impl FnMut(&Row) -> bool) {
+        let Some(scope) = self.bnode_scope.get_mut() else {
+            return self.rows.retain(keep);
+        };
+        let mut input = 0;
+        let mut output = 0;
+        self.rows.retain(|row| {
+            let retain = keep(row);
+            if retain {
+                scope.set_row(output, scope.row(input));
+                output += 1;
+            }
+            input += 1;
+            retain
+        });
+        scope.original_rows.truncate(output);
     }
 }
 

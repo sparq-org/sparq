@@ -34,7 +34,8 @@ impl OpenIssuerRequest {
         if self.nonce == [0; 32]
             || disclosed.len() > auth::MAX_CREDENTIALS
             || disclosed.iter().any(|key| {
-                key.issuer.len() > auth::MAX_IRI_BYTES
+                key.public_key.len() != 32
+                    || key.issuer.len() > auth::MAX_IRI_BYTES
                     || key.verification_method.len() > auth::MAX_IRI_BYTES
             })
         {

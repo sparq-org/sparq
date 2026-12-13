@@ -221,6 +221,7 @@ const POLICY_INVALID: &str = "vcq-authrdf-policy-invalid";
 fn profile_ids(policy: &Policy) -> (&'static str, &'static str) {
     let suite = match policy.cryptosuite {
         Cryptosuite::EddsaRdfc2022 => SUITE,
+        Cryptosuite::EcdsaRdfc2019 => "urn:sparq:vcq:suite:di-ecdsa-rdfc-2019:unsupported",
         // Never offered: `policy_digest_at` rejects it first.
         Cryptosuite::EddsaSha256Merkle2026 => "urn:sparq:vcq:suite:di-eddsa-sha256-merkle-2026:unsupported",
     };
@@ -844,7 +845,7 @@ mod tests {
         Policy::new(vec![auth::AuthorizedKey {
             issuer: ISSUER.to_owned(),
             verification_method: METHOD.to_owned(),
-            public_key: key(),
+            public_key: key().to_vec(),
         }])
     }
 

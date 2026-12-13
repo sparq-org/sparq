@@ -1,7 +1,15 @@
 use super::*;
 
 pub fn eval_select(graph: &Graph, pattern: &GraphPattern) -> Result<QueryResult, String> {
-    let mut local = LocalVocab::for_dataset(graph);
+    eval_select_inner(graph, pattern, None)
+}
+
+pub(crate) fn eval_select_inner(
+    graph: &Graph,
+    pattern: &GraphPattern,
+    destination: Option<&Graph>,
+) -> Result<QueryResult, String> {
+    let mut local = LocalVocab::for_evaluation(graph, destination);
     let bindings = select_bindings(graph, &mut local, pattern)?;
     materialise_select(graph, &local, bindings)
 }
