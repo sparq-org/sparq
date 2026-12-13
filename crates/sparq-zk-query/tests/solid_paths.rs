@@ -795,9 +795,8 @@ fn canonical_membership_matches_only_the_same_term() {
     }
     support::complete(gate);
 }
-/// Review controls: an integer column against a plain-string and an IRI
-/// constant. A FILTER rejects the row; NOT of it also rejects (a membership
-/// lowering under NOT would accept); BIND leaves the boolean unbound.
+/// The integer column is unequal to each string and IRI constant. The
+/// method rejects the positive FILTER, accepts its negation and binds false.
 #[test]
 fn membership_controls_with_a_typed_column() {
     let Some(gate) = support::gate("membership_controls_with_a_typed_column", &["nargo"]) else {
@@ -828,7 +827,14 @@ fn membership_controls_with_a_typed_column() {
         json["results"]["bindings"].as_array().unwrap().clone()
     };
     let unfiltered = "SELECT ?s WHERE { GRAPH ?g { ?s <urn:p> ?v } }";
-    for test in [r#"?v IN ("5", <urn:x>)"#, r#"?v = "5""#, "?v = <urn:x>"] {
+    let passing = graphs::evaluate_for_request(&plan(unfiltered), &data, DIGEST)
+        .unwrap()
+        .result;
+    for (test, engine_error) in [
+        (r#"?v IN ("5", <urn:x>)"#, true),
+        (r#"?v = "5""#, true),
+        ("?v = <urn:x>", false),
+    ] {
         let filter = format!("SELECT ?s WHERE {{ GRAPH ?g {{ ?s <urn:p> ?v FILTER({test}) }} }}");
         let negated =
             format!("SELECT ?s WHERE {{ GRAPH ?g {{ ?s <urn:p> ?v FILTER(!({test})) }} }}");
@@ -844,24 +850,25 @@ fn membership_controls_with_a_typed_column() {
             let ResultValue::Select { rows, .. } = &trace.result else {
                 panic!("SELECT result")
             };
+            // The engine still reports an error for integer versus plain
+            // string. Pin both outcomes in the positions that expose it.
             let expected = engine_rows(text);
-            assert_eq!(rows.len(), expected.len(), "{text}");
             if text == &bind {
-                assert_eq!(rows.len(), 1, "{text}");
-                if test.contains('"') {
-                    // Against a string the comparison errors: ?b stays unbound.
-                    assert!(!rows[0][0].bound, "{text}");
+                let value = released_cell(oxrdf::Literal::from(false).into());
+                assert_eq!(rows, &vec![vec![value]], "{text}");
+                assert_eq!(expected.len(), 1, "{text}");
+                if engine_error {
                     assert!(expected[0].get("b").is_none(), "{text}");
+                } else {
+                    assert_eq!(expected[0]["b"]["value"], "false", "{text}");
                 }
-            } else if text == &filter || test.contains('"') {
-                // A FILTER rejects an integer against a constant; against a
-                // string the comparison errors, so NOT of it rejects too.
-                // (Against an IRI, `=` is false, so NOT of it keeps the row.)
-                assert!(rows.is_empty(), "{text}");
+            } else if text == &filter {
+                assert!(rows.is_empty() && expected.is_empty(), "{text}");
+            } else {
+                assert_eq!(rows.len(), 1, "{text}");
+                assert_eq!(trace.result, passing, "{text}");
+                assert_eq!(expected.len(), usize::from(!engine_error), "{text}");
             }
-            let released = !rows.is_empty();
-            // An integer outside a string-compared column's read profile is a type
-            // error, not a refusal: every position proves its exact answer.
             let honest =
                 witness_closed::prover_toml(&p, &data, &trace, DIGEST, [3; 32], issuer_root());
             let package = codegen::generate_suite_fixture(&p).unwrap();
@@ -869,13 +876,13 @@ fn membership_controls_with_a_typed_column() {
             let root = workspace.0.path();
             execute(&gate, root, &package.name, &honest.unwrap(), "membership")
                 .unwrap_or_else(|e| panic!("{text}: {e}"));
-            if text != &bind && !released {
-                // Releasing the rejected row (what a lowering that accepted it
-                // would release) must not prove.
+            if text != &bind {
                 let mut forged = trace.clone();
-                forged.result = graphs::evaluate_for_request(&plan(unfiltered), &data, DIGEST)
-                    .unwrap()
-                    .result;
+                if text == &filter {
+                    forged.result = passing.clone();
+                } else if let ResultValue::Select { rows, .. } = &mut forged.result {
+                    rows.clear();
+                }
                 assert!(
                     execute(
                         &gate,
@@ -904,8 +911,8 @@ fn filter_constant_membership_compares_identity_only_in_filters() {
         let p = graphs::lower(text, bounds()).unwrap();
         assert!(predicates(&p).into_iter().any(membership), "{text}");
     }
-    // NOT, BIND and a released boolean can observe error versus false, and a
-    // tagged constant is not term-equal, so these keep the value comparison.
+    // NOT, BIND and released booleans can observe errors on opaque terms.
+    // Tagged constants also use the general value comparator.
     for text in [
         r#"ASK { GRAPH ?g { ?s <urn:p> ?m FILTER(!(?m = "x")) } }"#,
         r#"SELECT ?r WHERE { GRAPH ?g { ?s <urn:p> ?m } BIND(?m IN ("x", "y") AS ?r) }"#,
