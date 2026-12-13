@@ -838,3 +838,59 @@ fn variable_graph_request_recovers_membership_and_contents_together() {
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn drop_then_clear_tracks_the_next_occurrence_of_a_graph_name() {
+    let tmp = std::env::temp_dir().join(format!("sparq-pod-duplicates-{}", std::process::id()));
+    std::fs::remove_dir_all(&tmp).ok();
+    let mut seed = pod().graph().fork();
+    let name = Term::NamedNode(NamedNode::new_unchecked(N1));
+    for value in ["second", "third"] {
+        let child = Graph::load_str(&format!("<urn:s> <urn:p> <urn:{value}> ."), "nt").unwrap();
+        seed.add_named(name.clone(), child).unwrap();
+    }
+    seed.save(&tmp).unwrap();
+    let mut store = PodStore::new(Graph::open(&tmp).unwrap());
+    store.materialize_wac().unwrap();
+    let request = format!(
+        "DROP GRAPH <{N1}> ; CLEAR GRAPH <{N1}> ; \
+         INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} WHERE {{ VALUES ?g {{ <{N1}> }} }}"
+    );
+    let mut candidate = store.graph().fork();
+    sparq_engine::update_in_place(&mut candidate, &request).unwrap();
+    let inventory = |g: &Graph| {
+        std::iter::once((None, g))
+            .chain(g.named().iter().map(|(n, child)| (Some(n.clone()), child)))
+            .map(|(name, child)| {
+                let mut triples = child
+                    .iter_ids()
+                    .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
+                    .collect::<Vec<_>>();
+                triples.sort();
+                (name, triples)
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = inventory(&candidate);
+    let survivors: Vec<_> = expected
+        .iter()
+        .filter(|(n, _)| n.as_ref() == Some(&name))
+        .map(|(_, rows)| rows.clone())
+        .collect();
+    assert_eq!(
+        survivors,
+        [
+            vec![["<urn:s>", "<urn:p>", "<urn:new>"]],
+            vec![["<urn:s>", "<urn:p>", "<urn:third>"]]
+        ]
+    );
+    let generation = store.auth_generation();
+    store.update_as(&session(ALICE), &request).unwrap();
+    assert_eq!(store.auth_generation(), generation);
+    assert_eq!(inventory(store.graph()), expected);
+    drop(candidate);
+    drop(store);
+    assert_eq!(inventory(&Graph::open(&tmp).unwrap()), expected);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

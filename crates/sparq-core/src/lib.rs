@@ -31,6 +31,8 @@ mod checkpoint;
 #[cfg(feature = "mmap")]
 mod materialize;
 #[cfg(feature = "mmap")]
+mod txn_layout;
+#[cfg(feature = "mmap")]
 mod child_base;
 #[cfg(feature = "mmap")]
 mod named_append;
@@ -2198,6 +2200,8 @@ impl Graph {
     /// [`restore_in_place`](Self::restore_in_place), to fold the log into the base
     /// [`compact`](Self::compact); [`is_backed_by`](Self::is_backed_by) tells the case apart. The
     /// directory of a named graph inside another graph (`<root>/named/<i>`) is refused too.
+    /// A destination with nonempty WALs or transaction journals is refused. Use
+    /// [`Self::restore_into_durable`] to replace a closed store with WAL data.
     #[cfg(feature = "mmap")]
     pub fn save(&self, dir: &std::path::Path) -> std::io::Result<()> {
         self.tree.checkpoint()?;
@@ -2420,6 +2424,7 @@ impl Graph {
             refuse_foreign_descendants(&dir)?;
             seed.tree.checkpoint()?;
             refuse_retained_journal(&dir)?;
+            refuse_existing_wal(&dir)?;
             seed.save_unlocked(&dir, Role::Root)?;
         }
         Self::open_dir(&dir, Some(lock), true, Role::Root)
@@ -2589,10 +2594,12 @@ impl Graph {
                 g.apply_delta_mem(&[], &[t]);
             }
         }
-        let (txn_ops, retained) = TxnJournal::read(dir, replay)?;
+        let (txn_ops, retained, layout) = TxnJournal::read(dir, replay)?;
         let full_child = role == Role::Child && base == ChildBase::Full;
         g.wal = WriteState::Durable(Wal::new(dir, full_child));
-        g.txn = Some(TxnJournal::new(dir, base != ChildBase::Full));
+        let mut journal = TxnJournal::new(dir, base != ChildBase::Full);
+        journal.layout = layout;
+        g.txn = Some(journal);
         g.share_tree();
         // WALs may contain prefixes of materialization. Redo the retained journal in order.
         if retained {
@@ -3876,6 +3883,7 @@ impl Graph {
     /// Until then the tree admits only the next records of this frame through
     /// [`Self::apply_delta`], [`Self::apply_delta_to_named`], [`Self::ensure_named`] or
     /// [`Self::drop_named_durable`]. Finishing applies any records still outstanding.
+    /// Slots required by this frame must be available before it can be appended.
     /// Inside a group, success stages the frame; withhold results until `commit_group`.
     pub fn commit_txn_ops(&mut self, ops: &[TxnOp]) -> Result<(), String> {
         self.commit_txn_ops_checked(ops).map_err(|(_, e)| e)
@@ -3904,7 +3912,9 @@ impl Graph {
             }
             tree.prepare_journal(journal)
                 .map_err(|e| (false, e.to_string()))?;
+            let layout = txn_layout::Layout::plan(self, &journal.dir, &ops).map_err(|e| (false, e))?;
             let journal = self.txn.as_mut().expect("attached journal");
+            journal.layout = layout;
             if let Err(e) = tree.append_journal(journal, &ops) {
                 self.poison_txn();
                 return Err((true, format!("txn journal commit failed: {}", e)));
@@ -4486,16 +4496,16 @@ impl Graph {
 
     #[cfg(feature = "mmap")]
     fn claim_named_slot(&mut self, named_dir: &std::path::Path) -> Result<u32, String> {
+        let reserved = self.txn.as_mut().and_then(|j| j.layout.created.pop_front());
         loop {
-            let slot = self.next_slot;
-            self.next_slot = slot.checked_add(1).ok_or_else(|| {
-                "no named-graph slot id is left in this store; re-save it with save() to renumber"
-                    .to_string()
-            })?;
+            let slot = reserved.unwrap_or(self.next_slot);
+            self.next_slot = txn_layout::after(slot)?;
             let path = named_dir.join(slot.to_string());
             match fault_point("reserve-slot", &path).and_then(|()| std::fs::create_dir(&path)) {
                 Ok(()) => return Ok(slot),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if reserved.is_none() && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    continue;
+                }
                 Err(e) => {
                     return Err(format!(
                         "could not reserve named-graph slot {} under {}: {}",
@@ -4877,7 +4887,7 @@ impl Graph {
             .refuse_while_txn_poisoned()
             .map_err(std::io::Error::other)?;
         fresh.tree.checkpoint()?;
-        let owned = claim_store(dir, Claim::Write, |_, _| Ok(()))?;
+        let owned = claim_store(dir, Claim::Restore, |_, _| Ok(()))?;
         swap_dir_to_new_base(&owned.dir, Some(owned.lock), |new_dir, role| {
             fresh.save_unlocked(new_dir, role)
         })
@@ -5074,8 +5084,9 @@ impl Graph {
                 TxnOp::Delete { slot, triple } => (false, slot, Some(triple)),
                 TxnOp::Create(name) => (true, Some(name), None),
                 TxnOp::Drop(name) => {
-                    self.named.retain(|(n, _)| *n != name);
-                    self.named_changed();
+                    if let Some(i) = self.named_graph_index(&name) {
+                        self.remove_named_at(i);
+                    }
                     continue;
                 }
             };
@@ -5758,9 +5769,10 @@ enum Claim {
     OpenOrCreate,
     /// A read-only open of a store that exists: the lock shared.
     ReadOnly,
-    /// A save, build or restore that writes the whole store: the lock exclusively, nothing of
-    /// anyone else's inside the directory, and the root marker written first.
+    /// A save or build writes base files into the directory and requires empty logs.
     Write,
+    /// A restore swaps the entire image, including WALs, under the same exclusive lock.
+    Restore,
 }
 
 /// Whether a store directory is a root (opened, saved, built and locked on its own) or a named
@@ -6564,7 +6576,7 @@ pub(crate) fn is_store(dir: &std::path::Path) -> bool {
 ///    is not writable) a missing directory is refused. Then the ancestor check is repeated, and
 ///    staging an earlier release may have left is refused for a directory that holds no store
 ///    yet ([`refuse_legacy_staging`]).
-/// 6. For [`Claim::Write`]: its internals are checked ([`check_store_internals`]) and it may hold
+/// 6. For [`Claim::Write`] and [`Claim::Restore`]: its internals are checked ([`check_store_internals`]) and it may hold
 ///    nothing of anyone else's ([`refuse_foreign_descendants`]); only then is an interrupted
 ///    swap of it recovered (so it is never mistaken for an empty one), from staging that records
 ///    this store as its owner and nothing else ([`recover_compaction`]), the checks repeated on
@@ -6586,7 +6598,7 @@ fn claim_store(
     refuse_staging(&resolved)?;
     let location = dir_lock::LockLocation::beside(&resolved)?;
     refuse(&resolved, &location)?;
-    let creates = matches!(claim, Claim::Write | Claim::OpenOrCreate);
+    let creates = matches!(claim, Claim::Write | Claim::Restore | Claim::OpenOrCreate);
     let shared = claim == Claim::ReadOnly;
     let staged = ["compact-new", "compact-old"]
         .iter()
@@ -6637,7 +6649,7 @@ fn claim_store(
         refuse_legacy_staging(&resolved)?;
     }
     lock.lock_inside()?;
-    if claim == Claim::Write {
+    if matches!(claim, Claim::Write | Claim::Restore) {
         check_store_internals(&resolved)?;
         refuse_foreign_descendants(&resolved)?;
         let recovered = recover_compaction(&resolved)? != Recovered::Nothing;
@@ -6647,6 +6659,9 @@ fn claim_store(
             refuse_foreign_descendants(&resolved)?;
         }
         refuse_retained_journal(&resolved)?;
+        if claim == Claim::Write {
+            refuse_existing_wal(&resolved)?;
+        }
         remove_stale_scratch(&resolved)?;
         write_store_marker(&resolved, Role::Root)?;
     }
@@ -7252,12 +7267,31 @@ fn refuse_retained_journal(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "mmap")]
+fn refuse_existing_wal(dir: &std::path::Path) -> std::io::Result<()> {
+    if let Some(path) = nonempty_log_under(dir, Wal::path)? {
+        return Err(std::io::Error::other(format!(
+            "{} contains WAL data; use restore_into_durable to replace the whole store",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Finds an unreplayed transaction journal in this graph tree.
 #[cfg(feature = "mmap")]
 fn retained_journal_under(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
-    let journal = TxnJournal::path(dir);
-    match std::fs::metadata(&journal) {
-        Ok(m) if m.len() > 0 => return Ok(Some(journal)),
+    nonempty_log_under(dir, TxnJournal::path)
+}
+
+#[cfg(feature = "mmap")]
+fn nonempty_log_under(
+    dir: &std::path::Path,
+    log_path: fn(&std::path::Path) -> std::path::PathBuf,
+) -> std::io::Result<Option<std::path::PathBuf>> {
+    let path = log_path(dir);
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > 0 => return Ok(Some(path)),
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -7271,7 +7305,7 @@ fn retained_journal_under(dir: &std::path::Path) -> std::io::Result<Option<std::
     for entry in entries {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
-            if let Some(found) = retained_journal_under(&entry.path())? {
+            if let Some(found) = nonempty_log_under(&entry.path(), log_path)? {
                 return Ok(Some(found));
             }
         }
@@ -8667,7 +8701,7 @@ pub enum TxnOp {
     },
     /// The named graph exists after this frame (find-or-create on replay).
     Create(Term),
-    /// The named graph does not exist after this frame (no-op-on-absent on replay).
+    /// Remove the first occurrence of this name, if present.
     Drop(Term),
 }
 
@@ -8724,14 +8758,11 @@ fn decode_slot(bytes: &[u8], pos: usize) -> Result<(Option<Term>, usize), String
 /// restores normal close behavior. A failed journal-truncation sync preserves whole frames
 /// by atomic fresh-file publication, without reusing the failed descriptor.
 ///
-/// Recovery replays all retained frames in order over independent WAL prefixes. For
-/// each triple, the last insert/delete in the retained sequence determines membership,
-/// regardless of which earlier writes survived. CREATE preserves an existing graph;
-/// DROP removes its entire incarnation. After a DROP, every triple in a later incarnation
-/// comes from a subsequent journal insert. Thus a replayed DROP may discard a WAL ahead
-/// of that frame without losing state: later frames reconstruct the final incarnation.
-/// Monotonic slot allocation never reuses the removed directory. The same argument
-/// applies when recovery itself is interrupted; the journal remains until checkpoint.
+/// Recovery replays unpublished frames in order over independent WAL prefixes.
+/// The last insert/delete for each triple determines membership in its slot.
+/// A DROP removes only the first occurrence of the name. Layout-changing
+/// frames identify their slots so recovery can recognize a published manifest
+/// even if the journal was still present when the process stopped.
 ///
 /// Frame layout (the same framing discipline as [`Wal::append_batch`]):
 ///
@@ -8744,8 +8775,8 @@ fn decode_slot(bytes: &[u8], pos: usize) -> Result<(Option<Term>, usize), String
 ///
 /// (sq-ycle) A record is a DATA change (`INSERT`/`DELETE`, carrying a triple) or a
 /// GRAPH-EXISTENCE change (`CREATE`/`DROP`, carrying only its named slot) — see [`TxnOp`]. The
-/// existence records are why the frame magic is `WTX2`; a `WTX1` frame written by an older build
-/// is still replayed, with data records only.
+/// `WTX3` format adds a slot list before the first record of a layout change.
+/// Readers also accept `WTX2` without the list and data-only `WTX1` frames.
 ///
 /// where a record's SLOT is [`encode_slot`]'s `[kind u8]( [len u32][value] )?` and the triple is
 /// the N-Triples line + `u32` length, exactly as [`Wal::push_record`] frames it (so the same
@@ -8763,11 +8794,12 @@ struct TxnJournal {
     /// hold a frame reported as failed, so it takes no further frame, and keeps what it holds,
     /// until reopened.
     poisoned: bool,
-    /// Whether this handle has already confirmed the store's format marker covers `WTX2`
-    /// frames, so the check costs one read per handle rather than one per commit.
+    /// Whether this handle has confirmed that the store marker requires
+    /// a reader that recognizes versioned journal frames.
     format_marked: bool,
     /// Only the owning journal has a cursor while the tree is materializing.
     remaining: Option<std::vec::IntoIter<TxnOp>>,
+    layout: txn_layout::Layout,
 }
 
 #[cfg(feature = "mmap")]
@@ -8777,7 +8809,9 @@ impl TxnJournal {
     /// Named-graph existence opcodes carry a named slot and no triple payload.
     const CREATE: u8 = 2;
     const DROP: u8 = 3;
-    /// Current transaction-frame magic (`WTX2`), distinct from per-graph WAL frames.
+    /// Frames with reserved slot identities. Earlier WTX readers refuse this magic.
+    const TXN_MAGIC_LAYOUT: u32 = u32::from_le_bytes(*b"WTX3");
+    /// Transaction frames without layout metadata.
     const TXN_MAGIC: u32 = 0x32_58_54_57;
     /// Previous transaction-frame magic (`WTX1`), retained for reading existing journals.
     const TXN_MAGIC_V1: u32 = 0x31_58_54_57;
@@ -8801,6 +8835,7 @@ impl TxnJournal {
             poisoned: false,
             format_marked,
             remaining: None,
+            layout: txn_layout::Layout::default(),
         }
     }
 
@@ -8872,9 +8907,10 @@ impl TxnJournal {
         };
         let n_records =
             u32::try_from(records.len()).map_err(|_| too_big("the record count", records.len()))?;
-        // The store's format marker must say `WTX2` before the first such frame is on disk.
+        // Older readers must recognize versioned frame magic or refuse the store.
         self.mark_store_format()?;
         let mut body = Vec::new();
+        let magic = self.layout.encode(&mut body);
         for record in records {
             // A graph-existence record is `[op][slot]` and stops there; a data record adds the
             // triple as N-Triples + u32 length — byte-identical to `Wal::push_record`'s line form
@@ -8901,7 +8937,7 @@ impl TxnJournal {
         let body_len =
             u32::try_from(body.len()).map_err(|_| too_big("the frame body", body.len()))?;
         let mut buf = Vec::with_capacity(body.len() + 24);
-        buf.extend_from_slice(&Self::TXN_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&magic.to_le_bytes());
         buf.extend_from_slice(&n_records.to_le_bytes());
         buf.extend_from_slice(&body_len.to_le_bytes());
         buf.extend_from_slice(&body);
@@ -8965,17 +9001,48 @@ impl TxnJournal {
 
     /// Reads committed journal operations in append order. Writable replay truncates the
     /// torn tail of an interrupted append.
-    fn read(dir: &std::path::Path, replay: LogReplay<'_>) -> std::io::Result<(Vec<TxnOp>, bool)> {
-        read_log(&Self::path(dir), replay, Self::scan)
+    fn read(
+        dir: &std::path::Path,
+        replay: LogReplay<'_>,
+    ) -> std::io::Result<(Vec<TxnOp>, bool, txn_layout::Layout)> {
+        let mut layout = txn_layout::Layout::default();
+        let (ops, retained) = read_log(&Self::path(dir), replay, |path, bytes| {
+            Self::scan(path, bytes, &mut layout)
+        })?;
+        let writable = !matches!(replay, LogReplay::ReadOnly);
+        if layout.published(dir)? {
+            if writable {
+                // Complete a visible manifest rename before retiring its redo.
+                fsync_dir(dir)?;
+            }
+            return Ok((Vec::new(), retained, txn_layout::Layout::default()));
+        }
+        if writable && !layout.created.is_empty() {
+            // These unpublished IDs were free under the writer lock at commit.
+            // Discard only their partial materializations, never unrelated slots.
+            let named = dir.join(NAMED_SUBDIR);
+            check_named_container(&named)?;
+            for &slot in &layout.created {
+                remove_named_slot(&named, slot)?;
+            }
+        }
+        Ok((ops, retained, layout))
     }
 
-    fn scan(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(Vec<TxnOp>, usize)> {
+    fn scan(
+        path: &std::path::Path,
+        bytes: &[u8],
+        layout: &mut txn_layout::Layout,
+    ) -> std::io::Result<(Vec<TxnOp>, usize)> {
         scan_committed_frames(
             path,
             bytes,
             2,
             |magic| {
-                if magic == Self::TXN_MAGIC || magic == Self::TXN_MAGIC_V1 {
+                if matches!(
+                    magic,
+                    Self::TXN_MAGIC_LAYOUT | Self::TXN_MAGIC | Self::TXN_MAGIC_V1
+                ) {
                     return Ok(true);
                 }
                 if magic & 0x00FF_FFFF == Self::TXN_MAGIC_FAMILY {
@@ -8991,7 +9058,10 @@ impl TxnJournal {
                 Ok(false)
             },
             |magic, body, pos| {
-                let existence_ops_allowed = magic == Self::TXN_MAGIC;
+                if magic == Self::TXN_MAGIC_LAYOUT && *pos == 0 {
+                    layout.decode(path, body, pos)?;
+                }
+                let existence_ops_allowed = magic != Self::TXN_MAGIC_V1;
                 if *pos >= body.len() {
                     return Err(committed_body_error(
                         path,
@@ -16630,6 +16700,16 @@ mod tests {
     fn malformed_journal_frames_apply_nothing_and_never_over_reserve() {
         let line = "<http://ex/s1> <http://ex/p> <http://ex/o1> .\n";
         let cases: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "truncated layout",
+                "truncated journal slot list",
+                txn_frame(TxnJournal::TXN_MAGIC_LAYOUT, 1, &u32::MAX.to_le_bytes()),
+            ),
+            (
+                "duplicate reservation",
+                "invalid journal slot order",
+                txn_frame(TxnJournal::TXN_MAGIC_LAYOUT, 1, &[2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]),
+            ),
             // A record count exceeding the available body.
             (
                 "huge record count",
@@ -20025,7 +20105,7 @@ mod tests {
                 Wal::read(dir, replay).map(|records| records.len())
             }),
             ("txn.log", |dir, replay| {
-                TxnJournal::read(dir, replay).map(|(records, _)| records.len())
+                TxnJournal::read(dir, replay).map(|(records, _, _)| records.len())
             }),
         ];
         for (filename, read) in readers {

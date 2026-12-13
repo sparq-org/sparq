@@ -501,11 +501,11 @@ impl PodStore {
     /// # Ok::<(), String>(())
     /// ```
     ///
-    /// Read-only inputs use an in-memory [`fork`](Graph::fork). Writable directory-backed
-    /// inputs remove reserved slots through durable drops. A durable tree awaiting
-    /// completion or recovery keeps its backing and serves no grants.
+    /// Ordinary read-only inputs use an in-memory [`fork`](Graph::fork). Writable
+    /// directory-backed inputs remove reserved slots through durable drops. Frozen
+    /// images and trees with unfinished frames stay unavailable until recovery or completion.
     pub fn new(mut graph: Graph) -> PodStore {
-        if !graph.is_directory_backed() && graph.check_writable().is_err() {
+        if !graph.is_frozen() && !graph.is_directory_backed() && graph.check_writable().is_err() {
             graph = graph.fork();
         }
         let view_dropped = graph.check_writable().is_err()
@@ -2063,14 +2063,11 @@ impl PodStore {
     /// changes and graph creations and removals. After a storage failure, reopen the
     /// store to recover a frame that may already have committed.
     ///
-    /// On a permitted update that touched an `.acl`/`.acr`/group document — a static
-    /// control-doc write, a static write to a graph the current access-control documents
-    /// reference via `acl:agentGroup` (a **group document**, which has no naming
-    /// convention and so is recognized by that reference), any precisely-resolved
-    /// variable-graph update, or any graph-wildcard update — the auth view is
-    /// **re-materialized** automatically (WAC by default; pass
-    /// [`PodStore::update_as_acp`] for ACP pods), so a changed rule takes effect on the
-    /// next call.
+    /// The store rebuilds the authorization view for graph wildcards and writes
+    /// to `.acl`, `.acr` or referenced `acl:agentGroup` documents. This includes
+    /// variable targets once resolved. Ordinary document writes leave
+    /// [`Self::auth_generation`] unchanged unless the ACP view depends on
+    /// provenance changed by the request. Use [`Self::update_as_acp`] for ACP pods.
     ///
     /// # Errors
     ///

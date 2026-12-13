@@ -262,3 +262,58 @@ fn cached_views_wait_for_completion_or_reopen() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn constructor_forks_only_ordinary_read_only_images() {
+    let (dir, mut store) = pod("frozen-reader");
+    store
+        .graph_unchecked_mut()
+        .apply_delta_nquads(
+            &format!("<{DOC}.acl#r> <{ACL}mode> <{ACL}Write> <{DOC}.acl> ."),
+            "",
+        )
+        .unwrap();
+    drop(store);
+    let request = format!(
+        "CLEAR GRAPH <{DOC}> ; INSERT {{ GRAPH ?g {{ <urn:s> <urn:p> <urn:new> }} }} \
+         WHERE {{ VALUES ?g {{ <{DOC}> }} }}"
+    );
+    let session = Session {
+        agent: Some(ALICE),
+        ..Session::default()
+    };
+    for frozen in [true, false] {
+        let mut graph = Graph::open_read_only(&dir).unwrap();
+        if frozen {
+            graph.freeze_for_test("directory swap failed");
+        }
+        let mut pod = PodStore::new(graph);
+        assert_eq!(pod.graph().is_frozen(), frozen);
+        assert_eq!(pod.materialize_wac().is_ok(), !frozen);
+        assert_eq!(pod.decide(&session, DOC, Mode::Read).allow, !frozen);
+        assert_eq!(pod.update_as(&session, &request).is_ok(), !frozen);
+        let child = pod.graph().named_graph(&named(DOC)).unwrap();
+        let rows: Vec<_> = child
+            .iter_ids()
+            .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
+            .collect();
+        if frozen {
+            assert_eq!(
+                rows,
+                [[
+                    format!("<{DOC}#it>"),
+                    "<https://ex.dev/p>".into(),
+                    "\"value\"".into()
+                ]]
+            );
+        } else {
+            assert_eq!(rows, [["<urn:s>", "<urn:p>", "<urn:new>"]]);
+        }
+    }
+    let recovered = Graph::open(&dir).unwrap();
+    let child = recovered.named_graph(&named(DOC)).unwrap();
+    assert_eq!(child.len(), 1);
+    assert!(child.id_of(&named("urn:new")).is_none());
+    drop(recovered);
+    std::fs::remove_dir_all(dir).unwrap();
+}

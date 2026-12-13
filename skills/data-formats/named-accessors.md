@@ -56,7 +56,13 @@ completion. A materialization failure freezes it until reopen. Checkpoint publis
 the named layout after syncing dirty WALs and new slot markers. A restore requires a
 resolved source and a destination without retained journals anywhere in its tree.
 The existing tuple-based `commit_txn` methods remain available for triple-only operations.
-Recovery reads the previous journal format as well as the operation format.
+`Drop(name)` removes the first matching graph. Later operations see the next
+occurrence if one exists. Frames changing the layout use `WTX3` and record the
+allocated slot IDs or, for removals alone, the first removed ID. Both open modes
+use the manifest to recognize a published journal range. Writable recovery can
+reuse unpublished reservations even when the last slot ID was allocated.
+Readers also accept `WTX1` and `WTX2` frames. Recover and close the store with
+the current build before using a reader that predates `WTX3`.
 
 Named manifests from full saves use version 2. Journal checkpoints use version 3,
 which adds checksummed slot changes to a full manifest image and folds accumulated

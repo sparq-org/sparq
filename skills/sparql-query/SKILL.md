@@ -273,7 +273,9 @@ Update (data lives in the default + named graphs):
   replay it onto a second (e.g. durable mirror) graph WITHOUT re-executing the text. Use this when
   mirroring a sequence of updates so non-deterministic functions (`NOW()`/`RAND()`/`UUID()`/`BNODE()`)
   and `LOAD <remote>` are not re-rolled on the second graph (the server's `--persist` path uses it).
-  Durable application records triples, graph creations and removals in order. Outside a group,
+  Durable application records triples, graph creations and removals in order.
+  When names repeat, `DROP GRAPH` removes the first occurrence. A subsequent
+  `CLEAR GRAPH` targets the next occurrence, as it does on the fork. Outside a group,
   it syncs one journal frame before `finish_txn()` applies the records.
   WALs and named layout are flushed at checkpoint before retained frames are discarded.
   A failure after that commit point requires reopen and may recover the entire update.

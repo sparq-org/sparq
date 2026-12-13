@@ -1297,10 +1297,13 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
     //
     // Delta-only slots retain borrowed batches without reading their pre-body contents.
     // CLEAR/DROP materialises a slot once, replaying pending batches in capture order;
-    // subsequent effects update that set, including after a clear or drop.
+    // CLEAR retains that set. DROP advances to the next occurrence of the name.
     #[derive(Default)]
     struct SlotView<'e> {
-        triples: Option<TripleSet>,
+        // Start of the unconsumed suffix of the original named graphs.
+        from: usize,
+        loaded: bool,
+        triples: TripleSet,
         deltas: Vec<(&'e [TripleTerms], &'e [TripleTerms])>,
     }
     let mut running: Vec<(GraphSlot, SlotView<'_>)> = Vec::new();
@@ -1328,22 +1331,38 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         slot: &GraphSlot,
     ) {
         let view = slot_mut(running, slot);
-        let triples = view.triples.get_or_insert_with(|| {
-            let mut triples = match slot {
-                None => decode_triples(graph),
-                Some(name) => graph.named_graph(name).map(decode_triples).unwrap_or_default(),
+        if !view.loaded {
+            let source = match slot {
+                None => Some(graph),
+                Some(name) => {
+                    let index = if view.from == 0 {
+                        graph.named_graph_index(name)
+                    } else {
+                        graph.named()[view.from..]
+                            .iter()
+                            .position(|(n, _)| n == name)
+                            .map(|i| view.from + i)
+                    };
+                    view.from = index.map_or(graph.named().len(), |i| i + 1);
+                    index.map(|i| &graph.named()[i].1)
+                }
             };
+            // When no occurrence remains, reuse the drained set so subsequent
+            // inserts and retractions keep their original record order.
+            if let Some(source) = source {
+                view.triples = decode_triples(source);
+            }
             for (inserts, deletes) in view.deltas.drain(..) {
                 for t in deletes {
-                    triples.remove(t);
+                    view.triples.remove(t);
                 }
                 for t in inserts {
-                    triples.insert(t.clone());
+                    view.triples.insert(t.clone());
                 }
             }
-            triples
-        });
-        for t in triples.drain() {
+            view.loaded = true;
+        }
+        for t in view.triples.drain() {
             records.push(TxnOp::Delete {
                 slot: slot.clone(),
                 triple: t,
@@ -1360,6 +1379,8 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
     ) {
         clear_slot(graph, records, running, slot);
         if let Some(name) = slot {
+            // A later CLEAR must see the survivor plus any intervening deltas.
+            slot_mut(running, slot).loaded = false;
             records.push(TxnOp::Drop(name.clone()));
         }
     }
@@ -1383,7 +1404,7 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
         match effect {
             UpdateEffect::Delta { slot, inserts, deletes } => {
                 let view = slot_mut(&mut running, slot);
-                if view.triples.is_none() {
+                if !view.loaded {
                     view.deltas.push((inserts, deletes));
                 }
                 for t in deletes {
@@ -1391,8 +1412,8 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                         slot: slot.clone(),
                         triple: t.clone(),
                     });
-                    if let Some(triples) = &mut view.triples {
-                        triples.remove(t);
+                    if view.loaded {
+                        view.triples.remove(t);
                     }
                 }
                 for t in inserts {
@@ -1400,8 +1421,8 @@ fn resolve_effect_ops(graph: &Graph, effects: &[UpdateEffect]) -> Vec<TxnOp> {
                         slot: slot.clone(),
                         triple: t.clone(),
                     });
-                    if let Some(triples) = &mut view.triples {
-                        triples.insert(t.clone());
+                    if view.loaded {
+                        view.triples.insert(t.clone());
                     }
                 }
             }
@@ -1698,7 +1719,6 @@ mod tests {
         );
     }
 
-    /// Committed empty graph creation survives a reopen before materialization.
     #[cfg(feature = "parallel")]
     #[test]
     fn independent_updates_cannot_consume_even_a_matching_pending_record() {
@@ -1762,6 +1782,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Committed empty graph creation survives a reopen before materialization.
     #[cfg(feature = "parallel")] // mmap comes from the sparq-core dev-dep
     #[test]
     fn crash_recovery_create_graph_restores_the_acknowledged_graph_set() {

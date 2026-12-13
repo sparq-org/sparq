@@ -34,10 +34,10 @@ On a directory-backed dataset, authorization materialization creates `<urn:sparq
 with `ensure_named` and logs only the inserted and deleted triples relative to the
 previous view. An unchanged view adds no WAL frames. Absent reserved slots are not dropped.
 The dataset retains its durable root and named-graph manifest across repeated rebuilds.
-`PodStore::new` removes reserved input graphs through durable drops. A pending or
-frozen durable tree keeps its backing. Decisions, session visibility, grant installation
-and updates wait for completion or recovery. After a failed commit, reopen the
-dataset and materialize the view again.
+`PodStore::new` removes reserved input graphs through durable drops. It forks ordinary
+read-only inputs in memory. A pending transaction or frozen image keeps decisions,
+session visibility, grant installation and updates unavailable until completion or
+recovery. After a failed commit, reopen the dataset and materialize the view again.
 `put_acl`/`delete_acl` and their ACP variants refuse directory-backed stores because
 slot replacement and rollback require an in-memory dataset. Use the session-checked
 SPARQL update methods for durable rule edits.
@@ -330,6 +330,9 @@ Materialize the authorization view from the access-control documents, then enfor
   through the session's read view. The store checks the instantiated targets against
   pre-request permissions, including earlier writes reached by a later wildcard.
   It validates rule changes before committing. A denial discards the whole request.
+  Wildcards and writes to rules or referenced group documents rebuild the view.
+  A resolved variable target on ordinary data leaves `auth_generation()` unchanged
+  unless the request also affects those inputs or changes provenance used by ACP.
   A durable commit journals triple changes, graph creation and graph removal in one
   ordered frame. Reopen after a storage failure to recover a possibly committed frame.
   A `put_acl`/`delete_acl` that cannot put its prior rules back in force

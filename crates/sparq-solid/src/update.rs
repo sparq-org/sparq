@@ -90,7 +90,8 @@ struct WriteReqs {
     wildcard: Option<Need>,
     /// The update is known to touch an auth-view input (an `.acl`/`.acr` or group
     /// document) — a successful update sets this so the caller re-materializes. Raised by
-    /// [`check`] from the resolved target set and by any wildcard/variable-graph target.
+    /// [`check`] for static targets and wildcards. Variable targets are checked
+    /// separately by [`authorize_writes`] once resolved.
     rematerialize_hint: bool,
 }
 

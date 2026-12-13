@@ -87,6 +87,8 @@ impl Graph {
                 .ok_or(PENDING)?;
             let result = self.redo_txn_ops(remaining);
             self.freeze_on_err(result, "transaction materialization")?;
+            // Release the reservation list even if no more frames follow.
+            self.txn.as_mut().expect("owning journal").layout = Default::default();
             self.tree.materializing.store(false, Ordering::Release);
         }
         Ok(())

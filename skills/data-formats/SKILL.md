@@ -111,7 +111,9 @@ a frame is pending, the entire tree refuses independent writes, saves and restor
 Only the owner can apply a matching prefix manually. A rebuilt in-memory default
 with durable children cannot journal an update for them. Use the durable root.
 Outside a group, the journal is synced before materialization. WALs and named layout
-are synced at checkpoint.
+are synced at checkpoint. Frames that change the named layout reserve slot IDs before
+commit. If there are too few IDs the frame is refused before append. Recovery preserves
+the ordered graph list, including duplicate names, across manifest publication.
 Direct `apply_delta` calls outside a frame still sync before returning and checkpoint earlier
 frames first. `finish_txn()` checkpoints when retained journal bytes reach the internal
 `JOURNAL_CHECKPOINT_BYTES` limit (128 KiB), bounding recovery work while amortizing
@@ -796,6 +798,10 @@ A guard inherited by a forked child skips explicit unlock on drop, preserving th
 live lock. Independent shared readers and mapped views continue to hold their own locks.
 Rules that follow:
 
+- **Check destination logs.** `save`, `save_compressed` and external builds refuse
+  nonempty `wal.log` or `txn.log` files anywhere in the destination tree. To replace
+  a store with WAL data, resolve pending journals by reopening and closing it, then
+  use `Graph::restore_into_durable` to swap the complete image.
 - **No save into the graph's own directory.** `g.save(dir)` into the directory `g` is open
   from (compared by file identity, so `dir/`, `x/../dir` or a link to it count) is refused
   with `InvalidInput`: `g` still maps and logs into the files a save would truncate. That

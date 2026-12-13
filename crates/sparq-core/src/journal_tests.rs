@@ -365,8 +365,8 @@ fn replay_drop_create_over_a_later_slot_wal() {
     let journal = TxnJournal::path(&tmp.0);
     fault::fail_when(move |step, path| step == "sync-data" && path == journal);
     // All WALs and the latest incarnation's manifest are durable, but every old
-    // frame remains. Recovery must discard the ahead WAL when replaying DROP,
-    // then reconstruct the new incarnation from the following CREATE/INSERT.
+    // frame remains. Recovery must recognize the published incarnation and
+    // keep its WAL without replaying the old DROP against it.
     assert!(graph.clear_txn().is_err());
     assert_eq!(fault::disarm(), 1);
     assert!(read_named_manifest(&tmp.0)
@@ -536,6 +536,11 @@ fn manifest_append_repair_requires_the_recorded_redo_range() {
     let path = tmp.0.join(NAMED_MANIFEST);
     commit(&mut graph, &resolve(&mut model, &[(0, 4, 1)]));
     graph.clear_txn().unwrap();
+    // Plan another allocation from the same manifest, with a different name.
+    let other = [TxnOp::Insert { slot: Some(name(6)), triple: triple(2) }];
+    let mut journal = TxnJournal::new(&tmp.0, true);
+    journal.layout = txn_layout::Layout::plan(&graph, &tmp.0, &other).unwrap();
+    let unrelated = journal.frame(&other).unwrap();
     commit(&mut graph, &resolve(&mut model, &[(0, 5, 2)]));
     let cut = path.clone();
     fault::fail_when(move |step, p| step == "sync-data" && p == cut);
@@ -549,9 +554,7 @@ fn manifest_append_repair_requires_the_recorded_redo_range() {
     let path_journal = TxnJournal::path(&tmp.0);
     let redo = std::fs::read(&path_journal).unwrap();
     // A complete frame of the same length, for a different update.
-    let unrelated = TxnJournal::new(&tmp.0, true)
-        .frame(&[TxnOp::Insert { slot: Some(name(6)), triple: triple(2) }])
-        .unwrap();
+    assert_ne!(unrelated, redo);
     assert_eq!(unrelated.len(), redo.len());
     std::fs::write(&path_journal, &unrelated).unwrap();
     assert!(Graph::open_read_only(&tmp.0).is_err());
@@ -1555,4 +1558,178 @@ fn rebuilt_memory_default_cannot_commit_for_durable_children() {
     root.named[0].1.finish_txn().unwrap();
     drop(root);
     assert_eq!(Graph::open(&tmp.0).unwrap().named[0].1.len(), 2);
+}
+
+#[test]
+fn retained_layout_frames_preserve_order_on_both_sides_of_publication() {
+    for duplicate in [false, true] {
+        for published in [false, true] {
+            let tmp = TempDir::new();
+            let mut seed = Graph::new();
+            for i in 0..=u8::from(duplicate) {
+                let mut child = Graph::new();
+                child.apply_delta(&[triple(i)], &[]).unwrap();
+                seed.add_named(name(1), child).unwrap();
+            }
+            seed.save(&tmp.0).unwrap();
+            let mut graph = Graph::open(&tmp.0).unwrap();
+            if duplicate {
+                // Exercise the append path as well as full manifest replacement.
+                commit(&mut graph, &[TxnOp::Create(name(9)), TxnOp::Drop(name(9))]);
+                graph.clear_txn().unwrap();
+            }
+            // A preceding data-only frame must not be reapplied to a survivor.
+            commit(
+                &mut graph,
+                &[TxnOp::Insert {
+                    slot: slot(1),
+                    triple: triple(7),
+                }],
+            );
+            commit(&mut graph, &[TxnOp::Drop(name(1))]);
+            commit(
+                &mut graph,
+                &[TxnOp::Insert {
+                    slot: slot(1),
+                    triple: triple(2),
+                }],
+            );
+            if !duplicate {
+                commit(&mut graph, &[TxnOp::Create(name(2))]);
+            }
+            let check = |graph: &Graph| {
+                let inventory: Vec<_> = graph
+                    .named()
+                    .iter()
+                    .map(|(n, child)| {
+                        let mut rows: Vec<_> = child
+                            .iter_ids()
+                            .map(|ids| ids.map(|id| child.dict().term(id).to_string()))
+                            .collect();
+                        rows.sort();
+                        (n.clone(), rows)
+                    })
+                    .collect();
+                let rows = if duplicate { vec![1, 2] } else { vec![2] };
+                let expected = rows
+                    .into_iter()
+                    .map(|i| triple(i).map(|t| t.to_string()))
+                    .collect();
+                let mut ordered = vec![(name(1), expected)];
+                if !duplicate {
+                    ordered.push((name(2), vec![]));
+                }
+                assert_eq!(inventory, ordered);
+            };
+            check(&graph);
+            let path = TxnJournal::path(&tmp.0);
+            let retained = std::fs::read(&path).unwrap();
+            assert!(!retained.is_empty());
+            if published {
+                graph.clear_txn().unwrap();
+                std::fs::write(&path, &retained).unwrap();
+            }
+            graph.poison_txn();
+            drop(graph);
+            check(&Graph::open_read_only(&tmp.0).unwrap());
+            assert_eq!(std::fs::read(&path).unwrap(), retained);
+            check(&Graph::open(&tmp.0).unwrap());
+            assert!(std::fs::read(&path).unwrap().is_empty());
+            check(&Graph::open(&tmp.0).unwrap());
+        }
+    }
+}
+
+#[test]
+fn journal_reuses_its_last_unpublished_slot_and_refuses_exhaustion_before_commit() {
+    let tmp = TempDir::new();
+    let mut seed = Graph::new();
+    seed.add_named(name(1), Graph::new()).unwrap();
+    seed.save(&tmp.0).unwrap();
+    let last = u32::MAX - 1;
+    write_named_manifest(&tmp.0, &[(0, name(1))], last).unwrap();
+    let mut graph = Graph::open(&tmp.0).unwrap();
+    let replace = [
+        TxnOp::Drop(name(1)),
+        TxnOp::Insert {
+            slot: slot(1),
+            triple: triple(2),
+        },
+    ];
+    // An occupied, undeclared slot cannot be claimed by this transaction.
+    let path = tmp.0.join(NAMED_SUBDIR).join(last.to_string());
+    std::fs::create_dir(&path).unwrap();
+    let (written, _) = graph.commit_txn_ops_checked(&replace).unwrap_err();
+    assert!(!written && path.is_dir() && !graph.is_frozen());
+    assert!(std::fs::read(TxnJournal::path(&tmp.0)).unwrap().is_empty());
+    std::fs::remove_dir(&path).unwrap();
+    commit(&mut graph, &replace);
+    assert!(path.is_dir());
+    let expected = expected(&Model::from([
+        (0, BTreeSet::new()),
+        (1, BTreeSet::from([2])),
+    ]));
+    assert_eq!(state(&graph), expected);
+    graph.poison_txn();
+    drop(graph);
+    assert_eq!(state(&Graph::open_read_only(&tmp.0).unwrap()), expected);
+    // Interrupt recovery after it has reclaimed and populated the reservation.
+    let wal = Wal::path(&path);
+    fault::fail_when(move |step, p| step == "sync-data" && p == wal);
+    assert!(Graph::open(&tmp.0).is_err());
+    assert_eq!(fault::disarm(), 1);
+    assert_eq!(state(&Graph::open_read_only(&tmp.0).unwrap()), expected);
+    let mut recovered = Graph::open(&tmp.0).unwrap();
+    assert_eq!(state(&recovered), expected);
+    let manifest = read_named_manifest(&tmp.0).unwrap().unwrap();
+    assert_eq!(manifest.entries, [(last, name(1))]);
+    assert_eq!(manifest.next_slot, u32::MAX);
+    let (written, error) = recovered.commit_txn_ops_checked(&replace).unwrap_err();
+    assert!(!written && error.contains("slot"), "{error}");
+    assert!(std::fs::read(TxnJournal::path(&tmp.0)).unwrap().is_empty());
+    assert_eq!(state(&recovered), expected);
+    assert!(!recovered.is_frozen());
+}
+
+#[test]
+fn saving_over_uncheckpointed_wal_data_preserves_the_destination() {
+    for compressed in [false, true] {
+        for named in [false, true] {
+            let tmp = TempDir::new();
+            let (mut graph, _) = seed(&tmp.0);
+            commit(
+                &mut graph,
+                &[TxnOp::Insert {
+                    slot: named.then(|| name(1)),
+                    triple: triple(1),
+                }],
+            );
+            let original = state(&graph);
+            graph.close().unwrap();
+            let dir = if named {
+                tmp.0.join("named/0")
+            } else {
+                tmp.0.clone()
+            };
+            let wal = std::fs::read(Wal::path(&dir)).unwrap();
+            assert!(!wal.is_empty());
+            assert!(std::fs::read(TxnJournal::path(&tmp.0)).unwrap().is_empty());
+            let mut replacement = Graph::new();
+            replacement.apply_delta(&[triple(3)], &[]).unwrap();
+            let result = if compressed {
+                replacement.save_compressed(&tmp.0)
+            } else {
+                replacement.save(&tmp.0)
+            };
+            assert!(result.unwrap_err().to_string().contains("wal.log"));
+            assert!(Graph::build_external(&b""[..], "nt", &tmp.0, 1)
+                .unwrap_err()
+                .contains("wal.log"));
+            assert_eq!(std::fs::read(Wal::path(&dir)).unwrap(), wal);
+            assert_eq!(state(&Graph::open(&tmp.0).unwrap()), original);
+            let expected = state(&replacement);
+            let restored = Graph::restore_into_durable(&tmp.0, replacement).unwrap();
+            assert_eq!(state(&restored), expected);
+        }
+    }
 }
