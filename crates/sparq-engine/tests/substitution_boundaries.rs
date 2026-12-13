@@ -146,7 +146,8 @@ fn triple_term_path_endpoints_keep_the_cold_evaluator_error() {
 #[test]
 fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
     let graph = Graph::load_dataset(
-        "<urn:g> <urn:verifiedIssuer> <urn:issuer> <urn:issuers> .",
+        "<urn:g> <urn:verifiedIssuer> <urn:issuer> <urn:issuers> .\n\
+         <urn:a> <urn:p> <urn:issuer> .",
         "nquads",
     )
     .unwrap();
@@ -203,6 +204,25 @@ fn exists_carries_captures_into_subqueries_and_both_optional_operands() {
             format!("{{ SELECT ?g WHERE {{ {scan} MINUS {{ {scan} }} }} }}"),
             false,
             false,
+        ),
+        // The nested MINUS shares ?g, so only a compatible issuer can remove it.
+        (
+            format!(
+                "{{ SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER EXISTS {{
+                GRAPH <urn:issuers> {{ ?g <urn:verifiedIssuer> ?o }} MINUS {{ {scan} }}
+            }} }} }}"
+            ),
+            true,
+            false,
+        ),
+        // Substituting ?i leaves disjoint ?x and ?c domains.
+        (
+            "OPTIONAL { ?g <urn:p> ?i } FILTER EXISTS {
+                ?x <urn:p> ?i MINUS { GRAPH <urn:issuers> { ?c <urn:verifiedIssuer> ?i } }
+            }"
+            .into(),
+            false,
+            true,
         ),
     ] {
         for (value, matches) in [("urn:other", other), ("urn:issuer", issuer)] {

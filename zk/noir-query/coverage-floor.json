@@ -26,6 +26,7 @@
     "exists-optional-condition-capture",
     "exists-optional-left-capture",
     "exists-optional-projected-capture",
+    "exists-optional-slice-emptiness",
     "exists-projected-capture",
     "filter-error-removes-only-error-row",
     "in-match-survives-error",

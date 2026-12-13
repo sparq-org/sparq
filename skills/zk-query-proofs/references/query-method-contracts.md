@@ -580,14 +580,19 @@ For EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs even
 when the SELECT omits their variables. OPTIONAL evaluates both operands with
 the same capture and keeps an unmatched left row when the right has no
 compatible solution satisfying its condition. Unbound outer cells leave their
-variables free to match.
+variables free to match. Dependent nested tests inherit the captures on both
+sides of MINUS.
 
 Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
 planner can establish that the consumer needs only emptiness or row count, such
 as a slice directly under the boolean test. Admission refuses `LIMIT/OFFSET with
 observable bindings in EXISTS` when a later operation can inspect which rows
-survive. The planner treats filters, joins and variable GRAPH selectors as
-binding consumers. DISTINCT also consumes bindings when its row count feeds OFFSET.
+survive. This includes a slice supplying captured bindings to a correlated
+FILTER or BIND, even when the body hides those variables with SELECT.
+Inside a body, filters, inner joins and variable GRAPH selectors consume
+bindings. When only emptiness matters, either OPTIONAL operand may be sliced
+because every left row survives. A later filter, join or OFFSET can observe
+the matches. DISTINCT also consumes bindings when its row count feeds OFFSET.
 `LIMIT 0` always produces the empty table. `ORDER BY` remains outside this profile.
 
 Lexical openings remain profile-bounded. These operator interfaces are research

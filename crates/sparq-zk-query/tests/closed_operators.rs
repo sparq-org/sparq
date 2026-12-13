@@ -120,16 +120,131 @@ fn subqueries_project_scope_distinct_and_canonical_slice() {
 }
 
 #[test]
-fn variable_graph_inside_exists_observes_sliced_bindings() {
-    let query = "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS {
-        GRAPH ?g { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } }
-    } }";
+fn sliced_capture_is_observable_by_correlated_filters_and_binds() {
+    let scan = "GRAPH vcq:verifiedIssuers { ?g vcq:verifiedIssuer ?i }";
+    for values in ["<urn:issuer> <urn:other>", "<urn:other> <urn:issuer>"] {
+        for (slice, body) in [
+            ("LIMIT 1", format!("{{ SELECT ?g WHERE {{ {scan} }} }}")),
+            (
+                "LIMIT 1",
+                format!("{{ SELECT ?i WHERE {{ {scan} MINUS {{ ?x <urn:p> ?i }} }} }}"),
+            ),
+            ("OFFSET 1", "FILTER(?i = <urn:issuer>)".into()),
+            (
+                "LIMIT 1",
+                "FILTER EXISTS { GRAPH ?i { ?s <urn:p> ?o } }".into(),
+            ),
+            ("LIMIT 1", "VALUES ?i { <urn:issuer> }".into()),
+        ] {
+            for test in ["EXISTS", "NOT EXISTS"] {
+                let input = format!("{{ SELECT ?i WHERE {{ VALUES ?i {{ {values} }} }} {slice} }}");
+                let predicate = format!("{test} {{ {body} }}");
+                for query in [
+                    format!("ASK {{ {input} FILTER {predicate} }}"),
+                    format!("SELECT ?ok WHERE {{ {input} BIND({predicate} AS ?ok) }}"),
+                ] {
+                    let query = format!("PREFIX vcq: <https://w3id.org/sparq/vcq#> {query}");
+                    assert_observable_slice_refused(&query);
+                }
+            }
+        }
+    }
+
+    // A BIND between the slice and the test can rename the captured column.
+    assert_observable_slice_refused(
+        "ASK {
+        { SELECT ?v WHERE { VALUES ?v { <urn:issuer> <urn:other> } } LIMIT 1 }
+        BIND(?v AS ?i) FILTER EXISTS { ?g <urn:p> ?i }
+    }",
+    );
+
+    let rdf = "<urn:a> <urn:p> <urn:issuer> .";
+    let (data, _) = fixtures::dataset(rdf);
+    for (query, expected) in [
+        (
+            "ASK {
+            { SELECT ?i WHERE { VALUES ?i { <urn:issuer> <urn:other> } } LIMIT 1 }
+            FILTER EXISTS { ?g <urn:p> ?other }
+        }",
+            true,
+        ),
+        (
+            "ASK {
+            { SELECT ?i WHERE {
+                { SELECT ?i WHERE { VALUES ?i { <urn:issuer> <urn:other> } } LIMIT 1 }
+            } LIMIT 0 }
+            FILTER EXISTS { ?g <urn:p> ?i }
+        }",
+            false,
+        ),
+        (
+            "ASK { ?g <urn:p>+ ?i FILTER EXISTS { ?x <urn:p> ?i } }",
+            true,
+        ),
+    ] {
+        let plan = lower(query, B).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+        fixtures::assert_engine(query, rdf, &trace.result);
+    }
+}
+
+fn assert_observable_slice_refused(query: &str) {
     assert_eq!(
         lower(query, B).unwrap_err(),
         sparq_zk_query::Error::Unsupported(
             "LIMIT/OFFSET with observable bindings in EXISTS".into()
         ),
+        "{query}"
     );
+}
+
+#[test]
+fn optional_slices_preserve_existence_but_can_change_bindings_and_counts() {
+    let scan = "?g <urn:p> ?i";
+    let labels = "{ SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 }";
+    let optional = format!("{scan} OPTIONAL {{ {labels} }}");
+    let ask =
+        |body: &str| format!("ASK {{ VALUES ?i {{ <urn:issuer> }} FILTER EXISTS {{ {body} }} }}");
+    for body in [
+        format!("{optional} FILTER(?label = \"A\")"),
+        format!("{optional} VALUES ?label {{ \"A\" }}"),
+        format!("{{ SELECT ?g WHERE {{ {optional} }} OFFSET 1 }}"),
+    ] {
+        assert_observable_slice_refused(&ask(&body));
+    }
+    let rdf =
+        "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" .";
+    let (data, _) = fixtures::dataset(rdf);
+    for body in [optional, format!("{labels} OPTIONAL {{ {scan} }}")] {
+        let query = ask(&body);
+        let plan = lower(&query, B).unwrap();
+        let trace = evaluate(&plan, &data, &FixtureEncoder).unwrap();
+        assert_eq!(trace.result, ResultValue::Ask(true));
+        fixtures::assert_engine(&query, rdf, &trace.result);
+
+        // Both labels must fit before LIMIT can select one.
+        let small = lower(
+            &query,
+            Bounds {
+                rows_per_table: 1,
+                ..B
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate(&small, &data, &FixtureEncoder),
+            Err(sparq_zk_query::Error::Capacity("operator output".into()))
+        );
+    }
+}
+
+#[test]
+fn variable_graph_inside_exists_observes_sliced_bindings() {
+    let query = "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS {
+        GRAPH ?g { { SELECT ?g WHERE { ?g <urn:p> ?i } LIMIT 1 } }
+    } }";
+    assert_observable_slice_refused(query);
 }
 
 #[test]

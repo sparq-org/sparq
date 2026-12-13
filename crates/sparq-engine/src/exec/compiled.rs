@@ -430,10 +430,11 @@ pub(super) fn eval_exists_inner(
         .keys()
         .any(|v| antijoin::pattern_has_var(inner, v));
     // Restrict each operand before projection hides captures or OPTIONAL
-    // decides whether to emit an unmatched left row. The separate MINUS
-    // admission rule also requires substitution before inspecting domains.
+    // decides whether to emit an unmatched left row. A dependent nested
+    // EXISTS inherits that mode so MINUS sees the substituted domains too.
     if correlated
-        && (exists_domain::has_projection_or_optional(inner)
+        && (local.substitute_exists_domains
+            || exists_domain::has_projection_or_optional(inner)
             || exists_domain::required(inner, &inner_local.correlation))
     {
         inner_local.substitute_exists_domains = true;

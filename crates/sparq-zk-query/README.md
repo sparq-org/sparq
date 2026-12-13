@@ -28,8 +28,8 @@ The interpreter rejects unsupported value datatypes, excess bytes and value rang
 The default graph merges credential claims. `GRAPH ?g` ranges over request-scoped credential
 graphs and the reserved `<https://w3id.org/sparq/vcq#verifiedIssuers>` graph of issuer assertions.
 
-EXISTS and NOT EXISTS carry captures through subquery projection and both OPTIONAL operands.
-Unordered slices in these bodies require the planner to establish that only row counts matter.
+EXISTS and NOT EXISTS carry captures through projection and OPTIONAL into nested tests.
+The planner refuses unordered slices that can select a capture or expose bindings inside the test.
 
 Property paths use the active graph for every step and zero-length seed. Sequences and alternatives
 preserve route multiplicity. Nonempty negated property sets deduplicate endpoint pairs per direction.

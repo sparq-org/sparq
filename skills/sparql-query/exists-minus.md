@@ -35,8 +35,9 @@ The scoped 2013 rule has the algebra limits above. Correlated bodies containing
 a subquery projection or OPTIONAL also constrain their inputs before those
 operators run. Captured terms remain available to expressions, including
 OPTIONAL conditions, while their substituted columns are absent from the
-solution domain that operators such as MINUS inspect. EXISTS running inside
-an outer GRAPH uses that active named graph.
+solution domain that operators such as MINUS inspect. A dependent nested EXISTS
+or NOT EXISTS inherits this substitution, including when a MINUS operand reads
+a named graph. EXISTS running inside an outer GRAPH uses that active named graph.
 
 The current implementation evaluates this admitted body per correlated outer row,
 checks materialized intermediate widths/rows against the query budget, then

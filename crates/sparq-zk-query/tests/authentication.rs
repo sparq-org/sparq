@@ -1291,6 +1291,21 @@ fn canonical_status_depth_binds_the_snapshot_and_padding() {
     support::complete(gate);
 }
 
+fn issuer_graph(document: &str) -> sparq_core::Graph {
+    use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS};
+    let mut nquads = document.to_owned();
+    for line in document.lines() {
+        nquads.push_str(&format!(
+            "{} _:credential .\n",
+            line.strip_suffix(" .").unwrap()
+        ));
+    }
+    nquads.push_str(&format!(
+        "_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n"
+    ));
+    sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap()
+}
+
 #[test]
 #[ignore = "requires the pinned native query toolchain"]
 fn correlated_issuer_exists_executes_projection_and_optional_controls() {
@@ -1307,59 +1322,89 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
         plan_closed::ClosedOperator,
         witness::{prover_toml_enveloped, EnvelopeInput, EnvelopeWitness},
     };
+    #[derive(Clone, Copy)]
+    enum Target {
+        Projection,
+        Fallback,
+        Minus,
+        Optional,
+    }
     let policy = authenticated::canonical_policy();
-    let data = [authenticated::canonical_sign(
-        "<urn:a> <urn:p> <urn:o> .",
+    let claim = "<urn:a> <urn:p> <urn:issuer> .";
+    let plain = [authenticated::canonical_sign(claim, 0)];
+    let labelled = [authenticated::canonical_sign(
+        &format!("{claim}\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" ."),
         0,
     )];
-    let graph = sparq_core::Graph::load_dataset(
-        &format!("_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> ."),
-        "nquads",
-    )
-    .unwrap();
     let [digest, alternate_digest] = [[7; 32], [8; 32]];
-    let [dataset, alternate_dataset] = [digest, alternate_digest]
-        .map(|digest| assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap());
-    let bounds = Bounds {
-        credentials: 1,
-        quads_per_credential: 4,
-        rows_per_table: 2,
-    };
     let scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?i }}");
     let optional =
         format!("GRAPH <{VERIFIED_ISSUERS}> {{ OPTIONAL {{ ?g <{VERIFIED_ISSUER}> ?i }} }}");
-    for (body, value, matches, project) in [
+    let nested_projection = format!(
+        "{{ SELECT ?s WHERE {{ ?s <urn:p> ?o FILTER EXISTS {{
+        GRAPH <{VERIFIED_ISSUERS}> {{ ?g <{VERIFIED_ISSUER}> ?o }} MINUS {{ {scan} }}
+    }} }} }}"
+    );
+    let nested_optional = format!(
+        "OPTIONAL {{ ?g <urn:p> ?i }} FILTER EXISTS {{
+        ?x <urn:p> ?i MINUS {{ GRAPH <{VERIFIED_ISSUERS}> {{ ?c <{VERIFIED_ISSUER}> ?i }} }}
+    }}"
+    );
+    for (body, value, matches, target) in [
         (
             format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
             "urn:other",
             false,
-            true,
+            Target::Projection,
         ),
         (
             format!("{{ SELECT ?g ?i WHERE {{ {scan} }} }}"),
             "urn:other",
             false,
-            true,
+            Target::Projection,
         ),
         (
             format!("{{ SELECT ?g WHERE {{ {scan} }} }}"),
             "urn:issuer",
             true,
-            true,
+            Target::Projection,
         ),
-        (optional, "urn:other", true, false),
+        (optional, "urn:other", true, Target::Fallback),
         (
             format!("OPTIONAL {{ {{ SELECT ?g ?i WHERE {{ {scan} }} }} }}"),
             "urn:other",
             true,
-            false,
+            Target::Fallback,
+        ),
+        (nested_projection.clone(), "urn:other", true, Target::Minus),
+        (nested_projection, "urn:issuer", false, Target::Minus),
+        (nested_optional.clone(), "urn:issuer", true, Target::Minus),
+        (nested_optional, "urn:other", false, Target::Minus),
+        (
+            "?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } }".into(),
+            "urn:issuer",
+            true,
+            Target::Optional,
         ),
     ] {
+        let (data, quads_per_credential) = match target {
+            Target::Optional => (&labelled, 8),
+            _ => (&plain, 4),
+        };
+        let graph = issuer_graph(&data[0].credential.document);
+        let [dataset, alternate_dataset] = [digest, alternate_digest]
+            .map(|digest| assemble_issuer_dataset(data, &policy.trust_members, digest).unwrap());
+        let bounds = Bounds {
+            credentials: 1,
+            quads_per_credential,
+            rows_per_table: 2,
+        };
         for (exists, expected) in [("EXISTS", matches), ("NOT EXISTS", !matches)] {
             let query = format!("ASK {{ VALUES ?i {{ <{value}> }} FILTER {exists} {{ {body} }} }}");
             let plan = lower(&query, bounds).unwrap();
             let trace = evaluate_dataset(&plan, &dataset, &SuiteEncoder).unwrap();
             assert_eq!(trace.result, ResultValue::Ask(expected), "{query}");
+            assert_eq!(sparq_engine::ask(&graph, &query), Ok(expected), "{query}");
             fixture_support::assert_engine_on_graph(&query, &graph, &trace.result, &SuiteEncoder);
             let package = sparq_zk_query::codegen::generate(&plan).unwrap();
             let workspace = fixture_support::Workspace::new(&package);
@@ -1367,7 +1412,7 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
             let render = |trace: &Trace, digest| {
                 prover_toml_enveloped(
                     &plan,
-                    &data,
+                    data,
                     trace,
                     digest,
                     [3; 32],
@@ -1388,17 +1433,26 @@ fn correlated_issuer_exists_executes_projection_and_optional_controls() {
                 .nodes()
                 .iter()
                 .enumerate()
-                .find(|(_, node)| {
-                    if project {
-                        matches!(node.operator, Operator::Project(_))
-                    } else {
-                        matches!(
-                            node.operator,
-                            Operator::Closed(ClosedOperator::LeftJoin { .. })
-                        )
-                    }
+                .find(|(_, node)| match (target, &node.operator) {
+                    (Target::Projection, Operator::Project(_))
+                    | (Target::Minus, Operator::Closed(ClosedOperator::Minus { .. })) => true,
+                    (
+                        Target::Fallback | Target::Optional,
+                        Operator::Closed(ClosedOperator::LeftJoin { left, .. }),
+                    ) => !trace.tables[*left as usize].rows.is_empty(),
+                    _ => false,
                 })
                 .unwrap();
+            if let (Target::Fallback, Operator::Closed(ClosedOperator::LeftJoin { right, .. })) =
+                (target, &table.operator)
+            {
+                assert!(trace.tables[*right as usize].rows.is_empty(), "{query}");
+                assert_eq!(
+                    trace.tables[node].rows,
+                    [vec![Cell::default(); table.output.variables.len()]],
+                    "expected the unmatched left row for {query}"
+                );
+            }
             let mut altered = trace.clone();
             let rows = &mut altered.tables[node].rows;
             if rows.pop().is_none() {
@@ -1459,17 +1513,7 @@ fn canonical_default_and_issuer_graphs_match_the_engine_and_bind_proof_inputs() 
     let digest = [7; 32];
     let dataset = assemble_issuer_dataset(&data, &policy.trust_members, digest).unwrap();
     let document = &data[0].credential.document;
-    let mut nquads = document.clone();
-    for line in document.lines() {
-        nquads.push_str(&format!(
-            "{} _:credential .\n",
-            line.strip_suffix(" .").unwrap()
-        ));
-    }
-    nquads.push_str(&format!(
-        "_:credential <{VERIFIED_ISSUER}> <urn:issuer> <{VERIFIED_ISSUERS}> .\n"
-    ));
-    let graph = sparq_core::Graph::load_dataset(&nquads, "nquads").unwrap();
+    let graph = issuer_graph(document);
     let (_, vocabulary) = fixture_support::dataset(document);
     let issuer_scan = format!("GRAPH <{VERIFIED_ISSUERS}> {{?g <{VERIFIED_ISSUER}> ?issuer}}");
     let select_all_query = "SELECT * { ?s ?p ?o }";

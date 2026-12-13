@@ -182,11 +182,14 @@
         "exists-optional-condition-capture",
         "exists-optional-left-capture",
         "exists-hidden-capture-offset",
-        "exists-capture-limit-cardinality"
+        "exists-capture-limit-cardinality",
+        "exists-optional-slice-emptiness"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
-        "reject-exists-capture-slice-before-distinct-offset"
+        "reject-exists-capture-slice-before-distinct-offset",
+        "reject-exists-optional-slice-filtered",
+        "reject-exists-sliced-outer-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -325,9 +328,12 @@
         "not-exists-optional-capture",
         "exists-optional-projected-capture",
         "exists-optional-condition-capture",
-        "exists-optional-left-capture"
+        "exists-optional-left-capture",
+        "exists-optional-slice-emptiness"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-optional-slice-filtered"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -337,12 +343,15 @@
       "positive_cases": [
         "limit-zero",
         "exists-capture-limit-cardinality",
-        "not-exists-capture-nested-slice-cardinality"
+        "not-exists-capture-nested-slice-cardinality",
+        "exists-optional-slice-emptiness"
       ],
       "rejection_cases": [
         "reject-exists-capture-limit-observed",
         "reject-not-exists-capture-offset-observed",
-        "reject-exists-capture-slice-before-distinct-offset"
+        "reject-exists-capture-slice-before-distinct-offset",
+        "reject-exists-optional-slice-filtered",
+        "reject-exists-sliced-outer-capture"
       ],
       "guest_proof_evidence": "not_asserted"
     },
@@ -475,9 +484,13 @@
         "exists-optional-projected-capture",
         "exists-hidden-capture-offset",
         "exists-capture-limit-cardinality",
-        "not-exists-capture-nested-slice-cardinality"
+        "not-exists-capture-nested-slice-cardinality",
+        "exists-optional-slice-emptiness"
       ],
-      "rejection_cases": [],
+      "rejection_cases": [
+        "reject-exists-optional-slice-filtered",
+        "reject-exists-sliced-outer-capture"
+      ],
       "guest_proof_evidence": "not_asserted"
     },
     {
@@ -1706,6 +1719,20 @@
     },
     {
       "id": "reject-exists-capture-slice-before-distinct-offset",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "exists-optional-slice-emptiness",
+      "status": "passing"
+    },
+    {
+      "id": "reject-exists-optional-slice-filtered",
+      "status": "refused",
+      "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    },
+    {
+      "id": "reject-exists-sliced-outer-capture",
       "status": "refused",
       "refusal": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     },

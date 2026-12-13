@@ -207,5 +207,40 @@
       "stage": "admission",
       "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
     }
+  },
+  {
+    "id": "exists-optional-slice-emptiness",
+    "features": ["exists", "optional_correlation", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { ?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } } } }",
+    "expected": {
+      "kind": "result",
+      "result": { "Ask": true }
+    }
+  },
+  {
+    "id": "reject-exists-optional-slice-filtered",
+    "features": ["exists", "optional_correlation", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .\n<urn:a> <urn:label> \"A\" .\n<urn:b> <urn:label> \"B\" .",
+    "query": "ASK { VALUES ?i { <urn:issuer> } FILTER EXISTS { ?g <urn:p> ?i OPTIONAL { { SELECT ?g ?label WHERE { ?g <urn:label> ?label } LIMIT 1 } } FILTER(?label = \"A\") } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
+  },
+  {
+    "id": "reject-exists-sliced-outer-capture",
+    "features": ["exists", "subqueries", "order_slice"],
+    "spec": "https://www.w3.org/TR/sparql12-query/#modOffset",
+    "dataset": "<urn:a> <urn:p> <urn:issuer> .",
+    "query": "ASK { { SELECT ?i WHERE { VALUES ?i { <urn:issuer> <urn:other> } } LIMIT 1 } FILTER EXISTS { { SELECT ?g WHERE { ?g <urn:p> ?i } } } }",
+    "expected": {
+      "kind": "rejection",
+      "stage": "admission",
+      "error": "LIMIT/OFFSET with observable bindings in EXISTS is not yet supported by the query method"
+    }
   }
 ]

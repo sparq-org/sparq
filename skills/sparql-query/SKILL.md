@@ -28,7 +28,8 @@ plain SELECT and STR, as do MIN/MAX/SAMPLE when selecting an input term.
 Result writers preserve those terms.
 
 In EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs before
-projection and both OPTIONAL operands before matching.
+projection and both OPTIONAL operands before matching. Dependent nested tests
+inherit this substitution before MINUS compares solution domains.
 [Correlated EXISTS with MINUS](exists-minus.md) documents the bounded published-2013
 solution-domain correction and the remaining native practical fallbacks.
 
