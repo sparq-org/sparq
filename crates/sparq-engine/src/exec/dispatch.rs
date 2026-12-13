@@ -801,6 +801,16 @@ pub(super) fn collect_var_ids_sorted(graph: &Graph, id_pat: &IdPattern, target_p
 /// Both strategies are exact and order-independent; the choice only affects work, never the
 /// boolean. `examined` (distinct values touched) feeds the diagnostic scan counter.
 pub(super) fn block_intersects_anchor(block: &[[Id; 3]], jk: usize, anchor: &AnchorSet) -> (bool, usize) {
+    // Clip to the nonempty anchor's id window before probing. This also
+    // skips long runs of departed members when rebuilding incidence. A
+    // deleted predicate may have no live rows left at all.
+    let (a_min, a_max) = (anchor.sorted[0], anchor.sorted[anchor.sorted.len() - 1]);
+    if block.is_empty() || block[block.len() - 1][jk] < a_min || block[0][jk] > a_max {
+        return (false, 0);
+    }
+    let start = block.partition_point(|r| r[jk] < a_min);
+    let end = block.partition_point(|r| r[jk] <= a_max);
+    let block = &block[start..end];
     // Cost model: the hash gallop touches ~`distinct(block)` values at O(1) each; the
     // anchor walk does `|anchor|` binary searches at O(log|block|) each. Prefer the anchor
     // walk only when it is strictly cheaper — i.e. when the anchor is small enough that
@@ -1329,8 +1339,6 @@ pub(super) fn probe_anchor_distinct(
     let mut out: Vec<Id> = Vec::new();
     let mut scanned = 0usize;
     let mut i = 0usize;
-    // `a.sorted` is non-empty (checked above) and sorted, so min/max are its ends.
-    let (a_min, a_max) = (a.sorted[0], a.sorted[a.sorted.len() - 1]);
     while i < rows.len() {
         if budget::exhausted(out.len()) {
             return Ok(None);
@@ -1357,30 +1365,9 @@ pub(super) fn probe_anchor_distinct(
                 continue;
             }
         }
-        // The block is join-variable-sorted, so its join range is [first, last]. When that
-        // range is DISJOINT from the anchor set's id range, no anchor member can occur in
-        // it — reject the whole `?p` in O(1) (the common loose-scan win for value-typed
-        // predicates whose objects never overlap the entity id range).
-        let (bmin, bmax) = (block[0][jk], block[block.len() - 1][jk]);
+        // Count the range check even if clipping skips the entire block.
         scanned += 1;
-        if bmax < a_min || bmin > a_max {
-            continue;
-        }
-        // (sq-7d3dj.30.10) CLIP the join-sorted block to the anchor's id window
-        // `[a_min, a_max]` with two binary searches: every anchor member lies in that
-        // window, so no join value OUTSIDE it can be a hit — dropping them cannot change
-        // the answer. When the anchor entities occupy a narrow id band this discards the
-        // bulk of a large no-hit block in O(log n); when they do not it is two cheap
-        // binary searches and the full gallop below still runs.
-        let cs = block.partition_point(|r| r[jk] < a_min);
-        let ce = block.partition_point(|r| r[jk] <= a_max);
-        let clipped = &block[cs..ce];
-        // Existence: does any join value in the clipped block belong to the anchor set?
-        // Drive from whichever side is shorter: gallop the clipped block's distinct values
-        // with an O(1) hash probe when the block (post-clip) is the shorter side; otherwise
-        // walk the sorted anchor and binary-search each member into the block. Early-exit
-        // on the first common id. (sq-7d3dj.30.10)
-        let (hit, examined) = block_intersects_anchor(clipped, jk, &a);
+        let (hit, examined) = block_intersects_anchor(block, jk, &a);
         scanned += examined;
         if hit {
             out.push(pv_id);

@@ -1200,8 +1200,11 @@ SPARQL Update `USING` identity behavior.
   with different constants get separate sets. The evaluating thread retains a bounded number
   of recent sets and snapshots of pending updates. Inserts add matching predicates. Deletes
   trigger exact checks of affected blocks, including when a person leaves the anchor.
-  Changes to anchor membership also update incidence for existing edges. A cold cache,
-  a large overlay, or a new base after compaction or reopen rebuilds from live indexes.
+  Changes to anchor membership also update incidence for existing edges. When many
+  member lookups would repeatedly scan the same deletions, the engine rebuilds the
+  set from the merged predicate blocks. Row and byte limits also use these live
+  blocks so that only current witnesses count toward the incidence set's budget.
+  A cold cache or a new base after compaction or reopen rebuilds from live indexes.
   No incidence data is written to disk. Non-predicate projections and missing index
   orders use exact evaluation.
   See the differentials in `crates/sparq-engine/tests/distinct_pushdown.rs`.

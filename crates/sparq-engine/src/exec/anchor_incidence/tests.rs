@@ -1,8 +1,12 @@
 use super::*;
 use oxrdf::{NamedNode, Term};
 use sparq_core::store::{Perm, BUILT};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 thread_local! {
+    pub(super) static MEMBER_SCANS: Cell<usize> = const { Cell::new(0) };
+    static CANCEL_AFTER_INSERT: Cell<Option<Arc<AtomicBool>>> = const { Cell::new(None) };
     pub(super) static REPAIRED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -90,10 +94,13 @@ fn randomized_updates_match_rebuild_across_compaction_and_replay() {
     let path = root.join("store");
     // Keep both anchors above the block-scan threshold. Dynamic members
     // can have several independent witnesses and edges in either direction.
+    // Nonmember edges keep even the bound probes large enough to exercise
+    // incremental repair throughout the randomized batches.
     let mut ttl = String::from("<urn:out> <urn:miss> <urn:b> .\n");
     for n in 0..260 {
         ttl.push_str(&format!(
-            "<urn:a{n}> <urn:t> <urn:c> . <urn:group> <urn:has> <urn:a{n}> .\n"
+            "<urn:a{n}> <urn:t> <urn:c> . <urn:group> <urn:has> <urn:a{n}> .\n\
+             <urn:other{n}> <urn:miss> <urn:b> . <urn:b> <urn:miss> <urn:other{n}> .\n"
         ));
     }
     let mut pool = Vec::new();
@@ -148,36 +155,198 @@ fn randomized_updates_match_rebuild_across_compaction_and_replay() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const OUTGOING: &str = "SELECT DISTINCT ?p WHERE { ?x <urn:t> <urn:c> . ?x ?p <urn:y> }";
+const INCOMING: &str = "SELECT DISTINCT ?p WHERE { ?x <urn:t> <urn:c> . ?s ?p ?x }";
+
+fn anchor_triples(count: usize) -> String {
+    (0..count)
+        .map(|i| format!("<urn:x{i}> <urn:t> <urn:c> .\n"))
+        .collect()
+}
+
+// Compact stores support the unbound incoming probe without OPS.
+fn probe_edge(member: &str, predicate: &str) -> [Term; 3] {
+    let mut edge = [iri(member), iri(predicate), iri("y")];
+    if !BUILT.contains(&Perm::Ops) {
+        edge.reverse();
+    }
+    edge
+}
+
+fn probe_query() -> &'static str {
+    if BUILT.contains(&Perm::Ops) {
+        OUTGOING
+    } else {
+        INCOMING
+    }
+}
+
+fn budget_after_update(swap: bool) {
+    const CAP: usize = 320;
+    let before = if swap { CAP } else { 500 };
+    let mut base = Graph::load_str(&anchor_triples(300), "turtle").unwrap();
+    let mut edges: Vec<_> = (0..before - 1)
+        .map(|i| probe_edge("x0", &format!("p{i}")))
+        .collect();
+    edges.push(probe_edge("x1", "keep"));
+    base.apply_delta(&edges, &[]).unwrap();
+    base.compact().unwrap();
+    for budget in [
+        crate::QueryBudget {
+            max_rows: Some(CAP),
+            ..Default::default()
+        },
+        crate::QueryBudget {
+            max_bytes: Some(CAP * size_of::<Id>()),
+            ..Default::default()
+        },
+    ] {
+        let mut g = base.fork();
+        RECENT.with_borrow_mut(Vec::clear);
+        reset_stats();
+        assert_eq!(crate::query(&g, probe_query()).unwrap().rows.len(), before);
+        assert!(stats().0);
+        if swap {
+            g.apply_delta(&[probe_edge("x0", "new")], &[probe_edge("x0", "p0")])
+                .unwrap();
+        } else {
+            g.remove_triple(iri("x0"), iri("t"), iri("c")).unwrap();
+        }
+        let run = |enabled| {
+            set_enabled(enabled);
+            reset_stats();
+            let rows = crate::query_with_budget(&g, probe_query(), &budget)
+                .unwrap()
+                .rows;
+            assert_eq!(stats().0, enabled);
+            rows
+        };
+        let exact = run(false);
+        assert_eq!(exact.len(), if swap { CAP } else { 1 });
+        assert_eq!(run(true), exact, "first query after update");
+        RECENT.with_borrow_mut(Vec::clear);
+        assert_eq!(run(true), exact, "cold query");
+        if !swap {
+            // The same cap really is too small for the original graph.
+            let error = crate::query_with_budget(&base, probe_query(), &budget).unwrap_err();
+            let reason = if budget.max_rows.is_some() {
+                "max-rows"
+            } else {
+                "max-bytes"
+            };
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+}
+
+#[test]
+fn budget_ignores_departed_members_predicates() {
+    budget_after_update(false);
+}
+
+#[test]
+fn budget_ignores_transient_predicate_during_swap() {
+    budget_after_update(true);
+}
+
+#[test]
+fn bulk_membership_changes_use_merged_blocks_without_member_scans() {
+    // Both a delta smaller than the probe and one dominating it. Only the
+    // departing members witness 'gone', while 'keep' survives the deletion.
+    for count in [128, 4096] {
+        let mut g = Graph::load_str(&anchor_triples(count + 300), "turtle").unwrap();
+        let mut edges = vec![probe_edge("x0", "gone")];
+        let mut deletes = Vec::new();
+        for i in 0..count + 300 {
+            let member = format!("x{i}");
+            edges.push(probe_edge(&member, "keep"));
+            if i < count {
+                deletes.push([iri(&member), iri("t"), iri("c")]);
+            }
+        }
+        g.apply_delta(&edges, &[]).unwrap();
+        g.compact().unwrap();
+        assert_eq!(crate::query(&g, probe_query()).unwrap().rows.len(), 2);
+        g.apply_delta(&[], &deletes).unwrap();
+        set_enabled(false);
+        let exact = crate::query(&g, probe_query()).unwrap().rows;
+        assert_eq!(exact, vec![vec![Some(iri("keep"))]]);
+        set_enabled(true);
+        for cold in [false, true] {
+            if cold {
+                RECENT.with_borrow_mut(Vec::clear);
+            }
+            reset_stats();
+            MEMBER_SCANS.set(0);
+            assert_eq!(crate::query(&g, probe_query()).unwrap().rows, exact);
+            assert_eq!(MEMBER_SCANS.get(), 0, "repeated scans for {count} changes");
+            // The unbound incoming probe also sees the type predicate.
+            let skipped = if BUILT.contains(&Perm::Ops) { 1 } else { 2 };
+            assert_eq!(
+                stats(),
+                (true, skipped),
+                "must prune the departed predicate"
+            );
+            if cold && count == 4096 {
+                // A dominant overlay should not even require a new snapshot.
+                RECENT.with_borrow(|entries| assert!(entries.is_empty()));
+            }
+        }
+        // The smaller delta left a cached set. Restoring the base still
+        // changes many members, even though there are now no tombstones.
+        g.apply_delta(&deletes, &[]).unwrap();
+        assert!(!g.store().has_overlay());
+        assert_eq!(crate::query(&g, probe_query()).unwrap().rows.len(), 2);
+        assert_eq!(MEMBER_SCANS.get(), 0, "repeated scans on reversion");
+    }
+}
+
+pub(super) fn after_insert(predicates: &Predicates, p: Id) {
+    if let Some(flag) = CANCEL_AFTER_INSERT.take() {
+        assert!(predicates.contains(&p));
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
 #[test]
 fn interrupted_repair_cannot_publish_a_partial_set() {
-    let mut g = Graph::load_str(
-        "<urn:x> <urn:t> <urn:c> . <urn:b> <urn:p> <urn:x> .",
-        "turtle",
+    let mut ttl = anchor_triples(300);
+    ttl.push_str("<urn:b> <urn:old> <urn:x0> . <urn:b> <urn:keep> <urn:x1> .");
+    let mut g = Graph::load_str(&ttl, "turtle").unwrap();
+    assert_eq!(crate::query(&g, INCOMING).unwrap().rows.len(), 2);
+    g.apply_delta(
+        &[[iri("b"), iri("new"), iri("x0")]],
+        &[[iri("b"), iri("old"), iri("x0")]],
     )
     .unwrap();
-    let id = |name| g.id_of(&iri(name)).unwrap();
-    let key = Key {
-        anchor: [None, Some(id("t")), Some(id("c"))],
-        anchor_pos: 0,
-        probe_pos: 2,
-        bound: None,
-    };
-    let anchor = AnchorSet {
-        hash: [id("x")].into_iter().collect(),
-        sorted: vec![id("x")],
-    };
-    let load = |g: &Graph| {
-        let blocks = g.store().scan_perm(&[None; 3], Perm::Pos).unwrap();
-        key.load(g, &anchor, &blocks.rows, &mut None)
-    };
-    assert_eq!(*load(&g).unwrap(), [id("p")].into_iter().collect());
-    g.insert_triple(iri("b"), iri("new"), iri("x")).unwrap();
-    let budget = crate::QueryBudget {
-        max_rows: Some(1),
-        ..Default::default()
-    };
-    assert!(budget::with_budget(&budget, || load(&g)).is_none());
+
+    // Cancel after inserting 'new'. Regardless of delta iteration order,
+    // checking the last witness of 'old' is still pending at this point.
+    let flag = Arc::new(AtomicBool::new(false));
+    CANCEL_AFTER_INSERT.set(Some(flag.clone()));
+    REPAIRED.set(false);
+    let budget = crate::QueryBudget::cancelled_by(flag.clone());
+    let error = crate::query_with_budget(&g, INCOMING, &budget).unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "repair never inserted the predicate"
+    );
+    assert!(
+        !REPAIRED.get(),
+        "repair finished before observing cancellation"
+    );
     RECENT.with_borrow(|entries| assert!(entries.is_empty()));
-    let expected = ["p", "new"].map(|name| g.id_of(&iri(name)).unwrap());
-    assert_eq!(*load(&g).unwrap(), expected.into_iter().collect());
+
+    let recovered = crate::query(&g, INCOMING).unwrap().rows;
+    assert!(!REPAIRED.get(), "must rebuild after cancellation");
+    let expected = ["keep", "new"].map(|name| g.id_of(&iri(name)).unwrap());
+    RECENT.with_borrow(|entries| {
+        assert_eq!(
+            *entries.last().unwrap().predicates,
+            expected.into_iter().collect()
+        );
+    });
+    g.compact().unwrap();
+    assert_eq!(recovered, crate::query(&g, INCOMING).unwrap().rows);
 }

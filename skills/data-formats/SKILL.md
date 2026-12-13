@@ -319,10 +319,16 @@ With the default-off `sparq-core/overlay-diff` feature, take
 whose presence changed, including retracted inserts and restored base rows.
 Check `g.store().contains(triple)` to determine current membership.
 Snapshots copy the net changes and hold no graph lock. Comparisons use dictionary
-IDs. Forks sharing a base can assign the same new ID to different terms, so
-resolve terms in each fork separately when comparing RDF values. On `None`
-(a different base, including after a rebuild or reopen), recompute derived data
-from the current graph.
+IDs only. Two forks can assign the same new ID to different predicates. With
+the same subject and object, these triples then produce no change in the iterator.
+Resolving just the returned rows misses that difference. For RDF term comparisons,
+first establish compatible ID mappings or compare both full views using each
+fork's own dictionary. On `None` (a different base, including after a rebuild
+or reopen), recompute derived data from the current graph.
+
+With `overlay-diff` and no sorted deletion projections, scans stop checking
+for deletions as soon as one in-range deletion requires a merge. Estimates
+still count every matching deletion.
 
 `sparq_core::Graph` — single-triple mutation from `oxrdf` terms (the ergonomic one-triple
 case over `apply_delta`; each position takes anything that converts into a `Term`:

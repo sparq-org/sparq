@@ -240,17 +240,33 @@ impl Overlay {
         }
     }
 
-    /// Count in-range deletions directly unless sorted projections are enabled.
+    #[cfg(not(feature = "overlay-deleted-projections"))]
+    fn deletions_in(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> impl Iterator<Item = &[Id; 3]> {
+        let order = perm.order();
+        self.deleted.iter().filter(move |t| {
+            #[cfg(all(test, feature = "overlay-diff"))]
+            overlay_deleted_tests::TOMBSTONES_VISITED
+                .set(overlay_deleted_tests::TOMBSTONES_VISITED.get() + 1);
+            let r = [t[order[0]], t[order[1]], t[order[2]]];
+            r >= lo && r <= hi
+        })
+    }
+
     #[cfg(not(feature = "overlay-deleted-projections"))]
     fn deleted_count(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> usize {
-        let order = perm.order();
-        self.deleted
-            .iter()
-            .filter(|t| {
-                let r = [t[order[0]], t[order[1]], t[order[2]]];
-                r >= lo && r <= hi
-            })
-            .count()
+        self.deletions_in(perm, lo, hi).count()
+    }
+
+    // Scans only need to decide whether to merge. A whole deletion batch
+    // can match the anchor range, so stop at the first hit. Estimates still
+    // count every match, and indexed deletions keep their binary searches.
+    #[inline]
+    fn has_deletion(&self, perm: Perm, lo: [Id; 3], hi: [Id; 3]) -> bool {
+        #[cfg(not(feature = "overlay-deleted-projections"))]
+        if cfg!(feature = "overlay-diff") {
+            return self.deletions_in(perm, lo, hi).next().is_some();
+        }
+        self.deleted_count(perm, lo, hi) != 0
     }
 
     /// Counts deletions using a lazily sorted projection (#4246).
@@ -1243,7 +1259,7 @@ impl TripleStore {
         }
         // An unbound scan intersects every nonempty overlay. Skip the deletion
         // count there and whenever we already know we must merge insertions.
-        if lead > 0 && add.is_empty() && overlay.deleted_count(perm, lo, hi) == 0 {
+        if lead > 0 && add.is_empty() && !overlay.has_deletion(perm, lo, hi) {
             return base.visit_range(lo, hi, emit);
         }
         // Every permutation visits each live triple at most once. Once all
@@ -1333,11 +1349,8 @@ impl TripleStore {
         // the rows keep the permutation's sort order (merge joins stay valid).
         //
         // ZERO-COPY FAST PATH (sq-7d3dj.3): even WITH an overlay, most ranges a small
-        // overlay does not touch. `count_correction` tells us exactly how many
-        // `added`/`deleted` triples fall in this range; when it is `(0, 0)` the
-        // overlay contributes nothing here — no `added` row projects into `[lo, hi]` (so
-        // nothing is interleaved) and no in-range base row is deleted (so nothing is
-        // dropped) — hence `merge` would reproduce `base` verbatim, rows AND sort order.
+        // overlay does not touch. When no additions or deletions fall in
+        // the range, `merge` would reproduce `base` verbatim, rows AND sort order.
         // We therefore return the BORROWED base slice directly, restoring allocation-free
         // scans for every untouched range (the read-mostly mutated-server common case)
         // instead of paying the owned merge path — which copies the whole base range into a
@@ -1345,7 +1358,11 @@ impl TripleStore {
         // `added` rows. It never re-sorts the range; the cost is the copy plus the interleave.
         let rows = match &self.overlay {
             None => base,
-            Some(ov) if ov.count_correction(perm, lo, hi) == (0, 0) => base,
+            Some(ov)
+                if ov.added_rows(perm, lo, hi).is_empty() && !ov.has_deletion(perm, lo, hi) =>
+            {
+                base
+            }
             Some(ov) => std::borrow::Cow::Owned(ov.merge(&base, perm, lo, hi)),
         };
         Scan { rows, perm }

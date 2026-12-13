@@ -3,6 +3,40 @@
 use super::{Id, Overlay, Perm, TripleStore, BUILT};
 use std::borrow::Cow;
 
+#[cfg(all(feature = "overlay-diff", not(feature = "overlay-deleted-projections")))]
+thread_local! {
+    pub(super) static TOMBSTONES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(feature = "overlay-diff", not(feature = "overlay-deleted-projections")))]
+#[test]
+fn scans_stop_at_the_first_matching_tombstone_but_estimates_count_all() {
+    // All deletions match the same anchor prefix, independent of hash order.
+    let base: Vec<_> = (1..=32).map(|s| [s, 1, 2]).collect();
+    let mut store = TripleStore::from_triples(base.clone());
+    store.apply_delta(&[], &base[..31]);
+    let pattern = [None, Some(1), Some(2)];
+    TOMBSTONES_VISITED.set(0);
+    let scan = store.scan(&pattern);
+    assert_eq!(scan.rows.len(), 1);
+    assert_eq!(scan.to_spo(&scan.rows[0]), base[31]);
+    assert_eq!(TOMBSTONES_VISITED.get(), 1);
+
+    TOMBSTONES_VISITED.set(0);
+    let mut rows = Vec::new();
+    let flow = store.scan_batches(&pattern, None, |batch| {
+        rows.extend(batch.rows.iter().map(|row| batch.to_spo(row)));
+        std::ops::ControlFlow::Continue(())
+    });
+    assert!(flow.is_continue());
+    assert_eq!(rows, [base[31]]);
+    assert_eq!(TOMBSTONES_VISITED.get(), 1);
+
+    TOMBSTONES_VISITED.set(0);
+    assert_eq!(store.estimate(&pattern), 1);
+    assert_eq!(TOMBSTONES_VISITED.get(), 31);
+}
+
 fn triples() -> Vec<[Id; 3]> {
     (1..=12)
         .flat_map(|s| (1..=4).map(move |p| [s, p, s + p]))

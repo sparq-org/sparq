@@ -33,6 +33,12 @@ impl OverlaySnapshot {
     /// unspecified order. Returns `None` for unrelated bases (including a
     /// rebuild or reopen). Check [`TripleStore::contains`] on the current
     /// store to distinguish additions from removals.
+    ///
+    /// Comparison uses dictionary IDs only. Forks that extend their dictionaries
+    /// independently can assign the same ID to different terms. Identical ID
+    /// triples then produce no change, even when the RDF triples differ. For
+    /// term-level comparison, first establish compatible ID mappings or compare
+    /// both full views with each view's own dictionary.
     pub fn changed_triples<'a>(
         &'a self,
         other: &'a Self,

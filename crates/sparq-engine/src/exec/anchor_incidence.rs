@@ -63,14 +63,23 @@ impl Key {
         blocks: &[[Id; 3]],
         snapshot: &mut Option<Rc<OverlaySnapshot>>,
     ) -> Option<Rc<Predicates>> {
+        // A sticky working-set check must never see the old set or the union
+        // of old and new witnesses halfway through a repair. Under a cap,
+        // build monotonically from live rows. Also skip snapshot creation
+        // when copying and comparing the delta would touch more rows
+        // than the two live inputs together.
+        let delta = graph.store().overlay_len();
+        if budget::snapshot().working_set_limited()
+            || delta > MAX_RETAINED_ROWS
+            || delta > blocks.len().saturating_add(anchor.sorted.len()) / 2
+        {
+            return self.rebuild_from_blocks(anchor, blocks).map(Rc::new);
+        }
         let rebuild = || {
             let mut probe = [None; 3];
             probe[2 - self.probe_pos] = self.bound;
             anchor_probe_incidence(graph, anchor, self.probe_pos, &probe).map(Rc::new)
         };
-        if graph.store().overlay_len() > MAX_RETAINED_ROWS {
-            return rebuild();
-        }
         let current = snapshot.get_or_insert_with(|| Rc::new(graph.store().overlay_snapshot()));
         // Take the old entry out before repair. A cancelled repair can never
         // publish a partial set or associate it with a new snapshot.
@@ -113,6 +122,25 @@ impl Key {
         Some(predicates)
     }
 
+    // The caller already merged and restricted the probe to its bound prefix.
+    // Each predicate block is sorted by the join column immediately after it.
+    fn rebuild_from_blocks(self, anchor: &AnchorSet, mut blocks: &[[Id; 3]]) -> Option<Predicates> {
+        let kp = usize::from(self.bound.is_some());
+        let mut predicates = Predicates::default();
+        while let Some(row) = blocks.first() {
+            if budget::exhausted(predicates.len()) {
+                return None;
+            }
+            let p = row[kp];
+            let (block, rest) = blocks.split_at(blocks.partition_point(|r| r[kp] <= p));
+            if block_intersects_anchor(block, kp + 1, anchor).0 {
+                predicates.insert(p);
+            }
+            blocks = rest;
+        }
+        (!budget::exhausted(predicates.len())).then_some(predicates)
+    }
+
     fn repair(
         self,
         graph: &Graph,
@@ -136,6 +164,14 @@ impl Key {
                 .all(|(v, id)| v.is_none_or(|v| v == id))
             {
                 members.insert(t[self.anchor_pos]);
+                // Each range count can walk every tombstone. Even reverting
+                // to a clean base still costs an index seek per member.
+                let seek = graph.len().max(1).ilog2() as usize;
+                let scan_cost = graph.store().overlay_len().max(seek);
+                if members.len().saturating_mul(scan_cost) > blocks.len() {
+                    *predicates = self.rebuild_from_blocks(anchor, blocks)?;
+                    return Some(());
+                }
             }
             if self.bound.is_some_and(|v| v != t[other]) {
                 continue;
@@ -143,6 +179,8 @@ impl Key {
             if graph.store().contains(t) {
                 if anchor.hash.contains(&t[self.probe_pos]) {
                     predicates.insert(t[1]);
+                    #[cfg(test)]
+                    tests::after_insert(predicates, t[1]);
                 }
             } else if predicates.contains(&t[1]) {
                 removed.push((t[self.probe_pos], t[1]));
@@ -166,6 +204,8 @@ impl Key {
             pattern[self.probe_pos] = Some(member);
             pattern[other] = self.bound;
             let live = anchor.hash.contains(&member);
+            #[cfg(test)]
+            tests::MEMBER_SCANS.set(tests::MEMBER_SCANS.get() + 1);
             let scan = graph.store().scan(&pattern);
             for (n, row) in scan.rows.iter().enumerate() {
                 if n & 4095 == 0 && budget::exhausted(predicates.len()) {

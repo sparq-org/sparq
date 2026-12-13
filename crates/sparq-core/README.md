@@ -70,7 +70,7 @@ Ownership checks are advisory; concurrently creating nested stores or racing fil
 - **Triple-pattern scans** — query any pattern, including on reopened `compact-index` stores. `scan_perm` returns `None` for unavailable orders. `graph.store().scan_batches` lends nonempty batches in index order. A miss produces no callbacks. Callers can stop before the next compressed block, even when deletions leave a partial batch.
 - **Incremental updates** — start from `Graph::new()` / `Graph::default()` (an empty graph) and
   `insert_triple(s, p, o)` / `remove_triple(s, p, o)` a single triple from `oxrdf` terms, or apply
-  a batch with `apply_delta`, optionally logged. The opt-in `overlay-diff` feature adds `store().overlay_snapshot()` to compare updates on a shared base. See the [guide](../../skills/data-formats/SKILL.md).
+  a batch with `apply_delta`, optionally logged. The opt-in `overlay-diff` feature adds `store().overlay_snapshot()` to compare ID triples on a shared base. Independently extended dictionaries can reuse IDs for different terms. When the feature is on, scans without sorted deletion projections stop the range check on the first matching deletion. See the [guide](../../skills/data-formats/SKILL.md).
 - **Experimental deletion projections** — enable the default-off
   `overlay-deleted-projections` Cargo feature on `sparq-core` to cache sorted
   tombstone projections for repeated range counts. The default uses the original
