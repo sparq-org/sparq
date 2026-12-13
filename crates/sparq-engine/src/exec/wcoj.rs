@@ -122,13 +122,29 @@ fn binding_trie(table: &Bindings, order: &[Variable]) -> Option<(sjoin::Trie, Ve
     Some((sorted_trie(tuples), levels))
 }
 
-pub(super) fn eval_bgp_wcoj<'a>(
+// The substrate polls once per key at every level. A full prefix stops
+// the recursion without setting a sticky query-budget failure.
+struct LftjLimit(usize);
+
+impl sjoin::Budget for LftjLimit {
+    #[inline]
+    fn exhausted(&self, rows: usize) -> bool {
+        rows >= self.0 || budget::exhausted(rows)
+    }
+}
+
+pub(super) fn eval_bgp_wcoj(
     graph: &Graph,
     patterns: &[TriplePattern],
-    store_for: impl Fn(usize) -> &'a sparq_core::store::TripleStore,
+    alternate: Option<(usize, &sparq_core::store::TripleStore)>,
     input: Option<&Bindings>,
     constraints: &[QuotedConstraint],
+    cap: usize,
 ) -> Result<Bindings, String> {
+    let store_for = |i| match alternate {
+        Some((index, store)) if index == i => store,
+        _ => graph.store(),
+    };
     // Prepare patterns; an unsatisfiable constant makes the whole BGP empty.
     let mut prepared: Vec<(IdPattern, [Option<Variable>; 3])> = Vec::with_capacity(patterns.len());
     for tp in patterns {
@@ -148,9 +164,12 @@ pub(super) fn eval_bgp_wcoj<'a>(
     // Global variable order: most-constrained first (highest degree, then most
     // selective). Constant-only patterns contribute no variables but must match.
     // (Shared with the T22 EXPLAIN dry run.)
-    let mut order_vars = wcoj_global_order(&store_for, patterns, &prepared);
+    let mut order_vars = wcoj_global_order(store_for, patterns, &prepared);
     for constraint in constraints {
         collect_quoted_vars(&constraint.pattern, &mut order_vars);
+    }
+    if cap == 0 {
+        return Ok(Bindings::unsorted(order_vars, vec![]));
     }
     let n_levels = order_vars.len();
 
@@ -206,19 +225,18 @@ pub(super) fn eval_bgp_wcoj<'a>(
         }
     }
 
-    // The LFTJ navigation (cursor + leapfrog intersection + recursion) is the shared substrate's
-    // (sq-hknqs); the engine supplies the built tries, the per-level participation, and its
-    // thread-local budget as the generic cooperative-cancel hook.
-    let mut iters: Vec<sjoin::TrieIter> = tries.iter().map(sjoin::TrieIter::new).collect();
-    let mut out: Vec<Row> = Vec::new();
-    let mut current = vec![NO_ID; n_levels];
-    sjoin::lftj_recurse(&mut iters, &parts_at_level, 0, n_levels, &mut current, &EngineBudget, &mut out);
+    // Choose once so the uncapped recursion pays only its usual budget poll.
+    let rows = if cap == usize::MAX {
+        lftj_rows(&tries, &parts_at_level, &EngineBudget)
+    } else {
+        lftj_rows(&tries, &parts_at_level, &LftjLimit(cap))
+    };
 
     // Output rows are produced in global-order lexicographic order.
     let sorted_by = order_vars.first().cloned();
     let bindings = Bindings {
         vars: order_vars,
-        rows: out,
+        rows,
         sorted_by,
     };
     if constraints.is_empty() {
@@ -226,6 +244,27 @@ pub(super) fn eval_bgp_wcoj<'a>(
     } else {
         project_quoted_bindings(bindings)
     }
+}
+
+fn lftj_rows(
+    tries: &[sjoin::Trie],
+    parts_at_level: &[Vec<usize>],
+    budget: &impl sjoin::Budget,
+) -> Vec<Row> {
+    let mut iters: Vec<_> = tries.iter().map(sjoin::TrieIter::new).collect();
+    let mut out = Vec::new();
+    let n_levels = parts_at_level.len();
+    let mut current = vec![NO_ID; n_levels];
+    sjoin::lftj_recurse(
+        &mut iters,
+        parts_at_level,
+        0,
+        n_levels,
+        &mut current,
+        budget,
+        &mut out,
+    );
+    out
 }
 
 /// The Leapfrog-Triejoin global variable order: most-constrained variables first

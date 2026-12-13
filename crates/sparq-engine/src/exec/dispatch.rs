@@ -3,6 +3,19 @@ use super::*;
 // ---- Algebra dispatch ---------------------------------------------------------
 
 pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_modifiers(graph, local, p, false)
+}
+
+pub(super) fn eval_query_root(graph: &Graph, local: &mut LocalVocab, p: &GraphPattern) -> Result<Bindings, String> {
+    eval_modifiers(graph, local, p, true)
+}
+
+fn eval_modifiers(
+    graph: &Graph,
+    local: &mut LocalVocab,
+    p: &GraphPattern,
+    root: bool,
+) -> Result<Bindings, String> {
     // Pin NOW() for this execution (SPARQL 1.1 §17.4.5.1). Outermost call samples
     // the clock once; the recursive / EXISTS re-entries see it active and keep the
     // outer instant (a Cell read). sq-98w7z.1
@@ -47,7 +60,11 @@ pub(super) fn eval_modified(graph: &Graph, local: &mut LocalVocab, p: &GraphPatt
             // any rows are valid.
             if let Some(len) = length {
                 if let Some(cap) = start.checked_add(*len) {
-                    if let Some(mut b) = try_capped(graph, local, inner, cap, CapUse::Slice)? {
+                    let mut capped = try_capped(graph, local, inner, cap, CapUse::Slice)?;
+                    if root && capped.is_none() {
+                        capped = try_capped_cycle(graph, inner, cap)?;
+                    }
+                    if let Some(mut b) = capped {
                         slice_bindings(&mut b, *start, *length);
                         return Ok(b);
                     }
@@ -1385,6 +1402,39 @@ pub(super) fn probe_anchor_distinct(
     Ok(Some((out, scanned)))
 }
 
+/// A cyclic prefix is safe only at the final slice, optionally through
+/// one projection. Keep it out of recursive `try_capped` calls: a parent
+/// join can use the entire first UNION arm as its set of probe keys.
+fn try_capped_cycle(graph: &Graph, inner: &GraphPattern, cap: usize) -> Result<Option<Bindings>, String> {
+    let (body, projection) = match inner {
+        GraphPattern::Project { inner, variables } => (inner.as_ref(), Some(variables)),
+        body => (body, None),
+    };
+    let GraphPattern::Bgp { patterns } = body else {
+        return Ok(None);
+    };
+    #[cfg(feature = "zk")]
+    if crate::zk::enabled() {
+        return Ok(None);
+    }
+    if view::default_is_empty() || trace::enabled() || patterns.iter().any(has_quoted_triple_term)
+        || bgp_uses_binary(patterns)
+    {
+        return Ok(None);
+    }
+
+    budget::check(0)?;
+    let b = eval_bgp_wcoj(graph, patterns, None, None, &[], cap)?;
+    // Projecting unbound variables adds cells to every row, including those
+    // discarded by OFFSET. Charge the wider of the two prefix tables.
+    let width = b.vars.len().max(projection.map_or(0, Vec::len));
+    budget::check_with_width(b.rows.len(), width)?;
+    Ok(Some(match projection {
+        Some(vars) => project_bindings(b, vars),
+        None => b,
+    }))
+}
+
 #[derive(Clone, Copy)]
 enum CapUse {
     Slice,
@@ -1704,7 +1754,7 @@ pub(super) fn eval_bgp_binary_capped(
     cap: usize,
 ) -> Result<Option<Bindings>, String> {
     if !bgp_uses_binary(patterns) {
-        return Ok(None); // cyclic -> LFTJ: no capped variant (v1 boundary)
+        return Ok(None); // Only a root slice can try capped LFTJ.
     }
     let (_, constraints) = extract_quoted_constraints(patterns);
     if !constraints.is_empty() {

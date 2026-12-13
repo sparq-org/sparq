@@ -2820,6 +2820,50 @@ mod tests {
     }
 
     #[test]
+    fn pattern_source_keeps_full_cyclic_input_plan() {
+        let graph = Graph::load_str(
+            "@prefix : <urn:> . :a :key :only ; :p :a, :b . :b :p :a, :b .",
+            "turtle",
+        )
+        .unwrap();
+        let id = |v| {
+            graph
+                .id_of(&Term::NamedNode(oxrdf::NamedNode::new(v).unwrap()))
+                .unwrap()
+        };
+        let loops = sparq_core::store::TripleStore::from_triples(
+            ["urn:a", "urn:b"]
+                .map(|v| [id(v), id("urn:p"), id(v)])
+                .into(),
+        );
+        let triangle = "?x <urn:p> ?y . ?y <urn:p> ?z . ?z <urn:p> ?x";
+        // The input is a nested slice. Its four rows must be checked before
+        // projection, even though the outer query only needs two matches.
+        let input = source_input(&format!(
+            "{{ SELECT ?x WHERE {{ {triangle} . ?x <urn:key> <urn:only> }} LIMIT 1 }}"
+        ));
+        let run = |max_rows| {
+            query_bgp_with_pattern_source(
+                &graph,
+                &source_patterns(triangle),
+                (1, &loops),
+                Some(&input),
+                &QueryBudget {
+                    max_rows: Some(max_rows),
+                    ..QueryBudget::default()
+                },
+            )
+        };
+        assert_eq!(run(2).unwrap_err(), QueryFailure::Budget(BudgetExceeded::Rows));
+        let result = run(4).unwrap();
+        assert_source_iris(
+            &result,
+            ["x", "y", "z"],
+            &[["urn:a", "urn:a", "urn:a"], ["urn:a", "urn:b", "urn:b"]],
+        );
+    }
+
+    #[test]
     fn pattern_source_nested_key_restricts_matches_before_projection() {
         let graph = Graph::load_str(
             "@prefix : <urn:> .
