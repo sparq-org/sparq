@@ -838,6 +838,8 @@ timestamp. A bounded history of envelope keys lets a later listing confirm a
 replayable write for that revision even when another copy would exceed the flush limit.
 Folded resources reported missing by an authorized deletion count as already deleted.
 Admission keeps headroom for a compaction snapshot.
+The relay refreshes a stale listing once if a member disappears before its read.
+Compaction reuses a lone snapshot only if it covers the live document, including deletions.
 See [collaboration](references/collaboration.md) for ticket JSON, room templates,
 read/write access, awareness, persistent room logs and configurable bounds.
 Live updates broadcast before persistence: clients retain their local Yjs state
