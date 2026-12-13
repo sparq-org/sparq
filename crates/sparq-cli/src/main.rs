@@ -475,7 +475,7 @@ fn cmd_scaling(args: &[String]) {
 
     // QUERY subsystems — load once, run each query at each pool size in `materialize` form (compute
     // all bindings, no serialization): that is the parallel compute we want to scale.
-    let g = load(&path, &format, iters.saturating_mul(threads.len()));
+    let g = load(&path, &format);
     let mut queries: Vec<(String, String)> = std::fs::read_dir(&qdir)
         .unwrap_or_else(|e| {
             eprintln!("read {qdir}: {e}");
@@ -738,7 +738,7 @@ fn cmd_save(args: &[String]) {
         std::process::exit(2);
     }
     check_emit_v2(v2);
-    let g = load(path, format, 1);
+    let g = load(path, format);
     let t = Instant::now();
     let res = if compressed {
         with_emit_v2(v2, || g.save_compressed(std::path::Path::new(dir)))
@@ -1152,7 +1152,7 @@ fn cmd_compare_compress(args: &[String]) {
     };
     let sparql = args.get(4).map(String::as_str);
 
-    let raw = load(path, format, 1);
+    let raw = load(path, format);
     let raw_heap = raw.heap_bytes();
     let raw_store = raw.store().heap_bytes();
     // Re-encode the same store compressed (keeps the dict + numeric cache).
@@ -1206,15 +1206,6 @@ fn raw_reload(path: &str, format: &str) -> sparq_core::Graph {
     sparq_core::Graph::load_str(&text, format).unwrap()
 }
 
-// A reasoning closure can hide the size of the input and intermediate results.
-fn build_reasoned_graph(
-    dict: sparq_core::dict::Dict,
-    triples: Vec<[sparq_core::dict::Id; 3]>,
-) -> sparq_core::Graph {
-    let graph = sparq_core::Graph::from_parts(dict, triples);
-    apply_store_profile(graph, store_profile_from_env(), None)
-}
-
 /// Parses `path`, optionally materializes the entailed closure for `profile` (opt-in
 /// reasoning), then builds the graph. The reasoning step runs between parse and index-build
 /// (the `parse_to_triples` → `from_parts` seam), so the default no-`--reason` path is
@@ -1249,7 +1240,7 @@ fn load_reasoned(path: &str, format: &str, profile: sparq_reason::Profile) -> sp
     }
     // (sq-7d3dj.32.2.1) The reasoned load path also honours `SPARQ_STORE_PROFILE`, so
     // `reason` / `query --reason` inherit the store profile uniformly with the non-reasoned path.
-    build_reasoned_graph(dict, triples)
+    apply_store_profile(sparq_core::Graph::from_parts(dict, triples), store_profile_from_env())
 }
 
 /// Pull an optional `--reason <profile>` flag (`rdfs` | `owl` | `n3` | `el` |
@@ -1407,7 +1398,7 @@ fn load_datalog(path: &str, format: &str, rules_path: &str) -> sparq_core::Graph
         t.elapsed().as_secs_f64()
     );
     // Honour `SPARQ_STORE_PROFILE` on the datalog path too (see `load_reasoned`).
-    build_reasoned_graph(dict, closure)
+    apply_store_profile(sparq_core::Graph::from_parts(dict, closure), store_profile_from_env())
 }
 
 /// Parse a Notation3 document (facts + `{…}=>{…}` rules), run the rule closure, build a graph.
@@ -1424,7 +1415,7 @@ fn load_n3(path: &str) -> sparq_core::Graph {
     });
     eprintln!("reasoned [N3]: {} ground triples in closure in {:.3}s", triples.len(), t.elapsed().as_secs_f64());
     // (sq-7d3dj.32.2.1) Honour `SPARQ_STORE_PROFILE` on the N3 path too (see `load_reasoned`).
-    build_reasoned_graph(dict, triples)
+    apply_store_profile(sparq_core::Graph::from_parts(dict, triples), store_profile_from_env())
 }
 
 /// (sq-2ch27, Phase E6) Parse `path` and materialize the OWL 2 EL subsumption lattice
@@ -1501,7 +1492,7 @@ fn el_classify_parts(
 fn load_el_classified(path: &str, format: &str) -> sparq_core::Graph {
     let (dict, triples, _) = el_classify_parts(path, format);
     // Honour `SPARQ_STORE_PROFILE` on the EL path too (see `load_reasoned`).
-    build_reasoned_graph(dict, triples)
+    apply_store_profile(sparq_core::Graph::from_parts(dict, triples), store_profile_from_env())
 }
 
 /// (sq-2ch27, Phase E6) `classify <data-file> <format> [out.nt]` — run the OWL 2 EL
@@ -1829,32 +1820,21 @@ unsafe extern "C" {
 /// `Compressed` re-encodes it via `Graph::into_compressed()`. Honest scope: this reduces
 /// steady-state resident footprint only — the load-time peak RSS still includes the raw perm
 /// build `into_compressed` encodes from (see `research/compressed-memory-profile.md` §2).
-fn apply_store_profile(
-    g: sparq_core::Graph,
-    profile: StoreProfile,
-    _single_pass_bytes: Option<usize>,
-) -> sparq_core::Graph {
+fn apply_store_profile(g: sparq_core::Graph, profile: StoreProfile) -> sparq_core::Graph {
     let graph = match profile {
         StoreProfile::Raw => g,
         StoreProfile::Compressed => g.into_compressed(),
     };
     #[cfg(test)]
     post_load_tests::profile_ready(&graph);
+    // Radix scratch drops at the end of each sort. Let mimalloc reuse those
+    // pages during the build, then request a purge after any compression
+    // has also released the raw indexes. Callers time this as part of load.
     #[cfg(feature = "mimalloc")]
     {
         #[cfg(test)]
         use post_load_tests::mi_collect;
-        // Let the first query reuse pages only for small raw loads. A single
-        // permutation estimates sort scratch, but deduplication hides repeated
-        // rows and row count says nothing about the size of literal values.
-        const SMALL_PAGE_BYTES: usize = 64 * 1024;
-        const SMALL_INPUT_BYTES: usize = 256 * 1024;
-        let row_bytes = std::mem::size_of::<[sparq_core::dict::Id; 3]>();
-        let force = profile == StoreProfile::Compressed
-            || !graph.named().is_empty()
-            || _single_pass_bytes.is_none_or(|bytes| bytes >= SMALL_INPUT_BYTES)
-            || graph.len().saturating_mul(row_bytes) >= SMALL_PAGE_BYTES;
-        mi_collect(force);
+        mi_collect(true);
     }
     graph
 }
@@ -1864,39 +1844,14 @@ fn apply_store_profile(
 /// so `query` / `bench` / `scaling` inherit the profile uniformly. The raw-format routing lives
 /// in `load_quiet_raw`; this wrapper applies the profile and finishes the load.
 fn load_quiet(path: &str, format: &str) -> sparq_core::Graph {
-    load_for_passes(path, format, 1)
+    apply_store_profile(load_quiet_raw(path, format), store_profile_from_env())
 }
 
-fn load_for_passes(path: &str, format: &str, passes: usize) -> sparq_core::Graph {
-    // Retain temporary pages only for a single pass. Repeated evaluation
-    // reclaims build scratch up front, so it needs no input-size check.
-    let (graph, bytes) = load_quiet_raw(path, format, passes == 1);
-    apply_store_profile(graph, store_profile_from_env(), bytes)
-}
-
-/// Count after decompression without buffering the stream or rereading the file.
-struct CountedReader {
-    reader: Box<dyn Read + Send>,
-    bytes: Option<usize>,
-}
-
-impl Read for CountedReader {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.reader.read(buf)?;
-        if let Some(bytes) = &mut self.bytes {
-            *bytes = bytes.saturating_add(n);
-        }
-        Ok(n)
-    }
-}
-
-/// Return the raw graph and the decoded size when needed for page reuse.
-/// Both query and `memstat` apply the profile after the input buffers drop.
-fn load_quiet_raw(
-    path: &str,
-    format: &str,
-    single_pass: bool,
-) -> (sparq_core::Graph, Option<usize>) {
+/// (sq-7d3dj.32.2.1) The unconditional raw load — format routing + parse + index build,
+/// with NO store-profile applied. Byte-identical to the pre-profile `load_quiet` body, so callers
+/// that manage their own profile decision (e.g. `memstat`, which has an explicit positional) use
+/// this to avoid a double application.
+fn load_quiet_raw(path: &str, format: &str) -> sparq_core::Graph {
     let die = |e: String| -> ! {
         eprintln!("error loading {path}: {e}");
         std::process::exit(1);
@@ -1916,10 +1871,7 @@ fn load_quiet_raw(
     // the decode stack stays out of the default build (see Cargo.toml).
     if format == "hdt" || path.ends_with(".hdt") || path.ends_with(".hdt.gz") {
         #[cfg(feature = "hdt")]
-        {
-            let graph = sparq_hdt::load(path).unwrap_or_else(|e| die(e.to_string()));
-            return (graph, None);
-        }
+        return sparq_hdt::load(path).unwrap_or_else(|e| die(e.to_string()));
         #[cfg(not(feature = "hdt"))]
         die("HDT support is not compiled into this binary: rebuild with `cargo build -p sparq-cli --features hdt`".to_string());
     }
@@ -1927,13 +1879,15 @@ fn load_quiet_raw(
     // formats need the whole document buffered for the parallel statement-splitter.
     if matches!(format, "ntriples" | "n-triples") {
         let reader = open_reader(path).unwrap_or_else(|e| die(e.to_string()));
-        let mut input = CountedReader {
-            reader,
-            bytes: (cfg!(feature = "mimalloc") && single_pass).then_some(0),
-        };
-        let graph =
-            sparq_core::Graph::load_reader_parallel(&mut input, format).unwrap_or_else(|e| die(e));
-        (graph, input.bytes)
+        // Move the decoder into the producer, which joins before index construction.
+        #[cfg(test)]
+        let mut stream = post_load_tests::StreamObservation::default();
+        #[cfg(test)]
+        let reader = stream.count(reader);
+        let result = sparq_core::Graph::load_reader_parallel(reader, format);
+        #[cfg(test)]
+        post_load_tests::LAST_STREAM.set(stream);
+        result.unwrap_or_else(|e| die(e))
     } else {
         use std::io::Read;
         let mut text = String::new();
@@ -1949,19 +1903,17 @@ fn load_quiet_raw(
         );
         #[cfg(not(feature = "jsonld"))]
         let dataset = matches!(format, "nquads" | "n-quads" | "trig" | "application/trig");
-        let graph = if dataset {
-            sparq_core::Graph::load_dataset(&text, format)
+        if dataset {
+            sparq_core::Graph::load_dataset(&text, format).unwrap_or_else(|e| die(e))
         } else {
-            sparq_core::Graph::load_str(&text, format)
+            sparq_core::Graph::load_str(&text, format).unwrap_or_else(|e| die(e))
         }
-        .unwrap_or_else(|e| die(e));
-        (graph, single_pass.then_some(text.len()))
     }
 }
 
-fn load(path: &str, format: &str, passes: usize) -> sparq_core::Graph {
+fn load(path: &str, format: &str) -> sparq_core::Graph {
     let t = Instant::now();
-    let g = load_for_passes(path, format, passes);
+    let g = load_quiet(path, format);
     let secs = t.elapsed().as_secs_f64();
     let heap = g.heap_bytes();
     let dict = g.dict().heap_bytes();
@@ -2011,8 +1963,7 @@ fn cmd_memstat(args: &[String]) {
         store_profile_from_env()
     };
     let t = Instant::now();
-    let (graph, bytes) = load_quiet_raw(path, format, true);
-    let g = apply_store_profile(graph, profile, bytes);
+    let g = apply_store_profile(load_quiet_raw(path, format), profile);
     let load_s = t.elapsed().as_secs_f64();
 
     let triples = g.len().max(1);
@@ -2052,19 +2003,57 @@ fn cmd_memstat(args: &[String]) {
 #[cfg(test)]
 mod post_load_tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+    use std::thread::{current, ThreadId};
 
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum Event {
         Ready(StoreProfile),
         #[cfg(feature = "mimalloc")]
-        Collected(bool),
+        Collected,
         Sampled,
     }
 
     // Observe the real operations in order without relying on volatile RSS values.
     thread_local! {
         static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        pub(super) static LAST_STREAM: Cell<StreamObservation> = Cell::default();
+    }
+
+    #[derive(Default)]
+    pub(super) struct StreamObservation {
+        bytes: usize,
+        read_on: Option<ThreadId>,
+        dropped_on: Option<ThreadId>,
+    }
+
+    impl StreamObservation {
+        pub(super) fn count(&mut self, reader: Box<dyn Read + Send>) -> impl Read + Send + '_ {
+            CountedReader {
+                reader,
+                stream: self,
+            }
+        }
+    }
+
+    struct CountedReader<'a> {
+        reader: Box<dyn Read + Send>,
+        stream: &'a mut StreamObservation,
+    }
+
+    impl Read for CountedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.stream.read_on = Some(current().id());
+            let n = self.reader.read(buf)?;
+            self.stream.bytes += n;
+            Ok(n)
+        }
+    }
+
+    impl Drop for CountedReader<'_> {
+        fn drop(&mut self) {
+            self.stream.dropped_on = Some(current().id());
+        }
     }
 
     pub(super) fn record(event: Event) {
@@ -2083,88 +2072,82 @@ mod post_load_tests {
 
     #[cfg(feature = "mimalloc")]
     pub(super) fn mi_collect(force: bool) {
+        assert!(force);
         super::mi_collect(force);
-        record(Event::Collected(force));
+        record(Event::Collected);
+    }
+
+    #[test]
+    fn ntriples_producer_drops_decoder_before_index_build() {
+        // The loader joins the producer before building the indexes. A borrowed
+        // decoder would be dropped later on the calling thread instead.
+        let data = b"<urn:s> <urn:p> <urn:o> .\n";
+        let frame = zstd::stream::encode_all(&data[..], 1).unwrap();
+        let path = std::env::temp_dir().join(format!("sparq-drop-{}.nt.zst", std::process::id()));
+        std::fs::write(&path, frame).unwrap();
+        for format in ["ntriples", "n-triples"] {
+            let graph = load_quiet_raw(path.to_str().unwrap(), format);
+            let stream = LAST_STREAM.take();
+            assert_eq!(graph.len(), 1);
+            assert_eq!(stream.bytes, data.len());
+            assert_ne!(stream.read_on.unwrap(), current().id());
+            assert_eq!(stream.dropped_on, stream.read_on);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "mimalloc")]
     #[test]
-    fn small_raw_load_leaves_pages_available_for_the_first_query() {
-        use sparq_core::Graph;
+    fn small_buffered_loads_force_collection_before_querying() {
         use std::fmt::Write;
-        use StoreProfile::{Compressed, Raw};
+        use StoreProfile::Raw;
 
-        // Straddle the page boundary with distinct triples.
-        let mut data = String::new();
-        for i in 0..5461 {
-            writeln!(data, "<urn:s{i}> <urn:p> <urn:o> .").unwrap();
+        let mut turtle = String::from("@prefix x: <http://example.com/terms/> .\n");
+        for i in 0..5400 {
+            writeln!(turtle, "x:s{i} x:p x:t{i} .").unwrap();
         }
-        let graph = Graph::load_str(&data, "ntriples").unwrap();
-        let graph = apply_store_profile(graph, Raw, Some(data.len()));
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(false)]);
-        assert_eq!(
-            sparq_engine::count(&graph, "SELECT * { ?s ?p ?o }").unwrap(),
-            5461
-        );
-
-        apply_store_profile(graph, Compressed, Some(data.len()));
-        assert_eq!(
-            EVENTS.take(),
-            [Event::Ready(Compressed), Event::Collected(true)]
-        );
-        data.push_str("<urn:extra> <urn:p> <urn:o> .\n");
-        let graph = Graph::load_str(&data, "ntriples").unwrap();
-        apply_store_profile(graph, Raw, Some(data.len()));
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
+        let path = std::env::temp_dir().join(format!("sparq-buffered-{}.ttl", std::process::id()));
+        std::fs::write(&path, turtle).unwrap();
+        let graph = load_quiet_raw(path.to_str().unwrap(), "turtle");
+        std::fs::remove_file(path).unwrap();
+        let graph = apply_store_profile(graph, Raw);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected]);
+        assert_eq!(graph.len(), 5400);
+        let query = "SELECT ?s { ?s ?p ?o } ORDER BY ?s LIMIT 100";
+        assert_eq!(sparq_engine::query(&graph, query).unwrap().len(), 100);
 
         let quad = "<urn:s> <urn:p> <urn:o> <urn:g> .";
-        let dataset = Graph::load_dataset(quad, "nquads").unwrap();
-        apply_store_profile(dataset, Raw, Some(quad.len()));
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
-
-        apply_store_profile(Graph::new(), Raw, None);
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
+        let dataset = sparq_core::Graph::load_dataset(quad, "nquads").unwrap();
+        let dataset = apply_store_profile(dataset, Raw);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected]);
+        assert_eq!(dataset.named().len(), 1);
     }
 
-    fn check_loads(file: &str, format: &str, data: &str, _force_raw: bool) {
+    fn check_loads(file: &str, format: &str, data: &str) {
         let profile = match std::env::var("SPARQ_STORE_PROFILE").as_deref() {
             Err(std::env::VarError::NotPresent) => StoreProfile::Raw,
             Ok("compressed") => StoreProfile::Compressed,
             other => panic!("unexpected child profile {other:?}"),
         };
-        let expected = |profile, sampled| {
-            let mut events = vec![Event::Ready(profile)];
-            #[cfg(feature = "mimalloc")]
-            events.push(Event::Collected(
-                _force_raw || profile == StoreProfile::Compressed,
-            ));
-            if sampled {
-                events.push(Event::Sampled);
-            }
-            events
-        };
+        let mut expected = vec![Event::Ready(profile)];
+        #[cfg(feature = "mimalloc")]
+        expected.push(Event::Collected);
 
         let graph = load_quiet(file, format);
-        assert_eq!(
-            EVENTS.take(),
-            expected(profile, false),
-            "query load of {format}"
-        );
+        assert_eq!(EVENTS.take(), expected, "query load of {format}");
         let rows = data.lines().map(str::to_owned).collect();
         assert_eq!(diff_triples(&graph), rows);
         assert_eq!(graph.len(), rows.len());
 
         let mut args = vec![String::new(), "memstat".into(), file.into(), format.into()];
+        expected.push(Event::Sampled);
         cmd_memstat(&args);
-        assert_eq!(EVENTS.take(), expected(profile, true), "memstat");
+        assert_eq!(EVENTS.take(), expected, "memstat");
 
         args.push("compressed".into());
+        expected[0] = Event::Ready(StoreProfile::Compressed);
         cmd_memstat(&args);
-        assert_eq!(
-            EVENTS.take(),
-            expected(StoreProfile::Compressed, true),
-            "memstat with positional override"
-        );
+        assert_eq!(EVENTS.take(), expected, "memstat with positional override");
     }
 
     #[cfg(feature = "mimalloc")]
@@ -2187,15 +2170,15 @@ mod post_load_tests {
                 .collect::<Vec<_>>()
         };
         cmd_query(&args("query", &[query, "--count"]));
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(false)]);
-        for (iters, force) in [("1", false), ("2", true)] {
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected]);
+        for iters in ["1", "2"] {
             cmd_bench(&args("bench", &[&dir, iters]));
-            assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(force)]);
+            assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected]);
         }
         // Only the shared query graph loads on this thread. Each pool also
         // measures a separate fresh load on its own worker.
         cmd_scaling(&args("scaling", &[&dir, "1,2", "1"]));
-        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected(true)]);
+        assert_eq!(EVENTS.take(), [Event::Ready(Raw), Event::Collected]);
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -2209,33 +2192,34 @@ mod post_load_tests {
 
             let file = path.to_str().unwrap();
             let data = std::fs::read_to_string(file).unwrap();
-            check_loads(file, "ntriples", &data, true);
+            check_loads(file, "ntriples", &data);
 
             // All three inputs compress to a small file and yield one triple.
             // Exercise the streaming and buffered paths after decompression.
             let gzip = format!("{file}.gz");
             let line = "<urn:s> <urn:p> <urn:o> .\n";
             let long = format!("<urn:s> <urn:p> \"{}\" .\n", "x".repeat(300_000));
-            let cases = [
-                // Slightly larger than the decoded q05a fixture, still below the purge limit.
-                (line.repeat(9_000), false),
-                (line.repeat(16_384), true),
-                (long, true),
-            ];
-            for (data, force) in cases {
+            for data in [line.repeat(9_000), line.repeat(16_384), long] {
                 let mut encoder =
                     flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
                 encoder.write_all(data.as_bytes()).unwrap();
                 std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
-                #[cfg(feature = "mimalloc")]
-                if !force && std::env::var_os("SPARQ_STORE_PROFILE").is_none() {
-                    check_query_passes(&gzip);
-                }
                 for format in ["ntriples", "turtle"] {
-                    check_loads(&gzip, format, &data, force);
+                    check_loads(&gzip, format, &data);
                 }
             }
             std::fs::remove_file(gzip).unwrap();
+
+            let small = format!("{file}.small.nt");
+            std::fs::write(&small, line).unwrap();
+            for format in ["ntriples", "turtle"] {
+                check_loads(&small, format, line);
+            }
+            #[cfg(feature = "mimalloc")]
+            if std::env::var_os("SPARQ_STORE_PROFILE").is_none() {
+                check_query_passes(&small);
+            }
+            std::fs::remove_file(small).unwrap();
             return;
         }
 
@@ -2287,7 +2271,7 @@ mod post_load_tests {
                 .lines()
                 .filter_map(|line| line.strip_prefix("mode\t"))
                 .collect();
-            assert_eq!(modes, [mode, "compressed"].repeat(7));
+            assert_eq!(modes, [mode, "compressed"].repeat(9));
         }
     }
 }
@@ -2754,7 +2738,7 @@ fn cmd_query(args: &[String]) {
 
     let g = match reason_flag(args) {
         Some(profile) => load_with_reasoning(path, format, &profile),
-        None => load(path, format, 1),
+        None => load(path, format),
     };
 
     emit_query_results(&g, sparql, count_only, out_fmt);
@@ -2900,7 +2884,7 @@ fn cmd_bench(args: &[String]) {
         eprintln!("unknown mode `{mode}`; expected count | materialize | json");
         std::process::exit(2);
     }
-    let g = load(path, format, iters);
+    let g = load(path, format);
     run_query_suite(&g, dir, iters, mode, json_path.as_deref());
 }
 

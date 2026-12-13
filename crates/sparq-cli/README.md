@@ -35,10 +35,10 @@ cargo run --release -p sparq-cli -- query data.ttl turtle 'SELECT * WHERE { ?s ?
 - **`build` / `query-mmap`** — build an on-disk index once, then query it memory-mapped
   without loading the dataset into RAM.
 - **`memstat <file> <format> [compressed]`** reports graph heap and Linux post-load and peak RSS.
-  Load time includes mimalloc collection by default. Only small, single-pass raw loads without named graphs skip the forced purge.
+  Load time includes the default CLI's forced mimalloc collection, even for small raw graphs.
 - **`bench` / `bench-mmap`** run each `*.rq` in a directory N times, printing one TSV row per query.
-  With mimalloc, `bench` and `scaling` request a forced purge before repeated passes on the same in-memory graph.
-  Add `--json <path>` for catalog results (`name`, `rows`, `min_micros` across runs). Keep host-dependent timings out of commits.
+  Add `--json <path>` for the same results in the benchmark catalog format (`name`, `rows`,
+  `min_micros` across runs). Timings depend on the host. Keep them out of commits.
 - **`dump <file> <in-fmt> <out-fmt>`** — re-serialize to stdout: `turtle[-pretty]` / `trig[-pretty]` /
   `nquads` / `ntriples` / `jsonld[-expanded|-flattened|-compacted]` / `jsonld-pretty…`; `jsonld-compact[-pretty]`
   runs full W3C JSON-LD 1.1 Compaction against `--context <ctx.jsonld>`. The matrix is the `serialize-rdf`
