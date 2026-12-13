@@ -114,6 +114,12 @@ non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
 The anonymous holder-binding and pseudonym extensions are outside this profile.
 
+Both selective suites use RDFC-1.0 Appendix A identifiers when assigning
+blank-node pseudonyms and building the proof map for the disclosed graph.
+Verifiers recompute the identifiers from the disclosed RDF, escaping U+FFFE
+and U+FFFF in literals. The disclosed document and its commitment keep their
+existing encoding.
+
 Both suites issue and derive with `/issuer`. This includes the issuer's entire
 tree of nested blank nodes. Expanded RDF loses the origin of shared properties,
 so the issuer and its descendants must have a single incoming edge when they

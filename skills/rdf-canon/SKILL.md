@@ -88,6 +88,11 @@ default RDFC work limit. Appendix A escapes U+FFFE and U+FFFF in literal values
 during both blank-node hashing and final serialization. Keep the existing
 quad APIs when reproducing commitments made with the original encoding.
 
+For `ecdsa-sd-2023` and `bbs-2023`, place the credential triples in the default
+graph and call `sparq_canon::issue_quads_appendix_a_with::<sha2::Sha256>(&quads)?`.
+The map pairs input blank-node labels with `c14nN` identifiers, both without
+the `_:` prefix. Compute a fresh map for each disclosed subset.
+
 ### Text in, text out (`canonicalize_nquads`)
 
 Use `canonicalize_nquads_bounded(input, &limits)` to apply SHA-256 and

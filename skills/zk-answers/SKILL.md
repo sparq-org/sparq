@@ -80,6 +80,9 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `base.derive_bbs(&digest, select)` and verify with
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
+- Both adapters compute the proof map using Appendix A identifiers for the
+  disclosed graph. Pass the disclosed triples directly to the verifier. It
+  recomputes the identifiers independently of the document's blank-node labels.
 - Both selective suites issue and derive with `/issuer`. Nested issuer blank
   nodes are mandatory. Use a tree with no shared property-bearing nodes and
   only leaf IRIs below the issuer. Verification uses the issuer-authenticated

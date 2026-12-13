@@ -33,9 +33,9 @@ let map = sparq_canon::issued_identifiers(&[q]).unwrap();  // issuer map
   `digest_quads_with::<D>` hashes those bytes. `issued_identifiers`/`issue_quads` return the blank-node map.
 - **Data Integrity** — `canonicalize_quads_appendix_a_with::<D>(&quads, Some(&limits))`
   uses Appendix A for blank-node hashing and output. Pass `None` for the default RDFC work limit.
-- **Single-graph API** — `canonicalize_triples` / `canonicalize_graph_content`
-  return a `CanonicalGraph` (sorted canonical N-Quads lines + re-parsed canonical triples) — what the ZK
-  per-graph commitment pipeline consumes (`leaf_index = line index`).
+  `issue_quads_appendix_a_with::<sha2::Sha256>` returns the identifier map for selective disclosure.
+- **Single-graph API** — `canonicalize_triples` / `canonicalize_graph_content` return a `CanonicalGraph`
+  with sorted N-Quads and parsed triples in commitment order (`leaf_index = line index`).
 - **Explicit work bounds** — `canonicalize_quads_bounded_with`, `issue_quads_bounded_with` and `issue_quads_bounded_ordered_with` add `CanonicalizationLimits` (quads, input/output bytes, HNDQ calls, total permutation candidates); exhaustion rejects.
   The ordered issuer returns a `BTreeMap`; on zkVM, work maps and sets are ordered and the dataset adapter uses lexical keys.
 - **Fail-closed on poison graphs** — RDFC-1.0's pathological blow-ups hit the HNDQ call-limit guard

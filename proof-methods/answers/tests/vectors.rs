@@ -316,3 +316,182 @@ fn both_rdfc_issuers_sign_escaped_bytes_for_v5() {
         auth::dataset_commitment(&dataset, &policy).unwrap();
     }
 }
+
+// The two HMAC-SHA-256 identifiers for c14n0 and c14n1 with a zero test key,
+// calculated independently. Their lexical ranks give BBS labels b1 and b0.
+const HMAC_IDS: [&str; 2] = [
+    "uwwvlFDP5KbFJb4FLMF35iFGKuE2-9oxjBCNgkB6yr6M",
+    "urxdf30xaFXGc6yGN9Q1lMvpeSVo6Hc-0ZXSvzPCwfWU",
+];
+
+// Sign literal, sorted messages without calling either selective adapter.
+fn signed_label_fixture(
+    suite: SdCryptosuite,
+    literal: &str,
+    x: usize,
+) -> (BaseCredential, Vec<u8>) {
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+    use sha2::{Digest, Sha256};
+    use sparq_zkrdf::bbs;
+
+    const MANDATORY: &str = concat!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:i> .\n",
+    );
+    let ec = SigningKey::from_slice(&[3; 32]).unwrap();
+    let scoped = SigningKey::from_slice(&[5; 32]).unwrap();
+    let bbs = bbs::SecretKey::generate();
+    let is_bbs = suite == SdCryptosuite::Bbs2023;
+    let labels = if is_bbs { ["b1", "b0"] } else { HMAC_IDS };
+    let issuer_pk = if is_bbs {
+        bbs.public_key().to_bytes().to_vec()
+    } else {
+        ec.verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec()
+    };
+    let config = sparq_vc::ProofConfig::new("urn:key")
+        .to_triples(suite.token())
+        .unwrap();
+    let config = sparq_canon::canonicalize_triples(&config)
+        .unwrap()
+        .to_nquads();
+    let claims = |a: &str, b: &str| {
+        [
+            format!("<urn:vc> <urn:claim> _:{a} .\n"),
+            format!("<urn:vc> <urn:claim> _:{b} .\n"),
+            format!("_:{a} <urn:p> \"1\" .\n"),
+            format!("_:{b} <urn:p> \"{literal}\" .\n"),
+        ]
+    };
+    let doc = parse(&format!("{MANDATORY}{}", claims("x", "y").concat()));
+    let mut lines = claims(labels[x], labels[1 - x]);
+    lines.sort();
+    let hmac = Value::Bytes(vec![0; 32]);
+    let pointers = Value::Array(vec!["/issuer".into()]);
+    let mut header = Sha256::digest(&config).to_vec();
+    let mut base = vec![0xd9, 0x5d, if is_bbs { 2 } else { 0 }];
+    let parts = if is_bbs {
+        header.extend(Sha256::digest(MANDATORY));
+        let messages = lines.each_ref().map(|line| line.as_bytes());
+        let sig = bbs::sign(&bbs, &header, &messages).unwrap();
+        [
+            Value::Bytes(sig.to_vec()),
+            Value::Bytes(header),
+            Value::Bytes(issuer_pk.clone()),
+            hmac,
+            pointers,
+        ]
+    } else {
+        let sign = |key: &SigningKey, data: &[u8]| {
+            let sig: Signature = key.sign(data);
+            Value::Bytes(sig.to_bytes().to_vec())
+        };
+        let mut pk = vec![0x80, 0x24];
+        pk.extend(scoped.verifying_key().to_encoded_point(true).as_bytes());
+        header.extend(&pk);
+        header.extend(Sha256::digest(MANDATORY));
+        let signatures = lines
+            .iter()
+            .map(|line| sign(&scoped, line.as_bytes()))
+            .collect();
+        [
+            sign(&ec, &header),
+            Value::Bytes(pk),
+            hmac,
+            Value::Array(signatures),
+            pointers,
+        ]
+    };
+    ciborium::into_writer(&parts, &mut base).unwrap();
+    let credential = BaseCredential {
+        document: doc,
+        verification_method: "urn:key".into(),
+        created: None,
+        proof_value: format!("u{}", URL_SAFE_NO_PAD.encode(base)),
+    };
+    (credential, issuer_pk)
+}
+
+fn appendix_a_disclosures(suite: SdCryptosuite) {
+    let bbs = sparq_zk_answers::sd::Bbs2023 {
+        presentation_header: b"request",
+    };
+    let is_bbs = suite == SdCryptosuite::Bbs2023;
+    let verifier: &dyn SelectiveDisclosureVerifier = if is_bbs { &bbs } else { &EcdsaSd2023 };
+    let values = if is_bbs {
+        [Value::from(1), Value::from(0)]
+    } else {
+        HMAC_IDS.map(|id| Value::Bytes(URL_SAFE_NO_PAD.decode(&id[1..]).unwrap()))
+    };
+    // Independently sorted SHA-256 first-degree hashes put x ("1") before
+    // either escaped literal, but after "0". Never ask the adapter for this order.
+    for (literal, x) in [("0", 1), ("\\uFFFE", 0), ("\\uFFFF", 0)] {
+        let (credential, issuer_pk) = signed_label_fixture(suite, literal, x);
+        // Revealing x alone also tests the original pseudonym assignment:
+        // x must keep its signed label even when its disclosure index changes.
+        for both in [true, false] {
+            let select = |t: &Triple| {
+                both || t.subject.to_string() == "_:x" || t.object.to_string() == "_:x"
+            };
+            let derived = if is_bbs {
+                credential
+                    .derive_bbs(bbs.presentation_header, select)
+                    .unwrap()
+            } else {
+                credential.derive(select).unwrap()
+            };
+            let proof = &derived.signature;
+            let parts: Vec<Value> = ciborium::from_reader(&proof[3..]).unwrap();
+            let slot = if is_bbs { 1 } else { 3 };
+            let mut expected = if both {
+                vec![(0.into(), values[0].clone()), (1.into(), values[1].clone())]
+            } else {
+                vec![(0.into(), values[x].clone())]
+            };
+            assert_eq!(parts[slot], Value::Map(expected.clone()), "{literal}");
+            let doc = parse(&derived.document);
+            let config = parse(&derived.proof_config);
+            let check = |disclosed: &[Triple], bytes: &[u8]| {
+                verifier.verify_derived_proof(&SdPresentation {
+                    suite,
+                    disclosed_credential: disclosed,
+                    proof_config: &config,
+                    derived_proof_value: bytes,
+                    issuer_pk: &issuer_pk,
+                })
+            };
+            check(&doc, proof).unwrap();
+            if both {
+                // Repeat a statement and use the original input labels and order.
+                let mut repeated = credential.document.clone();
+                repeated.push(repeated.last().unwrap().clone());
+                check(&repeated, proof).unwrap();
+                let altered = |map: Vec<(Value, Value)>| {
+                    let mut parts = parts.clone();
+                    parts[slot] = Value::Map(map);
+                    let mut bytes = proof[..3].to_vec();
+                    ciborium::into_writer(&parts, &mut bytes).unwrap();
+                    check(&doc, &bytes)
+                };
+                let mut swapped = expected.clone();
+                swapped[0].1 = values[1].clone();
+                swapped[1].1 = values[0].clone();
+                assert!(altered(swapped).is_err(), "{literal}");
+                expected[1].0 = 2.into();
+                assert!(altered(expected).is_err(), "unknown disclosure identifier");
+            }
+        }
+    }
+}
+
+#[test]
+fn ecdsa_sd_uses_appendix_a_identifiers() {
+    appendix_a_disclosures(SdCryptosuite::EcdsaSd2023);
+}
+
+#[test]
+fn bbs_uses_appendix_a_identifiers() {
+    appendix_a_disclosures(SdCryptosuite::Bbs2023);
+}

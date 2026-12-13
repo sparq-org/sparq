@@ -186,21 +186,19 @@ fn verify(p: &SdPresentation<'_>, presentation_header: &[u8]) -> Outcome<()> {
     if extra % 32 != 0 {
         return Err(INVALID);
     }
-    let doc = sparq_canon::canonicalize_triples(p.disclosed_credential)
-        .map_err(|_| INVALID)?
-        .triples;
-    let labels = expand_map(&doc, &map, index)?;
-    let required = indices(&required, doc.len())?;
-    let total = doc.len() - required.len() + extra / 32;
+    let lines = disclosed_lines(p.disclosed_credential, &map, |v| {
+        Ok(format!("b{}", index(v)?))
+    })?;
+    let required = indices(&required, lines.len())?;
+    let total = lines.len() - required.len() + extra / 32;
     let selected = indices(&selected, total)?;
-    if selected.len() != doc.len() - required.len() {
+    if selected.len() != lines.len() - required.len() {
         return Err(INVALID);
     }
-    let sorted = rows(&doc, &labels)?;
     let mut mandatory_lines = String::new();
     let mut messages = vec![None; total];
     let mut disclosed = selected.into_iter();
-    for (i, (line, _)) in sorted.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         if required.binary_search(&i).is_ok() {
             mandatory_lines.push_str(line);
         } else {

@@ -17,7 +17,7 @@ use p256::ecdsa::{
 use sha2::{Digest as _, Sha256};
 use sparq_vc::ecdsa::compressed_p256_key;
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, SelectiveDisclosureVerifier};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub const SUITE: &str = "ecdsa-sd-2023";
 const BASE: &[u8] = &[0xd9, 0x5d, 0x00];
@@ -34,7 +34,12 @@ pub struct BaseCredential {
 }
 
 fn canonical_ids(doc: &[Triple]) -> Outcome<HashMap<String, String>> {
-    sparq_canon::issue_triples(doc).map_err(|_| Rejection::Credential)
+    let quads: Vec<_> = doc
+        .iter()
+        .cloned()
+        .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+        .collect();
+    sparq_canon::issue_quads_appendix_a_with::<Sha256>(&quads).map_err(|_| Rejection::Credential)
 }
 
 type Labels = HashMap<String, Digest>;
@@ -64,16 +69,20 @@ fn ordered_with(
 ) -> Outcome<Vec<(String, &Triple)>> {
     let mut rows = Vec::new();
     for triple in doc {
-        let t = relabel(triple, |node| {
-            BlankNode::new(label(node.as_str())?).map_err(|_| INVALID)
-        })?;
-        rows.push((format!("{t} .\n"), triple));
+        rows.push((labeled_line(triple, &label)?, triple));
     }
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     if rows.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return Err(INVALID);
     }
     Ok(rows)
+}
+
+fn labeled_line(triple: &Triple, label: impl Fn(&str) -> Outcome<String>) -> Outcome<String> {
+    let t = relabel(triple, |node| {
+        BlankNode::new(label(node.as_str())?).map_err(|_| INVALID)
+    })?;
+    Ok(format!("{t} .\n"))
 }
 
 fn mandatory(doc: &[Triple]) -> Outcome<impl Fn(&Triple) -> bool + use<>> {
@@ -159,23 +168,32 @@ fn compressed_map(doc: &[Triple], value: impl Fn(&str) -> Outcome<Cbor>) -> Outc
     ))
 }
 
-fn expand_map<T: Copy + Eq + std::hash::Hash>(
+fn disclosed_lines(
     doc: &[Triple],
     map: &Cbor,
-    value: impl Fn(&Cbor) -> Outcome<T>,
-) -> Outcome<HashMap<String, T>> {
+    value: impl Fn(&Cbor) -> Outcome<String>,
+) -> Outcome<BTreeSet<String>> {
+    let ids = canonical_ids(doc)?;
+    let entries = map.as_map().ok_or(INVALID)?;
+    if entries.len() != ids.len() {
+        return Err(INVALID);
+    }
     let mut labels = HashMap::new();
     let mut unique = HashSet::new();
-    for (k, v) in map.as_map().ok_or(INVALID)? {
+    for (k, v) in entries {
         let label = value(v)?;
-        if !unique.insert(label) || labels.insert(format!("c14n{}", index(k)?), label).is_some() {
+        let id = format!("c14n{}", index(k)?);
+        if !unique.insert(label.clone()) || labels.insert(id, label).is_some() {
             return Err(INVALID);
         }
     }
-    if labels.len() != canonical_ids(doc)?.len() {
-        return Err(INVALID);
-    }
-    Ok(labels)
+    // Apply the proof map to Appendix A identifiers. The signed statements
+    // form a sorted RDF set even when the input repeats a triple.
+    let label = |name: &str| {
+        let id = ids.get(name).ok_or(INVALID)?;
+        labels.get(id).cloned().ok_or(INVALID)
+    };
+    doc.iter().map(|t| labeled_line(t, label)).collect()
 }
 
 fn derived(
@@ -379,22 +397,16 @@ fn verify_derived(p: &SdPresentation<'_>) -> Outcome<()> {
     let [base, public, sigs, map, indexes] = components(p.derived_proof_value, DERIVED)?;
     let (public, scoped) = scoped_key(&public)?;
     let issuer = compressed_p256_key(p.issuer_pk).map_err(|_| INVALID)?;
-    let doc = sparq_canon::canonicalize_triples(p.disclosed_credential)
-        .map_err(|_| INVALID)?
-        .triples;
-    let labels: Labels = expand_map(&doc, &map, |v| {
-        v.as_bytes()
-            .ok_or(INVALID)?
-            .as_slice()
-            .try_into()
-            .map_err(|_| INVALID)
+    let lines = disclosed_lines(p.disclosed_credential, &map, |v| {
+        let digest = v.as_bytes().filter(|b| b.len() == 32).ok_or(INVALID)?;
+        Ok(multibase(digest))
     })?;
-    let indexes = indices(&indexes, doc.len())?;
+    let indexes = indices(&indexes, lines.len())?;
     let mut sigs = sigs.as_array().ok_or(INVALID)?.iter();
     // A derived proof can include mandatory pointers beyond /issuer.
     // The issuer signature authenticates the lines selected by the indexes.
     let mut mandatory = String::new();
-    for (i, (line, _)) in ordered(&doc, &labels)?.iter().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         if indexes.binary_search(&i).is_ok() {
             mandatory.push_str(line);
         } else {
