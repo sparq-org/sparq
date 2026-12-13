@@ -37,7 +37,10 @@ impl Key {
     fn multikey(&self) -> Outcome<String> {
         let (prefix, bytes): ([u8; 2], &[u8]) = match self {
             Self::Ed25519(pk) | Self::Ed25519Merkle(pk) => ([0xed, 1], pk),
-            Self::P256(pk) | Self::P256Rdfc(pk) => ([0x80, 0x24], pk),
+            Self::P256(pk) | Self::P256Rdfc(pk) => {
+                sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
+                ([0x80, 0x24], pk)
+            }
             Self::Bbs(pk) | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);

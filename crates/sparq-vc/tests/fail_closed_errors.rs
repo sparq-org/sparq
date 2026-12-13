@@ -156,3 +156,26 @@ fn ecdsa_requires_the_suite_and_the_complete_hash_pair() {
         );
     }
 }
+
+#[test]
+fn compressed_p256_key_distinguishes_encodings_of_the_same_point() {
+    use p256::ecdsa::VerifyingKey;
+    use sparq_vc::ecdsa::{compressed_p256_key, p256_key, Error};
+
+    let mut bytes =
+        hex::decode("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6").unwrap();
+    let key = compressed_p256_key(&bytes).unwrap();
+    let uncompressed = key.to_encoded_point(false);
+    assert_eq!(p256_key(uncompressed.as_bytes()).unwrap(), key);
+    assert_eq!(
+        compressed_p256_key(uncompressed.as_bytes()),
+        Err(Error::MalformedPublicKey)
+    );
+    bytes[0] = 5;
+    assert_eq!(VerifyingKey::from_sec1_bytes(&bytes).unwrap(), key);
+    assert_eq!(compressed_p256_key(&bytes), Err(Error::MalformedPublicKey));
+    assert_eq!(p256_key(&bytes), Err(Error::MalformedPublicKey));
+    bytes[0] = 2;
+    bytes[1..].fill(0xff);
+    assert_eq!(compressed_p256_key(&bytes), Err(Error::MalformedPublicKey));
+}

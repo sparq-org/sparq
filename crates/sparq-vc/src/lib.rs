@@ -139,7 +139,7 @@ pub use proof_options::{ProofOptionError, SUPPORTED_PURPOSE_TERMS};
 #[cfg(feature = "vc-api")]
 pub use suite::api;
 pub use suite::{
-    sign, sign_graph, verify, verify_ecdsa, verify_ecdsa_hash_data, verify_graph,
+    rdfc_hash_data, sign, sign_graph, verify, verify_ecdsa, verify_ecdsa_hash_data, verify_graph,
     DataIntegrityProof, ProofConfig, SigningKey, VcError, VerifiedProof, VerifyingKey, CRYPTOSUITE,
     ECDSA_RDFC_2019, PROOF_TYPE,
 };

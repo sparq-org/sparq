@@ -303,12 +303,28 @@ fn p256_policy_requires_a_compressed_key_and_hidden_signatures() {
     let journal = auth::evaluate(&witness).unwrap();
     assert_eq!(journal.result, Expect::Ask(true).result());
     assert!(journal.signed_messages.is_empty());
-    let mut changed = witness.clone();
-    changed.request.policy.signature_mode = auth::SignatureMode::Revealed;
-    assert!(auth::evaluate(&changed).is_err());
-    let mut changed = witness.clone();
-    changed.request.policy.authorization[0].public_key.pop();
-    assert!(auth::evaluate(&changed).is_err());
+    let mut revealed = witness.clone();
+    revealed.request.policy.signature_mode = auth::SignatureMode::Revealed;
+    revealed.dataset.credentials[0].signature.clear();
+    let mode_error = sparq_proved_evaluator_model::Rejected("P-256 requires hidden signature mode");
+    assert_eq!(
+        auth::validate_request(&revealed.request),
+        Err(mode_error.clone())
+    );
+    assert_eq!(auth::evaluate(&revealed).unwrap_err(), mode_error);
+
+    for (label, bytes) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes;
+        assert_eq!(
+            auth::validate_request(&changed.request),
+            Err(sparq_proved_evaluator_model::Rejected(
+                "P-256 key must be compressed SEC1"
+            )),
+            "{label}"
+        );
+        assert!(auth::dataset_commitment(&changed.dataset, &changed.request.policy).is_err());
+    }
     let mut changed = witness.clone();
     changed.request.policy.authorization[0].public_key[0] ^= 1;
     assert!(auth::evaluate(&changed).is_err());

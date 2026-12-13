@@ -73,10 +73,14 @@ evidence hooks on the trait alone do not implement the protocol checks.
 - `SelectiveDisclosureBbs` reads `Wallet::bbs`. Use
   `sd::issue_bbs(&triples, method, None, &secret)?` with a
   `sparq_zkrdf::bbs::SecretKey` and trust `Key::Bbs2023(secret.public_key())`.
-  This baseline profile uses `/issuer`. For direct use, call
+  For direct use, call
   `base.derive_bbs(&digest, select)` and verify with
   `sd::Bbs2023 { presentation_header: &digest }` and the independently
   authorized compressed G2 key. Obtain the digest from the stored request.
+- Both selective suites issue and derive with `/issuer`. Nested issuer blank
+  nodes are mandatory. Use a tree with no shared property-bearing nodes and
+  only leaf IRIs below the issuer. Verification uses the issuer-authenticated
+  mandatory indexes, which can include other statements.
 - `ZkRdf` requires its own BBS term slots by construction and reads `Wallet::zkrdf`. Use [`sparq_zkrdf::issue`](../zkrdf/SKILL.md)
   for ground N-Triples. Pin each issuer's validated G2 key with `Key::Bbs`,
   offer `ZkRdf.declaration()` and allow `Mode::Disclosed`. Use the same

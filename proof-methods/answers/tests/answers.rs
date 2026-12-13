@@ -893,3 +893,29 @@ fn bbs_disclosure_binds_the_original_request_inside_the_proof() {
         Err(Rejection::Credential)
     );
 }
+
+#[test]
+fn both_p256_request_variants_require_valid_compressed_multikeys() {
+    let (_, keys) = bank();
+    let valid = request(POSITIVE, &keys, &DISCLOSURE_METHODS);
+    valid.digest().unwrap();
+    for rdfc in [false, true] {
+        for tag in [5, 2] {
+            let mut req = valid.clone();
+            let pk = req
+                .keys
+                .iter_mut()
+                .find_map(|issuer| match &mut issuer.key {
+                    Key::P256Rdfc(pk) if rdfc => Some(pk),
+                    Key::P256(pk) if !rdfc => Some(pk),
+                    _ => None,
+                })
+                .unwrap();
+            pk[0] = tag;
+            if tag == 2 {
+                pk[1..].fill(0xff);
+            }
+            assert_eq!(req.digest(), Err(Rejection::Issuer));
+        }
+    }
+}

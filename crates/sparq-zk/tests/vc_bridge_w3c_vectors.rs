@@ -701,3 +701,58 @@ fn ecdsa_cross_profile_key_and_signature_fail_closed() {
         );
     }
 }
+
+/// The alumni vector has no document blank nodes. Here the first-degree hashes
+/// reverse order between SHA-384 and SHA-256. Sign literal canonical bytes,
+/// independently of either implementation's RDFC and hashData helpers.
+#[test]
+fn p384_uses_sha384_for_blank_node_labels_in_both_verifiers() {
+    use p384::ecdsa::{signature::Signer, Signature, SigningKey};
+    use sparq_vc::{verify_ecdsa, DataIntegrityProof, ProofConfig, ECDSA_RDFC_2019, PROOF_TYPE};
+
+    let credential = triples("_:x <urn:p> \"0\" .\n_:y <urn:p> \"2\" .\n");
+    let config = ProofConfig::new("urn:key:test");
+    let cfg = config.to_triples(ECDSA_RDFC_2019).unwrap();
+    let config_nq = concat!(
+        "_:c14n0 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://w3id.org/security#DataIntegrityProof> .\n",
+        "_:c14n0 <https://w3id.org/security#cryptosuite> \"ecdsa-rdfc-2019\"^^<https://w3id.org/security#cryptosuiteString> .\n",
+        "_:c14n0 <https://w3id.org/security#proofPurpose> <https://w3id.org/security#assertionMethod> .\n",
+        "_:c14n0 <https://w3id.org/security#verificationMethod> <urn:key:test> .\n",
+    );
+    let sk = SigningKey::from_slice(&[37; 48]).unwrap();
+    let pk = sk.verifying_key().to_encoded_point(true);
+    for (doc_nq, expected) in [
+        ("_:c14n0 <urn:p> \"2\" .\n_:c14n1 <urn:p> \"0\" .\n", true),
+        ("_:c14n0 <urn:p> \"0\" .\n_:c14n1 <urn:p> \"2\" .\n", false),
+    ] {
+        let data = [Sha384::digest(config_nq), Sha384::digest(doc_nq)].concat();
+        assert_eq!(
+            sparq_vc::rdfc_hash_data::<Sha384>(&credential, &cfg).unwrap() == data,
+            expected
+        );
+        let sig: Signature = sk.sign(&data);
+        let signature = sig.to_bytes();
+        let proof = DataIntegrityProof {
+            proof_type: PROOF_TYPE.into(),
+            cryptosuite: ECDSA_RDFC_2019.into(),
+            config: config.clone(),
+            proof_value: format!("z{}", bs58::encode(signature).into_string()),
+        };
+        let library = verify_ecdsa(&credential, &proof, pk.as_bytes());
+        let bridge = verify_source_proof(
+            &credential,
+            &cfg,
+            VcCryptosuite::EcdsaRdfc2019,
+            pk.as_bytes(),
+            &signature,
+        );
+        assert_eq!((library.is_ok(), bridge.is_ok()), (expected, expected));
+        assert_eq!(
+            hash_data_from_triples_sha384(&credential, &cfg)
+                .unwrap()
+                .as_slice()
+                == data,
+            expected
+        );
+    }
+}

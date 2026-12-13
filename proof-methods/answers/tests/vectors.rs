@@ -184,3 +184,80 @@ fn published_bbs_baseline_disclosures_and_base_proof() {
         .unwrap();
     verify(&derived.document, &derived.signature).unwrap();
 }
+
+#[test]
+fn issuer_pointer_includes_nested_blank_nodes_in_both_suites() {
+    use sparq_zk_answers::sd::{Bbs2023, issue, issue_bbs};
+    let doc = parse(concat!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:i> .\n",
+        "<urn:vc> <urn:private> \"omit\" .\n",
+        "_:region <urn:name> \"England\" .\n",
+        "_:address <urn:city> \"London\" .\n",
+        "_:address <urn:region> _:region .\n",
+        "<urn:i> <urn:address> _:address .\n",
+    ));
+    let issuer = p256::ecdsa::SigningKey::from_slice(&[7; 32]).unwrap();
+    let bbs = sparq_zkrdf::bbs::SecretKey::generate();
+    let mut ec_base = issue(&doc, "urn:key", None, &issuer).unwrap();
+    let mut bbs_base = issue_bbs(&doc, "urn:key", None, &bbs).unwrap();
+    let ec_derived = ec_base.derive(|_| false).unwrap();
+    let bbs_derived = bbs_base.derive_bbs(b"request", |_| false).unwrap();
+    assert_eq!(ec_derived.document, bbs_derived.document);
+    assert!(ec_derived.document.contains("London"));
+    assert!(ec_derived.document.contains("England"));
+    assert!(!ec_derived.document.contains("omit"));
+    let issuer_pk = issuer.verifying_key().to_encoded_point(true);
+    for document in [
+        ec_derived.document.clone(),
+        ec_derived.document.replace("London", "Paris"),
+    ] {
+        let expected = document == ec_derived.document;
+        let disclosed = parse(&document);
+        let ec = SdPresentation {
+            suite: SdCryptosuite::EcdsaSd2023,
+            disclosed_credential: &disclosed,
+            proof_config: &parse(&ec_derived.proof_config),
+            derived_proof_value: &ec_derived.signature,
+            issuer_pk: issuer_pk.as_bytes(),
+        };
+        assert_eq!(EcdsaSd2023.verify_derived_proof(&ec).is_ok(), expected);
+        let bbs_proof = SdPresentation {
+            suite: SdCryptosuite::Bbs2023,
+            disclosed_credential: &disclosed,
+            proof_config: &parse(&bbs_derived.proof_config),
+            derived_proof_value: &bbs_derived.signature,
+            issuer_pk: &bbs.public_key().to_bytes(),
+        };
+        let verifier = Bbs2023 {
+            presentation_header: b"request",
+        };
+        assert_eq!(verifier.verify_derived_proof(&bbs_proof).is_ok(), expected);
+    }
+    // Shared subjects, cycles and described IRI descendants lose pointer
+    // boundaries on expansion. Reject these before calculating either proof.
+    use sparq_zk_answers::Rejection::Credential;
+    for extra in [
+        "<urn:vc> <urn:other> _:address .\n",
+        "_:region <urn:cycle> _:address .\n",
+        "_:address <urn:country> <urn:uk> .\n<urn:uk> <urn:name> \"UK\" .\n",
+    ] {
+        let mut ambiguous = doc.clone();
+        ambiguous.extend(parse(extra));
+        assert!(matches!(
+            issue(&ambiguous, "urn:key", None, &issuer),
+            Err(Credential)
+        ));
+        assert!(matches!(
+            issue_bbs(&ambiguous, "urn:key", None, &bbs),
+            Err(Credential)
+        ));
+        ec_base.document = ambiguous.clone();
+        bbs_base.document = ambiguous;
+        assert!(matches!(ec_base.derive(|_| false), Err(Credential)));
+        assert!(matches!(
+            bbs_base.derive_bbs(b"request", |_| false),
+            Err(Credential)
+        ));
+    }
+}

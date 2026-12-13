@@ -427,13 +427,10 @@ fn checked_table(policy: &Policy) -> Result<Vec<Entry<'_>>, Rejected> {
             }
         }
         let key = match policy.cryptosuite {
-            Cryptosuite::EcdsaRdfc2019 => {
-                if entry.public_key.len() != 33 {
-                    return Err(Rejected("P-256 key must be compressed SEC1"));
-                }
-                IssuerKey::P256(ecdsa::p256_key(&entry.public_key)
-                    .map_err(|_| Rejected("invalid P-256 key"))?)
-            }
+            Cryptosuite::EcdsaRdfc2019 => IssuerKey::P256(
+                ecdsa::compressed_p256_key(&entry.public_key)
+                    .map_err(|_| Rejected("P-256 key must be compressed SEC1"))?,
+            ),
             Cryptosuite::EddsaRdfc2022 | Cryptosuite::EddsaSha256Merkle2026 => {
                 let bytes = entry.public_key.as_slice().try_into()
                     .map_err(|_| Rejected("Ed25519 key must be 32 bytes"))?;

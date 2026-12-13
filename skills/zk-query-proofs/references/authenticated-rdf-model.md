@@ -25,11 +25,14 @@ encodings and APIs unchanged. It enables `graph-results` and an optional exact
 
 `Request` binds the V3 query, `v3::Policy` (as `Policy::evaluation`), a
 `DatasetAuthority` and a nonce. It also binds a verifier-owned table of 1–16
-`AuthorizedKey { issuer, verification_method, public_key }` entries and the fixed
-`Cryptosuite::EddsaRdfc2022` and `Mapping::ScopedCanonicalUnion` profile.
-`Policy::new(table)` builds the fixed profile with default V3 capacities. Table
-IRIs must be absolute and at most 512 bytes. Verification methods must be unique,
-and keys must decompress and must not have small order.
+`AuthorizedKey { issuer, verification_method, public_key }` entries. `Policy::new(table)`
+defaults to `Cryptosuite::EddsaRdfc2022`, hidden signatures and default V3 capacities.
+The mapping is `Mapping::ScopedCanonicalUnion`. Use `Policy::with_cryptosuite`
+to select `EcdsaRdfc2019` (hidden P-256) or `EddsaSha256Merkle2026` for the
+whole table. The [VCQ adapter](vcq-authenticated-rdf-adapter.md#policy-binding)
+accepts only hidden Ed25519 RDFC with listed keys. Table IRIs must be absolute
+and at most 512 bytes. Verification methods must be unique. Ed25519 points
+must decompress and must not have small order.
 
 `Witness` holds only `PrivateCredentials`: 1–4 `SignedCredential { document,
 proof_config, signature }` values and a salt. It has no separately supplied query
@@ -38,9 +41,9 @@ dataset. Byte and statement bounds (`MAX_*` constants) reject before parsing.
 encoding of a whole witness; the model's own checks never read it.
 
 For each credential, the model parses both N-Quads inputs. It admits only the
-default graph and rejects triple terms and directional literals. It then
-canonicalizes both inputs with bounded RDFC-1.0/SHA-256 and reads every check from
-those exact canonical bytes:
+default graph and rejects triple terms and directional literals. The RDFC suites
+canonicalize both inputs with bounded RDFC-1.0/SHA-256. The Merkle suite
+canonicalizes the proof configuration and checks the document in leaf order.
 
 - **Proof configuration.** One proof node carries exactly:
   - `rdf:type sec:DataIntegrityProof`;
@@ -130,7 +133,7 @@ cargo test --locked --manifest-path zk/sparql-evaluator/Cargo.toml \
   -p sparq-proved-evaluator-model --features authenticated-rdf --lib authenticated_rdf
 ```
 
-The committed detached lock includes `ed25519-dalek`. A native model validation
+The committed detached lock includes `ed25519-dalek` and `p256`. A native model validation
 at source `8322a6ff` passed 115 tests with `authenticated-rdf`; its
 default-feature (4) and `graph-results` (101) counts overlap those and are not
 additive. It is separate from the `42d13fed` guest gate counts in the

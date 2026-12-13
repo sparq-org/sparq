@@ -96,8 +96,11 @@ and issuer authorization as for Ed25519. `ProofConfig::to_triples(suite)`
 validates the options and builds their unsigned RDF. For bridges which already
 validated and hashed both graphs, `verify_ecdsa_hash_data` accepts SEC1 bytes,
 configuration hash followed by document hash, and the raw signature.
-`ecdsa::p256_key` and `ecdsa::verify_p256` let the V5 evaluator reuse a parsed
-key. The answer methods use compressed P-256 only.
+Use `rdfc_hash_data::<sha2::Sha384>(&triples, &config_triples)?` for P-384
+or `Sha256` for P-256. The digest selects both RDFC blank-node labeling and
+the hashes over canonical bytes. `ecdsa::p256_key` accepts raw compressed
+or uncompressed SEC1. For Multikey payloads and the answer methods, use
+`ecdsa::compressed_p256_key` (prefix `02` or `03`) before `ecdsa::verify_p256`.
 
 ## Signing a stored graph / store
 

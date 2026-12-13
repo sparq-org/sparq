@@ -388,6 +388,11 @@ fn actual_authrdf_guest_checks_p256_inside_the_image() {
     assert_eq!(journal, auth::evaluate(&witness).unwrap());
     assert_eq!(journal.result, Expect::Ask(true).result());
     assert!(journal.signed_messages.is_empty());
+    for (label, bytes_for_key) in fixture::other_p256_encodings() {
+        let mut changed = witness.clone();
+        changed.request.policy.authorization[0].public_key = bytes_for_key;
+        rejected(&bytes(&words(&changed)), artifact, AUTH_ABORT, label);
+    }
     let mut altered = witness.clone();
     altered.dataset.credentials[0].document = fixture::W3C_DOCUMENT.replace("School", "College");
     let mut forged = witness.clone();

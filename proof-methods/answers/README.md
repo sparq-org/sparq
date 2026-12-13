@@ -88,6 +88,8 @@ are RDF term strings or null. Backend admission and capacity limits also apply.
 ### Full and selective disclosure
 
 These methods authenticate each credential before local evaluation.
+P-256 issuer and proof-scoped keys must be valid compressed SEC1 points
+with prefix `02` or `03`.
 They merge claims into the default graph with separate blank-node scopes and
 assign each credential a fresh graph name. Only the method populates
 `vcq:verifiedIssuers` with one `vcq:verifiedIssuer` edge per graph. Full disclosure
@@ -108,9 +110,13 @@ The [BBS baseline](https://www.w3.org/TR/vc-di-bbs/) uses the draft-15
 BLS12-381 SHA-256 byte API in `sparq-zkrdf`. It signs one message per
 non-mandatory statement. The proof configuration and mandatory statements
 supply the signed header. The presentation header binds the request digest.
-Issuance and derivation support the same `/issuer` pointer as ECDSA. The
-verifier can also check additional signed mandatory statements. The anonymous
-holder-binding and pseudonym extensions are outside this profile.
+The anonymous holder-binding and pseudonym extensions are outside this profile.
+
+Both suites issue and derive with `/issuer`. This includes the issuer's entire
+tree of nested blank nodes. Expanded RDF loses the origin of shared properties,
+so the issuer and its descendants must have a single incoming edge when they
+have properties. Named nodes below the issuer must be leaves. Derived verification
+uses the signed indexes and accepts additional mandatory statements.
 
 Answers hold over the disclosed claims only. The unknown remainder is open
 world. A nonempty SELECT can omit other solutions. This method refuses negative

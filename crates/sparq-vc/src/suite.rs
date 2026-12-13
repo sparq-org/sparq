@@ -56,7 +56,7 @@
 //! releases; proofs made with the other four compact terms must be re-signed.
 
 use oxrdf::{Literal, NamedNode, NamedOrBlankNode, Term, Triple};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest, Sha256, Sha384};
 
 pub use ed25519_dalek::VerifyingKey;
 use ed25519_dalek::{Signature, Signer, SigningKey as DalekSigningKey, Verifier};
@@ -452,15 +452,9 @@ pub fn verify_ecdsa(
     let checked = check_proof(proof, ECDSA_RDFC_2019)?;
     let sig = signature_bytes(&proof.proof_value)?;
     let config = proof_config_triples(&checked, ECDSA_RDFC_2019);
-    let cfg = sparq_canon::canonicalize_triples(&config)?.to_nquads();
-    let doc = sparq_canon::canonicalize_triples(triples)?.to_nquads();
     let data = match issuer_key.len() {
-        33 | 65 => hash_data_from_canonical(&cfg, &doc),
-        49 | 97 => [
-            sha2::Sha384::digest(cfg).as_slice(),
-            sha2::Sha384::digest(doc).as_slice(),
-        ]
-        .concat(),
+        33 | 65 => rdfc_hash_data::<Sha256>(triples, &config)?,
+        49 | 97 => rdfc_hash_data::<Sha384>(triples, &config)?,
         _ => return Err(VcError::SignatureInvalid),
     };
     verify_ecdsa_hash_data(issuer_key, &data, &sig).map_err(|e| match e {
@@ -486,7 +480,7 @@ pub fn verify_ecdsa_hash_data(
             let key = crate::ecdsa::p256_key(key)?;
             verify_p256(&key, hash_data, signature)
         }
-        49 | 97 => {
+        49 | 97 if matches!(key[0], 0x02..=0x04) => {
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(key)
                 .map_err(|_| Error::MalformedPublicKey)?;
             let sig = p384::ecdsa::Signature::from_slice(signature)
@@ -531,23 +525,43 @@ fn verify_checked<R: DidResolver>(
 /// `hashData = SHA-256(canon(proofConfig)) ‖ SHA-256(canon(document))` — the
 /// 64-byte input the Ed25519 signature covers (vc-di-eddsa §3, proof config first).
 fn hash_data(triples: &[Triple], checked: &CheckedProofConfig<'_>) -> Result<Vec<u8>, VcError> {
-    let doc_canon = sparq_canon::canonicalize_triples(triples)?;
-    let cfg_triples = proof_config_triples(checked, CRYPTOSUITE);
-    let cfg_canon = sparq_canon::canonicalize_triples(&cfg_triples)?;
+    let config = proof_config_triples(checked, CRYPTOSUITE);
+    Ok(rdfc_hash_data::<Sha256>(triples, &config)?)
+}
 
-    Ok(hash_data_from_canonical(
-        &cfg_canon.to_nquads(),
-        &doc_canon.to_nquads(),
+/// Compute Data Integrity `hashData` over two default graphs, proof config first.
+/// The same digest assigns RDFC-1.0 blank-node labels and hashes the resulting
+/// N-Quads. Use SHA-384 for P-384 and SHA-256 for P-256 and Ed25519.
+pub fn rdfc_hash_data<D: Digest>(
+    credential: &[Triple],
+    proof_config: &[Triple],
+) -> Result<Vec<u8>, sparq_canon::CanonError> {
+    let canonical = |graph: &[Triple]| {
+        // Reject RDF-star before cloning any nested terms.
+        if graph.iter().any(|t| matches!(t.object, Term::Triple(_))) {
+            return Err(sparq_canon::CanonError::TripleTerm);
+        }
+        let quads: Vec<_> = graph
+            .iter()
+            .cloned()
+            .map(|t| t.in_graph(oxrdf::GraphName::DefaultGraph))
+            .collect();
+        sparq_canon::canonicalize_quads_with::<D>(&quads)
+    };
+    Ok(hash_data_from_canonical::<D>(
+        &canonical(proof_config)?,
+        &canonical(credential)?,
     ))
 }
 
-/// Hash the canonical proof configuration first, followed by the document, for
-/// both RDF and JSON-LD callers of the `eddsa-rdfc-2022` cryptosuite.
-fn hash_data_from_canonical(proof_config_nquads: &str, document_nquads: &str) -> Vec<u8> {
-    let cfg_hash = Sha256::digest(proof_config_nquads.as_bytes());
-    let doc_hash = Sha256::digest(document_nquads.as_bytes());
+fn hash_data_from_canonical<D: Digest>(
+    proof_config_nquads: &str,
+    document_nquads: &str,
+) -> Vec<u8> {
+    let cfg_hash = D::digest(proof_config_nquads);
+    let doc_hash = D::digest(document_nquads);
 
-    let mut out = Vec::with_capacity(64);
+    let mut out = Vec::with_capacity(cfg_hash.len() + doc_hash.len());
     out.extend_from_slice(&cfg_hash); // proof config hash first
     out.extend_from_slice(&doc_hash);
     out

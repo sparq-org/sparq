@@ -301,7 +301,7 @@ impl Service {
         config["@context"] = vc["@context"].clone();
         let proof_nquads = self.canonicalize(&config)?;
         let document_nquads = self.canonicalize(vc)?;
-        Ok(super::hash_data_from_canonical(
+        Ok(super::hash_data_from_canonical::<Sha256>(
             &proof_nquads,
             &document_nquads,
         ))

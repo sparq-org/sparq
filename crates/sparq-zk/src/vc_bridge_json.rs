@@ -349,7 +349,7 @@ mod tests {
         "sec": "https://w3id.org/security#",
         "xsd": "http://www.w3.org/2001/XMLSchema#",
         "DataIntegrityProof": "sec:DataIntegrityProof",
-        "cryptosuite": "sec:cryptosuite",
+        "cryptosuite": {"@id": "sec:cryptosuite", "@type": "sec:cryptosuiteString"},
         "proofPurpose": {"@id": "sec:proofPurpose", "@type": "@vocab"},
         "assertionMethod": "sec:assertionMethod",
         "verificationMethod": {"@id": "sec:verificationMethod", "@type": "@id"},
@@ -516,6 +516,34 @@ mod tests {
         assert!(matches!(
             verify_vc_json(&vc, &[], &p256_pk),
             Err(VcBridgeError::MalformedSignature)
+        ));
+    }
+
+    #[test]
+    fn signed_expanded_suite_must_match_the_json_dispatch_token() {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let mut vc: Value =
+            serde_json::from_str(&vc_json(CONTEXT, "ecdsa-rdfc-2019", "z1")).unwrap();
+        // An alias supplies the RDF suite while the envelope selects ECDSA.
+        vc["@context"]["signedSuite"] = vc["@context"]["cryptosuite"].take();
+        vc["@context"]["cryptosuite"] = "urn:other".into();
+        vc["proof"]["signedSuite"] = "eddsa-rdfc-2022".into();
+        let env = parse_vc_json(&vc.to_string(), &[]).unwrap();
+        assert_eq!(env.cryptosuite, "ecdsa-rdfc-2019");
+        assert!(env.proof_config.iter().any(|t| t.predicate.as_str()
+            == "https://w3id.org/security#cryptosuite"
+            && matches!(&t.object, oxrdf::Term::Literal(l) if l.value() == "eddsa-rdfc-2022")));
+        let hd = hash_data_from_triples(&env.credential, &env.proof_config).unwrap();
+        let sk = SigningKey::from_slice(&[11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let sig: Signature = sk.sign(&hd);
+        vc["proof"]["proofValue"] = multibase_z(&sig.to_bytes()).into();
+        let signed = vc.to_string();
+        let parsed = parse_vc_json(&signed, &[]).unwrap();
+        sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &hd, &parsed.signature).unwrap();
+        assert!(matches!(
+            verify_vc_json(&signed, &[], pk.as_bytes()),
+            Err(VcBridgeError::VerificationFailed)
         ));
     }
 

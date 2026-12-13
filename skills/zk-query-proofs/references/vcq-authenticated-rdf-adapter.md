@@ -154,9 +154,9 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
   the digest, while table order does not.
 - The model policy has no `created` or controller field. `created` is a signed proof option
   inside each credential. The signature and the commitment's proof-configuration hash cover it.
-- The suite, mapping and DESCRIBE policy each have one variant. An exhaustive match maps the
-  suite and mapping to this adapter's identifiers, so a new model variant fails to compile until
-  it has its own identifiers.
+- This adapter accepts only hidden `EddsaRdfc2022` with listed keys and
+  `ScopedCanonicalUnion`. The [V5 model](authenticated-rdf-model.md#relation)
+  also supports P-256 and the Ed25519 Merkle suite through its separate API.
 - Invalid policies reject as `invalid` `vcq-authrdf-policy-invalid` at `request`:
   - an empty table, or more than 16 keys;
   - a relative or oversized IRI;
@@ -171,8 +171,13 @@ explicit base IRI, a parse failure, an unadmitted query and an oversized query.
   4. as big-endian `u64`: query bytes (8,192), then `MAX_CREDENTIALS` 4, `MAX_AUTHORIZED_KEYS`
      16, `MAX_IRI_BYTES` 512, `MAX_DOCUMENT_BYTES` 8,192, `MAX_PROOF_CONFIG_BYTES` 2,048,
      `MAX_TOTAL_BYTES` 32,768, `MAX_DOCUMENT_QUADS` 128, `MAX_PROOF_CONFIG_QUADS` 8,
-     `MAX_TOTAL_QUADS` 256 and `MAX_WITNESS_BYTES` 64,512;
+     `MAX_TOTAL_QUADS` 256 and [`MAX_WITNESS_BYTES`](../../../zk/sparql-evaluator/model/src/authenticated_rdf.rs)
+     65,152.
   5. as big-endian `u32`: the released-row (4,096) and presentation-byte (16 MiB) ceilings.
+
+The model bound includes the key length and space for a compressed P-256 point
+even for Ed25519 policies. Regenerate descriptors with `parameter_digest(policy)`
+and the approved guest pin.
 
 `Risc0AuthenticatedRdfV5::new` stores the policy with its table sorted by verification method,
 and the policy cannot be changed afterwards. Build one adapter per verifier policy. A different

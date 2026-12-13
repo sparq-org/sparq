@@ -383,7 +383,7 @@ verifier-owned policy table authorizes each issuer, verification method and publ
 key. Set `Policy.cryptosuite` for the entire dataset. `AuthorizedKey.public_key`
 now takes a byte vector. Supply exactly 32 Ed25519 bytes for `eddsa-rdfc-2022`
 or `eddsa-sha256-merkle-2026`, or a compressed 33-byte SEC1 P-256 point for
-`ecdsa-rdfc-2019`. The last suite requires hidden mode and a raw 64-byte
+`ecdsa-rdfc-2019` (prefix `02` or `03`). This suite requires hidden mode and a raw 64-byte
 signature. Both RDFC suites authenticate the canonical configuration and document.
 The issuer must match the method's table entry.
 The model internally builds the V3 default-graph union, scoping blank nodes per
