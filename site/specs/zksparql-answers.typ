@@ -75,7 +75,7 @@ Four documents that this draft depends on are in progress at W3C: SPARQL 1.2
 Methods #cite("VC-CONFIDENCE-METHOD"), which holder binding uses, and the BBS cryptosuites
 #cite("VC-DI-BBS"). Four features are at risk: the CONSTRUCT query form, the holder binding
 check, the `bbs-2023` cryptosuite in the selective-disclosure profile and the profile
-`vcq:JoseCose`. This draft has five open issues, Issue 1 to Issue 5.
+`vcq:JoseCose`. This draft has six open issues, Issue 1 to Issue 6.
 
 Before release, the sparq project registers the `w3id.org` redirect for the vocabulary and
 the context, completes the vocabulary and context files (@sec-vocab-defs), publishes the test
@@ -326,7 +326,8 @@ unused bits of the last character set to zero. Its RDF datatype is `sec:multibas
 
 #rid("VCQ-DOC-9")
 A digest that this specification defines #strong[MUST] be computed with SHA-256
-#cite("FIPS180-4") and is 32 bytes before encoding.
+#cite("FIPS180-4") and is 32 bytes before encoding. A proof method computes the digests
+that its own specification defines with its in-proof hash (@sec-in-proof-hash).
 
 #rid("VCQ-DOC-10")
 A time #strong[MUST] have the lexical form of `xsd:dateTimeStamp` #cite("XMLSCHEMA11-2"),
@@ -365,6 +366,8 @@ A query request #strong[MUST] have the properties that Table 1 marks REQUIRED, e
     names], [The accepted cryptosuites.],
   [`signatureMode`], [list of IRIs], [REQUIRED], [The accepted signature modes
     (@sec-accepted-securing).],
+  [`reuseMode`], [list of IRIs], [OPTIONAL], [The accepted credential reuse modes
+    (@sec-reuse).],
   [`proofMethod`], [list of objects], [REQUIRED], [The accepted proof methods (@sec-entries).],
   [`maxPresentationBytes`, `maxResultSize`], [integers], [REQUIRED], [The two bounds
     (@sec-bounds).],
@@ -457,6 +460,32 @@ or more cryptosuite names.
 #rid("VCQ-REQ-13")
 The value of `signatureMode` #strong[MUST] be a list of one or more of `hidden`, `revealed`
 and `disclosed` (@sec-modes).
+
+=== Credential reuse modes <sec-reuse>
+
+A #dfn[credential reuse mode] says how a presentation proves the credentials that it uses.
+In #dfn[fresh proof] mode (`vcq:freshProof`), every presentation proves every credential that
+it uses within its one method proof (@sec-statement). The modes `vcq:linkedReuse` and
+`vcq:unlinkedReuse` are registered names that a later version defines (Issue 6).
+
+#rid("VCQ-REQ-24")
+The value of `reuseMode` #strong[MUST] be a list of one or more of `freshProof`,
+`linkedReuse` and `unlinkedReuse`. A request without `reuseMode` accepts fresh proof mode
+alone.
+
+#rid("VCQ-PRE-11")
+An answer presentation #strong[MUST] have `reuseMode` exactly when its request has
+`reuseMode`, with a mode that the request lists. Under this version that mode #strong[MUST] be
+`freshProof`, and a holder service #strong[MUST NOT] select another mode.
+
+#issue(6)[
+  The two reserved modes let a holder reuse a cached proof of each credential across
+  presentations. Under `linkedReuse` the values of the cached proof recur across
+  presentations, as the issuer signatures and signed messages of revealed mode do. Under
+  `unlinkedReuse` the method proof would check the cached proofs inside it, and whether that
+  costs less than proving each credential afresh is open. A later version that defines both
+  modes closes this issue.
+]
 
 === Proof method entries <sec-entries>
 
@@ -557,6 +586,8 @@ that the table states, and #strong[MUST] leave it out otherwise.
     [@sec-alg-verify],
   [`inputCommitment`], [byte string], [always: the dataset commitment], [@sec-alg-verify],
   [`signatureMode`], [IRI], [always: one of the three modes], [@sec-alg-verify],
+  [`reuseMode`], [IRI], [when the request has `reuseMode`: a mode that it lists
+    (#rref("VCQ-PRE-11"))], [@sec-alg-verify],
   [`revealedSignature`], [list of records], [in revealed mode with at least one credential],
     [@sec-alg-records],
   [`trustListContent`], [byte string], [when the request has a trust-list reference: the
@@ -1251,6 +1282,57 @@ Considerations sections, which state for each configuration and each adversary o
 @sec-adversaries the properties that hold, with their assumptions and assurance, and
 #strong[MUST] provide test vectors that cover each operation.
 
+== In-proof hash functions <sec-in-proof-hash>
+
+The #dfn[in-proof hash] of a proof method is the hash function that the method uses for the
+digests whose construction its own specification chooses, such as its dataset commitment
+and the digest of its statement. A configuration of the method names one by its identifier
+(#rref("VCQ-MTH-1")). The digests that this specification defines, the request digest and
+the digest of a trust list, are SHA-256 digests (#rref("VCQ-DOC-9")). The hashes inside an
+issuer proof belong to the issuer's cryptosuite, and the hashes inside a proof system's
+keys and transcript belong to that proof system.
+
+The registered in-proof hashes, each a function of a byte string $x$, are:
+
+#table(
+  columns: (1.9fr, 2.6fr, 1.2fr),
+  table.header[Identifier][Function of $x$][Output],
+  [`urn:sparq:vcq:hash:sha-256`], [SHA-256 of $x$ #cite("FIPS180-4")], [32 bytes],
+  [`urn:sparq:vcq:hash:poseidon2-bn254`], [$B(d, x)$ of the Poseidon2 profile of
+    #cite("ZK-MERKLE-CRYPTOSUITE") (requirement MRK-19), where $d$ is the domain of the
+    8-byte label `VCQDIGST`], [32 bytes: the field element as an unsigned big-endian
+    integer],
+)
+
+Under `urn:sparq:vcq:hash:poseidon2-bn254`, a method that hashes field elements inside a
+circuit #strong[MAY] instead apply $P$ of MRK-19 with a domain label of its own as the
+first input, and its specification then defines that construction. The choice moves cost
+between the prover and the verifier's native code: Poseidon2 is cheap inside an arithmetic
+circuit and costly in a general-purpose virtual machine, and SHA-256 the reverse.
+
+#rid("VCQ-HASH-1")
+A proof method specification #strong[MUST] state which of its digests the in-proof hash
+computes. Each such digest #strong[MUST] keep one input construction, with its tags, salts,
+lengths and order, under every in-proof hash that the method offers, so that only the
+function changes. The default in-proof hash is `urn:sparq:vcq:hash:sha-256`.
+
+#rid("VCQ-HASH-2")
+A method that offers more than one in-proof hash #strong[MUST] name the value in each
+configuration or in the entry's `parameters`, and its method proof #strong[MUST] bind the
+value used (#rref("VCQ-MTH-1")). A method that names it in `parameters` #strong[MUST] use the
+member `inProofHash`, whose value is an identifier of the table above; an entry without the
+member uses SHA-256.
+
+#rid("VCQ-HASH-3")
+A holder service and a verifier service #strong[MUST] treat an entry that names an in-proof
+hash outside the table above as not admitted (@sec-alg-admit), so that a verifier service
+lists no such entry (#rref("VCQ-REQ-15")) and a holder service sets it aside.
+
+A new in-proof hash is added by a row with its own identifier, in a later version of this
+specification or in a specification that extends it, without a change to the algorithms.
+This specification states security properties for the registered values alone
+(@sec-sec-agility).
+
 == Compatibility table <sec-compat>
 
 #rid("VCQ-MTH-8")
@@ -1325,7 +1407,7 @@ on the number and the size of the contexts that a credential names.
 + Run Compute Request Digest to get `request` and $h$.
 + If `request` fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-10"),
   #rref("VCQ-DOC-13"), #rref("VCQ-REQ-1"), or a condition of #rref("VCQ-REQ-10") to
-  #rref("VCQ-REQ-14") and #rref("VCQ-REQ-16") to #rref("VCQ-REQ-23") that the content of the
+  #rref("VCQ-REQ-14") and #rref("VCQ-REQ-16") to #rref("VCQ-REQ-24") that the content of the
   request decides, raise `MALFORMED_REQUEST_ERROR`.
 + If the query exceeds a limit, raise `RESOURCE_LIMIT_ERROR`. Parse it as SPARQL 1.2. If
   parsing fails or the query fails #rref("VCQ-REQ-4"), #rref("VCQ-REQ-5") or
@@ -1340,7 +1422,9 @@ on the number and the size of the contexts that a credential names.
 A service #dfn[admits] a proof method entry when this algorithm returns ok for it. Inputs:
 `request`; `entry`; `methods` (the proof methods that the service implements). Output: ok.
 
-+ If `entry.method` names no method in `methods`, raise `PROOF_METHOD_NOT_ADMITTED_ERROR`.
++ If `entry.method` names no method in `methods`, or the entry names an in-proof hash that
+  @sec-in-proof-hash leaves unregistered (#rref("VCQ-HASH-3")), raise
+  `PROOF_METHOD_NOT_ADMITTED_ERROR`.
 + Run the method's `Supports(request, entry)`. If it fails on a credential check, raise
   `UNSUPPORTED_CREDENTIAL_CHECK_ERROR`. If it fails otherwise, raise
   `PROOF_METHOD_NOT_ADMITTED_ERROR`.
@@ -1428,7 +1512,8 @@ its own choosing.
   credentials of the holder's choosing. If the request has `inputCommitment` and `agreed` is
   absent, raise `INPUT_COMMITMENT_MISMATCH_ERROR`. Select a remaining entry `entry` and a
   signature mode `mode` of the request for which `ResultKind(request, entry, mode)` returns
-  a kind and which the method supports for the credentials' profiles. If no selection
+  a kind and which the method supports for the credentials' profiles. Where the request has
+  `reuseMode`, select `freshProof` from its list (#rref("VCQ-PRE-11")). If no selection
   exists, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
 + Run Resolve Issuer Policy with `trustList` to get `policy`.
 + Where the method works over views, replace each selected credential by
@@ -1459,7 +1544,8 @@ its own choosing.
   under #rref("VCQ-ANS-6") or has no proof for $R$, raise `RESULT_NOT_PROVABLE_ERROR`. If it
   fails otherwise, raise `PROOF_CREATION_ERROR`. If the prover cannot be reached, raise
   `BACKEND_UNAVAILABLE_ERROR`.
-+ Assemble the presentation with the properties of Table 3: $h$, $k$, `mode`, `form`, the
++ Assemble the presentation with the properties of Table 3: $h$, $k$, `mode`, the reuse
+  mode where the request has `reuseMode`, `form`, the
   records, the trust list, and `proof` with the
   method's IRI, the request's `challenge` and `domain`, and `methodProof` as `proofValue`.
 + If the serialized presentation exceeds `maxPresentationBytes`, raise
@@ -1536,8 +1622,8 @@ A verifier service #strong[MUST] decide on every presentation with this algorith
 + Parse `inputData` and convert it to RDF as steps 1 to 4 of @sec-alg-digest do, with
   `MALFORMED_PRESENTATION_ERROR` in place of every error of those steps. Raise it also if the
   document fails #rref("VCQ-DOC-6"), #rref("VCQ-DOC-8"), #rref("VCQ-DOC-13"),
-  #rref("VCQ-PRE-8") or #rref("VCQ-PRE-10"), or lacks a property that Table 3 marks as always
-  present. The result graph and the conditions on the other properties belong to the
+  #rref("VCQ-PRE-8") or #rref("VCQ-PRE-10"), breaks #rref("VCQ-PRE-11") for `request`, or
+  lacks a property that Table 3 marks as always present. The result graph and the conditions on the other properties belong to the
   algorithms that Table 3 names.
 + If `requestDigest` differs from $h$, raise `REQUEST_DIGEST_MISMATCH_ERROR`.
 + If `now()` is outside the validity window, raise `VALIDITY_WINDOW_ERROR`.
@@ -1686,6 +1772,17 @@ A change in SPARQL 1.2 or RDF 1.2, which are in progress, can change the result 
 A verifier withdraws a profile, a cryptosuite, a proof method or a configuration by leaving
 it out of its requests.
 
+The registered in-proof hashes (@sec-in-proof-hash) keep different margins. SHA-256
+#cite("FIPS180-4") keeps preimage resistance of about $2^128$ evaluations against the
+quantum adversary, by Grover's search #cite("GROVER"), and its collision resistance has a
+generic bound of about $2^128$ evaluations for the classical adversary and about $2^85$
+queries for the quantum adversary #cite("BHT"). Poseidon2 over BN254 outputs one field
+element of about 254 bits. Its collision resistance is an assumption, with a generic bound
+of about $2^127$ evaluations for the classical adversary and about $2^84$ queries for the
+quantum adversary #cite("BHT"), and its algebraic cryptanalysis is younger than that of
+SHA-256 #cite("POSEIDON2"). Each method specification gives, per configuration, the
+properties that depend on its in-proof hash (#rref("VCQ-MTH-7")).
+
 == Adversary models <sec-adversaries>
 
 Properties are stated against two adversaries. The #dfn[classical adversary] computes in
@@ -1718,7 +1815,8 @@ and signed messages of revealed mode, the credentials of disclosed mode, an agre
 commitment, a commitment computed without a salt or with a reused one
 (#rref("VCQ-ALG-9")), the result itself, and what a method places in `proofValue`. In hidden
 mode with a new salt, the recurring values are the result and those that the proof method
-declares (#rref("VCQ-MTH-5")).
+declares (#rref("VCQ-MTH-5")). Fresh proof mode (@sec-reuse) adds no recurring value, since
+each presentation proves its credentials within its own method proof.
 
 #issue(2)[
   Revealed mode, disclosed mode and agreed dataset commitments release recurring values by
@@ -1855,19 +1953,22 @@ every other type the same input with the same choices fails again.
   table.header[Kind][Terms in the `vcq:` namespace],
   [Classes], [`QueryRequest`, `QueryAnswerPresentation`, `QueryAnswerProof`,
     `TrustRequirement`, `TrustListReference`, `OpenIssuers`, `IssuerKeys`, `SignatureMode`,
-    `IssuanceProfile`, `ProcessingError`],
+    `ReuseMode`, `IssuanceProfile`, `ProcessingError`],
   [Signature modes], [`hidden`, `revealed`, `disclosed`],
+  [Credential reuse modes], [`freshProof`, and the reserved `linkedReuse` and
+    `unlinkedReuse`],
   [Proof purpose], [`queryAnswer`],
   [Issuance profiles], [`DataIntegrityRdfc`, `DataIntegrityJcs`, `DataIntegritySd`,
     `JoseCose`, `MerkleRoot`, and the reserved `VcSdJwt` and `SdJwtVc`],
   [Properties of a request], [`query`, `trustedIssuers`, `securingMechanism`, `issuer`,
-    `trustListUrl`, `trustListDigest`, `signatureMode`, `proofMethod`, `method`,
+    `trustListUrl`, `trustListDigest`, `signatureMode`, `reuseMode`, `proofMethod`, `method`,
     `verificationKey`, `parameters`, `maxPresentationBytes`, `maxResultSize`,
     `inputCommitment`, `holderBinding`, `statusPolicy`, `acceptedSnapshot`,
     `allowMissingStatus`, `validityTime`, `earliestCreated`],
   [Properties of a presentation], [`requestDigest`, `inputCommitment`, `signatureMode`,
-    `revealedSignature`, `credentialIndex`, `securingMechanism`, `signedMessage`,
-    `signatureValue`, `trustListContent`, `result`, `resultGraph`, `proofMethod`],
+    `reuseMode`, `revealedSignature`, `credentialIndex`, `securingMechanism`,
+    `signedMessage`, `signatureValue`, `trustListContent`, `result`, `resultGraph`,
+    `proofMethod`],
   [Input dataset], [`verifiedIssuers`, the name of the issuer graph, and `verifiedIssuer`],
   [Error types], [The names of Table 8 other than the two of Data Integrity],
 )
@@ -1891,8 +1992,8 @@ Table 10: the reused terms. On a query request, `validFrom`, `validUntil`, `chal
 A time has the datatype `xsd:dateTime`. The two bounds
 and `credentialIndex` have `xsd:nonNegativeInteger`, and `allowMissingStatus` has
 `xsd:boolean`. `parameters` and `result` are `rdf:JSON` literals, and a `cryptosuite` value
-has `sec:cryptosuiteString`. The values of `signatureMode`, `securingMechanism`, `method`,
-`issuer`, `trustListUrl` and of `proofMethod` on a presentation proof are IRIs.
+has `sec:cryptosuiteString`. The values of `signatureMode`, `reuseMode`, `securingMechanism`,
+`method`, `issuer`, `trustListUrl` and of `proofMethod` on a presentation proof are IRIs.
 
 == Verification result <sec-verification-result>
 
@@ -2185,32 +2286,33 @@ This index is normative (@sec-conformance).
   [#rref("VCQ-REQ-15")], [V], [#rref("VCQ-REQ-16")], [QR], [#rref("VCQ-REQ-17")], [QR, V],
   [#rref("VCQ-REQ-18")], [QR, V], [#rref("VCQ-REQ-19")], [QR], [#rref("VCQ-REQ-20")], [QR, H],
   [#rref("VCQ-REQ-21")], [QR], [#rref("VCQ-REQ-22")], [QR], [#rref("VCQ-REQ-23")], [QR],
-  [#rref("VCQ-PRE-1")], [AP], [#rref("VCQ-PRE-2")], [AP], [#rref("VCQ-PRE-3")], [AP],
-  [#rref("VCQ-PRE-4")], [V, H], [#rref("VCQ-PRE-5")], [AP], [#rref("VCQ-PRE-6")], [AP],
-  [#rref("VCQ-PRE-7")], [AP, H], [#rref("VCQ-PRE-8")], [AP], [#rref("VCQ-PRE-9")], [V],
-  [#rref("VCQ-PRE-10")], [AP, V], [#rref("VCQ-ISS-1")], [V, H, M], [#rref("VCQ-ISS-2")], [IP],
-  [#rref("VCQ-ISS-3")], [QR, V, H], [#rref("VCQ-ISS-4")], [M], [#rref("VCQ-ISS-5")], [M],
-  [#rref("VCQ-ISS-6")], [V, H, M], [#rref("VCQ-DAT-1")], [M], [#rref("VCQ-DAT-2")], [M],
-  [#rref("VCQ-DAT-3")], [M], [#rref("VCQ-DAT-4")], [M], [#rref("VCQ-DAT-5")], [H, M],
-  [#rref("VCQ-ANS-1")], [AP, H, M], [#rref("VCQ-ANS-2")], [V, M], [#rref("VCQ-ANS-3")], [M],
-  [#rref("VCQ-ANS-4")], [H, M], [#rref("VCQ-ANS-5")], [H], [#rref("VCQ-ANS-6")], [M],
-  [#rref("VCQ-AUT-1")], [M], [#rref("VCQ-AUT-2")], [V, H], [#rref("VCQ-AUT-3")], [M],
-  [#rref("VCQ-AUT-4")], [M], [#rref("VCQ-AUT-5")], [V], [#rref("VCQ-AUT-6")], [V, H],
-  [#rref("VCQ-MOD-1")], [H, M], [#rref("VCQ-MOD-2")], [M], [#rref("VCQ-MOD-3")], [M],
-  [#rref("VCQ-CHK-1")], [M], [#rref("VCQ-CHK-2")], [M], [#rref("VCQ-CHK-3")], [M],
-  [#rref("VCQ-CHK-4")], [M], [#rref("VCQ-CHK-5")], [M], [#rref("VCQ-CHK-6")], [V],
-  [#rref("VCQ-CHK-7")], [M], [#rref("VCQ-CHK-8")], [M], [#rref("VCQ-STM-1")], [M],
-  [#rref("VCQ-STM-2")], [M], [#rref("VCQ-STM-3")], [M], [#rref("VCQ-STM-4")], [M],
-  [#rref("VCQ-STM-5")], [V], [#rref("VCQ-STM-6")], [M], [#rref("VCQ-MTH-1")], [M],
-  [#rref("VCQ-MTH-2")], [M], [#rref("VCQ-MTH-3")], [M], [#rref("VCQ-MTH-4")], [M],
-  [#rref("VCQ-MTH-5")], [M], [#rref("VCQ-MTH-6")], [M], [#rref("VCQ-MTH-7")], [M],
-  [#rref("VCQ-MTH-8")], [M], [#rref("VCQ-MTH-9")], [M], [#rref("VCQ-MTH-10")], [M],
-  [#rref("VCQ-ALG-1")], [V, H], [#rref("VCQ-ALG-2")], [V, H], [#rref("VCQ-ALG-3")], [V, H],
-  [#rref("VCQ-ALG-4")], [V, H], [#rref("VCQ-ALG-5")], [H, M], [#rref("VCQ-ALG-6")], [H],
-  [#rref("VCQ-ALG-7")], [H], [#rref("VCQ-ALG-8")], [H], [#rref("VCQ-ALG-9")], [H],
-  [#rref("VCQ-ALG-10")], [AP, V], [#rref("VCQ-ALG-11")], [V], [#rref("VCQ-ALG-12")], [V],
-  [#rref("VCQ-ALG-13")], [V], [#rref("VCQ-ALG-14")], [V, H, M], [#rref("VCQ-VOC-1")], [QR, AP, VO],
-  [#rref("VCQ-VOC-2")], [VO], [], [], [], [],
+  [#rref("VCQ-REQ-24")], [QR], [#rref("VCQ-PRE-1")], [AP], [#rref("VCQ-PRE-2")], [AP],
+  [#rref("VCQ-PRE-3")], [AP], [#rref("VCQ-PRE-4")], [V, H], [#rref("VCQ-PRE-5")], [AP],
+  [#rref("VCQ-PRE-6")], [AP], [#rref("VCQ-PRE-7")], [AP, H], [#rref("VCQ-PRE-8")], [AP],
+  [#rref("VCQ-PRE-9")], [V], [#rref("VCQ-PRE-10")], [AP, V], [#rref("VCQ-PRE-11")], [AP, V, H],
+  [#rref("VCQ-ISS-1")], [V, H, M], [#rref("VCQ-ISS-2")], [IP], [#rref("VCQ-ISS-3")], [QR, V, H],
+  [#rref("VCQ-ISS-4")], [M], [#rref("VCQ-ISS-5")], [M], [#rref("VCQ-ISS-6")], [V, H, M],
+  [#rref("VCQ-DAT-1")], [M], [#rref("VCQ-DAT-2")], [M], [#rref("VCQ-DAT-3")], [M],
+  [#rref("VCQ-DAT-4")], [M], [#rref("VCQ-DAT-5")], [H, M], [#rref("VCQ-ANS-1")], [AP, H, M],
+  [#rref("VCQ-ANS-2")], [V, M], [#rref("VCQ-ANS-3")], [M], [#rref("VCQ-ANS-4")], [H, M],
+  [#rref("VCQ-ANS-5")], [H], [#rref("VCQ-ANS-6")], [M], [#rref("VCQ-AUT-1")], [M],
+  [#rref("VCQ-AUT-2")], [V, H], [#rref("VCQ-AUT-3")], [M], [#rref("VCQ-AUT-4")], [M],
+  [#rref("VCQ-AUT-5")], [V], [#rref("VCQ-AUT-6")], [V, H], [#rref("VCQ-MOD-1")], [H, M],
+  [#rref("VCQ-MOD-2")], [M], [#rref("VCQ-MOD-3")], [M], [#rref("VCQ-CHK-1")], [M],
+  [#rref("VCQ-CHK-2")], [M], [#rref("VCQ-CHK-3")], [M], [#rref("VCQ-CHK-4")], [M],
+  [#rref("VCQ-CHK-5")], [M], [#rref("VCQ-CHK-6")], [V], [#rref("VCQ-CHK-7")], [M],
+  [#rref("VCQ-CHK-8")], [M], [#rref("VCQ-STM-1")], [M], [#rref("VCQ-STM-2")], [M],
+  [#rref("VCQ-STM-3")], [M], [#rref("VCQ-STM-4")], [M], [#rref("VCQ-STM-5")], [V],
+  [#rref("VCQ-STM-6")], [M], [#rref("VCQ-MTH-1")], [M], [#rref("VCQ-MTH-2")], [M],
+  [#rref("VCQ-MTH-3")], [M], [#rref("VCQ-MTH-4")], [M], [#rref("VCQ-MTH-5")], [M],
+  [#rref("VCQ-MTH-6")], [M], [#rref("VCQ-MTH-7")], [M], [#rref("VCQ-MTH-8")], [M],
+  [#rref("VCQ-MTH-9")], [M], [#rref("VCQ-MTH-10")], [M], [#rref("VCQ-HASH-1")], [M],
+  [#rref("VCQ-HASH-2")], [M], [#rref("VCQ-HASH-3")], [V, H], [#rref("VCQ-ALG-1")], [V, H],
+  [#rref("VCQ-ALG-2")], [V, H], [#rref("VCQ-ALG-3")], [V, H], [#rref("VCQ-ALG-4")], [V, H],
+  [#rref("VCQ-ALG-5")], [H, M], [#rref("VCQ-ALG-6")], [H], [#rref("VCQ-ALG-7")], [H],
+  [#rref("VCQ-ALG-8")], [H], [#rref("VCQ-ALG-9")], [H], [#rref("VCQ-ALG-10")], [AP, V],
+  [#rref("VCQ-ALG-11")], [V], [#rref("VCQ-ALG-12")], [V], [#rref("VCQ-ALG-13")], [V],
+  [#rref("VCQ-ALG-14")], [V, H, M], [#rref("VCQ-VOC-1")], [QR, AP, VO], [#rref("VCQ-VOC-2")], [VO],
 )
 
 Table 13: the requirement identifiers and the classes that each binds.
@@ -2476,12 +2578,20 @@ without a JSON-LD context, so that its profile also needs a mapping from claims 
 == Informative references <sec-refs-informative>
 
 #references((
+  ("BHT", [Brassard, G.; Høyer, P.; Tapp, A. #emph[Quantum cryptanalysis of hash and
+    claw-free functions]. LATIN'98: Theoretical Informatics, LNCS 1380, Springer, 1998.
+    https://doi.org/10.1007/BFb0054319.]),
+  ("GROVER", [Grover, L. K. #emph[A fast quantum mechanical algorithm for database search].
+    STOC 1996. https://doi.org/10.1145/237814.237866.]),
   ("OPENID4VP", [Terbu, O.; Lodderstedt, T.; Yasuda, K.; Fett, D.; Heenan, J.
     #emph[OpenID for Verifiable Presentations 1.0]. OpenID Foundation, 9 July 2025.
     https://openid.net/specs/openid-4-verifiable-presentations-1_0.html.]),
   ("PEREZ-2009", [Pérez, J.; Arenas, M.; Gutierrez, C. #emph[Semantics and complexity of
     SPARQL]. ACM Transactions on Database Systems 34(3), 2009.
     https://doi.org/10.1145/1567274.1567278.]),
+  ("POSEIDON2", [Grassi, L.; Khovratovich, D.; Schofnegger, M. #emph[Poseidon2: a faster
+    version of the Poseidon hash function]. AFRICACRYPT 2023.
+    https://eprint.iacr.org/2023/323.]),
   ("SD-JWT-VC", [Terbu, O.; Fett, D.; Campbell, B. #emph[SD-JWT-based Verifiable Credentials
     (SD-JWT VC)]. IETF Internet-Draft, work in progress.
     https://datatracker.ietf.org/doc/draft-ietf-oauth-sd-jwt-vc/.]),
