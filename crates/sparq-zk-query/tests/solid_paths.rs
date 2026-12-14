@@ -1484,6 +1484,10 @@ fn target_capacity_and_reserved_issuer_controls() {
         Some(true)
     );
     let too_many = vec![medicines[0].clone(); 5];
+    assert_eq!(
+        graphs::evaluate_for_request(&p, &too_many[..2], DIGEST).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
     assert!(matches!(
         graphs::evaluate_for_request(&p, &too_many, DIGEST),
         Err(sparq_zk_query::Error::Capacity(_))

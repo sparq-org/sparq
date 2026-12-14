@@ -263,7 +263,7 @@ pub fn key_name(key: &sparq_zk::sig::PublicKey) -> Result<oxrdf::NamedNode, Erro
     )))
 }
 pub(crate) fn check_issuer_registry(plan: &Plan, credentials: &[Credential]) -> Result<(), Error> {
-    let messages = crate::credential::distinct_messages(credentials)?;
+    let messages = crate::credential::messages_for_plan(plan, credentials)?;
     if messages.windows(2).any(|pair| pair[0] > pair[1]) {
         return Err(Error::Invalid("canonical credential order".into()));
     }

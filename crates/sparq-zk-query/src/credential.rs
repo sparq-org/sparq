@@ -397,6 +397,17 @@ pub fn assemble_dataset(
     })
 }
 
+/// Check the requested credential limit before computing any message pairs.
+pub(crate) fn messages_for_plan(
+    plan: &crate::plan::Plan,
+    credentials: &[Credential],
+) -> Result<Vec<Word>, Error> {
+    if credentials.len() > plan.bounds().credentials as usize {
+        return Err(Error::Capacity("credential dataset".into()));
+    }
+    distinct_messages(credentials)
+}
+
 /// Keep holder order. The signed message identifies a credential independently
 /// of its signature, membership path and presentation-local graph label.
 pub(crate) fn distinct_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
