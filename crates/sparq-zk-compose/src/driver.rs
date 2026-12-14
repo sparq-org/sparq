@@ -677,7 +677,13 @@ impl CircuitProver {
             .arg(out_dir);
         let stock_vk = if let Some(prover) = selected {
             for binary in [std::ffi::OsStr::new("bb"), &prover] {
-                let version = Command::new(binary).arg("--version").output()?;
+                let version = Command::new(binary)
+                    .arg("--version")
+                    .output()
+                    .map_err(|source| DriverError::Spawn {
+                        tool: binary.to_string_lossy().into_owned(),
+                        source,
+                    })?;
                 if !version.status.success()
                     || !crate::toolchain::pinned_version_output("bb", &version.stdout)
                 {
@@ -989,9 +995,23 @@ mod driver_glue_tests {
             let root = std::env::current_dir().unwrap();
             let driver = CircuitProver::new(&root).with_crs_path(root.join("cache"));
             let result = driver.prove_witness(Path::new("a.json"), Path::new("w.gz"), &root);
-            if matches!(mode.as_str(), "bad-version" | "changed-key" | "missing") {
-                assert!(result.is_err());
-                return;
+            let rejection = |want: &str| {
+                assert!(
+                    matches!(&result, Err(DriverError::Tool { stderr, .. }) if stderr == want),
+                    "{mode}: {result:?}"
+                );
+            };
+            match mode.as_str() {
+                "bad-version" => return rejection("expected pinned bb version"),
+                "changed-key" => return rejection("prover changed the stock verification key"),
+                "missing" => {
+                    // zk-toolchain-gate: allow the override names a deliberately ABSENT executable; the subject is that it fails as a Spawn of that path, before any proving
+                    let spawn = matches!(&result, Err(DriverError::Spawn { tool, source }) if tool.ends_with("missing") && source.kind() == std::io::ErrorKind::NotFound);
+                    assert!(spawn, "{result:?}");
+                    return;
+                }
+                "bb" | "device" => {}
+                other => panic!("unknown prover test mode {other}"),
             }
             let artifacts = result.unwrap();
             assert_eq!(artifacts.vk, b"stock");
@@ -1053,6 +1073,8 @@ esac
                 fs::write(&path, script).unwrap();
                 fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
             }
+            // zk-toolchain-gate: allow re-execs THIS test binary so PATH and the prover
+            // override are scoped to the child; PATH holds only hermetic shell stubs.
             let mut child = Command::new(std::env::current_exe().unwrap());
             child
                 .current_dir(&root.0)

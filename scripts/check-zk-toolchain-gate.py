@@ -388,7 +388,7 @@ LEDGER_EXCLUSIONS: dict[str, str] = {
 # Exact allow-annotation ratchet: file -> number of annotations. Each annotation is
 # scoped to its own line (or the line below it), never to the file.
 ALLOW_RATCHET: dict[str, int] = {
-    "crates/sparq-zk-compose/src/driver.rs": 9,
+    "crates/sparq-zk-compose/src/driver.rs": 11,
     "crates/sparq-zk-compose/src/result.rs": 3,
     "crates/sparq-zk-compose/src/result/proof_bindings.rs": 1,
     "crates/sparq-zk-compose/src/result/signed.rs": 2,
