@@ -205,6 +205,9 @@ named graph.
   sequence $C$, such that another sequence with the same digest gives a collision of the
   method's hash. A random #dfn[salt] $s$ that the verifier lacks keeps it from testing a
   guessed dataset against the digest.
+/ #dfn[in-proof hash]: The hash function with which a proof method computes the digests
+  that its own specification constructs, such as its dataset commitment, named by an
+  identifier of @sec-in-proof-hash.
 / #dfn[refuse], #dfn[reject]: A holder service or a proof method refuses, and a verifier
   service rejects, when its processing ends with an error of @sec-errors. An
   #dfn[accepted presentation] is one for which @sec-alg-verify returns `verified` true.
@@ -327,7 +330,7 @@ unused bits of the last character set to zero. Its RDF datatype is `sec:multibas
 #rid("VCQ-DOC-9")
 A digest that this specification defines #strong[MUST] be computed with SHA-256
 #cite("FIPS180-4") and is 32 bytes before encoding. A proof method computes the digests
-that its own specification defines with its in-proof hash (@sec-in-proof-hash).
+that its specification lists under #rref("VCQ-HASH-1") with its in-proof hash.
 
 #rid("VCQ-DOC-10")
 A time #strong[MUST] have the lexical form of `xsd:dateTimeStamp` #cite("XMLSCHEMA11-2"),
@@ -464,14 +467,15 @@ and `disclosed` (@sec-modes).
 === Credential reuse modes <sec-reuse>
 
 A #dfn[credential reuse mode] says how a presentation proves the credentials that it uses.
-In #dfn[fresh proof] mode (`vcq:freshProof`), every presentation proves every credential that
-it uses within its one method proof (@sec-statement). The modes `vcq:linkedReuse` and
+In #dfn[fresh proof] mode (`vcq:freshProof`), each presentation performs the checks of its
+credentials that its signature mode assigns (@sec-modes), and no proof cached from another
+presentation stands in for one of those checks. The modes `vcq:linkedReuse` and
 `vcq:unlinkedReuse` are registered names that a later version defines (Issue 6).
 
 #rid("VCQ-REQ-24")
 The value of `reuseMode` #strong[MUST] be a list of one or more of `freshProof`,
-`linkedReuse` and `unlinkedReuse`. A request without `reuseMode` accepts fresh proof mode
-alone.
+`linkedReuse` and `unlinkedReuse`, and under this version it #strong[MUST] contain
+`freshProof`. A request without `reuseMode` accepts fresh proof mode alone.
 
 #rid("VCQ-PRE-11")
 An answer presentation #strong[MUST] have `reuseMode` exactly when its request has
@@ -1129,7 +1133,7 @@ lists and the method has, and $x$ and $w$ with $cal(R)(x, w)$, where $C$ is in t
 outside the cases of #rref("VCQ-ANS-6") and within the method's declared limits on proof
 size. Then `Prove` returns a method proof that `Verify` accepts for $x$, and
 @sec-alg-create with these values produces a presentation that @sec-alg-verify accepts, on
-these premises: the presentation fits `maxPresentationBytes`, the commitment equals any
+these premises: the request omits `reuseMode` or lists `freshProof`, the presentation fits `maxPresentationBytes`, the commitment equals any
 `inputCommitment`, the holder approves, the prover and the challenge store answer inside the
 validity window, the challenge is unused, and any issuer decision accepts.
 
@@ -1284,18 +1288,15 @@ Considerations sections, which state for each configuration and each adversary o
 
 == In-proof hash functions <sec-in-proof-hash>
 
-The #dfn[in-proof hash] of a proof method is the hash function that the method uses for the
-digests whose construction its own specification chooses, such as its dataset commitment
-and the digest of its statement. A configuration of the method names one by its identifier
-(#rref("VCQ-MTH-1")). The digests that this specification defines, the request digest and
-the digest of a trust list, are SHA-256 digests (#rref("VCQ-DOC-9")). The hashes inside an
-issuer proof belong to the issuer's cryptosuite, and the hashes inside a proof system's
-keys and transcript belong to that proof system.
-
-The registered in-proof hashes, each a function of a byte string $x$, are:
+The digests that this specification defines, the request digest and the digest of a trust
+list, are SHA-256 digests (#rref("VCQ-DOC-9")). The hashes inside an issuer proof belong to
+the issuer's cryptosuite, and the hashes inside a proof system's keys and transcript belong
+to that proof system. The in-proof hash computes the digests whose construction a method's
+own specification chooses, such as its dataset commitment. The registered in-proof hashes,
+each a function of a byte string $x$, are:
 
 #table(
-  columns: (1.9fr, 2.6fr, 1.2fr),
+  columns: (2.3fr, 2.6fr, 1fr),
   table.header[Identifier][Function of $x$][Output],
   [`urn:sparq:vcq:hash:sha-256`], [SHA-256 of $x$ #cite("FIPS180-4")], [32 bytes],
   [`urn:sparq:vcq:hash:poseidon2-bn254`], [$B(d, x)$ of the Poseidon2 profile of
@@ -1304,34 +1305,50 @@ The registered in-proof hashes, each a function of a byte string $x$, are:
     integer],
 )
 
-Under `urn:sparq:vcq:hash:poseidon2-bn254`, a method that hashes field elements inside a
-circuit #strong[MAY] instead apply $P$ of MRK-19 with a domain label of its own as the
-first input, and its specification then defines that construction. The choice moves cost
-between the prover and the verifier's native code: Poseidon2 is cheap inside an arithmetic
-circuit and costly in a general-purpose virtual machine, and SHA-256 the reverse.
+A #dfn[byte construction] of a digest is the byte string to which a function of the table
+is applied: its tags, salts, lengths and data in order. A #dfn[field construction] applies
+$P$ of MRK-19 to a sequence of elements of the scalar field of BN254, for a digest that a
+method computes inside an arithmetic circuit over that field.
 
 #rid("VCQ-HASH-1")
-A proof method specification #strong[MUST] state which of its digests the in-proof hash
-computes. Each such digest #strong[MUST] keep one input construction, with its tags, salts,
-lengths and order, under every in-proof hash that the method offers, so that only the
-function changes. The default in-proof hash is `urn:sparq:vcq:hash:sha-256`.
+A proof method specification #strong[MUST] list the digests that its in-proof hash computes
+and give each one byte construction. Under every in-proof hash that the method offers, the
+function of the table #strong[MUST] be applied to that byte construction, except that under
+`urn:sparq:vcq:hash:poseidon2-bn254` the specification #strong[MAY] declare a field
+construction for a digest. A field construction #strong[MUST]:
+
+- begin with the domain of an 8-byte ASCII label of its own, different from `VCQDIGST`, from
+  the labels of #cite("ZK-MERKLE-CRYPTOSUITE") and from the label of every other
+  construction of the method;
+- continue with the data of the byte construction after its tags, in their order, packed
+  into field elements by an injective map that keeps every salt whole: a salt is split into
+  parts below the field order and never reduced modulo that order;
+- write its output as 32 bytes, the field element as an unsigned big-endian integer.
+
+The default in-proof hash is `urn:sparq:vcq:hash:sha-256`. The choice moves cost between the
+prover and the verifier's native code: Poseidon2 is cheap inside an arithmetic circuit and
+costly in a general-purpose virtual machine, and SHA-256 the reverse.
 
 #rid("VCQ-HASH-2")
-A method that offers more than one in-proof hash #strong[MUST] name the value in each
-configuration or in the entry's `parameters`, and its method proof #strong[MUST] bind the
-value used (#rref("VCQ-MTH-1")). A method that names it in `parameters` #strong[MUST] use the
-member `inProofHash`, whose value is an identifier of the table above; an entry without the
-member uses SHA-256.
+The #dfn[effective in-proof hash] of an entry is the value of the member `inProofHash` of its
+`parameters`, or `urn:sparq:vcq:hash:sha-256` where the member is absent. A method that offers
+more than one in-proof hash #strong[MUST] accept that member. A method #strong[MUST] compute
+with the effective in-proof hash of the entry, the configuration that the entry selects
+#strong[MUST] have that in-proof hash, and the method proof #strong[MUST] bind it
+(#rref("VCQ-MTH-1")). Where a method compares `parameters` with a value of its own, it
+#strong[MUST] compare effective in-proof hashes, so that the member with the value
+`urn:sparq:vcq:hash:sha-256` and its absence compare equal. The request digest covers the
+entry as received.
 
 #rid("VCQ-HASH-3")
-A holder service and a verifier service #strong[MUST] treat an entry that names an in-proof
-hash outside the table above as not admitted (@sec-alg-admit), so that a verifier service
-lists no such entry (#rref("VCQ-REQ-15")) and a holder service sets it aside.
+A holder service and a verifier service #strong[MUST] treat an entry whose `inProofHash` is
+outside the table above, in the version of this specification that the service implements,
+as not admitted (@sec-alg-admit), so that a verifier service lists no such entry
+(#rref("VCQ-REQ-15")) and a holder service sets it aside.
 
-A new in-proof hash is added by a row with its own identifier, in a later version of this
-specification or in a specification that extends it, without a change to the algorithms.
-This specification states security properties for the registered values alone
-(@sec-sec-agility).
+A later version of this specification adds an in-proof hash by a row with its own
+identifier, without a change to the algorithms. This specification states security
+properties for the registered values alone (@sec-sec-agility).
 
 == Compatibility table <sec-compat>
 
@@ -1513,8 +1530,8 @@ its own choosing.
   absent, raise `INPUT_COMMITMENT_MISMATCH_ERROR`. Select a remaining entry `entry` and a
   signature mode `mode` of the request for which `ResultKind(request, entry, mode)` returns
   a kind and which the method supports for the credentials' profiles. Where the request has
-  `reuseMode`, select `freshProof` from its list (#rref("VCQ-PRE-11")). If no selection
-  exists, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
+  `reuseMode`, select `freshProof`, which its list contains (#rref("VCQ-REQ-24"),
+  #rref("VCQ-PRE-11")). If no selection exists, raise `NO_ACCEPTABLE_PROOF_METHOD_ERROR`.
 + Run Resolve Issuer Policy with `trustList` to get `policy`.
 + Where the method works over views, replace each selected credential by
   `Derive(request, entry, mode, credential)`, which takes the credential with its base
@@ -1772,16 +1789,19 @@ A change in SPARQL 1.2 or RDF 1.2, which are in progress, can change the result 
 A verifier withdraws a profile, a cryptosuite, a proof method or a configuration by leaving
 it out of its requests.
 
-The registered in-proof hashes (@sec-in-proof-hash) keep different margins. SHA-256
-#cite("FIPS180-4") keeps preimage resistance of about $2^128$ evaluations against the
-quantum adversary, by Grover's search #cite("GROVER"), and its collision resistance has a
-generic bound of about $2^128$ evaluations for the classical adversary and about $2^85$
-queries for the quantum adversary #cite("BHT"). Poseidon2 over BN254 outputs one field
-element of about 254 bits. Its collision resistance is an assumption, with a generic bound
-of about $2^127$ evaluations for the classical adversary and about $2^84$ queries for the
-quantum adversary #cite("BHT"), and its algebraic cryptanalysis is younger than that of
-SHA-256 #cite("POSEIDON2"). Each method specification gives, per configuration, the
-properties that depend on its in-proof hash (#rref("VCQ-MTH-7")).
+The registered in-proof hashes (@sec-in-proof-hash) keep different margins. For an ideal
+function with $N$ possible outputs, a generic preimage search takes about $N$ evaluations
+for the classical adversary and about $sqrt(N)$ oracle queries for the quantum adversary,
+by Grover's search #cite("GROVER"), and a generic collision search takes about $sqrt(N)$
+evaluations and about $N^(1\/3)$ oracle queries #cite("BHT"). These are the costs of
+known generic attacks, and no lower bound for a concrete function. $N$ is $2^256$ for
+SHA-256 #cite("FIPS180-4"), and the order $r$ of the scalar field, about $2^254$, for
+Poseidon2 over BN254, whose collision resistance is an assumption and whose algebraic
+cryptanalysis is younger than that of SHA-256 #cite("POSEIDON2"). The hiding of a salted
+commitment is a separate property, which each method states in the random-oracle model for
+a salt that is secret and drawn independently with high entropy. Each method specification
+gives, per configuration, the properties that depend on its in-proof hash
+(#rref("VCQ-MTH-7")).
 
 == Adversary models <sec-adversaries>
 
@@ -1815,8 +1835,8 @@ and signed messages of revealed mode, the credentials of disclosed mode, an agre
 commitment, a commitment computed without a salt or with a reused one
 (#rref("VCQ-ALG-9")), the result itself, and what a method places in `proofValue`. In hidden
 mode with a new salt, the recurring values are the result and those that the proof method
-declares (#rref("VCQ-MTH-5")). Fresh proof mode (@sec-reuse) adds no recurring value, since
-each presentation proves its credentials within its own method proof.
+declares (#rref("VCQ-MTH-5")). Fresh proof mode (@sec-reuse) adds no recurring
+credential-specific value to those of the signature mode.
 
 #issue(2)[
   Revealed mode, disclosed mode and agreed dataset commitments release recurring values by
@@ -1884,9 +1904,12 @@ same byte for byte, and its SHA-256 digest is printed here.
   The context and vocabulary files are incomplete, so this draft prints no digest of the
   context, and the examples of @sec-examples have yet to be expanded against it. The files
   lack the terms of issuance profiles, of the presentation proof, of the status and validity
-  checks and of the error types. They define `resultGraph` with a graph container and the
-  `issuer` of `holderBinding` as an ordered list.
-  Publication of the completed files with their digest closes this issue.
+  checks and of the error types, and the property `reuseMode`, which the context maps to
+  `vcq:reuseMode` with `@vocab` coercion, with the terms `freshProof`, `linkedReuse` and
+  `unlinkedReuse` mapped to their `vcq:` IRIs. They define `resultGraph` with a graph
+  container and the `issuer` of `holderBinding` as an ordered list. Publication of the
+  completed files with their digest, after a test that the list of `reuseMode` in a request
+  and its single value in a presentation expand to those IRIs, closes this issue.
 ]
 
 The SHA-256 digest of `https://www.w3.org/ns/credentials/v2` is

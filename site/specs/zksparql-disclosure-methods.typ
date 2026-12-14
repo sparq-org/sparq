@@ -136,9 +136,8 @@ defines it.
   #cite("FIPS180-4") of a canonical document and of a canonical proof configuration. For the
   configurations of full disclosure they are the last and the first 32 bytes of the issuer
   record's signed message.
-/ #dfn[in-proof hash]: The hash function, named in the entry, with which a method computes
-  the digests that are its own construction (@sec-disc-hash).
-/ #dfn[view hash]: The digest of the canonical document of a view under the in-proof hash.
+/ #dfn[view hash]: The digest of the canonical document of a view under the in-proof hash
+  (#msec("sec-terminology"), @sec-disc-hash).
 / #dfn[base proof]: The issuer proof that an issuer creates under `ecdsa-sd-2023` or
   `bbs-2023` and gives to the holder.
 / #dfn[mandatory N-Quads]: The N-Quads of a credential that the JSON pointers in its base
@@ -323,12 +322,13 @@ The properties of Table 7 are claimed for the registered configurations alone.
 
 == In-proof hash <sec-disc-hash>
 
-An entry names its in-proof hash in the member `inProofHash` of its `parameters` (Table 5),
-by an identifier of the registry of the main specification (#msec("sec-in-proof-hash")). Two
-values are registered, each with an output of 32 bytes:
+An entry names its effective in-proof hash (#mreq("VCQ-HASH-2")) in the member
+`inProofHash` of its `parameters` (Table 5), by an identifier of the registry of the main
+specification (#msec("sec-in-proof-hash")). Two values are registered, each with an output
+of 32 bytes:
 
-/ `urn:sparq:vcq:hash:sha-256`: SHA-256 #cite("FIPS180-4"). An entry without the member
-  `inProofHash` names this value.
+/ `urn:sparq:vcq:hash:sha-256`: SHA-256 #cite("FIPS180-4"), the effective in-proof hash of
+  an entry without the member `inProofHash`.
 / `urn:sparq:vcq:hash:poseidon2-bn254`: The Poseidon2 hash over the scalar field of BN254
   #cite("POSEIDON2") that the main specification defines for a byte string.
 
@@ -349,16 +349,17 @@ SHA-256 (#mreq("VCQ-DOC-9")).
 
 #rid("DISC-20")
 A prover and a verifier component #strong[MUST] compute every digest of the list above with
-the in-proof hash of the entry, and every other digest with the function that this
+the effective in-proof hash of the entry, and every other digest with the function that this
 specification, the main specification or the cryptosuite fixes for it.
 
 These methods prove nothing in zero knowledge, so binding the choice of in-proof hash means
 that the verifier recomputes every digest of that list with the value that the entry names:
 `Verify` requires that the entry of the statement has the `parameters` of the entry, and
 recomputes the view hashes and $k$ with that value (@sec-disc-verify, steps 3, 5 and 7).
-`Supports` and `EstablishKey` fail for an entry that names an unregistered value
-(#rref("DISC-9"), #mreq("VCQ-HASH-3")). The digests of full disclosure equal those of the
-zkVM method only between entries that name the same in-proof hash (@sec-disc-commit).
+Admit Proof Method Entry refuses an entry that names an unregistered value
+(#mreq("VCQ-HASH-3")), and `Supports` fails for a configuration that the implementation
+lacks. Under full disclosure, `policyDigest` and $k$ equal those of the zkVM method on the
+six conditions of @sec-disc-commit, among them one effective in-proof hash.
 
 Both methods compute these digests natively, outside any proof system, so the choice of
 value adds little to the work of the prover or of the verifier.
@@ -494,7 +495,7 @@ The `parameters` of an entry #strong[MUST] be a JSON object with the five requir
 of Table 5 and no member outside it. Its `suite` #strong[MUST] be the `suite` value of a
 configuration of the entry's method in Table 2, its `inProofHash`, when present,
 #strong[MUST] be a registered in-proof hash (@sec-disc-hash), and the other four members
-#strong[MUST] have the values that Table 5 gives for the method (Issue 5).
+#strong[MUST] have the values that Table 5 gives for the method.
 
 #table(
   columns: (1fr, 1.4fr, 1.4fr, 2.2fr),
@@ -608,24 +609,15 @@ main specification that runs them names the error. `Derive` and `Order` raise
 #mreq("VCQ-ANS-6") and `PROOF_CREATION_ERROR` otherwise. Every failure inside `Verify` ends
 it with a failure, which the main specification reports as `METHOD_PROOF_ERROR`.
 
-#issue(5)[
-  Two interfaces with the main specification are open. It gives a method version that fixes
-  every request limit an empty `parameters` object (#msec("sec-entries")), where
-  #rref("DISC-9") has five or six members. Step 6 of Create (#msec("sec-alg-create")) runs
-  Obtain Credential Graph before step 7 runs `Derive`, and `vcq:DataIntegritySd` admits derived
-  proofs alone, so a holder service with base proofs has no profile for step 6. Admitting
-  members other than limits, and running `Derive` first, would close this issue.
-]
-
 == Supports <sec-disc-supports>
 
 Inputs: `request`; `entry`. Output: ok, or a failure.
 
 + If `request` has `holderBinding`, `statusPolicy`, `validityTime` or `earliestCreated`, fail
   on a credential check.
-+ If `entry.parameters.suite` names no configuration of the method in Table 2, or
-  `entry.parameters.inProofHash` is present and names no registered in-proof hash
-  (@sec-disc-hash), fail.
++ If `entry.parameters.suite` names no configuration of the method in Table 2, fail.
++ If the implementation lacks that configuration or the effective in-proof hash of
+  `entry`, fail.
 + If the issuer policy has another form than listed keys, or `signatureMode` lacks
   `disclosed`, fail.
 + If no trust requirement names the profile of `cfg` and lists a key of its key type, or
@@ -654,7 +646,7 @@ Inputs: `request`; `entry`. Output: ok, or a failure.
 == Derive <sec-disc-derive>
 
 `Derive` supplies the derived credential that selective disclosure uses in the place of a
-credential (#msec("sec-alg-create"), step 7\; Issue 5). Inputs: `request`\; `entry`\; `mode`\;
+credential (#msec("sec-alg-create"), step 6). Inputs: `request`\; `entry`\; `mode`\;
 `credential` (a credential with a base proof of the cryptosuite of `cfg`, or a derived
 credential of it). Output: a derived credential. Error: `CREDENTIAL_NOT_ADMITTED_ERROR`.
 
@@ -781,9 +773,9 @@ outside it.
 
 The zkVM method computes a policy digest and a commitment of this layout over credentials
 that stay with the holder. The policy digests are equal byte for byte, and so are the
-commitments, for inputs that both methods admit, on six conditions: both entries name the
-same in-proof hash\; the zkVM entry names the cryptosuite of `cfg`\; its presentation is in
-hidden mode\; its limits are the fourteen integers and `EVALUATION`\; both derive the same
+commitments, for inputs that both methods admit, on six conditions: both entries have the
+same effective in-proof hash, which for the zkVM method is SHA-256\; the zkVM entry names
+the cryptosuite of `cfg`\; its presentation is in hidden mode\; its limits are the fourteen integers and `EVALUATION`\; both derive the same
 key table, as they do when every trust requirement that lists a key of the key type of `cfg`
 names `vcq:DataIntegrityRdfc`\; and both take the same salt, canonical documents and
 canonical proof configurations. An agreed commitment still serves the one signature mode of
@@ -959,7 +951,7 @@ by #rref("DISC-5") and #rref("DISC-19"), so `Verify` repeats the holder's comput
 frame and returns ok. A holder with the base proofs leaves the second case by deriving anew
 for $h$. The premises are those of #mreq("VCQ-STM-2") and four more: both services hold the
 same fixed context copies, count the work of rows 10 and 11 of Table 6 alike (Issue 1) and
-read the cryptosuites alike (Issue 6), and Create reaches `Derive` (Issue 5). Assurance: _assumed_ (Issue 3).
+read the cryptosuites alike (Issue 6). Assurance: _assumed_ (Issue 3).
 
 == Binding and possession <sec-disc-sec-binding>
 
@@ -1041,19 +1033,24 @@ whole credentials.
   key. _Proved_.
 / H, Hq: Holds if SHA-256 is collision resistant, for Hq also against quantum search. A
   generic search takes about $2^128$ evaluations, and that of #cite("BHT-1997") about
-  $2^85$. _Assumed_.
+  $2^85$ oracle queries. _Assumed_.
 / P, Pq: Holds if Poseidon2-BN254 (@sec-disc-hash), whose output is one field element of
   about 254 bits, is collision resistant, and under full disclosure also SHA-256 for the
   document and proof-configuration hashes. A generic search takes about $2^127$ evaluations,
-  and that of #cite("BHT-1997") about $2^84$\; the algebraic cryptanalysis of
+  and that of #cite("BHT-1997") about $2^84$ oracle queries\; the algebraic cryptanalysis of
   #cite("POSEIDON2") is younger than that of SHA-256, and the editors know of no quantum
   analysis beyond the generic search. _Assumed_.
 / B, Bq: As H and Hq, with the determinism of the recomputation. _Assumed_.
-/ C, Cq: Holds computationally for a salt drawn under #rref("DISC-15") that the party has
-  not learned, if SHA-256 behaves as a random function. For Cq, Grover's search
-  #cite("GROVER-1996") over the salts takes about $2^128$ evaluations, also for a stored
-  commitment. An agreed salt is as secret as the agreement keeps it. _Assumed_.
-/ Cp, Cpq: As C and Cq, if Poseidon2-BN254 behaves as a random function. _Assumed_.
+/ C, Cq: Holds computationally, if SHA-256 behaves as a random function, for a salt that
+  is secret from the party and drawn independently with high entropy, as #rref("DISC-15")
+  draws a salt of the holder's choosing. An agreed salt has this property only where the
+  agreement draws it so and keeps it from the party. A repeated commitment links the
+  presentations that carry it (L). For Cq, a generic search for the 256-bit salt
+  #cite("GROVER-1996") takes about $2^128$ oracle queries, also for a stored commitment.
+  _Assumed_.
+/ Cp, Cpq: Holds on the conditions of C, if Poseidon2-BN254 behaves as a random function,
+  for Cpq also against quantum algorithms. Several salts can give one output for a fixed
+  input, so a search for the salt is no test of a guess. _Assumed_.
 / W, Wq: Holds for the content of the withheld N-Quads, against parties other than the
   issuer, if HMAC-SHA-256 is pseudorandom under the label key that the issuer generates, for
   Wq with the margin that Grover's search leaves for a key of 256 bits. The derived proof
