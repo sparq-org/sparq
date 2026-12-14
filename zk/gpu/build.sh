@@ -27,7 +27,9 @@ fetch() {
         echo "Wrong source revision in $root/pin. Use a fresh directory." >&2; exit 1;
     }
     if ! git -C pin apply --reverse --check "$here/$4.patch" 2>/dev/null; then
-        git -C pin apply "$here/$4.patch"
+        git -C pin apply "$here/$4.patch" || {
+            echo "$4.patch does not apply to $root/pin. Use a fresh directory." >&2; exit 1;
+        }
     fi
 }
 

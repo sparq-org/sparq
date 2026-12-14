@@ -90,3 +90,14 @@ index b320789e..e59195f0 100644
 +    }
 
      std::vector<std::vector<uint32_t>> msm_scalar_indices;
+diff --git a/barretenberg/cpp/src/barretenberg/ipc/shm/spsc_shm.cpp b/barretenberg/cpp/src/barretenberg/ipc/shm/spsc_shm.cpp
+index 0587ab1f..da619654 100644
+--- a/barretenberg/cpp/src/barretenberg/ipc/shm/spsc_shm.cpp
++++ b/barretenberg/cpp/src/barretenberg/ipc/shm/spsc_shm.cpp
+@@ -260,5 +260,5 @@ void* SpscShm::peek(size_t want, uint32_t timeout_ns)
+
+     // Read head with acquire to synchronize wrap_head
+-    ctrl_->head.load(std::memory_order_acquire);
++    (void)ctrl_->head.load(std::memory_order_acquire);
+
+     uint64_t tail = ctrl_->tail.load(std::memory_order_relaxed);
