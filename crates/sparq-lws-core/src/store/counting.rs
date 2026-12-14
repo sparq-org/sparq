@@ -357,6 +357,14 @@ impl<S: SparqClient> CountingSparqClient<S> {
 
 #[async_trait]
 impl<S: SparqClient> SparqClient for CountingSparqClient<S> {
+    /// Snapshot of record IRIs with nonempty blob pointers, including retained bodies.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    async fn blob_resources(&self) -> Result<Vec<String>, SparqError> {
+        let _g = self.counters.op_guard();
+        self.counters.count_queries(1);
+        self.inner.blob_resources().await
+    }
+
     async fn begin_epoch(&self, lease: &super::LifecycleGuard) -> Result<u64, SparqError> {
         let _g = self.counters.op_guard();
         self.counters.count_queries(2);
@@ -854,6 +862,11 @@ impl<B: BlobStore> CountingBlobStore<B> {
 
 #[async_trait]
 impl<B: BlobStore> BlobStore for CountingBlobStore<B> {
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn key_admin(&self) -> Option<&dyn super::blob_crypt::KeyAdmin> {
+        self.inner.key_admin()
+    }
+
     fn requires_envelope(&self) -> bool {
         self.inner.requires_envelope()
     }

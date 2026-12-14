@@ -90,13 +90,29 @@ blobs refuses boot. Durable blobs with an ephemeral index also refuse unless
 that inconsistent combination; this override never permits a durable index with
 ephemeral bytes.
 
-SIGTERM or Ctrl-C stops accepting and drains requests. The periodic reconciler is
-stopped and awaited before `EmbeddedSparqClient::compact()` runs on the embedded
+For directory-backed embedded indexes, `SOLID_SERVER_SPARQ_WAL_COMPACT_BYTES`
+defaults to `268435456` (256 MiB) and requires a positive integer byte count.
+Once per minute the native server checks the combined size of root and named
+graph `wal.log` files off the actor. At or above the threshold it queues
+compaction on the actor. A failed check or compaction is logged and retried on
+a later check. The threshold is a trigger and writes can exceed it between checks.
+
+SIGTERM or Ctrl-C stops accepting and drains requests. The server stops WAL
+monitoring and the periodic reconciler and waits for accepted re-encryption before
+`EmbeddedSparqClient::compact()` runs on the embedded
 actor for a directory-backed index. Successful compaction empties its journals;
 a failure is logged and returns a non-zero exit while retaining recovery data.
 Dropping the final client joins its actor and explicitly releases its index locks.
 
 ## Backup and restore
+
+Encrypted blobs protect against lost or stolen volumes and snapshots, storage
+admins and cloud or backup operators with byte-plane access and no key grant.
+Root on a running host can still read memory and the mmap'd index.
+**The sparq index stores RDF in plaintext on disk and requires a CMK-encrypted
+block volume (EBS, Azure Disk or dm-crypt).** Application-level index encryption
+is research (#2567). Equal plaintext and media types can yield equal ETags across
+pods. Stored inserts use opaque tags.
 
 This procedure uses the durable `SOLID_SERVER_DATA_DIR` contract with the default
 native build and filesystem blob backend described above. It applies to both Solid
@@ -119,7 +135,9 @@ separately, retain its restricted permissions, and restore that same KEK before
 starting a build with `crypt` and `SOLID_SERVER_CRYPT_PROVIDER=local`. Preserve
 the protocol and configured pod scope used to wrap keys. Provider `none` refuses
 the restored major-2 directory; a missing or different KEK prevents decryption.
-The data-directory archive does not include a KEK stored outside that directory.
+For a backup taken during [rotation](blob-encryption.md#rotation-and-recovery),
+preserve and restore both KEK files. The data-directory archive does not include
+a KEK stored outside that directory.
 The format upgrade preserves an object backend's recorded backend and URL.
 
 ### Make an offline backup

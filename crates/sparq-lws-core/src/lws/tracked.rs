@@ -208,6 +208,15 @@ impl<S> std::ops::Deref for Tracked<S> {
 
 #[async_trait]
 impl<S: Store> Store for Tracked<S> {
+    /// Shared encrypted-store administration, absent on plaintext backends.
+    #[cfg(all(feature = "crypt", not(target_arch = "wasm32")))]
+    fn crypt_admin(&self) -> Option<std::sync::Arc<dyn crate::store::blob_crypt::CryptAdmin>>
+    where
+        Self: 'static,
+    {
+        self.inner.crypt_admin()
+    }
+
     async fn begin_epoch(&self, lease: &crate::store::LifecycleGuard) -> ServerResult<u64> {
         self.inner.begin_epoch(lease).await
     }

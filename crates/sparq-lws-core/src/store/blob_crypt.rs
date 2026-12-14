@@ -326,7 +326,6 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             pods: Mutex::new(HashMap::new()),
         };
         let mut validated = false;
-        let mut local_kek_id = None;
         for record in this.records.all().await? {
             if record.scheme != scheme.as_str() {
                 return Err(invalid_record());
@@ -334,16 +333,6 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
             let wrapped = WrappedKey::from_bytes(&record.wrapped).map_err(crypt_error)?;
             if wrapped.provider_id != this.provider.id() {
                 return Err(crypt_error(sparq_lws_crypt::Error::WrongProvider));
-            }
-            // Local storage uses one KEK, including for records opened lazily.
-            if this.provider.id() == "local" {
-                if local_kek_id
-                    .as_ref()
-                    .is_some_and(|id| id != &wrapped.kek_id)
-                {
-                    return Err(crypt_error(sparq_lws_crypt::Error::WrongKek));
-                }
-                local_kek_id = Some(wrapped.kek_id.clone());
             }
             let id = record.id()?;
             if record.current {
@@ -353,6 +342,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                 }
             }
             if validated && !record.current {
+                this.provider.check_kek(&wrapped).map_err(crypt_error)?;
                 continue;
             }
             let key = this
@@ -561,6 +551,52 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         result
     }
 
+    // The pod slot is held throughout. A cancelled publication or retirement may
+    // have committed without replying, so consult the durable current flag first.
+    async fn resolve_current(
+        &self,
+        scope: &BlobScope,
+        current: &mut Option<PodKey>,
+    ) -> Result<Option<[u8; 16]>, BlobError> {
+        match *current {
+            Some(PodKey::Current(id)) => Ok(Some(id)),
+            Some(PodKey::Pending(id)) => {
+                let active = match self.records.load(&id).await {
+                    Ok(record)
+                        if record.pod == scope.0 && record.scheme == self.scheme.as_str() =>
+                    {
+                        record.current
+                    }
+                    Ok(_) => return Err(invalid_record()),
+                    Err(BlobError::UnknownDataKey) => false,
+                    Err(error) => return Err(error),
+                };
+                *current = active.then_some(PodKey::Current(id));
+                Ok(active.then_some(id))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn retire(
+        &self,
+        scope: &BlobScope,
+        current: &mut Option<PodKey>,
+        cached: &mut SlotState<CachedDek>,
+    ) -> Result<(), BlobError> {
+        let mut old = cached.value.take().ok_or_else(invalid_record)?;
+        if old.record.pod != scope.0 || old.record.scheme != self.scheme.as_str() {
+            return Err(invalid_record());
+        }
+        let id = old.record.id()?;
+        old.record.current = false;
+        *current = Some(PodKey::Pending(id));
+        self.records.save(&old.record).await?;
+        cached.value = Some(old);
+        *current = None;
+        Ok(())
+    }
+
     async fn encrypt_current(
         &self,
         scope: &BlobScope,
@@ -569,26 +605,8 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
         current: &mut Option<PodKey>,
     ) -> Result<Bytes, BlobError> {
         loop {
-            let id = match *current {
-                Some(PodKey::Current(id)) => id,
-                Some(PodKey::Pending(id)) => {
-                    let record = match self.records.load(&id).await {
-                        Ok(record) => record,
-                        Err(BlobError::UnknownDataKey) => {
-                            *current = None;
-                            continue;
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    if record.pod != scope.0 || record.scheme != self.scheme.as_str() {
-                        return Err(invalid_record());
-                    }
-                    *current = record.current.then_some(PodKey::Current(id));
-                    if current.is_none() {
-                        continue;
-                    }
-                    id
-                }
+            let id = match self.resolve_current(scope, current).await? {
+                Some(id) => id,
                 None => self.generate(scope, current).await?,
             };
             let slot = self.key_slot(id).await;
@@ -600,11 +618,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                 return Err(invalid_record());
             }
             if c.dek.seal_count() >= self.options.rotate_at {
-                let mut retired = c.record.clone();
-                retired.current = false;
-                self.records.save(&retired).await?;
-                c.record = retired;
-                *current = None;
+                self.retire(scope, current, &mut cached).await?;
                 continue;
             }
             if c.dek.seal_count() >= c.record.reserved_seals {
@@ -625,7 +639,11 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                 .map_err(crypt_error);
         }
     }
-    async fn decrypt(&self, scope: Option<&BlobScope>, key: &str) -> Result<Bytes, BlobError> {
+    async fn decrypt(
+        &self,
+        scope: Option<&BlobScope>,
+        key: &str,
+    ) -> Result<(Bytes, bool), BlobError> {
         let body = match scope {
             Some(scope) => self.inner.get_scoped(scope, key).await?,
             None => self.inner.get(key).await?,
@@ -636,7 +654,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                     "encrypted body requires an envelope".into(),
                 ));
             }
-            return Ok(body);
+            return Ok((body, false));
         }
         let id = parse_header(&body)
             .ok_or_else(|| crypt_error(sparq_lws_crypt::Error::MalformedInput))?
@@ -653,7 +671,7 @@ impl<B: BlobStore, K: KeyProvider> EncryptingBlobStore<B, K> {
                     "data-key pod does not match resource pod".into(),
                 ));
             }
-            Ok(Bytes::from(plaintext))
+            Ok((Bytes::from(plaintext), c.record.current))
         }
         .await;
         drop(cached);
@@ -676,17 +694,21 @@ fn envelope_key(key: &str) -> bool {
 
 #[async_trait]
 impl<B: BlobStore, K: KeyProvider> BlobStore for EncryptingBlobStore<B, K> {
+    fn key_admin(&self) -> Option<&dyn KeyAdmin> {
+        Some(self)
+    }
+
     fn requires_envelope(&self) -> bool {
         true
     }
 
     async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
         // Unscoped reads authenticate by blob key; resource reads use get_scoped.
-        self.decrypt(None, key).await
+        self.decrypt(None, key).await.map(|(bytes, _)| bytes)
     }
 
     async fn get_scoped(&self, scope: &BlobScope, key: &str) -> Result<Bytes, BlobError> {
-        self.decrypt(Some(scope), key).await
+        self.decrypt(Some(scope), key).await.map(|(bytes, _)| bytes)
     }
 
     async fn put(&self, _: &str, _: Bytes) -> Result<(), BlobError> {
@@ -763,6 +785,9 @@ impl<S: SparqClient + 'static, B: BlobStore> CompositeStore<S, B> {
         })
     }
 }
+
+mod maintenance;
+pub use maintenance::{CryptAdmin, KeyAdmin};
 
 #[cfg(test)]
 mod tests;

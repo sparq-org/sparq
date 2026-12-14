@@ -199,7 +199,8 @@ mod durable {
         key: &auth_fixture::KeyKit,
     ) -> Request<Body> {
         let token = auth_fixture::mint_access_token(issuer, &key.thumbprint);
-        let proof = auth_fixture::mint_dpop_proof(key, method, &format!("{BASE}{path}"), &token);
+        let target = path.split('?').next().unwrap();
+        let proof = auth_fixture::mint_dpop_proof(key, method, &format!("{BASE}{target}"), &token);
         Request::builder()
             .method(method)
             .uri(format!("{BASE}{path}"))
@@ -241,6 +242,98 @@ mod durable {
         }
         assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
         etag
+    }
+
+    #[tokio::test]
+    async fn native_admin_routes_rotate_rewrap_and_reseal_through_shared_handles() {
+        let dir = Directory::new();
+        let old = kek(&dir, "old", 1);
+        let active = kek(&dir, "new", 2);
+        let issuer = auth_fixture::KeyKit::generate();
+        let key = auth_fixture::KeyKit::generate();
+        let (index, router, _) = app(&local(&dir, &old, &[]), &issuer, true, false)
+            .await
+            .unwrap();
+        let tag = put_get(&router, "/alice/data", &issuer, &key).await;
+        let iri = format!("{BASE}/alice/data");
+        let initial = index.get_meta(&iri).await.unwrap();
+        let original = raw(&dir, &initial.blob_key);
+        drop((index, router));
+
+        let transition = local(&dir, &active, &[(ENV_PREVIOUS_KEK, old.to_str().unwrap())]);
+        let (index, router, task) = app(&transition, &issuer, false, true).await.unwrap();
+        let pod = "https%3A%2F%2Fpod.example%2Falice%2F";
+        let rotate = format!("/admin/crypt/rotate-dek?pod={pod}");
+        let reseal = format!("/admin/crypt/reencrypt?pod={pod}");
+        let rewrap = "/admin/crypt/rewrap";
+        for path in [rotate.as_str(), rewrap, &reseal] {
+            let req = Request::post(path).body(Body::empty()).unwrap();
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        for path in [
+            "/admin/crypt/rotate-dek",
+            "/admin/crypt/reencrypt?pod=",
+            "/admin/crypt/reencrypt?pod=x&pod=y",
+            "/admin/crypt/reencrypt?pod=https://pod.example/a%20b/",
+            "/admin/crypt/reencrypt?pod=https://pod.example/a/b/",
+            "/admin/crypt/rotate-dek?pod=https://pod.example/../",
+            "/admin/crypt/rotate-dek?pod=https://other.example/",
+            "/admin/crypt/rewrap?pod=x",
+        ] {
+            let req = request("POST", path, b"", &issuer, &key);
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(records(&index).await.len(), 1);
+        for (path, expected) in [
+            (rewrap, StatusCode::NO_CONTENT),
+            (rotate.as_str(), StatusCode::NO_CONTENT),
+            (reseal.as_str(), StatusCode::ACCEPTED),
+        ] {
+            let req = request("POST", path, b"", &issuer, &key);
+            let response = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert!(to_bytes(response.into_body(), 0).await.unwrap().is_empty());
+            if path != reseal {
+                assert_eq!(index.get_meta(&iri).await.unwrap(), initial);
+                assert_eq!(raw(&dir, &initial.blob_key), original);
+            }
+        }
+        index.lifecycle().wait_for_crypt().await;
+        let after = index.get_meta(&iri).await.unwrap();
+        assert_ne!(after.blob_key, initial.blob_key);
+        assert_eq!(after.etag, initial.etag);
+        assert_eq!(after.last_modified, initial.last_modified);
+        let bytes = raw(&dir, &after.blob_key);
+        assert_ne!(
+            sparq_lws_crypt::parse_header(&bytes).unwrap().dek_id,
+            sparq_lws_crypt::parse_header(&original).unwrap().dek_id
+        );
+        assert!(!bytes.windows(BODY.len()).any(|part| part == BODY));
+        assert!(!FsBlobStore::open(dir.0.join("blobs"))
+            .unwrap()
+            .exists(&initial.blob_key)
+            .unwrap());
+        let task = task.unwrap();
+        task.abort();
+        let _ = task.await;
+        drop((index, router));
+        assert!(app(&local(&dir, &old, &[]), &issuer, false, false)
+            .await
+            .is_err());
+        let (_, router, _) = app(&local(&dir, &active, &[]), &issuer, false, false)
+            .await
+            .unwrap();
+        let req = request("GET", "/alice/data", b"", &issuer, &key);
+        let response = router.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::ETAG], tag);
+        assert_eq!(to_bytes(response.into_body(), 1 << 20).await.unwrap(), BODY);
     }
 
     #[tokio::test]

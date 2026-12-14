@@ -1,0 +1,90 @@
+//! Native crypt administration. Only status codes cross the HTTP boundary.
+
+use std::sync::Arc;
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode, Uri},
+    Extension,
+};
+
+use crate::{
+    auth::VerifiedToken,
+    authz::AccessMode,
+    error::{ServerError, ServerResult},
+    ldp::handler::{request_origin, LdpState},
+    store::{BlobScope, Store},
+};
+
+const ROTATE: &str = "/admin/crypt/rotate-dek";
+const REWRAP: &str = "/admin/crypt/rewrap";
+const REENCRYPT: &str = "/admin/crypt/reencrypt";
+pub(crate) const PATHS: [&str; 3] = [ROTATE, REWRAP, REENCRYPT];
+
+pub(crate) async fn solid<S: Store + 'static>(
+    State(state): State<Arc<LdpState<S>>>,
+    Extension(token): Extension<VerifiedToken>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ServerResult<StatusCode> {
+    let root = format!("{}/", state.base_url().trim_end_matches('/'));
+    state
+        .authorize_iri(&root, AccessMode::Write, &token, request_origin(&headers))
+        .await?;
+    if token.web_id.is_none() {
+        return Err(ServerError::Forbidden);
+    }
+    Ok(serve(&state.store, &root, uri.path(), uri.query()).await)
+}
+
+pub(crate) async fn serve<S: Store + 'static>(
+    store: &S,
+    root: &str,
+    path: &str,
+    query: Option<&str>,
+) -> StatusCode {
+    let Some(admin) = store.crypt_admin() else {
+        return StatusCode::NOT_FOUND;
+    };
+    let Ok(guard) = store.lifecycle().crypt_job.clone().try_lock_owned() else {
+        return StatusCode::CONFLICT;
+    };
+    let result = if path == REWRAP {
+        if query.is_some_and(|q| !q.is_empty()) {
+            return StatusCode::BAD_REQUEST;
+        }
+        admin.rewrap().await
+    } else {
+        let mut fields = url::form_urlencoded::parse(query.unwrap_or_default().as_bytes());
+        let Some((name, value)) = fields.next() else {
+            return StatusCode::BAD_REQUEST;
+        };
+        let pod = BlobScope(value.into_owned());
+        if name != "pod"
+            || fields.next().is_some()
+            || pod.0.trim().is_empty()
+            || !admin.accepts_pod(root, &pod)
+        {
+            return StatusCode::BAD_REQUEST;
+        }
+        match path {
+            ROTATE => admin.rotate_dek(&pod).await,
+            REENCRYPT => {
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Err(error) = admin.reencrypt(&pod).await {
+                        tracing::warn!(%error, "blob re-encryption incomplete");
+                    } else {
+                        tracing::info!("blob re-encryption complete");
+                    }
+                });
+                return StatusCode::ACCEPTED;
+            }
+            _ => return StatusCode::NOT_FOUND,
+        }
+    };
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
