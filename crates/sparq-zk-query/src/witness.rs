@@ -789,10 +789,13 @@ pub(crate) fn read_opening(plan: &Plan) -> ReadOpening {
 
 // Identity-only source terms do not need the narrower scalar parser profile.
 // Admit those bounds only when a private lexical opening is consumed as a value.
-/// A value read under an indexed opening. The key relation reads a selector
-/// literal as an integer, a decimal, a date, a date-time, a boolean or a string,
-/// so a literal outside those is refused by name rather than opened. Every
-/// built-in integer subtype reads as an integer, so each one is admitted.
+/// A filter read under an indexed opening. The circuit reads as values the
+/// `xsd:string` literals and the literals whose comparison key carries the
+/// decimal, date, date-time or boolean class, so a literal outside those is
+/// refused by name rather than opened. The admitted set is read by class rather
+/// than by datatype name, so every built-in integer subtype is admitted. A
+/// selector's own literals go through the key check instead, under
+/// `codegen_indexed`, and carry no rule of their own here.
 pub(crate) fn indexed_read_opening(
     term: Option<&oxrdf::Term>,
     capacity: usize,

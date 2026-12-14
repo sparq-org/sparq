@@ -161,13 +161,14 @@ literal only where the current reading gives it the same key
 and the index order never depends on the legacy one.
 
 **Creation time.** Where the proof configuration carries
-`dcterms:created`, its object is an `xsd:dateTime` literal with a timezone that
-the current reading accepts, and `indexed::metadata` computes its comparison key
-with that reading; anything else is `indexed creation time`. `indexed::metadata`
-is the one helper both issuance and message reconstruction take the proof
-metadata from, so the legacy reading takes no part in this member anywhere, in a
-quad or in the configuration. `metadata::from_configuration` keeps the legacy
-reading for the two older identifiers.
+`dcterms:created`, its object is an `xsd:dateTime` literal whose comparison key
+under the current reading carries the zoned date-time class `0x03`; anything
+else is `indexed creation time`. `indexed::metadata` computes that key with the
+current reading, and it is the one helper issuance and message reconstruction
+take the proof metadata from. The admitted set is again one on which the two
+readings agree, so the signed metadata digest does not depend on which of them a
+caller applies. `metadata::from_configuration` keeps the legacy reading for the
+two older identifiers.
 
 **Interval rule.** A query interval over the index order is admitted only within
 one comparison class, and only for the decimal (`0x01`) and calendar-day (`0x08`)

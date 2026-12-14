@@ -51,11 +51,12 @@ pub fn signed_message(credential: &p::Credential, key: &sig::PublicKey) -> Resul
 }
 
 /// Proof metadata of this member. Where the proof configuration carries a
-/// creation time, its object is an `xsd:dateTime` literal with a timezone that
-/// the current key relation reads, and its comparison key is the one that
-/// reading gives. The legacy timezone reading that MRK-11 reserves for the two
-/// older identifiers takes no part in this member, in a quad or in the
-/// configuration.
+/// creation time, its object is an `xsd:dateTime` literal whose comparison key
+/// under the current reading carries the zoned date-time class, and the key in
+/// its cell is the one that reading gives. The admitted set is one on which the
+/// current reading and the legacy reading that MRK-11 reserves for the two
+/// older identifiers agree, as the admitted set of `Index::build` already is
+/// for a quad.
 pub fn metadata(config: &str, key: &sig::PublicKey) -> Result<crate::metadata::Metadata, Error> {
     let metadata = crate::metadata::from_configuration_with(config, key, false)?;
     if let Some(Term::Literal(created)) = &metadata.created {

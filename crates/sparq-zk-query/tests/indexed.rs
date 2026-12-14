@@ -540,6 +540,11 @@ fn an_indexed_opening_admits_one_credential_per_issuer() {
     assert!(!whole_source.contains("one_credential_per_issuer"));
     assert!(whole_source.contains("check_suite_dataset"));
     assert!(render(&whole,[&one,&same]).is_ok());
+    // The duplicate-content pair reaches the same rendering, because the rule
+    // that separates it is the base method's: `check_suite_dataset` above, and
+    // `Compiler::prove_with_envelope`, which takes the messages asserted equal
+    // at the top of this test through `credential::messages_for_plan`.
+    assert!(render(&whole,[&one,&twin]).is_ok());
 }
 
 /// Opened scans change the relation the method proves, so an indexed profile
@@ -608,9 +613,11 @@ fn an_indexed_filter_read_admits_the_circuit_s_value_classes() {
 
 /// Ordinary and closed value reads under one profile select the same read
 /// checker and the same rendered opening, so a credential an ordinary filter
-/// reads is one a closed read reads as well. Restoring the separate selection
-/// in `codegen_closed::emit_reads` or `witness_closed` makes the closed reads
-/// below fail.
+/// reads is one a closed read reads as well. Both sites take the checker from
+/// `codegen::read_checker` and the renderer from `witness::read_opening`;
+/// making either select the non-indexed form, or restoring the separate
+/// selection in `codegen_closed::emit_reads` or `witness_closed`, makes the
+/// generated-source assertions below fail.
 #[test]
 fn ordinary_and_closed_value_reads_share_the_profile_s_selection() {
     let xsd=|t:&str| format!("http://www.w3.org/2001/XMLSchema#{t}");
