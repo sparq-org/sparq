@@ -72,6 +72,9 @@ impl RevealedInputs {
             }
             let key = sparq_merkle_suite::metadata::key_cell(&signature.key)
                 .map_err(|e| Error::Invalid(e.to_string()))?;
+            // An exact repeat already suffices to refuse. Different messages
+            // can open the same content, so both circuits also check C5 on
+            // the private openings bound to these ordered public inputs.
             if messages.contains(&signature.message) {
                 return Err(Error::DuplicateCredential);
             }

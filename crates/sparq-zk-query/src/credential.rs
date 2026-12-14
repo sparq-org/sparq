@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{poseidon as suite, Fr};
 use sparq_zk::{
     field::{field_from_hex_str_strict, field_to_be_bytes_32},
-    sig,
+    poseidon2, sig,
 };
 
 /// The initial issuer registry uses the shared membership relation.
@@ -30,6 +30,8 @@ pub const METHOD_CAPACITY: usize = 128;
 pub const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 /// Named graph reserved for method-derived issuer assertions.
 pub const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
+/// Poseidon2 domain for private MRK-35 content digests ("VCQCONT1").
+pub const CONTENT_DOMAIN: u64 = 0x564351434f4e5431;
 pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 
 /// Fixed suite encoding for request parameters and released RDF terms.
@@ -215,15 +217,7 @@ impl Credential {
         }
         Ok(values.into_iter().next())
     }
-    /// Derive the signed issuer, verification method and verifying key.
-    pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
-        #[cfg(test)]
-        TRUST_MEMBER_CHECKS.set(TRUST_MEMBER_CHECKS.get() + 1);
-        if !suite::verify(&self.credential, &self.issuer) {
-            return Err(Error::Invalid(
-                "credential suite signature or opening".into(),
-            ));
-        }
+    fn issuer_iri(&self) -> Result<oxrdf::NamedNode, Error> {
         let subject = self.vc_subject()?;
         let Some(Term::NamedNode(issuer)) = self
             .property(&subject, "https://www.w3.org/2018/credentials#issuer")
@@ -233,11 +227,49 @@ impl Credential {
                 "credential issuer cardinality or kind".into(),
             ));
         };
+        Ok(issuer)
+    }
+
+    // Suite issuance already sorts by unsigned quad hash. Bind the count at
+    // the end so even a different-length sequence needs a hash collision.
+    fn content_digest(&self) -> Result<Fr, Error> {
+        let quads = self.quads()?;
+        let count = self.credential.count;
+        if quads.len() != count as usize {
+            return Err(Error::Invalid("credential quad count".into()));
+        }
+        let mut state = Fr::from(0);
+        let mut previous = None;
+        for quad in quads {
+            let hash = suite::quad_hash(&quad).map_err(suite_error)?;
+            if previous.is_some_and(|prior| prior >= hash) {
+                return Err(Error::Invalid("credential quad order".into()));
+            }
+            previous = Some(hash);
+            state = poseidon2::hash(&[state, hash]);
+        }
+        Ok(poseidon2::hash(&[
+            Fr::from(CONTENT_DOMAIN),
+            Fr::from(count),
+            state,
+        ]))
+    }
+
+    /// Derive the signed issuer, verification method and verifying key.
+    pub fn trust_member(&self) -> Result<crate::envelope_policy::TrustMember, Error> {
+        #[cfg(test)]
+        TRUST_MEMBER_CHECKS.set(TRUST_MEMBER_CHECKS.get() + 1);
+        if !suite::verify(&self.credential, &self.issuer) {
+            return Err(Error::Invalid(
+                "credential suite signature or opening".into(),
+            ));
+        }
+        let issuer = self.issuer_iri()?;
         let Some(Term::NamedNode(method)) = self.metadata()?.verification_method else {
             return Err(Error::Invalid("credential verification method".into()));
         };
         Ok(crate::envelope_policy::TrustMember {
-            issuer: issuer.clone(),
+            issuer,
             verification_method: method,
             key: self.issuer,
         })
@@ -397,7 +429,7 @@ pub fn assemble_dataset(
     })
 }
 
-/// Check the requested credential limit before computing any message pairs.
+/// Check the requested credential limit before comparing credential content.
 pub(crate) fn messages_for_plan(
     plan: &crate::plan::Plan,
     credentials: &[Credential],
@@ -405,21 +437,29 @@ pub(crate) fn messages_for_plan(
     if credentials.len() > plan.bounds().credentials as usize {
         return Err(Error::Capacity("credential dataset".into()));
     }
-    distinct_messages(credentials)
+    checked_messages(credentials)
 }
 
-/// Keep holder order. The signed message identifies a credential independently
-/// of its signature, membership path and presentation-local graph label.
-pub(crate) fn distinct_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
-    let mut messages = Vec::with_capacity(credentials.len());
+/// VCQ-DAT-5 compares the root issuer and the complete graph. Signature,
+/// proof configuration, salt and presentation-local graph names are irrelevant.
+pub(crate) fn distinct_credentials(credentials: &[Credential]) -> Result<(), Error> {
+    if credentials.len() < 2 {
+        return Ok(());
+    }
+    let mut seen = std::collections::BTreeSet::new();
     for credential in credentials {
-        let message = suite::field_bytes(credential.signed_message()?);
-        if messages.contains(&message) {
+        let identity = (credential.issuer_iri()?, credential.content_digest()?);
+        if !seen.insert(identity) {
             return Err(Error::DuplicateCredential);
         }
-        messages.push(message);
     }
-    Ok(messages)
+    Ok(())
+}
+
+/// The commitment still covers the salted messages in holder order.
+pub(crate) fn checked_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    distinct_credentials(credentials)?;
+    signed_messages(credentials)
 }
 
 /// Assemble graph views from signed credentials and verifier-selected trust members.
@@ -436,7 +476,7 @@ pub fn assemble_issuer_dataset(
         .map(trust_member_digest)
         .collect::<Result<Vec<_>, _>>()?;
     canonical_set_root(&members)?;
-    distinct_messages(credentials)?;
+    distinct_credentials(credentials)?;
     let mut opened = Vec::with_capacity(credentials.len());
     let mut issuers = Vec::with_capacity(credentials.len());
     for (index, credential) in credentials.iter().enumerate() {
@@ -452,11 +492,14 @@ pub fn assemble_issuer_dataset(
 /// Salted commitment to the ordered suite messages. This low-level encoding
 /// does not admit credentials or assign graphs.
 pub fn dataset_commitment(credentials: &[Credential], salt: Word) -> Result<Word, Error> {
-    let messages = credentials
+    Ok(commit_messages(&signed_messages(credentials)?, salt))
+}
+
+fn signed_messages(credentials: &[Credential]) -> Result<Vec<Word>, Error> {
+    credentials
         .iter()
         .map(|c| c.signed_message().map(suite::field_bytes))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(commit_messages(&messages, salt))
+        .collect()
 }
 
 pub(crate) fn commit_messages(messages: &[Word], salt: Word) -> Word {

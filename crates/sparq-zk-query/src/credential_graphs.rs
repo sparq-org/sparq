@@ -2,7 +2,7 @@
 //!
 //! This fixture assigns graph ranks in strictly increasing signed-message order.
 //! The authenticated method preserves the holder's order. Both require distinct
-//! signed messages before assigning graph labels.
+//! issuer and content pairs before assigning graph labels.
 //! The signed RDF vc:issuer field supplies the issuer IRI. A verifier-owned
 //! public registry binds it to the signing key verified by the suite. Lane E
 //! replaces this stand-in with its policy and envelope integration. This profile is research code and is not externally audited.
@@ -17,7 +17,7 @@ use crate::{
 pub const VERIFIED_ISSUER: &str = crate::credential::VERIFIED_ISSUER;
 pub const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 pub fn canonical_credentials(credentials: Vec<Credential>) -> Result<Vec<Credential>, Error> {
-    let messages = crate::credential::distinct_messages(&credentials)?;
+    let messages = crate::credential::checked_messages(&credentials)?;
     let mut keyed: Vec<_> = messages.into_iter().zip(credentials).collect();
     keyed.sort_unstable_by_key(|(message, _)| *message);
     Ok(keyed.into_iter().map(|(_, c)| c).collect())
@@ -139,7 +139,7 @@ pub(crate) fn is_profile(plan: &Plan) -> bool {
 }
 /// Complete suite cells for the credential-scoped graph profile.
 pub fn cells(credentials: &[Credential]) -> Result<Vec<CredentialCells>, Error> {
-    crate::credential::distinct_messages(credentials)?;
+    crate::credential::distinct_credentials(credentials)?;
     open_cells(credentials)
 }
 fn open_cells(credentials: &[Credential]) -> Result<Vec<CredentialCells>, Error> {
@@ -264,7 +264,7 @@ pub fn key_name(key: &sparq_zk::sig::PublicKey) -> Result<oxrdf::NamedNode, Erro
 }
 pub(crate) fn check_issuer_registry(plan: &Plan, credentials: &[Credential]) -> Result<(), Error> {
     let messages = crate::credential::messages_for_plan(plan, credentials)?;
-    if messages.windows(2).any(|pair| pair[0] > pair[1]) {
+    if messages.windows(2).any(|pair| pair[0] >= pair[1]) {
         return Err(Error::Invalid("canonical credential order".into()));
     }
     if let Some(types) = plan.nodes.iter().find_map(|n| match n.operator {

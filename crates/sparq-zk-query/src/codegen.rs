@@ -296,7 +296,15 @@ fn generate_inner(plan: &Plan, mode: GenerationMode) -> Result<Package, Error> {
             }
         }
         let messages = array((0..capacities.len()).map(|c| format!("opened_{c}.message()")));
-        writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, credential_count, presentation_salt, input_commitment);").unwrap();
+        let issuers = array((0..capacities.len()).map(|c| {
+            if canonical_envelope {
+                format!("issuer_{c}.enc()")
+            } else {
+                format!("opened_{c}.fixture_issuer()")
+            }
+        }));
+        let contents = array((0..capacities.len()).map(|c| format!("opened_{c}.content()")));
+        writeln!(source,"    core::ops_core_statement::check_suite_dataset({messages}, {issuers}, {contents}, credential_count, presentation_salt, input_commitment);").unwrap();
     } else {
         writeln!(source,"    let {dataset_name} = ops_core::open_dataset::<{}, {}, {}>(credentials, counts, credential_count, bounds);",cap.credentials,cap.quads_per_credential,cap.credentials*cap.quads_per_credential).unwrap();
         source.push_str("    ops_core_statement::check_dataset(credentials, counts, credential_count, presentation_salt, input_commitment, signature_mode);\n");

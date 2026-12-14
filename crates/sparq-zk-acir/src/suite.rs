@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{metadata, poseidon as suite};
 use sparq_zk::Fr;
 use sparq_zk_query::{
-    credential::{Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+    credential::{Credential, CONTENT_DOMAIN, VERIFIED_ISSUER, VERIFIED_ISSUERS},
     driver::BackendWitness,
     plan::Plan,
     Error,
@@ -104,6 +104,7 @@ pub(crate) fn dataset(
     c.range(hidden, 1);
     c.constrain(public.revealed[0], c.mul(c.not(hidden), count));
     let mut messages = Vec::new();
+    let mut identities = Vec::new();
     let mut used = Vec::new();
     let mut dataset = Vec::new();
     let limits = plan.opening_profile().limits();
@@ -152,6 +153,7 @@ pub(crate) fn dataset(
         let mut leaves = vec![];
         let mut flags = vec![];
         let mut previous = None;
+        let mut content = c.zero();
         let mut quads = Vec::new();
         let assertion = term::iri(VERIFIED_ISSUER);
         for j in 0..n {
@@ -180,6 +182,9 @@ pub(crate) fn dataset(
                 c.implies(live, c.field_lt(prior, hash), c.one());
             }
             previous = Some(hash);
+            // MRK-35 uses the strictly ordered hashes before leaf salting.
+            // Omit inactive rows even when two slot capacities differ.
+            content = c.select(live, c.hash(&[content, hash]), content);
             let leaf_salt = c.hash(&[c.constant(suite::SALT_DOMAIN), salt, c.constant(j)]);
             leaves.push(c.mul(
                 live,
@@ -192,6 +197,7 @@ pub(crate) fn dataset(
                 object_enc: o.enc,
             });
         }
+        let content = c.hash(&[c.constant(CONTENT_DOMAIN), qcount, content]);
         let root = root(c, leaves, &flags);
         c.section.set("metadata");
         let meta = cred.map(Credential::metadata).transpose()?;
@@ -288,6 +294,7 @@ pub(crate) fn dataset(
             );
             c.mul(hit, q.object_enc)
         }));
+        identities.push((issuer_enc, content));
         let leaf = c.hash(&[
             c.constant(0x5643515f454b4559u64),
             issuer_enc,
@@ -337,7 +344,7 @@ pub(crate) fn dataset(
         });
     }
     c.section.set("credential distinctness");
-    crypto::distinct_messages(c, &messages, &used);
+    crypto::distinct_credentials(c, &identities, &used);
     c.section.set("commitment");
     crypto::commitment(
         c,

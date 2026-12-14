@@ -499,6 +499,42 @@ fn signed_dataset_derives_each_issuer_from_its_authorized_identity_method_and_ke
     );
 }
 #[test]
+fn identity_survives_reissuance_reordering_and_key_rotation() {
+    use sparq_zk_query::credential::assemble_issuer_dataset;
+    let a = "_:a <urn:p> <urn:x> .";
+    let b = "_:a <urn:q> <urn:y> .";
+    let first = authenticated::canonical_sign(&format!("{a}\n{b}"), 0);
+    let reversed = format!("{b}\n{a}").replace("_:a", "_:renamed");
+    let reissued = authenticated::canonical_sign(&reversed, 1);
+    let rotated = authenticated::canonical_sign_with_key(
+        &reversed,
+        2,
+        "urn:issuer",
+        "urn:new-method",
+        &sparq_zk::sig::SecretKey::from_seed(27),
+    );
+    let other = authenticated::canonical_sign(a, 3);
+    let trust = [
+        first.trust_member().unwrap(),
+        rotated.trust_member().unwrap(),
+    ];
+    for duplicate in [reissued, rotated] {
+        assert_eq!(first.credential.document, duplicate.credential.document);
+        assert_ne!(
+            first.signed_message().unwrap(),
+            duplicate.signed_message().unwrap()
+        );
+        assert_eq!(
+            assemble_issuer_dataset(&[first.clone(), other.clone(), duplicate], &trust, [7; 32])
+                .unwrap_err(),
+            Error::DuplicateCredential
+        );
+    }
+    let dataset = assemble_issuer_dataset(&[first, other], &trust, [7; 32]).unwrap();
+    assert_eq!(dataset.credential_counts(), [5, 4]);
+}
+
+#[test]
 fn presentation_graph_names_use_the_shared_suite_constructor() {
     let first = sparq_zk_query::credential::credential_graph([7; 32], 0).unwrap();
     let other_slot = sparq_zk_query::credential::credential_graph([7; 32], 1).unwrap();

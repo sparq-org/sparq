@@ -412,8 +412,19 @@ the same plan, key and suite opening per active credential. Hidden mode checks
 Schnorr signatures inside the circuit. In revealed mode the verifier checks the
 signatures externally and uses the proof's membership check against the issuer
 root. The signature, signed digest word and signer public key are disclosed in
-slot order and link reuse of a credential. Openings, presentation salts and
+slot order and link reuse of a signed message. Openings, presentation salts and
 query traces stay private.
+
+For the complete Poseidon2 member, VCQ-DAT-5 and CIRC-26 C5 require every
+occupied pair to differ in the root issuer IRI or MRK-35 content. The host
+returns `Error::DuplicateCredential` on a duplicate. The circuits fold the
+strictly increasing unsalted quad hashes used for the signed tree, starting
+at zero and applying `Poseidon2(state, quad_hash)` to each occupied leaf.
+The private digest is `Poseidon2(credential::CONTENT_DOMAIN, count, state)`.
+It excludes padding, salts, proof configuration, signing keys and slot labels.
+Both signature modes enforce this comparison. The verifier can reject repeated
+messages immediately. For distinct revealed messages it relies on the proof
+binding the checked openings to those messages and keys.
 
 Authenticated query programs open complete credential identities once. Value-consuming
 FILTER inputs validate each consumed literal on every active input row, including
@@ -617,10 +628,11 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` sorts by signed message and rejects equal messages.
-Fixture evaluation requires strictly increasing message order. The authenticated
-method preserves holder order and checks every active pair in both signature
-modes. Distinct issuances may carry the same RDF claims.
+`canonical_credentials` rejects duplicate issuer and content pairs before
+sorting by signed message. The fixture uses strictly increasing message order
+to assign graph positions. The authenticated method preserves holder order.
+Reissuing the same canonical quads under the same issuer IRI creates no extra
+credential graph in either method.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell

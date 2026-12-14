@@ -70,8 +70,10 @@ cover portable planning, canonical envelope policy, [issuer policy](references/q
 (`IssuerPolicy::Listed` by default, `TrustList` or `Open`), verifier-selected capacities,
 private holder/status evidence, indexed core SCAN hints and native proof lifecycle.
 Use `evidence.check_slots(&plan, &credentials)?` to check the envelope counts before proving.
-Present credentials in holder order with pairwise distinct signed messages.
-Both compilers and the revealed-signature verifier return `Error::DuplicateCredential` for a repeated message.
+Present credentials in holder order. Both compilers return `Error::DuplicateCredential`
+for equal issuer IRIs and canonical quads, regardless of salt or signing key.
+Both signature modes enforce this in the proof. Verifying revealed signatures
+alone cannot detect reissuance with a different salt.
 Equality compares compatible values, including promoted numbers. Well-typed literals
 from disjoint supported families compare false, including a language string against
 a plain string or number. For two distinct literal terms, an ill-typed literal or

@@ -13,10 +13,21 @@ pub fn leaf(q: Field, salt: Field, index: u32) -> Field { Poseidon2::hash([LEAF_
 /// Minimal tree: a larger compiled capacity never changes an issued root.
 /// Padding encodings and supplied salts are canonical zero outside `count`.
 pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32) -> Field {
+    let (root, _) = credential_root_and_content(quads, salts, salt, count);
+    root
+}
+
+// "VCQCONT1". MRK-35 uses the very same ordered hashes as the signed tree.
+// Fold only occupied leaves so that different slot capacities compare equally.
+global CONTENT_DOMAIN: Field = 0x564351434f4e5431;
+pub(crate) fn credential_root_and_content<let N: u32>(
+    quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32,
+) -> (Field, Field) {
     std::static_assert((N > 0) & ((N & (N - 1)) == 0), "power-of-two credential capacity");
     assert((count > 0) & (count <= N), "wrong count");
     let mut row: [Field; N] = [0; N];
     let mut previous: Field = 0;
+    let mut content: Field = 0;
     for i in 0..N {
         let mut value: Field = 0;
         if i < count {
@@ -29,6 +40,7 @@ pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
             let q = quad_hash([quad[0].enc(), quad[1].enc(), quad[2].enc(), quad[3].enc()]);
             if i > 0 { assert(field_lt(previous, q), "quads not strictly increasing"); }
             previous = q;
+            content = Poseidon2::hash([content, q], 2);
             assert(salts[i] == leaf_salt(salt, i), "leaf salt not derived from tree salt");
             value = leaf(q, salt, i);
         } else {
@@ -48,7 +60,7 @@ pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
         let covered = 1 << (level + 1);
         if (count > covered / 2) & (count <= covered) { result = row[0]; }
     }
-    result
+    (result, Poseidon2::hash([CONTENT_DOMAIN, count as Field, content], 3))
 }
 
 /// Both configuration halves are range-constrained by their u128 types.

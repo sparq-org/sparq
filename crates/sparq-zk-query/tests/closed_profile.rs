@@ -301,7 +301,7 @@ fn closed_string_reads_follow_the_shared_equality_contract() {
     }
 }
 #[test]
-fn distinct_messages_with_identical_claims_have_distinct_graphs() {
+fn only_distinct_credentials_receive_distinct_graphs() {
     let credential = signed(
         triple("<urn:s>", &ex("massGrams"), &int(1)),
         "urn:issuer",
@@ -321,7 +321,25 @@ fn distinct_messages_with_identical_claims_have_distinct_graphs() {
         "urn:issuer",
         11,
     );
-    let data = graphs::canonical_credentials(vec![credential, second]).unwrap();
+    assert_ne!(
+        credential.signed_message().unwrap(),
+        second.signed_message().unwrap()
+    );
+    let reissued = vec![credential.clone(), second];
+    assert_eq!(
+        graphs::cells(&reissued).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    assert_eq!(
+        graphs::canonical_credentials(reissued).unwrap_err(),
+        sparq_zk_query::Error::DuplicateCredential
+    );
+    let different = signed(
+        triple("<urn:s>", &ex("massGrams"), &int(2)),
+        "urn:issuer",
+        11,
+    );
+    let data = graphs::canonical_credentials(vec![credential, different]).unwrap();
     let query = format!("SELECT ?g {{GRAPH ?g {{?s {} ?x}}}}", ex("massGrams"));
     let p = graphs::lower(
         &query,

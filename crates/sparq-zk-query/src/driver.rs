@@ -313,7 +313,15 @@ impl Compiler {
         freshness(request, now())?;
         evidence.check_slots(&plan, credentials)?;
         let revealed_signatures = request.disclosed_signatures(credentials)?;
-        let messages = crate::credential::messages_for_plan(&plan, credentials)?;
+        let messages = match request.signature_mode() {
+            request::SignatureMode::Hidden => {
+                crate::credential::messages_for_plan(&plan, credentials)?
+            }
+            // disclosed_signatures already checked the bound and credential identities.
+            request::SignatureMode::Revealed => {
+                revealed_signatures.iter().map(|s| s.message).collect()
+            }
+        };
         let authorized;
         let (credentials, issuers) = if let Some(policy) = request.envelope_policy() {
             let (with_paths, issuers) = witness::authorize(credentials, policy, &envelope)?;

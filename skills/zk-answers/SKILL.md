@@ -74,7 +74,8 @@ evidence hooks on the trait alone do not implement the protocol checks.
   `sparq_proved_evaluator_model::merkle_suite::issue` and a fresh tree salt.
 - `Circuit::prepare` takes a compiler, query, bounds and hidden or revealed mode.
   Put the compiler's suite credentials in `Wallet::circuit` in presentation order.
-  A repeated signed message yields `Rejection::Credential`.
+  Repeating an issuer IRI and canonical graph yields `Rejection::Credential`,
+  including when the issuer signed the same graph with another tree salt.
 - `SelectiveDisclosure` reads `Wallet::selective`. Use `sd::issue` with a P-256 key
   and pin its compressed SEC1 public key as `Key::P256`. Keep the base proof private. For
   each base proof, present at most one view. The holder and verifier check the
