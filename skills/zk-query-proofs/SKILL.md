@@ -122,8 +122,12 @@ Open verification uses `Compiler::verify_with_issuer_decision` in Rust. The sepa
 zkVM host supports listed keys and `authenticated_rdf::OpenIssuerRequest` only.
 For hidden `ecdsa-rdfc-2019` use `Cryptosuite::EcdsaRdfc2019` and a compressed
 P-256 SEC1 byte vector in `AuthorizedKey.public_key`. Ed25519 uses a 32-byte
-vector. V5 uses RDFC-1.0 Appendix A for signature inputs and preserves its
-existing commitment encoding. Approve the rebuilt image before verifying receipts. Regenerate VCQ
+vector. The [V5 model](references/authenticated-rdf-model.md) exposes
+`authenticated_rdf::check_rdf_sizes` for frame bounds and `RDFC_LIMITS` for
+canonicalization. All configuration statements must share one blank subject.
+Credential documents must omit the `vcq:verifiedIssuer` predicate. V5 uses
+RDFC-1.0 Appendix A for signature inputs and preserves its existing commitment
+encoding. Approve the rebuilt image before verifying receipts. Regenerate VCQ
 descriptors because the [parameter digest](references/vcq-authenticated-rdf-adapter.md#policy-binding)
 includes the model's `MAX_WITNESS_BYTES`. The VCQ adapter accepts only hidden
 Ed25519 RDFC with listed keys. See the [guest build inputs](references/authenticated-rdf-guest.md#features-and-images).
@@ -513,8 +517,8 @@ timezone-free `xsd:date` comparisons are admitted. `ResultOptions::integer_capac
 range policy or explicit `IntegerCapacityPolicy::HideInU64`; method-bound hidden
 integer comparisons use the full-width family and keep decimal length private.
 Hidden `IN` membership requires the default capacity policy. The result adapter
-admits one triple pattern per graph variable for scoped queries with `IN` or with
-lowered text that exceeds the query budget.
+requires exactly one GRAPH block with one triple pattern per graph variable
+for every issuer-scoped query.
 Status capacity is independently derived from all freshness-accepted snapshots.
 Public predicates run in the verifier and select the member without numeric
 circuitry. Roots/salts/status indices and intermediate encodings are private;

@@ -22,6 +22,7 @@ pub use sparq_proved_evaluator_model::authenticated_rdf::{
 pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
 };
+pub use sparq_zkrdf::ResultKind;
 pub use vm::ZkVm;
 pub use zkrdf::ZkRdf;
 
@@ -98,6 +99,7 @@ pub struct Declaration {
     pub verification_key: Vec<u8>,
     pub parameters: BTreeMap<&'static str, String>,
     pub profile: QueryProfile,
+    pub result_kind: ResultKind,
     pub suite: &'static str,
     pub mode: Mode,
     pub disclosure: Disclosure,
@@ -136,6 +138,7 @@ pub struct AnswerPresentation {
     pub audience: String,
     pub mode: Mode,
     pub commitment: Digest,
+    pub result_kind: ResultKind,
     pub result: Answer,
     /// Multibase base64url, without padding.
     pub proof: String,
@@ -228,6 +231,9 @@ fn check_statement(
     if p.mode != declaration.mode || !request.modes.contains(&p.mode) {
         return Err(Rejection::Mode);
     }
+    if p.result_kind != declaration.result_kind {
+        return Err(Rejection::ResultForm);
+    }
     query::check(request, declaration, Some(&p.result))?;
     Ok(())
 }
@@ -261,6 +267,7 @@ pub fn prove(
         audience: request.audience.clone(),
         mode: declaration.mode,
         commitment: evidence.commitment,
+        result_kind: declaration.result_kind,
         result: evidence.result,
         proof: multibase(&evidence.proof),
     };

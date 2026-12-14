@@ -36,9 +36,17 @@ use query::{Claims, Plan};
 pub use rdf::{issue, Credential, View};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub type Fact = [Term; 3];
+
+/// Meaning of an accepted answer. zkRDF supports only contained results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultKind {
+    Exact,
+    Contained,
+}
 
 /// Fixed version of the proof method. Its only signature mode is disclosed.
 pub fn iri() -> &'static str {
@@ -53,6 +61,7 @@ pub struct Declaration {
     pub evidence: &'static str,
     pub publicly_verifiable: bool,
     pub complete: bool,
+    pub result_kind: ResultKind,
 }
 
 pub fn declaration() -> Declaration {
@@ -63,12 +72,16 @@ pub fn declaration() -> Declaration {
         evidence: "selectively disclosed credentials",
         publicly_verifiable: true,
         complete: false,
+        result_kind: ResultKind::Contained,
     }
 }
 
 impl Declaration {
-    /// Admission for a positive SELECT or ASK query. Only true ASK answers are admissible.
+    /// Admit a positive ASK query for a contained result.
     pub fn admit(&self, query: &str) -> Result<()> {
+        if self.method != iri() || self.result_kind != ResultKind::Contained {
+            return Err(Error::UnsupportedQuery);
+        }
         Plan::parse(query).map(|_| ())
     }
 
@@ -76,10 +89,22 @@ impl Declaration {
     pub fn admit_answer(&self, result: &Answer) -> Result<()> {
         match result {
             Answer::Ask(false) => Err(Error::FalseAsk),
-            Answer::Select { rows, .. } if rows.is_empty() => Err(Error::NoSolutions),
-            _ => Ok(()),
+            Answer::Ask(true)
+                if self.method == iri() && self.result_kind == ResultKind::Contained =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::WrongAnswer),
         }
     }
+}
+
+/// A verifier-authorized issuer, verification method and BBS key.
+#[derive(Clone, Debug, Serialize)]
+pub struct IssuerKey {
+    pub issuer: String,
+    pub verification_method: String,
+    pub key: PublicKey,
 }
 
 /// The verifier supplies the original request and trusted keys independently.
@@ -87,7 +112,8 @@ impl Declaration {
 #[derive(Clone, Debug, Serialize)]
 pub struct QueryRequest {
     pub query: String,
-    pub trusted_issuers: Vec<PublicKey>,
+    /// Strictly ordered by verification method IRI, with distinct public keys.
+    pub trusted_issuers: Vec<IssuerKey>,
     pub domain: String,
     pub challenge: [u8; 32],
     pub max_result_size: usize,
@@ -98,6 +124,20 @@ impl QueryRequest {
     fn plan(&self) -> Result<Plan> {
         if self.domain.is_empty() || self.trusted_issuers.is_empty() {
             return Err(Error::InvalidRequest);
+        }
+        let mut keys = HashSet::new();
+        let mut previous = None;
+        for entry in &self.trusted_issuers {
+            if oxrdf::NamedNodeRef::new(&entry.issuer).is_err()
+                || oxrdf::NamedNodeRef::new(&entry.verification_method).is_err()
+                || previous.is_some_and(|vm| vm >= entry.verification_method.as_str())
+            {
+                return Err(Error::InvalidRequest);
+            }
+            if !keys.insert(entry.key.to_bytes()) {
+                return Err(Error::InvalidKey);
+            }
+            previous = Some(entry.verification_method.as_str());
         }
         Plan::parse(&self.query)
     }
@@ -127,6 +167,7 @@ pub struct Presentation {
     pub request_digest: [u8; 32],
     pub input_commitment: [u8; 32],
     pub view: Vec<View>,
+    pub result_kind: ResultKind,
     pub result: Answer,
     signatures: Vec<Proof>,
     ranges: Vec<(RangeKey, [range::Side; 2])>,
@@ -172,7 +213,7 @@ fn challenge(
     ))
 }
 
-/// Produce a holder-selected view, keeping only facts that contribute to solutions.
+/// Include the facts supporting the ASK and the root metadata of each contributing credential.
 pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Presentation> {
     let plan = request.plan()?;
     let facts = credentials
@@ -181,18 +222,42 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
         .collect();
     let rows = plan.evaluate(facts, &Claims::new())?;
     let result = plan.answer(&rows)?;
-    let (mut used, visible) = plan.origins(&rows);
+    let (mut used, mut visible) = plan.origins(&rows);
+    // Select credentials before adding mandatory statements. A shared root
+    // fact still needs its own signed position in each contributing view.
+    let mut selected = Vec::new();
+    for credential in credentials {
+        let mut filled: Vec<_> = credential
+            .facts
+            .iter()
+            .map(|fact| used.remove(fact))
+            .collect();
+        if !filled.contains(&true) {
+            continue;
+        }
+        for (show, fact) in filled.iter_mut().zip(&credential.facts) {
+            *show |= rdf::required(fact);
+            if *show {
+                visible.insert(fact[1].clone());
+                if rdf::show_object(fact) {
+                    visible.insert(fact[2].clone());
+                }
+            }
+        }
+        selected.push((credential, filled));
+    }
     let mut placeholders = HashMap::<Term, BlankNode>::new();
     let mut masks = HashMap::new();
     let mut view = vec![];
     let mut pending = vec![];
     let mut commitments = vec![];
-    for credential in credentials {
+    for (credential, filled) in selected {
         let statements: Vec<_> = credential
             .facts
             .iter()
-            .map(|fact| {
-                used.remove(fact).then(|| {
+            .zip(filled)
+            .map(|(fact, show)| {
+                show.then(|| {
                     fact.each_ref().map(|term| {
                         if visible.contains(term) {
                             term.clone()
@@ -203,13 +268,10 @@ pub fn prove(request: &QueryRequest, credentials: &[Credential]) -> Result<Prese
                 })
             })
             .collect();
-        if statements.iter().all(Option::is_none) {
-            continue;
-        }
         let issuer = request
             .trusted_issuers
             .iter()
-            .position(|pk| *pk == credential.issuer)
+            .position(|entry| entry.key == credential.issuer)
             .ok_or(Error::UntrustedIssuer)?;
         let graph = View { issuer, statements };
         let (init, input) = credential.init(&graph, &mut masks)?;
@@ -269,6 +331,7 @@ fn assemble(
         request_digest,
         input_commitment,
         view,
+        result_kind: ResultKind::Contained,
         result,
         signatures: pending.into_iter().map(|p| p.finish(c)).collect(),
         ranges: pending_ranges
@@ -280,20 +343,16 @@ fn assemble(
     Ok(presentation)
 }
 
-/// Check the evidence against the verifier's request, evaluate the signed view
-/// and compare the complete projected bag over that view with the claimed answer.
-pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<()> {
+/// Check every credential against the verifier's key table and require a true ASK.
+pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<ResultKind> {
     let plan = request.plan()?;
     let p = presentation;
     if p.encode()?.len() > request.max_presentation_bytes {
         return Err(Error::Capacity);
     }
     declaration().admit_answer(&p.result)?;
-    match &p.result {
-        Answer::Select { rows, .. } if rows.len() > request.max_result_size => {
-            return Err(Error::Capacity)
-        }
-        _ => (),
+    if p.result_kind != declaration().result_kind {
+        return Err(Error::WrongAnswer);
     }
     if p.request_digest != digest((declaration(), request))?
         || p.input_commitment != digest(&p.view)?
@@ -309,10 +368,11 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<()>
             .trusted_issuers
             .get(graph.issuer)
             .ok_or(Error::UntrustedIssuer)?;
-        let layout = graph.layout(*key)?;
+        let layout = graph.layout(key.key)?;
         let input = layout
             .params
             .verify_init(proof, &layout.disclosed, p.challenge)?;
+        graph.check_issuer(&key.issuer)?;
         frame(&mut commitments, &input);
         for (node, response) in layout.links.into_iter().zip(&proof.hidden) {
             if let Some(node) = node {
@@ -359,7 +419,7 @@ pub fn verify(request: &QueryRequest, presentation: &Presentation) -> Result<()>
     if plan.answer(&rows)? != p.result {
         return Err(Error::WrongAnswer);
     }
-    Ok(())
+    Ok(p.result_kind)
 }
 
 #[cfg(test)]

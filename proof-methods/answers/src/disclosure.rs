@@ -7,6 +7,7 @@ use sparq_proved_evaluator_model::authenticated_rdf as auth;
 use sparq_zk::vc_bridge_sd::{SdCryptosuite, SdPresentation, verify_disclosed_proof};
 use sparq_zk_query::credential::{VERIFIED_ISSUER, VERIFIED_ISSUERS, credential_graph};
 
+pub(crate) const SELECTIVE_IRI: &str = "urn:sparq:vcq:method:selective-disclosure:v1";
 pub(crate) const ISSUER: &str = "https://www.w3.org/2018/credentials#issuer";
 
 pub(crate) fn parse(text: &str) -> Outcome<Vec<Triple>> {
@@ -133,40 +134,46 @@ fn verify_sd(
     issuer: &NamedNode,
     suite: SdCryptosuite,
     digest: Digest,
-) -> Outcome<()> {
+) -> Outcome<Option<Vec<u8>>> {
     let config = parse(&credential.proof_config)?;
+    if config.len() > auth::MAX_PROOF_CONFIG_QUADS {
+        return Err(Rejection::Capacity);
+    }
     let method = sd::verification_method(&config)?;
     let key = req
         .keys
         .iter()
         .find(|k| k.issuer == issuer.as_str() && k.verification_method == method)
         .ok_or(Rejection::Issuer)?;
-    let bbs = sd::Bbs2023 {
-        presentation_header: &digest,
-    };
     let bbs_key;
-    let (pk, verifier): (
-        &[u8],
-        &dyn sparq_zk::vc_bridge_sd::SelectiveDisclosureVerifier,
-    ) = match (&key.key, suite) {
-        (Key::P256(pk), SdCryptosuite::EcdsaSd2023) => (pk, &sd::EcdsaSd2023),
+    let issuer_pk: &[u8] = match (&key.key, suite) {
+        (Key::P256(pk), SdCryptosuite::EcdsaSd2023) => pk,
         (Key::Bbs2023(pk), SdCryptosuite::Bbs2023) => {
             bbs_key = pk.to_bytes();
-            (&bbs_key, &bbs)
+            &bbs_key
         }
         _ => return Err(Rejection::Issuer),
     };
-    verify_disclosed_proof(
-        &SdPresentation {
-            suite,
-            disclosed_credential: doc,
-            proof_config: &config,
-            derived_proof_value: &credential.signature,
-            issuer_pk: pk,
-        },
-        verifier,
-    )
-    .map_err(|_| Rejection::Credential)
+    let presentation = SdPresentation {
+        suite,
+        disclosed_credential: doc,
+        proof_config: &config,
+        derived_proof_value: &credential.signature,
+        issuer_pk,
+    };
+    match suite {
+        SdCryptosuite::EcdsaSd2023 => sd::verify_derived(&presentation)
+            .map(Some)
+            .map_err(|_| Rejection::Credential),
+        SdCryptosuite::Bbs2023 => verify_disclosed_proof(
+            &presentation,
+            &sd::Bbs2023 {
+                presentation_header: &digest,
+            },
+        )
+        .map(|()| None)
+        .map_err(|_| Rejection::Credential),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,13 +183,59 @@ struct Disclosed {
     dataset: auth::PrivateCredentials,
 }
 
+fn check_count(count: usize) -> Outcome<()> {
+    if count > auth::MAX_CREDENTIALS {
+        return Err(Rejection::Capacity);
+    }
+    if count == 0 {
+        return Err(Rejection::Credential);
+    }
+    Ok(())
+}
+
+// Count the JSON array without deserializing credential bodies or signatures.
+fn decode_disclosed(bytes: &[u8]) -> Outcome<Disclosed> {
+    #[derive(Deserialize)]
+    struct Frame {
+        dataset: Dataset,
+    }
+    #[derive(Deserialize)]
+    struct Dataset {
+        credentials: Vec<serde::de::IgnoredAny>,
+    }
+    let frame: Frame = serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)?;
+    check_count(frame.dataset.credentials.len())?;
+    serde_json::from_slice(bytes).map_err(|_| Rejection::Malformed)
+}
+
+struct VerifiedView {
+    hash: Digest,
+    scoped_key: Option<Vec<u8>>,
+    issuer: NamedNode,
+    canonical: String,
+}
+
+fn order(views: &mut [VerifiedView]) -> Outcome<()> {
+    // A frame uses one suite. ECDSA-SD identifies credentials by key even
+    // when the derived views differ. Other suites retain document identity.
+    let mut identities = std::collections::HashSet::new();
+    for view in views.iter() {
+        let identity = view.scoped_key.as_deref().unwrap_or(&view.hash);
+        if !identities.insert(identity) {
+            return Err(Rejection::Credential);
+        }
+    }
+    views.sort_by(|a, b| (a.hash, &a.scoped_key).cmp(&(b.hash, &b.scoped_key)));
+    Ok(())
+}
+
 fn evaluate(
     req: &Request,
     digest: Digest,
     data: &auth::PrivateCredentials,
     method: Reevaluation,
 ) -> Outcome<(Answer, Digest)> {
-    if data.credentials.is_empty() || data.salt == [0; 32] {
+    if data.salt == [0; 32] {
         return Err(Rejection::Credential);
     }
     // V5 authenticates each complete credential before the graph is built.
@@ -191,44 +244,50 @@ fn evaluate(
             auth::dataset_commitment(data, &vm::policy(req, suite))
                 .map_err(|_| Rejection::Credential)?,
         ),
-        Reevaluation::Selective(_) => None,
+        Reevaluation::Selective(_) => {
+            auth::check_rdf_sizes(&data.credentials).map_err(|_| Rejection::Capacity)?;
+            None
+        }
     };
     let mut entries = Vec::new();
     for credential in &data.credentials {
         let doc = parse(&credential.document)?;
+        let canonical = sd::canonical(&doc)?;
         let (_, issuer) = credential_root(&doc)?;
-        if let Reevaluation::Selective(suite) = method {
-            verify_sd(req, credential, &doc, &issuer, suite, digest)?;
-        }
-        let canonical =
-            sparq_canon::canonicalize_triples(&doc).map_err(|_| Rejection::Credential)?;
-        let hash: Digest = Sha256::digest(canonical.to_nquads()).into();
-        entries.push((hash, issuer, canonical.triples));
+        let scoped_key = match method {
+            Reevaluation::Full(_) => None,
+            Reevaluation::Selective(suite) => {
+                verify_sd(req, credential, &doc, &issuer, suite, digest)?
+            }
+        };
+        entries.push(VerifiedView {
+            hash: Sha256::digest(&canonical).into(),
+            scoped_key,
+            issuer,
+            canonical,
+        });
     }
-    entries.sort_by_key(|(hash, _, _)| *hash);
-    if entries.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err(Rejection::Credential);
-    }
+    order(&mut entries)?;
     let commitment = if let Some(full) = full_commitment {
         full
     } else {
         let mut hash = Sha256::new();
         hash.update(b"sparq:selective-disclosure:v1\0");
         hash.update(data.salt);
-        for (id, _, _) in &entries {
-            hash.update(id);
+        for entry in &entries {
+            hash.update(entry.hash);
         }
         hash.finalize().into()
     };
     let mut dataset = Graph::new();
     let mut issuers = Graph::new();
-    for (i, (_, issuer, triples)) in entries.into_iter().enumerate() {
+    for (i, entry) in entries.into_iter().enumerate() {
         let graph = credential_graph(digest, u32::try_from(i).map_err(|_| Rejection::Capacity)?)
             .map_err(|_| Rejection::Credential)?;
         let name = BlankNode::new(format!("g{}", multibase(&graph.enc)))
             .map_err(|_| Rejection::Credential)?;
         let mut claims = Graph::new();
-        for t in triples {
+        for t in parse(&entry.canonical)? {
             let scoped = relabel(&t, |b| {
                 BlankNode::new(format!("c{}_{}", graph.scope, b.as_str()))
                     .map_err(|_| Rejection::Credential)
@@ -247,7 +306,7 @@ fn evaluate(
             .add_named(name.clone().into(), claims)
             .map_err(|_| Rejection::Credential)?;
         issuers
-            .insert_triple(name, named(VERIFIED_ISSUER)?, issuer)
+            .insert_triple(name, named(VERIFIED_ISSUER)?, entry.issuer)
             .map_err(|_| Rejection::Credential)?;
     }
     dataset
@@ -302,21 +361,20 @@ impl ProofMethod for Reevaluation {
                 suite.name(),
                 Disclosure::Credentials,
             ),
-            Self::Selective(suite) => (
-                "urn:sparq:vcq:method:selective-disclosure:v1",
-                suite.token(),
-                Disclosure::MatchingStatements,
-            ),
+            Self::Selective(suite) => {
+                (SELECTIVE_IRI, suite.token(), Disclosure::MatchingStatements)
+            }
         };
-        let profile = match self {
-            Self::Full(_) => QueryProfile::CredentialGraphs,
-            Self::Selective(_) => QueryProfile::PositiveDisclosed,
+        let (profile, result_kind) = match self {
+            Self::Full(_) => (QueryProfile::CredentialGraphs, ResultKind::Exact),
+            Self::Selective(_) => (QueryProfile::PositiveDisclosed, ResultKind::Contained),
         };
         Declaration {
             iri,
             suite,
             disclosure,
             profile,
+            result_kind,
             mode: Mode::Disclosed,
             verification_key: vec![],
             parameters: BTreeMap::new(),
@@ -332,22 +390,26 @@ impl ProofMethod for Reevaluation {
         _: &dyn Fn() -> u64,
     ) -> Outcome<Evidence> {
         let credentials = match self {
-            Self::Full(suite) => wallet.complete(*suite).to_vec(),
+            Self::Full(suite) => {
+                let credentials = wallet.complete(*suite);
+                check_count(credentials.len())?;
+                credentials.to_vec()
+            }
             Self::Selective(suite) => {
+                let bases = match suite {
+                    SdCryptosuite::EcdsaSd2023 => &wallet.selective,
+                    SdCryptosuite::Bbs2023 => &wallet.bbs,
+                };
+                check_count(bases.len())?;
                 let patterns = query::check(req, &self.declaration(), None)?;
                 let select = |t: &Triple| patterns.iter().any(|p| query::matches(p, t));
-                match suite {
-                    SdCryptosuite::EcdsaSd2023 => wallet
-                        .selective
-                        .iter()
-                        .map(|base| base.derive(select))
-                        .collect::<Outcome<_>>()?,
-                    SdCryptosuite::Bbs2023 => wallet
-                        .bbs
-                        .iter()
-                        .map(|base| base.derive_bbs(&digest, select))
-                        .collect::<Outcome<_>>()?,
-                }
+                bases
+                    .iter()
+                    .map(|base| match suite {
+                        SdCryptosuite::EcdsaSd2023 => base.derive(select),
+                        SdCryptosuite::Bbs2023 => base.derive_bbs(&digest, select),
+                    })
+                    .collect::<Outcome<_>>()?
             }
         };
         let disclosed = Disclosed {
@@ -369,12 +431,36 @@ impl ProofMethod for Reevaluation {
         proof: &[u8],
         _: &dyn Fn() -> u64,
     ) -> Outcome<()> {
-        let disclosed: Disclosed =
-            serde_json::from_slice(proof).map_err(|_| Rejection::Malformed)?;
+        let disclosed = decode_disclosed(proof)?;
         if disclosed.request_digest != p.request_digest {
             return Err(Rejection::RequestDigest);
         }
         let (result, commitment) = evaluate(req, p.request_digest, &disclosed.dataset, *self)?;
         p.check_result(commitment, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn view_order_uses_the_hash_before_the_scoped_key() {
+        let entry = |hash, key| VerifiedView {
+            hash: [hash; 32],
+            scoped_key: Some(vec![key]),
+            issuer: named("urn:issuer").unwrap(),
+            canonical: String::new(),
+        };
+        let mut entries = [entry(2, 1), entry(1, 3), entry(1, 2)];
+        order(&mut entries).unwrap();
+        assert_eq!(entries.map(|e| e.scoped_key.unwrap()[0]), [2, 3, 1]);
+        let mut repeated = [entry(1, 1), entry(2, 2), entry(3, 1)];
+        assert_eq!(order(&mut repeated), Err(Rejection::Credential));
+        let mut complete = [entry(2, 1), entry(2, 2)];
+        for e in &mut complete {
+            e.scoped_key = None;
+        }
+        assert_eq!(order(&mut complete), Err(Rejection::Credential));
     }
 }

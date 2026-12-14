@@ -9,9 +9,9 @@ Research grade and externally unaudited.
 
 Use the unpublished `crates/sparq-zkrdf` path dependency for positive answers over
 a disclosed view. The verifier sees the issuer indices, statement positions,
-predicates, projected terms, constants, repeated placeholders and tested bounds.
-The holder chooses the contributing statements. A successful SELECT describes
-the view only. Choose a different method when completeness or absence matters.
+predicates, credential types, issuer IRIs, constants, repeated placeholders and
+tested bounds. Only true ASK answers are accepted. Every SELECT is refused,
+including `SELECT DISTINCT … LIMIT`.
 
 Run `cargo run -p sparq-zkrdf --example eligibility` for the
 [two-issuer join](../../crates/sparq-zkrdf/examples/eligibility.rs).
@@ -19,16 +19,22 @@ For a single-issuer existence check, the three roles can use the following flow.
 
 ```rust
 use sparq_zkrdf::{bbs::SecretKey, declaration, issue, prove, verify, Answer,
-                  Error, Presentation, QueryRequest};
+                  Error, IssuerKey, Presentation, QueryRequest, ResultKind};
 
 fn example(challenge: [u8; 32]) -> Result<(), Error> {
     let issuer = SecretKey::generate();
     let credential = issue(&issuer,
-        r#"<urn:person> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#)?;
+        r#"<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .
+        <urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:registry> .
+        <urn:person> <urn:age> "29"^^<http://www.w3.org/2001/XMLSchema#integer> ."#)?;
 
     let request = QueryRequest {
         query: "ASK { ?s <urn:age> ?age FILTER (?age >= 18) }".into(),
-        trusted_issuers: vec![issuer.public_key()],
+        trusted_issuers: vec![IssuerKey {
+            issuer: "urn:registry".into(),
+            verification_method: "urn:registry#key".into(),
+            key: issuer.public_key(),
+        }],
         domain: "https://verifier.example".into(),
         challenge,
         max_result_size: 1,
@@ -37,7 +43,7 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
     declaration().admit(&request.query)?;
     let bytes = prove(&request, &[credential])?.encode()?;
     let answer = Presentation::decode(&request, &bytes)?;
-    verify(&request, &answer)?;
+    assert_eq!(verify(&request, &answer)?, ResultKind::Contained);
     assert_eq!(answer.result, Answer::Ask(true));
     Ok(())
 }
@@ -49,12 +55,17 @@ fn example(challenge: [u8; 32]) -> Result<(), Error> {
 - Supply fresh random challenge bytes. The calling service must check expiry
   and atomically consume the challenge once before relying on an answer.
 - Use ground N-Triples, canonical signed 64-bit `xsd:integer` or timezone-free
-  `xsd:date` in four-digit positive years. Project the terms to disclose.
-  Unprojected subjects and objects can share blank-node placeholders. Predicates
-  and terms required visibly elsewhere stay visible.
+  `xsd:date` in four-digit positive years. Hidden terms share placeholders.
+  Supply exactly one credential root and one issuer IRI on that root. Every
+  contributing view discloses both objects and uses the same subject IRI or
+  placeholder for both statements. The verifier rejects a hidden type object
+  or a `vcq:verifiedIssuer` predicate.
+- Sort the key table by verification method IRI. Methods and public keys must
+  be unique. The digest includes every issuer, method and key. Regenerate
+  earlier key-only requests and presentations.
 - Use a single BGP and conjunctive variable-versus-constant FILTERs. The
   [profile](../../crates/sparq-zkrdf/README.md) lists the exact operators and limits.
-  Handle `AbsenceDependent`, `FalseAsk`, `NoSolutions`, `Aggregate`,
+  Handle `AbsenceDependent`, `FalseAsk`, `Aggregate`,
   `UnsupportedComparison` and `UnsupportedQuery` as refusals. Never turn one into
   a verified negative answer.
 - The draft byte API (`bbs::sign`, `verify`, `proof_gen`, `proof_verify`) is
@@ -71,4 +82,4 @@ Call `sparq_zk_answers::prove` and `sparq_zk_answers::verify` with `&ZkRdf`.
 The adapter orders BBS keys by verification method IRI, uses the audience as
 the domain and binds the full request digest as the inner challenge. The common
 verifier checks expiry and consumes the original challenge through the shared
-store. A verified answer still describes only the disclosed view.
+store. Check `accepted.result_kind == ResultKind::Contained` on its return value.

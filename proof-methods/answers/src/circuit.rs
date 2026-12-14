@@ -164,6 +164,7 @@ impl ProofMethod for Circuit<'_> {
         };
         Declaration {
             iri: request::METHOD,
+            result_kind: ResultKind::Exact,
             profile: QueryProfile::CredentialGraphs,
             verification_key: self.key.clone(),
             suite: "schnorr-poseidon2-merkle-2026",

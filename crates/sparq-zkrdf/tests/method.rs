@@ -1,10 +1,10 @@
 use oxrdf::{Literal, NamedNode, Term};
 use sparq_zkrdf::{
-    bbs::SecretKey, declaration, iri, issue, prove, verify, Answer, Error, Presentation,
-    QueryRequest,
+    bbs::SecretKey, declaration, iri, issue, prove, verify, Answer, Error, IssuerKey, Presentation,
+    QueryRequest, ResultKind,
 };
 
-const JOIN: &str = "SELECT ?org WHERE {
+const JOIN: &str = "ASK WHERE {
     ?record <urn:holder> ?person ; <urn:score> ?score .
     ?person <urn:works> ?org .
     FILTER (18 <= ?score && ?score < 65)
@@ -15,17 +15,33 @@ fn request(query: &str, issuers: &[&SecretKey]) -> QueryRequest {
         query: query.to_owned(),
         domain: "https://relying.example".into(),
         challenge: [17; 32],
-        trusted_issuers: issuers.iter().map(|key| key.public_key()).collect(),
+        trusted_issuers: issuers
+            .iter()
+            .enumerate()
+            .map(|(i, key)| IssuerKey {
+                issuer: format!("urn:issuer:{i}"),
+                verification_method: format!("urn:issuer:{i}#key"),
+                key: key.public_key(),
+            })
+            .collect(),
         max_presentation_bytes: 1_000_000,
         max_result_size: 10,
     }
 }
 
+fn document(index: usize, claims: &str) -> String {
+    format!("<urn:vc:{index}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n\
+             <urn:vc:{index}> <https://www.w3.org/2018/credentials#issuer> <urn:issuer:{index}> .\n{claims}")
+}
+
 fn record(value: i64) -> String {
-    format!(
-        r#"<urn:file> <urn:holder> <urn:alice> .
+    document(
+        0,
+        &format!(
+            r#"<urn:file> <urn:holder> <urn:alice> .
         <urn:file> <urn:score> "{value}"^^<http://www.w3.org/2001/XMLSchema#integer> .
         <urn:file> <urn:extra> "unrelated" ."#
+        ),
     )
 }
 
@@ -35,7 +51,11 @@ fn cross_issuer_join_range_and_disclosure() {
     let b = SecretKey::generate();
     let credentials = [
         issue(&a, &record(18)).unwrap(),
-        issue(&b, "<urn:alice> <urn:works> <urn:publisher> .").unwrap(),
+        issue(
+            &b,
+            &document(1, "<urn:alice> <urn:works> <urn:publisher> ."),
+        )
+        .unwrap(),
     ];
     let req = request(JOIN, &[&a, &b]);
     let p = prove(&req, &credentials).unwrap();
@@ -52,7 +72,12 @@ fn cross_issuer_join_range_and_disclosure() {
     }
     let view = &p.view;
     assert_eq!(view.len(), 2);
-    let facts: Vec<_> = view[0].statements.iter().flatten().collect();
+    let facts: Vec<_> = view[0]
+        .statements
+        .iter()
+        .flatten()
+        .filter(|fact| fact[1].to_string().starts_with("<urn:"))
+        .collect();
     assert_eq!(facts.len(), 2);
     assert_eq!(facts[0][0], facts[1][0]);
     assert!(matches!(facts[0][0], Term::BlankNode(_)));
@@ -60,15 +85,10 @@ fn cross_issuer_join_range_and_disclosure() {
     assert!(matches!(facts[1][2], Term::BlankNode(_)));
     assert_ne!(facts[0][2], facts[1][2]);
     assert_eq!(facts[0][2], view[1].statements[0].as_ref().unwrap()[0]);
-    assert_eq!(
-        p.result,
-        Answer::Select {
-            variables: vec!["org".into()],
-            rows: vec![vec![NamedNode::new("urn:publisher").unwrap().into()]]
-        }
-    );
+    assert_eq!(p.result, Answer::Ask(true));
+    assert_eq!(p.result_kind, ResultKind::Contained);
     let decoded = Presentation::decode(&req, &encoded).unwrap();
-    verify(&req, &decoded).unwrap();
+    assert_eq!(verify(&req, &decoded), Ok(ResultKind::Contained));
     let again = prove(&req, &credentials).unwrap();
     assert_ne!(p.encode().unwrap(), again.encode().unwrap());
     assert_ne!(p.view[0].statements, again.view[0].statements);
@@ -79,10 +99,10 @@ fn cross_issuer_join_range_and_disclosure() {
         Literal::new_simple_literal("other").into();
     assert!(verify(&req, &altered).is_err());
     let mut altered = p.clone();
-    altered.result = Answer::Ask(true);
+    altered.result = Answer::Ask(false);
     assert!(verify(&req, &altered).is_err());
     let mut wrong = req.clone();
-    wrong.trusted_issuers[1] = a.public_key();
+    wrong.trusted_issuers[1].key = SecretKey::generate().public_key();
     assert!(verify(&wrong, &p).is_err());
     assert_eq!(
         prove(&wrong, &credentials).unwrap_err(),
@@ -110,11 +130,15 @@ fn cross_issuer_join_range_and_disclosure() {
 fn range_limits_are_inclusive_after_strict_comparison_conversion() {
     let a = SecretKey::generate();
     let req = request(JOIN, &[&a]);
-    let org = issue(&a, "<urn:alice> <urn:works> <urn:publisher> .").unwrap();
+    let org = issue(
+        &a,
+        &document(0, "<urn:alice> <urn:works> <urn:publisher> ."),
+    )
+    .unwrap();
     for x in [17, 65] {
         assert_eq!(
             prove(&req, &[org.clone(), issue(&a, &record(x)).unwrap()]).unwrap_err(),
-            Error::NoSolutions
+            Error::FalseAsk
         );
     }
     let p = prove(&req, &[org, issue(&a, &record(64)).unwrap()]).unwrap();
@@ -129,50 +153,48 @@ fn date_comparison_before_epoch_across_leap_day() {
     <urn:c> <urn:born> "1968-02-28"^^<http://www.w3.org/2001/XMLSchema#date> ."#;
     let req = request(
         r#"PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-        SELECT ?who { ?who <urn:born> ?d .
+        ASK { <urn:a> <urn:born> ?d .
         FILTER (?d > "1968-02-28"^^xsd:date && ?d < "1968-03-01"^^xsd:date) }"#,
         &[&a],
     );
-    let p = prove(&req, &[issue(&a, data).unwrap()]).unwrap();
+    let p = prove(&req, &[issue(&a, &document(0, data)).unwrap()]).unwrap();
     verify(&req, &p).unwrap();
     assert!(!String::from_utf8(p.encode().unwrap())
         .unwrap()
         .contains("1968-02-29"));
-    assert_eq!(
-        p.result,
-        Answer::Select {
-            variables: vec!["who".into()],
-            rows: vec![vec![NamedNode::new("urn:a").unwrap().into()]]
-        }
-    );
+    assert_eq!(p.result, Answer::Ask(true));
 }
 
 #[test]
-fn projected_values_and_bag_multiplicity() {
+fn selects_are_refused_at_admission_proving_and_verification() {
     let a = SecretKey::generate();
-    let facts = r#"<urn:a> <urn:x> "-2"^^<http://www.w3.org/2001/XMLSchema#integer> .
-    <urn:b> <urn:x> "-2"^^<http://www.w3.org/2001/XMLSchema#integer> .
-    <urn:b> <urn:x> "-2"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
-    let creds = [issue(&a, facts).unwrap()];
-    for (modifier, count) in [("", 2), ("DISTINCT", 1)] {
-        let req = request(
-            &format!("SELECT {modifier} ?x {{ ?s <urn:x> ?x FILTER(?x >= -2) }}"),
-            &[&a],
-        );
-        let p = prove(&req, &creds).unwrap();
-        verify(&req, &p).unwrap();
-        assert_eq!(
-            p.result,
-            Answer::Select {
-                variables: vec!["x".into()],
-                rows: vec![vec![Literal::from(-2i64).into()]; count]
-            }
-        );
-        assert_eq!(p.view[0].statements.len(), 2);
-        let mut small = req;
-        small.max_result_size = 0;
-        assert_eq!(prove(&small, &creds).unwrap_err(), Error::Capacity);
+    let creds = [issue(&a, &record(-2)).unwrap()];
+    let ask = request("ASK { ?s <urn:score> ?x FILTER(?x >= -2) }", &[&a]);
+    let mut p = prove(&ask, &creds).unwrap();
+    for query in [
+        "SELECT ?x { ?s <urn:score> ?x }",
+        "SELECT DISTINCT * { ?s <urn:score> ?x }",
+        "SELECT DISTINCT ?x { ?s <urn:score> ?x } LIMIT 1",
+        "ASK { { SELECT ?x { ?s <urn:score> ?x } } }",
+        "ASK { ?s <urn:score> ?x } LIMIT 1",
+    ] {
+        let req = request(query, &[&a]);
+        assert_eq!(declaration().admit(query), Err(Error::UnsupportedQuery));
+        assert_eq!(prove(&req, &creds).unwrap_err(), Error::UnsupportedQuery);
+        assert_eq!(verify(&req, &p), Err(Error::UnsupportedQuery));
     }
+    p.result_kind = ResultKind::Exact;
+    assert_eq!(verify(&ask, &p), Err(Error::WrongAnswer));
+    p.result_kind = ResultKind::Contained;
+    p.result = Answer::Select {
+        variables: vec!["x".into()],
+        rows: vec![vec![Literal::from(-2i64).into()]],
+    };
+    assert_eq!(
+        declaration().admit_answer(&p.result),
+        Err(Error::WrongAnswer)
+    );
+    assert_eq!(verify(&ask, &p), Err(Error::WrongAnswer));
 }
 
 #[test]
@@ -187,7 +209,7 @@ fn named_refusals_and_true_ask_only() {
     );
     for (query, err) in [
         (
-            "SELECT ?s { ?s <urn:p> ?o MINUS { ?s <urn:q> ?o } }",
+            "ASK { ?s <urn:p> ?o MINUS { ?s <urn:q> ?o } }",
             Error::AbsenceDependent,
         ),
         (
@@ -196,7 +218,7 @@ fn named_refusals_and_true_ask_only() {
         ),
         (
             "SELECT (SUM(?o) AS ?sum) { ?s <urn:p> ?o }",
-            Error::Aggregate,
+            Error::UnsupportedQuery,
         ),
         (
             "ASK { ?s <urn:p> ?o FILTER (?o >= 3.5) }",
@@ -235,32 +257,20 @@ fn named_refusals_and_true_ask_only() {
 fn fully_disclosed_statement_and_ground_ask() {
     let key = SecretKey::generate();
     let data = [
-        issue(&key, r#"<urn:ignored> <urn:other> "no" ."#).unwrap(),
-        issue(&key, r#"<urn:alice> <urn:name> "Alice"@en ."#).unwrap(),
+        issue(&key, &document(0, r#"<urn:ignored> <urn:other> "no" ."#)).unwrap(),
+        issue(&key, &document(0, r#"<urn:alice> <urn:name> "Alice"@en ."#)).unwrap(),
     ];
-    let req = request("SELECT ?name { <urn:alice> <urn:name> ?name }", &[&key]);
+    let req = request(r#"ASK { <urn:alice> <urn:name> "Alice"@en }"#, &[&key]);
     let p = prove(&req, &data).unwrap();
     assert_eq!(p.view.len(), 1);
     let fact = p.view[0].statements[0].as_ref().unwrap();
     assert!(fact.iter().all(|term| !matches!(term, Term::BlankNode(_))));
-    assert_eq!(
-        p.result,
-        Answer::Select {
-            variables: vec!["name".into()],
-            rows: vec![vec![Literal::new_language_tagged_literal("Alice", "en")
-                .unwrap()
-                .into()]]
-        }
-    );
+    assert_eq!(p.result, Answer::Ask(true));
     verify(
         &req,
         &Presentation::decode(&req, &p.encode().unwrap()).unwrap(),
     )
     .unwrap();
-    let ask = request(r#"ASK { <urn:alice> <urn:name> "Alice"@en }"#, &[&key]);
-    let p = prove(&ask, &data).unwrap();
-    assert_eq!(p.result, Answer::Ask(true));
-    verify(&ask, &p).unwrap();
 }
 
 #[test]
@@ -296,4 +306,37 @@ fn integer_extremes_and_invalid_inputs() {
     );
     req.domain.clear();
     assert_eq!(prove(&req, &[]).unwrap_err(), Error::InvalidRequest);
+}
+
+#[test]
+fn issuer_table_binds_both_iris_and_requires_distinct_keys() {
+    let a = SecretKey::generate();
+    let b = SecretKey::generate();
+    let req = request("ASK { ?s <urn:score> ?v }", &[&a, &b]);
+    let data = [issue(&a, &record(20)).unwrap()];
+    let p = prove(&req, &data).unwrap();
+    for change in [
+        (|row: &mut IssuerKey| row.issuer.push('x')) as fn(&mut IssuerKey),
+        |row| row.verification_method.push('x'),
+    ] {
+        let mut other = req.clone();
+        change(&mut other.trusted_issuers[1]);
+        assert_eq!(verify(&other, &p), Err(Error::InvalidProof));
+    }
+    let mut duplicate = req.clone();
+    duplicate.trusted_issuers[1].key = a.public_key();
+    assert_eq!(prove(&duplicate, &data).unwrap_err(), Error::InvalidKey);
+    assert_eq!(verify(&duplicate, &p), Err(Error::InvalidKey));
+    let other = issue(&b, &record(20)).unwrap();
+    assert_eq!(prove(&req, &[other]).unwrap_err(), Error::UntrustedIssuer);
+    for field in ["issuer", "method"] {
+        let mut invalid = req.clone();
+        let row = &mut invalid.trusted_issuers[0];
+        if field == "issuer" {
+            row.issuer.clear();
+        } else {
+            row.verification_method.clear();
+        }
+        assert_eq!(verify(&invalid, &p), Err(Error::InvalidRequest));
+    }
 }
