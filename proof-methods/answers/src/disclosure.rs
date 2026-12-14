@@ -47,11 +47,7 @@ pub fn sign_ed25519(
     )
     .into_vec()
     .map_err(|_| Rejection::Credential)?;
-    split(
-        doc,
-        &configuration(method, sparq_vc::CRYPTOSUITE, None)?,
-        signature,
-    )
+    split_proof(doc, &proof, signature)
 }
 
 /// Issue an ML-DSA-44 credential for full disclosure or the V5 guest.
@@ -64,14 +60,22 @@ pub fn sign_mldsa44(
         .map_err(|_| Rejection::Credential)?;
     let signature = sparq_vc::decode_mldsa44_proof_value(&proof.proof_value)
         .map_err(|_| Rejection::Credential)?;
-    split(
-        doc,
-        &configuration(method, &proof.cryptosuite, None)?,
-        signature,
-    )
+    split_proof(doc, &proof, signature)
 }
 
-/// Issue a P-256 ecdsa-rdfc-2019 credential for full disclosure or the V5 guest.
+fn split_proof(
+    doc: &[Triple],
+    proof: &sparq_vc::DataIntegrityProof,
+    signature: Vec<u8>,
+) -> Outcome<SignedCredential> {
+    let config = proof
+        .config
+        .to_triples(&proof.cryptosuite)
+        .map_err(|_| Rejection::Credential)?;
+    split(doc, &config, signature)
+}
+
+/// Issue a P-256 ecdsa-rdfc-2019 credential for the circuit, full disclosure or the V5 guest.
 pub fn sign_p256(
     doc: &[Triple],
     method: &str,

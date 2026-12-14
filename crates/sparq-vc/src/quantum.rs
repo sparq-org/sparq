@@ -2,7 +2,7 @@
 
 use crate::did::{mldsa44_multikey, MlDsa44Resolver};
 use crate::mldsa::{self, KEY_BYTES, SIGNATURE_BYTES, SUITE};
-use crate::proof_options::{check, CheckedProofConfig};
+use crate::proof_options::{check_for_issuance, CheckedProofConfig};
 use crate::suite::{check_proof, proof_config_triples};
 use crate::{rdfc_hash_data, DataIntegrityProof, ProofConfig, VcError, VerifiedProof, PROOF_TYPE};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -56,7 +56,7 @@ pub fn sign_mldsa44(
     key: &MlDsa44SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    sign_checked(triples, key, &check(config)?)
+    sign_checked(triples, key, &check_for_issuance(config)?)
 }
 
 /// Issue a proof over a store graph after checking the proof options.
@@ -65,7 +65,7 @@ pub fn sign_mldsa44_graph(
     key: &MlDsa44SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = check(config)?;
+    let checked = check_for_issuance(config)?;
     sign_checked(&sparq_canon::graph_triples(graph)?, key, &checked)
 }
 

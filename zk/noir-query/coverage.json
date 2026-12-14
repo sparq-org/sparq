@@ -61,7 +61,8 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "ask-true",
-        "ask-false"
+        "ask-false",
+        "lender-payment-absence"
       ],
       "rejection_cases": [],
       "guest_proof_evidence": "not_asserted"
@@ -258,6 +259,7 @@
       "status": "partial_fixture_coverage",
       "positive_cases": [
         "issuer-claim-join",
+        "lender-payment-absence",
         "join-shared-variable",
         "repeated-variable-match",
         "repeated-variable-no-match",
@@ -1246,6 +1248,10 @@
   ],
   "known_semantic_divergences": [],
   "cases": [
+    {
+      "id": "lender-payment-absence",
+      "status": "passing"
+    },
     {
       "id": "bgp-projection-bag",
       "status": "passing"

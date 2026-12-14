@@ -212,9 +212,9 @@ config first, per the spec). Consequences you can rely on:
 
 ## Proof-option validation (runs first)
 
-`sign`, `sign_graph`, `verify` and `verify_graph` all run
-`ProofConfig::validate` **before** graph materialization, RDFC-1.0 canonicalization,
-signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptionError)`:
+The triple and graph APIs check proof options before graph materialization,
+RDFC-1.0 canonicalization, signing or DID resolution. A rejected option returns
+`VcError::InvalidProofOption(ProofOptionError)`.
 
 - **`verification_method`** — must be an absolute IRI (oxrdf/RFC 3987); hashed verbatim.
 - **`proof_purpose`** — one of `SUPPORTED_PURPOSE_TERMS`, hashed as the `@id` the
@@ -237,13 +237,14 @@ signing or DID resolution, and fail with `VcError::InvalidProofOption(ProofOptio
   verify — no fallback; re-sign them. Only the `assertionMethod` configuration is
   checked against a published W3C vector; the other four rows are unit-tested
   against the `@context` text, not against published vectors.
-- **`created`** — an XSD 1.1 `xsd:dateTime` (vc-di-eddsa §3.3.5 requires rejecting
-  invalid values): year `0000` (leap) and negative years, `24:00:00` with a zero
-  fraction, any number of fraction digits, optional timezone within `±14:00`, real
-  calendar dates. Signed exactly as written — never normalized, no whitespace trimming.
-  Use `sparq_vc::validate_created(value)?` for the same check on an expanded
-  `dcterms:created` literal after checking its `xsd:dateTime` datatype.
-  The Data Integrity core's `dateTimeStamp` (timezone-required) profile is **not** enforced.
+- **`created` and `expires`** follow the XSD 1.1 calendar rules, including year
+  `0000`, negative years and `24:00:00` with a zero fraction. For Ed25519 and
+  ML-DSA-44 issuance, include `Z` or a numeric offset within `±14:00` on each
+  supplied time, as required by [Data Integrity](https://www.w3.org/TR/vc-data-integrity/#proofs).
+  The signed RDF keeps the original spelling and `xsd:dateTime` datatype.
+  Verification, `ProofConfig::validate` and `sparq_vc::validate_created(value)?`
+  accept legacy timestamps without an offset. Interpret those as UTC for time
+  comparisons and preserve the original spelling for verification.
 
 ```rust
 use sparq_vc::{ProofConfig, ProofOptionError};

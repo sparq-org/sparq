@@ -77,7 +77,7 @@
 use crate::commit::{commit_triples, CommitError, GraphCommitment};
 use crate::field::Fr;
 use crate::registry::RegistryEntry;
-use oxrdf::{NamedNode, Triple};
+use oxrdf::{NamedNode, Term, Triple};
 use sha2::{Digest, Sha256, Sha384};
 
 /// The W3C Data-Integrity cryptosuites this bridge verifies off-circuit **itself**.
@@ -347,25 +347,40 @@ fn verify_ecdsa(key: &[u8], signature: &[u8], data: &[u8]) -> Result<(), VcBridg
     })
 }
 
+fn single_option<'a>(
+    config: &'a [Triple],
+    predicate: &str,
+) -> Result<Option<&'a Term>, VcBridgeError> {
+    let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
+    let object = values.next().map(|t| &t.object);
+    if values.next().is_some() {
+        return Err(VcBridgeError::VerificationFailed);
+    }
+    Ok(object)
+}
+
+pub(crate) fn proof_iri<'a>(
+    config: &'a [Triple],
+    predicate: &str,
+) -> Result<&'a str, VcBridgeError> {
+    match single_option(config, predicate)? {
+        Some(Term::NamedNode(iri)) => Ok(iri.as_str()),
+        _ => Err(VcBridgeError::VerificationFailed),
+    }
+}
+
 fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcBridgeError> {
-    use oxrdf::{vocab::rdf, Term};
+    use oxrdf::vocab::rdf;
     let proof = config.first().ok_or(VcBridgeError::VerificationFailed)?;
     if config.iter().any(|t| t.subject != proof.subject) {
         return Err(VcBridgeError::VerificationFailed);
     }
-    let single = |predicate: &str| {
-        let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
-        let object = values.next().map(|t| &t.object);
-        if values.next().is_some() {
-            return Err(VcBridgeError::VerificationFailed);
-        }
-        Ok(object)
-    };
+    proof_iri(config, "https://w3id.org/security#proofPurpose")?;
     for predicate in [
         "http://purl.org/dc/terms/created",
         "https://w3id.org/security#expiration",
     ] {
-        let Some(time) = single(predicate)? else {
+        let Some(time) = single_option(config, predicate)? else {
             continue;
         };
         let Term::Literal(value) = time else {
@@ -377,8 +392,8 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
         sparq_vc::validate_created(value.value()).map_err(|_| VcBridgeError::VerificationFailed)?;
     }
     match (
-        single(rdf::TYPE.as_str())?,
-        single("https://w3id.org/security#cryptosuite")?,
+        single_option(config, rdf::TYPE.as_str())?,
+        single_option(config, "https://w3id.org/security#cryptosuite")?,
     ) {
         (Some(Term::NamedNode(kind)), Some(Term::Literal(token)))
             if kind.as_str() == "https://w3id.org/security#DataIntegrityProof"
@@ -400,7 +415,8 @@ fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcB
 ///   excluded, per the DI transform; the caller separates them).
 /// - `proof_config` — the proof's triples WITHOUT `proofValue` (the proof
 ///   options the suite canonicalises). Supply a single DataIntegrityProof node
-///   with one typed `sec:cryptosuite` matching `suite`. Optional
+///   with one typed `sec:cryptosuite` matching `suite` and one IRI-valued
+///   `sec:proofPurpose`. The caller chooses the allowed purposes. Optional
 ///   `dcterms:created` and `sec:expiration` each require a single valid
 ///   `xsd:dateTime`, hashed verbatim.
 /// - `suite` — the W3C cryptosuite.
@@ -821,6 +837,7 @@ mod tests {
         for pred in [
             oxrdf::vocab::rdf::TYPE.as_str(),
             "https://w3id.org/security#cryptosuite",
+            "https://w3id.org/security#proofPurpose",
         ] {
             let i = cfg
                 .iter()
@@ -1051,7 +1068,9 @@ mod tests {
         assert_ne!(&hd384[..64], &hd256[..], "profiles must not collide");
         // Same construction, wider digest: the proof-config half comes FIRST in
         // both, so a transposed SHA-384 concatenation would fail here.
-        let cfg_nquads = crate::canon::canonicalize_triples(&cfg).unwrap().to_nquads();
+        let cfg_nquads = crate::canon::canonicalize_triples(&cfg)
+            .unwrap()
+            .to_nquads();
         let cfg_hash = Sha384::digest(cfg_nquads.as_bytes());
         assert_eq!(&hd384[..48], &cfg_hash[..]);
     }

@@ -512,3 +512,56 @@ fn ecdsa_sd_uses_appendix_a_identifiers() {
 fn bbs_uses_appendix_a_identifiers() {
     appendix_a_disclosures(SdCryptosuite::Bbs2023);
 }
+
+#[test]
+fn json_and_v5_bind_the_same_mldsa44_verification_method() {
+    use sparq_proved_evaluator_model::authenticated_rdf as auth;
+    use sparq_zk::vc_bridge::VcBridgeError;
+    use sparq_zk::vc_bridge_json::verify_vc_json;
+
+    let url = "https://www.w3.org/ns/credentials/v2";
+    let contexts = [(
+        url,
+        include_str!("../../../crates/sparq-vc/tests/api-fixtures/contexts/credentials-v2.jsonld"),
+    )];
+    let doc = parse(concat!(
+        "<urn:vc> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://www.w3.org/2018/credentials#VerifiableCredential> .\n",
+        "<urn:vc> <https://www.w3.org/2018/credentials#issuer> <urn:issuer> .\n",
+    ));
+    let key = sparq_vc::MlDsa44SigningKey::from_seed(&[6; 32]);
+    let method = "urn:one";
+    let credential = sparq_zk_answers::sign_mldsa44(&doc, method, &key).unwrap();
+    let mut vc = serde_json::json!({
+        "@context": [url, {"alias": {"@id": "urn:", "@prefix": true}}],
+        "id": "urn:vc", "type": "VerifiableCredential", "issuer": "urn:issuer",
+        "proof": {
+            "type": "DataIntegrityProof", "cryptosuite": sparq_vc::MLDSA44_RDFC_2024,
+            "verificationMethod": method, "proofPurpose": "assertionMethod",
+            "proofValue": format!("u{}", URL_SAFE_NO_PAD.encode(&credential.signature))
+        }
+    });
+    let dataset = auth::PrivateCredentials {
+        credentials: vec![credential],
+        salt: [8; 32],
+    };
+    let lookup = |name: &str| {
+        let policy = auth::Policy::new(vec![auth::AuthorizedKey {
+            issuer: "urn:issuer".into(),
+            verification_method: name.into(),
+            public_key: key.verifying_key().to_vec(),
+        }])
+        .with_cryptosuite(auth::Cryptosuite::Mldsa44Rdfc2024);
+        auth::dataset_commitment(&dataset, &policy)
+    };
+    let verify =
+        |vc: &serde_json::Value| verify_vc_json(&vc.to_string(), &contexts, &key.verifying_key());
+    let verified = verify(&vc).unwrap();
+    assert_eq!(verified.verification_method, method);
+    lookup(&verified.verification_method).unwrap();
+    assert!(lookup("alias:one").is_err());
+    vc["proof"]["verificationMethod"] = "alias:one".into();
+    assert!(matches!(
+        verify(&vc),
+        Err(VcBridgeError::MalformedVcJson(_))
+    ));
+}

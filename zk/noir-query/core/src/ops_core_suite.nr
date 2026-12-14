@@ -134,9 +134,12 @@ pub fn from_authenticated<let N:u32, let L:u32>(authenticated:crate::suite_metad
 }
 fn convert_authenticated<let N:u32>(authenticated:crate::suite_metadata::OpenedCredential<N>,
     credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
-        let quads = authenticated.quads();
-        let count=authenticated.count();
-        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:authenticated.message(),graph:unbound()};
+    from_quads(authenticated.quads(), authenticated.count(), authenticated.message(), credential_index, request_digest)
+}
+
+pub(crate) fn from_quads<let N:u32>(quads:[[crate::term::TermCell;4];N], count:u32, message:Field,
+    credential_index:u32,request_digest:[u8;32]) -> OpenedCredential<N> {
+        let mut opened=OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message,graph:unbound()};
         let mut request: [u128;2] = [0;2];
         for i in 0..32 { request[i/16] = request[i/16] * 256 + request_digest[i] as u128; }
         opened.graph = table_cell(crate::term::credential_graph(request, credential_index));
@@ -167,7 +170,7 @@ pub fn inactive_credential<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4]
     OpenedCredential {constructed:[],rows:[[unbound();3];N],active:[false;N],message:0,graph:unbound()}
 }
 
-fn check_limits<let N:u32>(count:u32, quad_bound:u32) {
+pub(crate) fn check_limits<let N:u32>(count:u32, quad_bound:u32) {
     assert((quad_bound <= N) & (count <= quad_bound), "per-credential quad count");
 }
 fn check_inactive<let N:u32, let L:u32>(credentials:[[TermOpening<L>;4];N],

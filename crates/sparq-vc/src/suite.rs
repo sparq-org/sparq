@@ -149,8 +149,8 @@ pub struct ProofConfig {
     pub proof_purpose: String,
     /// The proof creation time (`dcterms:created`). Optional.
     ///
-    /// Must be an XSD 1.1 `xsd:dateTime` lexical form (year zero, negative years,
-    /// `24:00:00`, and an absent timezone are allowed). Hashed exactly as given.
+    /// Signed as an XSD 1.1 `xsd:dateTime` literal, exactly as given. Signing
+    /// requires `Z` or a numeric offset on both `created` and `expires`.
     pub created: Option<String>,
     /// Optional proof expiration (`sec:expiration`). Signed verbatim without a clock check.
     pub expires: Option<String>,
@@ -202,8 +202,10 @@ impl ProofConfig {
     /// Lexically validates the proof options, as every sign/verify call does first.
     ///
     /// Checks that `verification_method` is an absolute IRI, that `proof_purpose`
-    /// is a supported compact term or an absolute IRI, and that `created` (if set)
-    /// is an XSD 1.1 `xsd:dateTime`. `domain` and `challenge` accept any string.
+    /// is a supported compact term or an absolute IRI, and that `created` and
+    /// `expires` (if set) are XSD 1.1 `xsd:dateTime` values. This accepts legacy
+    /// times without a timezone. Signing additionally requires `Z` or a numeric
+    /// offset. `domain` and `challenge` accept any string.
     ///
     /// Passing is **lexical** well-formedness only. It does not establish that the
     /// verification method is authorized for the purpose, nor that the purpose,
@@ -226,7 +228,7 @@ impl ProofConfig {
     /// # Errors
     ///
     /// Returns the [`ProofOptionError`] for the first invalid option, in the
-    /// order `verification_method`, `proof_purpose`, `created`.
+    /// order `verification_method`, `proof_purpose`, `created`, `expires`.
     pub fn validate(&self) -> Result<(), ProofOptionError> {
         proof_options::check(self).map(|_| ())
     }
@@ -335,14 +337,14 @@ impl From<ProofOptionError> for VcError {
 /// # Errors
 ///
 /// [`VcError::InvalidProofOption`] if `config` fails [`ProofConfig::validate`]
-/// (checked before canonicalizing anything), or [`VcError::Canon`] if the
-/// triples cannot be RDFC-1.0 canonicalized.
+/// or a timestamp lacks a timezone (checked before canonicalization),
+/// or [`VcError::Canon`] if the triples cannot be RDFC-1.0 canonicalized.
 pub fn sign(
     triples: &[Triple],
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     sign_checked(triples, key, &checked)
 }
 
@@ -359,7 +361,7 @@ pub fn sign_graph(
     key: &SigningKey,
     config: &ProofConfig,
 ) -> Result<DataIntegrityProof, VcError> {
-    let checked = proof_options::check(config)?;
+    let checked = proof_options::check_for_issuance(config)?;
     let triples = sparq_canon::graph_triples(graph)?;
     sign_checked(&triples, key, &checked)
 }

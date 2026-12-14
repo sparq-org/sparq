@@ -418,6 +418,11 @@ impl Plan {
         ] {
             w.u32(capacity);
         }
+        if let Some(bytes) = self.opening_profile.ecdsa_bounds() {
+            w.0.extend(b"ecdsa-rdfc-2019");
+            w.u32(bytes.document_bytes);
+            w.u32(bytes.config_bytes);
+        }
         w.u32(crate::credential::ISSUER_DEPTH);
         w.u8(self.envelope_features.mask());
         if self.envelope_features.status {
