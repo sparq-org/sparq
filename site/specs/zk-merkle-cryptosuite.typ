@@ -796,7 +796,7 @@ $R_x > r - R_x$; then $s$ as 32 bytes, least significant byte first. A processor
 == Indexed Poseidon2 member <sec-mrk-index>
 
 The member `schnorr-poseidon2-merkle-pos-2026` is provisional and at risk: its code is in
-a change under review, at commit `f396183442d2` of the sparq repository, which is not yet
+a change under review, at commit `eb5821f3c92f` of the sparq repository, which is not yet
 part of the commit of the status section, and its identifier becomes
 final together with Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key
 profile, and two trees over the same $n$ quads. The second tree sorts the quads by
@@ -1752,9 +1752,11 @@ Table 11: status of the members.
 The code does not yet meet every requirement of this draft. The sparq project records each
 place where the code differs from this draft as an implementation task, named by the
 requirement identifiers of this document. The change under review for the indexed member
-issues and verifies without the `cred:credentialSubject` condition of #rref("MRK-58"),
-and computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
-reserves for two older identifiers.
+computes its comparison keys with the legacy timezone reading, which #rref("MRK-11")
+reserves for two older identifiers, and refuses to issue a credential with a literal on
+which the two readings give different keys. The keys of the quads of every credential
+that it issues therefore agree with the reading of #rref("MRK-11"); the key of the
+`created` value of the proof configuration still takes the legacy reading.
 
 = Appendix C: Requirement index <sec-mrk-req-index>
 
