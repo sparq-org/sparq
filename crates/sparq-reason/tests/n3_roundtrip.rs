@@ -394,9 +394,10 @@ fn every_re_reasonable_write_preserves_semantics_or_refuses() {
         // A bare top-level universal fact: its binder is the document, which declares it
         // (round 11, MEDIUM).
         "@forAll :x.\n:x :p :o.\n",
-        // A quoted rule in data: its body and head share the universal, and
-        // `log:conclusion` runs it — one shared variable after the round trip too.
+        // Both sides of a quoted rule share the declaration. Only the second
+        // formula declares it locally, so only that rule can instantiate it.
         "@forAll :x.\n:a :p { :m :q :o. { :x :q ?o } => { :x :r ?o } }.\n",
+        ":a :p { @forAll :x. :m :q :o. { :x :q ?o } => { :x :r ?o } }.\n",
         // The same quoted rule, DERIVED (its universal reaches the data through a rule).
         "@forAll :x.\n{ :go :go :go } => { :out :has { :m :q :o. { :x :q :o } => { :x :r :o } } }.\n:go :go :go.\n",
         // Builtin-generated terms that DO have an exact form (Codex round 8).
@@ -408,11 +409,20 @@ fn every_re_reasonable_write_preserves_semantics_or_refuses() {
     for body in representable {
         check_document(body, false);
     }
-    // `log:conclusion` really ran the quoted rule, binding its universal on both sides.
-    let c = closure(&format!("{PRE}{}", representable[9]));
+    for (body, fires) in [(representable[9], false), (representable[10], true)] {
+        let c = closure(&format!("{PRE}{body}"));
+        let result = c
+            .iter()
+            .find(|f| f.starts_with("[Iri(\"http://ex/a\"), Iri(\"http://ex/concl\")"))
+            .expect("log:conclusion must produce the closed formula");
+        assert_eq!(
+            result.contains("Iri(\"http://ex/m\"), Iri(\"http://ex/r\"), Iri(\"http://ex/o\")"),
+            fires,
+            "{c:#?}"
+        );
+    }
     let shared = reason_n3_pass_all(&format!("{PRE}{}", representable[3]), RuleVars::N3).expect("pass-all");
     assert_eq!(shared.matches("@forAll").count(), 1, "{shared}");
-    assert!(c.iter().any(|f| f.starts_with("[Iri(\"http://ex/a\"), Iri(\"http://ex/concl\")") && f.contains("Iri(\"http://ex/m\"), Iri(\"http://ex/r\"), Iri(\"http://ex/o\")")), "{c:#?}");
     let lossy = [
         // A derived formula holding the universal and, after it, the plain IRI: the
         // document's declaration would capture the plain mention.

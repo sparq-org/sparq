@@ -87,15 +87,7 @@ impl Builder {
             }
             G::Filter { inner, expr } => {
                 let input = self.closed_graph_body(inner, context, selector)?;
-                let predicate = self.filter_predicate(expr, input, context, None)?;
-                self.push(
-                    Operator::Closed(C::Filter {
-                        input,
-                        predicate,
-                        context,
-                    }),
-                    self.schema(input),
-                )
+                self.closed_filter(input, expr, context, None)
             }
             G::Join { left, right } => {
                 let a = self.closed_graph_body(left, context, selector)?;

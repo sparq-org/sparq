@@ -1,0 +1,16 @@
+# wasm-pack runs Cargo in this directory. Only the full web and Node builds
+# pass this file via --config. Keep the lean build and sibling crates separate.
+[profile.release-wasm]
+# Preserve target_features for wasm-opt, which strips the symbols afterwards.
+strip = false
+
+# Optimise the JSON-LD reader and writer, SHACL and its pattern parser for
+# size. SPARQL execution and the regex matching engine keep their speed settings.
+[profile.release-wasm.package.oxjsonld]
+opt-level = "z"
+[profile.release-wasm.package.sparq-jsonld]
+opt-level = "z"
+[profile.release-wasm.package.sparq-shacl]
+opt-level = "z"
+[profile.release-wasm.package.regex-syntax]
+opt-level = "z"

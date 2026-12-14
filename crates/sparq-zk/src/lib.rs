@@ -125,14 +125,8 @@ pub mod vc_bridge;
 // OFF-by-default `vc-bridge` gate; the RDF-native API is unchanged.
 #[cfg(feature = "vc-bridge")]
 pub mod vc_bridge_json;
-// sq-u5y1f (issue #3235): the SELECTIVE-DISCLOSURE ingest SEAM for
-// `bbs-2023` / `ecdsa-sd-2023` (design §5.3). A real BBS / `ecdsa-sd-2023` verifier
-// is NOT in this repo, so the module is a DELEGATION boundary: the host plugs its
-// own audited verifier into `SelectiveDisclosureVerifier`, sparq does the RDFC10
-// canonicalization + re-commitment + provenance, and with no verifier supplied the
-// ingest FAILS CLOSED. Asserts NO selective-disclosure soundness or unlinkability
-// of its own; research-grade, NOT externally audited (sq-qhy4). Same OFF-by-default
-// `vc-bridge` gate; adds NO dependency.
+// The selective-disclosure bridge delegates to a configured verifier.
+// The detached answers crate provides adapters for bbs-2023 and ecdsa-sd-2023.
 #[cfg(feature = "vc-bridge")]
 pub mod vc_bridge_sd;
 pub mod verify;

@@ -119,3 +119,63 @@ mod did_web {
         );
     }
 }
+
+#[test]
+fn ecdsa_requires_the_suite_and_the_complete_hash_pair() {
+    use p256::ecdsa::{signature::Signer, Signature};
+    use sparq_vc::ecdsa::{p256_key, verify_p256, Error};
+    use sparq_vc::{verify_ecdsa, verify_ecdsa_hash_data};
+
+    let signing = p256::ecdsa::SigningKey::from_slice(&[17; 32]).unwrap();
+    let point = signing.verifying_key().to_encoded_point(true);
+    let key = p256_key(point.as_bytes()).unwrap();
+    let (triples, ed_proof) = signed_fixture();
+    assert!(matches!(
+        verify_ecdsa(&triples, &ed_proof, point.as_bytes()),
+        Err(VcError::UnsupportedProof(_))
+    ));
+
+    // The signature is valid ECDSA even for a truncated message. DI must reject it.
+    for len in [63, 64, 65] {
+        let message = vec![9; len];
+        let sig: Signature = signing.sign(&message);
+        let raw = sig.to_bytes();
+        let expected = if len == 64 {
+            Ok(())
+        } else {
+            Err(Error::VerificationFailed)
+        };
+        assert_eq!(verify_p256(&key, &message, &raw), expected);
+        assert_eq!(
+            verify_ecdsa_hash_data(point.as_bytes(), &message, &raw),
+            expected
+        );
+        assert_eq!(
+            verify_p256(&key, &message, &raw[..63]),
+            Err(Error::MalformedSignature)
+        );
+    }
+}
+
+#[test]
+fn compressed_p256_key_distinguishes_encodings_of_the_same_point() {
+    use p256::ecdsa::VerifyingKey;
+    use sparq_vc::ecdsa::{compressed_p256_key, p256_key, Error};
+
+    let mut bytes =
+        hex::decode("0360fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6").unwrap();
+    let key = compressed_p256_key(&bytes).unwrap();
+    let uncompressed = key.to_encoded_point(false);
+    assert_eq!(p256_key(uncompressed.as_bytes()).unwrap(), key);
+    assert_eq!(
+        compressed_p256_key(uncompressed.as_bytes()),
+        Err(Error::MalformedPublicKey)
+    );
+    bytes[0] = 5;
+    assert_eq!(VerifyingKey::from_sec1_bytes(&bytes).unwrap(), key);
+    assert_eq!(compressed_p256_key(&bytes), Err(Error::MalformedPublicKey));
+    assert_eq!(p256_key(&bytes), Err(Error::MalformedPublicKey));
+    bytes[0] = 2;
+    bytes[1..].fill(0xff);
+    assert_eq!(compressed_p256_key(&bytes), Err(Error::MalformedPublicKey));
+}

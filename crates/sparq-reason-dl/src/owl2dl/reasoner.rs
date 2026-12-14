@@ -41,7 +41,7 @@
 
 pub use super::clausify::MAX_CARDINALITY;
 use super::clausify::{clausify, Atom, AtomKind, Clauses, Refusal};
-use super::datatypes::{self, ValueError};
+use super::datatypes::{DatatypeMap, ValueError};
 use super::dl_profile::{
     check_dl, for_each_class_in_axiom, for_each_range_in_axiom, DlProfileReport, Violation,
 };
@@ -161,7 +161,20 @@ impl Reasoner {
     /// # Errors
     /// [`UnknownReason::NotInDl`] or [`UnknownReason::OutOfFragment`].
     pub fn new(dict: &Dict, onto: &Ontology, budget: Budget) -> Result<Reasoner, UnknownReason> {
-        Self::with_profile(dict, onto, &check_dl(dict, onto), budget)
+        Self::new_with_datatype_map(dict, onto, budget, DatatypeMap::Owl2)
+    }
+
+    /// As [`Self::new`], with the selected datatype map for reasoning.
+    ///
+    /// # Errors
+    /// The ontology is outside the selected fragment or preparation could not finish.
+    pub fn new_with_datatype_map(
+        dict: &Dict,
+        onto: &Ontology,
+        budget: Budget,
+        map: DatatypeMap,
+    ) -> Result<Self, UnknownReason> {
+        Self::with_profile(dict, onto, &check_dl(dict, onto), budget, map)
     }
 
     pub(crate) fn with_profile(
@@ -169,13 +182,14 @@ impl Reasoner {
         onto: &Ontology,
         profile: &DlProfileReport,
         budget: Budget,
+        map: DatatypeMap,
     ) -> Result<Reasoner, UnknownReason> {
         let blocking: Vec<Violation> = profile.blocking().cloned().collect();
         if !blocking.is_empty() {
             return Err(UnknownReason::NotInDl(blocking));
         }
         let sources: Vec<Vec<usize>> = onto.axioms.iter().map(|r| r.source.clone()).collect();
-        if has_ill_typed_literal(onto) {
+        if has_ill_typed_literal(onto, map) {
             // No interpretation gives an ill-typed literal a value: no model at all.
             let clauses = Clauses::default();
             let index = ClauseIndex::new(&clauses);
@@ -191,7 +205,7 @@ impl Reasoner {
                 eager: Cell::new(false),
             });
         }
-        let clauses = clausify(dict, onto, budget.max_steps).map_err(|u| {
+        let clauses = clausify(dict, onto, budget.max_steps, map).map_err(|u| {
             let source = onto.axioms[u.axiom].source.clone();
             match u.kind {
                 Refusal::Datatype => UnknownReason::DatatypeUnknown { source },
@@ -522,10 +536,9 @@ impl Reasoner {
 /// Whether a literal the semantics must give a value (in a data property assertion, a
 /// `DataHasValue` or a `DataOneOf`) is ill-typed. Facet values are not literals of the
 /// interpretation, and annotations have no logical meaning.
-fn has_ill_typed_literal(onto: &Ontology) -> bool {
+fn has_ill_typed_literal(onto: &Ontology, map: DatatypeMap) -> bool {
     let ill = |l: &Literal| {
-        datatypes::parse_value(&l.lexical, &l.datatype, l.lang.as_deref())
-            == Err(ValueError::IllTyped)
+        map.parse_value(&l.lexical, &l.datatype, l.lang.as_deref()) == Err(ValueError::IllTyped)
     };
     let mut found = false;
     for rec in onto.logical_axioms() {
@@ -580,8 +593,18 @@ enum Concept {
 
 /// Runs the profile check, consistency and (for a consistent ontology) classification.
 pub fn check(dict: &Dict, onto: &Ontology, budget: Budget) -> DlReport {
+    check_with_datatype_map(dict, onto, budget, DatatypeMap::Owl2)
+}
+
+/// As [`check`], with the selected datatype map for reasoning. The profile remains strict OWL 2 DL.
+pub fn check_with_datatype_map(
+    dict: &Dict,
+    onto: &Ontology,
+    budget: Budget,
+    map: DatatypeMap,
+) -> DlReport {
     let profile = check_dl(dict, onto);
-    let reasoner = match Reasoner::with_profile(dict, onto, &profile, budget) {
+    let reasoner = match Reasoner::with_profile(dict, onto, &profile, budget, map) {
         Ok(r) => r,
         Err(reason) => {
             return DlReport {

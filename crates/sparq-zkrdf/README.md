@@ -13,7 +13,13 @@ cargo test -p sparq-zkrdf
 ```
 
 The example joins two issuers' statements and checks a hidden age. It prints the
-verifier's view with blank nodes for the person and age, then the selected company.
+verifier's view with blank nodes for the person and age, then the ASK result.
+
+For a multi-method request, use the detached
+[`sparq_zk_answers::ZkRdf` adapter](../../proof-methods/answers/README.md#zkrdf).
+Its common verifier checks the audience, validity window and method pins and
+consumes the original challenge across methods. The adapter uses the outer
+request digest as the challenge for this crate's standalone proof.
 
 ## ✨ Features
 
@@ -24,31 +30,35 @@ verifier's view with blank nodes for the person and age, then the selected compa
   means parsed terms, one N-Triples line per statement, sorted and deduplicated.
   Source blank nodes, named graphs and triple terms are outside this profile.
 - `prove` runs a basic graph pattern on the union of the graphs. It traces each
-  successful binding to its statements, reveals predicates, constants and projected
-  terms, and assigns a fresh shared blank node to each remaining term. If a term
+  successful binding to its statements. It adds the credential type and issuer for
+  each contributing view, reveals predicates, constants and type and issuer objects,
+  and assigns a fresh shared blank node to each remaining term. If a term
   must be visible anywhere, it stays visible throughout the view.
 - `verify` checks the issuer proofs, equalities and ranges, then evaluates the BGP
   with `sparq-engine`. It tests visible bounds directly and joins hidden operands
-  against verified (placeholder, filter variable) pairs. It compares the result
-  with the entire answer over that view, retaining duplicates unless DISTINCT applies.
+  against verified (placeholder, filter variable) pairs. A successful call
+  returns `ResultKind::Contained` after checking the presentation's `result_kind`
+  and confirming `Answer::Ask(true)` over the view.
 
 ### Query and answer limits
 
-This is an **open-world** method. A positive solution is evidence of membership.
-A holder can omit facts and credentials. SELECT reports a bag over the disclosed
-view and makes no completeness or multiplicity claim about the original graphs.
-Use true ASK for a positive existence check. An application requiring the full
-answer over a previously fixed dataset must choose another method.
+This **open-world** method accepts only positive ASK queries that evaluate to
+true. It refuses every SELECT, including `SELECT DISTINCT … LIMIT`. A holder
+can omit facts and credentials, so a refusal cannot establish absence.
 
-The admitted fragment is a nonempty basic graph pattern with variable joins,
-SELECT (including DISTINCT) or true ASK, and optional conjunctive FILTERs comparing
+Each presentation contains one to four contributing credentials. The holder
+and verifier allow at most one per authorized issuer IRI, even when several
+keys belong to that issuer. Unused wallet entries do not count.
+
+Use one nonempty basic graph pattern with variable joins and optional conjunctive
+FILTERs comparing
 a variable with an integer or date constant using `<`, `<=`, `=`, `>=` or `>`.
 Integers use canonical signed 64-bit decimal lexical forms. Dates use valid
 timezone-free `YYYY-MM-DD` in years 0001 through 9999, encoded as days from 1970-01-01.
 Each credential holds at most 256 statements. Evaluation sets an engine working
-row budget of 100000. Empty SELECT, false ASK, MINUS, NOT EXISTS, aggregates,
+row budget of 100000. SELECT, false ASK, MINUS, NOT EXISTS, aggregates,
 expressions in projection, OPTIONAL, UNION, GRAPH, paths, SERVICE, FROM, subqueries,
-query blank nodes, solution modifiers other than DISTINCT and other comparisons
+query blank nodes, solution modifiers and other comparisons
 are outside the fragment. Admission operates on parsed algebra.
 
 ### Evidence and trust
@@ -73,13 +83,21 @@ construction. There is no trusted setup. The verifier learns issuer key indices,
 graph sizes, statement positions, visible terms, equality patterns and bounds.
 Randomization does not prevent linkage through distinctive disclosed data.
 
-The method takes a typed `QueryRequest`. Trusted keys are compressed G2 points
-in request order. There is no additional program key. The request digest covers
+The verifier supplies `QueryRequest.trusted_issuers` as `IssuerKey` entries
+with an issuer IRI, a verification method IRI and a BBS public key. Sort entries
+by increasing verification method IRI. Methods and keys must be unique.
+Every signed view must show exactly one `rdf:type cred:VerifiableCredential`
+and one `cred:issuer` with the listed issuer IRI. Their subject must be the same
+IRI or the same placeholder. Every filled type entry must show its object.
+The verifier rejects `vcq:verifiedIssuer` in any filled entry.
+See [eligibility.rs](examples/eligibility.rs) for a complete request.
+
+There is no additional program key. The request digest covers
 the fixed declaration and every request field. The input commitment is SHA-256
 of the holder-selected view, including issuer indices and hidden slots. Digests
 use compact serde JSON in struct field order. The transcript binds both digests,
-the result, range labels and framed proof commitments. SELECT rows sort by their
-vectors of RDF term strings. `Presentation::encode` emits the standalone JSON
+the result, range labels and framed proof commitments. Regenerate presentations
+made with the earlier key-only format. `Presentation::encode` emits the standalone JSON
 envelope with compressed points and big-endian scalars in hex. Decode with the
 request's byte bound before verification. The application supplies a fresh
 challenge, enforces validity and consumes it once. This API covers the proof

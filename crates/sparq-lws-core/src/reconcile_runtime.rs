@@ -47,6 +47,14 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         self.0.fold_appends(iri, expected, blob_key).await
     }
 
+    async fn fold_successor(
+        &self,
+        iri: &str,
+        previous_key: &str,
+    ) -> Result<Option<String>, SparqError> {
+        self.0.fold_successor(iri, previous_key).await
+    }
+
     async fn publish_append(&self, iri: &str, key: &str, blob_key: &str) -> Result<(), SparqError> {
         self.0.publish_append(iri, key, blob_key).await
     }
@@ -81,6 +89,13 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         fields: sparq_lws_core::store::history::TrashFields,
     ) -> Result<(), SparqError> {
         self.0.move_to_trash(iri, parent, member, fields).await
+    }
+    async fn change_subtree(
+        &self,
+        tree: &sparq_lws_core::store::history::Subtree,
+        op: sparq_lws_core::store::history::SubtreeOp,
+    ) -> Result<Vec<String>, SparqError> {
+        self.0.change_subtree(tree, op).await
     }
     async fn restore_from_trash(
         &self,
@@ -197,6 +212,15 @@ impl<T: SparqClient> SparqClient for SharedStore<T> {
         meta: ResourceMeta,
     ) -> Result<(), SparqError> {
         self.0.create_child(container, child, meta).await
+    }
+
+    async fn create_child_if_absent(
+        &self,
+        container: &str,
+        child: &str,
+        meta: ResourceMeta,
+    ) -> Result<bool, SparqError> {
+        self.0.create_child_if_absent(container, child, meta).await
     }
 
     async fn remove_child(&self, container: &str, child: &str) -> Result<(), SparqError> {

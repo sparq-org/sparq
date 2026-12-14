@@ -161,7 +161,10 @@ as inactive positions. Named scans use the separate graph relation. The circuit
 checks matching source rows against their indexed output rows and checks each live
 output against its indexed source, including the payload. Output order and
 distinctness remain checked, and `source[target[i]] <= i` retains the first matching
-payload. Zero-capacity library output tables accept only scans without matches.
+payload. Within a match, SCAN visits the subject, predicate, object and then
+the graph name if present. The first occurrence of a variable supplies its
+payload. Each later occurrence must denote the same RDF term.
+Zero-capacity library output tables accept only scans without matches.
 Generated programs continue to use positive capacity buckets. The plan encoding
 distinguishes the indexed SCAN from the previous scan layout.
 
@@ -268,23 +271,18 @@ Values and list members stay outside the hash: a public membership list reads
 every supported datatype and compares at run time, so a member's class changes
 neither the mask nor the program.
 
-A variable compared only with constants gets the datatypes comparable with them:
-integer or decimal constants admit `{integer, decimal}`, a date constant admits
-`{date}`, a dateTime constant admits `{dateTime}`, boolean admits `{boolean}`,
-and a plain string admits `{string}`. Any other use admits every supported
-datatype. Identity-mode sites never value-check plain strings. The read site
-recomputes the key only for a value inside the profile. A supported value outside
-it keeps its unchecked key, and that is exact: the column's consumers compare it
-only with constants of another class, and the comparator dispatches such a pair
-from the authenticated datatype and key class to a type error (date against
-dateTime is a type error or a capacity refusal, never an order). So a FILTER
-drops the row, also under `!`, and a BIND leaves its variable unbound, exactly as
-SPARQL. For example, a string in a numeric-compared column is simply not
-selected, and a decimal in an `{integer, decimal}` column is key-checked and
-compared. An unsupported datatype has no proof (the read path's named
-unsupported-datatype refusal). Ordering date against dateTime is likewise a
-named profile limit (`mixed temporal datatypes`), listed with capacity: SPARQL
-gives a type error there, and the method refuses rather than answer.
+Only ordering against constants can narrow a variable's datatype profile.
+Integer or decimal constants require checks for both numeric datatypes.
+Date and dateTime constants require checks for both temporal datatypes.
+Boolean and plain-string constants each require their own datatype.
+Equality and IN require the full profile even when the other operand
+is constant. The read site checks each typed key against its lexical form,
+including for date compared with dateTime. Plain strings can use authenticated
+identity when every use permits it. Ordering a string against a number or
+a date against a dateTime produces an expression error. FILTER drops the row
+even under negation and BIND leaves its variable unbound. Comparing dateTime
+values with and without a timezone still exceeds the profile. Private
+reads still require a supported opening or an exact public parameter match.
 
 For the closed-world integration, `credential::assemble_dataset` takes complete
 opened credential cells, envelope-authenticated issuer cells and the request
@@ -293,7 +291,9 @@ digest. Its `interp::Dataset` exposes `quads()` and `credential_counts()`;
 copies for the graph dispatcher. The default view contains only the claims.
 The method places all issuer assertions in the reserved `credential::VERIFIED_ISSUERS`
 IRI graph. `GRAPH ?g` enumerates it alongside the credential graphs. Plan
-encoding version 6 binds this dataset layout in both signature modes.
+encoding versions 6 and 7 bind this dataset layout in both signature modes.
+Version 7 also binds the disclosure pass for affected plans. Retain version 6
+for plans where the pass performs no transformation.
 
 `credential::assemble_issuer_dataset` accepts complete signed credentials, typed
 trust members and the request digest. It derives each assertion's issuer from
@@ -312,10 +312,17 @@ triple rows and active flags, with a parallel graph-name array.
 `append_verified_issuer` receives an issuer term already checked by the envelope
 and adds its assertion to the reserved graph.
 
+#### Result vocabulary
+
 `Answer::release` includes both issuer vocabulary IRIs, canonical booleans, and
 the integer range from zero to the public row bound for plans with COUNT, even if
 they were absent from the source vocabulary. Other result terms use the supplied
 vocabulary or the plan's public constants.
+The native helper `driver::release_vocabulary(&credentials, &result_terms)?` adds
+credential subjects, predicates and objects to the caller's terms. It reads the
+documents without authenticating them. `Compiler::prove` calls it internally.
+
+#### Credential openings
 
 The circuit library's `ops_core_profile` contains raw witness structs and
 normalization only. Subjects and
@@ -367,10 +374,15 @@ The additive envelope seam is `authenticate_bounded` followed by its consumer
 and `from_authenticated_bounded`. Existing unbounded fixture entry points remain
 available, with the same suite authentication relation.
 
-String equality keeps type errors distinct from false. Term-identity tokens are
-local to same-datatype string equality; mixed string types and value families
-pass through the shared comparison's type classes. These tokens must never be
-used as lexical input by string functions.
+For two distinct literal terms, equality raises an expression error if either
+literal has an unsupported datatype or its lexical form is invalid for its
+datatype. Negation preserves that error. Well-typed literals compare by value
+with numeric promotion. Language strings require identical text and language tag.
+Disjoint supported families compare false, as does an IRI or blank node compared
+with a literal. These rules apply to FILTER, IN, BIND and released expressions.
+The engine still reports an error for some plain-string comparisons with
+numbers, dates or booleans. Identity tokens cannot supply lexical input to
+string functions.
 
 The query proof tests default to `SPARQ_NOIR_QUERY_PROOF_PROFILE=full`.
 `smoke` selects a small authenticated ASK sample for hosted CI. Unknown values
@@ -423,6 +435,19 @@ Released SELECT cells preserve identity, kind, datatype and language but set
 and SELECT gadget share this conversion; `Layout` refuses released value metadata.
 Result-local blank-node labels retain their existing canonical form. Public request
 parameter cells keep their canonical value keys.
+
+Rebuild requests for changed plans. Size per-table bounds from the lowered
+nodes. `Plan::released_variables()` lists the SELECT variables and
+`result_schema()` lists the physical columns after removing eligible
+extensions. Lowering folds checked constant arithmetic in filters, including
+public subexpressions beside private operands. `Answer::release` applies the
+engine's term order to unsliced outer keys with a canonical row tie-break.
+Projected equality on language-tagged literals compares both lexical form
+and tag. `Answer::encode_for_plan` checks this sequence, projected terms
+and boolean expressions and, for `Plan::released_set()`, uniqueness.
+It returns the canonical circuit table. Raw `Answer::encode` only encodes
+terms. Verify through the method so that both release checks and proof
+verification run before consumption.
 
 For toolchain CI, `python3 scripts/zk_query_ci.py hosted` loads and tests the
 committed Noir manifests unchanged, runs the operator contracts, portable host
@@ -497,7 +522,55 @@ sealed suite cells never enter the ABI. `StatusWitness.depth` is the actual priv
 bit-tree depth and must match the supplied sibling count before bounded padding.
 The shared bounded consumer binds that depth to the snapshot and path; active
 paths constrain unused siblings to zero. The public accepted-snapshot set depth
-is separate. Public policy, roots and signature mode come from the stored request.
+is separate. The stored request selects the signature mode and how to derive the policy roots.
+
+### Issuer policy
+
+Research grade and externally unaudited. The native Rust compiler keeps
+`request::IssuerPolicy::Listed` as the default for authenticated constructors.
+`Request::new_authenticated_with_issuer_policy(stored, bounds, key, policy,
+issuers, quad_bounds)` also accepts a reference or open issuers. Leave
+`policy.trust_members` empty for those two forms. The policy selector and
+any URL and SHA-256 digest enter the request digest. All three use the same
+plan, key and membership circuit.
+
+For a reference, pin the exact published bytes independently. The list is a
+UTF-8 JSON array with one to sixteen entries, each a three-string array of
+absolute issuer IRI, absolute verification-method IRI and lowercase compressed
+suite public key hex without a prefix. `issuer_policy::encode_trust_list(&members)`
+produces these bytes. Use `IssuerPolicy::TrustList { url, sha256 }` with an
+HTTP(S) `NamedNode` and a 32-byte digest. No network lookup occurs. The holder
+sends the original bytes alongside the presentation. Each side calls
+`request.clone().with_issuer_evidence(&content)?` before `prove` or `verify`.
+The verifier starts with its own request. The method checks the digest before
+decoding and recomputes the canonical root and depth. Hidden mode stays the
+default. The verifier sees the whole list, and a singleton identifies the signer.
+
+For `IssuerPolicy::Open` the holder sends
+`issuer_policy::disclose_issuers(&credentials)?` alongside the presentation.
+Use the same evidence attachment step. The array contains one entry per slot,
+including repeated keys. Its set constrains issuer and method names but supplies
+no trust decision. Only the keys have a proof-bound slot order. The verifier
+always learns the signing keys, signatures, messages and credential count.
+Detached evidence counts toward the presentation byte limit. Ordinary `verify`
+refuses open requests. Pass the verifier's decision explicitly, for example
+
+```rust
+let checked = stored_open.clone().with_issuer_evidence(&content)?;
+let answer = compiler.verify_with_issuer_decision(
+    &checked, &presentation, &audience, &store, now,
+    |keys| !keys.is_empty() && keys.iter().all(|key| trusted_keys.contains(key)),
+)?;
+```
+
+The callback runs after proof verification and before final freshness and
+challenge consumption. An empty dataset has no signatures and passes an empty
+slice. Use a local policy that rejects that case if credentials are required.
+The Node API remains listed only.
+
+The separate research-grade V5 zkVM host supports listed and open issuers only.
+See [the evaluator guide](../../../zk/sparql-evaluator/README.md#issuer-authenticated-rdf-model)
+for `OpenIssuerRequest` and the distinction from the listed VCQ adapter.
 
 ### Holder row bucket policy
 
@@ -544,10 +617,10 @@ Approved requests can still disclose these bounds.
 ### Closed graph fixtures
 
 `credential_graphs` supplies a separate research fixture adapter.
-`canonical_credentials` returns `Result`; propagate metadata-validation errors
-before assigning fixture ranks. Its graph evaluation requires canonical credential
-order and refuses an unsorted fixture. The canonical native method preserves the
-ordered slots selected by its request.
+`canonical_credentials` sorts by signed message and rejects equal messages.
+Fixture evaluation requires strictly increasing message order. The authenticated
+method preserves holder order and checks every active pair in both signature
+modes. Distinct issuances may carry the same RDF claims.
 
 `credential_graphs::lower` and `bind_issuer_registry` produce issuer-registry
 fixture profiles. Use `codegen::generate_operator_fixture` for supplied-cell
@@ -562,8 +635,13 @@ supported bucket for every node within the public ceiling. The plan hash commits
 each choice and the shared interpreter checks every table. Read
 `nodes()[i].output.capacity` for intermediate tables; the refined
 `capacity().rows_per_table` selects the public result ABI. EXISTS capture slots
-must match the left table's bucket. These choices come from the receiver's stored
-profile, independently of private cardinalities.
+must match the left table's bucket. To select limits for EXISTS and NOT EXISTS,
+use `plan_closed::exists_row_bounds(&plan, outer, body)` and set the request
+ceiling to `outer.max(body)`. Larger limits preserve the compiled buckets of
+capture inputs, including those inside nested bodies. Passing an explicitly
+mismatched input bucket to `with_row_bounds` returns a capacity error.
+These choices come from the receiver's stored profile, independently of
+private cardinalities.
 
 Refinement emits `ClosedOperator::Join` for wide joins. Its supplied-cell fixture
 uses `witness_closed::operator_prover_toml`, which includes private inverse maps
@@ -574,12 +652,161 @@ relations check every active candidate, including rejected NOT EXISTS rows and
 non-minimum aggregate operands. Boolean BIND leaves errors unbound; aggregate
 arithmetic keeps its capacity channel and refuses overflow.
 
-The closed profile admits correlated EXISTS in boolean FILTER/BIND, implicit-group
-MIN/COUNT expressions, exact integer/decimal SUM subqueries and grouped HAVING.
-For both EXISTS and NOT EXISTS, `EXISTS capture hidden by subquery projection`
-refuses a subquery that uses an outer variable without projecting it. `EXISTS
-capture in OPTIONAL right operand` refuses outer variable references in the
-right operand, including a filter the parser lifts into the join condition.
+Arithmetic comparisons in FILTER and OPTIONAL accept exact integer and decimal
+keys. The built-in XSD integer subtypes promote to integer, including in
+`VALUES`. A decimal operand promotes the result to decimal. Private credential
+reads require a supported datatype and lexical length. A complete cell
+matching a verifier-encoded parameter needs no private opening. For example,
+`"1"^^xsd:int` and `"01"^^xsd:int` have the same value but different cells.
+The holder refuses an unsupported private datatype before proving with
+`N0 credential value datatype`.
+
+Unary signs apply only after lexical validation. An invalid numeric operand
+raises a SPARQL expression error, which a surrounding AND or OR can mask.
+Representable float and double operands refuse with `floating-point arithmetic`.
+An unrepresentable key, including a variable bound to NaN, triggers a
+numeric capacity refusal.
+
+A successful numeric result compares unequal to an IRI, blank node, string
+(including a language string), boolean or temporal literal in either operand
+order. Ordering against these terms produces a type error, as does using
+a resource inside arithmetic. Errors inside the arithmetic still propagate.
+
+The closed profile admits correlated EXISTS and NOT EXISTS in boolean FILTER,
+BIND and OPTIONAL conditions, implicit-group MIN/COUNT expressions, exact
+integer/decimal SUM subqueries and grouped HAVING. Inside OPTIONAL, combine
+existence tests with `&&`, `||`, `!` or separate FILTER clauses. The condition
+runs on each compatible merge. A false or erroneous condition rejects that
+merge. Each left occurrence with no passing merge survives once, with any
+right-only variables unbound. For a plain basic graph pattern in the default
+graph, a semi-join can avoid building a capture for every pair of slots.
+Unbound shared variables remain free to match. Scoped subqueries keep the
+active graph for the condition and its EXISTS body. A terminal SELECT REDUCED
+uses DISTINCT at release. Below other operators REDUCED keeps all projected
+occurrences, so OFFSET and COUNT see the same multiplicity as in the engine.
+DISTINCT removes duplicates before those consumers. When the full expansion
+would exceed the node budget, public VALUES counts can bound the number
+of captures in GRAPH. Oversized plans refuse with `plan structure`.
+Nested ORDER BY refuses with `ORDER BY`.
+
+A signed literal keeps its spelling in BIND. A separate unary plus preserves
+the operand and a separate unary minus computes a numeric RDF term.
+Expression errors leave the target unbound. A Boolean expression binds a
+Boolean. Unsupported value computations such as `BIND(?x + 1 AS ?n)` refuse.
+
+Each candidate table, body and combined output must fit. Keep the unrolled
+left input's row bucket fixed when using
+`with_row_bounds`. An EXISTS used as a value operand remains unsupported.
+
+For EXISTS and NOT EXISTS, bound outer terms constrain subquery inputs even
+when the SELECT omits their variables. OPTIONAL evaluates both operands with
+the same capture and keeps an unmatched left row when the right has no
+compatible solution satisfying its condition. Unbound outer cells leave their
+variables free to match. Dependent nested tests inherit the captures on both
+sides of MINUS, including terms first bound by a local match after an outer
+`UNDEF` or unmatched OPTIONAL.
+
+The planner rejects `SAMPLE/MIN/MAX with observable bindings in EXISTS` when
+these aggregates can supply a capture, including through aliases. SAMPLE can
+select any member. MIN and MAX can tie on distinct RDF terms such as `1` and
+`1.0`. The engine can keep the first term while the circuit uses canonical
+term order. Admission checks the query structure without assuming that private
+inputs have no ties. COUNT can still supply a capture. A join can use the
+group key and return a separate MAX when only the key feeds EXISTS. Using
+the aggregate as a shared join key, a filter input or a capture makes the
+choice observable.
+
+Unordered `LIMIT` and `OFFSET` inside EXISTS and NOT EXISTS are admitted when the
+planner can establish that the consumer needs only emptiness or row count, such
+as a slice directly under the boolean test. Admission refuses `LIMIT/OFFSET with
+observable bindings in EXISTS` when a later operation can inspect which rows
+survive. This includes a slice supplying captured bindings to a correlated
+FILTER, BIND or OPTIONAL condition, even when the body hides those variables
+with SELECT. An EXISTS condition in OPTIONAL can capture either input.
+Its reads count alongside captures needed by later expressions.
+On the input side, an OPTIONAL with a right subquery limited to one row
+preserves each left row exactly once. The planner permits that slice when the
+right side supplies none of the required bindings. For example, an issuer
+from the left can feed EXISTS while the right supplies an unrelated label.
+Capturing the label itself still triggers the refusal.
+
+Inside a body, filters, inner joins and variable GRAPH selectors consume
+bindings. When only emptiness matters, either OPTIONAL operand may be sliced
+because every left row survives. A later filter, join or OFFSET can observe
+the matches. DISTINCT also consumes bindings when its row count feeds OFFSET.
+`LIMIT 0` always produces the empty table.
+
 Lexical openings remain profile-bounded. These operator interfaces are research
 grade and not externally audited; full target execution and proof evidence remain
 required for a whole-method claim.
+
+## Direct ACIR
+
+The opt-in, unpublished `sparq-zk-acir` crate is research grade and externally unaudited.
+Construct `let compiler = sparq_zk_acir::compiler(work_dir, crs_dir)?;` with a private
+local directory and the pinned bb CRS cache. Use the same query preparation,
+holder bucket policy, authenticated request and verification steps described above.
+Generate the verification key with this compiler and bind it to the request.
+A Noir key and a direct key for the same plan are different. Backend selection
+is a local decision made before accepting a presentation.
+
+`sparq_zk_query::driver::Compiler::native` accepts a trusted `NativeBackend`.
+Its compile step receives only the plan. Its prover receives `BackendWitness`
+with authorized credentials, trace, presentation salt, envelope evidence and
+reconstructed public bytes. Its verifier receives the local key and the verifier's
+reconstruction. Each implementation configures its own CRS. The Noir constructor
+continues to use `with_crs_path`. The standalone `emit` function produces low-level
+artifacts for experiments and does no request or challenge handling.
+Standalone emission applies the same `EnvelopeWitness::check_slots` limits as the driver.
+It checks subject and predicate IRI lengths in UTF-8 bytes before hashing them.
+Exceeding the plan's resource limit returns `Capacity("opening profile lexical bytes")`.
+Present no holder evidence when there are no credentials.
+Leave each credential's status list empty when the plan has no status consumer.
+For split SELECT plans use `Trace::witness_result` for the proved columns.
+Both `Compiler::verify` and `Compiler::verify_with_issuer_decision` replay the released
+checks on the full answer. [Open issuers](#issuer-policy) require the latter.
+Direct holder binding requires one common key across all issuers. For optional
+`dcterms:created`, use whole-second UTC `xsd:dateTime` with a final `Z`. With no time
+policy, other signed literal datatypes within the opening limits return
+`Unsupported("ACIR creation requires xsd:dateTime")`. Freshness needs a known instant.
+Status requires a signed revocation entry, the exact string index `"0"` and
+canonical field words for the root and both paths. A padded zero such as `"00"`
+with matching revocation evidence returns `Unsupported("ACIR padded status index")`.
+An all-zero index longer than the Noir witness limit of 20 bytes returns `Capacity`.
+An entry with purpose `"suspension"` and matching evidence returns
+`Unsupported("ACIR suspension status purpose")`.
+Malformed or nonzero signed indices return `Invalid("ACIR status index")`.
+Omit `statusSize` on the selected entry. An explicit integer one returns
+`Unsupported("ACIR explicit statusSize")`. Other sizes fail validation.
+The direct prover rejects `allowMissing: true` and an explicit holder issuer list
+even when every credential has matching evidence. The respective `Unsupported`
+reasons are `ACIR status allowMissing` and `ACIR issuer-scoped holder binding`.
+For validity, supply signed `validFrom` and `validUntil` on each active credential.
+An otherwise valid open interval returns `Unsupported` with `ACIR validity requires validFrom`
+or `ACIR validity requires validUntil`. If both are absent and the creation time
+would satisfy the policy, the refusal names `validFrom` first.
+ASK and SELECT can match a credential graph. Returning its label in a SELECT
+cell gives `Unsupported("ACIR credential graph label release")`.
+
+Check the [direct profile](../../../research/zk-direct-acir.md#limits-and-evidence)
+for both signed objects and value reads. Even an unread ill-typed literal can
+prevent opening the credential. Decimal reads count trailing fractional zeros.
+Use boolean terms for effective boolean value, complete string keys for ordering
+and numeric operands for SUM, AVG, MIN and MAX. AVG requires an exact scaled
+quotient. Include newly computed SUM or AVG literals in the
+[result vocabulary](#result-vocabulary) with the exact datatype and canonical spelling.
+For example, the average of integers `1` and `4` uses the following decimal.
+
+```rust
+let average = oxrdf::Literal::new_typed_literal("2.5", oxrdf::vocab::xsd::DECIMAL);
+let vocabulary = [oxrdf::Term::Literal(average)];
+let presentation = compiler.prove(
+    &request, &credentials, &vocabulary, &sparq_zk_query::credential::SuiteEncoder,
+    salt, || now,
+)?;
+```
+
+SAMPLE selects the least bound term in canonical identity order.
+Negated property sets on the default graph deduplicate endpoint pairs per
+direction. Propagate `Unsupported` and `Capacity`
+without changing the requested bounds or policy.

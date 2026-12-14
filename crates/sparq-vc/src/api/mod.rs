@@ -170,7 +170,7 @@ impl Service {
                 proof[field] = value.clone();
             }
         }
-        validate_proof(&proof, "assertionMethod")?;
+        validate_proof(&proof, "assertionMethod", true)?;
         let hash_data = self.hash_data(&vc, &proof)?;
         let signature = self.key.inner.sign(&hash_data);
         proof["proofValue"] = super::encode_proof_value(&signature).into();
@@ -301,7 +301,7 @@ impl Service {
         config["@context"] = vc["@context"].clone();
         let proof_nquads = self.canonicalize(&config)?;
         let document_nquads = self.canonicalize(vc)?;
-        Ok(super::hash_data_from_canonical(
+        Ok(super::hash_data_from_canonical::<Sha256>(
             &proof_nquads,
             &document_nquads,
         ))
@@ -330,15 +330,15 @@ impl Service {
             .for_slice(expanded.as_bytes())
             .collect::<Result<Vec<_>, _>>()
             .map_err(|_| ApiError::new("JSON-LD to RDF conversion failed"))?;
-        sparq_canon::canonicalize_quads_bounded_with::<Sha256>(
+        sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(
             &quads,
-            &sparq_canon::CanonicalizationLimits {
+            Some(&sparq_canon::CanonicalizationLimits {
                 max_quads: 16_384,
                 max_input_bytes: 4 * 1024 * 1024,
                 max_output_bytes: 4 * 1024 * 1024,
                 max_hndq_calls: 1_000,
                 max_permutation_steps: 10_000_000,
-            },
+            }),
         )
         .map_err(|error| ApiError::new(format!("RDFC-1.0 canonicalization failed: {error}")))
     }
@@ -565,7 +565,7 @@ fn options(request: &Value, issue: bool, purpose: &str) -> Result<Value, ApiErro
     Ok(options)
 }
 
-fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
+fn validate_proof(proof: &Value, purpose: &str, issuing: bool) -> Result<(), ApiError> {
     let object = proof
         .as_object()
         .ok_or_else(|| ApiError::new("proof must be an object"))?;
@@ -619,10 +619,12 @@ fn validate_proof(proof: &Value, purpose: &str) -> Result<(), ApiError> {
         .get("created")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    config
-        .validate()
-        .map_err(|_| ApiError::new("invalid proof options"))?;
-    Ok(())
+    if issuing {
+        crate::proof_options::check_for_issuance(&config).map(|_| ())
+    } else {
+        config.validate()
+    }
+    .map_err(|_| ApiError::new("invalid proof options"))
 }
 
 type RequestJson = Result<Json<Value>, JsonRejection>;

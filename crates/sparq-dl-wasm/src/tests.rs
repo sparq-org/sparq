@@ -428,3 +428,83 @@ fn a_session_reuses_identical_and_extended_versions() {
     assert_eq!(s(get(&r, "reuse")), "none");
     assert_eq!(s(get(&next(&base), "reuse")), "identical");
 }
+
+#[test]
+fn direct_inference_filters_told_and_indirect_pairs() {
+    let ontology = r#"
+        :B rdfs:subClassOf :C . :C rdfs:subClassOf :D .
+        :p a owl:ObjectProperty ; rdfs:domain :B .
+        :A rdfs:subClassOf :C, [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :E ] .
+    "#;
+    let all = run(ontology);
+    assert!(pairs(get(&all, "inferredSubClassOf")).contains(&("http://ex/B", "http://ex/D")));
+    let direct = run_with(ontology, None, Some(r#"{"inferred":"direct"}"#));
+    assert_eq!(
+        pairs(get(&direct, "inferredSubClassOf")),
+        [("http://ex/A", "http://ex/B")]
+    );
+}
+
+#[test]
+fn reports_annotation_scope_and_explains_extended_literal_clashes() {
+    let tbox = r#"
+        :onto a owl:Ontology ; :created "2026-10-14"^^xsd:date .
+        :p rdfs:range xsd:date .
+    "#;
+    let abox = r#":x :p "yesterday"^^xsd:date ."#;
+    let r = run_with(
+        tbox,
+        Some(abox),
+        Some(r#"{"datatypeMap":"extended","justifications":true}"#),
+    );
+    assert_eq!(*get(&r, "consistent"), Value::Bool(false));
+    let p = get(&r, "profile");
+    assert_eq!(*get(p, "dl"), Value::Bool(false));
+    let unknowns: Vec<_> = arr(get(p, "violations"))
+        .iter()
+        .filter(|v| s(get(v, "kind")) == "UnknownDatatype")
+        .map(|v| get(v, "annotationOnly"))
+        .collect();
+    assert_eq!(
+        unknowns,
+        [&Value::Bool(true), &Value::Bool(false), &Value::Bool(false)]
+    );
+    let proof = get(get(&r, "justifications"), "inconsistency");
+    assert_ne!(
+        *proof,
+        Value::Null,
+        "the inferred data-property kind must replay"
+    );
+    assert_eq!(
+        strs(get(proof, "triples")),
+        [r#"<http://ex/x> <http://ex/p> "yesterday"^^<http://www.w3.org/2001/XMLSchema#date> ."#],
+    );
+    assert_eq!(
+        strs(get(proof, "declarations")),
+        ["<http://ex/p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#DatatypeProperty> ."],
+    );
+}
+
+#[test]
+fn unresolved_assertion_predicates_survive_annotation_filtering() {
+    let result = run_with(
+        r#":onto a owl:Ontology ; :created "2026-10-14"^^xsd:date . :age a owl:DatatypeProperty ."#,
+        Some(r#":alice :agge "yesterday"^^xsd:date ."#),
+        Some(r#"{"datatypeMap":"extended"}"#),
+    );
+    assert_eq!(*get(&result, "consistent"), Value::Bool(true));
+    let mut visible = Vec::new();
+    let mut annotation = Vec::new();
+    for violation in arr(get(get(&result, "profile"), "violations")) {
+        let diagnostics = match get(violation, "annotationOnly") {
+            Value::Bool(true) => &mut annotation,
+            Value::Bool(false) => &mut visible,
+            other => panic!("expected an annotation flag, got {other:?}"),
+        };
+        diagnostics.push(s(get(violation, "kind")));
+    }
+    visible.sort_unstable();
+    annotation.sort_unstable();
+    assert_eq!(visible, ["ExtractionNote", "Undeclared", "UnknownDatatype"]);
+    assert_eq!(annotation, ["ExtractionNote", "Undeclared", "UnknownDatatype"]);
+}

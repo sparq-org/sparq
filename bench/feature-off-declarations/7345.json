@@ -1,0 +1,5 @@
+{
+  "pr": 7345,
+  "date": "2026-12-12",
+  "reason": "The numeric cache now skips nonzero decimals that round to zero or a subnormal and decimals with too many significant digits. The cache admission check and the exact comparison fallback for scalar FILTER both ship in the default WebAssembly build with vectorized disabled."
+}

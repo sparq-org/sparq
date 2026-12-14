@@ -3,10 +3,10 @@ use crate::rdfc::NQuadsSerialization;
 use crate::{CanonError, Digest};
 use oxrdf::{GraphName, NamedOrBlankNode, Quad, Term};
 use oxttl::NQuadsParser;
-#[cfg(not(target_os = "zkvm"))]
-use std::collections::HashSet as WorkSet;
 #[cfg(target_os = "zkvm")]
 use std::collections::{BTreeMap as WorkMap, BTreeSet as WorkSet};
+#[cfg(not(target_os = "zkvm"))]
+use std::collections::{HashMap as WorkMap, HashSet as WorkSet};
 use std::{collections::HashMap, fmt::Write};
 
 /// Explicit resource limits for the standard RDFC-1.0 entry points.
@@ -87,24 +87,20 @@ pub fn issue_quads_bounded_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
 ) -> Result<HashMap<String, String>, CanonError> {
-    #[cfg(not(target_os = "zkvm"))]
-    {
-        let quads = prepare(dataset, limits)?;
-        let issued = crate::rdfc::issue_quads_with::<D>(
-            &quads,
-            &crate::rdfc::CanonicalizationOptions {
-                hndq_call_limit: Some(limits.max_hndq_calls),
-                permutation_limit: Some(limits.max_permutation_steps),
-                ..Default::default()
-            },
-        )
-        .map_err(|error| CanonError::Canonicalization(error.to_string()))?;
-        Ok(issued)
-    }
-    #[cfg(target_os = "zkvm")]
-    {
-        issue_bounded_guest::<D>(dataset, limits).map(|issued| issued.into_iter().collect())
-    }
+    issue_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)
+        .map(|issued| issued.into_iter().collect())
+}
+
+/// Issue blank-node labels with Appendix A hashing and explicit RDFC work limits.
+///
+/// # Errors
+/// Rejects unsupported RDF terms, exceeded limits and canonicalization failures.
+pub fn issue_quads_appendix_a_bounded_with<D: Digest>(
+    dataset: &[Quad],
+    limits: &CanonicalizationLimits,
+) -> Result<HashMap<String, String>, CanonError> {
+    issue_bounded::<D>(dataset, limits, NQuadsSerialization::AppendixA)
+        .map(|issued| issued.into_iter().collect())
 }
 
 /// Issues bounded RDFC-1.0 labels into an ordered map.
@@ -118,20 +114,14 @@ pub fn issue_quads_bounded_ordered_with<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
 ) -> Result<std::collections::BTreeMap<String, String>, CanonError> {
-    #[cfg(not(target_os = "zkvm"))]
-    {
-        issue_quads_bounded_with::<D>(dataset, limits).map(|map| map.into_iter().collect())
-    }
-    #[cfg(target_os = "zkvm")]
-    {
-        issue_bounded_guest::<D>(dataset, limits)
-    }
+    issue_bounded::<D>(dataset, limits, NQuadsSerialization::Legacy)
+        .map(|issued| issued.into_iter().collect())
 }
 
-#[cfg(target_os = "zkvm")]
-fn issue_bounded_guest<D: Digest>(
+fn issue_bounded<D: Digest>(
     dataset: &[Quad],
     limits: &CanonicalizationLimits,
+    serialization: NQuadsSerialization,
 ) -> Result<WorkMap<String, String>, CanonError> {
     let quads = prepare(dataset, limits)?;
     crate::rdfc::issue_quads_with::<D>(
@@ -139,7 +129,7 @@ fn issue_bounded_guest<D: Digest>(
         &crate::rdfc::CanonicalizationOptions {
             hndq_call_limit: Some(limits.max_hndq_calls),
             permutation_limit: Some(limits.max_permutation_steps),
-            ..Default::default()
+            serialization,
         },
     )
     .map_err(|error| CanonError::Canonicalization(error.to_string()))
@@ -230,4 +220,25 @@ fn prepare(
         return Err(capacity("canonical output capacity"));
     }
     crate::parse_02(&document.text)
+}
+
+/// Canonicalize using RDFC-1.0 Appendix A for blank-node hashing and output.
+/// Use this profile for Data Integrity signature inputs. Pass explicit limits
+/// for bounded processing, or `None` for the default RDFC work limit.
+///
+/// # Errors
+/// Rejects unsupported RDF terms, exceeded limits and canonicalization failures.
+pub fn canonicalize_quads_appendix_a_with<D: Digest>(
+    dataset: &[Quad],
+    limits: Option<&CanonicalizationLimits>,
+) -> Result<String, CanonError> {
+    if let Some(limits) = limits {
+        return canonicalize_bounded::<D>(dataset, limits, NQuadsSerialization::AppendixA);
+    }
+    let options = crate::rdfc::CanonicalizationOptions {
+        serialization: NQuadsSerialization::AppendixA,
+        ..Default::default()
+    };
+    crate::rdfc::canonicalize_quads_with::<D>(&crate::bridge_to_02(dataset)?, &options)
+        .map_err(|error| CanonError::Canonicalization(error.to_string()))
 }

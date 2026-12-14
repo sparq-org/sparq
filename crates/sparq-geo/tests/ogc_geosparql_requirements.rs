@@ -627,7 +627,7 @@ fn requirements() -> Vec<Req> {
                     parse_wkt_literal("<http://www.opengis.net/def/crs/OGC/1.3/CRS84> POINT(2 49)");
                 let epsg =
                     parse_wkt_literal("<http://www.opengis.net/def/crs/EPSG/0/4326> POINT(49 2)");
-                matches!((crs84, epsg), (Ok(_), Ok(_)))
+                matches!((crs84, epsg), (Ok(a), Ok(b)) if a.geometry == b.geometry)
             },
         ),
         req(
@@ -638,8 +638,9 @@ fn requirements() -> Vec<Req> {
             "Empty WKT bodies (an empty string and 'GEOMETRYCOLLECTION EMPTY') are \
              accepted as the empty geometry by parse_wkt_literal.",
             || {
-                parse_wkt_literal("").is_ok()
-                    || parse_wkt_literal("GEOMETRYCOLLECTION EMPTY").is_ok()
+                ["", "GEOMETRYCOLLECTION EMPTY"]
+                    .into_iter()
+                    .all(|lex| parse_wkt_literal(lex).is_ok_and(|g| g.metadata().is_empty))
             },
         ),
         graph_pattern_req(

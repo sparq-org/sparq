@@ -77,10 +77,12 @@ const SOURCES: [&str; 12] = [
     "zk/sparql-evaluator/methods/guest",
 ];
 
-/// Additional source input of the V5 guest image: its own workspace and lock.
-///
-/// Every other V5 path dependency and patch is already in [`SOURCES`].
-const AUTHRDF_SOURCES: [&str; 1] = ["zk/sparql-evaluator/methods/guest-authrdf"];
+/// V5 also compiles the shared signature verifiers directly.
+const AUTHRDF_SOURCES: [&str; 3] = [
+    "zk/sparql-evaluator/methods/guest-authrdf",
+    "crates/sparq-vc/src/ecdsa.rs",
+    "crates/sparq-vc/src/mldsa.rs",
+];
 
 /// Paths shared by every guest build.
 struct Build {
