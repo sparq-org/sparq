@@ -198,7 +198,7 @@ function slugify(text, used) {
 
 export function injectTocAndIds(body) {
   // Reserve every id already in the body, so no generated slug can repeat one.
-  const used = new Set([...body.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
+  const used = new Set([...body.matchAll(/\sid\s*=\s*"([^"]+)"/g)].map((m) => m[1]));
   const toc = []; // { level, num, id, text }
   let firstNumberedIndex = -1;
 

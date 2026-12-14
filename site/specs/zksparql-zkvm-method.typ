@@ -1288,21 +1288,22 @@ guest program of this revision.
 
 Issuer attribution. The query runs over the default graph of the input dataset, the union
 of the credential graphs (@sec-zkvm-dataset). A solution therefore attests that each
-matched triple comes from a credential that some issuer of the trust list signed, and it
-leaves open which of those issuers signed it. G7 binds one triple per credential: the
-`cred:issuer` value of its credential node is the issuer of its row. Any other triple with
-the predicate `cred:issuer` is content that its issuer chose, so with two or more issuers
-on the trust list, a credential of one issuer can carry a triple that names another issuer.
-A verifier that needs a claim from one particular issuer requests it in a trust list that
-names that issuer alone, or uses a method that builds the issuer graph
+matched triple comes from a credential of an accepted issuer: under listed keys, an issuer
+of the authorization table; under open issuers, an issuer whose record the result reveals.
+Which accepted issuer signed a given triple stays open. G7 binds one triple per credential:
+the `cred:issuer` value of its credential node is the issuer of its row. Any other triple
+with the predicate `cred:issuer` is content that its issuer chose, so when two or more
+issuers are accepted, a credential of one issuer can carry a triple that names another. A
+verifier that needs a claim from one particular issuer requests listed keys
+(`IssuerKeys`) that name that issuer alone, or uses a method that builds the issuer graph
 (#msec("sec-input")).
 
 #issue(6)[
   The method builds neither the named graphs nor the issuer graph, so a query cannot tie a
-  triple to the issuer that signed it when the trust list names several issuers. A later
+  triple to the issuer that signed it when several issuers are accepted. A later
   version of the method that builds a named graph per credential and the issuer graph
   `vcq:verifiedIssuers` in the guest program, as #cite("ZKSPARQL-ANSWERS") defines them,
-  closes this issue.
+  and whose #rref("ZKVM-4") admits `GRAPH` patterns over them, closes this issue.
 ]
 
 == Binding, freshness and possession <sec-zkvm-binding>
