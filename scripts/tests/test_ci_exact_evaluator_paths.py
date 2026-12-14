@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _workflow_trigger_paths import classifier_globs, trigger_paths  # noqa: E402
 EXACT_INPUTS = ["zk/sparql-evaluator/fixtures/case.json", "crates/sparq-engine/src/exec.rs",
                 "crates/sparq-core/Cargo.toml", "crates/sparq-substrate/src/lib.rs",
+                "crates/sparq-vc/src/ecdsa.rs",
                 "crates/sparq-canon/src/lib.rs", "crates/sparq-canon/Cargo.toml",
                 "vendor/spargebra/src/parser.rs", "vendor/spargebra-shim/Cargo.toml",
                 "crates/sparq-query-protocol/src/lib.rs", ".cargo/config.toml", "Cargo.lock",

@@ -269,6 +269,7 @@ fn assert_accepted_everywhere(fx: &Fixture, cfg: &ProofConfig) {
 fn boundary_created_values_round_trip_verbatim() {
     let fx = fixture();
     for &created in VALID_CREATED {
+        sparq_vc::validate_created(created).unwrap();
         let cfg = ProofConfig::new(vm_for(&fx.key)).with_created(created);
         assert_accepted_everywhere(&fx, &cfg);
         let proof = sign(&triples(), &fx.key, &cfg).unwrap();
@@ -309,6 +310,7 @@ fn invalid_created_is_rejected_by_every_entry_point() {
     for &created in INVALID_CREATED {
         let cfg = ProofConfig::new(vm_for(&fx.key)).with_created(created);
         let expected = cfg.validate().expect_err(created);
+        assert_eq!(sparq_vc::validate_created(created).unwrap_err(), expected);
         assert!(
             matches!(&expected, ProofOptionError::Created { value, .. } if value == created),
             "{expected:?}"

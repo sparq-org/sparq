@@ -12,7 +12,11 @@ const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 #[derive(Clone, Debug)]
 pub enum Key {
     Ed25519(Digest),
+    /// P-256 issuer for ecdsa-sd-2023 only.
     P256([u8; 33]),
+    P256Rdfc([u8; 33]),
+    Ed25519Merkle(Digest),
+    Bbs2023(sparq_zkrdf::bbs::PublicKey),
     Schnorr(sparq_zk::sig::PublicKey),
     IndexedSchnorr(sparq_zk::sig::PublicKey),
     Bbs(sparq_zkrdf::bbs::PublicKey),
@@ -23,6 +27,9 @@ impl Key {
         match self {
             Self::Ed25519(_) => sparq_vc::CRYPTOSUITE,
             Self::P256(_) => sd::SUITE,
+            Self::P256Rdfc(_) => sparq_vc::ECDSA_RDFC_2019,
+            Self::Ed25519Merkle(_) => VmSuite::EddsaSha256Merkle2026.name(),
+            Self::Bbs2023(_) => sd::BBS_SUITE,
             Self::IndexedSchnorr(_) => sparq_merkle_suite::indexed::NAME,
             Self::Schnorr(_) => "schnorr-poseidon2-merkle-2026",
             Self::Bbs(_) => sparq_zkrdf::declaration().cryptosuite,
@@ -31,9 +38,12 @@ impl Key {
 
     fn multikey(&self) -> Outcome<String> {
         let (prefix, bytes): ([u8; 2], &[u8]) = match self {
-            Self::Ed25519(pk) => ([0xed, 1], pk),
-            Self::P256(pk) => ([0x80, 0x24], pk),
-            Self::Bbs(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
+            Self::Ed25519(pk) | Self::Ed25519Merkle(pk) => ([0xed, 1], pk),
+            Self::P256(pk) | Self::P256Rdfc(pk) => {
+                sparq_vc::ecdsa::compressed_p256_key(pk).map_err(|_| Rejection::Issuer)?;
+                ([0x80, 0x24], pk)
+            }
+            Self::Bbs(pk) | Self::Bbs2023(pk) => ([0xeb, 1], &pk.to_bytes()), // bls12_381-g2-pub
             Self::Schnorr(pk) | Self::IndexedSchnorr(pk) => {
                 return sparq_merkle_suite::metadata::multikey(pk).map_err(|_| Rejection::Issuer);
             }
@@ -162,6 +172,14 @@ impl Request {
             emit("_:r", VCQ, "trustedIssuers", node.clone());
             emit(&node, RDF, "type", format!("<{VCQ}IssuerKeys>"));
             emit(&node, VCQ, "issuer", iri(&k.issuer)?);
+            // Different suites can share the same Multikey encoding. Bind each
+            // authorization to its suite as well as the request-wide suite set.
+            emit(
+                &node,
+                SEC,
+                "cryptosuite",
+                typed(k.key.suite().into(), SEC, "cryptosuiteString"),
+            );
             emit(&node, SEC, "verificationMethod", vm.clone());
             emit(&vm, RDF, "type", format!("<{SEC}Multikey>"));
             emit(&vm, SEC, "controller", iri(&k.issuer)?);
@@ -180,7 +198,7 @@ impl Request {
         }
         let mut methods = HashSet::new();
         for (i, m) in self.methods.iter().enumerate() {
-            if !methods.insert(m.iri) {
+            if !methods.insert((m.iri, m.suite)) {
                 return Err(Rejection::InvalidRequest);
             }
             let node = format!("_:m{i}");

@@ -91,12 +91,18 @@ fn issue_staged(
     tree: &impl TreeWork,
 ) -> SignedCredential {
     let (canonical_document, canonical_config) = stages.run(Stage::Canonicalize, || {
-        (
-            sparq_canon::canonicalize_nquads(document).unwrap(),
-            sparq_canon::canonicalize_nquads(config).unwrap(),
-        )
+        let canonical = |text: &str| {
+            if suite == Cryptosuite::EddsaRdfc2022 {
+                let quads = sparq_canon::parse_nquads(text).unwrap();
+                sparq_canon::canonicalize_quads_appendix_a_with::<Sha256>(&quads, None).unwrap()
+            } else {
+                sparq_canon::canonicalize_nquads(text).unwrap()
+            }
+        };
+        (canonical(document), canonical(config))
     });
     let (issued_document, issued_config, message) = match suite {
+        Cryptosuite::EcdsaRdfc2019 => unreachable!("this measurement uses an Ed25519 signer"),
         Cryptosuite::EddsaRdfc2022 => stages.run(Stage::Prepare, || {
             let config_hash = Sha256::digest(&canonical_config);
             let document_hash = Sha256::digest(&canonical_document);
@@ -203,6 +209,20 @@ mod tests {
             self.active.set(None);
             result
         }
+    }
+
+    #[test]
+    fn rdfc_issuance_signs_appendix_a_literals() {
+        let suite = Cryptosuite::EddsaRdfc2022;
+        let config = super::super::proof_config(super::super::PAYMENT_VM, suite);
+        let doc = "<urn:s> <urn:p> \"\u{fffe}\u{ffff}\" .\n";
+        let (issued, _) = issue(doc, &config, suite, [0; 32]);
+        let data = [
+            Sha256::digest(sparq_canon::canonicalize_nquads(&config).unwrap()),
+            Sha256::digest("<urn:s> <urn:p> \"\\uFFFE\\uFFFF\" .\n"),
+        ]
+        .concat();
+        assert_eq!(issued.signature, super::super::key().sign(&data).to_bytes());
     }
 
     #[test]

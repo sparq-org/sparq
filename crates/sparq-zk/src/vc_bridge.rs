@@ -39,14 +39,10 @@
 //!   `rdfc` suites `eddsa-rdfc-2022` (Ed25519) + `ecdsa-rdfc-2019` (ECDSA, **both**
 //!   published profiles — P-256/SHA-256 and P-384/SHA-384), then re-commit +
 //!   record provenance.
-//! - **NOT in scope:** `bbs-2023` / `ecdsa-sd-2023` selective disclosure (the
-//!   natural per-leaf match, but a real BBS verifier is not in-repo). Those suites
-//!   are still rejected by every function in THIS module; they are handled by the
-//!   DELEGATING seam [`crate::vc_bridge_sd`] (sq-u5y1f, design §5.3), which asserts
-//!   no selective-disclosure soundness of its own. Also NOT in scope: **in-circuit**
-//!   VC-proof verification (explicitly excluded — would be an overclaim). The host
-//!   **does not fetch** the issuer key from a `did:`/URL — the caller supplies the
-//!   resolved key bytes.
+//! - [`crate::vc_bridge_sd`] delegates selective disclosure to the verifier
+//!   configured by the caller. The detached `sparq-zk-answers` crate supplies
+//!   externally unaudited `sd::Bbs2023` and `sd::EcdsaSd2023` adapters.
+//!   Verification is off circuit. The caller supplies resolved issuer key bytes.
 //! - **This module is RDF-native**: it operates over the credential's RDF graph —
 //!   its canonical N-Quads, the form the DI suites hash. Turning a JSON-LD VC
 //!   document into that RDF is the ADDITIVE, layered-on-top job of
@@ -209,12 +205,9 @@ pub enum VcBridgeError {
     /// the bridge performs NO network access, so an unlisted context URL is
     /// refused (by name, in this message) rather than fetched.
     JsonLdExpansion(String),
-    /// sq-u5y1f — a **selective-disclosure** suite (`bbs-2023` /
-    /// `ecdsa-sd-2023`) was presented to [`crate::vc_bridge_sd`] but no host
-    /// verifier able to check it was supplied (none at all, or one whose
-    /// [`crate::vc_bridge_sd::SelectiveDisclosureVerifier::supports`] said no).
-    /// sparq implements NO selective-disclosure verifier, so this is the DEFAULT
-    /// outcome for those suites. Carries the offending token.
+    /// No verifier supporting this suite was configured for this call.
+    /// The default [`crate::vc_bridge_sd::UnavailableSdVerifier`] rejects both
+    /// selective-disclosure suites. Carries the requested suite token.
     SelectiveDisclosureUnavailable(String),
     /// sq-u5y1f — the host-supplied selective-disclosure verifier
     /// REJECTED the derived proof. Carries that verifier's verbatim reason; the
@@ -255,8 +248,7 @@ impl std::fmt::Display for VcBridgeError {
             }
             VcBridgeError::SelectiveDisclosureUnavailable(t) => write!(
                 f,
-                "no selective-disclosure verifier available for cryptosuite {}; sparq implements \
-                 none and delegates it (supply one via SelectiveDisclosureVerifier)",
+                "no selective-disclosure verifier configured for {} on this call",
                 t
             ),
             VcBridgeError::SelectiveDisclosureRejected(why) => write!(
@@ -275,46 +267,17 @@ impl std::fmt::Display for VcBridgeError {
 
 impl std::error::Error for VcBridgeError {}
 
-/// The domain-separated **hashData** the W3C `rdfc` cryptosuites sign: the SHA-256
-/// of the RDFC10-canonical proof config, concatenated with the SHA-256 of the
-/// RDFC10-canonical credential document (design §5.1; W3C DI *Create/Verify
-/// Proof* algorithm). `proofConfigHash || transformedDocumentHash`.
-///
-/// Both the proof config and the credential are taken as already-RDFC10-canonical
-/// **N-Quads** byte strings (the form sparq's `canon` layer produces — see
-/// [`hash_data_from_triples`] for the triples-in convenience). Returns the 64-byte
-/// concatenation that the Ed25519 / ECDSA signature is over.
-fn hash_data(proof_config_canonical: &[u8], credential_canonical: &[u8]) -> [u8; 64] {
-    let proof_hash = Sha256::digest(proof_config_canonical);
-    let doc_hash = Sha256::digest(credential_canonical);
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&proof_hash);
-    out[32..].copy_from_slice(&doc_hash);
-    out
+fn hash_data<D: Digest, const N: usize>(
+    credential: &[Triple],
+    proof_config: &[Triple],
+) -> Result<[u8; N], VcBridgeError> {
+    sparq_vc::rdfc_hash_data::<D>(credential, proof_config)
+        .map_err(|e| VcBridgeError::Commit(CommitError::Canon(e)))?
+        .try_into()
+        .map_err(|_| VcBridgeError::VerificationFailed)
 }
 
-/// The SHA-384 twin of [`hash_data`] — the `ecdsa-rdfc-2019` **P-384** profile
-/// (sq-txg1y). Identical construction, wider digest:
-/// `SHA-384(proofConfig) || SHA-384(document)`, 96 bytes.
-fn hash_data_384(proof_config_canonical: &[u8], credential_canonical: &[u8]) -> [u8; 96] {
-    let proof_hash = Sha384::digest(proof_config_canonical);
-    let doc_hash = Sha384::digest(credential_canonical);
-    let mut out = [0u8; 96];
-    out[..48].copy_from_slice(&proof_hash);
-    out[48..].copy_from_slice(&doc_hash);
-    out
-}
-
-/// RDFC10-canonicalise the credential + proof-config triples and return their
-/// canonical N-Quads as `(proof_config, credential)` — the two byte strings the DI
-/// hashing step digests, in the order it concatenates them. Shared by both the
-/// SHA-256 and SHA-384 `hashData` derivations so the canonicalization step (and
-/// its fail-closed error mapping) exists exactly once.
-///
-/// `pub(crate)` so the selective-disclosure seam ([`crate::vc_bridge_sd`]) can
-/// offer the SAME canonicalization to a host verifier — the SD suites canonicalise
-/// identically, and two RDFC10 implementations disagreeing would silently change
-/// the bytes a proof covers.
+/// Default SHA-256 canonical N-Quads for the selective-disclosure verifier.
 pub(crate) fn canonical_nquads(
     credential: &[Triple],
     proof_config: &[Triple],
@@ -340,20 +303,18 @@ pub fn hash_data_from_triples(
     credential: &[Triple],
     proof_config: &[Triple],
 ) -> Result<[u8; 64], VcBridgeError> {
-    let (proof_nq, cred_nq) = canonical_nquads(credential, proof_config)?;
-    Ok(hash_data(proof_nq.as_bytes(), cred_nq.as_bytes()))
+    hash_data::<Sha256, 64>(credential, proof_config)
 }
 
 /// The **SHA-384** twin of [`hash_data_from_triples`] — the `ecdsa-rdfc-2019`
 /// **P-384** profile's 96-byte `hashData` (`SHA-384(proofConfig) ||
-/// SHA-384(document)`, W3C vc-di-ecdsa §3.1 / §A.3). Same canonicalization, same
-/// proof-config-first concatenation order; only the digest widens. sq-txg1y.
+/// SHA-384(document)`, W3C vc-di-ecdsa §3.1 / §A.3). SHA-384 also determines
+/// canonical blank-node labels in each graph.
 pub fn hash_data_from_triples_sha384(
     credential: &[Triple],
     proof_config: &[Triple],
 ) -> Result<[u8; 96], VcBridgeError> {
-    let (proof_nq, cred_nq) = canonical_nquads(credential, proof_config)?;
-    Ok(hash_data_384(proof_nq.as_bytes(), cred_nq.as_bytes()))
+    hash_data::<Sha384, 96>(credential, proof_config)
 }
 
 /// Verify an Ed25519 (`eddsa-rdfc-2022`) signature over `hash_data`. Fail-closed:
@@ -373,52 +334,51 @@ fn verify_eddsa(pk_bytes: &[u8], sig_bytes: &[u8], hash_data: &[u8]) -> Result<(
         .map_err(|_| VcBridgeError::VerificationFailed)
 }
 
-/// Verify an ECDSA-P256 (`ecdsa-rdfc-2019`, P-256 / SHA-256 profile) signature
-/// over `hash_data`. Fail-closed: an SEC1 public key (compressed 33B or
-/// uncompressed 65B) and a 64-byte fixed-width `(r,s)` signature are required.
-/// PUBLIC data only.
-///
-/// NOTE: the W3C ECDSA suite's `hashData` is itself already the
-/// `proofConfigHash || documentHash` concatenation; the ECDSA primitive then
-/// hashes THAT with SHA-256 before the curve op (`Verifier::verify` over the raw
-/// message does this digest internally), matching the suite's "hash the hashData"
-/// step for the P-256 profile.
-fn verify_ecdsa_p256(
-    pk_bytes: &[u8],
-    sig_bytes: &[u8],
-    hash_data: &[u8],
-) -> Result<(), VcBridgeError> {
-    use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-    let vk =
-        VerifyingKey::from_sec1_bytes(pk_bytes).map_err(|_| VcBridgeError::MalformedPublicKey)?;
-    // Fixed-width `(r || s)` 64-byte signature (the DI ECDSA proofValue form).
-    let sig = Signature::from_slice(sig_bytes).map_err(|_| VcBridgeError::MalformedSignature)?;
-    vk.verify(hash_data, &sig)
-        .map_err(|_| VcBridgeError::VerificationFailed)
+fn verify_ecdsa(key: &[u8], signature: &[u8], data: &[u8]) -> Result<(), VcBridgeError> {
+    use sparq_vc::ecdsa::Error;
+    sparq_vc::verify_ecdsa_hash_data(key, data, signature).map_err(|e| match e {
+        Error::MalformedPublicKey => VcBridgeError::MalformedPublicKey,
+        Error::MalformedSignature => VcBridgeError::MalformedSignature,
+        Error::VerificationFailed => VcBridgeError::VerificationFailed,
+    })
 }
 
-/// Verify an ECDSA-P384 (`ecdsa-rdfc-2019`, **P-384 / SHA-384** profile — W3C
-/// vc-di-ecdsa §A.3) signature over the 96-byte `hash_data`. Fail-closed: an SEC1
-/// public key (compressed 49B or uncompressed 97B) and a 96-byte fixed-width
-/// `(r,s)` signature are required. PUBLIC data only. sq-txg1y.
-///
-/// NOTE (the profile's whole point): `p384`'s `Verifier::verify` digests the raw
-/// message with **SHA-384** before the curve operation, matching the suite's
-/// "hash the hashData" step for this profile — exactly as the P-256 path above
-/// digests with SHA-256. The `hash_data` handed in must therefore be the SHA-384
-/// concatenation ([`hash_data_from_triples_sha384`]), not the SHA-256 one.
-fn verify_ecdsa_p384(
-    pk_bytes: &[u8],
-    sig_bytes: &[u8],
-    hash_data: &[u8],
-) -> Result<(), VcBridgeError> {
-    use p384::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-    let vk =
-        VerifyingKey::from_sec1_bytes(pk_bytes).map_err(|_| VcBridgeError::MalformedPublicKey)?;
-    // Fixed-width `(r || s)` 96-byte signature (the DI ECDSA proofValue form).
-    let sig = Signature::from_slice(sig_bytes).map_err(|_| VcBridgeError::MalformedSignature)?;
-    vk.verify(hash_data, &sig)
-        .map_err(|_| VcBridgeError::VerificationFailed)
+fn check_proof_config(config: &[Triple], suite: VcCryptosuite) -> Result<(), VcBridgeError> {
+    use oxrdf::{vocab::rdf, Term};
+    let proof = config.first().ok_or(VcBridgeError::VerificationFailed)?;
+    if config.iter().any(|t| t.subject != proof.subject) {
+        return Err(VcBridgeError::VerificationFailed);
+    }
+    let single = |predicate: &str| {
+        let mut values = config.iter().filter(|t| t.predicate.as_str() == predicate);
+        let object = values.next().map(|t| &t.object);
+        if values.next().is_some() {
+            return Err(VcBridgeError::VerificationFailed);
+        }
+        Ok(object)
+    };
+    if let Some(created) = single("http://purl.org/dc/terms/created")? {
+        let Term::Literal(value) = created else {
+            return Err(VcBridgeError::VerificationFailed);
+        };
+        if value.datatype() != oxrdf::vocab::xsd::DATE_TIME {
+            return Err(VcBridgeError::VerificationFailed);
+        }
+        sparq_vc::validate_created(value.value()).map_err(|_| VcBridgeError::VerificationFailed)?;
+    }
+    match (
+        single(rdf::TYPE.as_str())?,
+        single("https://w3id.org/security#cryptosuite")?,
+    ) {
+        (Some(Term::NamedNode(kind)), Some(Term::Literal(token)))
+            if kind.as_str() == "https://w3id.org/security#DataIntegrityProof"
+                && token.datatype().as_str() == "https://w3id.org/security#cryptosuiteString"
+                && token.value() == suite.token() =>
+        {
+            Ok(())
+        }
+        _ => Err(VcBridgeError::VerificationFailed),
+    }
 }
 
 /// **Off-circuit** verification of a source VC's W3C Data-Integrity proof
@@ -429,7 +389,9 @@ fn verify_ecdsa_p384(
 /// - `credential` — the credential graph's triples (the `proof` triple(s)
 ///   excluded, per the DI transform; the caller separates them).
 /// - `proof_config` — the proof's triples WITHOUT `proofValue` (the proof
-///   options the suite canonicalises).
+///   options the suite canonicalises). Supply a single DataIntegrityProof node
+///   with one typed `sec:cryptosuite` matching `suite`. An optional
+///   `dcterms:created` must be one valid `xsd:dateTime`, hashed verbatim.
 /// - `suite` — the W3C cryptosuite.
 /// - `issuer_pk` — the resolved issuer verification key bytes (Ed25519 32B; ECDSA
 ///   SEC1 — P-256 33B/65B or P-384 49B/97B). The host does NOT dereference a
@@ -453,6 +415,7 @@ pub fn verify_source_proof(
     issuer_pk: &[u8],
     signature: &[u8],
 ) -> Result<(), VcBridgeError> {
+    check_proof_config(proof_config, suite)?;
     match suite {
         VcCryptosuite::EddsaRdfc2022 => {
             let hd = hash_data_from_triples(credential, proof_config)?;
@@ -464,11 +427,11 @@ pub fn verify_source_proof(
         VcCryptosuite::EcdsaRdfc2019 => match EcdsaProfile::from_sec1_key(issuer_pk)? {
             EcdsaProfile::P256 => {
                 let hd = hash_data_from_triples(credential, proof_config)?;
-                verify_ecdsa_p256(issuer_pk, signature, &hd)
+                verify_ecdsa(issuer_pk, signature, &hd)
             }
             EcdsaProfile::P384 => {
                 let hd = hash_data_from_triples_sha384(credential, proof_config)?;
-                verify_ecdsa_p384(issuer_pk, signature, &hd)
+                verify_ecdsa(issuer_pk, signature, &hd)
             }
         },
     }
@@ -583,11 +546,9 @@ mod tests {
 
     // The proof options (proof config) the suite canonicalises — WITHOUT proofValue.
     fn proof_config(suite: VcCryptosuite) -> Vec<Triple> {
-        vec![Triple::new(
-            oxrdf::BlankNode::new("proof").unwrap(),
-            NamedNode::new("https://w3id.org/security#cryptosuite").unwrap(),
-            Term::Literal(Literal::new_simple_literal(suite.token())),
-        )]
+        sparq_vc::ProofConfig::new("did:example:issuer#key-1")
+            .to_triples(suite.token())
+            .unwrap()
     }
 
     // --- suite token round-trips -------------------------------------------------
@@ -782,6 +743,77 @@ mod tests {
             ),
             Err(VcBridgeError::MalformedSignature)
         ));
+    }
+
+    #[test]
+    fn correctly_signed_config_must_identify_one_matching_data_integrity_proof() {
+        use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+        let suite = VcCryptosuite::EcdsaRdfc2019;
+        let cred = credential();
+        let sk = SigningKey::from_slice(&[11; 32]).unwrap();
+        let pk = sk.verifying_key().to_encoded_point(true);
+        let check_rejected = |cfg: Vec<Triple>| {
+            let hd = hash_data_from_triples(&cred, &cfg).unwrap();
+            let sig: Signature = sk.sign(&hd);
+            let sig = sig.to_bytes();
+            sparq_vc::verify_ecdsa_hash_data(pk.as_bytes(), &hd, &sig).unwrap();
+            assert!(matches!(
+                verify_source_proof(&cred, &cfg, suite, pk.as_bytes(), &sig),
+                Err(VcBridgeError::VerificationFailed)
+            ));
+            assert!(ingest_verified_vc(
+                NamedNode::new("urn:vc").unwrap(),
+                &cred,
+                &cfg,
+                suite,
+                pk.as_bytes(),
+                &sig,
+                salt_from_bytes(&[1; 32]),
+            )
+            .is_err());
+        };
+        check_rejected(proof_config(VcCryptosuite::EddsaRdfc2022));
+        let cfg = proof_config(suite);
+        let mut dated = sparq_vc::ProofConfig::new("urn:key")
+            .with_created("2024-02-29T23:36:38Z")
+            .to_triples(suite.token())
+            .unwrap();
+        let created = dated
+            .iter()
+            .position(|t| t.predicate.as_str() == "http://purl.org/dc/terms/created")
+            .unwrap();
+        let mut duplicate = dated.clone();
+        duplicate.push(dated[created].clone());
+        check_rejected(duplicate);
+        dated[created].object = NamedNode::new("urn:date").unwrap().into();
+        check_rejected(dated.clone());
+        dated[created].object = Literal::new_simple_literal("2024-02-29T23:36:38Z").into();
+        check_rejected(dated);
+        for pred in [
+            oxrdf::vocab::rdf::TYPE.as_str(),
+            "https://w3id.org/security#cryptosuite",
+        ] {
+            let i = cfg
+                .iter()
+                .position(|t| t.predicate.as_str() == pred)
+                .unwrap();
+            let mut missing = cfg.clone();
+            missing.remove(i);
+            check_rejected(missing);
+            let mut duplicate = cfg.clone();
+            duplicate.push(cfg[i].clone());
+            check_rejected(duplicate);
+            let mut split = cfg.clone();
+            split[i].subject = oxrdf::BlankNode::new("other").unwrap().into();
+            check_rejected(split);
+            let mut wrong = cfg.clone();
+            wrong[i].object = if pred == oxrdf::vocab::rdf::TYPE.as_str() {
+                NamedNode::new("urn:other-proof").unwrap().into()
+            } else {
+                Literal::new_simple_literal(suite.token()).into()
+            };
+            check_rejected(wrong);
+        }
     }
 
     // --- ECDSA P-256 (ecdsa-rdfc-2019): the REAL verify path ---------------------

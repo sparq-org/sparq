@@ -107,14 +107,18 @@ class GuestDeterminismTests(unittest.TestCase):
             with self.subTest(count=count, words=words, pc=pc, bounds=bounds):
                 self.assertFalse(gate.startup_request(count, words, pc, bounds))
 
-    def test_production_exact_image_requires_both_entry_versions(self):
-        def incomplete(command, **kwargs):
-            kwargs["stdout"].write('{"version": 1}\n')
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(gate, "wrapper", return_value=Path("unused-runtime")), \
-                patch.object(gate.subprocess, "run", side_effect=incomplete):
-            with self.assertRaisesRegex(ValueError, "entry coverage"):
-                gate.exact_differential(Path(tmp), Path("unused-example"), Path("unused-runtime"))
+    def test_production_images_require_both_exact_entries_and_p256(self):
+        for missing in (1, 2, 5):
+            def incomplete(command, *, stdout, omitted=missing, **kwargs):
+                for version in (1, 2, 5):
+                    if version != omitted:
+                        stdout.write(json.dumps({"version": version}) + "\n")
+
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(gate, "wrapper", return_value=Path("unused-runtime")), \
+                    patch.object(gate.subprocess, "run", side_effect=incomplete):
+                with self.assertRaisesRegex(ValueError, "entry coverage"):
+                    gate.exact_differential(Path(tmp), Path("unused-example"), Path("unused-runtime"))
 
     def test_repeat_entry_executes_production_exact_stage(self):
         with tempfile.TemporaryDirectory() as tmp, \

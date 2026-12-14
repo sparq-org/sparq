@@ -10,9 +10,15 @@ mod vm;
 mod zkrdf;
 
 pub use circuit::Circuit;
-pub use disclosure::{FullDisclosure, SelectiveDisclosure, sign_ed25519};
+pub use disclosure::{
+    FULL_DISCLOSURE as FullDisclosure, FULL_DISCLOSURE_ECDSA as FullDisclosureEcdsa,
+    SELECTIVE_DISCLOSURE as SelectiveDisclosure,
+    SELECTIVE_DISCLOSURE_BBS as SelectiveDisclosureBbs, sign_ed25519, sign_p256,
+};
 pub use request::{IssuerKey, Key, Request};
-pub use sparq_proved_evaluator_model::authenticated_rdf::SignedCredential;
+pub use sparq_proved_evaluator_model::authenticated_rdf::{
+    Cryptosuite as VmSuite, SignedCredential,
+};
 pub use sparq_query_protocol::{
     Challenge32, ChallengeOutcome, ChallengeStore, ChallengeStoreError,
 };
@@ -85,7 +91,7 @@ pub enum QueryProfile {
     PositiveDisclosed,
 }
 
-/// Verifier-owned method configuration. Each IRI occurs once in a request.
+/// Verifier-owned method configuration. Each (IRI, suite) pair occurs once in a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Declaration {
     pub iri: &'static str,
@@ -101,6 +107,9 @@ pub struct Declaration {
 #[derive(Default)]
 pub struct Wallet {
     pub ed25519: Vec<SignedCredential>,
+    pub ecdsa: Vec<SignedCredential>,
+    pub merkle: Vec<SignedCredential>,
+    pub bbs: Vec<sd::BaseCredential>,
     pub selective: Vec<sd::BaseCredential>,
     pub circuit: Vec<Credential>,
     pub indexed: Vec<Credential>,
@@ -122,6 +131,7 @@ pub enum Answer {
 #[serde(deny_unknown_fields)]
 pub struct AnswerPresentation {
     pub method: String,
+    pub suite: String,
     pub request_digest: Digest,
     pub challenge: Digest,
     pub audience: String,
@@ -190,13 +200,13 @@ pub trait ProofMethod {
     ) -> Outcome<()>;
 }
 
-fn admit(request: &Request, local: &Declaration, iri: &str) -> Outcome<()> {
+fn admit(request: &Request, local: &Declaration, iri: &str, suite: &str) -> Outcome<()> {
     let stored = request
         .methods
         .iter()
-        .find(|d| d.iri == iri)
+        .find(|d| d.iri == iri && d.suite == suite)
         .ok_or(Rejection::Method)?;
-    if local.iri != iri {
+    if local.iri != iri || local.suite != suite {
         return Err(Rejection::Method);
     }
     if stored != local {
@@ -232,7 +242,7 @@ pub fn prove(
 ) -> Outcome<AnswerPresentation> {
     let digest = request.digest()?;
     let declaration = method.declaration();
-    admit(request, &declaration, declaration.iri)?;
+    admit(request, &declaration, declaration.iri, declaration.suite)?;
     request.check_time((options.now)())?;
     if !request.modes.contains(&declaration.mode) {
         return Err(Rejection::Mode);
@@ -246,6 +256,7 @@ pub fn prove(
     let evidence = method.make_evidence(request, digest, wallet, salt, options.now)?;
     let answer = AnswerPresentation {
         method: declaration.iri.into(),
+        suite: declaration.suite.into(),
         request_digest: digest,
         challenge: request.challenge,
         audience: request.audience.clone(),
@@ -284,7 +295,7 @@ pub fn verify(
         return Err(Rejection::Audience);
     }
     let declaration = method.declaration();
-    admit(request, &declaration, &p.method)?;
+    admit(request, &declaration, &p.method, &p.suite)?;
     check_statement(request, &declaration, &p)?;
     let proof = decode(&p.proof)?;
     method.check_evidence(request, &p, &proof, verifier.now)?;
