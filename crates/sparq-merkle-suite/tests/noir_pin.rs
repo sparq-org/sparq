@@ -52,6 +52,7 @@ fn every_noir_constant_equals_its_rust_source() {
     for (name, value) in [
         ("TERM_DOMAIN", p::TERM_DOMAIN),
         ("QUAD_DOMAIN", p::QUAD_DOMAIN),
+        ("CONTENT_DOMAIN", p::CONTENT_DOMAIN),
         ("SALT_DOMAIN", p::SALT_DOMAIN),
         ("LEAF_DOMAIN", p::LEAF_DOMAIN),
         ("NODE_DOMAIN", p::NODE_DOMAIN),
@@ -232,9 +233,18 @@ fn noir_identity_vectors_equal_native() {
     use oxrdf::{BlankNode, Literal, NamedNode, Term};
     let vectors = include_str!("../../../zk/noir-query/core/src/term_identity_tests.nr");
     let terms = [
-        ("iri", Term::NamedNode(NamedNode::new_unchecked("urn:identity"))),
-        ("blank", Term::BlankNode(BlankNode::new_unchecked("urn:identity"))),
-        ("plain", Term::Literal(Literal::new_simple_literal("example"))),
+        (
+            "iri",
+            Term::NamedNode(NamedNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "blank",
+            Term::BlankNode(BlankNode::new_unchecked("urn:identity")),
+        ),
+        (
+            "plain",
+            Term::Literal(Literal::new_simple_literal("example")),
+        ),
         (
             "typed",
             Term::Literal(Literal::new_typed_literal(
@@ -261,6 +271,10 @@ fn noir_identity_vectors_equal_native() {
             .split_once(')')
             .unwrap()
             .0;
-        assert_eq!(field_from_hex_str_strict(literal).unwrap(), native, "{name}");
+        assert_eq!(
+            field_from_hex_str_strict(literal).unwrap(),
+            native,
+            "{name}"
+        );
     }
 }

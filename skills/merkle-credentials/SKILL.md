@@ -168,7 +168,8 @@ caller from the credential's dataset position. A blank-node join compares both
 `identity()` and credential scope.
 
 For authenticated queries the same opening also folds the strictly increasing,
-unsalted quad hashes and binds the count (MRK-35). Compare the resulting private
+unsalted quad hashes and binds the count under `poseidon::CONTENT_DOMAIN`
+(`VCQCONT1`, MRK-35). Compare the resulting private
 content digest together with the root issuer IRI. Changing the tree salt or
 slot capacity preserves this identity. Keep the digest out of public inputs.
 

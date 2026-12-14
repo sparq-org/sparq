@@ -420,7 +420,7 @@ occupied pair to differ in the root issuer IRI or MRK-35 content. The host
 returns `Error::DuplicateCredential` on a duplicate. The circuits fold the
 strictly increasing unsalted quad hashes used for the signed tree, starting
 at zero and applying `Poseidon2(state, quad_hash)` to each occupied leaf.
-The private digest is `Poseidon2(credential::CONTENT_DOMAIN, count, state)`.
+The private digest is `Poseidon2(poseidon::CONTENT_DOMAIN, count, state)`.
 It excludes padding, salts, proof configuration, signing keys and slot labels.
 Both signature modes enforce this comparison. The verifier can reject repeated
 messages immediately. For distinct revealed messages it relies on the proof

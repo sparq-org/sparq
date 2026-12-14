@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use sparq_merkle_suite::{metadata, poseidon as suite};
 use sparq_zk::Fr;
 use sparq_zk_query::{
-    credential::{Credential, CONTENT_DOMAIN, VERIFIED_ISSUER, VERIFIED_ISSUERS},
+    credential::{Credential, VERIFIED_ISSUER, VERIFIED_ISSUERS},
     driver::BackendWitness,
     plan::Plan,
     Error,
@@ -197,7 +197,7 @@ pub(crate) fn dataset(
                 object_enc: o.enc,
             });
         }
-        let content = c.hash(&[c.constant(CONTENT_DOMAIN), qcount, content]);
+        let content = c.hash(&[c.constant(suite::CONTENT_DOMAIN), qcount, content]);
         let root = root(c, leaves, &flags);
         c.section.set("metadata");
         let meta = cred.map(Credential::metadata).transpose()?;

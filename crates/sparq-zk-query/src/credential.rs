@@ -30,8 +30,6 @@ pub const METHOD_CAPACITY: usize = 128;
 pub const VERIFIED_ISSUER: &str = "https://w3id.org/sparq/vcq#verifiedIssuer";
 /// Named graph reserved for method-derived issuer assertions.
 pub const VERIFIED_ISSUERS: &str = "https://w3id.org/sparq/vcq#verifiedIssuers";
-/// Poseidon2 domain for private MRK-35 content digests ("VCQCONT1").
-pub const CONTENT_DOMAIN: u64 = 0x564351434f4e5431;
 pub(crate) const DATASET_DOMAIN: &[u8; 16] = b"NQ/SUITE/V1\0\0\0\0\0";
 
 /// Fixed suite encoding for request parameters and released RDF terms.
@@ -249,7 +247,7 @@ impl Credential {
             state = poseidon2::hash(&[state, hash]);
         }
         Ok(poseidon2::hash(&[
-            Fr::from(CONTENT_DOMAIN),
+            Fr::from(suite::CONTENT_DOMAIN),
             Fr::from(count),
             state,
         ]))

@@ -1,6 +1,7 @@
 // Literal mirrors of the Rust constants, exhaustively checked by the host pin.
 pub global TERM_DOMAIN: Field = 0x4d5332365445524d;
 pub global QUAD_DOMAIN: Field = 0x4d53323651554144;
+pub global CONTENT_DOMAIN: Field = 0x564351434f4e5431;
 pub global SALT_DOMAIN: Field = 0x4d53323653414c54;
 pub global LEAF_DOMAIN: Field = 0x4d5332364c454146;
 pub global NODE_DOMAIN: Field = 0x4d5332364e4f4445;

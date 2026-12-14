@@ -2,7 +2,7 @@
 use poseidon::poseidon2::Poseidon2;
 use compose::issuer::{Point, schnorr_verify};
 use crate::term::{TermCell, field_lt};
-use crate::suite_constants::{QUAD_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
+use crate::suite_constants::{QUAD_DOMAIN, CONTENT_DOMAIN, SALT_DOMAIN, LEAF_DOMAIN, NODE_DOMAIN, MESSAGE_DOMAIN, SUITE_ID, KIND_IRI, KIND_BLANK_NODE, KIND_LITERAL};
 
 pub fn quad_hash(enc: [Field; 4]) -> Field {
     Poseidon2::hash([QUAD_DOMAIN, enc[0], enc[1], enc[2], enc[3]], 5)
@@ -17,9 +17,8 @@ pub fn credential_root<let N: u32>(quads: [[TermCell; 4]; N], salts: [Field; N],
     root
 }
 
-// "VCQCONT1". MRK-35 uses the very same ordered hashes as the signed tree.
+// MRK-35 uses the very same ordered hashes as the signed tree.
 // Fold only occupied leaves so that different slot capacities compare equally.
-global CONTENT_DOMAIN: Field = 0x564351434f4e5431;
 pub(crate) fn credential_root_and_content<let N: u32>(
     quads: [[TermCell; 4]; N], salts: [Field; N], salt: Field, count: u32,
 ) -> (Field, Field) {
