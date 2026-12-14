@@ -82,7 +82,10 @@ counterpart of PCR0), and the two nonces. The token is signed by Google's
 attestation service, which checks the VM's AMD SEV or Intel TDX report and the
 measured boot of the Confidential Space image and the container it launches.
 The verifier therefore trusts the hardware vendor, Google's attestation service
-and its signing keys, and the measured image identified by its digest. As on
+and its signing keys, and the measured image identified by its digest.
+Pinning the digest also pins the image's launch policy, so an approved image
+must leave command override disabled: the verifier does not inspect
+`cmd_override` or `env_override` in the token. As on
 Nitro, the evidence is transferable and the proof is not zero-knowledge in the
 cryptographic sense; RS256 is not a post-quantum signature. Tests run the
 verifier against tokens signed with locally generated RSA keys.
@@ -92,7 +95,8 @@ the measurement driver: it fetches the key set once over HTTPS, then for Q1–Q5
 over 1 and 4 credentials times evaluation, token fetch and verification
 separately and prints one line per query and credential count to the serial
 console. `tee/gcp/build-image.sh` assembles a single-layer OCI image (static
-musl binary, CA bundle, launch policy allowing log redirect) without a
+musl binary, CA bundle, launch policy allowing log redirect and environment
+overrides of `REPS`, `IMAGE_DIGEST` and `AUDIENCE` only) without a
 container daemon, pushes it to Artifact Registry and prints the image by
 digest, which is the approved image digest. `tee/gcp/run.sh` runs that image
 on one Confidential VM, which Compute Engine deletes after two hours at the

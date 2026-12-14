@@ -68,7 +68,9 @@ trap cleanup EXIT
 trap 'exit 130' INT TERM
 
 echo "creating $VM in $ZONE for $REF" >&2
-CREATING=1
+# Mark the VM as ours only once create succeeds, so a failed create (for
+# example a name clash) never deletes an instance this run did not make. A
+# create that fails half-way is still removed by --max-run-duration.
 gc compute instances create "$VM" \
   --zone "$ZONE" \
   --machine-type n2d-standard-2 \
@@ -82,6 +84,7 @@ gc compute instances create "$VM" \
   --max-run-duration 2h \
   --instance-termination-action DELETE \
   --metadata "tee-image-reference=$REF,tee-container-log-redirect=true,tee-env-REPS=$REPS,tee-env-IMAGE_DIGEST=$DIGEST" >&2
+CREATING=1
 
 # Poll the serial console. get-serial-port-output names the offset of the
 # next unread byte on stderr; reading from there keeps lines whole across
