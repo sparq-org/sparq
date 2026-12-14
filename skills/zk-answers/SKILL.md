@@ -24,9 +24,15 @@ and approved guest pin in that order. See the crate README for the toolchains.
 ## Use the common verifier
 
 Construct a trusted `Request` with the original query, issuer keys and verification
-method IRIs, modes, and one `ProofMethod::declaration()` per allowed
-(IRI, cryptosuite) pair. The local presentation names both in
-`method` and `suite`. Choose the matching trusted adapter and reject duplicate pairs.
+method IRIs, modes and the allowed `ProofMethod::declaration()` entries.
+[VCQ-REQ-14](../../site/specs/zksparql-answers.typ) permits each method IRI
+only once per request. To follow the spec, offer `FullDisclosure` and
+`FullDisclosureEcdsa` in separate requests because both use `full-disclosure:v1`.
+
+Selecting by (method IRI, cryptosuite) pair is a local extension. The comparison
+allows the same IRI for different suites and rejects duplicate pairs.
+Choose the trusted adapter matching both `method` and `suite` in the local presentation.
+
 Generate a fresh random challenge, set the audience, set the byte and SELECT row
 limits and use a half-open validity window in Unix seconds. This bearer profile
 rejects a nonempty `required_checks`. Store the request before giving it to a holder.

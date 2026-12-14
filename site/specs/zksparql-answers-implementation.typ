@@ -76,7 +76,15 @@ following methods are proposed and not built. Their IRIs use the same prefix and
 
 = Implementation status <sec-impl>
 
-This section compares the data model with the code in the sparq repository on 2026-10-10.
+The current Rust adapter in `proof-methods/answers` computes the request digest with
+SHA-256 over the RDFC-1.0 canonical form of its request RDF. The digest binds the
+audience, validity period, accepted methods and signature modes. Changing the audience
+or the set of accepted modes changes the digest. Within its bounds, `noir-query:v1`
+proves the exact SELECT result or either ASK result, including `false` when no solution
+exists in the authenticated dataset.
+
+The following historical comparison describes the binary adapters and selected-support
+circuits as of 2026-10-10.
 
 What matches: the two RISC Zero proof methods (`zk/sparql-evaluator`) prove the full result
 of a query over an input dataset and bind a request digest, the dataset commitment, whether
@@ -93,11 +101,11 @@ What differs or is missing:
   context and vocabulary are not yet published at their `w3id.org` IRIs. The
   adapters pass Rust values, and the presentation is a descriptor digest plus the serialized
   receipt.
-+ The request digest is computed over a project-specific binary encoding of the Rust values,
-  not over RDFC-1.0. Two implementations could not yet agree on a digest.
-+ The code still carries an answer kind (Supported or Exact), which the data model no longer
-  has. The RISC Zero methods implement what is here the only kind; the Noir method implements
-  only the "returned solutions are solutions" results of §9 of the data model.
++ The binary adapters compute the request digest over a project-specific binary encoding
+  of the Rust values.
++ The binary protocol distinguishes Supported and Exact answers. The selected-support
+  method (`noir-selected-support-unsigned:v2`) checks each returned solution without
+  proving completeness. It supports ASK only when the result is `true`.
 + Results are in the proof's own canonical form (N-Triples term strings), not SPARQL Query
   Results JSON or a JSON-LD graph; the conversion of §5.1 of the data model is not written.
 + The evaluator implements SPARQL 1.1 and has no triple terms. The adapters also reject
@@ -115,9 +123,9 @@ What differs or is missing:
   defined.
 + The code names methods by an identifier without the `:vN` suffix plus a separate version
   number; the data model folds the version into the IRI.
-+ The methods in `proof-methods/` work on the internal version 5 request and statement, which
-  do not bind the domain, the validity period, the accepted methods or the signature mode,
-  and they define no canonical statement or proof encoding yet.
++ The internal version 5 binary request and statement alone do not bind the domain,
+  validity period, accepted methods or signature mode. This interface defines no
+  canonical statement or proof encoding.
 + The RISC Zero methods' image ID is eight 32-bit words; the code encodes it as the words in
   order, each little-endian.
 + Only one end-to-end proof of the version 5 adapter has been made and independently checked
