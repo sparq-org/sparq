@@ -554,7 +554,8 @@ document nor that code establishes.
     policy, open issuers in revealed mode alone; hidden and revealed mode; all four
     checks. Entry points: Table 12.],
   [`vcq:MerkleRoot`], [`schnorr-poseidon2-merkle-pos-2026`, provisional and at risk in
-    #cite("ZK-MERKLE-CRYPTOSUITE")], [yes, at risk], [pending, in a change under review],
+    #cite("ZK-MERKLE-CRYPTOSUITE")], [yes, at risk], [pending, in a change under review at
+    commit `f396183442d2`],
     [none], [Opened scans (@sec-circ-opened): range and path openings of the member's
     index tree authenticate the quads that a scan reads (#mreq("VCQ-DAT-4")). No
     configuration is registered for them yet (Issue 7).],
@@ -1005,10 +1006,13 @@ An #dfn[opened scan] is a scan node of the plan whose table the circuit fills fr
 quads that openings return. A #dfn[range-opened] scan reads, per credential, one range
 opening of the index tree. A #dfn[path-opened] scan reads, per credential, path openings
 of quads that the holder chooses. In both, the number of quads that a scan reads from one
-credential is at most the public #dfn[run capacity] `bounds.openedRun`. A
-#dfn[row-local] filter is a filter node whose expression is built from the expression
-forms of Table 4 other than `EXISTS` and `NOT EXISTS`, so that its value on a row depends
-on that row alone.
+credential is at most the public #dfn[run capacity] `bounds.openedRun`. The generator
+release classifies the operator nodes of a plan. Its #dfn[ordinary nodes] are unit, scan,
+values, join, filter, projection, distinct and slice nodes, and the filter expression of
+an ordinary filter node is built from variables, constants, the six comparison
+operators, `&&`, `||`, `!` and `IN`, so that its value on a row depends on that row
+alone. The release gives arithmetic, `EXISTS`, aggregates,
+property paths and joins under limits per table nodes of their own kinds.
 
 #rid("CIRC-38")
 An entry #strong[MUST] have the `openingProfile` `indexed` or `indexed-presence` exactly
@@ -1017,12 +1021,12 @@ when its `inputSuite` is the indexed member. Such an entry #strong[MUST] have
 value. Compile Plan decides from the plan alone which scans are opened, and the canonical
 bytes of the plan (#rref("CIRC-11")) #strong[MUST] cover that decision, the selector form
 of every range-opened scan and the run capacity. A plan is #dfn[openable] when the
-request has no credential check (`envelopeFeatures` is 0) and every operator node is a
-unit, scan, values, join, row-local filter, projection, distinct or slice node.
+request has no credential check (`envelopeFeatures` is 0) and every operator node is an
+ordinary node.
 
 - Under `indexed`, the generator release #strong[MUST] range-open every scan of an
-  openable plan whose scan patterns each have a constant predicate and a variable
-  subject, or three constants. For every other plan it #strong[MUST] open every
+  openable plan that has at least one scan and whose scan patterns each have a constant
+  predicate and a variable subject, or three constants. For every other plan it #strong[MUST] open every
   credential whole (#rref("CIRC-22")), with the run capacity still in the plan hash.
 - Under `indexed-presence`, the generator release #strong[MUST] path-open every scan of
   an openable plan that is ASK, has at least one scan and has no slice node; the scan
@@ -1040,15 +1044,20 @@ constant on the right, the constants' comparison keys sharing one class, `0x01` 
 the rows of the run as on any table. The table of the scan for one credential
 #strong[MUST] be the solutions of the pattern over the quads of the run. `Prove`
 #strong[MUST] refuse a credential whose run for some scan is longer than the run
-capacity; this case belongs to the closed list of #rref("CIRC-6").
+capacity, and a credential in which a literal that a range opening with an object or an
+interval reads, its neighbours included, has a datatype other than `xsd:integer`,
+`xsd:decimal`, `xsd:date`, `xsd:dateTime`, `xsd:boolean` and `xsd:string`, or a lexical
+form of more than 32 bytes for one of the first five; these cases belong to the closed
+list of #rref("CIRC-6").
 
 The run holds every quad that the selector places inside (#mrk("MRK-56")). Without an
 interval the table of the scan is therefore the table that a whole opening gives, and an
 empty run shows that the credential has no match. With an interval the table holds the
 rows whose object lies in the interval, and the filter that carries it keeps exactly
-those rows of a whole opening's table. A quad outside the interval is one for which every
-bound is false or an error under Definition 2 (#msec("sec-answers")), given #mrk("MRK-58") and the classes
-`0x01` and `0x08`, so the output of the filter is the same under both openings. A
+those rows of a whole opening's table. For a quad outside the interval at least one bound
+is false or an error under Definition 2 (#msec("sec-answers")), given #mrk("MRK-58") and
+the classes `0x01` and `0x08`, so the conjunction is not true and the output of the filter
+is the same under both openings. A
 range-opened plan therefore proves the exact answers of SELECT and of ASK, false included.
 #rref("CIRC-6") and the table limits apply to the tables that the plan computes, which for
 a range-opened scan are at most the run.
@@ -1066,7 +1075,7 @@ is `false`; both cases belong to the closed list of #rref("CIRC-6").
 
 A path-opened table holds part of the solutions of the scan. Each node kind of an openable
 plan without a slice node keeps every row that it outputs when its input tables grow,
-because a row-local filter decides on one row by that row alone. A true ASK over the
+because an ordinary filter decides on one row by that row alone. A true ASK over the
 opened quads is therefore a true ASK over every quad of the credentials.
 
 #rid("CIRC-41")
@@ -1074,28 +1083,31 @@ For an entry with the indexed member, the conditions C3, C4, C5, C9 and C10 of
 #rref("CIRC-26") #strong[MUST] read as follows for every occupied slot $i$ of a plan that
 opens scans; the other conditions stay as they are.
 
-/ C3: Opened quads, paths and positions beyond the length of a run, or beyond the quads
-  that a path-opened scan reads, enter no table. Every value of a slot at or above $n$ is
-  0.
+/ C3: The values of a slot at or above $n$, and opened quads, paths and positions beyond
+  the length of a run or beyond the quads that a path-opened scan reads, enter no table
+  and no check. The siblings of a path beyond the depth of the slot's tree are 0.
 / C4: `S.KeyValid` accepts the key. The signed message $m_i$ is the value of
   #mrk("MRK-53") for the slot's tree salt, quad count, primary root, index root, issuer
   digest, configuration digest, creation time and verification method, as #mrk("MRK-56")
   requires; the index root is the root that the openings return or, without an opening, a
   private input. The quad count is at most `credentialQuadBounds[i]`. Every opening of the
-  slot is a path or range opening of the index tree with that salt and count, with
-  subjects and predicates opened by their digests as in #rref("CIRC-22").
+  slot is a path or range opening of the index tree with that salt and count.
 / C5: Every two occupied slots have different issuer digests.
-/ C9: The issuer of the slot is the IRI whose term identity is $P(1, iota)$ for the issuer
-  digest $iota$, and C6, C7 and the verified-issuer triple of the slot use its term hash
-  $P(1, iota, 0)$. The table of every opened scan holds the rows of #rref("CIRC-39") or
+/ C9: The issuer of the slot is the IRI whose term identity is $P(1, iota)$ and whose term
+  hash is $P(1, iota, 0)$ for the issuer digest $iota$. The cell of the issuer in the
+  slot's verified-issuer triple carries the term identity (#rref("CIRC-30")), and C6 and
+  C7 use the term hash. The table of every opened scan holds the rows of #rref("CIRC-39") or
   #rref("CIRC-40") for every occupied slot, over the input dataset of #msec("sec-input")
   for those quads.
-/ C10: For a range-opened plan, C10 of #rref("CIRC-26") over the dataset of
-  #msec("sec-input") for all quads of the credentials. For a path-opened plan, the row word
+/ C10: For a range-opened plan, the result $R$ of C10 of #rref("CIRC-26") is an answer
+  for $Q$ over the dataset of #msec("sec-input") for all quads of the credentials, and
+  #rref("CIRC-6") and the table limits apply to the evaluation over the opened tables. For a path-opened plan, the row word
   is 1 and the plan evaluated over the opened quads gives `true`, with #rref("CIRC-6")
   applied to that evaluation.
 
-C5 meets #mrk("MRK-35") by admitting one credential of each issuer, and C4 with
+C5 meets #mrk("MRK-35") by admitting one credential of each issuer. `Prove`
+#strong[MUST] refuse when two credentials of a plan that opens scans have one issuer; this
+case belongs to the closed list of #rref("CIRC-6"). C4 with
 #mrk("MRK-58") gives steps 4 to 6 of Convert Payload on the issuer's word (A6,
 #mrk("MRK-32")). The issuer digest enters the signed message, so the issuer that C7
 authorizes is the one that signed the quads.

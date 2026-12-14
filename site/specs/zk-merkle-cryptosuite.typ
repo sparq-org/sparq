@@ -795,7 +795,8 @@ $R_x > r - R_x$; then $s$ as 32 bytes, least significant byte first. A processor
 == Indexed Poseidon2 member <sec-mrk-index>
 
 The member `schnorr-poseidon2-merkle-pos-2026` is provisional and at risk: its code is in
-a change under review at the commit of the status section, and its identifier becomes
+a change under review, at commit `f396183442d2` of the sparq repository, which is not yet
+part of the commit of the status section, and its identifier becomes
 final together with Issue 1. It uses the functions of @sec-mrk-poseidon, the extended key
 profile, and two trees over the same $n$ quads. The second tree sorts the quads by
 predicate, then by the comparison key of the object, then by object, subject and graph
@@ -1246,7 +1247,9 @@ and the root $P("MS26NODE", a, b)$, and the Merkle path of position 2 is $(0, a)
 A #dfn[path opening] #strong[MUST] perform the following steps. Inputs: the tree, primary
 or index; the tree salt $sigma$; $n$; a position $i$; a quad, each term with the
 components of its term encoding; and a Merkle path. Output: a root and the quad. The
-computation accepts only when every step succeeds.
+computation accepts only when every step succeeds. For a subject, a predicate or a graph
+name, the kind and the digest $B("MS26TERM", "enc"'(t))$ can stand for the components of
+the term encoding, as they do in the quad hash.
 
 + Require that $n$ and $i$ are integers with $0 <= i < n < 2^32$ and that the path has
   $D$ digests.
@@ -1262,7 +1265,8 @@ predicate, an object and a subject. A predicate, an object and a subject stand f
 term identities, and an object also fixes its comparison key, so a selector with an
 object fixes the components from the first to the third, and one with a subject also the
 fourth. An #dfn[interval] $J$ has a class $c$, which is `0x01` or `0x08`, and the
-integers $ell_J$ and $u_J$ of class $c$ that bound it:
+integers $ell_J$ and $u_J$ that bound it, each a key of class $c$ or one beyond the keys
+of that class:
 
 - with a lower bound $>= a$ or $> a$ for a literal $a$ of class $c$, $ell_J$ is $k(a)$ or
   $k(a) + 1$, and without one it is $c dot 2^240$, the least key of class $c$;
@@ -1302,7 +1306,9 @@ Where the selector fixes an object or has an interval, every comparison key $k(o
 literal that steps 2 to 5 read #strong[MUST] be the key that the key check of
 #rref("MRK-9") derives from the object, at the neighbours as in the run. Where the
 selector fixes the predicate alone, steps 2 to 5 read the key of the term encoding, which
-the quad hash covers. The key of an object other than a literal is 0.
+the quad hash covers. The key of an object other than a literal is 0. A computation that
+cannot perform the key check of such a literal refuses, and the proof method
+specification lists those literals.
 
 For example, let the index keys at the positions 0 to 4 begin with the predicate
 identities 3, 5, 5, 8 and 8. For the selector of the predicate 5, $a = 1$ and $l = 2$:
@@ -1322,7 +1328,7 @@ return one root, and #strong[MUST] compute the signed message by #rref("MRK-53")
 $sigma$, $n$, the two roots, the issuer digest and the other inputs of #rref("MRK-50").
 Each root is the value that the openings of its tree return or, for a tree without an
 opening, a private input. The issuer digest is a private input from which the computation
-obtains the issuer of the credential. It #strong[MUST] perform steps 1 and 5 of
+derives the term identity and the term hash of the credential's issuer. It #strong[MUST] perform steps 1 and 5 of
 #rref("MRK-50") and meet #rref("MRK-52"). Its returned quads are those of the path
 openings and the runs. The selector of a range opening #strong[MUST] fix the terms that
 the triple pattern under evaluation fixes for those components, and an interval
